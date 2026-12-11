@@ -18,11 +18,11 @@ use crate::QueryMemoryLease;
 use hawdb_core::{HawDBError, LabelId, RelTypeId, Result, Value};
 use hawdb_storage_contracts::{NodeId, NodeRecord, RelId, RelRecord};
 use pool::{process_marker, RunLease, SPILL_FILE_PREFIX, SPILL_FILE_SUFFIX};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::io::{BufRead, BufReader, BufWriter, Cursor, ErrorKind, Read, Write};
 use std::num::NonZeroUsize;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 mod compaction;
 pub(crate) mod pool;
@@ -37,6 +37,10 @@ pub(crate) use pool::{spill_pool_snapshot, SpillPool, SpillWriteReservation};
 
 const MAX_SPILL_RECORD_BYTES: usize = 1024 * 1024 * 1024;
 const MAX_VALUE_DEPTH: usize = 64;
+const MAX_SPILL_KEY_DICT_ENTRIES: usize = 4096;
+const MAX_SPILL_KEY_DICT_BYTES: usize = 256 * 1024;
+const SPILL_KEY_TAG_DICT: u8 = 0;
+const SPILL_KEY_TAG_INLINE: u8 = 1;
 pub(crate) const SPILL_IO_BUFFER_BYTES: usize = 8 * 1024;
 static NEXT_SPILL_ID: AtomicU64 = AtomicU64::new(0);
 
@@ -47,9 +51,84 @@ fn spill_io_error(action: &str, path: &std::path::Path, error: std::io::Error) -
     }
 }
 
+#[derive(Default)]
+struct SpillKeyDictBuilder {
+    ids: HashMap<String, u32>,
+    strings: Vec<String>,
+    total_bytes: usize,
+}
+
+impl SpillKeyDictBuilder {
+    fn intern(&mut self, key: &str) {
+        if self.ids.contains_key(key)
+            || self.strings.len() >= MAX_SPILL_KEY_DICT_ENTRIES
+            || self.total_bytes.saturating_add(key.len()) > MAX_SPILL_KEY_DICT_BYTES
+        {
+            return;
+        }
+        let id = self.strings.len() as u32;
+        self.total_bytes = self.total_bytes.saturating_add(key.len());
+        self.strings.push(key.to_owned());
+        self.ids.insert(key.to_owned(), id);
+    }
+
+    fn intern_value_map(&mut self, values: &BTreeMap<String, Value>, depth: usize) {
+        if depth >= MAX_VALUE_DEPTH {
+            return;
+        }
+        for (k, v) in values {
+            self.intern(k);
+            self.intern_value(v, depth + 1);
+        }
+    }
+
+    fn intern_value(&mut self, value: &Value, depth: usize) {
+        if depth >= MAX_VALUE_DEPTH {
+            return;
+        }
+        match value {
+            Value::List(items) => {
+                for item in items {
+                    self.intern_value(item, depth + 1);
+                }
+            }
+            Value::Map(map) => self.intern_value_map(map, depth + 1),
+            _ => {}
+        }
+    }
+
+    fn intern_binding(&mut self, binding: &Binding) {
+        self.intern_value_map(&binding.values, 0);
+        for (name, node) in &binding.nodes {
+            self.intern(name);
+            self.intern_value_map(&node.properties, 0);
+        }
+        for (name, rel) in &binding.relationships {
+            self.intern(name);
+            self.intern_value_map(&rel.properties, 0);
+        }
+    }
+
+    fn adopt(&mut self, src: &[String]) {
+        for key in src {
+            self.intern(key);
+        }
+    }
+
+    fn matches_prefix(&self, src: &[String]) -> bool {
+        self.strings.len() >= src.len()
+            && self
+                .strings
+                .iter()
+                .zip(src.iter())
+                .all(|(lhs, rhs)| lhs == rhs)
+    }
+}
+
 pub struct SpillRun {
     lease: Arc<RunLease>,
     memory: Arc<RunMemory>,
+    key_dict: Arc<OnceLock<Arc<[String]>>>,
 }
 
 // Ephemeral bounds collected while producing a run; never persisted or inferred
@@ -100,15 +179,21 @@ impl SpillRun {
                 Ok(file) => {
                     let lease = Arc::new(RunLease::new(path, pool));
                     let memory = Arc::new(RunMemory::default());
+                    let key_dict = Arc::new(OnceLock::new());
                     return Ok((
                         Self {
                             lease: Arc::clone(&lease),
                             memory: Arc::clone(&memory),
+                            key_dict: Arc::clone(&key_dict),
                         },
                         SpillWriter {
                             writer: BufWriter::with_capacity(buffer_bytes.get(), file),
                             lease,
                             memory,
+                            key_dict_builder: SpillKeyDictBuilder::default(),
+                            uses_key_dict: false,
+                            written_any: false,
+                            run_key_dict: key_dict,
                         },
                     ));
                 }
@@ -149,6 +234,7 @@ impl SpillRun {
         Ok(SpillReader {
             reader: BufReader::with_capacity(buffer_bytes.get(), file),
             _lease: Arc::clone(&self.lease),
+            key_dict: self.key_dict.get().cloned(),
         })
     }
 }
@@ -157,6 +243,10 @@ pub struct SpillWriter {
     writer: BufWriter<Box<dyn Write + Send>>,
     lease: Arc<RunLease>,
     memory: Arc<RunMemory>,
+    key_dict_builder: SpillKeyDictBuilder,
+    uses_key_dict: bool,
+    written_any: bool,
+    run_key_dict: Arc<OnceLock<Arc<[String]>>>,
 }
 
 impl SpillWriter {
@@ -174,7 +264,11 @@ impl SpillWriter {
         binding: &Binding,
         spill_budget: &SpillBudgetTracker,
     ) -> Result<u64> {
-        let encoded_len = binding_record_encoded_len(binding)?;
+        self.key_dict_builder.intern_binding(binding);
+        self.uses_key_dict = true;
+        self.written_any = true;
+        let dict = Some(&self.key_dict_builder.ids);
+        let encoded_len = binding_record_encoded_len_with_dict(binding, dict)?;
         self.note_merge_record_bytes(crate::binding::binding_memory_bytes(binding));
         self.memory
             .staging
@@ -193,7 +287,7 @@ impl SpillWriter {
             remaining: encoded_len,
         };
         write_u64(&mut payload, ordinal)?;
-        write_binding(&mut payload, binding)?;
+        write_binding_with_dict(&mut payload, binding, dict)?;
         if payload.remaining != 0 {
             return Err(HawDBError::Execution(format!(
                 "spill binding codec declared {encoded_len} bytes but encoded {} bytes",
@@ -226,9 +320,60 @@ impl SpillWriter {
                     HawDBError::Execution(format!("failed to write spill run: {error}"))
                 })
             })?;
+        self.written_any = true;
         reservation.commit(&self.lease);
         budget_reservation.commit();
         Ok(record_bytes)
+    }
+
+    pub(crate) fn write_binding_record(
+        &mut self,
+        record: &SpillBindingRecord,
+        spill_budget: &SpillBudgetTracker,
+    ) -> Result<u64> {
+        let src_dict = record.key_dict.as_deref();
+        match (src_dict, self.uses_key_dict, self.written_any) {
+            (None, false, _) => self.write_record_payload(record.payload(), spill_budget),
+            (Some(src), false, false) => {
+                self.key_dict_builder.adopt(src);
+                self.uses_key_dict = true;
+                self.write_record_payload(record.payload(), spill_budget)
+            }
+            (Some(src), true, _) if self.key_dict_builder.matches_prefix(src) => {
+                self.write_record_payload(record.payload(), spill_budget)
+            }
+            _ => {
+                if let Some(src) = src_dict {
+                    self.key_dict_builder.adopt(src);
+                }
+                let dst_dict = self.uses_key_dict.then_some(&self.key_dict_builder.ids);
+                let encoded_len = remap_binding_record_len(record.payload(), src_dict, dst_dict)?;
+                self.memory
+                    .staging
+                    .fetch_max(encoded_len, Ordering::Relaxed);
+                let payload_len = u64::try_from(encoded_len).map_err(|_| {
+                    HawDBError::Execution("spill record exceeds the supported size".to_string())
+                })?;
+                let record_bytes = payload_len.saturating_add(8);
+                let (reservation, budget_reservation) = spill_budget.reserve_write(record_bytes)?;
+                write_u64(&mut self.writer, payload_len)?;
+                let mut payload = SpillPayloadWriter {
+                    writer: &mut self.writer,
+                    remaining: encoded_len,
+                };
+                remap_binding_record_write(&mut payload, record.payload(), src_dict, dst_dict)?;
+                if payload.remaining != 0 {
+                    return Err(HawDBError::Execution(format!(
+                        "spill remap codec declared {encoded_len} bytes but encoded {} bytes",
+                        encoded_len - payload.remaining
+                    )));
+                }
+                self.written_any = true;
+                reservation.commit(&self.lease);
+                budget_reservation.commit();
+                Ok(record_bytes)
+            }
+        }
     }
 
     pub fn finish(mut self) -> Result<()> {
@@ -237,6 +382,10 @@ impl SpillWriter {
                 HawDBError::Execution(format!("failed to flush spill run: {error}"))
             })
         })?;
+        if self.uses_key_dict {
+            let frozen: Arc<[String]> = self.key_dict_builder.strings.into();
+            let _ = self.run_key_dict.set(frozen);
+        }
         self.lease.mark_flushed();
         Ok(())
     }
@@ -269,6 +418,7 @@ pub struct SpillReader {
     reader: BufReader<Box<dyn Read + Send>>,
     // Close the read handle before removing the run, including on Windows.
     _lease: Arc<RunLease>,
+    key_dict: Option<Arc<[String]>>,
 }
 
 pub(crate) struct SpillRecordPayload {
@@ -279,6 +429,7 @@ pub(crate) struct SpillRecordPayload {
 pub struct SpillBindingRecord {
     payload: SpillRecordPayload,
     decoded_binding_bytes: usize,
+    key_dict: Option<Arc<[String]>>,
 }
 
 impl SpillBindingRecord {
@@ -314,17 +465,19 @@ impl SpillBindingRecord {
         let Self {
             payload,
             decoded_binding_bytes,
+            key_dict,
         } = self;
         tracker.try_charge(decoded_binding_bytes)?;
-        let (mut key_allocation, item) = match decode_binding_record(payload.as_slice())
-            .and_then(|(ordinal, binding)| map(ordinal, binding))
-        {
-            Ok((item, allocation)) => (allocation, item),
-            Err(error) => {
-                tracker.release(decoded_binding_bytes);
-                return Err(error);
-            }
-        };
+        let (mut key_allocation, item) =
+            match decode_binding_record_with_dict(payload.as_slice(), key_dict.as_deref())
+                .and_then(|(ordinal, binding)| map(ordinal, binding))
+            {
+                Ok((item, allocation)) => (allocation, item),
+                Err(error) => {
+                    tracker.release(decoded_binding_bytes);
+                    return Err(error);
+                }
+            };
         let bytes = memory_bytes(&item);
         if bytes > max_item_bytes {
             let error = tracker.limit_error(bytes, 0, max_item_bytes, format!(
@@ -427,7 +580,7 @@ impl SpillReader {
         })?;
         let mut cursor = Cursor::new(payload.as_slice());
         let ordinal = read_u64(&mut cursor)?;
-        let binding = read_binding(&mut cursor)?;
+        let binding = read_binding_with_dict(&mut cursor, self.key_dict.as_deref())?;
         if cursor.position() != payload.len() as u64 {
             return Err(HawDBError::Execution(
                 "spill record contains trailing bytes".to_string(),
@@ -489,7 +642,8 @@ impl SpillReader {
         };
         let mut cursor = Cursor::new(payload.as_slice());
         read_u64(&mut cursor)?;
-        let decoded_binding_bytes = estimate_binding_memory_bytes(&mut cursor)?;
+        let decoded_binding_bytes =
+            estimate_binding_memory_bytes_with_dict(&mut cursor, self.key_dict.as_deref())?;
         if cursor.position() != payload.as_slice().len() as u64 {
             return Err(HawDBError::Execution(
                 "spill record contains trailing bytes".to_string(),
@@ -498,14 +652,18 @@ impl SpillReader {
         Ok(Some(SpillBindingRecord {
             payload,
             decoded_binding_bytes,
+            key_dict: self.key_dict.clone(),
         }))
     }
 }
 
-fn decode_binding_record(payload: &[u8]) -> Result<(u64, Binding)> {
+fn decode_binding_record_with_dict(
+    payload: &[u8],
+    dict: Option<&[String]>,
+) -> Result<(u64, Binding)> {
     let mut cursor = Cursor::new(payload);
     let ordinal = read_u64(&mut cursor)?;
-    let binding = read_binding(&mut cursor)?;
+    let binding = read_binding_with_dict(&mut cursor, dict)?;
     if cursor.position() != payload.len() as u64 {
         return Err(HawDBError::Execution(
             "spill record contains trailing bytes".to_string(),
@@ -514,11 +672,19 @@ fn decode_binding_record(payload: &[u8]) -> Result<(u64, Binding)> {
     Ok((ordinal, binding))
 }
 
+#[cfg(test)]
 fn estimate_binding_memory_bytes(input: &mut Cursor<&[u8]>) -> Result<usize> {
-    let (mut payload_bytes, values) = estimate_value_map_memory(input, 0, false)?;
+    estimate_binding_memory_bytes_with_dict(input, None)
+}
+
+fn estimate_binding_memory_bytes_with_dict(
+    input: &mut Cursor<&[u8]>,
+    dict: Option<&[String]>,
+) -> Result<usize> {
+    let (mut payload_bytes, values) = estimate_value_map_memory_with_dict(input, 0, false, dict)?;
     let nodes = read_len(input)?;
     for _ in 0..nodes {
-        payload_bytes = encoded_len_add(payload_bytes, skip_string(input)?)?;
+        payload_bytes = encoded_len_add(payload_bytes, skip_key(input, dict)?)?;
         read_u64(input)?;
         payload_bytes = encoded_len_add(payload_bytes, std::mem::size_of::<u64>())?;
         let labels = read_len(input)?;
@@ -529,12 +695,12 @@ fn estimate_binding_memory_bytes(input: &mut Cursor<&[u8]>) -> Result<usize> {
             payload_bytes,
             encoded_len_mul(labels, std::mem::size_of::<LabelId>())?,
         )?;
-        let (properties, _) = estimate_value_map_memory(input, 0, true)?;
+        let (properties, _) = estimate_value_map_memory_with_dict(input, 0, true, dict)?;
         payload_bytes = encoded_len_add(payload_bytes, properties)?;
     }
     let relationships = read_len(input)?;
     for _ in 0..relationships {
-        payload_bytes = encoded_len_add(payload_bytes, skip_string(input)?)?;
+        payload_bytes = encoded_len_add(payload_bytes, skip_key(input, dict)?)?;
         read_u64(input)?;
         read_u64(input)?;
         read_u64(input)?;
@@ -543,7 +709,7 @@ fn estimate_binding_memory_bytes(input: &mut Cursor<&[u8]>) -> Result<usize> {
             payload_bytes,
             std::mem::size_of::<u64>() * 3 + std::mem::size_of::<RelTypeId>(),
         )?;
-        let (properties, _) = estimate_value_map_memory(input, 0, true)?;
+        let (properties, _) = estimate_value_map_memory_with_dict(input, 0, true, dict)?;
         payload_bytes = encoded_len_add(payload_bytes, properties)?;
     }
     let values_layout = encoded_len_mul(values, std::mem::size_of::<usize>() * 6)?;
@@ -557,10 +723,11 @@ fn estimate_binding_memory_bytes(input: &mut Cursor<&[u8]>) -> Result<usize> {
     )
 }
 
-fn estimate_value_map_memory(
+fn estimate_value_map_memory_with_dict(
     input: &mut Cursor<&[u8]>,
     depth: usize,
     include_entry_storage: bool,
+    dict: Option<&[String]>,
 ) -> Result<(usize, usize)> {
     check_depth(depth)?;
     let count = read_len(input)?;
@@ -573,10 +740,10 @@ fn estimate_value_map_memory(
         0
     };
     for _ in 0..count {
-        payload_bytes = encoded_len_add(payload_bytes, skip_string(input)?)?;
+        payload_bytes = encoded_len_add(payload_bytes, skip_key(input, dict)?)?;
         payload_bytes = encoded_len_add(
             payload_bytes,
-            estimate_value_memory(input, depth + 1, include_entry_storage)?,
+            estimate_value_memory_with_dict(input, depth + 1, include_entry_storage, dict)?,
         )?;
     }
     Ok((payload_bytes, count))
@@ -585,10 +752,11 @@ fn estimate_value_map_memory(
 /// Mirror binding retention without decoding or allocating a Value. A nested
 /// container owns each Value slot; a binding entry keeps its existing inline
 /// scalar charge and admits the container's recursive storage separately.
-fn estimate_value_memory(
+fn estimate_value_memory_with_dict(
     input: &mut Cursor<&[u8]>,
     depth: usize,
     include_value_slot: bool,
+    dict: Option<&[String]>,
 ) -> Result<usize> {
     check_depth(depth)?;
     let (storage_bytes, inline_bytes) = match read_u8(input)? {
@@ -616,12 +784,15 @@ fn estimate_value_memory(
             for _ in 0..count {
                 payload_bytes = encoded_len_add(
                     payload_bytes,
-                    estimate_value_memory(input, depth + 1, true)?,
+                    estimate_value_memory_with_dict(input, depth + 1, true, dict)?,
                 )?;
             }
             (payload_bytes, 0)
         }
-        6 => (estimate_value_map_memory(input, depth + 1, true)?.0, 0),
+        6 => (
+            estimate_value_map_memory_with_dict(input, depth + 1, true, dict)?.0,
+            0,
+        ),
         7 => (skip_binary(input)?, 0),
         9 => {
             let len = read_len(input)?;
@@ -714,40 +885,402 @@ fn skip_binary(input: &mut Cursor<&[u8]>) -> Result<usize> {
     Ok(len)
 }
 
-fn binding_record_encoded_len(binding: &Binding) -> Result<usize> {
-    encoded_len_add(8, binding_encoded_len(binding)?)
+fn skip_key(input: &mut Cursor<&[u8]>, dict: Option<&[String]>) -> Result<usize> {
+    if let Some(dict) = dict {
+        match read_u8(input)? {
+            SPILL_KEY_TAG_DICT => {
+                let mut buf = [0u8; 4];
+                input.read_exact(&mut buf).map_err(|error| {
+                    HawDBError::or_stop(&error, || {
+                        HawDBError::Execution(format!("truncated spill key dict id: {error}"))
+                    })
+                })?;
+                let id = u32::from_le_bytes(buf) as usize;
+                let key = dict.get(id).ok_or_else(|| {
+                    HawDBError::Execution(format!("invalid spill key dictionary id {id}"))
+                })?;
+                Ok(key.len())
+            }
+            SPILL_KEY_TAG_INLINE => skip_string(input),
+            tag => Err(HawDBError::Execution(format!(
+                "invalid spill key tag: {tag}"
+            ))),
+        }
+    } else {
+        skip_string(input)
+    }
 }
 
-fn binding_encoded_len(binding: &Binding) -> Result<usize> {
-    let mut bytes = value_map_encoded_len(&binding.values, 0)?;
-    bytes = encoded_len_add(bytes, 8)?;
-    for (name, node) in &binding.nodes {
-        bytes = encoded_len_add(bytes, string_encoded_len(name)?)?;
-        bytes = encoded_len_add(bytes, 8)?;
-        bytes = encoded_len_add(bytes, 8)?;
-        bytes = encoded_len_add(bytes, encoded_len_mul(node.labels.len(), 8)?)?;
-        bytes = encoded_len_add(bytes, value_map_encoded_len(&node.properties, 0)?)?;
+fn write_key(
+    output: &mut impl Write,
+    key: &str,
+    dict: Option<&HashMap<String, u32>>,
+) -> Result<()> {
+    if let Some(dict) = dict {
+        if let Some(&id) = dict.get(key) {
+            write_bytes(output, &[SPILL_KEY_TAG_DICT])?;
+            write_bytes(output, &id.to_le_bytes())?;
+        } else {
+            write_bytes(output, &[SPILL_KEY_TAG_INLINE])?;
+            write_string(output, key)?;
+        }
+        Ok(())
+    } else {
+        write_string(output, key)
     }
+}
+
+fn read_key(input: &mut Cursor<&[u8]>, dict: Option<&[String]>) -> Result<String> {
+    if let Some(dict) = dict {
+        match read_u8(input)? {
+            SPILL_KEY_TAG_DICT => {
+                let mut buf = [0u8; 4];
+                input.read_exact(&mut buf).map_err(|error| {
+                    HawDBError::or_stop(&error, || {
+                        HawDBError::Execution(format!("truncated spill key dict id: {error}"))
+                    })
+                })?;
+                let id = u32::from_le_bytes(buf) as usize;
+                dict.get(id).cloned().ok_or_else(|| {
+                    HawDBError::Execution(format!("invalid spill key dictionary id {id}"))
+                })
+            }
+            SPILL_KEY_TAG_INLINE => read_string(input),
+            tag => Err(HawDBError::Execution(format!(
+                "invalid spill key tag: {tag}"
+            ))),
+        }
+    } else {
+        read_string(input)
+    }
+}
+
+fn key_encoded_len(key: &str, dict: Option<&HashMap<String, u32>>) -> Result<usize> {
+    if let Some(dict) = dict {
+        if dict.contains_key(key) {
+            Ok(5)
+        } else {
+            encoded_len_add(1, string_encoded_len(key)?)
+        }
+    } else {
+        string_encoded_len(key)
+    }
+}
+
+fn key_ref<'a>(input: &mut Cursor<&'a [u8]>, dict: Option<&'a [String]>) -> Result<&'a str> {
+    if let Some(dict) = dict {
+        match read_u8(input)? {
+            SPILL_KEY_TAG_DICT => {
+                let mut buf = [0u8; 4];
+                input.read_exact(&mut buf).map_err(|error| {
+                    HawDBError::or_stop(&error, || {
+                        HawDBError::Execution(format!("truncated spill key dict id: {error}"))
+                    })
+                })?;
+                let id = u32::from_le_bytes(buf) as usize;
+                dict.get(id).map(String::as_str).ok_or_else(|| {
+                    HawDBError::Execution(format!("invalid spill key dictionary id {id}"))
+                })
+            }
+            SPILL_KEY_TAG_INLINE => {
+                let start = input.position() as usize + 8;
+                let len = skip_string(input)?;
+                std::str::from_utf8(&input.get_ref()[start..start + len]).map_err(|error| {
+                    HawDBError::or_stop(&error, || {
+                        HawDBError::Execution(format!("invalid spill string: {error}"))
+                    })
+                })
+            }
+            tag => Err(HawDBError::Execution(format!(
+                "invalid spill key tag: {tag}"
+            ))),
+        }
+    } else {
+        let start = input.position() as usize + 8;
+        let len = skip_string(input)?;
+        std::str::from_utf8(&input.get_ref()[start..start + len]).map_err(|error| {
+            HawDBError::or_stop(&error, || {
+                HawDBError::Execution(format!("invalid spill string: {error}"))
+            })
+        })
+    }
+}
+
+fn remap_binding_record_len<'a>(
+    payload: &'a [u8],
+    src_dict: Option<&'a [String]>,
+    dst_dict: Option<&HashMap<String, u32>>,
+) -> Result<usize> {
+    let mut input = Cursor::new(payload);
+    let _ordinal = read_u64(&mut input)?;
+    let mut bytes = 8usize;
+    bytes = encoded_len_add(
+        bytes,
+        remap_value_map_len(&mut input, 0, src_dict, dst_dict)?,
+    )?;
+    let node_count = read_len(&mut input)?;
     bytes = encoded_len_add(bytes, 8)?;
-    for (name, relationship) in &binding.relationships {
-        bytes = encoded_len_add(bytes, string_encoded_len(name)?)?;
+    for _ in 0..node_count {
+        let name = key_ref(&mut input, src_dict)?;
+        bytes = encoded_len_add(bytes, key_encoded_len(name, dst_dict)?)?;
+        let _id = read_u64(&mut input)?;
+        bytes = encoded_len_add(bytes, 8)?;
+        let label_count = read_len(&mut input)?;
+        bytes = encoded_len_add(bytes, 8)?;
+        for _ in 0..label_count {
+            read_u32(&mut input)?;
+            bytes = encoded_len_add(bytes, 8)?;
+        }
+        bytes = encoded_len_add(
+            bytes,
+            remap_value_map_len(&mut input, 0, src_dict, dst_dict)?,
+        )?;
+    }
+    let rel_count = read_len(&mut input)?;
+    bytes = encoded_len_add(bytes, 8)?;
+    for _ in 0..rel_count {
+        let name = key_ref(&mut input, src_dict)?;
+        bytes = encoded_len_add(bytes, key_encoded_len(name, dst_dict)?)?;
+        let _id = read_u64(&mut input)?;
+        let _src = read_u64(&mut input)?;
+        let _dst = read_u64(&mut input)?;
+        let _rel_type = read_u32(&mut input)?;
         bytes = encoded_len_add(bytes, 8 * 4)?;
-        bytes = encoded_len_add(bytes, value_map_encoded_len(&relationship.properties, 0)?)?;
+        bytes = encoded_len_add(
+            bytes,
+            remap_value_map_len(&mut input, 0, src_dict, dst_dict)?,
+        )?;
     }
     Ok(bytes)
 }
 
-fn value_map_encoded_len(values: &BTreeMap<String, Value>, depth: usize) -> Result<usize> {
+fn remap_value_map_len<'a>(
+    input: &mut Cursor<&'a [u8]>,
+    depth: usize,
+    src_dict: Option<&'a [String]>,
+    dst_dict: Option<&HashMap<String, u32>>,
+) -> Result<usize> {
+    check_depth(depth)?;
+    let count = read_len(input)?;
+    let mut bytes = 8usize;
+    for _ in 0..count {
+        let key = key_ref(input, src_dict)?;
+        bytes = encoded_len_add(bytes, key_encoded_len(key, dst_dict)?)?;
+        bytes = encoded_len_add(
+            bytes,
+            remap_value_len(input, depth + 1, src_dict, dst_dict)?,
+        )?;
+    }
+    Ok(bytes)
+}
+
+fn remap_value_len<'a>(
+    input: &mut Cursor<&'a [u8]>,
+    depth: usize,
+    src_dict: Option<&'a [String]>,
+    dst_dict: Option<&HashMap<String, u32>>,
+) -> Result<usize> {
+    check_depth(depth)?;
+    let start = input.position() as usize;
+    match read_u8(input)? {
+        5 => {
+            let count = read_len(input)?;
+            let mut bytes = 9usize;
+            for _ in 0..count {
+                bytes = encoded_len_add(
+                    bytes,
+                    remap_value_len(input, depth + 1, src_dict, dst_dict)?,
+                )?;
+            }
+            Ok(bytes)
+        }
+        6 => encoded_len_add(
+            1,
+            remap_value_map_len(input, depth + 1, src_dict, dst_dict)?,
+        ),
+        _ => {
+            input.set_position(start as u64);
+            estimate_value_memory_with_dict(input, depth, false, src_dict)?;
+            Ok(input.position() as usize - start)
+        }
+    }
+}
+
+fn remap_binding_record_write<'a>(
+    output: &mut impl Write,
+    payload: &'a [u8],
+    src_dict: Option<&'a [String]>,
+    dst_dict: Option<&HashMap<String, u32>>,
+) -> Result<()> {
+    let mut input = Cursor::new(payload);
+    write_u64(output, read_u64(&mut input)?)?;
+    remap_value_map_write(output, &mut input, 0, src_dict, dst_dict)?;
+    let node_count = read_len(&mut input)?;
+    write_len(output, node_count)?;
+    for _ in 0..node_count {
+        let name = key_ref(&mut input, src_dict)?;
+        write_key(output, name, dst_dict)?;
+        write_u64(output, read_u64(&mut input)?)?;
+        let label_count = read_len(&mut input)?;
+        write_len(output, label_count)?;
+        for _ in 0..label_count {
+            write_u64(output, read_u32(&mut input)? as u64)?;
+        }
+        remap_value_map_write(output, &mut input, 0, src_dict, dst_dict)?;
+    }
+    let rel_count = read_len(&mut input)?;
+    write_len(output, rel_count)?;
+    for _ in 0..rel_count {
+        let name = key_ref(&mut input, src_dict)?;
+        write_key(output, name, dst_dict)?;
+        write_u64(output, read_u64(&mut input)?)?;
+        write_u64(output, read_u64(&mut input)?)?;
+        write_u64(output, read_u64(&mut input)?)?;
+        write_u64(output, read_u32(&mut input)? as u64)?;
+        remap_value_map_write(output, &mut input, 0, src_dict, dst_dict)?;
+    }
+    Ok(())
+}
+
+fn remap_value_map_write<'a>(
+    output: &mut impl Write,
+    input: &mut Cursor<&'a [u8]>,
+    depth: usize,
+    src_dict: Option<&'a [String]>,
+    dst_dict: Option<&HashMap<String, u32>>,
+) -> Result<()> {
+    check_depth(depth)?;
+    let count = read_len(input)?;
+    write_len(output, count)?;
+    for _ in 0..count {
+        let key = key_ref(input, src_dict)?;
+        write_key(output, key, dst_dict)?;
+        remap_value_write(output, input, depth + 1, src_dict, dst_dict)?;
+    }
+    Ok(())
+}
+
+fn remap_value_write<'a>(
+    output: &mut impl Write,
+    input: &mut Cursor<&'a [u8]>,
+    depth: usize,
+    src_dict: Option<&'a [String]>,
+    dst_dict: Option<&HashMap<String, u32>>,
+) -> Result<()> {
+    check_depth(depth)?;
+    let start = input.position() as usize;
+    match read_u8(input)? {
+        5 => {
+            write_bytes(output, &[5])?;
+            let count = read_len(input)?;
+            write_len(output, count)?;
+            for _ in 0..count {
+                remap_value_write(output, input, depth + 1, src_dict, dst_dict)?;
+            }
+            Ok(())
+        }
+        6 => {
+            write_bytes(output, &[6])?;
+            remap_value_map_write(output, input, depth + 1, src_dict, dst_dict)
+        }
+        _ => {
+            input.set_position(start as u64);
+            estimate_value_memory_with_dict(input, depth, false, src_dict)?;
+            let end = input.position() as usize;
+            write_bytes(output, &input.get_ref()[start..end])
+        }
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn binding_record_encoded_len(binding: &Binding) -> Result<usize> {
+    binding_record_encoded_len_with_dict(binding, None)
+}
+
+#[cfg(test)]
+fn binding_encoded_len(binding: &Binding) -> Result<usize> {
+    binding_encoded_len_with_dict(binding, None)
+}
+
+#[cfg(test)]
+fn value_encoded_len(value: &Value, depth: usize) -> Result<usize> {
+    value_encoded_len_with_dict(value, depth, None)
+}
+
+#[cfg(test)]
+fn write_value(output: &mut impl Write, value: &Value, depth: usize) -> Result<()> {
+    write_value_with_dict(output, value, depth, None)
+}
+
+#[cfg(test)]
+fn read_binding(input: &mut Cursor<&[u8]>) -> Result<Binding> {
+    read_binding_with_dict(input, None)
+}
+
+#[cfg(test)]
+fn read_value(input: &mut Cursor<&[u8]>, depth: usize) -> Result<Value> {
+    read_value_with_dict(input, depth, None)
+}
+
+#[cfg(test)]
+fn estimate_value_memory(input: &mut Cursor<&[u8]>, depth: usize, validate: bool) -> Result<usize> {
+    estimate_value_memory_with_dict(input, depth, validate, None)
+}
+
+fn binding_record_encoded_len_with_dict(
+    binding: &Binding,
+    dict: Option<&HashMap<String, u32>>,
+) -> Result<usize> {
+    encoded_len_add(8, binding_encoded_len_with_dict(binding, dict)?)
+}
+
+fn binding_encoded_len_with_dict(
+    binding: &Binding,
+    dict: Option<&HashMap<String, u32>>,
+) -> Result<usize> {
+    let mut bytes = value_map_encoded_len_with_dict(&binding.values, 0, dict)?;
+    bytes = encoded_len_add(bytes, 8)?;
+    for (name, node) in &binding.nodes {
+        bytes = encoded_len_add(bytes, key_encoded_len(name, dict)?)?;
+        bytes = encoded_len_add(bytes, 8)?;
+        bytes = encoded_len_add(bytes, 8)?;
+        bytes = encoded_len_add(bytes, encoded_len_mul(node.labels.len(), 8)?)?;
+        bytes = encoded_len_add(
+            bytes,
+            value_map_encoded_len_with_dict(&node.properties, 0, dict)?,
+        )?;
+    }
+    bytes = encoded_len_add(bytes, 8)?;
+    for (name, relationship) in &binding.relationships {
+        bytes = encoded_len_add(bytes, key_encoded_len(name, dict)?)?;
+        bytes = encoded_len_add(bytes, 8 * 4)?;
+        bytes = encoded_len_add(
+            bytes,
+            value_map_encoded_len_with_dict(&relationship.properties, 0, dict)?,
+        )?;
+    }
+    Ok(bytes)
+}
+
+fn value_map_encoded_len_with_dict(
+    values: &BTreeMap<String, Value>,
+    depth: usize,
+    dict: Option<&HashMap<String, u32>>,
+) -> Result<usize> {
     check_depth(depth)?;
     values.iter().try_fold(8usize, |bytes, (name, value)| {
         encoded_len_add(
-            encoded_len_add(bytes, string_encoded_len(name)?)?,
-            value_encoded_len(value, depth + 1)?,
+            encoded_len_add(bytes, key_encoded_len(name, dict)?)?,
+            value_encoded_len_with_dict(value, depth + 1, dict)?,
         )
     })
 }
 
-fn value_encoded_len(value: &Value, depth: usize) -> Result<usize> {
+fn value_encoded_len_with_dict(
+    value: &Value,
+    depth: usize,
+    dict: Option<&HashMap<String, u32>>,
+) -> Result<usize> {
     check_depth(depth)?;
     match value {
         Value::Null => Ok(1),
@@ -768,9 +1301,11 @@ fn value_encoded_len(value: &Value, depth: usize) -> Result<usize> {
                 .payload_len(),
         ),
         Value::List(values) => values.iter().try_fold(9usize, |bytes, value| {
-            encoded_len_add(bytes, value_encoded_len(value, depth + 1)?)
+            encoded_len_add(bytes, value_encoded_len_with_dict(value, depth + 1, dict)?)
         }),
-        Value::Map(values) => encoded_len_add(1, value_map_encoded_len(values, depth + 1)?),
+        Value::Map(values) => {
+            encoded_len_add(1, value_map_encoded_len_with_dict(values, depth + 1, dict)?)
+        }
     }
 }
 
@@ -788,26 +1323,35 @@ fn encoded_len_mul(left: usize, right: usize) -> Result<usize> {
         .ok_or_else(|| HawDBError::Execution("spill record encoded length overflow".to_string()))
 }
 
+#[cfg(test)]
 fn write_binding(output: &mut impl Write, binding: &Binding) -> Result<()> {
-    write_value_map(output, &binding.values, 0)?;
+    write_binding_with_dict(output, binding, None)
+}
+
+fn write_binding_with_dict(
+    output: &mut impl Write,
+    binding: &Binding,
+    dict: Option<&HashMap<String, u32>>,
+) -> Result<()> {
+    write_value_map_with_dict(output, &binding.values, 0, dict)?;
     write_len(output, binding.nodes.len())?;
     for (name, node) in &binding.nodes {
-        write_string(output, name)?;
+        write_key(output, name, dict)?;
         write_u64(output, node.id.0)?;
         write_len(output, node.labels.len())?;
         for label in &node.labels {
             write_u64(output, label.0 as u64)?;
         }
-        write_value_map(output, &node.properties, 0)?;
+        write_value_map_with_dict(output, &node.properties, 0, dict)?;
     }
     write_len(output, binding.relationships.len())?;
     for (name, relationship) in &binding.relationships {
-        write_string(output, name)?;
+        write_key(output, name, dict)?;
         write_u64(output, relationship.id.0)?;
         write_u64(output, relationship.source.0)?;
         write_u64(output, relationship.target.0)?;
         write_u64(output, relationship.rel_type.0 as u64)?;
-        write_value_map(output, &relationship.properties, 0)?;
+        write_value_map_with_dict(output, &relationship.properties, 0, dict)?;
     }
     Ok(())
 }
@@ -817,20 +1361,20 @@ fn write_binding(output: &mut impl Write, binding: &Binding) -> Result<()> {
 pub(crate) fn round_trip_binding_for_tests(binding: &Binding) -> Result<Binding> {
     let mut encoded = Vec::new();
     write_binding(&mut encoded, binding)?;
-    read_binding(&mut Cursor::new(encoded.as_slice()))
+    read_binding_with_dict(&mut Cursor::new(encoded.as_slice()), None)
 }
 
-fn read_binding(input: &mut Cursor<&[u8]>) -> Result<Binding> {
-    let values = read_value_map(input, 0)?;
+fn read_binding_with_dict(input: &mut Cursor<&[u8]>, dict: Option<&[String]>) -> Result<Binding> {
+    let values = read_value_map_with_dict(input, 0, dict)?;
     let mut nodes = BTreeMap::new();
     for _ in 0..read_len(input)? {
-        let name = read_string(input)?;
+        let name = read_key(input, dict)?;
         let id = NodeId(read_u64(input)?);
         let mut labels = BTreeSet::new();
         for _ in 0..read_len(input)? {
             labels.insert(LabelId(read_u32(input)?));
         }
-        let properties = read_value_map(input, 0)?;
+        let properties = read_value_map_with_dict(input, 0, dict)?;
         nodes.insert(
             name,
             NodeRecord {
@@ -842,7 +1386,7 @@ fn read_binding(input: &mut Cursor<&[u8]>) -> Result<Binding> {
     }
     let mut relationships = BTreeMap::new();
     for _ in 0..read_len(input)? {
-        let name = read_string(input)?;
+        let name = read_key(input, dict)?;
         relationships.insert(
             name,
             RelRecord {
@@ -850,7 +1394,7 @@ fn read_binding(input: &mut Cursor<&[u8]>) -> Result<Binding> {
                 source: NodeId(read_u64(input)?),
                 target: NodeId(read_u64(input)?),
                 rel_type: RelTypeId(read_u32(input)?),
-                properties: read_value_map(input, 0)?,
+                properties: read_value_map_with_dict(input, 0, dict)?,
             },
         );
     }
@@ -861,30 +1405,43 @@ fn read_binding(input: &mut Cursor<&[u8]>) -> Result<Binding> {
     })
 }
 
-fn write_value_map(
+fn write_value_map_with_dict(
     output: &mut impl Write,
     values: &BTreeMap<String, Value>,
     depth: usize,
+    dict: Option<&HashMap<String, u32>>,
 ) -> Result<()> {
     check_depth(depth)?;
     write_len(output, values.len())?;
     for (name, value) in values {
-        write_string(output, name)?;
-        write_value(output, value, depth + 1)?;
+        write_key(output, name, dict)?;
+        write_value_with_dict(output, value, depth + 1, dict)?;
     }
     Ok(())
 }
 
-fn read_value_map(input: &mut Cursor<&[u8]>, depth: usize) -> Result<BTreeMap<String, Value>> {
+fn read_value_map_with_dict(
+    input: &mut Cursor<&[u8]>,
+    depth: usize,
+    dict: Option<&[String]>,
+) -> Result<BTreeMap<String, Value>> {
     check_depth(depth)?;
     let mut values = BTreeMap::new();
     for _ in 0..read_len(input)? {
-        values.insert(read_string(input)?, read_value(input, depth + 1)?);
+        values.insert(
+            read_key(input, dict)?,
+            read_value_with_dict(input, depth + 1, dict)?,
+        );
     }
     Ok(values)
 }
 
-fn write_value(output: &mut impl Write, value: &Value, depth: usize) -> Result<()> {
+fn write_value_with_dict(
+    output: &mut impl Write,
+    value: &Value,
+    depth: usize,
+    dict: Option<&HashMap<String, u32>>,
+) -> Result<()> {
     check_depth(depth)?;
     match value {
         Value::Null => write_bytes(output, &[0])?,
@@ -941,18 +1498,22 @@ fn write_value(output: &mut impl Write, value: &Value, depth: usize) -> Result<(
             write_bytes(output, &[5])?;
             write_len(output, values.len())?;
             for value in values {
-                write_value(output, value, depth + 1)?;
+                write_value_with_dict(output, value, depth + 1, dict)?;
             }
         }
         Value::Map(values) => {
             write_bytes(output, &[6])?;
-            write_value_map(output, values, depth + 1)?;
+            write_value_map_with_dict(output, values, depth + 1, dict)?;
         }
     }
     Ok(())
 }
 
-fn read_value(input: &mut Cursor<&[u8]>, depth: usize) -> Result<Value> {
+fn read_value_with_dict(
+    input: &mut Cursor<&[u8]>,
+    depth: usize,
+    dict: Option<&[String]>,
+) -> Result<Value> {
     check_depth(depth)?;
     Ok(match read_u8(input)? {
         0 => Value::Null,
@@ -971,11 +1532,11 @@ fn read_value(input: &mut Cursor<&[u8]>, depth: usize) -> Result<Value> {
         5 => {
             let mut values = Vec::new();
             for _ in 0..read_len(input)? {
-                values.push(read_value(input, depth + 1)?);
+                values.push(read_value_with_dict(input, depth + 1, dict)?);
             }
             Value::List(values)
         }
-        6 => Value::Map(read_value_map(input, depth + 1)?),
+        6 => Value::Map(read_value_map_with_dict(input, depth + 1, dict)?),
         7 => {
             let len = read_len(input)?;
             let mut bytes = vec![0; len];
@@ -1261,7 +1822,9 @@ mod tests {
         let spill_budget = SpillBudgetTracker::with_ledger("Test", &memory, &ledger);
         let (run, mut writer) = spill_budget.create_run("query-ledger").unwrap();
 
-        let encoded_len = binding_record_encoded_len(&binding).unwrap();
+        let mut dict = SpillKeyDictBuilder::default();
+        dict.intern_binding(&binding);
+        let encoded_len = binding_record_encoded_len_with_dict(&binding, Some(&dict.ids)).unwrap();
         assert_eq!(
             writer.write(42, &binding, &spill_budget).unwrap(),
             (encoded_len + 8) as u64
@@ -1707,7 +2270,10 @@ mod tests {
     fn spill_write_preflight_rejections_leave_record_boundaries_intact() {
         let mut memory = test_memory("stream-preflight");
         let binding = Binding::scalar("payload", Value::String("x".repeat(8193)));
-        let record_bytes = (binding_record_encoded_len(&binding).unwrap() + 8) as u64;
+        let mut dict = SpillKeyDictBuilder::default();
+        dict.intern_binding(&binding);
+        let record_bytes =
+            (binding_record_encoded_len_with_dict(&binding, Some(&dict.ids)).unwrap() + 8) as u64;
         memory.max_spill_bytes = NonZeroU64::new(record_bytes).unwrap();
         let spill_budget = SpillBudgetTracker::new("Preflight", &memory);
         let (run, mut writer) = spill_budget.create_run("preflight").unwrap();

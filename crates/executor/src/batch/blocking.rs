@@ -22,15 +22,18 @@ struct RecursiveBindingBatchSource<'a> {
 }
 
 pub(super) fn stream_graph_match_batches(
+    plan: &PhysicalPlan,
     program: &hawdb_plan_cypher::GraphMatchProgram,
     input: Option<&PhysicalPlan>,
     context: BatchReadContext<'_>,
     execution_limit: ExecutionLimit,
     emit: &mut dyn FnMut(BindingBatch) -> Result<BatchControl>,
 ) -> Result<BatchControl> {
+    let projection_override = crate::plan_analysis::active_graph_match_override(plan);
     let mut source = RecursiveBindingBatchSource { context };
-    crate::graph_match::stream_graph_match(
+    crate::graph_match::stream_graph_match_with_override(
         program,
+        projection_override.as_ref(),
         input,
         &mut source,
         context.store,
@@ -68,12 +71,22 @@ impl BindingBatchSource for RecursiveBindingBatchSource<'_> {
 }
 
 pub(super) fn stream_distinct_batches(
+    plan: &PhysicalPlan,
     input: &PhysicalPlan,
     context: BatchReadContext<'_>,
     execution_limit: ExecutionLimit,
     emit: &mut dyn FnMut(BindingBatch) -> Result<BatchControl>,
 ) -> Result<BatchControl> {
     let mut source = RecursiveBindingBatchSource { context };
+    if crate::plan_analysis::active_is_ordered_distinct(plan) {
+        return executor_blocking::stream_ordered_distinct_batches(
+            input,
+            &mut source,
+            context.kernel_context(),
+            execution_limit,
+            emit,
+        );
+    }
     executor_blocking::stream_distinct_batches(
         input,
         &mut source,
@@ -103,6 +116,7 @@ pub(super) fn stream_sort_batches(
 
 #[allow(clippy::too_many_arguments)]
 pub(super) fn stream_top_n_batches(
+    plan: &PhysicalPlan,
     input: &PhysicalPlan,
     items: &[SortItem],
     offset: usize,
@@ -112,6 +126,32 @@ pub(super) fn stream_top_n_batches(
     emit: &mut dyn FnMut(BindingBatch) -> Result<BatchControl>,
 ) -> Result<BatchControl> {
     let mut source = RecursiveBindingBatchSource { context };
+    if let Some(hydration) = crate::plan_analysis::active_deferred_hydration(plan) {
+        let hydration_account = context
+            .kernel_context()
+            .source_account("TopNExec deferred hydration");
+        let mut hydrating_emit = |mut batch: BindingBatch| {
+            crate::plan_analysis::hydrate_deferred_batch(
+                &mut batch,
+                &hydration,
+                context.catalog,
+                context.store,
+                &hydration_account,
+                context.task_context,
+            )?;
+            emit(batch)
+        };
+        return executor_blocking::stream_top_n_batches(
+            input,
+            items,
+            offset,
+            limit,
+            &mut source,
+            context.kernel_context(),
+            execution_limit,
+            &mut hydrating_emit,
+        );
+    }
     executor_blocking::stream_top_n_batches(
         input,
         items,
@@ -124,7 +164,9 @@ pub(super) fn stream_top_n_batches(
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn stream_aggregate_batches(
+    plan: &PhysicalPlan,
     input: &PhysicalPlan,
     group_keys: &[Projection],
     items: &[Aggregation],
@@ -134,6 +176,17 @@ pub(super) fn stream_aggregate_batches(
     emit: &mut dyn FnMut(BindingBatch) -> Result<BatchControl>,
 ) -> Result<BatchControl> {
     let mut source = RecursiveBindingBatchSource { context };
+    if crate::plan_analysis::active_is_ordered_aggregate(plan) {
+        return executor_blocking::stream_ordered_grouped_aggregate_batches(
+            input,
+            group_keys,
+            items,
+            &mut source,
+            context.kernel_context(),
+            execution_limit,
+            emit,
+        );
+    }
     executor_blocking::stream_grouped_aggregate_batches(
         input,
         group_keys,

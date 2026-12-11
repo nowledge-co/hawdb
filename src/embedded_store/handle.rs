@@ -1909,6 +1909,57 @@ impl EmbeddedStoreHandle {
         )
     }
 
+    /// Admits and streams owned rows incrementally as batches are produced
+    /// while strictly enforcing row and payload limits on every emitted row.
+    ///
+    /// Unlike [`Self::read_query_with_params_streaming`], this opts into
+    /// incremental delivery (`StreamDelivery::Incremental`) without pre-callback
+    /// full-result buffering; a late error or limit violation may be returned
+    /// after earlier rows were delivered to `consumer`.
+    pub fn read_query_with_params_streaming_incremental(
+        &self,
+        cypher: &str,
+        parameters: &BTreeMap<String, Value>,
+        options: &EmbeddedReadOptions,
+        consumer: impl FnMut(BTreeMap<String, Value>) -> Result<()>,
+    ) -> Result<QueryStreamReport> {
+        self.read_query_with_params_streaming_incremental_context(
+            cypher,
+            parameters,
+            options,
+            &RuntimeTaskContext::default(),
+            consumer,
+        )
+    }
+
+    /// Context-aware counterpart of
+    /// [`Self::read_query_with_params_streaming_incremental`].
+    pub fn read_query_with_params_streaming_incremental_context(
+        &self,
+        cypher: &str,
+        parameters: &BTreeMap<String, Value>,
+        options: &EmbeddedReadOptions,
+        task_context: &RuntimeTaskContext,
+        consumer: impl FnMut(BTreeMap<String, Value>) -> Result<()>,
+    ) -> Result<QueryStreamReport> {
+        self.with_admitted_graph_read(
+            cypher,
+            parameters,
+            options,
+            task_context,
+            |read, prepared, limits, context, _| {
+                read.query_prepared_with_params_streaming_context(
+                    prepared,
+                    parameters,
+                    limits,
+                    crate::executor::StreamDelivery::Incremental,
+                    context,
+                    consumer,
+                )
+            },
+        )
+    }
+
     pub fn read_query_with_params_streaming_collect(
         &self,
         cypher: &str,

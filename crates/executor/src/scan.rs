@@ -39,8 +39,7 @@ use crate::predicate::{
 };
 use crate::store::{AdjacencyReadMemory, GraphExecutionRead, ScanControl};
 use crate::traversal::{
-    projected_node_with_allocation, visit_bounded_expand_targets,
-    visit_one_hop_relationships_with_context, visit_zero_hop_expand_target, BoundedExpandSpec,
+    projected_node_with_allocation, visit_zero_hop_expand_target, BoundedExpandSpec,
     OneHopRelationshipSpec,
 };
 use crate::{ExecutionLimit, QueryMemoryAccount};
@@ -186,6 +185,8 @@ pub struct AdjacencyExpandFilters<'a> {
 pub(crate) struct ExpandReadContext<'a> {
     pub(crate) rel_type_id: Option<RelTypeId>,
     pub(crate) target_label_ids: Option<&'a [LabelId]>,
+    pub(crate) target_properties: Option<&'a BTreeSet<String>>,
+    pub(crate) rel_properties_projected: Option<&'a BTreeSet<String>>,
     pub(crate) filters: &'a AdjacencyExpandFilters<'a>,
     pub(crate) store: &'a dyn GraphExecutionRead,
     pub(crate) memory: AdjacencyReadMemory<'a>,
@@ -270,6 +271,8 @@ pub fn stream_expand_binding(
         ExpandReadContext {
             rel_type_id,
             target_label_ids,
+            target_properties: None,
+            rel_properties_projected: None,
             filters,
             store,
             memory,
@@ -293,6 +296,8 @@ pub(crate) fn stream_expand_binding_admitted(
     let ExpandReadContext {
         rel_type_id,
         target_label_ids,
+        target_properties,
+        rel_properties_projected,
         filters,
         store,
         memory,
@@ -323,7 +328,7 @@ pub(crate) fn stream_expand_binding_admitted(
             && spec.min_hops == 1
             && spec.max_hops == 1)
     {
-        visit_one_hop_relationships_with_context(
+        crate::traversal::visit_one_hop_relationships_projected(
             store,
             OneHopRelationshipSpec {
                 source: source.id,
@@ -336,6 +341,8 @@ pub(crate) fn stream_expand_binding_admitted(
             memory,
             observer,
             task_context,
+            target_properties,
+            rel_properties_projected,
             &mut |relationship, target| {
                 runtime_checkpoint(task_context)?;
                 if bound_relationship_id.is_some_and(|id| id != relationship.id)
@@ -374,7 +381,7 @@ pub(crate) fn stream_expand_binding_admitted(
                 "typed bounded expand is missing a relationship type".to_string(),
             ));
         };
-        visit_bounded_expand_targets(
+        crate::traversal::visit_bounded_expand_targets_projected(
             store,
             BoundedExpandSpec {
                 source: source.id,
@@ -384,6 +391,7 @@ pub(crate) fn stream_expand_binding_admitted(
                 min_hops: spec.min_hops,
                 max_hops: spec.max_hops,
             },
+            target_properties,
             memory,
             task_context,
             &mut |target, hop| {
@@ -1563,6 +1571,16 @@ pub(crate) fn execute_node_column_lookup_owned(
     context: NodeScanContext<'_>,
     observer: &dyn ExecutionObserver,
 ) -> Result<OwnedLookupBindings> {
+    execute_node_column_lookup_owned_projected(spec, None, input, context, observer)
+}
+
+pub(crate) fn execute_node_column_lookup_owned_projected(
+    spec: NodeColumnLookupSpec<'_>,
+    required_properties: Option<&BTreeSet<String>>,
+    input: Vec<Binding>,
+    context: NodeScanContext<'_>,
+    observer: &dyn ExecutionObserver,
+) -> Result<OwnedLookupBindings> {
     let exact_label = exact_scan_label_id(context.catalog, spec.label).flatten();
     let source_account = context.source_account();
     let context = NodeScanContext {
@@ -1581,6 +1599,7 @@ pub(crate) fn execute_node_column_lookup_owned(
     {
         return execute_batched_node_column_lookup(
             spec,
+            required_properties,
             input,
             context,
             observer,
@@ -1734,8 +1753,8 @@ struct BatchedLookup<'a, 'b> {
 
 /// A matched record and its scan admission, kept until the join completes.
 struct LookupMatch {
-    node: NodeRecord,
-    _allocation: Box<dyn hawdb_storage_contracts::read_view::GraphReadAllocation>,
+    node: std::sync::Arc<NodeRecord>,
+    _allocation: Option<Box<dyn hawdb_storage_contracts::read_view::GraphReadAllocation>>,
     sequence: usize,
 }
 
@@ -1750,6 +1769,7 @@ struct LookupMatch {
 /// Output keeps input order, and the scan order of the matches for each value.
 fn execute_batched_node_column_lookup(
     spec: NodeColumnLookupSpec<'_>,
+    required_properties: Option<&BTreeSet<String>>,
     input: Vec<Binding>,
     context: NodeScanContext<'_>,
     observer: &dyn ExecutionObserver,
@@ -1777,37 +1797,78 @@ fn execute_batched_node_column_lookup(
             property: spec.property.to_owned(),
             values: values.iter().map(|value| (*value).clone()).collect(),
         };
-        let mut admit = |bytes: usize| {
-            crate::store::admit_graph_read(context.memory_account, context.task_context, bytes)
-                .map(Some)
-        };
-        let mut visit = |record: hawdb_storage_contracts::read_view::AdmittedNodeRecord| {
-            runtime_checkpoint(context.task_context)?;
-            let (node, allocation) = record.into_parts();
-            let matched = node_matches_label_pattern(&node, lookup.label_ids)
-                && node
-                    .properties
-                    .get(spec.property)
-                    .is_some_and(|value| values.contains(value));
-            if matched {
-                let sequence = matches.as_slice().len();
-                matches.try_push(LookupMatch {
-                    node,
-                    _allocation: allocation,
-                    sequence,
-                })?;
-            }
-            Ok(ScanControl::Continue)
-        };
-        context.store.visit_nodes_by_access_with_allocation(
-            lookup.label_id,
-            &access,
-            &mut hawdb_storage_contracts::read_view::ControlledGraphReadAllocator::new(
-                &mut admit,
+        if context.store.supports_projected_node_scans()
+            && let Some(props) = required_properties
+        {
+            let mut admit_proj = |bytes: usize| {
+                crate::store::admit_graph_read(context.memory_account, context.task_context, bytes)
+            };
+            let mut allocator = hawdb_storage_contracts::read_view::GraphReadAllocator::new(
+                &mut admit_proj,
                 context.task_context,
-            ),
-            &mut visit,
-        )?;
+            );
+            let mut visit = |projected: ProjectedNodeRecord| {
+                runtime_checkpoint(context.task_context)?;
+                let node = NodeRecord {
+                    id: projected.id,
+                    labels: projected.labels,
+                    properties: projected.properties,
+                };
+                let matched = node_matches_label_pattern(&node, lookup.label_ids)
+                    && node
+                        .properties
+                        .get(spec.property)
+                        .is_some_and(|value| values.contains(value));
+                if matched {
+                    let sequence = matches.as_slice().len();
+                    matches.try_push(LookupMatch {
+                        node: std::sync::Arc::new(node),
+                        _allocation: None,
+                        sequence,
+                    })?;
+                }
+                Ok(ScanControl::Continue)
+            };
+            context.store.visit_projected_nodes_by_access_admitted(
+                lookup.label_id,
+                &access,
+                props,
+                &mut allocator,
+                &mut visit,
+            )?;
+        } else {
+            let mut admit = |bytes: usize| {
+                crate::store::admit_graph_read(context.memory_account, context.task_context, bytes)
+                    .map(Some)
+            };
+            let mut visit = |record: hawdb_storage_contracts::read_view::AdmittedNodeRecord| {
+                runtime_checkpoint(context.task_context)?;
+                let (node, allocation) = record.into_parts();
+                let matched = node_matches_label_pattern(&node, lookup.label_ids)
+                    && node
+                        .properties
+                        .get(spec.property)
+                        .is_some_and(|value| values.contains(value));
+                if matched {
+                    let sequence = matches.as_slice().len();
+                    matches.try_push(LookupMatch {
+                        node: std::sync::Arc::new(node),
+                        _allocation: Some(allocation),
+                        sequence,
+                    })?;
+                }
+                Ok(ScanControl::Continue)
+            };
+            context.store.visit_nodes_by_access_with_allocation(
+                lookup.label_id,
+                &access,
+                &mut hawdb_storage_contracts::read_view::ControlledGraphReadAllocator::new(
+                    &mut admit,
+                    context.task_context,
+                ),
+                &mut visit,
+            )?;
+        }
     }
     let lookup_value_count = values.len();
     drop(values);
@@ -1847,7 +1908,8 @@ fn execute_batched_node_column_lookup(
             {
                 let node = &record.node;
                 let mut next = binding.clone();
-                next.nodes.insert(spec.variable.to_owned(), node.clone());
+                next.nodes
+                    .insert_arc(spec.variable.to_owned(), std::sync::Arc::clone(node));
                 if let Some(predicate) = spec.node_visibility_predicate
                     && !evaluate_predicate_with_context(
                         predicate,

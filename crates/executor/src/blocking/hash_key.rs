@@ -46,6 +46,10 @@ impl<K> HashedKey<K> {
     pub(super) fn with_hash(key: K, hash: u64) -> Self {
         Self { hash, key }
     }
+
+    pub(super) fn hash(&self) -> u64 {
+        self.hash
+    }
 }
 
 struct GroupEntry<K, V> {

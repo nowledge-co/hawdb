@@ -20,7 +20,126 @@ use crate::store::admit_graph_read;
 use hawdb_core::{ResourceBudgetError, ResourceBudgetKind, ResourceBudgetScope};
 use std::cell::Cell;
 
+pub(super) fn try_stream_projected_index_plan(
+    plan: &PhysicalPlan,
+    context: BatchReadContext<'_>,
+    execution_limit: ExecutionLimit,
+    post_filter: Option<crate::scan::BindingPredicate<'_>>,
+    emit: &mut dyn FnMut(BindingBatch) -> Result<BatchControl>,
+) -> Option<Result<BatchControl>> {
+    if !context.store.supports_projected_node_scans()
+        || context.observer.seed_graph_scoring_input().is_some()
+    {
+        return None;
+    }
+    let required_props = crate::plan_analysis::active_node_property_projection(plan)?;
+    let (variable, label, access) = match plan {
+        PhysicalPlan::IndexNodeSeek {
+            variable,
+            label,
+            property,
+            value,
+        } => (
+            variable.as_str(),
+            label.as_str(),
+            hawdb_plan_cypher::NodeProjectionAccess::PropertyValues {
+                property: property.clone(),
+                values: vec![value.clone()],
+            },
+        ),
+        PhysicalPlan::IndexNodeMultiSeek {
+            variable,
+            label,
+            property,
+            values,
+        } => (
+            variable.as_str(),
+            label.as_str(),
+            hawdb_plan_cypher::NodeProjectionAccess::PropertyValues {
+                property: property.clone(),
+                values: values.clone(),
+            },
+        ),
+        PhysicalPlan::IndexNodeUnionSeek {
+            variable,
+            label,
+            branches,
+        } => (
+            variable.as_str(),
+            label.as_str(),
+            hawdb_plan_cypher::NodeProjectionAccess::PropertyUnion {
+                branches: branches.clone(),
+            },
+        ),
+        PhysicalPlan::IndexNodeCompositeSeek {
+            variable,
+            label,
+            predicates,
+        } => (
+            variable.as_str(),
+            label.as_str(),
+            hawdb_plan_cypher::NodeProjectionAccess::CompositeEquality {
+                predicates: predicates.clone(),
+            },
+        ),
+        PhysicalPlan::IndexNodeCompositeRangeSeek {
+            variable,
+            label,
+            seek,
+        } => (
+            variable.as_str(),
+            label.as_str(),
+            hawdb_plan_cypher::NodeProjectionAccess::CompositeRange { seek: seek.clone() },
+        ),
+        PhysicalPlan::IndexNodeRangeSeek {
+            variable,
+            label,
+            property,
+            lower,
+            upper,
+        } => (
+            variable.as_str(),
+            label.as_str(),
+            hawdb_plan_cypher::NodeProjectionAccess::PropertyRange {
+                property: property.clone(),
+                lower: lower.clone(),
+                upper: upper.clone(),
+            },
+        ),
+        PhysicalPlan::IndexNodeTextSeek {
+            variable,
+            label,
+            property,
+            query,
+        } => (
+            variable.as_str(),
+            label.as_str(),
+            hawdb_plan_cypher::NodeProjectionAccess::FullText {
+                property: property.clone(),
+                query: query.clone(),
+            },
+        ),
+        _ => return None,
+    };
+    let required_vec: Vec<String> = required_props.into_iter().collect();
+    Some(stream_node_projection_scan_batches_filtered(
+        NodeProjectionScanSpec {
+            variable,
+            label,
+            access: &access,
+            required_properties: &required_vec,
+            predicate: None,
+            items: &[],
+        },
+        context,
+        execution_limit,
+        post_filter,
+        emit,
+    ))
+}
+
 pub(super) fn stream_node_scan_batches(
+    plan: Option<&PhysicalPlan>,
     variable: &str,
     label: &str,
     filter: Option<(&Predicate, Option<&PropertyFilter>)>,
@@ -28,6 +147,27 @@ pub(super) fn stream_node_scan_batches(
     execution_limit: ExecutionLimit,
     emit: &mut dyn FnMut(BindingBatch) -> Result<BatchControl>,
 ) -> Result<BatchControl> {
+    if context.store.supports_projected_node_scans()
+        && let Some(required_props) =
+            plan.and_then(crate::plan_analysis::active_node_property_projection)
+        && context.observer.seed_graph_scoring_input().is_none()
+    {
+        let required_vec: Vec<String> = required_props.into_iter().collect();
+        return stream_node_projection_scan_batches_filtered(
+            NodeProjectionScanSpec {
+                variable,
+                label,
+                access: &hawdb_plan_cypher::NodeProjectionAccess::LabelScan,
+                required_properties: &required_vec,
+                predicate: filter.map(|(pred, _)| pred),
+                items: &[],
+            },
+            context,
+            execution_limit,
+            None,
+            emit,
+        );
+    }
     let memory_account = context.kernel_context().source_account("NodeScanExec");
     let batch_memory_account = context.memory_ledger.account(
         QueryMemoryClass::PipelineBatch,
@@ -325,10 +465,26 @@ pub(super) fn stream_source_segment_scan_batches(
     } = context;
     runtime_checkpoint(task_context)?;
     if task_context.is_some_and(RuntimeTaskContext::has_work_limit) {
-        return stream_node_scan_batches(variable, "Source", None, context, execution_limit, emit);
+        return stream_node_scan_batches(
+            None,
+            variable,
+            "Source",
+            None,
+            context,
+            execution_limit,
+            emit,
+        );
     }
     let Some(storage_predicate) = source_storage_scan_predicate(predicate, variable) else {
-        return stream_node_scan_batches(variable, "Source", None, context, execution_limit, emit);
+        return stream_node_scan_batches(
+            None,
+            variable,
+            "Source",
+            None,
+            context,
+            execution_limit,
+            emit,
+        );
     };
     let io_depth = NonZeroUsize::new(SOURCE_SEGMENT_SCAN_IO_DEPTH)
         .expect("source segment scan I/O depth is non-zero");
@@ -462,7 +618,15 @@ pub(super) fn stream_source_segment_scan_batches(
         ..
     } = visit?
     else {
-        return stream_node_scan_batches(variable, "Source", None, context, execution_limit, emit);
+        return stream_node_scan_batches(
+            None,
+            variable,
+            "Source",
+            None,
+            context,
+            execution_limit,
+            emit,
+        );
     };
     observer.record_scan_pruning_report(ScanPruningReport {
         target_kind: hawdb_storage_contracts::scan::ScanPruningTargetKind::Node,
@@ -489,6 +653,7 @@ pub(super) fn stream_source_segment_scan_batches(
 
 pub(super) fn execute_node_column_lookup(
     spec: NodeColumnLookupSpec<'_>,
+    required_properties: Option<&std::collections::BTreeSet<String>>,
     input: Vec<Binding>,
     context: BatchReadContext<'_>,
     execution_limit: ExecutionLimit,
@@ -502,8 +667,9 @@ pub(super) fn execute_node_column_lookup(
         "NodeColumnLookupExec output",
         context.memory.batch_payload_bytes,
     );
-    crate::scan::execute_node_column_lookup_owned(
+    crate::scan::execute_node_column_lookup_owned_projected(
         spec,
+        required_properties,
         input,
         NodeScanContext {
             catalog: context.catalog,
@@ -605,6 +771,11 @@ pub(super) fn stream_adjacency_exists_batches(
     let adjacency_account = context
         .kernel_context()
         .source_account("AdjacencyExistsExec adjacency");
+    let output_account = context.memory_ledger.account(
+        QueryMemoryClass::PipelineBatch,
+        "AdjacencyExistsExec output batch",
+        context.memory.batch_payload_bytes,
+    );
     let emitted = Cell::new(0usize);
     execute_binding_batches(input, context, ExecutionLimit::unlimited(), &mut |batch| {
         let remaining = execution_limit
@@ -614,11 +785,10 @@ pub(super) fn stream_adjacency_exists_batches(
         if remaining == 0 {
             return Ok(BatchControl::Stop);
         }
-        let mut filtered = TransformBatchBuilder::new(
-            "AdjacencyExistsExec",
+        let mut filtered = TransformBatchBuilder::with_account(
             context.memory.batch_rows.get(),
             context.memory.batch_payload_bytes,
-            context.memory_ledger,
+            &output_account,
         )?;
         let mut emit_filtered = |output: BindingBatch| {
             emitted.set(emitted.get().saturating_add(output.len()));
@@ -748,6 +918,8 @@ pub(super) fn stream_adjacency_expand_batches(
         "AdjacencyExpandExec output",
         memory.batch_payload_bytes,
     );
+    let target_properties = crate::plan_analysis::active_node_property_projection(plan);
+    let rel_properties_projected = crate::plan_analysis::active_rel_property_projection(plan);
     let mut output_lease = output_account.reserve(0)?;
     let mut output = Vec::new();
     let mut output_bytes = 0usize;
@@ -806,6 +978,8 @@ pub(super) fn stream_adjacency_expand_batches(
                     crate::scan::ExpandReadContext {
                         rel_type_id,
                         target_label_ids: target_label_ids.as_deref(),
+                        target_properties: target_properties.as_ref(),
+                        rel_properties_projected: rel_properties_projected.as_ref(),
                         filters: &filters,
                         store,
                         memory: crate::store::AdjacencyReadMemory {
@@ -888,6 +1062,7 @@ pub(super) fn stream_relationship_seeded_node_scan_batches(
     }) = seeds
     else {
         return stream_node_scan_batches(
+            None,
             spec.variable,
             spec.label,
             None,

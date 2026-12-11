@@ -169,6 +169,30 @@ impl<T: Clone> GraphSlots<T> {
         }
         slots
     }
+    /// Retain only slots whose variable names are in `keep`, preserving `Arc`
+    /// sharing for surviving records and releasing the slot array when empty.
+    pub(crate) fn retain_keys(&mut self, keep: &std::collections::BTreeSet<String>) {
+        if keep.is_empty() {
+            self.clear();
+            return;
+        }
+        let Some(current) = self.slots.as_ref() else {
+            return;
+        };
+        if current.iter().all(|(name, _)| keep.contains(name.as_str())) {
+            return;
+        }
+        let retained: Vec<Slot<T>> = current
+            .iter()
+            .filter(|(name, _)| keep.contains(name.as_str()))
+            .map(|(name, value)| (Arc::clone(name), Arc::clone(value)))
+            .collect();
+        self.slots = if retained.is_empty() {
+            None
+        } else {
+            Some(Arc::new(retained))
+        };
+    }
 }
 
 pub struct GraphSlotIter<'a, T>(std::slice::Iter<'a, Slot<T>>);

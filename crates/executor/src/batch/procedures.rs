@@ -58,7 +58,7 @@ impl ShortestPathSpec<'_> {
             .as_ref()
             .map(property_filter_from_predicate)
             .transpose()?;
-        let bindings = execute_shortest_path(
+        crate::traversal::stream_shortest_path_batches(
             context.catalog,
             context.store,
             ShortestPathExecInput {
@@ -82,8 +82,8 @@ impl ShortestPathSpec<'_> {
                 task_context: context.task_context,
                 observer: context.observer,
             },
-        )?;
-        bindings.emit_batches(context.memory.batch_rows.get(), emit)
+            emit,
+        )
     }
 }
 
@@ -115,7 +115,7 @@ impl ThreadRepairStatsSpec<'_> {
             memory_rel_type,
             memory_label,
         } = self;
-        let bindings = thread_repair_stats_rows(
+        crate::traversal::stream_thread_repair_stats_batches(
             context.catalog,
             context.store,
             label,
@@ -126,11 +126,11 @@ impl ThreadRepairStatsSpec<'_> {
             message_label,
             memory_rel_type,
             memory_label,
-            context.memory.blocking_operator_bytes,
+            context.memory,
             context.memory_ledger,
             context.observer,
             context.task_context,
-        )?;
-        bindings.emit_batches(context.memory.batch_rows.get(), emit)
+            emit,
+        )
     }
 }

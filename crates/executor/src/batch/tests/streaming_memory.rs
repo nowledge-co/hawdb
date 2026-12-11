@@ -1,0 +1,1064 @@
+// Copyright 2026 Nowledge
+// SPDX-License-Identifier: Apache-2.0
+
+//! Targeted unit regression tests for Phase 1 graph query streaming and memory
+//! optimizations (#2341).
+
+use super::*;
+use crate::kernel::SpillBudgetTracker;
+use crate::scoring::{HostScorer, HostScorerBatch, HostScorerDescriptor, HostScorerProvider};
+use crate::store::GraphExecutionRead;
+use hawdb_core::graph_rag::ScoringSpec;
+use hawdb_core::{RelationshipDirection, Value};
+use hawdb_plan_cypher::{
+    AggregateFunction, AggregateTarget, Aggregation, GraphGroupKeys, HostScoringPlan, Projection,
+    ProjectionExpression, ShortestPathProjection, ShortestPathProjectionExpression, SortDirection,
+    SortItem, SortKey,
+};
+use hawdb_storage_contracts::{RelId, RelRecord};
+use std::num::{NonZeroU64, NonZeroUsize};
+
+fn nz(value: usize) -> NonZeroUsize {
+    NonZeroUsize::new(value).unwrap()
+}
+
+struct TestRun<'a> {
+    catalog: &'a Catalog,
+    store: &'a dyn GraphExecutionRead,
+    memory: &'a ExecutionMemoryConfig,
+    ledger: &'a QueryMemoryLedger,
+    observer: &'a QueryExecutionObserver,
+    host_scorer: Option<&'a dyn HostScorerProvider>,
+    execution_limit: ExecutionLimit,
+}
+
+fn run_plan_with_observer(
+    plan: &PhysicalPlan,
+    run: TestRun<'_>,
+    emit: &mut dyn FnMut(BindingBatch) -> Result<BatchControl>,
+) -> Result<BatchControl> {
+    let parameters = BTreeMap::new();
+    let mut external = NoExternalReadOperator;
+    let external = BatchExternalReadAdapter::new(&mut external);
+    execute_binding_batches(
+        plan,
+        BatchReadContext {
+            catalog: run.catalog,
+            store: run.store,
+            memory: run.memory,
+            memory_ledger: run.ledger,
+            parameters: &parameters,
+            external: &external,
+            observer: run.observer,
+            host_scorer: run.host_scorer,
+            task_context: None,
+        },
+        run.execution_limit,
+        emit,
+    )
+}
+
+#[test]
+fn project_prunes_dead_graph_slots_before_blocking_operators() {
+    let mut catalog = Catalog::default();
+    let label = catalog.get_or_create_label("Item");
+    let count = 64usize;
+    let wide_body = "x".repeat(4096);
+    let store = store::ReadFixture {
+        nodes: (0..count)
+            .map(|id| NodeRecord {
+                id: NodeId(id as u64),
+                labels: [label].into_iter().collect(),
+                properties: BTreeMap::from([
+                    ("id".into(), Value::Int(id as i64)),
+                    ("bucket".into(), Value::Int((id % 16) as i64)),
+                    ("body".into(), Value::String(wide_body.clone())),
+                ]),
+            })
+            .collect(),
+        ..Default::default()
+    };
+    let project_id = PhysicalPlan::ProjectExec {
+        items: vec![Projection {
+            name: "bucket".into(),
+            expression: ProjectionExpression::Property {
+                variable: "n".into(),
+                property: "bucket".into(),
+            },
+        }],
+        input: Box::new(PhysicalPlan::SeqNodeScan {
+            variable: "n".into(),
+            label: "Item".into(),
+        }),
+    };
+    // 64 * 4 KiB = 256 KiB of wide node bodies; with dead-slot pruning, the
+    // blocking operators see only the 16 distinct / sorted integer values and
+    // stay well below 32 KiB without spilling.
+    let memory = ExecutionMemoryConfig {
+        query_memory_bytes: nz(4 * 1024 * 1024),
+        blocking_operator_bytes: nz(32 * 1024),
+        batch_payload_bytes: nz(128 * 1024),
+        batch_rows: nz(16),
+        ..Default::default()
+    };
+
+    // ProjectExec -> DistinctExec
+    let distinct_plan = PhysicalPlan::DistinctExec {
+        input: Box::new(project_id.clone()),
+    };
+    let ledger = QueryMemoryLedger::new(memory.query_memory_bytes);
+    let observer = QueryExecutionObserver::new(&distinct_plan);
+    let mut rows = Vec::new();
+    run_plan_with_observer(
+        &distinct_plan,
+        TestRun {
+            catalog: &catalog,
+            store: &store,
+            memory: &memory,
+            ledger: &ledger,
+            observer: &observer,
+            host_scorer: None,
+            execution_limit: ExecutionLimit::unlimited(),
+        },
+        &mut |batch| {
+            for row in batch {
+                assert!(row.nodes.is_empty());
+                assert!(row.relationships.is_empty());
+                rows.push(row.values["bucket"].clone());
+            }
+            Ok(BatchControl::Continue)
+        },
+    )
+    .unwrap();
+    assert_eq!(rows.len(), 16);
+    assert_eq!(ledger.snapshot().used_bytes, 0);
+    let reports = observer.into_reports();
+    let distinct_report = reports
+        .blocking_memory
+        .into_iter()
+        .find(|r| r.operator == "DistinctExec")
+        .unwrap();
+    assert_eq!(distinct_report.spill_run_count, 0);
+    assert!(distinct_report.peak_tracked_bytes < 16 * 1024);
+
+    // ProjectExec -> TopNExec
+    let topn_plan = PhysicalPlan::TopNExec {
+        items: vec![SortItem {
+            key: SortKey::Column("bucket".into()),
+            direction: SortDirection::Desc,
+        }],
+        offset: 0,
+        limit: 4,
+        input: Box::new(project_id),
+    };
+    let ledger = QueryMemoryLedger::new(memory.query_memory_bytes);
+    let observer = QueryExecutionObserver::new(&topn_plan);
+    let mut topn_rows = Vec::new();
+    run_plan_with_observer(
+        &topn_plan,
+        TestRun {
+            catalog: &catalog,
+            store: &store,
+            memory: &memory,
+            ledger: &ledger,
+            observer: &observer,
+            host_scorer: None,
+            execution_limit: ExecutionLimit::unlimited(),
+        },
+        &mut |batch| {
+            for row in batch {
+                assert!(row.nodes.is_empty());
+                topn_rows.push(row.values["bucket"].clone());
+            }
+            Ok(BatchControl::Continue)
+        },
+    )
+    .unwrap();
+    assert_eq!(topn_rows, vec![Value::Int(15); 4]);
+    assert_eq!(ledger.snapshot().used_bytes, 0);
+    let topn_report = observer
+        .into_reports()
+        .blocking_memory
+        .into_iter()
+        .find(|r| r.operator == "TopNExec")
+        .unwrap();
+    assert!(topn_report.peak_tracked_bytes < 8 * 1024);
+}
+
+#[test]
+fn variable_length_expand_reads_id_only_adjacency_entries() {
+    let mut catalog = Catalog::default();
+    let label = catalog.get_or_create_label("Node");
+    let rel = catalog.get_or_create_rel_type("LINK");
+    let wide_edge_payload = "e".repeat(4096);
+    // 0 -> 1 -> 2 -> 0 (cycle tests edge-isomorphism) + 2 -> 3
+    let store = store::ReadFixture {
+        nodes: (0..4)
+            .map(|id| NodeRecord {
+                id: NodeId(id),
+                labels: [label].into_iter().collect(),
+                properties: BTreeMap::from([("id".into(), Value::Int(id as i64))]),
+            })
+            .collect(),
+        relationships: vec![
+            RelRecord {
+                id: RelId(10),
+                source: NodeId(0),
+                target: NodeId(1),
+                rel_type: rel,
+                properties: BTreeMap::from([(
+                    "blob".into(),
+                    Value::String(wide_edge_payload.clone()),
+                )]),
+            },
+            RelRecord {
+                id: RelId(11),
+                source: NodeId(1),
+                target: NodeId(2),
+                rel_type: rel,
+                properties: BTreeMap::from([(
+                    "blob".into(),
+                    Value::String(wide_edge_payload.clone()),
+                )]),
+            },
+            RelRecord {
+                id: RelId(12),
+                source: NodeId(2),
+                target: NodeId(0),
+                rel_type: rel,
+                properties: BTreeMap::from([(
+                    "blob".into(),
+                    Value::String(wide_edge_payload.clone()),
+                )]),
+            },
+            RelRecord {
+                id: RelId(13),
+                source: NodeId(2),
+                target: NodeId(3),
+                rel_type: rel,
+                properties: BTreeMap::from([("blob".into(), Value::String(wide_edge_payload))]),
+            },
+        ],
+        ..Default::default()
+    };
+    let plan = PhysicalPlan::AdjacencyExpandExec {
+        source_variable: "a".into(),
+        source_label: "Node".into(),
+        rel_variable: None,
+        rel_type: "LINK".into(),
+        rel_properties: BTreeMap::new(),
+        target_variable: "b".into(),
+        target_label: "Node".into(),
+        direction: RelationshipDirection::Outgoing,
+        min_hops: 1,
+        max_hops: 3,
+        optional: false,
+        graph_budget: None,
+        input: Box::new(PhysicalPlan::FilterExec {
+            predicate: Predicate::PropertyEq {
+                variable: "a".into(),
+                property: "id".into(),
+                value: Value::Int(0),
+            },
+            input: Box::new(PhysicalPlan::SeqNodeScan {
+                variable: "a".into(),
+                label: "Node".into(),
+            }),
+        }),
+    };
+    let memory = ExecutionMemoryConfig::default();
+    let ledger = QueryMemoryLedger::new(memory.query_memory_bytes);
+    let observer = QueryExecutionObserver::new(&plan);
+    let mut targets = Vec::new();
+    run_plan_with_observer(
+        &plan,
+        TestRun {
+            catalog: &catalog,
+            store: &store,
+            memory: &memory,
+            ledger: &ledger,
+            observer: &observer,
+            host_scorer: None,
+            execution_limit: ExecutionLimit::unlimited(),
+        },
+        &mut |batch| {
+            for row in batch {
+                targets.push(row.nodes["b"].id.0);
+            }
+            Ok(BatchControl::Continue)
+        },
+    )
+    .unwrap();
+    targets.sort_unstable();
+    // From 0 in 1..=3 hops without repeating edges:
+    // 1 hop: 1; 2 hops: 2; 3 hops: 0 (via 0->1->2->0), 3 (via 0->1->2->3)
+    assert_eq!(targets, vec![0, 1, 2, 3]);
+    assert!(store.adjacency_entry_reads.get() > 0);
+    assert_eq!(store.relationship_copies.get(), 0);
+    assert_eq!(ledger.snapshot().used_bytes, 0);
+}
+
+#[test]
+fn streaming_operators_reuse_ledger_accounts_across_many_batches() {
+    let mut catalog = Catalog::default();
+    let label = catalog.get_or_create_label("Doc");
+    let rel = catalog.get_or_create_rel_type("CITES");
+    let make_store = |count: usize| store::ReadFixture {
+        nodes: (0..count)
+            .map(|id| NodeRecord {
+                id: NodeId(id as u64),
+                labels: [label].into_iter().collect(),
+                properties: BTreeMap::from([
+                    ("id".into(), Value::Int(id as i64)),
+                    ("score".into(), Value::Float(id as f64)),
+                ]),
+            })
+            .collect(),
+        relationships: (0..count)
+            .map(|id| RelRecord {
+                id: RelId(id as u64),
+                source: NodeId(id as u64),
+                target: NodeId(((id + 1) % count) as u64),
+                rel_type: rel,
+                properties: BTreeMap::new(),
+            })
+            .collect(),
+        ..Default::default()
+    };
+
+    let build_plan = |with_rerank: bool| {
+        let projected = PhysicalPlan::ProjectExec {
+            items: vec![
+                Projection {
+                    name: "id".into(),
+                    expression: ProjectionExpression::Property {
+                        variable: "a".into(),
+                        property: "id".into(),
+                    },
+                },
+                Projection {
+                    name: "score".into(),
+                    expression: ProjectionExpression::Property {
+                        variable: "a".into(),
+                        property: "score".into(),
+                    },
+                },
+            ],
+            input: Box::new(PhysicalPlan::AdjacencyExistsExec {
+                source_variable: "a".into(),
+                rel_type: "CITES".into(),
+                direction: RelationshipDirection::Outgoing,
+                target_variable: "b".into(),
+                input: Box::new(PhysicalPlan::AdjacencyExpandExec {
+                    source_variable: "a".into(),
+                    source_label: "Doc".into(),
+                    rel_variable: None,
+                    rel_type: "CITES".into(),
+                    rel_properties: BTreeMap::new(),
+                    target_variable: "b".into(),
+                    target_label: "Doc".into(),
+                    direction: RelationshipDirection::Outgoing,
+                    min_hops: 1,
+                    max_hops: 1,
+                    optional: false,
+                    graph_budget: None,
+                    input: Box::new(PhysicalPlan::SeqNodeScan {
+                        variable: "a".into(),
+                        label: "Doc".into(),
+                    }),
+                }),
+            }),
+        };
+        let limited = PhysicalPlan::LimitExec {
+            offset: 0,
+            limit: Some(200),
+            input: Box::new(projected),
+        };
+        if with_rerank {
+            PhysicalPlan::ScoringRerankExec {
+                score_column: "score".into(),
+                spec: ScoringSpec::weighted_scores(1.0, 0.0),
+                limit: 10,
+                input: Box::new(limited),
+            }
+        } else {
+            limited
+        }
+    };
+
+    let memory = ExecutionMemoryConfig {
+        batch_rows: nz(2),
+        ..Default::default()
+    };
+    for with_rerank in [false, true] {
+        let plan = build_plan(with_rerank);
+        let small_ledger = QueryMemoryLedger::new(memory.query_memory_bytes);
+        let large_ledger = QueryMemoryLedger::new(memory.query_memory_bytes);
+        run_plan_with_observer(
+            &plan,
+            TestRun {
+                catalog: &catalog,
+                store: &make_store(8), // 4 batches
+                memory: &memory,
+                ledger: &small_ledger,
+                observer: &QueryExecutionObserver::new(&plan),
+                host_scorer: None,
+                execution_limit: ExecutionLimit::unlimited(),
+            },
+            &mut |_| Ok(BatchControl::Continue),
+        )
+        .unwrap();
+        run_plan_with_observer(
+            &plan,
+            TestRun {
+                catalog: &catalog,
+                store: &make_store(128), // 64 batches
+                memory: &memory,
+                ledger: &large_ledger,
+                observer: &QueryExecutionObserver::new(&plan),
+                host_scorer: None,
+                execution_limit: ExecutionLimit::unlimited(),
+            },
+            &mut |_| Ok(BatchControl::Continue),
+        )
+        .unwrap();
+        assert_eq!(small_ledger.snapshot().used_bytes, 0);
+        assert_eq!(large_ledger.snapshot().used_bytes, 0);
+        // Account count must be O(operators), independent of batch count (4 vs 64).
+        assert_eq!(
+            small_ledger.snapshot().account_count,
+            large_ledger.snapshot().account_count,
+            "with_rerank={with_rerank}"
+        );
+    }
+}
+
+#[test]
+fn aggregate_count_sum_avg_distinct_deduplicates_incrementally_under_tight_budget() {
+    let mut catalog = Catalog::default();
+    let label = catalog.get_or_create_label("Event");
+    // 500 rows across 4 groups, each group repeating only 5 distinct values (10..=50 step 10).
+    let store = store::ReadFixture {
+        nodes: (0..500)
+            .map(|id| NodeRecord {
+                id: NodeId(id as u64),
+                labels: [label].into_iter().collect(),
+                properties: BTreeMap::from([
+                    ("grp".into(), Value::Int((id % 4) as i64)),
+                    ("val".into(), Value::Int(((id % 5) as i64 + 1) * 10)),
+                    (
+                        "tag".into(),
+                        Value::String(format!("tag-{}", id % 5).repeat(32)),
+                    ),
+                ]),
+            })
+            .collect(),
+        ..Default::default()
+    };
+    let plan = PhysicalPlan::AggregateExec {
+        group_keys: vec![Projection {
+            name: "grp".into(),
+            expression: ProjectionExpression::Property {
+                variable: "e".into(),
+                property: "grp".into(),
+            },
+        }],
+        items: vec![
+            Aggregation {
+                name: "cnt_distinct".into(),
+                function: AggregateFunction::Count,
+                distinct: true,
+                target: AggregateTarget::Property {
+                    variable: "e".into(),
+                    property: "tag".into(),
+                },
+            },
+            Aggregation {
+                name: "sum_distinct".into(),
+                function: AggregateFunction::Sum,
+                distinct: true,
+                target: AggregateTarget::Property {
+                    variable: "e".into(),
+                    property: "val".into(),
+                },
+            },
+            Aggregation {
+                name: "avg_distinct".into(),
+                function: AggregateFunction::Avg,
+                distinct: true,
+                target: AggregateTarget::Property {
+                    variable: "e".into(),
+                    property: "val".into(),
+                },
+            },
+        ],
+        graph_keys: GraphGroupKeys::Values,
+        input: Box::new(PhysicalPlan::SeqNodeScan {
+            variable: "e".into(),
+            label: "Event".into(),
+        }),
+    };
+    // Without incremental distinct dedup, 500 rows * ~160B tag = ~80 KiB exceeds
+    // this 32 KiB blocking budget and forces spill. With dedup, only 4 * 5 = 20
+    // distinct rows are retained and spill_run_count stays 0.
+    let memory = ExecutionMemoryConfig {
+        query_memory_bytes: nz(4 * 1024 * 1024),
+        blocking_operator_bytes: nz(32 * 1024),
+        batch_rows: nz(32),
+        ..Default::default()
+    };
+    let ledger = QueryMemoryLedger::new(memory.query_memory_bytes);
+    let observer = QueryExecutionObserver::new(&plan);
+    let mut results = BTreeMap::new();
+    run_plan_with_observer(
+        &plan,
+        TestRun {
+            catalog: &catalog,
+            store: &store,
+            memory: &memory,
+            ledger: &ledger,
+            observer: &observer,
+            host_scorer: None,
+            execution_limit: ExecutionLimit::unlimited(),
+        },
+        &mut |batch| {
+            for row in batch {
+                let Value::Int(grp) = row.values["grp"] else {
+                    panic!("expected int grp");
+                };
+                results.insert(
+                    grp,
+                    (
+                        row.values["cnt_distinct"].clone(),
+                        row.values["sum_distinct"].clone(),
+                        row.values["avg_distinct"].clone(),
+                    ),
+                );
+            }
+            Ok(BatchControl::Continue)
+        },
+    )
+    .unwrap();
+    assert_eq!(results.len(), 4);
+    for grp in 0..4 {
+        assert_eq!(
+            results[&grp],
+            (Value::Int(5), Value::Int(150), Value::Float(30.0))
+        );
+    }
+    let agg_report = observer
+        .into_reports()
+        .blocking_memory
+        .into_iter()
+        .find(|r| r.operator == "AggregateExec")
+        .unwrap();
+    assert_eq!(agg_report.spill_run_count, 0);
+    assert_eq!(ledger.snapshot().used_bytes, 0);
+}
+
+#[test]
+fn shortest_path_streams_lazily_and_stops_at_limit() {
+    let mut catalog = Catalog::default();
+    let label = catalog.get_or_create_label("Node");
+    let rel = catalog.get_or_create_rel_type("HOP");
+    // 4-layer diamond with width 4 per layer -> 4^3 = 64 distinct shortest paths
+    // of length 4 from node 0 to node 13.
+    let mut nodes = Vec::new();
+    let mut relationships = Vec::new();
+    let mut next_rel = 0u64;
+    for id in 0..=13u64 {
+        nodes.push(NodeRecord {
+            id: NodeId(id),
+            labels: [label].into_iter().collect(),
+            properties: BTreeMap::from([("id".into(), Value::Int(id as i64))]),
+        });
+    }
+    for l1 in 1..=4u64 {
+        relationships.push(RelRecord {
+            id: RelId(next_rel),
+            source: NodeId(0),
+            target: NodeId(l1),
+            rel_type: rel,
+            properties: BTreeMap::new(),
+        });
+        next_rel += 1;
+        for l2 in 5..=8u64 {
+            relationships.push(RelRecord {
+                id: RelId(next_rel),
+                source: NodeId(l1),
+                target: NodeId(l2),
+                rel_type: rel,
+                properties: BTreeMap::new(),
+            });
+            next_rel += 1;
+        }
+    }
+    for l2 in 5..=8u64 {
+        for l3 in 9..=12u64 {
+            relationships.push(RelRecord {
+                id: RelId(next_rel),
+                source: NodeId(l2),
+                target: NodeId(l3),
+                rel_type: rel,
+                properties: BTreeMap::new(),
+            });
+            next_rel += 1;
+        }
+    }
+    for l3 in 9..=12u64 {
+        relationships.push(RelRecord {
+            id: RelId(next_rel),
+            source: NodeId(l3),
+            target: NodeId(13),
+            rel_type: rel,
+            properties: BTreeMap::new(),
+        });
+        next_rel += 1;
+    }
+    let store = store::ReadFixture {
+        nodes,
+        relationships,
+        ..Default::default()
+    };
+    let plan = PhysicalPlan::ShortestPathExec {
+        source_variable: "s".into(),
+        source_label: "Node".into(),
+        source_id: Value::Int(0),
+        source_visibility_predicate: None,
+        rel_type: "HOP".into(),
+        direction: RelationshipDirection::Outgoing,
+        target_variable: "t".into(),
+        target_label: "Node".into(),
+        target_id: Value::Int(13),
+        target_visibility_predicate: None,
+        min_hops: 1,
+        max_hops: 6,
+        returns: vec![ShortestPathProjection {
+            name: "len".into(),
+            expression: ShortestPathProjectionExpression::Length,
+        }],
+    };
+    let memory = ExecutionMemoryConfig {
+        batch_rows: nz(1),
+        ..Default::default()
+    };
+    let ledger = QueryMemoryLedger::new(memory.query_memory_bytes);
+    let observer = QueryExecutionObserver::new(&plan);
+    let mut emitted = 0usize;
+    let control = run_plan_with_observer(
+        &plan,
+        TestRun {
+            catalog: &catalog,
+            store: &store,
+            memory: &memory,
+            ledger: &ledger,
+            observer: &observer,
+            host_scorer: None,
+            execution_limit: ExecutionLimit {
+                output_rows: Some(2),
+            },
+        },
+        &mut |batch| {
+            for row in batch {
+                assert_eq!(row.values["len"], Value::Int(4));
+                emitted += 1;
+            }
+            Ok(BatchControl::Continue)
+        },
+    )
+    .unwrap();
+    assert_eq!(control, BatchControl::Continue);
+    assert_eq!(emitted, 2);
+    assert_eq!(store.relationship_copies.get(), 0);
+    assert_eq!(ledger.snapshot().used_bytes, 0);
+}
+
+struct DummyHostScorer;
+
+impl HostScorer for DummyHostScorer {
+    fn descriptor(&self) -> HostScorerDescriptor<'_> {
+        HostScorerDescriptor::new("dummy", "v1", NonZeroU64::MIN).unwrap()
+    }
+
+    fn score_batch(&mut self, _request: HostScorerBatch<'_>, scores: &mut [f64]) -> Result<()> {
+        for (i, slot) in scores.iter_mut().enumerate() {
+            *slot = (i + 1) as f64;
+        }
+        Ok(())
+    }
+}
+
+struct DummyHostScorerProvider;
+
+impl HostScorerProvider for DummyHostScorerProvider {
+    fn with_scorer(
+        &self,
+        run: &mut dyn FnMut(&mut dyn HostScorer) -> Result<BatchControl>,
+    ) -> Result<BatchControl> {
+        let mut scorer = DummyHostScorer;
+        run(&mut scorer)
+    }
+}
+
+#[test]
+fn host_scoring_reserves_cohort_incrementally_with_large_max_candidate_rows() {
+    let mut catalog = Catalog::default();
+    let label = catalog.get_or_create_label("Item");
+    let store = store::ReadFixture {
+        nodes: (0..4)
+            .map(|id| NodeRecord {
+                id: NodeId(id),
+                labels: [label].into_iter().collect(),
+                properties: BTreeMap::from([
+                    ("id".into(), Value::Int(id as i64)),
+                    ("score".into(), Value::Float(id as f64)),
+                ]),
+            })
+            .collect(),
+        ..Default::default()
+    };
+    // max_candidate_rows = 100_000 would have pre-reserved > 7 MiB upfront and
+    // failed immediately under a 64 KiB blocking budget; incremental growth
+    // succeeds cleanly for a 4-row cohort.
+    let plan = PhysicalPlan::HostScoringExec {
+        scoring: HostScoringPlan::new("dummy", "v1", NonZeroU64::MIN, "score", nz(100_000), 2)
+            .unwrap(),
+        reference_time_millis: 1_000,
+        input: Box::new(PhysicalPlan::ProjectExec {
+            items: vec![
+                Projection {
+                    name: "id".into(),
+                    expression: ProjectionExpression::Property {
+                        variable: "n".into(),
+                        property: "id".into(),
+                    },
+                },
+                Projection {
+                    name: "score".into(),
+                    expression: ProjectionExpression::Property {
+                        variable: "n".into(),
+                        property: "score".into(),
+                    },
+                },
+            ],
+            input: Box::new(PhysicalPlan::SeqNodeScan {
+                variable: "n".into(),
+                label: "Item".into(),
+            }),
+        }),
+    };
+    let memory = ExecutionMemoryConfig {
+        query_memory_bytes: nz(256 * 1024),
+        blocking_operator_bytes: nz(64 * 1024),
+        batch_payload_bytes: nz(32 * 1024),
+        batch_rows: nz(2),
+        ..Default::default()
+    };
+    let ledger = QueryMemoryLedger::new(memory.query_memory_bytes);
+    let observer = QueryExecutionObserver::new(&plan);
+    let scorer = DummyHostScorerProvider;
+    let mut rows = Vec::new();
+    run_plan_with_observer(
+        &plan,
+        TestRun {
+            catalog: &catalog,
+            store: &store,
+            memory: &memory,
+            ledger: &ledger,
+            observer: &observer,
+            host_scorer: Some(&scorer),
+            execution_limit: ExecutionLimit::unlimited(),
+        },
+        &mut |batch| {
+            rows.extend(batch);
+            Ok(BatchControl::Continue)
+        },
+    )
+    .unwrap();
+    assert_eq!(rows.len(), 2);
+    assert_eq!(ledger.snapshot().used_bytes, 0);
+}
+
+#[test]
+fn spill_key_dictionary_round_trips_remaps_and_shrinks_spilled_bytes() {
+    let dir = std::env::temp_dir().join(format!(
+        "hawdb-spill-dict-test-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let memory = ExecutionMemoryConfig {
+        spill_directory: dir.clone(),
+        min_spill_free_bytes: NonZeroU64::MIN,
+        ..Default::default()
+    };
+    let budget = SpillBudgetTracker::new("SpillDictTest", &memory);
+
+    // Run 1 interns keys in order A, B, C.
+    let (run1, mut w1) = budget.create_run("dict-1").unwrap();
+    let mut raw_bytes_total = 0usize;
+    let mut dict_bytes_total = 0u64;
+    let mut expected_rows = Vec::new();
+    for i in 0..64i64 {
+        let b = Binding::values(BTreeMap::from([
+            ("very_long_column_alpha_name".into(), Value::Int(i)),
+            (
+                "very_long_column_beta_name".into(),
+                Value::String(format!("v{i}")),
+            ),
+            (
+                "very_long_column_gamma_name".into(),
+                Value::Bool(i % 2 == 0),
+            ),
+        ]));
+        raw_bytes_total += crate::spill::binding_record_encoded_len(&b).unwrap() + 8;
+        dict_bytes_total += w1.write(i as u64, &b, &budget).unwrap();
+        expected_rows.push((i as u64, b));
+    }
+    w1.finish().unwrap();
+    // Dictionary encoding shrinks repeated long column names substantially.
+    assert!(
+        (dict_bytes_total as usize) < raw_bytes_total / 2,
+        "dict={dict_bytes_total} raw={raw_bytes_total}"
+    );
+
+    // Run 2 interns keys in a DIFFERENT order (starts with extra key first) to
+    // exercise cross-dictionary remapping in `write_binding_record`.
+    let (run2, mut w2) = budget.create_run("dict-2").unwrap();
+    let extra = Binding::values(BTreeMap::from([
+        ("aaa_different_first_key".into(), Value::Int(999)),
+        ("very_long_column_alpha_name".into(), Value::Int(100)),
+    ]));
+    w2.write(100, &extra, &budget).unwrap();
+    w2.finish().unwrap();
+
+    // Merge both runs into run3 via `write_binding_record` (first prefix-adopt,
+    // second cross-dict remap) and verify exact sort_keys + decode round-trip.
+    let (run3, mut w3) = budget.create_run("dict-merged").unwrap();
+    let mut r1 = run1.reader().unwrap();
+    while let Some(rec) = r1.read_binding_record(usize::MAX, &budget).unwrap() {
+        w3.write_binding_record(&rec, &budget).unwrap();
+    }
+    let mut r2 = run2.reader().unwrap();
+    while let Some(rec) = r2.read_binding_record(usize::MAX, &budget).unwrap() {
+        w3.write_binding_record(&rec, &budget).unwrap();
+    }
+    w3.finish().unwrap();
+
+    let mut r3 = run3.reader().unwrap();
+    let ledger = QueryMemoryLedger::new(memory.query_memory_bytes);
+    let mut tracker = crate::kernel::OperatorMemoryTracker::with_blocking_account(
+        memory.blocking_operator_bytes,
+        ledger.account(
+            QueryMemoryClass::BlockingState,
+            "sort_keys",
+            memory.blocking_operator_bytes,
+        ),
+    );
+    let sort_items = vec![SortItem {
+        key: SortKey::Column("very_long_column_alpha_name".into()),
+        direction: SortDirection::Asc,
+    }];
+    let mut decoded = Vec::new();
+    while let Some(rec) = r3.read_binding_record(usize::MAX, &budget).unwrap() {
+        let keys = rec.sort_keys(&sort_items, &mut tracker, None).unwrap();
+        let (ord, binding) = rec
+            .try_map(
+                "SpillDictTest",
+                usize::MAX,
+                &mut tracker,
+                |ord, b| Ok((ord, b)),
+                |_| 0,
+            )
+            .unwrap();
+        assert_eq!(keys[0].0, binding.values["very_long_column_alpha_name"]);
+        tracker.reset();
+        decoded.push((ord, binding));
+    }
+    expected_rows.push((100, extra));
+    assert_eq!(decoded, expected_rows);
+    drop((r1, r2, r3, run1, run2, run3));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn ordered_distinct_and_aggregate_stream_in_constant_memory_without_spill() {
+    let mut catalog = Catalog::default();
+    let label = catalog.get_or_create_label("Metric");
+    // 120 rows with 40 distinct group keys, pre-sorted via SortExec; both
+    // DistinctExec and AggregateExec must run in O(1) blocking memory.
+    let store = store::ReadFixture {
+        nodes: (0..120)
+            .map(|id| NodeRecord {
+                id: NodeId(id as u64),
+                labels: [label].into_iter().collect(),
+                properties: BTreeMap::from([
+                    ("grp".into(), Value::Int((id % 40) as i64)),
+                    ("val".into(), Value::Int(id as i64)),
+                ]),
+            })
+            .collect(),
+        ..Default::default()
+    };
+    let sorted_grp = PhysicalPlan::SortExec {
+        items: vec![SortItem {
+            key: SortKey::Column("grp".into()),
+            direction: SortDirection::Asc,
+        }],
+        input: Box::new(PhysicalPlan::ProjectExec {
+            items: vec![Projection {
+                name: "grp".into(),
+                expression: ProjectionExpression::Property {
+                    variable: "m".into(),
+                    property: "grp".into(),
+                },
+            }],
+            input: Box::new(PhysicalPlan::SeqNodeScan {
+                variable: "m".into(),
+                label: "Metric".into(),
+            }),
+        }),
+    };
+    let distinct_plan = PhysicalPlan::DistinctExec {
+        input: Box::new(sorted_grp),
+    };
+    let memory = ExecutionMemoryConfig {
+        query_memory_bytes: nz(4 * 1024 * 1024),
+        blocking_operator_bytes: nz(128 * 1024),
+        batch_payload_bytes: nz(128 * 1024),
+        batch_rows: nz(16),
+        ..Default::default()
+    };
+    let ledger = QueryMemoryLedger::new(memory.query_memory_bytes);
+    let observer = QueryExecutionObserver::new(&distinct_plan);
+    let mut distinct_vals = Vec::new();
+    run_plan_with_observer(
+        &distinct_plan,
+        TestRun {
+            catalog: &catalog,
+            store: &store,
+            memory: &memory,
+            ledger: &ledger,
+            observer: &observer,
+            host_scorer: None,
+            execution_limit: ExecutionLimit::unlimited(),
+        },
+        &mut |batch| {
+            for row in batch {
+                distinct_vals.push(row.values["grp"].clone());
+            }
+            Ok(BatchControl::Continue)
+        },
+    )
+    .unwrap();
+    let expected: Vec<Value> = (0..40).map(Value::Int).collect();
+    assert_eq!(distinct_vals, expected);
+    let distinct_report = observer
+        .into_reports()
+        .blocking_memory
+        .into_iter()
+        .find(|r| r.operator == "DistinctExec")
+        .unwrap();
+    assert_eq!(distinct_report.spill_run_count, 0);
+    // O(1)-row state holds only a single previous row (< 1 KiB).
+    assert!(distinct_report.peak_tracked_bytes < 1024);
+
+    // Ordered grouped AggregateExec over SortExec
+    let sorted_grp_val = PhysicalPlan::SortExec {
+        items: vec![SortItem {
+            key: SortKey::Column("grp".into()),
+            direction: SortDirection::Asc,
+        }],
+        input: Box::new(PhysicalPlan::ProjectExec {
+            items: vec![
+                Projection {
+                    name: "grp".into(),
+                    expression: ProjectionExpression::Property {
+                        variable: "m".into(),
+                        property: "grp".into(),
+                    },
+                },
+                Projection {
+                    name: "val".into(),
+                    expression: ProjectionExpression::Property {
+                        variable: "m".into(),
+                        property: "val".into(),
+                    },
+                },
+            ],
+            input: Box::new(PhysicalPlan::SeqNodeScan {
+                variable: "m".into(),
+                label: "Metric".into(),
+            }),
+        }),
+    };
+    let agg_plan = PhysicalPlan::AggregateExec {
+        group_keys: vec![Projection {
+            name: "grp".into(),
+            expression: ProjectionExpression::Column("grp".into()),
+        }],
+        items: vec![
+            Aggregation {
+                name: "cnt".into(),
+                function: AggregateFunction::Count,
+                distinct: false,
+                target: AggregateTarget::All,
+            },
+            Aggregation {
+                name: "total".into(),
+                function: AggregateFunction::Sum,
+                distinct: false,
+                target: AggregateTarget::Column("val".into()),
+            },
+        ],
+        graph_keys: GraphGroupKeys::Values,
+        input: Box::new(sorted_grp_val),
+    };
+    let ledger = QueryMemoryLedger::new(memory.query_memory_bytes);
+    let observer = QueryExecutionObserver::new(&agg_plan);
+    let mut agg_rows = Vec::new();
+    run_plan_with_observer(
+        &agg_plan,
+        TestRun {
+            catalog: &catalog,
+            store: &store,
+            memory: &memory,
+            ledger: &ledger,
+            observer: &observer,
+            host_scorer: None,
+            execution_limit: ExecutionLimit::unlimited(),
+        },
+        &mut |batch| {
+            for row in batch {
+                agg_rows.push((
+                    row.values["grp"].clone(),
+                    row.values["cnt"].clone(),
+                    row.values["total"].clone(),
+                ));
+            }
+            Ok(BatchControl::Continue)
+        },
+    )
+    .unwrap();
+    assert_eq!(agg_rows.len(), 40);
+    for g in 0..40i64 {
+        let sum = g + (g + 40) + (g + 80);
+        assert_eq!(
+            agg_rows[g as usize],
+            (Value::Int(g), Value::Int(3), Value::Int(sum))
+        );
+    }
+    let agg_report = observer
+        .into_reports()
+        .blocking_memory
+        .into_iter()
+        .find(|r| r.operator == "AggregateExec")
+        .unwrap();
+    assert_eq!(agg_report.spill_run_count, 0);
+    // O(1)-group state holds only a single active group accumulator (< 2 KiB).
+    assert!(agg_report.peak_tracked_bytes < 2048);
+    assert_eq!(ledger.snapshot().used_bytes, 0);
+}

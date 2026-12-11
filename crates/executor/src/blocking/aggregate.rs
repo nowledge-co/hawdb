@@ -767,6 +767,155 @@ pub fn stream_aggregate_batches(
     )
 }
 
+/// O(1)-group streaming aggregation when upstream rows are guaranteed ordered
+/// on all `group_keys` (and `graph_keys == GraphGroupKeys::Values`) (#2341).
+#[allow(clippy::too_many_arguments)]
+pub fn stream_ordered_grouped_aggregate_batches(
+    input: &PhysicalPlan,
+    group_keys: &[Projection],
+    items: &[Aggregation],
+    source: &mut dyn BindingBatchSource,
+    context: BlockingExecutionContext<'_>,
+    execution_limit: ExecutionLimit,
+    emit: &mut dyn FnMut(BindingBatch) -> Result<BatchControl>,
+) -> Result<BatchControl> {
+    if items
+        .iter()
+        .any(|item| matches!(item.target, AggregateTarget::Ranked { .. }))
+        || group_keys.is_empty()
+    {
+        return stream_grouped_aggregate_batches(
+            input,
+            group_keys,
+            items,
+            GraphGroupKeys::Values,
+            source,
+            context,
+            execution_limit,
+            emit,
+        );
+    }
+    let primary_account = context.memory_ledger.account(
+        QueryMemoryClass::BlockingState,
+        "AggregateExec",
+        context.memory.blocking_operator_bytes,
+    );
+    let graph_account = primary_account.clone();
+    let graph = context
+        .expression_graph()
+        .map(|graph| graph.with_account(&graph_account));
+    let BlockingExecutionContext {
+        catalog,
+        memory,
+        memory_ledger,
+        task_context,
+        observer,
+        graph: _,
+    } = context;
+    runtime_checkpoint(task_context)?;
+    if execution_limit.output_rows == Some(0) {
+        return Ok(BatchControl::Continue);
+    }
+    let group_output = GroupOutput {
+        group_keys,
+        items,
+        graph_keys: GraphGroupKeys::Values,
+        catalog,
+    };
+    let mut tracker = OperatorMemoryTracker::with_blocking_account(
+        memory.blocking_operator_bytes,
+        primary_account.clone(),
+    );
+    let key_memory = KeyMemory::new(
+        &primary_account,
+        memory.query_memory_bytes,
+        "ExecutionMemoryConfig.query_memory_bytes",
+        "AggregateExec expressions",
+        "AggregateExec keys",
+    );
+    let mut output = AccountedBindingBatch::with_account(
+        "AggregateExec",
+        memory.batch_rows.get(),
+        memory.batch_payload_bytes,
+        primary_account.sibling(
+            QueryMemoryClass::PipelineBatch,
+            "AggregateExec output batch",
+            memory.batch_payload_bytes,
+        ),
+    );
+    let mut current: Option<GroupAccumulator<'_>> = None;
+    let mut input_rows = 0usize;
+    let mut emitted_groups = 0usize;
+    let group_limit = execution_limit.output_rows.unwrap_or(usize::MAX);
+    let control = source.execute(input, ExecutionLimit::unlimited(), &mut |batch| {
+        runtime_checkpoint(task_context)?;
+        for binding in batch {
+            runtime_checkpoint(task_context)?;
+            let PreparedKey {
+                allocation: _allocation,
+                values: key,
+            } = key_memory.group_by_identity(
+                group_keys,
+                catalog,
+                &binding,
+                task_context,
+                graph.as_ref(),
+            )?;
+            let same_group = current.as_ref().is_some_and(|acc| acc.key == key);
+            if !same_group {
+                if let Some(finished) = current.take() {
+                    let row = finished.finish();
+                    let source_bytes = tracker.used_bytes;
+                    emitted_groups = emitted_groups.saturating_add(1);
+                    if output.transfer_from(&mut tracker, source_bytes, row, emit)?
+                        == BatchControl::Stop
+                    {
+                        return Ok(BatchControl::Stop);
+                    }
+                    tracker.reset();
+                    if output.is_full() && output.emit(emit)? == BatchControl::Stop {
+                        return Ok(BatchControl::Stop);
+                    }
+                    if emitted_groups >= group_limit {
+                        return Ok(BatchControl::Stop);
+                    }
+                }
+                let next_acc = GroupAccumulator::new(key, group_output);
+                let base_bytes = next_acc.base_memory_bytes();
+                ensure_operator_item_fits("AggregateExec", base_bytes, &tracker)?;
+                tracker.try_charge(base_bytes)?;
+                current = Some(next_acc);
+            }
+            if let Some(acc) = current.as_mut() {
+                update_group_accumulator(acc, catalog, &binding, &mut tracker, graph.as_ref())?;
+            }
+            input_rows = input_rows.saturating_add(1);
+        }
+        Ok(BatchControl::Continue)
+    })?;
+    if control != BatchControl::Stop
+        && emitted_groups < group_limit
+        && let Some(finished) = current.take()
+    {
+        let row = finished.finish();
+        let source_bytes = tracker.used_bytes;
+        let _ = output.transfer_from(&mut tracker, source_bytes, row, emit)?;
+        tracker.reset();
+    } else {
+        drop(current);
+        tracker.reset();
+    }
+    observer.record_blocking_memory_report(in_memory_report(
+        "AggregateExec",
+        &tracker,
+        tracker.peak_bytes,
+        input_rows,
+        memory,
+    ));
+    let _ = memory_ledger;
+    output.emit(emit)
+}
+
 /// Aggregates with `graph_keys` selecting how grouped graph variables leave.
 #[allow(clippy::too_many_arguments)]
 pub fn stream_grouped_aggregate_batches(
@@ -904,6 +1053,32 @@ pub fn stream_grouped_aggregate_batches(
     let key_hasher = RandomState::new();
     let mut runs = Vec::<spill::SpillRun>::new();
     let mut ordinal = 0u64;
+    // When no COLLECT is present, deduplicate `COUNT/SUM/AVG(DISTINCT ...)`
+    // inputs per group in memory before buffering/spilling, reducing memory
+    // from O(N_rows) to O(N_distinct) on skewed inputs (#2341).
+    let has_collect = items
+        .iter()
+        .any(|item| item.function == AggregateFunction::Collect);
+    let dedup_distinct_mask: Vec<bool> = if has_collect {
+        Vec::new()
+    } else {
+        items
+            .iter()
+            .map(|item| {
+                item.distinct
+                    && matches!(
+                        item.function,
+                        AggregateFunction::Count | AggregateFunction::Sum | AggregateFunction::Avg
+                    )
+            })
+            .collect()
+    };
+    let can_dedup_distinct = dedup_distinct_mask.iter().any(|&flag| flag);
+    let all_dedup_distinct = can_dedup_distinct && dedup_distinct_mask.iter().all(|&flag| flag);
+    type DistinctGroupSeen = (Vec<GroupKeyValue>, Vec<HashSet<AggregateDistinctValue>>);
+    let distinct_seen_budget = memory.blocking_operator_bytes.get() / 4;
+    let mut distinct_seen: HashMap<u64, Vec<DistinctGroupSeen>> = HashMap::new();
+    let mut distinct_seen_bytes = 0usize;
     source.execute(input, ExecutionLimit::unlimited(), &mut |batch| {
         runtime_checkpoint(task_context)?;
         for binding in batch {
@@ -917,17 +1092,88 @@ pub fn stream_grouped_aggregate_batches(
                 task_context,
                 graph.as_ref(),
             )?;
-            let inputs = items
+            let mut inputs = items
                 .iter()
                 .map(|item| aggregate_input(item, catalog, &binding, graph.as_ref()))
                 .collect::<Result<Vec<_>>>()?;
+            let key = HashedKey::new(key, &key_hasher);
+            let group_exists = groups.get(&key).is_some();
+            if can_dedup_distinct && distinct_seen_budget > 0 {
+                let bucket = distinct_seen.entry(key.hash()).or_default();
+                let entry_sets = if let Some((_, sets)) =
+                    bucket.iter_mut().find(|(existing, _)| existing == &key.key)
+                {
+                    Some(sets)
+                } else {
+                    let group_overhead = buffered_key_bytes(&key.key).saturating_add(
+                        items
+                            .len()
+                            .saturating_mul(std::mem::size_of::<HashSet<AggregateDistinctValue>>()),
+                    );
+                    if distinct_seen_bytes.saturating_add(group_overhead) <= distinct_seen_budget
+                        && !tracker.should_spill(group_overhead, task_context)
+                        && tracker.try_charge(group_overhead).is_ok()
+                    {
+                        distinct_seen_bytes = distinct_seen_bytes.saturating_add(group_overhead);
+                        bucket.push((key.key.clone(), vec![HashSet::new(); items.len()]));
+                        Some(&mut bucket.last_mut().expect("just pushed").1)
+                    } else {
+                        None
+                    }
+                };
+                if let Some(entry_sets) = entry_sets {
+                    let mut any_kept = false;
+                    for (idx, (input, &is_distinct)) in
+                        inputs.iter_mut().zip(&dedup_distinct_mask).enumerate()
+                    {
+                        if !is_distinct {
+                            any_kept = true;
+                            continue;
+                        }
+                        let distinct_val = match input {
+                            AggregateInput::Identity(kind, id) => {
+                                Some(AggregateDistinctValue::Identity(*kind, *id))
+                            }
+                            AggregateInput::Value(v) if !matches!(v, Value::Null) => {
+                                Some(AggregateDistinctValue::Value(v.clone()))
+                            }
+                            _ => None,
+                        };
+                        if let Some(dv) = distinct_val {
+                            if entry_sets[idx].contains(&dv) {
+                                *input = AggregateInput::Missing;
+                            } else {
+                                let val_bytes = match &dv {
+                                    AggregateDistinctValue::Identity(_, _) => 24,
+                                    AggregateDistinctValue::Value(v) => {
+                                        value_memory_bytes(v).saturating_add(24)
+                                    }
+                                };
+                                if distinct_seen_bytes.saturating_add(val_bytes)
+                                    <= distinct_seen_budget
+                                    && !tracker.should_spill(val_bytes, task_context)
+                                    && tracker.try_charge(val_bytes).is_ok()
+                                {
+                                    distinct_seen_bytes =
+                                        distinct_seen_bytes.saturating_add(val_bytes);
+                                    entry_sets[idx].insert(dv);
+                                }
+                                any_kept = true;
+                            }
+                        }
+                    }
+                    if all_dedup_distinct && !any_kept && group_exists {
+                        ordinal = ordinal.saturating_add(1);
+                        continue;
+                    }
+                }
+            }
             let row = BufferedGroupRow { ordinal, inputs };
-            let key_bytes = buffered_key_bytes(&key);
+            let key_bytes = buffered_key_bytes(&key.key);
             let bytes = std::mem::size_of::<GroupRunRow>()
                 .saturating_add(key_bytes)
                 .saturating_add(row.payload_bytes());
             ensure_operator_item_fits("AggregateExec", bytes, &tracker)?;
-            let key = HashedKey::new(key, &key_hasher);
             let new_group_payload = key_bytes
                 .saturating_add(std::mem::size_of::<BufferedGroupRow>())
                 .saturating_add(row.payload_bytes());
@@ -943,6 +1189,8 @@ pub fn stream_grouped_aggregate_batches(
                     task_context,
                 )?);
                 tracker.reset();
+                distinct_seen.clear();
+                distinct_seen_bytes = 0;
             }
             if let Some(rows) = groups.get_mut(&key) {
                 push_buffered_row(rows, row, &mut tracker)?;
@@ -959,6 +1207,12 @@ pub fn stream_grouped_aggregate_batches(
         }
         Ok(BatchControl::Continue)
     })?;
+    drop(distinct_seen);
+    if distinct_seen_bytes > 0 {
+        tracker.release(distinct_seen_bytes);
+        distinct_seen_bytes = 0;
+    }
+    let _ = distinct_seen_bytes;
 
     if runs.is_empty() {
         observer.record_blocking_memory_report(in_memory_report(

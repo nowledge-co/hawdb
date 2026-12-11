@@ -47,8 +47,7 @@ use crate::scan::{
 };
 use crate::store::{ScanControl, SourceScanCandidateVisit, SourceScanReadLimits};
 use crate::traversal::{
-    execute_shortest_path, relationship_count_sum_leg, thread_repair_stats_rows,
-    ShortestPathExecInput, TraversalExecutionContext,
+    relationship_count_sum_leg, ShortestPathExecInput, TraversalExecutionContext,
 };
 use crate::{
     ExecutionLimit, ExecutionMemoryConfig, ExternalReadOperator, QueryMemoryClass,
@@ -104,12 +103,14 @@ pub struct ExecutionContext<'a> {
 }
 
 fn stream_node_column_lookup_batches(
+    plan: &PhysicalPlan,
     spec: NodeColumnLookupSpec<'_>,
     input: &PhysicalPlan,
     context: BatchReadContext<'_>,
     execution_limit: ExecutionLimit,
     emit: &mut dyn FnMut(BindingBatch) -> Result<BatchControl>,
 ) -> Result<BatchControl> {
+    let required_properties = crate::plan_analysis::active_node_property_projection(plan);
     let output_account = context.memory_ledger.account(
         QueryMemoryClass::PipelineBatch,
         "NodeColumnLookupExec output",
@@ -136,6 +137,7 @@ fn stream_node_column_lookup_batches(
             // its access; a limit keeps the per-row early stop.
             let bindings = execute_node_column_lookup(
                 spec,
+                required_properties.as_ref(),
                 batch,
                 context,
                 ExecutionLimit {
@@ -471,6 +473,8 @@ fn execute_prepared_binding_batches_in_scope(
         return Ok(BatchControl::Continue);
     }
     let operator = plan.plan();
+    let _plan_annotations =
+        crate::plan_analysis::enter_plan_annotations(operator, context.catalog, context.store);
     context.observer.record_operator_start(operator);
     let pipeline_account = context.memory_ledger.account(
         QueryMemoryClass::PipelineBatch,
@@ -584,7 +588,15 @@ fn dispatch_batch_operator<D: BatchDispatch>(plan: &PhysicalPlan, dispatch: D) -
         }
         PhysicalPlan::SeqNodeScan { variable, label } => {
             dispatch.supported(|context, execution_limit, emit| {
-                stream_node_scan_batches(variable, label, None, context, execution_limit, emit)
+                stream_node_scan_batches(
+                    Some(plan),
+                    variable,
+                    label,
+                    None,
+                    context,
+                    execution_limit,
+                    emit,
+                )
             })
         }
         PhysicalPlan::RelationshipSeededNodeScan {
@@ -645,6 +657,11 @@ fn dispatch_batch_operator<D: BatchDispatch>(plan: &PhysicalPlan, dispatch: D) -
             property,
             value,
         } => dispatch.supported(|context, execution_limit, emit| {
+            if let Some(result) =
+                try_stream_projected_index_plan(plan, context, execution_limit, None, emit)
+            {
+                return result;
+            }
             stream_index_node_seek_batches(
                 variable,
                 label,
@@ -661,6 +678,11 @@ fn dispatch_batch_operator<D: BatchDispatch>(plan: &PhysicalPlan, dispatch: D) -
             property,
             values,
         } => dispatch.supported(|context, execution_limit, emit| {
+            if let Some(result) =
+                try_stream_projected_index_plan(plan, context, execution_limit, None, emit)
+            {
+                return result;
+            }
             stream_index_node_seek_batches(
                 variable,
                 label,
@@ -676,6 +698,11 @@ fn dispatch_batch_operator<D: BatchDispatch>(plan: &PhysicalPlan, dispatch: D) -
             label,
             branches,
         } => dispatch.supported(|context, execution_limit, emit| {
+            if let Some(result) =
+                try_stream_projected_index_plan(plan, context, execution_limit, None, emit)
+            {
+                return result;
+            }
             stream_index_node_union_seek_batches(
                 variable,
                 label,
@@ -690,6 +717,11 @@ fn dispatch_batch_operator<D: BatchDispatch>(plan: &PhysicalPlan, dispatch: D) -
             label,
             predicates,
         } => dispatch.supported(|context, execution_limit, emit| {
+            if let Some(result) =
+                try_stream_projected_index_plan(plan, context, execution_limit, None, emit)
+            {
+                return result;
+            }
             stream_composite_node_seek_batches(
                 variable,
                 label,
@@ -704,6 +736,11 @@ fn dispatch_batch_operator<D: BatchDispatch>(plan: &PhysicalPlan, dispatch: D) -
             label,
             seek,
         } => dispatch.supported(|context, execution_limit, emit| {
+            if let Some(result) =
+                try_stream_projected_index_plan(plan, context, execution_limit, None, emit)
+            {
+                return result;
+            }
             stream_composite_node_range_seek_batches(
                 variable,
                 label,
@@ -720,6 +757,11 @@ fn dispatch_batch_operator<D: BatchDispatch>(plan: &PhysicalPlan, dispatch: D) -
             lower,
             upper,
         } => dispatch.supported(|context, execution_limit, emit| {
+            if let Some(result) =
+                try_stream_projected_index_plan(plan, context, execution_limit, None, emit)
+            {
+                return result;
+            }
             NodeRangeSeekSpec {
                 variable,
                 label,
@@ -735,6 +777,11 @@ fn dispatch_batch_operator<D: BatchDispatch>(plan: &PhysicalPlan, dispatch: D) -
             property,
             query,
         } => dispatch.supported(|context, execution_limit, emit| {
+            if let Some(result) =
+                try_stream_projected_index_plan(plan, context, execution_limit, None, emit)
+            {
+                return result;
+            }
             stream_node_text_seek_batches(
                 variable,
                 label,
@@ -940,6 +987,7 @@ fn dispatch_batch_operator<D: BatchDispatch>(plan: &PhysicalPlan, dispatch: D) -
             input,
         } => dispatch.supported(|context, execution_limit, emit| {
             stream_node_column_lookup_batches(
+                plan,
                 NodeColumnLookupSpec {
                     variable,
                     label,
@@ -1051,6 +1099,7 @@ fn dispatch_batch_operator<D: BatchDispatch>(plan: &PhysicalPlan, dispatch: D) -
         PhysicalPlan::GraphMatchExec { program, input } => {
             dispatch.supported(|context, execution_limit, emit| {
                 stream_graph_match_batches(
+                    plan,
                     program,
                     input.as_deref(),
                     context,
@@ -1071,7 +1120,7 @@ fn dispatch_batch_operator<D: BatchDispatch>(plan: &PhysicalPlan, dispatch: D) -
         }
         PhysicalPlan::ProjectExec { items, input } => {
             dispatch.supported(|context, execution_limit, emit| {
-                stream_projection_batches(items, input, context, execution_limit, emit)
+                stream_projection_batches(plan, items, input, context, execution_limit, emit)
             })
         }
         PhysicalPlan::LimitExec {
@@ -1079,7 +1128,7 @@ fn dispatch_batch_operator<D: BatchDispatch>(plan: &PhysicalPlan, dispatch: D) -
             limit,
             input,
         } => dispatch.supported(|context, execution_limit, emit| {
-            stream_limit_batches(*offset, *limit, input, context, execution_limit, emit)
+            stream_limit_batches(plan, *offset, *limit, input, context, execution_limit, emit)
         }),
         PhysicalPlan::TopNExec {
             items,
@@ -1088,6 +1137,7 @@ fn dispatch_batch_operator<D: BatchDispatch>(plan: &PhysicalPlan, dispatch: D) -
             input,
         } => dispatch.supported(|context, execution_limit, emit| {
             stream_top_n_batches(
+                plan,
                 input,
                 items,
                 *offset,
@@ -1180,6 +1230,7 @@ fn dispatch_batch_operator<D: BatchDispatch>(plan: &PhysicalPlan, dispatch: D) -
             input,
         } => dispatch.supported(|context, execution_limit, emit| {
             stream_aggregate_batches(
+                plan,
                 input,
                 group_keys,
                 items,
@@ -1191,7 +1242,7 @@ fn dispatch_batch_operator<D: BatchDispatch>(plan: &PhysicalPlan, dispatch: D) -
         }),
         PhysicalPlan::DistinctExec { input } => {
             dispatch.supported(|context, execution_limit, emit| {
-                stream_distinct_batches(input, context, execution_limit, emit)
+                stream_distinct_batches(plan, input, context, execution_limit, emit)
             })
         }
         PhysicalPlan::CreateNodeLabel { .. }
