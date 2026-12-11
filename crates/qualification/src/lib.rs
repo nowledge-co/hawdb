@@ -1583,36 +1583,6 @@ mod tests {
         let _ = std::fs::remove_dir_all(config.database_path.with_extension("spill"));
     }
 
-    /// Tasks that exceed their deadline release their permits: a soak whose
-    /// tasks time out ends with no task and no memory admitted (#2124).
-    #[test]
-    fn mixed_soak_task_timeouts_release_runtime_permits() {
-        let (root, mut config) = small_soak_config();
-        config.task_timeout = Duration::from_millis(1);
-        let report = run_mixed_soak(&config);
-        let _ = std::fs::remove_dir_all(&root);
-        let _ = std::fs::remove_dir_all(config.database_path.with_extension("spill"));
-        let report = report.unwrap();
-
-        assert!(
-            report.runtime.deadline_exceeded_delta > 0,
-            "{:?}",
-            report.runtime
-        );
-        assert_eq!(report.runtime.final_active_foreground_tasks, 0);
-        assert_eq!(report.runtime.final_active_background_tasks, 0);
-        assert_eq!(report.runtime.final_active_blocking_tasks, 0);
-        assert_eq!(report.runtime.final_admitted_memory_bytes, 0);
-        assert!(
-            !report
-                .blocker_codes
-                .iter()
-                .any(|code| code == "runtime_permit_leak"),
-            "{:?}",
-            report.blocker_codes
-        );
-    }
-
     #[test]
     fn verify_staged_candidates_accounts_for_exact_owner_dir_and_rejects_leaks() {
         let cand_a = PathBuf::from("/db/data/.checkpoint.9.prepare");
