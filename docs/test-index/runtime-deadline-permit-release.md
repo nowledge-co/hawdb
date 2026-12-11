@@ -18,3 +18,20 @@ budget, automatic/explicit checkpoint, workload and leak-report assertions.
 The runtime admission deadline test separately retains timer-driven refusal.
 The observed checkpoint memory refusal remains a separate unresolved failure;
 this change does not fix or suppress checkpoint budget errors in the soak.
+
+## Admitted database stream regression
+
+Owner: `//crates/qualification:hawdb_qualification_misc_tests`
+Lane: required crate presubmit and postsubmit
+Replay: `cargo test --locked -p hawdb-qualification admitted_query_deadline_releases_qualification_reservations --lib`
+
+A sixteen-row fixture is checkpointed before installing the query deadline.
+One-row batches and a capacity-one channel hold the actual blocking producer
+under backpressure. The first batch and live reservations prove admission;
+the consumer resumes only after the absolute deadline. The terminal typed
+DeadlineExceeded error must release every reservation and increment deadline
+telemetry. The test uses the qualification runtime report and the same leak
+blocker function as the full report, including a positive leak control.
+The ten-second deadline bounds the real workload, not fixture preparation;
+the thirty-second drain watchdog detects hangs. This is behavioral coverage
+in addition to the deterministic completion-helper regression.

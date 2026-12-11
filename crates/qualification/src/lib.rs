@@ -477,13 +477,7 @@ pub fn run_mixed_soak(config: &MixedSoakConfig) -> Result<MixedSoakReport, Mixed
     if !process.total_page_faults_supported {
         blocker_codes.push("total_page_fault_metric_unavailable".to_string());
     }
-    if runtime.final_active_foreground_tasks != 0
-        || runtime.final_active_background_tasks != 0
-        || runtime.final_active_blocking_tasks != 0
-        || runtime.final_admitted_memory_bytes != 0
-    {
-        blocker_codes.push("runtime_permit_leak".to_string());
-    }
+    append_runtime_leak_blocker(&runtime, &mut blocker_codes);
     if runtime.final_overcommitted {
         blocker_codes.push("runtime_overcommitted".to_string());
     }
@@ -1002,6 +996,16 @@ fn process_report(profile: ProcessMemoryProfile) -> MixedSoakProcessReport {
         total_page_faults: profile.total_page_faults,
         minor_page_faults: profile.minor_page_faults,
         major_page_faults: profile.major_page_faults,
+    }
+}
+
+fn append_runtime_leak_blocker(runtime: &MixedSoakRuntimeReport, blocker_codes: &mut Vec<String>) {
+    if runtime.final_active_foreground_tasks != 0
+        || runtime.final_active_background_tasks != 0
+        || runtime.final_active_blocking_tasks != 0
+        || runtime.final_admitted_memory_bytes != 0
+    {
+        blocker_codes.push("runtime_permit_leak".to_string());
     }
 }
 
@@ -1581,6 +1585,89 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(root);
         let _ = std::fs::remove_dir_all(config.database_path.with_extension("spill"));
+    }
+
+    #[test]
+    fn admitted_query_deadline_releases_qualification_reservations() {
+        let (root, config) = small_soak_config();
+        let mut database_config = DatabaseConfig::default();
+        database_config.execution_memory.batch_rows = NonZeroUsize::MIN;
+        let database = HawDBTokioEmbedded::open_owned(
+            HawDBEmbeddedOpenOptions::new(&config.database_path).with_config(database_config),
+        )
+        .unwrap();
+        database.with_embedded_mut(|embedded| {
+            for id in 0..16 {
+                embedded
+                    .database_mut()
+                    .query(&format!("CREATE (:Probe {{id: {id}}})"))
+                    .unwrap();
+            }
+            embedded.database_mut().checkpoint().unwrap();
+        });
+        let before = database.runtime_snapshot();
+        database
+            .runtime()
+            .block_on(async {
+                // Fixture preparation has no short deadline. A bounded channel keeps
+                // the real producer admitted until the consumer resumes after expiry.
+                let context = RuntimeTaskContext::with_timeout(Duration::from_secs(10));
+                let deadline = context.deadline().unwrap();
+                let mut stream = database
+                    .query_stream_with_options(
+                        "MATCH (p:Probe) RETURN p.id AS id",
+                        hawdb::TokioQueryStreamOptions {
+                            channel_capacity: NonZeroUsize::MIN,
+                        },
+                        context,
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(stream.next_batch().await.unwrap().unwrap().len(), 1);
+                let admitted = database.runtime_snapshot();
+                assert!(admitted.active_blocking_tasks > 0);
+                assert!(admitted.admitted_memory_bytes > 0);
+                tokio::time::sleep_until(tokio::time::Instant::from_std(deadline)).await;
+                let failure = tokio::time::timeout(Duration::from_secs(30), async {
+                    loop {
+                        match stream.next_batch().await {
+                            Ok(Some(_)) => {}
+                            Ok(None) => {
+                                panic!("query completed despite blocked delivery past deadline")
+                            }
+                            Err(error) => break error,
+                        }
+                    }
+                })
+                .await
+                .unwrap();
+                assert!(
+                    matches!(
+                        failure,
+                        hawdb::HawDBTokioEmbeddedError::Task(hawdb::TokioTaskError::Stopped(
+                            hawdb::RuntimeCancellationReason::DeadlineExceeded
+                        ))
+                    ),
+                    "{failure:?}"
+                );
+                assert!(stream.report().is_none());
+            })
+            .unwrap();
+        let report = runtime_report(before, database.runtime_snapshot());
+        assert!(report.deadline_exceeded_delta > 0);
+        assert_eq!(report.final_active_foreground_tasks, 0);
+        assert_eq!(report.final_active_background_tasks, 0);
+        assert_eq!(report.final_active_blocking_tasks, 0);
+        assert_eq!(report.final_admitted_memory_bytes, 0);
+        let mut blockers = Vec::new();
+        append_runtime_leak_blocker(&report, &mut blockers);
+        assert!(blockers.is_empty());
+        let mut leaked = report;
+        leaked.final_admitted_memory_bytes = 1;
+        append_runtime_leak_blocker(&leaked, &mut blockers);
+        assert_eq!(blockers, ["runtime_permit_leak"]);
+        drop(database);
+        let _ = std::fs::remove_dir_all(root);
     }
 
     #[test]
