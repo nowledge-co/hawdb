@@ -204,6 +204,7 @@ struct QueryState {
     phase_floor_bytes: u64,
     diagnostics: ElasticQueryMemoryDiagnostics,
     events: ElasticMemoryEvents,
+    spill_attribution: ElasticSpillAttribution,
     closed: bool,
 }
 
@@ -774,6 +775,7 @@ impl Drop for ElasticMemoryRequest {
 mod diagnostics;
 pub use diagnostics::{
     ElasticMemoryEvents, ElasticMemoryObservation, ElasticMemoryOwnershipReport,
+    ElasticOperatorSpill, ElasticSpillAttribution, ElasticSpillCounters,
 };
 mod phase;
 pub use phase::ElasticMemoryPhase;
@@ -1232,8 +1234,20 @@ mod tests;
 #[derive(Debug)]
 struct QueryController(Arc<Query>);
 
-impl RuntimeMemoryController for QueryController {
-    fn record_query_spill_pass(&self, completed: bool) {
+impl QueryController {
+    fn record_spill(&self, operator: Option<&'static str>, logical_bytes: u64, runs: u64) {
+        let mut state = lock(&self.0.state);
+        let events = &mut state.events;
+        events.completed_spill_trackers = events.completed_spill_trackers.saturating_add(1);
+        events.logical_spill_bytes = events.logical_spill_bytes.saturating_add(logical_bytes);
+        events.spill_runs = events.spill_runs.saturating_add(runs);
+        state
+            .spill_attribution
+            .counters(operator)
+            .record_spill(logical_bytes, runs);
+    }
+
+    fn record_pass(&self, operator: Option<&'static str>, completed: bool) {
         let mut state = lock(&self.0.state);
         let counter = if completed {
             &mut state.events.completed_compaction_passes
@@ -1241,14 +1255,28 @@ impl RuntimeMemoryController for QueryController {
             &mut state.events.interrupted_compaction_passes
         };
         *counter = counter.saturating_add(1);
+        state
+            .spill_attribution
+            .counters(operator)
+            .record_pass(completed);
+    }
+}
+
+impl RuntimeMemoryController for QueryController {
+    fn record_query_spill(&self, logical_bytes: u64, runs: u64) {
+        self.record_spill(None, logical_bytes, runs);
     }
 
-    fn record_query_spill(&self, logical_bytes: u64, runs: u64) {
-        let mut state = lock(&self.0.state);
-        let events = &mut state.events;
-        events.completed_spill_trackers = events.completed_spill_trackers.saturating_add(1);
-        events.logical_spill_bytes = events.logical_spill_bytes.saturating_add(logical_bytes);
-        events.spill_runs = events.spill_runs.saturating_add(runs);
+    fn record_query_spill_pass(&self, completed: bool) {
+        self.record_pass(None, completed);
+    }
+
+    fn record_query_operator_spill(&self, operator: &'static str, logical_bytes: u64, runs: u64) {
+        self.record_spill(Some(operator), logical_bytes, runs);
+    }
+
+    fn record_query_operator_spill_pass(&self, operator: &'static str, completed: bool) {
+        self.record_pass(Some(operator), completed);
     }
 
     fn enter_query_phase(

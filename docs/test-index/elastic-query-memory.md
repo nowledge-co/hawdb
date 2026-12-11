@@ -404,3 +404,12 @@ and saturation. These use existing executor/QoS unit lanes. Final output replay
 and graph-index maintenance are explicitly outside these counters.
 Replay: `cargo test --locked -p hawdb-executor spill_pass -- --test-threads=1`
 Replay: `cargo test --locked -p hawdb-qos compaction_events -- --test-threads=1`
+
+Spill attribution retains eight static operator labels and an explicit overflow
+bucket, without label allocation. QoS tests cover more than eight labels,
+legacy unlabelled callbacks, concurrent writers, saturation and exact reconciliation
+with aggregate counters. Executor tests retain merge-child attribution through
+unwind and distinguish settled summaries from live compaction progress. Existing
+kernel panic tests also protect default forwarding for legacy controllers.
+Replay: `cargo test --locked -p hawdb-qos spill_attribution -- --test-threads=1`
+Replay: `cargo test --locked -p hawdb-executor spill_summary -- --test-threads=1`

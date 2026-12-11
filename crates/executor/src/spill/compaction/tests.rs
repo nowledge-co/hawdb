@@ -1106,6 +1106,19 @@ fn observed_compaction_counts_levels_not_pairs_and_retains_failed_progress() {
             let events = query.memory_events();
             assert_eq!(events.completed_compaction_passes, if fail { 1 } else { 2 });
             assert_eq!(events.interrupted_compaction_passes, u64::from(fail));
+            let report = query.observation().report();
+            let attributed = report.spill_attribution.operators[0].unwrap();
+            assert_eq!(attributed.operator, "CompactionOracle");
+            assert_eq!(
+                attributed.counters.completed_compaction_passes,
+                events.completed_compaction_passes
+            );
+            assert_eq!(
+                attributed.counters.interrupted_compaction_passes,
+                events.interrupted_compaction_passes
+            );
+            // A live tracker has not yet published its final byte/run summary.
+            assert_eq!(attributed.counters.settled_trackers, 0);
             drop((result, budget, blocking));
             fixture.assert_released();
         }

@@ -62,6 +62,19 @@ def main():
             assert observation["outcome"] == "Some(Succeeded)", observation
             assert observation["memory"]["retained_charge_bytes"] == 0, observation
             assert observation["execution"] is not None, observation
+            memory = observation["memory"]
+            attribution = memory["spill_attribution"]
+            assert len(attribution["operators"]) <= 8, observation
+            assert len({entry["operator"] for entry in attribution["operators"]}) == len(attribution["operators"]), observation
+            counters = [entry["counters"] for entry in attribution["operators"]] + [attribution["overflow"]]
+            for bucket, aggregate in (
+                ("settled_trackers", "completed_spill_trackers"),
+                ("logical_bytes", "logical_spill_bytes"),
+                ("created_runs", "spill_runs"),
+                ("completed_compaction_passes", "completed_compaction_passes"),
+                ("interrupted_compaction_passes", "interrupted_compaction_passes"),
+            ):
+                assert sum(counter[bucket] for counter in counters) == memory[aggregate], observation
         # Existing paths must refuse without adopting an earlier fixture.
         result = run(binary, source, root / "fixed", "fixed")
         assert result.returncode != 0, result

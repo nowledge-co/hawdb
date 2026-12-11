@@ -33,6 +33,72 @@ pub struct ElasticMemoryEvents {
     pub interrupted_compaction_passes: u64,
 }
 
+/// Settled work, not proof that an operator caused the terminal query failure.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ElasticSpillCounters {
+    pub settled_trackers: u64,
+    pub logical_bytes: u64,
+    pub created_runs: u64,
+    pub completed_compaction_passes: u64,
+    pub interrupted_compaction_passes: u64,
+}
+
+impl ElasticSpillCounters {
+    pub(super) fn record_spill(&mut self, bytes: u64, runs: u64) {
+        self.settled_trackers = self.settled_trackers.saturating_add(1);
+        self.logical_bytes = self.logical_bytes.saturating_add(bytes);
+        self.created_runs = self.created_runs.saturating_add(runs);
+    }
+
+    pub(super) fn record_pass(&mut self, completed: bool) {
+        let counter = if completed {
+            &mut self.completed_compaction_passes
+        } else {
+            &mut self.interrupted_compaction_passes
+        };
+        *counter = counter.saturating_add(1);
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ElasticOperatorSpill {
+    pub operator: &'static str,
+    pub counters: ElasticSpillCounters,
+}
+
+/// Bounded attribution, aggregated by static operator label, not plan-node ID.
+/// Overflow includes all work whose label did not fit the eight retained slots.
+/// Unlabelled legacy callbacks are aggregated there too. No label is allocated.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ElasticSpillAttribution {
+    pub operators: [Option<ElasticOperatorSpill>; 8],
+    pub overflow: ElasticSpillCounters,
+}
+
+impl ElasticSpillAttribution {
+    pub(super) fn counters(&mut self, operator: Option<&'static str>) -> &mut ElasticSpillCounters {
+        let Some(operator) = operator else {
+            return &mut self.overflow;
+        };
+        let slot = self
+            .operators
+            .iter()
+            .position(|entry| entry.is_some_and(|entry| entry.operator == operator))
+            .or_else(|| self.operators.iter().position(Option::is_none));
+        match slot {
+            Some(index) => {
+                &mut self.operators[index]
+                    .get_or_insert(ElasticOperatorSpill {
+                        operator,
+                        counters: ElasticSpillCounters::default(),
+                    })
+                    .counters
+            }
+            None => &mut self.overflow,
+        }
+    }
+}
+
 /// Query-local ownership sample; the advisory target is sampled independently.
 /// Charges include ledger credit caches, not RSS or exclusively live heap bytes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -40,6 +106,7 @@ pub struct ElasticMemoryOwnershipReport {
     pub memory: ElasticQueryMemorySnapshot,
     pub diagnostics: ElasticQueryMemoryDiagnostics,
     pub events: ElasticMemoryEvents,
+    pub spill_attribution: ElasticSpillAttribution,
     pub protected_floor_bytes: u64,
     pub unused_grant_bytes: u64,
     pub retained_charge_bytes: u64,
@@ -70,6 +137,7 @@ impl ElasticMemoryObservation {
                 ..state.diagnostics
             },
             events: state.events,
+            spill_attribution: state.spill_attribution,
             protected_floor_bytes: if state.closed {
                 0
             } else {

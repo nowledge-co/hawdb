@@ -283,6 +283,7 @@ struct SpillPoolAdmission {
 }
 
 struct SpillCompletion {
+    operator: &'static str,
     observer: Arc<dyn hawdb_core::RuntimeMemoryController>,
     bytes: Arc<AtomicU64>,
     runs: Arc<AtomicUsize>,
@@ -292,7 +293,8 @@ impl Drop for SpillCompletion {
     fn drop(&mut self) {
         // A diagnostic callback must not replace the query error during unwind.
         let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            self.observer.record_query_spill(
+            self.observer.record_query_operator_spill(
+                self.operator,
                 self.bytes.load(Ordering::Acquire),
                 self.runs.load(Ordering::Acquire) as u64,
             );
@@ -302,6 +304,7 @@ impl Drop for SpillCompletion {
 
 /// Stack-only diagnostic scope; fixed execution has no observer or allocation.
 pub(crate) struct SpillPass<'a> {
+    operator: &'static str,
     observer: Option<&'a dyn hawdb_core::RuntimeMemoryController>,
     completed: bool,
 }
@@ -316,7 +319,7 @@ impl Drop for SpillPass<'_> {
     fn drop(&mut self) {
         if let Some(observer) = self.observer {
             let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                observer.record_query_spill_pass(self.completed);
+                observer.record_query_operator_spill_pass(self.operator, self.completed);
             }));
         }
     }
@@ -325,6 +328,7 @@ impl Drop for SpillPass<'_> {
 impl SpillBudgetTracker {
     pub(crate) fn begin_compaction_pass(&self) -> SpillPass<'_> {
         SpillPass {
+            operator: self.operator,
             observer: self
                 .pool
                 .completion
@@ -452,6 +456,7 @@ impl SpillBudgetTracker {
             Arc::get_mut(&mut tracker.pool)
                 .expect("new spill admission is private")
                 .completion = Some(SpillCompletion {
+                operator,
                 observer,
                 bytes: tracker.used_bytes.clone(),
                 runs: tracker.run_count.clone(),
@@ -895,16 +900,19 @@ mod tests {
         }
         let observer = Observer::default();
         SpillPass {
+            operator: "test",
             observer: Some(&observer),
             completed: false,
         }
         .complete();
         drop(SpillPass {
+            operator: "test",
             observer: Some(&observer),
             completed: false,
         });
         let failure = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             let _pass = SpillPass {
+                operator: "test",
                 observer: Some(&observer),
                 completed: false,
             };
@@ -939,11 +947,13 @@ mod tests {
         }
         let failure = std::panic::catch_unwind(|| {
             let _completion = SpillCompletion {
+                operator: "test",
                 observer: Arc::new(Observer),
                 bytes: Arc::new(AtomicU64::new(1)),
                 runs: Arc::new(AtomicUsize::new(1)),
             };
             let _pass = SpillPass {
+                operator: "test",
                 observer: Some(_completion.observer.as_ref()),
                 completed: false,
             };

@@ -829,3 +829,106 @@ fn compaction_events_are_separate_from_created_runs_and_saturate() {
     controller.record_query_spill_pass(true);
     assert_eq!(query.memory_events().completed_compaction_passes, u64::MAX);
 }
+
+#[test]
+fn spill_attribution_is_bounded_and_overflow_preserves_query_totals() {
+    let pool = pool(64, 8);
+    let query = admit(&pool, policy(8, 16, 64));
+    let observation = query.observation();
+    let controller = QueryController(query.inner.clone());
+    for (index, label) in ["a", "b", "c", "d", "e", "f", "g", "h", "i", "j"]
+        .into_iter()
+        .enumerate()
+    {
+        controller.record_query_operator_spill_pass(label, index % 2 == 0);
+        controller.record_query_operator_spill(label, index as u64 + 1, 2);
+    }
+    // Existing labels remain attributed after capacity is exhausted. Legacy
+    // callbacks lack a label and share the explicit overflow bucket.
+    controller.record_query_operator_spill("a", 10, 3);
+    controller.record_query_spill(7, 1);
+    controller.record_query_spill_pass(false);
+    drop((controller, query));
+    assert_eq!(pool.snapshot().granted_bytes, 0);
+    let report = observation.report();
+    let attribution = report.spill_attribution;
+    assert_eq!(attribution.operators.iter().flatten().count(), 8);
+    assert_eq!(attribution.operators[0].unwrap().operator, "a");
+    assert_eq!(attribution.operators[0].unwrap().counters.logical_bytes, 11);
+    assert_eq!(
+        attribution.overflow,
+        ElasticSpillCounters {
+            settled_trackers: 3,
+            logical_bytes: 26,
+            created_runs: 5,
+            completed_compaction_passes: 1,
+            interrupted_compaction_passes: 2,
+        }
+    );
+    let all = attribution
+        .operators
+        .into_iter()
+        .flatten()
+        .map(|entry| entry.counters)
+        .chain([attribution.overflow])
+        .collect::<Vec<_>>();
+    assert_eq!(all.iter().map(|entry| entry.logical_bytes).sum::<u64>(), 72);
+    assert_eq!(report.events.logical_spill_bytes, 72);
+    assert_eq!(
+        all.iter().map(|entry| entry.created_runs).sum::<u64>(),
+        report.events.spill_runs
+    );
+    assert_eq!(
+        all.iter().map(|entry| entry.settled_trackers).sum::<u64>(),
+        report.events.completed_spill_trackers
+    );
+    assert_eq!(
+        all.iter()
+            .map(|entry| entry.completed_compaction_passes)
+            .sum::<u64>(),
+        report.events.completed_compaction_passes
+    );
+    assert_eq!(
+        all.iter()
+            .map(|entry| entry.interrupted_compaction_passes)
+            .sum::<u64>(),
+        report.events.interrupted_compaction_passes
+    );
+}
+
+#[test]
+fn spill_attribution_saturates_and_concurrent_operators_remain_distinct() {
+    let pool = pool(64, 8);
+    let query = admit(&pool, policy(8, 16, 64));
+    std::thread::scope(|scope| {
+        for label in ["sort", "join", "aggregate", "graph"] {
+            let controller = QueryController(query.inner.clone());
+            scope.spawn(move || {
+                for _ in 0..32 {
+                    controller.record_query_operator_spill(label, 1, 2);
+                    controller.record_query_operator_spill_pass(label, true);
+                }
+            });
+        }
+    });
+    let report = query.observation().report();
+    assert_eq!(report.events.logical_spill_bytes, 128);
+    for entry in report.spill_attribution.operators.into_iter().flatten() {
+        assert_eq!(entry.counters.logical_bytes, 32);
+        assert_eq!(entry.counters.created_runs, 64);
+        assert_eq!(entry.counters.completed_compaction_passes, 32);
+    }
+    let controller = QueryController(query.inner.clone());
+    controller.record_query_operator_spill("sort", u64::MAX, u64::MAX);
+    controller.record_query_operator_spill("sort", 1, 1);
+    let report = query.observation().report();
+    let sort = report
+        .spill_attribution
+        .operators
+        .into_iter()
+        .flatten()
+        .find(|entry| entry.operator == "sort")
+        .unwrap();
+    assert_eq!(sort.counters.logical_bytes, u64::MAX);
+    assert_eq!(sort.counters.created_runs, u64::MAX);
+}

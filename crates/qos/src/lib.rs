@@ -38,7 +38,8 @@ pub mod unstable {
         ElasticMemoryError, ElasticMemoryEvents, ElasticMemoryLease, ElasticMemoryObservation,
         ElasticMemoryOwnershipReport, ElasticMemoryPhase, ElasticMemoryPolicy, ElasticMemoryPool,
         ElasticMemoryPoolSnapshot, ElasticMemoryReclaimer, ElasticMemoryRequest,
-        ElasticQueryMemory, ElasticQueryMemoryDiagnostics, ElasticQueryMemorySnapshot,
+        ElasticOperatorSpill, ElasticQueryMemory, ElasticQueryMemoryDiagnostics,
+        ElasticQueryMemorySnapshot, ElasticSpillAttribution, ElasticSpillCounters,
     };
 
     /// Unstable diagnostics for benchmarks; no compatibility guarantee.

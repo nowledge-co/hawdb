@@ -258,6 +258,14 @@ fn spill_summary_waits_for_merge_children_and_survives_unwind() {
     assert_eq!(events.completed_spill_trackers, 1);
     assert_eq!(events.logical_spill_bytes, 456);
     assert_eq!(events.spill_runs, 3);
+    let attribution = query.observation().report().spill_attribution;
+    let entry = attribution.operators[0].unwrap();
+    assert_eq!(entry.operator, "summary-test");
+    assert_eq!(entry.counters.settled_trackers, 1);
+    assert_eq!(entry.counters.logical_bytes, 456);
+    assert_eq!(entry.counters.created_runs, 3);
+    assert_eq!(attribution.operators.iter().flatten().count(), 1);
+    assert_eq!(attribution.overflow, Default::default());
     drop((ledger, task, query));
     assert_eq!(pool.snapshot().granted_bytes, 0);
 }

@@ -265,3 +265,9 @@ pairwise and encoded-sort compaction; parallel waves within a level count once.
 They exclude final output replay and graph-index maintenance. Do not interpret
 created runs, interrupted levels or these limited counters as total physical I/O
 passes. They are available only when the observed elastic path is selected.
+
+`spill_attribution` retains at most eight static operator labels plus an explicit
+`overflow` bucket. Byte/run totals appear only once each shared tracker and all
+its children settle; pass counters can appear earlier. Compare final bucket sums
+with aggregate events, preserving overflow. Labels aggregate categories rather
+than plan-node IDs and do not identify the cause of terminal query failure.

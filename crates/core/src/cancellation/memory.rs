@@ -159,6 +159,18 @@ pub trait RuntimeMemoryController: std::fmt::Debug + Send + Sync {
     #[doc(hidden)]
     fn record_query_spill_pass(&self, _completed: bool) {}
 
+    /// Attribute a settled tracker without requiring existing controllers to
+    /// implement per-operator diagnostics. Labels must be static, not query text.
+    #[doc(hidden)]
+    fn record_query_operator_spill(&self, _operator: &'static str, logical_bytes: u64, runs: u64) {
+        self.record_query_spill(logical_bytes, runs);
+    }
+
+    #[doc(hidden)]
+    fn record_query_operator_spill_pass(&self, _operator: &'static str, completed: bool) {
+        self.record_query_spill_pass(completed);
+    }
+
     /// Protect an additional simultaneous workspace minimum. Fixed controllers
     /// return None; elastic controllers must admit it before returning a guard.
     /// Call outside allocation-ledger locks, before allocating the workspace.

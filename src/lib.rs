@@ -48,8 +48,9 @@ pub mod experimental {
         ElasticBenefitPolicy, ElasticMemoryBenefit, ElasticMemoryBenefitSnapshot,
         ElasticMemoryError, ElasticMemoryEvents, ElasticMemoryLease, ElasticMemoryObservation,
         ElasticMemoryOwnershipReport, ElasticMemoryPhase, ElasticMemoryPolicy, ElasticMemoryPool,
-        ElasticMemoryPoolSnapshot, ElasticMemoryRequest, ElasticQueryMemory,
-        ElasticQueryMemoryDiagnostics, ElasticQueryMemorySnapshot,
+        ElasticMemoryPoolSnapshot, ElasticMemoryRequest, ElasticOperatorSpill, ElasticQueryMemory,
+        ElasticQueryMemoryDiagnostics, ElasticQueryMemorySnapshot, ElasticSpillAttribution,
+        ElasticSpillCounters,
     };
     #[cfg(feature = "tokio-runtime")]
     pub use hawdb_runtime_tokio::admit_elastic_memory;

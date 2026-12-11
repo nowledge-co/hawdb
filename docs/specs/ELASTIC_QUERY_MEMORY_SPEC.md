@@ -207,8 +207,9 @@ these counters are not physical-write or successful-run counts. Counters saturat
 and do not infer terminal causes. The optional defaulted controller callback runs
 outside allocation locks, once per shared tracker, with panic isolation. No
 per-row callback or new per-tracker Arc allocation is introduced; optional summary
-metadata lives inside the existing shared admission allocation. Complete failure
-operator/pass attribution remains qualification work.
+metadata lives inside the existing shared admission allocation. Bounded static
+operator attribution retains partial summaries after failure; it does not identify
+which operator caused the query's terminal error.
 Focused ownership, queue and completion regressions cover these boundaries;
 full contention and fault qualification remains required.
 
@@ -694,5 +695,25 @@ sort. Parallel waves within one level count once. Error, cancellation and unwind
 settle entered scopes as interrupted; diagnostic callback panics never replace
 the original failure. Fixed execution creates no diagnostic allocation. These
 counters exclude final output replay and graph-index maintenance, and do not
-represent physical I/O or total query passes. Per-operator failure attribution
-and complete I/O amplification qualification remain outstanding.
+represent physical I/O or total query passes. Complete I/O amplification
+qualification remains outstanding.
+
+### Bounded partial spill attribution
+
+Each elastic query record keeps eight static operator labels and one overflow
+counter bucket. Each bucket separates settled trackers, logical accepted bytes,
+created runs, completed levels and interrupted levels. Matching labels aggregate
+across plan nodes. After capacity is reached, previously retained labels still
+update their own bucket; unseen labels and legacy unlabelled callbacks update
+overflow. Aggregate counters and attribution update under one lock and saturate.
+The fixed array is control metadata outside the payload budget, retained by any
+host-owned observation; hosts must bound their observation history. No per-row
+callback, unbounded map, dynamic label string or extra allocation is introduced.
+
+The shared root tracker supplies its operator label after every merge child
+settles, including unwind. Compaction progress can appear before the tracker byte
+summary. A concurrent snapshot must not treat an unsettled tracker as zero work.
+Attribution proves work performed by a category, not causal blame for an error:
+the query terminal outcome remains separate. Existing controller implementations
+receive the legacy aggregate callbacks through default forwarding. No binding
+ABI, supported report layout, error code, persistent format or default changes.

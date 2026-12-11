@@ -1,7 +1,7 @@
 // Copyright 2026 Nowledge
 // SPDX-License-Identifier: Apache-2.0
 
-use hawdb::experimental::ElasticQueryReport;
+use hawdb::experimental::{ElasticQueryReport, ElasticSpillCounters};
 use serde_json::{json, Value};
 
 pub fn report(report: ElasticQueryReport) -> Value {
@@ -17,10 +17,18 @@ pub fn report(report: ElasticQueryReport) -> Value {
             "reclaim_attempts":memory.events.reclaim_attempts,
             "reclaim_callback_passes":memory.events.reclaim_callback_passes,
             "recovered_retries":memory.events.recovered_retries,
+            "completed_spill_trackers":memory.events.completed_spill_trackers,
             "logical_spill_bytes":memory.events.logical_spill_bytes,
             "spill_runs":memory.events.spill_runs,
             "completed_compaction_passes":memory.events.completed_compaction_passes,
             "interrupted_compaction_passes":memory.events.interrupted_compaction_passes,
+            "spill_attribution": {
+                "operators": memory.spill_attribution.operators.iter().flatten().map(|entry| json!({
+                    "operator": entry.operator,
+                    "counters": spill_counters(entry.counters),
+                })).collect::<Vec<_>>(),
+                "overflow": spill_counters(memory.spill_attribution.overflow),
+            },
             "hard_refusals":memory.events.hard_limit_refusals,
             "capacity_refusals":memory.events.capacity_refusals,
             "governor_refusals":memory.events.governor_refusals,
@@ -42,4 +50,14 @@ pub fn report(report: ElasticQueryReport) -> Value {
         })
     });
     json!({"outcome":format!("{:?}",report.outcome), "memory":memory, "execution":execution})
+}
+
+fn spill_counters(counters: ElasticSpillCounters) -> Value {
+    json!({
+        "settled_trackers": counters.settled_trackers,
+        "logical_bytes": counters.logical_bytes,
+        "created_runs": counters.created_runs,
+        "completed_compaction_passes": counters.completed_compaction_passes,
+        "interrupted_compaction_passes": counters.interrupted_compaction_passes,
+    })
 }
