@@ -143,6 +143,115 @@ fn ordinary_reader_protects(
         .is_some_and(|root_pins| root_pins.contains_key(&key))
 }
 
+#[derive(Default)]
+struct RootServingAccess {
+    active_readers: usize,
+    exclusive_migration: bool,
+}
+
+/// Process-local reader/migration exclusion table keyed by canonical directory
+/// identity. Prevents pre-ready startup format migration from running while any
+/// serving [`super::SearchOutOfCoreReader`] is already open on the root, and
+/// rejects new serving opens while exclusive migration is active.
+static SERVING_ACCESS: LazyLock<Mutex<BTreeMap<SourceDirectoryIdentity, RootServingAccess>>> =
+    LazyLock::new(|| Mutex::new(BTreeMap::new()));
+
+#[derive(Debug)]
+pub(in crate::out_of_core) struct ServingReaderGuard {
+    identity: SourceDirectoryIdentity,
+}
+
+impl ServingReaderGuard {
+    pub(in crate::out_of_core) fn acquire(identity: SourceDirectoryIdentity) -> Result<Self> {
+        let mut table = SERVING_ACCESS
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let entry = table.entry(identity).or_default();
+        if entry.exclusive_migration {
+            return Err(HawDBError::ProjectionBusy);
+        }
+        entry.active_readers = entry.active_readers.checked_add(1).ok_or_else(|| {
+            HawDBError::Execution("search serving reader count overflow".to_string())
+        })?;
+        Ok(Self { identity })
+    }
+}
+
+impl Drop for ServingReaderGuard {
+    fn drop(&mut self) {
+        let mut table = SERVING_ACCESS
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let remove = if let Some(entry) = table.get_mut(&self.identity) {
+            entry.active_readers = entry.active_readers.saturating_sub(1);
+            entry.active_readers == 0 && !entry.exclusive_migration
+        } else {
+            false
+        };
+        if remove {
+            table.remove(&self.identity);
+        }
+    }
+}
+
+#[derive(Debug)]
+pub(in crate::out_of_core) struct ExclusiveMigrationGuard {
+    identity: SourceDirectoryIdentity,
+    released: bool,
+}
+
+impl ExclusiveMigrationGuard {
+    pub(in crate::out_of_core) fn acquire(identity: SourceDirectoryIdentity) -> Result<Self> {
+        let mut table = SERVING_ACCESS
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let entry = table.entry(identity).or_default();
+        if entry.exclusive_migration || entry.active_readers > 0 {
+            return Err(HawDBError::ProjectionBusy);
+        }
+        entry.exclusive_migration = true;
+        Ok(Self {
+            identity,
+            released: false,
+        })
+    }
+
+    /// Atomically clears exclusive migration mode and hands off into one active
+    /// serving reader guard with zero window between the two states.
+    pub(in crate::out_of_core) fn transition_to_serving_reader(mut self) -> ServingReaderGuard {
+        let mut table = SERVING_ACCESS
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let entry = table.entry(self.identity).or_default();
+        entry.exclusive_migration = false;
+        entry.active_readers = entry.active_readers.saturating_add(1);
+        self.released = true;
+        ServingReaderGuard {
+            identity: self.identity,
+        }
+    }
+}
+
+impl Drop for ExclusiveMigrationGuard {
+    fn drop(&mut self) {
+        if self.released {
+            return;
+        }
+        let mut table = SERVING_ACCESS
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let remove = if let Some(entry) = table.get_mut(&self.identity) {
+            entry.exclusive_migration = false;
+            entry.active_readers == 0
+        } else {
+            false
+        };
+        if remove {
+            table.remove(&self.identity);
+        }
+    }
+}
+
 struct Registry {
     roots: LinkedList<Entry>,
     publishers: LinkedList<PublisherEntry>,

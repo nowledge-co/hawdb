@@ -482,6 +482,18 @@ impl SearchOutOfCoreGenerationWriter {
     }
 
     // Delta admission creates the same root before converting input rows.
+    pub(in crate::out_of_core) fn create_with_host_admission(
+        root: impl AsRef<Path>,
+        options: SearchOutOfCoreGenerationBuildOptions,
+        task_context: RuntimeTaskContext,
+        host_admission: Option<std::sync::Arc<hawdb_qos::RuntimePermit>>,
+    ) -> Result<Self> {
+        let mut memory = BuildMemory::new(&task_context)?;
+        memory.host_admission = host_admission;
+        let options = context_memory::Options::new(options, &memory, &task_context)?;
+        Self::create_with_memory(root, options, task_context, memory)
+    }
+
     fn create_with_memory(
         root: impl AsRef<Path>,
         options: context_memory::Options,

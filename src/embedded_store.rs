@@ -2778,6 +2778,71 @@ impl EmbeddedStore {
         // Project metadata can open without recovering main's data runtime.
         // Readiness requires data admission before any host schema mutation.
         graph.database().commit_epoch()?;
+        let default_search_range_read_config = SearchRangeReadConfig {
+            io_depth: graph.runtime_governor_snapshot().limits.foreground_io_depth,
+            ..SearchRangeReadConfig::default()
+        };
+
+        // Acquire the sibling search projection descriptor domain and preflight
+        // all deterministic search / ownership / governor checks BEFORE
+        // committing any durable schema migration or one-way format rewrite.
+        let create_search = matches!(
+            &options.search_projection_open_mode,
+            SearchProjectionOpenMode::FullResidencyMaintenance
+        );
+        let _search_namespace = match (&options.search_projection_path, namespace_anchor.as_deref())
+        {
+            (Some(path), Some(anchor)) => Some(
+                hawdb_storage::file_descriptors::ProjectFileDescriptors::acquire_component_with_namespace_anchor(
+                    path,
+                    create_search,
+                    anchor,
+                )?,
+            ),
+            _ => None,
+        };
+        if let Some(path) = options.search_projection_path.as_deref()
+            && !options.externally_owned_search_kinds_reset
+        {
+            // Read-only preflight (`may_record = false`): catches ownership
+            // mismatches and corrupt markers before durable schema commits or
+            // one-way search format upgrades.
+            crate::search::projection_ownership::reconcile(
+                path,
+                &options.externally_owned_search_kinds,
+                false,
+            )?;
+        }
+        enum PreflightedIncrementalSearch {
+            None,
+            Opened(Box<OutOfCoreSearchProjection>),
+            Migration(Box<incremental_search::PreflightedIncrementalSearchMigration>),
+        }
+        let preflighted_incremental = match (
+            options.search_projection_path.as_deref(),
+            &options.search_projection_open_mode,
+            &options.search_storage_format_migration,
+        ) {
+            (
+                Some(path),
+                SearchProjectionOpenMode::IncrementalMaintenance(maintenance),
+                Some(migration),
+            ) => PreflightedIncrementalSearch::Migration(Box::new(
+                OutOfCoreSearchProjection::preflight_incremental_with_storage_migration(
+                    path,
+                    (**maintenance).clone(),
+                    migration,
+                    &graph,
+                )?,
+            )),
+            (Some(path), SearchProjectionOpenMode::IncrementalMaintenance(maintenance), None) => {
+                PreflightedIncrementalSearch::Opened(Box::new(
+                    OutOfCoreSearchProjection::open_incremental(path, (**maintenance).clone())?,
+                ))
+            }
+            _ => PreflightedIncrementalSearch::None,
+        };
+
         // One commit for every registered owner: each schema commit forces a
         // canonical row checkpoint, so per-owner commits would pay N (#1942).
         if !options.system_schema_registries.is_empty() {
@@ -2786,31 +2851,9 @@ impl EmbeddedStore {
                 .apply_schema_migration_registries(&options.system_schema_registries)?;
         }
         report.graph_opened = true;
-        let default_search_range_read_config = SearchRangeReadConfig {
-            io_depth: graph.runtime_governor_snapshot().limits.foreground_io_depth,
-            ..SearchRangeReadConfig::default()
-        };
         let Some(path) = options.search_projection_path.as_ref() else {
             return Ok((Self::new(graph, None), report));
         };
-        // A sibling search projection is a separate descriptor domain. Admit
-        // the same explicit host boundary before its internal component opens;
-        // the returned index/reader retains that domain after this guard drops.
-        // Reader modes must not create or synchronize an absent projection.
-        let create_search = matches!(
-            &options.search_projection_open_mode,
-            SearchProjectionOpenMode::FullResidencyMaintenance
-        );
-        let _search_namespace = namespace_anchor
-            .as_deref()
-            .map(|anchor| {
-                hawdb_storage::file_descriptors::ProjectFileDescriptors::acquire_component_with_namespace_anchor(
-                    path,
-                    create_search,
-                    anchor,
-                )
-            })
-            .transpose()?;
         match &options.search_projection_open_mode {
             SearchProjectionOpenMode::FullResidencyMaintenance => {
                 let mut projection = SearchProjection::open(path)?;
@@ -2822,22 +2865,16 @@ impl EmbeddedStore {
                 report.search_projection_opened = true;
                 Ok((Self::new(graph, Some(projection)), report))
             }
-            SearchProjectionOpenMode::IncrementalMaintenance(maintenance) => {
-                let (projection, migration_report) = if let Some(migration) =
-                    &options.search_storage_format_migration
-                {
-                    let (projection, migration_report) =
-                        OutOfCoreSearchProjection::open_incremental_with_storage_migration(
-                            path,
-                            (**maintenance).clone(),
-                            migration,
-                        )?;
-                    (projection, Some(migration_report))
-                } else {
-                    (
-                        OutOfCoreSearchProjection::open_incremental(path, (**maintenance).clone())?,
-                        None,
-                    )
+            SearchProjectionOpenMode::IncrementalMaintenance(_) => {
+                let (projection, migration_report) = match preflighted_incremental {
+                    PreflightedIncrementalSearch::Migration(preflighted) => {
+                        let (projection, migration_report) = preflighted.execute()?;
+                        (projection, Some(migration_report))
+                    }
+                    PreflightedIncrementalSearch::Opened(projection) => (*projection, None),
+                    PreflightedIncrementalSearch::None => {
+                        unreachable!("incremental maintenance was preflighted above")
+                    }
                 };
                 report.search_projection_opened = true;
                 let mut store = Self::new_with_out_of_core_search(

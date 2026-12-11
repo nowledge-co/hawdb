@@ -150,17 +150,44 @@ impl EmbeddedStoreOpenOptions {
     }
 }
 
+pub(super) struct PreflightedIncrementalSearchMigration {
+    path: PathBuf,
+    options: IncrementalSearchMaintenanceOptions,
+    migration: crate::search::StartupSearchStorageMigration,
+    permit: Option<Arc<RuntimePermit>>,
+}
+
+impl PreflightedIncrementalSearchMigration {
+    pub(super) fn execute(
+        self,
+    ) -> Result<(
+        OutOfCoreSearchProjection,
+        crate::SearchStorageMigrationReport,
+    )> {
+        let (reader, report) = self.migration.execute(self.permit)?;
+        Ok((
+            OutOfCoreSearchProjection {
+                reader: Arc::new(reader),
+                maintenance: Some((self.path, self.options)),
+            },
+            report,
+        ))
+    }
+}
+
 impl OutOfCoreSearchProjection {
-    pub(super) fn open_incremental_with_storage_migration(
+    /// Preflights an opt-in pre-ready startup storage format migration without
+    /// mutating disk, acquiring exclusive reader/publication ownership and (when
+    /// a rewrite is required) a real host `RuntimeGovernor` permit before any
+    /// schema or format mutation commits.
+    pub(super) fn preflight_incremental_with_storage_migration(
         path: &Path,
         options: IncrementalSearchMaintenanceOptions,
         migration: &crate::SearchStorageMigrationOptions,
-    ) -> Result<(Self, crate::SearchStorageMigrationReport)> {
+        graph: &EmbeddedGraph,
+    ) -> Result<PreflightedIncrementalSearchMigration> {
         options.validate()?;
-        let task = RuntimeTaskContext::default().with_memory_reservation(
-            hawdb_core::RuntimeMemoryReservation::new(options.working_memory_bytes.get(), 0),
-        );
-        let (reader, report) = SearchOutOfCoreReader::open_with_storage_migration(
+        let preflighted = SearchOutOfCoreReader::preflight_startup_storage_migration_internal(
             path,
             options.reader_config.clone(),
             options.build_options.analyzer_lexicon.clone(),
@@ -169,15 +196,25 @@ impl OutOfCoreSearchProjection {
             )?
             .with_max_document_tokens(options.build_options.lexical_max_document_tokens),
             migration,
-            task,
         )?;
-        Ok((
-            Self {
-                reader: Arc::new(reader),
-                maintenance: Some((path.to_path_buf(), options)),
-            },
-            report,
-        ))
+        let permit = if preflighted.needs_rewrite() {
+            Some(Arc::new(
+                graph.try_admit_runtime(
+                    RuntimeWorkRequest::background_maintenance(options.working_memory_bytes.get())
+                        .with_io_slots(1)
+                        .with_blocking(true)
+                        .with_label("startup_search_storage_migration"),
+                )?,
+            ))
+        } else {
+            None
+        };
+        Ok(PreflightedIncrementalSearchMigration {
+            path: path.to_path_buf(),
+            options,
+            migration: preflighted,
+            permit,
+        })
     }
 
     pub(super) fn open_incremental(

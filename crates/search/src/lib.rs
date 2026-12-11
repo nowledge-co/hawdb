@@ -108,6 +108,8 @@ mod out_of_core;
 pub use out_of_core::manifest_limit::test_override::{
     override_out_of_core_manifest_limit_for_tests, SearchManifestLimitOverride,
 };
+#[doc(hidden)]
+pub use out_of_core::StartupSearchStorageMigration;
 #[cfg(feature = "test-support")]
 #[doc(hidden)]
 pub use out_of_core::{

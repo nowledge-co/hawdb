@@ -333,6 +333,7 @@ pub(crate) fn open_stationary_candidate(
         admission: Some(&admission),
         project: Some(&project),
         max_artifact_read_bytes: max_artifact_read_bytes.get(),
+        allow_under_exclusive_migration: false,
     })?;
     let shared_bytes = std::mem::size_of::<SharedCandidateView>()
         .checked_add(2 * std::mem::size_of::<usize>())
@@ -356,6 +357,8 @@ mod hydration;
 mod metadata_blocks;
 mod metadata_query;
 mod migration;
+#[doc(hidden)]
+pub use migration::StartupSearchStorageMigration;
 use migration::VectorStorageMode;
 #[cfg(feature = "test-support")]
 pub use migration::{
@@ -654,6 +657,9 @@ pub struct SearchOutOfCoreReader {
     /// Directory identity captured at open (0 persistent FDs), used to acquire
     /// per-artifact RAII cleanup pins on demand when the LRU pool evicts a file.
     root_identity: Option<hawdb_storage::file_io::SourceDirectoryIdentity>,
+    /// Process-local serving reader guard preventing exclusive startup format
+    /// migration from running while any serving reader is open on this root.
+    _serving_access: Option<Arc<root_registry::ServingReaderGuard>>,
 }
 
 /// One immutable group of search artifacts selected by an out-of-core manifest.
@@ -2589,6 +2595,30 @@ impl SearchOutOfCoreReader {
             admission: None,
             project: None,
             max_artifact_read_bytes: u64::MAX,
+            allow_under_exclusive_migration: false,
+        })?
+        .into_ordinary()
+    }
+
+    pub(super) fn open_for_exclusive_migration(
+        path: impl AsRef<Path>,
+        config: SearchOutOfCoreConfig,
+        analyzer_lexicon: SearchAnalyzerLexicon,
+        lexical_source_policy: SearchLexicalSourcePolicy,
+    ) -> Result<Self> {
+        admitted_root::open(admitted_root::OpenContext {
+            root: path.as_ref(),
+            publication: None,
+            stationary: None,
+            expected_stationary_manifest: None,
+            config,
+            analyzer_lexicon,
+            lexical_term_policy: SearchLexicalTermPolicy::default(),
+            lexical_source_policy,
+            admission: None,
+            project: None,
+            max_artifact_read_bytes: u64::MAX,
+            allow_under_exclusive_migration: true,
         })?
         .into_ordinary()
     }
@@ -2809,6 +2839,7 @@ impl SearchOutOfCoreReader {
                 content_cache: reader.content_cache.clone(),
                 fd_pool: reader.fd_pool.clone(),
                 root_identity: reader.root_identity,
+                _serving_access: reader._serving_access.clone(),
             };
             *reader = Arc::new(next);
         }
@@ -8109,6 +8140,7 @@ mod tests {
                 publication: None,
                 stationary: None,
                 expected_stationary_manifest: None,
+                allow_under_exclusive_migration: false,
             })
             .unwrap()
         };
