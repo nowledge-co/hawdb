@@ -27,6 +27,13 @@ pub(crate) trait SharedDatabaseOwner: Debug + Send + Sync {
     fn try_lock(&self) -> Result<Option<SharedDatabaseGuard<'_>>>;
     fn is_poisoned(&self) -> bool;
     fn read_view(&self) -> Result<Arc<super::publication::PublishedConcurrentRead>>;
+    /// Returns the reader pin id of an idle internal read publication (if any)
+    /// while the caller holds the owner's writer lock.
+    fn idle_published_pin_id(&self) -> Result<Option<u64>>;
+    /// Retires an idle internal read publication (if any) while the caller
+    /// holds the owner's writer lock so reclamation can sweep superseded
+    /// generations. Active borrowed queries/readers keep their own pins.
+    fn retire_idle_published_view(&self) -> Result<()>;
 }
 
 pub(super) enum DatabaseOwner {

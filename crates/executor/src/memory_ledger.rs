@@ -18,7 +18,43 @@ use hawdb_core::{
     HawDBError, ResourceBudgetError, ResourceBudgetKind, ResourceBudgetScope, Result,
 };
 use std::num::NonZeroUsize;
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, Weak};
+
+/// Optional query-scoped cache registered with a [`QueryMemoryLedger`] so
+/// mandatory reservations (`reserve`, `grow`) can reclaim cached memory
+/// incrementally before refusing with `ResourceBudgetExceeded`.
+///
+/// Implementations must release any dropped `QueryMemoryLease`s *outside*
+/// their own internal mutexes to keep lock ordering acyclic, and must never
+/// invoke mandatory `reserve` / `grow` recursively inside `reclaim`.
+pub trait QueryMemoryReclaimer: Send + Sync {
+    /// Releases up to (or at least) `needed_bytes` of cached query memory and
+    /// returns the number of bytes reclaimed.
+    fn reclaim(&self, needed_bytes: usize) -> usize;
+}
+
+/// Unregisters a [`QueryMemoryReclaimer`] from its [`QueryMemoryLedger`] when
+/// dropped.
+pub struct QueryMemoryReclaimerGuard {
+    ledger: Arc<QueryMemoryLedgerInner>,
+    id: u64,
+}
+
+impl std::fmt::Debug for QueryMemoryReclaimerGuard {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("QueryMemoryReclaimerGuard")
+            .field("id", &self.id)
+            .finish()
+    }
+}
+
+impl Drop for QueryMemoryReclaimerGuard {
+    fn drop(&mut self) {
+        let mut reclaimers = lock_recover(&self.ledger.reclaimers);
+        reclaimers.retain(|(id, _)| *id != self.id);
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum QueryMemoryClass {
@@ -79,11 +115,22 @@ pub struct QueryMemoryLedger {
     file_descriptors: Option<hawdb_storage_contracts::spill_io::SpillIoContext>,
 }
 
-#[derive(Debug)]
 struct QueryMemoryLedgerInner {
     budget_bytes: usize,
     budget_option: &'static str,
     state: Mutex<QueryMemoryLedgerState>,
+    next_reclaimer_id: AtomicU64,
+    reclaimers: Mutex<Vec<(u64, Weak<dyn QueryMemoryReclaimer>)>>,
+}
+
+impl std::fmt::Debug for QueryMemoryLedgerInner {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("QueryMemoryLedgerInner")
+            .field("budget_bytes", &self.budget_bytes)
+            .field("budget_option", &self.budget_option)
+            .field("state", &self.state)
+            .finish()
+    }
 }
 
 /// Operators register their accounts while the plan is set up. Reserving room
@@ -247,9 +294,20 @@ impl QueryMemoryLedger {
                     accounts: Vec::with_capacity(INITIAL_ACCOUNT_CAPACITY),
                     ..QueryMemoryLedgerState::default()
                 }),
+                next_reclaimer_id: AtomicU64::new(1),
+                reclaimers: Mutex::new(Vec::new()),
             }),
             file_descriptors: None,
         }
+    }
+
+    /// Registers an optional cache reclaimer that mandatory reservations will
+    /// ask to evict incrementally before returning `ResourceBudgetExceeded`.
+    pub fn register_reclaimer(
+        &self,
+        reclaimer: Weak<dyn QueryMemoryReclaimer>,
+    ) -> QueryMemoryReclaimerGuard {
+        self.inner.register_reclaimer(reclaimer)
     }
 
     /// Bind query IO to its store while retaining the existing memory ledger.
@@ -344,31 +402,105 @@ impl QueryMemoryLedger {
 }
 
 impl QueryMemoryLedgerInner {
+    fn register_reclaimer(
+        self: &Arc<Self>,
+        reclaimer: Weak<dyn QueryMemoryReclaimer>,
+    ) -> QueryMemoryReclaimerGuard {
+        let id = self.next_reclaimer_id.fetch_add(1, Ordering::Relaxed);
+        let mut reclaimers = lock_recover(&self.reclaimers);
+        reclaimers.retain(|(_, existing)| existing.strong_count() > 0);
+        reclaimers.push((id, reclaimer));
+        QueryMemoryReclaimerGuard {
+            ledger: Arc::clone(self),
+            id,
+        }
+    }
+
+    fn reclaim(&self, needed_bytes: usize) -> usize {
+        if needed_bytes == 0 {
+            return 0;
+        }
+        let live: Vec<Arc<dyn QueryMemoryReclaimer>> = {
+            let mut reclaimers = lock_recover(&self.reclaimers);
+            let mut active = Vec::with_capacity(reclaimers.len());
+            reclaimers.retain(|(_, weak)| {
+                if let Some(strong) = weak.upgrade() {
+                    active.push(strong);
+                    true
+                } else {
+                    false
+                }
+            });
+            active
+        };
+        let mut reclaimed = 0usize;
+        for reclaimer in live {
+            if reclaimed >= needed_bytes {
+                break;
+            }
+            let remaining = needed_bytes.saturating_sub(reclaimed);
+            reclaimed = reclaimed.saturating_add(reclaimer.reclaim(remaining));
+        }
+        reclaimed
+    }
+
     fn reserve(&self, account_id: u64, bytes: usize) -> Result<()> {
+        match self.reserve_once(account_id, bytes) {
+            Ok(()) => Ok(()),
+            Err((_, Some(shortfall))) if self.reclaim(shortfall) > 0 => self
+                .reserve_once(account_id, bytes)
+                .map_err(|(retry_error, _)| retry_error),
+            Err((error, _)) => Err(error),
+        }
+    }
+
+    fn reserve_without_reclaim(&self, account_id: u64, bytes: usize) -> Result<()> {
+        self.reserve_once(account_id, bytes)
+            .map_err(|(error, _)| error)
+    }
+
+    fn reserve_once(
+        &self,
+        account_id: u64,
+        bytes: usize,
+    ) -> std::result::Result<(), (HawDBError, Option<usize>)> {
         if bytes == 0 {
             return Ok(());
         }
         let mut state = lock_recover(&self.state);
         let account = state.account(account_id).ok_or_else(|| {
-            HawDBError::Execution("query memory account is no longer registered".to_string())
+            (
+                HawDBError::Execution("query memory account is no longer registered".to_string()),
+                None,
+            )
         })?;
         let class = account.class;
         let owner = &account.owner;
         let account_budget = account.budget_bytes;
         let account_next = account.used_bytes.checked_add(bytes).ok_or_else(|| {
-            account.account_budget_error(
-                bytes,
-                format!(
-                    "query memory account {owner} ({}) byte accounting overflow",
-                    class.as_str()
+            (
+                account.account_budget_error(
+                    bytes,
+                    format!(
+                        "query memory account {owner} ({}) byte accounting overflow",
+                        class.as_str()
+                    ),
                 ),
+                None,
             )
         })?;
         if account_next > account_budget {
-            return Err(account.account_budget_error(bytes, format!(
-                "query memory account {owner} ({}) would use {account_next} bytes, exceeding its {account_budget}-byte budget",
-                class.as_str()
-            )));
+            let shortfall = account_next.saturating_sub(account_budget);
+            return Err((
+                account.account_budget_error(
+                    bytes,
+                    format!(
+                        "query memory account {owner} ({}) would use {account_next} bytes, exceeding its {account_budget}-byte budget",
+                        class.as_str()
+                    ),
+                ),
+                Some(shortfall),
+            ));
         }
         let query_error = |message| {
             account.budget_error(
@@ -381,17 +513,24 @@ impl QueryMemoryLedgerInner {
             )
         };
         let root_next = state.used_bytes.checked_add(bytes).ok_or_else(|| {
-            query_error(format!(
-                "query memory ledger byte accounting overflow while charging {owner} ({})",
-                class.as_str()
-            ))
+            (
+                query_error(format!(
+                    "query memory ledger byte accounting overflow while charging {owner} ({})",
+                    class.as_str()
+                )),
+                None,
+            )
         })?;
         if root_next > self.budget_bytes {
-            return Err(query_error(format!(
-                "query memory ledger would use {root_next} bytes while charging {owner} ({}), exceeding query_memory_bytes {}",
-                class.as_str(),
-                self.budget_bytes
-            )));
+            let shortfall = root_next.saturating_sub(self.budget_bytes);
+            return Err((
+                query_error(format!(
+                    "query memory ledger would use {root_next} bytes while charging {owner} ({}), exceeding query_memory_bytes {}",
+                    class.as_str(),
+                    self.budget_bytes
+                )),
+                Some(shortfall),
+            ));
         }
 
         // All checks precede the hierarchical counter updates.
@@ -700,8 +839,32 @@ impl QueryMemoryAccount {
         self.ledger.inner.can_reserve(self.account_id, bytes)
     }
 
+    pub fn register_reclaimer(
+        &self,
+        reclaimer: Weak<dyn QueryMemoryReclaimer>,
+    ) -> QueryMemoryReclaimerGuard {
+        self.ledger.register_reclaimer(reclaimer)
+    }
+
     pub fn reserve(&self, bytes: usize) -> Result<QueryMemoryLease> {
         self.ledger.inner.reserve(self.account_id, bytes)?;
+        Ok(QueryMemoryLease {
+            owner: LeaseOwner {
+                ledger: Arc::clone(&self.ledger.inner),
+                account_id: self.account_id,
+                _backing: self.backing.clone(),
+            },
+            bytes,
+        })
+    }
+
+    /// Reserves optional cache memory without invoking registered reclaimers,
+    /// so opportunistic cache inserts never evict peer caches or reenter
+    /// reclamation.
+    pub fn try_reserve_opportunistic(&self, bytes: usize) -> Result<QueryMemoryLease> {
+        self.ledger
+            .inner
+            .reserve_without_reclaim(self.account_id, bytes)?;
         Ok(QueryMemoryLease {
             owner: LeaseOwner {
                 ledger: Arc::clone(&self.ledger.inner),
@@ -1144,6 +1307,72 @@ mod tests {
         });
 
         assert!(result.is_err());
+        assert_eq!(ledger.snapshot().used_bytes, 0);
+    }
+
+    #[test]
+    fn registered_reclaimer_evicts_incrementally_before_refusal() {
+        struct StubCache {
+            entries: Mutex<Vec<QueryMemoryLease>>,
+        }
+
+        impl QueryMemoryReclaimer for StubCache {
+            fn reclaim(&self, needed_bytes: usize) -> usize {
+                let mut dropped = Vec::new();
+                let mut reclaimed = 0usize;
+                {
+                    let mut entries = self.entries.lock().unwrap();
+                    while reclaimed < needed_bytes {
+                        let Some(lease) = entries.pop() else {
+                            break;
+                        };
+                        reclaimed += lease.bytes();
+                        dropped.push(lease);
+                    }
+                }
+                drop(dropped);
+                reclaimed
+            }
+        }
+
+        let ledger = QueryMemoryLedger::new(NonZeroUsize::new(100).unwrap());
+        let cache_account = ledger.account(
+            QueryMemoryClass::ExternalRead,
+            "cache",
+            NonZeroUsize::new(100).unwrap(),
+        );
+        let work_account = ledger.account(
+            QueryMemoryClass::BlockingState,
+            "work",
+            NonZeroUsize::new(100).unwrap(),
+        );
+        let cache = Arc::new(StubCache {
+            entries: Mutex::new(vec![
+                cache_account.try_reserve_opportunistic(30).unwrap(),
+                cache_account.try_reserve_opportunistic(30).unwrap(),
+                cache_account.try_reserve_opportunistic(30).unwrap(),
+            ]),
+        });
+        let guard =
+            ledger.register_reclaimer(Arc::downgrade(&cache) as Weak<dyn QueryMemoryReclaimer>);
+
+        // Opportunistic insert fails without evicting existing entries.
+        assert!(cache_account.try_reserve_opportunistic(20).is_err());
+        assert_eq!(cache.entries.lock().unwrap().len(), 3);
+
+        // Mandatory reserve needs 20 bytes over the 10 bytes free -> evicts
+        // just ONE 30-byte entry, leaving two cached entries intact.
+        let work = work_account.reserve(30).unwrap();
+        assert_eq!(cache.entries.lock().unwrap().len(), 2);
+        assert_eq!(ledger.snapshot().used_bytes, 90);
+
+        // Once unregistered, subsequent reserves do not touch the cache.
+        drop(guard);
+        assert!(work_account.reserve(20).is_err());
+        assert_eq!(cache.entries.lock().unwrap().len(), 2);
+
+        drop(work);
+        cache.entries.lock().unwrap().clear();
         assert_eq!(ledger.snapshot().used_bytes, 0);
     }
 }

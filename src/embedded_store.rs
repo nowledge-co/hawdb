@@ -78,7 +78,9 @@ use resident_read::ResidentProjectionRef;
 mod handle;
 mod registered_search;
 use handle::*;
-pub use handle::{search_projection_delta_bytes, EmbeddedReadSnapshot, EmbeddedStoreHandle};
+pub use handle::{
+    search_projection_delta_bytes, EmbeddedReadLimits, EmbeddedReadSnapshot, EmbeddedStoreHandle,
+};
 use hawdb_optimizer::AdaptiveVectorBackendPolicy;
 use hawdb_qos::{
     IoConcurrencyBudget, RuntimeGovernor, RuntimeGovernorConfig, RuntimeGovernorSnapshot,
@@ -222,6 +224,8 @@ mod exact_candidate_tests;
 mod out_of_core_working_memory_tests;
 #[cfg(test)]
 mod projection_id_page_tests;
+#[cfg(test)]
+mod read_limits_tests;
 
 #[cfg(test)]
 mod runtime_status_facade_tests {
@@ -1977,9 +1981,149 @@ impl SearchProjection {
     }
 }
 
+#[derive(Debug)]
+pub(in crate::embedded_store) enum ActiveSearchProjection {
+    Resident(Box<SearchProjection>),
+    OutOfCore(Box<OutOfCoreSearchProjection>),
+}
+
+impl ActiveSearchProjection {
+    pub(in crate::embedded_store) fn resident(&self) -> Option<&SearchProjection> {
+        match self {
+            Self::Resident(projection) => Some(projection),
+            Self::OutOfCore(_) => None,
+        }
+    }
+
+    pub(in crate::embedded_store) fn resident_mut(&mut self) -> Option<&mut SearchProjection> {
+        match self {
+            Self::Resident(projection) => Some(projection),
+            Self::OutOfCore(_) => None,
+        }
+    }
+
+    pub(in crate::embedded_store) fn out_of_core(&self) -> Option<&OutOfCoreSearchProjection> {
+        match self {
+            Self::OutOfCore(projection) => Some(projection),
+            Self::Resident(_) => None,
+        }
+    }
+
+    pub(in crate::embedded_store) fn out_of_core_mut(
+        &mut self,
+    ) -> Option<&mut OutOfCoreSearchProjection> {
+        match self {
+            Self::OutOfCore(projection) => Some(projection),
+            Self::Resident(_) => None,
+        }
+    }
+
+    pub(in crate::embedded_store) fn as_external_ref(&self) -> SearchProjectionRef<'_> {
+        match self {
+            Self::Resident(projection) => {
+                SearchProjectionRef::Resident(ResidentProjectionRef::Live(projection))
+            }
+            Self::OutOfCore(projection) => SearchProjectionRef::OutOfCore(projection),
+        }
+    }
+
+    pub(in crate::embedded_store) fn freshness(&self) -> SearchProjectionFreshness {
+        match self {
+            Self::Resident(projection) => projection.freshness(),
+            Self::OutOfCore(projection) => projection.freshness(),
+        }
+    }
+
+    pub(in crate::embedded_store) fn external_seed_io_slots(&self) -> usize {
+        match self {
+            Self::Resident(projection) => projection.index().range_read_config().io_depth.get(),
+            Self::OutOfCore(_) => 1,
+        }
+    }
+
+    pub(in crate::embedded_store) fn publish(&self) -> PublishedSearchProjection {
+        match self {
+            Self::Resident(projection) => {
+                PublishedSearchProjection::Resident(projection.index().read_snapshot().publish())
+            }
+            Self::OutOfCore(projection) => {
+                PublishedSearchProjection::OutOfCore(Box::new(projection.read_snapshot()))
+            }
+        }
+    }
+}
+
+#[derive(Debug)]
+pub(in crate::embedded_store) enum PublishedSearchProjection {
+    Resident(crate::search::SearchIndexPublishedSnapshot),
+    OutOfCore(Box<OutOfCoreSearchProjection>),
+}
+
+impl PublishedSearchProjection {
+    pub(in crate::embedded_store) fn capture(&self) -> CapturedSearchProjection {
+        match self {
+            Self::Resident(published) => {
+                CapturedSearchProjection::Resident(published.snapshot().clone())
+            }
+            Self::OutOfCore(projection) => {
+                CapturedSearchProjection::OutOfCore(Box::new(projection.read_snapshot()))
+            }
+        }
+    }
+}
+
+pub(in crate::embedded_store) enum CapturedSearchProjection {
+    Resident(crate::search::SearchIndexReadSnapshot),
+    OutOfCore(Box<OutOfCoreSearchProjection>),
+}
+
+impl CapturedSearchProjection {
+    pub(in crate::embedded_store) fn retain(
+        self,
+        permit: &RuntimePermit,
+    ) -> Result<RetainedSearchProjection> {
+        match self {
+            Self::Resident(snapshot) => Ok(RetainedSearchProjection::Resident(
+                snapshot.retain_with_permit(permit)?,
+            )),
+            Self::OutOfCore(projection) => Ok(RetainedSearchProjection::OutOfCore(projection)),
+        }
+    }
+}
+
+pub(in crate::embedded_store) enum RetainedSearchProjection {
+    Resident(crate::search::SearchIndexReadLease),
+    OutOfCore(Box<OutOfCoreSearchProjection>),
+}
+
+impl RetainedSearchProjection {
+    pub(in crate::embedded_store) fn as_external_ref(&self) -> SearchProjectionRef<'_> {
+        match self {
+            Self::Resident(lease) => {
+                SearchProjectionRef::Resident(ResidentProjectionRef::Snapshot(lease.snapshot()))
+            }
+            Self::OutOfCore(projection) => SearchProjectionRef::OutOfCore(projection),
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(in crate::embedded_store) enum SearchProjectionRef<'a> {
+    Resident(ResidentProjectionRef<'a>),
+    OutOfCore(&'a OutOfCoreSearchProjection),
+}
+
+impl SearchProjectionRef<'_> {
+    pub(in crate::embedded_store) fn freshness(&self) -> SearchProjectionFreshness {
+        match self {
+            Self::Resident(projection) => projection.freshness(),
+            Self::OutOfCore(projection) => projection.freshness(),
+        }
+    }
+}
+
 struct SearchProjectionExternalReadOperator<'a> {
-    projection: Option<ResidentProjectionRef<'a>>,
-    out_of_core_projection: Option<&'a OutOfCoreSearchProjection>,
+    projection: Option<SearchProjectionRef<'a>>,
     vector_seed_execution_count: usize,
 }
 
@@ -2001,7 +2145,7 @@ impl SearchProjectionExternalReadOperator<'_> {
                 request.resources.result,
             )
         }?;
-        if let (Some(projection), None) = (self.projection, self.out_of_core_projection) {
+        if let Some(SearchProjectionRef::Resident(projection)) = self.projection {
             let default_task = RuntimeTaskContext::default();
             let task = request.resources.task_context.unwrap_or(&default_task);
             let scored = if complete {
@@ -2066,7 +2210,7 @@ impl SearchProjectionExternalReadOperator<'_> {
             }
             return Ok(output);
         }
-        if let (None, Some(projection)) = (self.projection, self.out_of_core_projection) {
+        if let Some(SearchProjectionRef::OutOfCore(projection)) = self.projection {
             let default_task = RuntimeTaskContext::default();
             let task = request.resources.task_context.unwrap_or(&default_task);
             let scored = if complete {
@@ -2123,9 +2267,6 @@ impl SearchProjectionExternalReadOperator<'_> {
             }
             return Ok(output);
         }
-        if self.projection.is_some() {
-            return Err(ambiguous_search_projection_error());
-        }
         Err(missing_search_projection_error())
     }
 }
@@ -2158,15 +2299,15 @@ impl crate::executor::ExternalReadOperator for SearchProjectionExternalReadOpera
             request.resources.max_working_memory_bytes.get(),
             request.resources.task_context,
         );
-        let output = match (self.projection, self.out_of_core_projection) {
-            (Some(projection), None) => projection.try_search_candidates_with_report_context(
-                &search_request,
-                vector_execution_options,
-            )?,
-            (None, Some(projection)) => projection
+        let output = match self.projection {
+            Some(SearchProjectionRef::Resident(projection)) => projection
+                .try_search_candidates_with_report_context(
+                    &search_request,
+                    vector_execution_options,
+                )?,
+            Some(SearchProjectionRef::OutOfCore(projection)) => projection
                 .search_candidates_with_report_context(&search_request, vector_execution_options)?,
-            (None, None) => return Err(missing_search_projection_error()),
-            (Some(_), Some(_)) => return Err(ambiguous_search_projection_error()),
+            None => return Err(missing_search_projection_error()),
         };
         // This executor implements a bounded vector seed, not source exhaustion.
         let output = output.into_bounded();
@@ -2351,8 +2492,7 @@ fn vector_fallback_reason_code(
 #[derive(Debug)]
 pub struct EmbeddedStore {
     graph: EmbeddedGraph,
-    search_projection: Option<SearchProjection>,
-    out_of_core_search_projection: Option<OutOfCoreSearchProjection>,
+    active_search_projection: Option<ActiveSearchProjection>,
     retrieval_projection_advisor: RetrievalProjectionAdvisor,
     /// Fixed at open by `with_non_projection_relational_tables`.
     non_projection_relational_tables: Arc<BTreeSet<String>>,
@@ -2426,8 +2566,8 @@ impl EmbeddedStore {
         }
         Self {
             graph,
-            search_projection,
-            out_of_core_search_projection: None,
+            active_search_projection: search_projection
+                .map(|projection| ActiveSearchProjection::Resident(Box::new(projection))),
             retrieval_projection_advisor: RetrievalProjectionAdvisor::default(),
             non_projection_relational_tables: Arc::default(),
             externally_owned_search_kinds: Arc::default(),
@@ -2445,8 +2585,9 @@ impl EmbeddedStore {
     ) -> Self {
         Self {
             graph,
-            search_projection: None,
-            out_of_core_search_projection: Some(out_of_core_search_projection),
+            active_search_projection: Some(ActiveSearchProjection::OutOfCore(Box::new(
+                out_of_core_search_projection,
+            ))),
             retrieval_projection_advisor,
             non_projection_relational_tables: Arc::default(),
             externally_owned_search_kinds: Arc::default(),
@@ -2520,7 +2661,7 @@ impl EmbeddedStore {
         // The index keeps the requested set even while nothing is recorded:
         // catch-up must never derive documents of kinds the host declares as
         // its own, and opens that may not record never write the projection.
-        if let Some(projection) = self.search_projection.as_mut() {
+        if let Some(projection) = self.search_projection_mut() {
             projection
                 .index_mut()
                 .set_externally_owned_kinds(owned.clone());
@@ -2764,15 +2905,29 @@ impl EmbeddedStore {
     }
 
     pub fn search_projection(&self) -> Option<&SearchProjection> {
-        self.search_projection.as_ref()
+        self.active_search_projection
+            .as_ref()
+            .and_then(ActiveSearchProjection::resident)
     }
 
     pub fn search_projection_mut(&mut self) -> Option<&mut SearchProjection> {
-        self.search_projection.as_mut()
+        self.active_search_projection
+            .as_mut()
+            .and_then(ActiveSearchProjection::resident_mut)
     }
 
     pub fn out_of_core_search_projection(&self) -> Option<&OutOfCoreSearchProjection> {
-        self.out_of_core_search_projection.as_ref()
+        self.active_search_projection
+            .as_ref()
+            .and_then(ActiveSearchProjection::out_of_core)
+    }
+
+    pub(super) fn out_of_core_search_projection_mut(
+        &mut self,
+    ) -> Option<&mut OutOfCoreSearchProjection> {
+        self.active_search_projection
+            .as_mut()
+            .and_then(ActiveSearchProjection::out_of_core_mut)
     }
 
     /// Outcome of an opt-in pre-ready startup search storage format migration
@@ -2806,7 +2961,7 @@ impl EmbeddedStore {
                 &RuntimeTaskContext::default(),
             );
         }
-        let projection = require_search_projection_mut(&mut self.search_projection)?;
+        let projection = require_search_projection_mut(&mut self.active_search_projection)?;
         let mut report = projection.index_mut().apply_projection_delta(delta)?;
         report.projection_cleanup = projection
             .index()
@@ -2822,19 +2977,18 @@ impl EmbeddedStore {
         &mut self,
         options: SearchProjectionCleanupOptions,
     ) -> Result<SearchProjectionCleanupReport> {
-        if let Some(projection) = &self.search_projection {
+        if let Some(projection) = self.search_projection() {
             return Ok(projection.index().retry_projection_cleanup(options));
         }
         if self
-            .out_of_core_search_projection
-            .as_ref()
+            .out_of_core_search_projection()
             .is_some_and(|projection| projection.maintenance.is_some())
         {
             // Clean the durable head, which may be newer than the attached
             // reader after a publication whose response was lost.
             self.refresh_incremental_search_reader()?;
         }
-        match &self.out_of_core_search_projection {
+        match self.out_of_core_search_projection() {
             Some(projection) => Ok(projection.reader.retry_projection_cleanup(options)),
             None => Err(missing_search_projection_error()),
         }
@@ -2870,7 +3024,7 @@ impl EmbeddedStore {
         // created a new local WAL history, so the projection cursor must be
         // stamped from that local history before it is made durable.
         let local_graph_commit_epoch = self.graph.database().commit_epoch()?;
-        let projection = require_search_projection_mut(&mut self.search_projection)?;
+        let projection = require_search_projection_mut(&mut self.active_search_projection)?;
         projection
             .index()
             .validate_import_source_graph_commit_epoch(import_source_graph_commit_epoch)?;
@@ -2907,7 +3061,7 @@ impl EmbeddedStore {
     /// empty page and checkpoint only to move the source epoch; see
     /// [`Self::advance_search_projection_source_epoch`].
     pub fn checkpoint_initial_import_projection(&mut self) -> Result<SearchCheckpointReport> {
-        let projection = require_search_projection_mut(&mut self.search_projection)?;
+        let projection = require_search_projection_mut(&mut self.active_search_projection)?;
         let report = projection.index().checkpoint_with_report()?;
         projection.uncheckpointed_initial_import_bytes = 0;
         projection.uncheckpointed_initial_import_deltas = 0;
@@ -2917,8 +3071,7 @@ impl EmbeddedStore {
     /// Reports initial-import work that is resident but not yet durable.
     /// Returns `None` when no resident search projection is open.
     pub fn initial_import_projection_pending(&self) -> Option<InitialImportProjectionPending> {
-        self.search_projection
-            .as_ref()
+        self.search_projection()
             .map(|projection| InitialImportProjectionPending {
                 uncheckpointed_deltas: projection.uncheckpointed_initial_import_deltas,
                 uncheckpointed_input_bytes: projection.uncheckpointed_initial_import_bytes,
@@ -2947,7 +3100,7 @@ impl EmbeddedStore {
         self.graph
             .database_mut()
             .set_telemetry_sink(telemetry.clone());
-        if let Some(search_projection) = &mut self.search_projection {
+        if let Some(search_projection) = self.search_projection_mut() {
             search_projection.set_telemetry_sink(telemetry);
         }
     }
@@ -3171,7 +3324,7 @@ impl EmbeddedStore {
         request: &SearchProjectionGraphDeltaRequest,
         hint: BackgroundWorkHint,
     ) -> Result<Option<BackgroundWorkPlan>> {
-        let Some(search_projection) = self.search_projection.as_ref() else {
+        let Some(search_projection) = self.search_projection() else {
             return Ok(None);
         };
         self.graph
@@ -3189,10 +3342,10 @@ impl EmbeddedStore {
     ) -> Result<SearchProjectionDeltaReport> {
         let Self {
             graph,
-            search_projection,
+            active_search_projection,
             ..
         } = self;
-        let search_projection = require_search_projection_mut(search_projection)?;
+        let search_projection = require_search_projection_mut(active_search_projection)?;
         graph
             .database()
             .apply_search_projection_graph_delta(search_projection.index_mut(), request)
@@ -3205,10 +3358,10 @@ impl EmbeddedStore {
     ) -> Result<SearchProjectionCatchUpReport> {
         let Self {
             graph,
-            search_projection,
+            active_search_projection,
             ..
         } = self;
-        let search_projection = require_search_projection_mut(search_projection)?;
+        let search_projection = require_search_projection_mut(active_search_projection)?;
         graph.database().catch_up_search_projection(
             search_projection.index_mut(),
             max_operations_per_batch,
@@ -3230,10 +3383,10 @@ impl EmbeddedStore {
     {
         let Self {
             graph,
-            search_projection,
+            active_search_projection,
             ..
         } = self;
-        let search_projection = require_search_projection_mut(search_projection)?;
+        let search_projection = require_search_projection_mut(active_search_projection)?;
         graph.database().catch_up_search_projection_with_relational(
             search_projection.index_mut(),
             max_operations_per_batch,
@@ -3274,10 +3427,10 @@ impl EmbeddedStore {
         }
         let Self {
             graph,
-            search_projection,
+            active_search_projection,
             ..
         } = self;
-        let search_projection = require_search_projection_mut(search_projection)?;
+        let search_projection = require_search_projection_mut(active_search_projection)?;
         graph
             .database()
             .catch_up_search_projection_with_batch_hydrator(
@@ -3296,10 +3449,10 @@ impl EmbeddedStore {
     ) -> Result<ScheduledSearchProjectionCatchUpReport> {
         let Self {
             graph,
-            search_projection,
+            active_search_projection,
             ..
         } = self;
-        let search_projection = require_search_projection_mut(search_projection)?;
+        let search_projection = require_search_projection_mut(active_search_projection)?;
         graph.database().catch_up_search_projection_scheduled(
             search_projection.index_mut(),
             max_operations_per_batch,
@@ -3313,10 +3466,10 @@ impl EmbeddedStore {
     ) -> Result<SearchProjectionDeltaReport> {
         let Self {
             graph,
-            search_projection,
+            active_search_projection,
             ..
         } = self;
-        let search_projection = require_search_projection_mut(search_projection)?;
+        let search_projection = require_search_projection_mut(active_search_projection)?;
         graph
             .database()
             .apply_scheduled_background_search_projection_graph_delta(
@@ -3384,14 +3537,14 @@ impl EmbeddedStore {
         &self,
         request: &SearchCandidateRequest,
     ) -> Result<SearchCandidateOutput> {
-        match (
-            self.search_projection.as_ref(),
-            self.out_of_core_search_projection.as_ref(),
-        ) {
-            (Some(projection), None) => projection.try_search_candidates_with_report(request),
-            (None, Some(projection)) => projection.search_candidates_with_report(request),
-            (None, None) => Err(missing_search_projection_error()),
-            (Some(_), Some(_)) => Err(ambiguous_search_projection_error()),
+        match self.active_search_projection.as_ref() {
+            Some(ActiveSearchProjection::Resident(projection)) => {
+                projection.try_search_candidates_with_report(request)
+            }
+            Some(ActiveSearchProjection::OutOfCore(projection)) => {
+                projection.search_candidates_with_report(request)
+            }
+            None => Err(missing_search_projection_error()),
         }
     }
 
@@ -3427,17 +3580,14 @@ impl EmbeddedStore {
         &self,
         request: &KnowledgeRetrievalRequest,
     ) -> Result<RetrievalOutput> {
-        let (output, out_of_core_search_metrics) = match (
-            self.search_projection.as_ref(),
-            self.out_of_core_search_projection.as_ref(),
-        ) {
-            (Some(search_projection), None) => (
+        let (output, out_of_core_search_metrics) = match self.active_search_projection.as_ref() {
+            Some(ActiveSearchProjection::Resident(search_projection)) => (
                 self.graph
                     .database()
                     .try_retrieve_knowledge(search_projection.index(), request)?,
                 None,
             ),
-            (None, Some(search_projection)) => {
+            Some(ActiveSearchProjection::OutOfCore(search_projection)) => {
                 let search = search_projection
                     .search_candidates_with_report(&self.search_request_for_retrieval(request))?
                     .into_bounded();
@@ -3448,8 +3598,7 @@ impl EmbeddedStore {
                 )?;
                 (output, search.out_of_core_metrics)
             }
-            (None, None) => return Err(missing_search_projection_error()),
-            (Some(_), Some(_)) => return Err(ambiguous_search_projection_error()),
+            None => return Err(missing_search_projection_error()),
         };
         let report = retrieval_report(
             self.graph.mode(),
@@ -3503,13 +3652,13 @@ impl EmbeddedStore {
     ) -> Result<EmbeddedQueryOutput> {
         let Self {
             graph,
-            search_projection,
-            out_of_core_search_projection,
+            active_search_projection,
             ..
         } = self;
         let mut external = SearchProjectionExternalReadOperator {
-            projection: search_projection.as_ref().map(ResidentProjectionRef::Live),
-            out_of_core_projection: out_of_core_search_projection.as_ref(),
+            projection: active_search_projection
+                .as_ref()
+                .map(ActiveSearchProjection::as_external_ref),
             vector_seed_execution_count: 0,
         };
         graph.query_with_params_with_report_options_and_external(
@@ -3529,13 +3678,13 @@ impl EmbeddedStore {
     ) -> Result<EmbeddedQueryOutput> {
         let Self {
             graph,
-            search_projection,
-            out_of_core_search_projection,
+            active_search_projection,
             ..
         } = self;
         let mut external = SearchProjectionExternalReadOperator {
-            projection: search_projection.as_ref().map(ResidentProjectionRef::Live),
-            out_of_core_projection: out_of_core_search_projection.as_ref(),
+            projection: active_search_projection
+                .as_ref()
+                .map(ActiveSearchProjection::as_external_ref),
             vector_seed_execution_count: 0,
         };
         graph.query_with_params_with_report_options_and_external_context(
@@ -3651,7 +3800,7 @@ impl EmbeddedStore {
     ) -> Result<BackgroundMaintenanceSummary> {
         Ok({
             self.graph.database().background_maintenance_summary(
-                self.search_projection.as_ref().map(SearchProjection::index),
+                self.search_projection().map(SearchProjection::index),
                 policy,
                 state,
                 options,
@@ -3884,23 +4033,15 @@ impl EmbeddedStore {
     }
 
     fn search_projection_freshness(&self) -> Option<SearchProjectionFreshness> {
-        match (
-            self.search_projection.as_ref(),
-            self.out_of_core_search_projection.as_ref(),
-        ) {
-            (Some(projection), None) => Some(projection.freshness()),
-            (None, Some(projection)) => Some(projection.freshness()),
-            _ => None,
-        }
+        self.active_search_projection
+            .as_ref()
+            .map(ActiveSearchProjection::freshness)
     }
 
     fn external_seed_io_slots(&self) -> usize {
-        self.search_projection
+        self.active_search_projection
             .as_ref()
-            .map_or(0, |projection| {
-                projection.index().range_read_config().io_depth.get()
-            })
-            .max(usize::from(self.out_of_core_search_projection.is_some()))
+            .map_or(0, ActiveSearchProjection::external_seed_io_slots)
     }
 
     fn search_request_for_retrieval(
@@ -3915,8 +4056,7 @@ impl EmbeddedStore {
     }
 
     fn require_search_projection(&self) -> Result<&SearchProjection> {
-        self.search_projection
-            .as_ref()
+        self.search_projection()
             .ok_or_else(missing_search_projection_error)
     }
 }
@@ -3931,18 +4071,12 @@ fn missing_search_projection_error() -> HawDBError {
     HawDBError::Semantic("nowledge mem search projection is not configured".to_string())
 }
 
-/// Both a resident and an out-of-core projection attached is an ownership
-/// state no constructor produces; it is refused as `Semantic` for the same
-/// reason as [`missing_search_projection_error`] (#1927).
-fn ambiguous_search_projection_error() -> HawDBError {
-    HawDBError::Semantic("nowledge mem search projection ownership is ambiguous".to_string())
-}
-
 fn require_search_projection_mut(
-    search_projection: &mut Option<SearchProjection>,
+    active_search_projection: &mut Option<ActiveSearchProjection>,
 ) -> Result<&mut SearchProjection> {
-    search_projection
+    active_search_projection
         .as_mut()
+        .and_then(ActiveSearchProjection::resident_mut)
         .ok_or_else(missing_search_projection_error)
 }
 

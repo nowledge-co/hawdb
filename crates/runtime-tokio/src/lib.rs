@@ -1919,6 +1919,51 @@ mod tests {
     }
 
     #[test]
+    fn admitted_deadline_failure_releases_runtime_permits() {
+        let governor = governor(1);
+        let adapter =
+            TokioRuntimeAdapter::owned(governor.clone(), TokioRuntimeConfig::default()).unwrap();
+        let result = adapter
+            .block_on(async {
+                let permit = adapter
+                    .acquire::<Infallible>(
+                        RuntimeWorkRequest::blocking_cpu(RuntimeWorkPriority::Foreground, 4096),
+                        &RuntimeTaskContext::default(),
+                    )
+                    .await
+                    .unwrap();
+                let active = governor.snapshot();
+                assert_eq!(active.active_blocking_tasks, 1);
+                assert_eq!(active.admitted_memory_bytes, 4096);
+                // Install the expired deadline only after admission. This drives
+                // the real completion/join path without racing the scheduler.
+                let context = permit.bind_task_context(RuntimeTaskContext::new(
+                    RuntimeCancellationToken::new(),
+                    Some(Instant::now()),
+                ));
+                let join = adapter.handle.spawn(async move {
+                    let _permit = permit;
+                    finish_operation(&context, Ok::<(), Infallible>(()), true)
+                });
+                adapter.await_join(join).await
+            })
+            .unwrap();
+        assert!(matches!(
+            result,
+            Err(TokioTaskError::Stopped(
+                RuntimeCancellationReason::DeadlineExceeded
+            ))
+        ));
+        let settled = governor.snapshot();
+        assert_eq!(settled.deadline_exceeded, 1);
+        assert_eq!(settled.active_foreground_tasks, 0);
+        assert_eq!(settled.active_background_tasks, 0);
+        assert_eq!(settled.active_blocking_tasks, 0);
+        assert_eq!(settled.admitted_memory_bytes, 0);
+        assert!(!settled.overcommitted);
+    }
+
+    #[test]
     fn deadline_stops_a_task_waiting_for_admission() {
         let governor = governor(1);
         let held = governor

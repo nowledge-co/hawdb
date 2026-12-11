@@ -10,6 +10,8 @@ pub fn confirm_logical_dump_publication(String) -> Result[Unit, HawdbError]
 
 pub fn dump_format_version() -> UInt32
 
+pub fn engine_system_schema_expected_version() -> UInt64
+
 pub fn format_version() -> UInt32
 
 pub fn import_logical_dump(String, String) -> Result[LogicalDumpImportReport, HawdbError]
@@ -41,6 +43,7 @@ pub(all) suberror HawdbError {
 }
 pub fn HawdbError::code(Self) -> String
 pub fn HawdbError::describe(Self) -> String
+pub fn HawdbError::is_schema_migration_required(Self) -> Bool
 pub fn HawdbError::is_unsupported_storage_format(Self) -> Bool
 
 // Types and methods
@@ -65,6 +68,8 @@ pub(all) struct BranchStorageProbe {
 pub struct Database {
   handle : NativeHandle
 }
+pub fn Database::apply_schema_migration_registries(Self, Array[SchemaMigrationRegistry]) -> Result[Array[SchemaMigrationReport], HawdbError]
+pub fn Database::apply_schema_migration_registry(Self, SchemaMigrationRegistry) -> Result[SchemaMigrationReport, HawdbError]
 pub fn Database::backup_to(Self, String) -> Result[BackupReport, HawdbError]
 pub fn Database::begin(Self) -> Result[Transaction, HawdbError]
 pub fn Database::begin_read(Self) -> Result[Transaction, HawdbError]
@@ -86,6 +91,7 @@ pub fn Database::query_raw(Self, String, String) -> Result[String, String]
 pub fn Database::query_sql(Self, String, Array[Value]) -> Result[QueryResult, HawdbError]
 pub fn Database::query_sql_or_raise(Self, String, Array[Value]) -> QueryResult raise HawdbError
 pub fn Database::query_sql_raw(Self, String, String) -> Result[String, String]
+pub fn Database::schema_migration_status(Self, Array[SchemaMigrationRegistry]) -> Result[Array[SchemaMigrationStatus], HawdbError]
 pub fn Database::scrub_storage(Self) -> Result[ScrubReport, HawdbError]
 pub fn Database::settle_pending_schema_checkpoints(Self) -> Result[Bool, HawdbError]
 pub fn[T] Database::with_read_transaction(Self, (Transaction) -> Result[T, HawdbError]) -> Result[T, HawdbError]
@@ -197,6 +203,41 @@ pub fn QueryResult::column_index(Self, String) -> Int32?
 pub fn QueryResult::get(Self, Int32, String) -> Value?
 pub fn QueryResult::is_empty(Self) -> Bool
 pub fn QueryResult::row_count(Self) -> Int32
+
+#derive(Eq, @debug.Debug)
+pub(all) struct SchemaMigration {
+  version : UInt64
+  name : String
+  statements : Array[String]
+  cypher_statements : Array[String]
+}
+pub fn SchemaMigration::new(UInt64, String, Array[String], cypher_statements? : Array[String]) -> Self
+pub fn SchemaMigration::with_cypher(Self, Array[String]) -> Self
+
+#derive(Eq, @debug.Debug)
+pub(all) struct SchemaMigrationRegistry {
+  owner : String
+  migrations : Array[SchemaMigration]
+}
+pub fn SchemaMigrationRegistry::new(String, Array[SchemaMigration]) -> Self
+
+#derive(Eq, @debug.Debug)
+pub(all) struct SchemaMigrationReport {
+  owner : String
+  previous_version : UInt64
+  current_version : UInt64
+  applied_versions : Array[UInt64]
+  commit_epoch_before : UInt64
+  commit_epoch_after : UInt64
+}
+
+#derive(Eq, @debug.Debug)
+pub(all) struct SchemaMigrationStatus {
+  owner : String
+  installed_version : UInt64
+  expected_version : UInt64
+  pending : Bool
+}
 
 #derive(Eq, @debug.Debug)
 pub(all) struct ScrubReport {

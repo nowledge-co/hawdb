@@ -231,11 +231,19 @@ fn resident_advance_is_metadata_only_verified_and_durable() {
     {
         let mut store = handle.write_store().unwrap();
         let store = &mut *store;
-        store
-            .graph
+        let super::EmbeddedStore {
+            graph,
+            active_search_projection,
+            ..
+        } = store;
+        graph
             .database()
             .rebuild_search_projection(
-                store.search_projection.as_mut().unwrap().index_mut(),
+                active_search_projection
+                    .as_mut()
+                    .and_then(crate::embedded_store::ActiveSearchProjection::resident_mut)
+                    .unwrap()
+                    .index_mut(),
                 SearchRebuildOptions::default(),
             )
             .unwrap();
@@ -935,11 +943,19 @@ fn externally_owned_kinds_allow_upsert_advance_but_refuse_deletes_and_non_owned_
     {
         let mut store = handle.write_store().unwrap();
         let store = &mut *store;
-        store
-            .graph
+        let super::EmbeddedStore {
+            graph,
+            active_search_projection,
+            ..
+        } = store;
+        graph
             .database()
             .rebuild_search_projection(
-                store.search_projection.as_mut().unwrap().index_mut(),
+                active_search_projection
+                    .as_mut()
+                    .and_then(crate::embedded_store::ActiveSearchProjection::resident_mut)
+                    .unwrap()
+                    .index_mut(),
                 SearchRebuildOptions::default(),
             )
             .unwrap();

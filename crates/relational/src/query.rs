@@ -200,6 +200,7 @@ pub struct RelationalQueryResourceContext<'a> {
     limits: RelationalQueryLimits,
     execution_memory: &'a hawdb_executor::ExecutionMemoryConfig,
     task_context: Option<&'a hawdb_core::RuntimeTaskContext>,
+    memory_ledger: Option<&'a QueryMemoryLedger>,
 }
 
 impl<'a> RelationalQueryResourceContext<'a> {
@@ -217,6 +218,7 @@ impl<'a> RelationalQueryResourceContext<'a> {
             limits,
             execution_memory,
             task_context,
+            memory_ledger: None,
         }
     }
 
@@ -226,6 +228,29 @@ impl<'a> RelationalQueryResourceContext<'a> {
     ) -> Self {
         self.join_planning.directive = join_planning;
         self
+    }
+
+    pub(super) fn with_memory_ledger<'b>(
+        self,
+        memory_ledger: &'b QueryMemoryLedger,
+    ) -> RelationalQueryResourceContext<'b>
+    where
+        'a: 'b,
+    {
+        RelationalQueryResourceContext {
+            join_planning: self.join_planning,
+            limits: self.limits,
+            execution_memory: self.execution_memory,
+            task_context: self.task_context,
+            memory_ledger: Some(memory_ledger),
+        }
+    }
+
+    pub(super) fn memory_ledger(&self) -> Result<QueryMemoryLedger> {
+        match self.memory_ledger {
+            Some(ledger) => Ok(ledger.clone()),
+            None => QueryMemoryLedger::for_query(self.execution_memory, self.task_context),
+        }
     }
 }
 

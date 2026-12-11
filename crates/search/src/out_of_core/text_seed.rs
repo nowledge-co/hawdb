@@ -156,6 +156,7 @@ impl SearchOutOfCoreReader {
                 .query_term_policy(),
         )?;
         let cache = PostingBlockCache::new(context.memory.available_bytes());
+        let _reclaimer = cache.register_with_account(context.memory);
         let mut statistics = AccountedCorpusStatistics::aggregate_cached(
             self.segments
                 .iter()

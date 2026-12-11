@@ -205,6 +205,30 @@ impl SharedDatabaseOwner for EmbeddedOwner {
         *self.published.write().map_err(|_| poisoned())? = Some(Arc::clone(&view));
         Ok(view)
     }
+
+    fn idle_published_pin_id(&self) -> Result<Option<u64>> {
+        let published = self.published.read().map_err(|_| poisoned())?;
+        Ok(published
+            .as_ref()
+            .and_then(PublishedConcurrentRead::idle_pin_id))
+    }
+
+    fn retire_idle_published_view(&self) -> Result<()> {
+        let retired = {
+            let mut published = self.published.write().map_err(|_| poisoned())?;
+            if published
+                .as_ref()
+                .and_then(PublishedConcurrentRead::idle_pin_id)
+                .is_some()
+            {
+                published.take()
+            } else {
+                None
+            }
+        };
+        drop(retired);
+        Ok(())
+    }
 }
 
 pub(crate) struct EmbeddedGuard<'a> {

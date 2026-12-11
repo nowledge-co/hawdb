@@ -69,6 +69,8 @@ impl BoundPlanParamShape {
     }
 }
 
+const MAX_BOUND_PLAN_SHAPES_PER_TEMPLATE: usize = 4;
+
 struct CachedBoundPlanEntry {
     schema_epoch: u64,
     param_shape: BoundPlanParamShape,
@@ -78,7 +80,7 @@ struct CachedBoundPlanEntry {
 #[doc(hidden)]
 #[derive(Default)]
 pub struct BoundRelationalPlanSlot {
-    cached: Mutex<Option<CachedBoundPlanEntry>>,
+    cached: Mutex<Vec<CachedBoundPlanEntry>>,
 }
 
 impl fmt::Debug for BoundRelationalPlanSlot {
@@ -93,13 +95,20 @@ impl BoundRelationalPlanSlot {
         schema_epoch: u64,
         param_shape: BoundPlanParamShape,
     ) -> Option<Arc<dyn Any + Send + Sync>> {
-        let guard = self
+        let mut guard = self
             .cached
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let entry = guard.as_ref()?;
-        (entry.schema_epoch == schema_epoch && entry.param_shape == param_shape)
-            .then(|| Arc::clone(&entry.plan))
+        let pos = guard.iter().position(|entry| {
+            entry.schema_epoch == schema_epoch && entry.param_shape == param_shape
+        })?;
+        // Keep the most recently matched shape at index 0 so hot shapes hit on
+        // the first comparison and LRU eviction drops the tail.
+        if pos != 0 {
+            let entry = guard.remove(pos);
+            guard.insert(0, entry);
+        }
+        Some(Arc::clone(&guard[0].plan))
     }
 
     pub fn set(
@@ -112,11 +121,25 @@ impl BoundRelationalPlanSlot {
             .cached
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        *guard = Some(CachedBoundPlanEntry {
-            schema_epoch,
-            param_shape,
-            plan,
-        });
+        // Drop stale-schema entries when schema advances so old epochs never
+        // occupy slots.
+        guard.retain(|entry| entry.schema_epoch == schema_epoch);
+        if let Some(pos) = guard
+            .iter()
+            .position(|entry| entry.param_shape == param_shape)
+        {
+            guard.remove(pos);
+        } else if guard.len() >= MAX_BOUND_PLAN_SHAPES_PER_TEMPLATE {
+            guard.pop();
+        }
+        guard.insert(
+            0,
+            CachedBoundPlanEntry {
+                schema_epoch,
+                param_shape,
+                plan,
+            },
+        );
     }
 }
 
@@ -391,5 +414,48 @@ mod tests {
                 });
             }
         });
+    }
+
+    #[test]
+    fn bound_plan_slot_retains_multiple_param_shapes_without_thrashing() {
+        let slot = BoundRelationalPlanSlot::default();
+        let shape_int = BoundPlanParamShape::from_parameters(&[hawdb_core::Value::Int(1)]).unwrap();
+        let shape_null = BoundPlanParamShape::from_parameters(&[hawdb_core::Value::Null]).unwrap();
+        let shape_str =
+            BoundPlanParamShape::from_parameters(&[hawdb_core::Value::String("a".into())]).unwrap();
+        let shape_bool =
+            BoundPlanParamShape::from_parameters(&[hawdb_core::Value::Bool(true)]).unwrap();
+        let shape_float =
+            BoundPlanParamShape::from_parameters(&[hawdb_core::Value::Float(1.0)]).unwrap();
+
+        let plan_int: Arc<dyn Any + Send + Sync> = Arc::new(1usize);
+        let plan_null: Arc<dyn Any + Send + Sync> = Arc::new(2usize);
+        let plan_str: Arc<dyn Any + Send + Sync> = Arc::new(3usize);
+        let plan_bool: Arc<dyn Any + Send + Sync> = Arc::new(4usize);
+        let plan_float: Arc<dyn Any + Send + Sync> = Arc::new(5usize);
+
+        slot.set(1, shape_int, Arc::clone(&plan_int));
+        slot.set(1, shape_null, Arc::clone(&plan_null));
+        slot.set(1, shape_str, Arc::clone(&plan_str));
+        slot.set(1, shape_bool, Arc::clone(&plan_bool));
+
+        // Alternating between cached shapes hits without thrashing and updates LRU order.
+        assert!(Arc::ptr_eq(&slot.get(1, shape_int).unwrap(), &plan_int));
+        assert!(Arc::ptr_eq(&slot.get(1, shape_null).unwrap(), &plan_null));
+        assert!(Arc::ptr_eq(&slot.get(1, shape_bool).unwrap(), &plan_bool));
+
+        // Inserting a 5th shape evicts the least recently used shape (shape_str).
+        slot.set(1, shape_float, Arc::clone(&plan_float));
+        assert!(slot.get(1, shape_str).is_none());
+        assert!(Arc::ptr_eq(&slot.get(1, shape_int).unwrap(), &plan_int));
+        assert!(Arc::ptr_eq(&slot.get(1, shape_null).unwrap(), &plan_null));
+        assert!(Arc::ptr_eq(&slot.get(1, shape_bool).unwrap(), &plan_bool));
+        assert!(Arc::ptr_eq(&slot.get(1, shape_float).unwrap(), &plan_float));
+
+        // Advancing schema epoch drops stale-epoch entries cleanly.
+        slot.set(2, shape_int, Arc::clone(&plan_int));
+        assert!(slot.get(1, shape_int).is_none());
+        assert!(slot.get(2, shape_null).is_none());
+        assert!(Arc::ptr_eq(&slot.get(2, shape_int).unwrap(), &plan_int));
     }
 }

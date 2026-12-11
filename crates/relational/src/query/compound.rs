@@ -16,11 +16,11 @@ use super::expression::{evaluate_projection_expression, relational_to_value};
 use super::{
     account_intermediate, bind_bound, execute_select_statement,
     prepare_relational_select_with_snapshot, push_relational_output, select_output_schema,
-    validate_scalar_expressions, HawDBError, OperatorMemoryTracker, QueryMemoryLedger,
-    RelationalAccessPathDescriptor, RelationalAccessPathKind, RelationalJoinEnumerationConfig,
-    RelationalJoinPlanningOutcome, RelationalJoinPlanningReason, RelationalQueryOutput,
-    RelationalQueryReadModes, RelationalQueryResourceContext, RelationalQueryStoreReader,
-    RelationalRowExecutionEvidence, RelationalSqlStageTimings, RelationalState, Result, Value,
+    validate_scalar_expressions, HawDBError, OperatorMemoryTracker, RelationalAccessPathDescriptor,
+    RelationalAccessPathKind, RelationalJoinEnumerationConfig, RelationalJoinPlanningOutcome,
+    RelationalJoinPlanningReason, RelationalQueryOutput, RelationalQueryReadModes,
+    RelationalQueryResourceContext, RelationalQueryStoreReader, RelationalRowExecutionEvidence,
+    RelationalSqlStageTimings, RelationalState, Result, Value,
 };
 use crate::index_runtime::RelationalIndexExecutionEvidence;
 use crate::subquery_scope::cte_display_name;
@@ -52,6 +52,8 @@ pub(super) fn execute_query<'a, R: RelationalQueryStoreReader>(
     resources: RelationalQueryResourceContext<'_>,
     stage_timings: RelationalSqlStageTimings,
 ) -> Result<RelationalQueryOutput> {
+    let root_ledger = resources.memory_ledger()?;
+    let resources = resources.with_memory_ledger(&root_ledger);
     execute_query_typed(
         query,
         parameters,
@@ -527,7 +529,7 @@ fn execute_values(
             resources.limits.max_intermediate_rows,
         ));
     }
-    let ledger = QueryMemoryLedger::for_query(resources.execution_memory, resources.task_context)?;
+    let ledger = resources.memory_ledger()?;
     let mut memory_tracker = OperatorMemoryTracker::with_account(
         resources.execution_memory.blocking_operator_bytes,
         ledger.account(
@@ -961,8 +963,7 @@ fn execute_query_typed<'a, R: RelationalQueryStoreReader>(
     let mut materialized_ctes = BTreeSet::new();
     let mut cte_memory_tracker = None;
     if let Some(scoped_state) = &mut scoped_state {
-        let ledger =
-            QueryMemoryLedger::for_query(resources.execution_memory, resources.task_context)?;
+        let ledger = resources.memory_ledger()?;
         cte_memory_tracker = Some(OperatorMemoryTracker::with_account(
             resources.execution_memory.blocking_operator_bytes,
             ledger.account(
@@ -1233,7 +1234,7 @@ fn execute_recursive_cte<'a, R: RelationalQueryStoreReader>(
     validate_recursive_working_rows(cte, working.len(), resources)?;
     validate_recursive_result(cte, &result, resources)?;
 
-    let ledger = QueryMemoryLedger::for_query(resources.execution_memory, resources.task_context)?;
+    let ledger = resources.memory_ledger()?;
     let mut memory_tracker = OperatorMemoryTracker::with_account(
         resources.execution_memory.blocking_operator_bytes,
         ledger.account(
@@ -1934,7 +1935,7 @@ fn combine(
         .checked_add(retained_bytes(&right.output.rows))
         .and_then(|bytes| bytes.checked_mul(3))
         .ok_or_else(|| HawDBError::Execution("set-operation retained bytes overflow".into()))?;
-    let ledger = QueryMemoryLedger::for_query(resources.execution_memory, resources.task_context)?;
+    let ledger = resources.memory_ledger()?;
     let mut memory_tracker = OperatorMemoryTracker::with_account(
         resources.execution_memory.blocking_operator_bytes,
         ledger.account(
@@ -2379,8 +2380,7 @@ fn apply_query_tail(
         let retained_bytes = retained_bytes(&output.rows)
             .checked_mul(3)
             .ok_or_else(|| HawDBError::Execution("set-operation sort bytes overflow".into()))?;
-        let ledger =
-            QueryMemoryLedger::for_query(resources.execution_memory, resources.task_context)?;
+        let ledger = resources.memory_ledger()?;
         let mut memory_tracker = OperatorMemoryTracker::with_account(
             resources.execution_memory.blocking_operator_bytes,
             ledger.account(

@@ -324,6 +324,7 @@ impl SearchOutOfCoreReader {
             |context| context.memory.available_bytes(),
         );
         let cache = PostingBlockCache::new(cache_budget);
+        let _reclaimer = context.map(|context| cache.register_with_account(context.memory));
         let statistics = self.query_statistics(terms, context, Some(&cache))?;
         let statistics = statistics.get();
         let mut output = TextScores {

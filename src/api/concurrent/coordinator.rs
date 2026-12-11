@@ -190,7 +190,10 @@ impl CommitSequencer {
         let Some(mut database) = self.database.try_lock()? else {
             return Ok(());
         };
-        database.runtime.get_read()?;
+        // Route through DerefMut so shared owners mark their guard dirty and
+        // republish the adopted generation on drop.
+        let db: &mut Database = &mut database;
+        db.runtime.get_read()?;
         if self.checkpoint_control.has_pending_handoff() {
             return Ok(());
         }
@@ -273,18 +276,19 @@ impl CommitSequencer {
         &self,
     ) -> Result<hawdb_storage::pressure::StoragePressureSnapshot> {
         let database = self.lock()?;
-        let excluded = {
-            // Lock order is writer -> publication. A borrowed query retains
-            // the publication Arc; an explicit read retains the pin Arc.
-            let published = self
-                .published_read
-                .read()
-                .map_err(|_| read_publication_poisoned_error())?;
-            published.as_ref().and_then(|published| {
-                (Arc::strong_count(published) == 1
-                    && Arc::strong_count(&published.snapshot.0._pin) == 1)
-                    .then_some(published.snapshot.0._pin.id)
-            })
+        let excluded = match &self.database {
+            DatabaseOwner::Shared(owner) => owner.idle_published_pin_id()?,
+            DatabaseOwner::Direct(_) => {
+                // Lock order is writer -> publication. A borrowed query retains
+                // the publication Arc; an explicit read retains the pin Arc.
+                let published = self
+                    .published_read
+                    .read()
+                    .map_err(|_| read_publication_poisoned_error())?;
+                published
+                    .as_ref()
+                    .and_then(PublishedConcurrentRead::idle_pin_id)
+            }
         };
         let runtime = database.runtime.get()?;
         let oldest = runtime
@@ -302,18 +306,29 @@ impl CommitSequencer {
         limits: crate::BranchReclamationLimits,
     ) -> Result<crate::BranchReclamationReport> {
         let mut database = self.lock()?;
-        {
-            let mut published = self
-                .published_read
-                .write()
-                .map_err(|_| read_publication_poisoned_error())?;
-            // Retire only an idle internal view. Borrowed queries and explicit
-            // readers retain their own ownership and must keep blocking sweep.
-            // New readers then wait for the writer and its final publication.
-            if published.as_ref().is_some_and(|view| {
-                Arc::strong_count(view) == 1 && Arc::strong_count(&view.snapshot.0._pin) == 1
-            }) {
-                published.take();
+        match &self.database {
+            DatabaseOwner::Shared(owner) => owner.retire_idle_published_view()?,
+            DatabaseOwner::Direct(_) => {
+                let retired = {
+                    let mut published = self
+                        .published_read
+                        .write()
+                        .map_err(|_| read_publication_poisoned_error())?;
+                    // Retire only an idle internal view. Borrowed queries and
+                    // explicit readers retain their own ownership and must keep
+                    // blocking sweep. New readers then wait for the writer and
+                    // its final publication.
+                    if published
+                        .as_ref()
+                        .and_then(PublishedConcurrentRead::idle_pin_id)
+                        .is_some()
+                    {
+                        published.take()
+                    } else {
+                        None
+                    }
+                };
+                drop(retired);
             }
         }
         database.reclaim_branch_storage(limits)

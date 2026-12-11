@@ -985,9 +985,13 @@ fn write_guard_panic_poisons_reads_without_discarding_last_good_snapshot() {
     // The last known-good snapshot must survive a panicking writer: it is
     // not replaced with None, only future reads are poisoned.
     assert!(handle.published_read.read().unwrap().is_some());
-    assert!(handle
+    let read_error = handle
         .with_read_transaction(4096, |_transaction| Ok(()))
-        .is_err());
+        .unwrap_err();
+    assert!(
+        read_error.to_string().contains("poisoned"),
+        "{read_error:?}"
+    );
 }
 
 #[test]
@@ -7429,15 +7433,20 @@ fn incremental_refresh_retries_after_descriptor_pressure_without_reopen() {
     )
     .with_incremental_search_maintenance(Default::default());
     let (handle, _) = EmbeddedStoreHandle::open_with_options(options).unwrap();
-    let pinned = handle
+    let pinned = match handle
         .lock_published_read()
         .unwrap()
         .as_ref()
         .unwrap()
-        .out_of_core_projection
+        .search_projection
         .as_ref()
         .unwrap()
-        .read_snapshot();
+    {
+        super::PublishedSearchProjection::OutOfCore(projection) => projection.read_snapshot(),
+        super::PublishedSearchProjection::Resident(_) => {
+            panic!("expected out-of-core published search projection")
+        }
+    };
     let (held_tx, held_rx) = mpsc::sync_channel(0);
     let (release_tx, release_rx) = mpsc::sync_channel(0);
     let pressured_files = files.clone();
@@ -7715,8 +7724,13 @@ fn complete_text_native_projection_queries_preserve_scores_and_candidate_coverag
         (None, Some(&disk)),
     ] {
         let mut external = super::SearchProjectionExternalReadOperator {
-            projection: projection.map(super::ResidentProjectionRef::Live),
-            out_of_core_projection,
+            projection: match (projection, out_of_core_projection) {
+                (Some(projection), None) => Some(super::SearchProjectionRef::Resident(
+                    super::ResidentProjectionRef::Live(projection),
+                )),
+                (None, Some(projection)) => Some(super::SearchProjectionRef::OutOfCore(projection)),
+                _ => None,
+            },
             vector_seed_execution_count: 0,
         };
         for cap in [1, 2, 1_000_000] {
@@ -7905,8 +7919,13 @@ fn grouped_evidence_complete_text_preserves_graph_eligibility_and_retained_reads
             _ => unreachable!(),
         };
         let mut external = super::SearchProjectionExternalReadOperator {
-            projection: projection.as_ref().map(super::ResidentProjectionRef::Live),
-            out_of_core_projection: out_of_core_projection.as_ref(),
+            projection: match (projection.as_ref(), out_of_core_projection.as_ref()) {
+                (Some(projection), None) => Some(super::SearchProjectionRef::Resident(
+                    super::ResidentProjectionRef::Live(projection),
+                )),
+                (None, Some(projection)) => Some(super::SearchProjectionRef::OutOfCore(projection)),
+                _ => None,
+            },
             vector_seed_execution_count: 0,
         };
         let query = "CALL text_search($text, complete := true, maxCandidates := $cap) YIELD id AS document_id, score MATCH (seed:Memory) MATCH (seed)-[:VISIBLE_IN]->(scope:Scope) WHERE scope.visible = true WITH seed.group_id AS g, MAX(score) AS best, collect_top(document_id, score, $m) AS evidence RETURN g, best, evidence ORDER BY best DESC, g ASC LIMIT $k";
