@@ -442,3 +442,26 @@ writes as a separate counter. These process counters can include background work
 and deferred writes; they do not prove device durability or isolate spill files.
 Unavailable counters retain an explicit error and null data. macOS additionally
 reports resident bytes at each boundary, distinct from lifetime peak RSS.
+
+Successful result hashing streams canonical typed JSON into SHA-256, retaining
+scratch for one row's keys and one typed value instead of duplicating the entire
+result. Only mismatches materialize the full diagnostic JSON. Each request thread
+records its own validation CPU using `CLOCK_THREAD_CPUTIME_ID` on macOS/Linux.
+Subtract the sum for measured samples from process-phase CPU for
+`cpu_excluding_validation_us_per_query`; never subtract wall time, since other
+runtime workers can execute concurrently with validation. Result destruction
+occurs after that thread CPU sample and remains in adjusted CPU. Clock failures
+remain explicit; adjusted CPU is absent if any counter is unavailable. This
+estimate still includes dispatch, request construction, bookkeeping and background
+runtime work. The campaign reports both raw and adjusted CPU, with original inputs.
+
+The generator accepts explicit `--blocking-bytes`, `--pool-bytes`, `--hard-bytes`
+and `--initial-bytes` so default, tuned-fixed, near-ceiling and spill cases retain
+identifiable limits. `--shape nested` adds nested lists/NULLs; `--shape skew`
+concentrates seven eighths of rows in one group with tied sort keys. The additional
+three-way equality join uses an independent integer identity oracle. Graph
+`--graph-topology fanout` includes high-degree layers, a cycle and a duplicate
+parallel relationship with a deterministic first path; `cycle` remains the deep
+path case. Graph setup uses an ID index for fixture/end-point lookup. Other query
+families retain their unindexed scan paths. These generators do not widen engine
+hard limits or claim that arbitrary deep paths must complete.

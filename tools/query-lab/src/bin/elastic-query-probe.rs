@@ -23,6 +23,8 @@ use std::{
 mod diagnostics;
 #[path = "elastic-query-probe/metrics.rs"]
 mod metrics;
+#[path = "elastic-query-probe/receipt.rs"]
+mod receipt;
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -64,6 +66,20 @@ fn digest(bytes: &[u8]) -> String {
         .iter()
         .map(|byte| format!("{byte:02x}"))
         .collect()
+}
+
+fn record_validation_cpu(sample: &mut Value, start: std::io::Result<Option<u64>>) {
+    match (start, metrics::thread_cpu_ns()) {
+        (Ok(Some(start)), Ok(Some(end))) => {
+            sample["validation_cpu_ns"] = json!(end.checked_sub(start));
+        }
+        (Err(error), _) | (_, Err(error)) => {
+            sample["validation_cpu_error"] = json!(error.to_string());
+        }
+        _ => {
+            sample["validation_cpu_ns"] = Value::Null;
+        }
+    }
 }
 
 fn main() -> Result<(), Box<dyn Error>> {
@@ -211,17 +227,21 @@ fn main() -> Result<(), Box<dyn Error>> {
                     let result = engine.runtime().block_on(engine.query_request(request))
                         .map_err(|e| e.to_string()).and_then(|r| r.map_err(|e| e.to_string()));
                     let elapsed_ns = start.elapsed().as_nanos();
+                    let validation_cpu_start = metrics::thread_cpu_ns();
                     let mut sample = json!({"worker":worker,"iteration":iteration,"query":query_index,"elapsed_ns":elapsed_ns,"warmup":iteration < manifest.warmup_iterations});
                     match result {
                         Ok(output) => {
-                            let value = canonical(&output);
-                            let hash = digest(&serde_json::to_vec(&value).expect("typed JSON"));
+                            let hash = receipt::digest(&output);
                             sample["status"] = json!(if hash == manifest.expected_sha256[query_index] { "completed" } else { "semantic_mismatch" });
                             sample["sha256"] = json!(hash);
                             sample["rows"] = json!(output.rows.len());
-                            if sample["status"] == "semantic_mismatch" { sample["actual"] = value; }
+                            if sample["status"] == "semantic_mismatch" { sample["actual"] = canonical(&output); }
+                            record_validation_cpu(&mut sample, validation_cpu_start);
                         }
-                        Err(error) => { sample["status"] = json!("error"); sample["error"] = json!(error); }
+                        Err(error) => {
+                            sample["status"] = json!("error"); sample["error"] = json!(error);
+                            record_validation_cpu(&mut sample, validation_cpu_start);
+                        }
                     }
                     #[cfg(feature = "elastic-memory")]
                     if let Some(observation) = observation {
@@ -275,6 +295,42 @@ mod tests {
     use super::*;
 
     #[test]
+    fn streaming_receipt_matches_canonical_nested_wide_and_empty_results() {
+        let mut database = hawdb::Database::new();
+        let params = BTreeMap::from([
+            (
+                "payload".into(),
+                hawdb::Value::List(vec![
+                    hawdb::Value::String("quoted\"\n\t".repeat(1024)),
+                    hawdb::Value::Map(BTreeMap::from([
+                        ("nested".into(), hawdb::Value::Null),
+                        ("float".into(), hawdb::Value::Float(-0.0)),
+                    ])),
+                ]),
+            ),
+            ("number".into(), hawdb::Value::Int(-42)),
+        ]);
+        let output = database
+            .query_with_params(
+                "UNWIND [0] AS ignored RETURN $payload AS z, $number AS a",
+                &params,
+            )
+            .unwrap();
+        assert_eq!(
+            receipt::digest(&output),
+            digest(&serde_json::to_vec(&canonical(&output)).unwrap())
+        );
+        let empty = database
+            .query("MATCH (n:Missing) RETURN n.id AS id")
+            .unwrap();
+        assert!(empty.rows.is_empty());
+        assert_eq!(
+            receipt::digest(&empty),
+            digest(&serde_json::to_vec(&canonical(&empty)).unwrap())
+        );
+    }
+
+    #[test]
     fn result_receipt_retains_duplicates_nulls_types_and_order() {
         let mut database = hawdb::Database::new();
         database.query("CREATE (:Probe {position: 0, value: 1}), (:Probe {position: 1, value: 1}), (:Probe {position: 2})").unwrap();
@@ -288,6 +344,7 @@ mod tests {
         ]});
         assert_eq!(canonical(&output), expected);
         let original = digest(&serde_json::to_vec(&expected).unwrap());
+        assert_eq!(receipt::digest(&output), original);
         for changed in [
             json!({"columns":["value"],"rows":[{"value":{"type":"int","value":1}},{"value":{"type":"null"}}]}),
             json!({"columns":["value"],"rows":[{"value":{"type":"null"}},{"value":{"type":"int","value":1}},{"value":{"type":"int","value":1}}]}),

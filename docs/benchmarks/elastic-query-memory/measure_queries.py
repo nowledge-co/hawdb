@@ -59,6 +59,12 @@ def summarize(report, manifest, mode):
         if cpu <= 0:
             raise ValueError("invalid phase CPU delta")
         summary.update(phase_cpu_us_per_query=cpu / len(measured), lifetime_peak_rss=after["peak_rss_bytes"])
+        validation = [sample.get("validation_cpu_ns") for sample in measured]
+        if all(isinstance(value, int) and value >= 0 for value in validation):
+            adjusted = cpu * 1000 - sum(validation)
+            if adjusted <= 0:
+                raise ValueError("validation CPU exceeds process CPU interval")
+            summary["cpu_excluding_validation_us_per_query"] = adjusted / (1000 * len(measured))
     for query in range(len(definition["queries"])):
         values = [sample["elapsed_ns"] for sample in measured if sample["query"] == query]
         if not values:
@@ -90,7 +96,7 @@ def comparisons(records, modes):
                 if any(record["summary"]["allocator_instrumented"] for record in left + right):
                     continue
                 metrics = {}
-                for metric in ("phase_throughput", "phase_cpu_us_per_query", "lifetime_peak_rss"):
+                for metric in ("phase_throughput", "phase_cpu_us_per_query", "cpu_excluding_validation_us_per_query", "lifetime_peak_rss"):
                     if all(metric in record["summary"] for record in left + right):
                         metrics[metric] = paired_change([r["summary"][metric] for r in left],
                                                        [r["summary"][metric] for r in right])

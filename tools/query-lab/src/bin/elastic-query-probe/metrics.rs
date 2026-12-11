@@ -237,3 +237,27 @@ mod allocator {
         }
     }
 }
+
+/// Only the current request/validation thread, excluding concurrent runtime
+/// worker CPU. Missing counters remain absent rather than inferred from wall time.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+pub fn thread_cpu_ns() -> std::io::Result<Option<u64>> {
+    let mut value = std::mem::MaybeUninit::<libc::timespec>::uninit();
+    // SAFETY: This clock writes a complete timespec on success into valid storage.
+    if unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, value.as_mut_ptr()) } != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    let value = unsafe { value.assume_init() };
+    let seconds = u64::try_from(value.tv_sec).map_err(std::io::Error::other)?;
+    let nanos = u64::try_from(value.tv_nsec).map_err(std::io::Error::other)?;
+    seconds
+        .checked_mul(1_000_000_000)
+        .and_then(|s| s.checked_add(nanos))
+        .map(Some)
+        .ok_or_else(|| std::io::Error::other("thread CPU counter overflow"))
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+pub fn thread_cpu_ns() -> std::io::Result<Option<u64>> {
+    Ok(None)
+}

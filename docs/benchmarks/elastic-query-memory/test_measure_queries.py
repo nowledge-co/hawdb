@@ -27,7 +27,7 @@ class QueryReceiptTests(unittest.TestCase):
             "resources": {"wall_ns": 1000, "usage_before": {"user_us": 1, "system_us": 1},
                           "usage_after": {"user_us": 11, "system_us": 11, "peak_rss_bytes": 100}},
             "samples": [{"worker": 0, "iteration": i, "query": 0, "status": "completed",
-                         "sha256": "a" * 64, "warmup": i == 0, "elapsed_ns": 999 if i == 0 else i * 10}
+                         "sha256": "a" * 64, "warmup": i == 0, "validation_cpu_ns": 3000, "elapsed_ns": 999 if i == 0 else i * 10}
                         for i in range(3)],
         }
         return manifest, report
@@ -38,6 +38,7 @@ class QueryReceiptTests(unittest.TestCase):
             summary = measure_queries.summarize(report, manifest, "fixed")
             self.assertEqual(summary["queries"], 2)
             self.assertEqual(summary["phase_cpu_us_per_query"], 10)
+            self.assertEqual(summary["cpu_excluding_validation_us_per_query"], 7)
             self.assertEqual(summary["per_query"]["0"]["p99_ns"], 20)
             self.assertFalse(summary["per_query"]["0"]["p99_sample_floor_met"])
             for mutate in (
@@ -47,6 +48,7 @@ class QueryReceiptTests(unittest.TestCase):
                 lambda r: r["samples"][1].update(sha256="b" * 64),
                 lambda r: r["samples"][1].update(status="error"),
                 lambda r: r.update(manifest_sha256="b" * 64),
+                lambda r: r["samples"][1].update(validation_cpu_ns=999999),
             ):
                 malformed = copy.deepcopy(report)
                 mutate(malformed)

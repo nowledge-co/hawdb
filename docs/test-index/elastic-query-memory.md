@@ -388,3 +388,11 @@ The directed generator now includes a mixed workload with exactly one large
 query worker and the remaining workers dedicated to short queries. Per-query
 summaries retain that assignment when evaluating tails. OS disk-byte samples
 remain separate from spill counters and retain unavailable-counter errors.
+Streaming probe checks compare canonical hashes for wide escaped strings, nested
+values, signed/float values, reordered column names and empty results. Receipt
+controls verify per-thread validation CPU subtraction without subtracting concurrent
+query wall time; invalid CPU intervals are refused.
+Directed probe manifests additionally cover a three-way equality join, skewed
+groups/tied keys, nested list/NULL payloads and fanout graphs with cycles and
+parallel relationships. Exact expectations are computed independently in Python;
+small fixture checks are harness controls, not large-graph or performance evidence.

@@ -45,6 +45,9 @@ def main():
                 assert resources["heap_before"] is None and resources["heap_after"] is None, report
             assert len(report["samples"]) == 2, report
             assert all(sample["rows"] == 3 for sample in report["samples"]), report
+            if sys.platform in ("darwin", "linux"):
+                assert all(isinstance(sample["validation_cpu_ns"], int)
+                           and sample["validation_cpu_ns"] >= 0 for sample in report["samples"]), report
         manifest = json.loads(source.read_text())
         manifest.update(warmup_iterations=2, concurrency=4, diagnostics=True)
         diagnostic = root / "diagnostic.json"
