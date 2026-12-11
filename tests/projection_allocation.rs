@@ -3499,7 +3499,10 @@ fn run_blocking_source_admission(persisted: bool, source: BlockingSource) {
     drop(window);
     if matches!(
         source,
-        BlockingSource::CountSum | BlockingSource::ThreadRepair | BlockingSource::ThreadCountTarget
+        BlockingSource::CountSum
+            | BlockingSource::ThreadRepair
+            | BlockingSource::ThreadCountTarget
+            | BlockingSource::ShortestPath
     ) {
         assert!(
             result.is_ok(),

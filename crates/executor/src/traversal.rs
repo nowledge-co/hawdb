@@ -456,7 +456,17 @@ fn find_node_by_id_property(
             )?
             .is_some()
         {
-            return Ok(matched.map(|node| (node, None)));
+            return match matched {
+                Some(node) => {
+                    let allocation = crate::store::admit_graph_read(
+                        account,
+                        task_context,
+                        hawdb_core::ids::node_allocation_bytes(&node),
+                    )?;
+                    Ok(Some((node, Some(allocation))))
+                }
+                None => Ok(None),
+            };
         }
     }
 

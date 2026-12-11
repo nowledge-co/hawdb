@@ -473,8 +473,6 @@ fn execute_prepared_binding_batches_in_scope(
         return Ok(BatchControl::Continue);
     }
     let operator = plan.plan();
-    let _plan_annotations =
-        crate::plan_analysis::enter_plan_annotations(operator, context.catalog, context.store);
     context.observer.record_operator_start(operator);
     let pipeline_account = context.memory_ledger.account(
         QueryMemoryClass::PipelineBatch,
@@ -496,6 +494,20 @@ fn execute_prepared_binding_batches_in_scope(
         runtime_checkpoint(context.task_context)?;
         Ok(control)
     };
+    if let PhysicalPlan::ProjectExec { items, input } = operator
+        && context.observer.seed_graph_scoring_input().is_none()
+        && let Some(result) = numeric::try_stream_columnar_projection_batches(
+            items,
+            input,
+            context,
+            execution_limit,
+            &mut measured_emit,
+        )
+    {
+        return result;
+    }
+    let _plan_annotations =
+        crate::plan_analysis::enter_plan_annotations(operator, context.catalog, context.store);
     execute_binding_batches_inner(plan, context, execution_limit, &mut measured_emit)
 }
 
