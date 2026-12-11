@@ -261,6 +261,15 @@ impl SearchOutOfCoreReader {
                     && segment.vector_storage == target.vector_storage_mode()
             });
         if already_migrated {
+            // Fence even the no-op path to the active selector under
+            // publication authority so a stale reader (e.g. a v5 reader after a
+            // concurrent writer already advanced or upgraded to v6) never
+            // reports a spurious no-op success.
+            SearchOutOfCoreGenerationWriter::verify_active_manifest_under_publish_lease(
+                &self.root,
+                &self.manifest,
+                &task_context,
+            )?;
             return Ok(SearchStorageMigrationReport {
                 previous_min_reader_version,
                 new_min_reader_version: previous_min_reader_version,
@@ -313,11 +322,15 @@ impl SearchOutOfCoreReader {
         // reader's pinned generation so concurrent updates cannot be silently
         // overwritten by a stale migration.
         writer.expect_active_generation(previous_generation);
-        // Never lower the selector's actual required reader version during a
-        // migration rewrite (for example, compacting a V4 Compatible projection
-        // whose deleted documents previously triggered a V4 value-summary
-        // descriptor).
-        writer.set_min_reader_version_floor(previous_min_reader_version);
+        // Pin the upgraded storage profile's minimum reader version (`v5` for
+        // `MetadataBlocks`, `v6` for `CompactDeduplicated`). For `Compatible`
+        // (`<= v4`), `min_reader_version` follows the existing `#1763`/`#1746`
+        // feature contract derived from the rewritten segments' descriptors so
+        // selectors remain strictly V4-compatible without an unpersistable
+        // synthetic floor.
+        if target != SearchOutOfCoreStorageFormat::Compatible {
+            writer.set_min_reader_version_floor(target.min_reader_version());
+        }
 
         // Fail fast under `writer.memory` before scanning if the active
         // selector already moved past the generation pinned by this reader.

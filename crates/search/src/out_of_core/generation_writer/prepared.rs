@@ -170,8 +170,6 @@ pub(super) struct CapturedBase {
     damaged: Option<io::AdmittedBytes>,
     source_watermark: Option<u64>,
     pub(super) storage_format: Option<super::super::SearchOutOfCoreStorageFormat>,
-    pub(super) min_reader_version: Option<u16>,
-    pub(super) required_reader_version: Option<u16>,
 }
 
 impl CapturedBase {
@@ -183,12 +181,6 @@ impl CapturedBase {
                     .as_ref()
                     .and_then(|identity| identity.source_graph_commit_epoch);
                 let storage_format = identity.as_ref().map(|identity| identity.storage_format);
-                let min_reader_version = identity
-                    .as_ref()
-                    .map(|identity| identity.min_reader_version);
-                let required_reader_version = identity
-                    .as_ref()
-                    .map(|identity| identity.required_reader_version);
                 if let Some(expected) = writer.expected_active_generation {
                     check_active(Some(expected), active)?;
                 }
@@ -197,8 +189,6 @@ impl CapturedBase {
                     damaged: None,
                     source_watermark,
                     storage_format,
-                    min_reader_version,
-                    required_reader_version,
                 })
             }
             Err(error)
@@ -230,8 +220,6 @@ impl CapturedBase {
                     damaged: Some(damaged),
                     source_watermark: None,
                     storage_format: None,
-                    min_reader_version: None,
-                    required_reader_version: None,
                 })
             }
         }

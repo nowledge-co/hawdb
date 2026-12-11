@@ -84,60 +84,25 @@ impl Options {
     }
 
     /// Inherits an upgraded active storage format profile (`MetadataBlocks` or
-    /// `CompactDeduplicated`) and preserves the active reader-version floor
-    /// across reader-bound incremental updates, mutations, compactions,
-    /// scheduled maintenance, and reader-bound replacements (`bind_delta_identity`).
+    /// `CompactDeduplicated`) and its minimum reader version floor across
+    /// ordinary writes, compactions, scheduled maintenance, and full
+    /// replacements so upgraded directories never silently drop back to
+    /// `Compatible`.
     ///
-    /// Preserves `active_min_reader_version` for both upgraded formats (v5/v6)
-    /// and V4 `Compatible` projections (`>= VALUE_SUMMARY_VERSION`, including
-    /// when `active_min_reader_version == active_required_reader_version == 4`),
-    /// so compacting or replacing away the last V4-requiring segment never
-    /// silently drops the selector to v3 while legacy v2 epoch-advance -> v1
-    /// content transitions (`#1763`) remain unchanged.
-    pub(super) fn inherit_delta_profile(
+    /// For `Compatible` directories (`<= v4`), `min_reader_version` remains
+    /// governed strictly by the `#1763`/`#1746` feature rules derived from the
+    /// published segments (`required_reader_version()`).
+    pub(super) fn inherit_upgraded_profile(
         &mut self,
         active_format: crate::out_of_core::SearchOutOfCoreStorageFormat,
-        active_min_reader_version: u16,
     ) {
         if active_format.format_rank() > self.storage_format.format_rank() {
             self.storage_format = active_format;
         }
-        if active_format != crate::out_of_core::SearchOutOfCoreStorageFormat::Compatible
-            || active_min_reader_version
-                >= crate::out_of_core::manifest_version::VALUE_SUMMARY_VERSION
-        {
+        if self.storage_format != crate::out_of_core::SearchOutOfCoreStorageFormat::Compatible {
             let floor = self
                 .min_reader_version_floor
                 .unwrap_or(0)
-                .max(active_min_reader_version)
-                .max(self.storage_format.min_reader_version());
-            self.min_reader_version_floor = Some(floor);
-        }
-    }
-
-    /// Inherits an upgraded active storage format profile (`MetadataBlocks` or
-    /// `CompactDeduplicated`) or a migration-pinned `Compatible` version floor
-    /// (`active_min_reader_version > active_required_reader_version`) for a
-    /// standalone directory replacement (`SearchOutOfCoreGenerationWriter::create`),
-    /// while preserving the `#1746` contract that an un-pinned V4 directory
-    /// rebuilt from scratch without omitted value sets needs only V3.
-    pub(super) fn inherit_standalone_profile(
-        &mut self,
-        active_format: crate::out_of_core::SearchOutOfCoreStorageFormat,
-        active_min_reader_version: u16,
-        active_required_reader_version: u16,
-    ) {
-        if active_format.format_rank() > self.storage_format.format_rank() {
-            self.storage_format = active_format;
-        }
-        let has_pinned_floor = active_min_reader_version > active_required_reader_version;
-        if active_format != crate::out_of_core::SearchOutOfCoreStorageFormat::Compatible
-            || has_pinned_floor
-        {
-            let floor = self
-                .min_reader_version_floor
-                .unwrap_or(0)
-                .max(active_min_reader_version)
                 .max(self.storage_format.min_reader_version());
             self.min_reader_version_floor = Some(floor);
         }
@@ -316,10 +281,9 @@ impl Options {
         self._memory.shrink(old);
         self.value.source_graph_commit_epoch = source_graph_commit_epoch;
         self.value.import_source_graph_commit_epoch = reader.import_source_graph_commit_epoch();
-        self.inherit_delta_profile(
-            crate::out_of_core::migration::source_storage_format(&reader.manifest),
-            reader.manifest.min_reader_version,
-        );
+        self.inherit_upgraded_profile(crate::out_of_core::migration::source_storage_format(
+            &reader.manifest,
+        ));
         Ok(())
     }
 

@@ -363,6 +363,30 @@ impl SearchOutOfCoreGenerationWriter {
         self.options.set_min_reader_version_floor(floor);
     }
 
+    pub(in crate::out_of_core) fn verify_active_manifest_under_publish_lease(
+        root: &Path,
+        expected: &super::SearchOutOfCoreManifestBody,
+        task: &RuntimeTaskContext,
+    ) -> Result<()> {
+        let memory = BuildMemory::new(task)?;
+        let _lease = super::publish_lease::SearchProjectionPublishLease::acquire_with_context(
+            root, &memory, task,
+        )?;
+        let Some(active) = discovery::active_manifest(root, &memory, task)? else {
+            return Err(HawDBError::StorageIntegrity(format!(
+                "search projection active generation {} is missing",
+                expected.generation
+            )));
+        };
+        if active.body != *expected {
+            return Err(generation_changed(
+                expected.generation,
+                active.identity.generation,
+            ));
+        }
+        Ok(())
+    }
+
     pub(in crate::out_of_core) fn check_expected_active_generation(&self) -> Result<()> {
         if let Some(expected) = self.expected_active_generation {
             let actual = discovery::active(&self.root, &self.memory, &self.task_context)?;
@@ -1053,16 +1077,8 @@ impl SearchOutOfCoreGenerationWriter {
             };
             (base, generation)
         };
-        if let (Some(active_format), Some(active_min_version), Some(active_required_version)) = (
-            base.storage_format,
-            base.min_reader_version,
-            base.required_reader_version,
-        ) {
-            self.options.inherit_standalone_profile(
-                active_format,
-                active_min_version,
-                active_required_version,
-            );
+        if let Some(active_format) = base.storage_format {
+            self.options.inherit_upgraded_profile(active_format);
         }
         let compacting = matches!(
             self.active_manifest_update,
