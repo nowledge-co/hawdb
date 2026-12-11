@@ -473,3 +473,15 @@ For actual segment-cache qualification, set the manual manifest's
 these snapshots run outside the measured interval while workers are parked.
 Use counter deltas to establish cache access. Do not infer out-of-core execution
 from a `v2-cache` label or interpret these counters as physical disk bytes.
+
+The manual query probe retains typed resource refusals separately from query
+errors. Its nonzero exit and `all_results_match: false` remain authoritative.
+`measure_queries.py --allow-resource-refusals` explicitly permits recording
+those outcomes and continuing other modes; it never accepts arbitrary errors,
+semantic mismatches, cancellation, queue expiry or CPU/I/O admission failures.
+An affected run records completed/refused attempts, including warmups, and has
+no throughput/latency comparison. Unchanged manifests and independent result
+digests still validate every completed query. The default remains fail-fast.
+Classifier controls cover typed budget units/boundaries and misleading error
+wording; controller controls cover explicit opt-in, mixed outcomes, warmup
+refusals and timing exclusion. These are manual-only harness checks.

@@ -7,6 +7,8 @@ import subprocess
 import sys
 import tempfile
 
+from generate_query_probe import digest
+
 
 def run(binary, manifest, path, mode):
     return subprocess.run(
@@ -108,6 +110,25 @@ def main():
             result = run(binary, invalid, destination, "fixed")
             assert result.returncode != 0, result
             assert not destination.exists(), destination
+        manifest = json.loads(source.read_text())
+        manifest.update(hard_bytes=4096, initial_bytes=4096,
+                        queries=["MATCH (a:Probe), (b:Probe), (c:Probe) RETURN a.position AS a, b.position AS b, c.position AS c ORDER BY a, b, c"],
+                        expected_sha256=[digest(["a", "b", "c"],
+                            [(a, b, c) for a in range(3) for b in range(3) for c in range(3)])])
+        limited = root / "resource-limit.json"
+        limited.write_text(json.dumps(manifest))
+        for mode in ("fixed", "elastic"):
+            result = run(binary, limited, root / f"resource-limit-{mode}", mode)
+            assert result.returncode == 1, (result.stdout, result.stderr)
+            report = json.loads(result.stdout)
+            assert report["all_results_match"] is False, report
+            assert len(report["samples"]) == 2, report
+            for sample in report["samples"]:
+                assert sample["status"] == "resource_refused", sample
+                assert sample["refusal"]["kind"] == "resource_budget", sample
+                assert sample["refusal"]["resource"] == "memory_bytes", sample
+                assert sample["refusal"]["budget"] == 4096, sample
+                assert sample["error"], sample
         # Existing paths must refuse without adopting an earlier fixture.
         result = run(binary, source, root / "fixed", "fixed")
         assert result.returncode != 0, result

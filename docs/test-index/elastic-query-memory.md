@@ -423,3 +423,19 @@ while query workers are parked, outside the resource measurement interval.
 A cache-labelled mode alone does not prove cache activity; require out-of-core
 residency and counter deltas. CLI controls compare exact results in forced
 materialized/out-of-core fixed/cache modes, including warmup boundaries.
+
+The manual query probe retains typed resource refusals separately from query
+errors. Its nonzero exit and `all_results_match: false` remain authoritative.
+`measure_queries.py --allow-resource-refusals` explicitly permits recording
+those outcomes and continuing other modes; it never accepts arbitrary errors,
+semantic mismatches, cancellation, queue expiry or CPU/I/O admission failures.
+An affected run records completed/refused attempts, including warmups, and has
+no throughput/latency comparison. Unchanged manifests and independent result
+digests still validate every completed query. The default remains fail-fast.
+Classifier controls cover typed budget units/boundaries and misleading error
+wording; controller controls cover explicit opt-in, mixed outcomes, warmup
+refusals and timing exclusion. These are manual-only harness checks.
+Replay: `cargo test --locked --manifest-path tools/query-lab/Cargo.toml --features elastic-memory --bin elastic-query-probe failure::tests`.
+The CLI control also sets the query hard limit to 4096 bytes and requires genuine
+typed query/result memory refusals from fixed and elastic three-way join entrypoints.
+Fixture creation remains admitted; setup failures never count as query refusals.

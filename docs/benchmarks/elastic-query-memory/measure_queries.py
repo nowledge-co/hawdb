@@ -22,7 +22,7 @@ def percentile(values, fraction):
     return sorted(values)[math.ceil(len(values) * fraction) - 1]
 
 
-def summarize(report, manifest, mode):
+def summarize(report, manifest, mode, allow_resource_refusals=False):
     if report["protocol"] != "elastic-query-probe-v1" or report["mode"] != mode:
         raise ValueError("probe identity mismatch")
     if report["manifest_sha256"] != sha256(manifest):
@@ -35,14 +35,24 @@ def summarize(report, manifest, mode):
     actual = [(sample["worker"], sample["iteration"]) for sample in samples]
     if len(actual) != len(set(actual)) or set(actual) != expected:
         raise ValueError("missing or duplicate query sample")
-    if report["all_results_match"] is not True or any(sample["status"] != "completed" for sample in samples):
+    refused = [sample for sample in samples if sample["status"] == "resource_refused"]
+    allowed = {"completed", "resource_refused"} if allow_resource_refusals else {"completed"}
+    if any(sample["status"] not in allowed for sample in samples):
         raise ValueError("failed or semantically mismatched query")
+    if report["all_results_match"] is not (not refused):
+        raise ValueError("inconsistent completion flag")
+    for sample in refused:
+        refusal = sample.get("refusal")
+        if not sample.get("error") or not isinstance(refusal, dict) or refusal.get("kind") not in {
+                "resource_budget", "memory_admission", "elastic_capacity", "elastic_hard_limit"}:
+            raise ValueError("missing typed resource refusal")
     if report["resource_error"] is not None or not report.get("resources"):
         raise ValueError("missing resource interval")
     for sample in samples:
         mapping = definition.get("worker_queries", [])
         index = mapping[sample["worker"]] if mapping else (sample["worker"] + sample["iteration"]) % len(definition["queries"])
-        if sample["query"] != index or sample["sha256"] != definition["expected_sha256"][index]:
+        if sample["query"] != index or (sample["status"] == "completed"
+                and sample["sha256"] != definition["expected_sha256"][index]):
             raise ValueError("query/result identity mismatch")
         if sample["warmup"] != (sample["iteration"] < warmups) or sample["elapsed_ns"] <= 0:
             raise ValueError("invalid warmup or latency sample")
@@ -51,6 +61,13 @@ def summarize(report, manifest, mode):
     wall = resources["wall_ns"]
     if wall <= 0:
         raise ValueError("invalid phase wall time")
+    if refused:
+        return {"attempts": len(measured),
+                "completed_queries": sum(sample["status"] == "completed" for sample in measured),
+                "refused_queries": sum(sample["status"] == "resource_refused" for sample in measured),
+                "refused_attempts_including_warmup": len(refused),
+                "allocator_instrumented": report["allocator_instrumented"],
+                "timing_qualification": "excluded: resource refusals are not completed work"}
     summary = {"queries": len(measured), "phase_throughput": len(measured) * 1e9 / wall,
                "allocator_instrumented": report["allocator_instrumented"], "per_query": {}}
     before, after = resources["usage_before"], resources["usage_after"]
@@ -93,6 +110,9 @@ def comparisons(records, modes):
                     continue
                 if any("summary" not in record for record in left + right):
                     continue
+                if any(record["summary"].get("refused_attempts_including_warmup", 0)
+                       for record in left + right):
+                    continue
                 if any(record["summary"]["allocator_instrumented"] for record in left + right):
                     continue
                 metrics = {}
@@ -122,6 +142,8 @@ def main():
     parser.add_argument("--rounds", type=int, default=10)
     parser.add_argument("--timeout", type=int, default=600)
     parser.add_argument("--mode", action="append", choices=("fixed", "elastic", "v2-benefit", "v2-graph", "v2-cache", "v2-full"))
+    parser.add_argument("--allow-resource-refusals", action="store_true",
+                        help="retain typed refusals separately; exclude affected cells from timing comparisons")
     args = parser.parse_args()
     if args.rounds < 10 or args.timeout <= 0:
         parser.error("at least ten rounds and a positive timeout are required")
@@ -136,6 +158,7 @@ def main():
     args.output.mkdir()
     receipt = {"protocol": "elastic-query-campaign-v1", "platform": platform.platform(),
                "machine": platform.machine(), "rounds": args.rounds,
+               "allow_resource_refusals": args.allow_resource_refusals,
                "binaries": {str(path): sha256(path) for path in set(binaries.values())},
                "manifests": {str(path): json.loads(path.read_text()) for path in manifests},
                "manifest_sha256": {str(path): sha256(path) for path in manifests},
@@ -167,10 +190,13 @@ def main():
                         record.update(exit_code=result.returncode, stdout=result.stdout, stderr=result.stderr)
                         if sha256(binaries[label]) != receipt["binaries"][str(binaries[label])] or sha256(manifest) != receipt["manifest_sha256"][str(manifest)]:
                             raise RuntimeError("binary or manifest changed during process execution")
-                        if result.returncode != 0:
+                        if result.returncode != 0 and not (args.allow_resource_refusals and result.returncode == 1):
                             raise RuntimeError("query probe failed; raw output retained")
                         report = json.loads(result.stdout)
-                        record["summary"] = summarize(report, manifest, mode)
+                        record["summary"] = summarize(report, manifest, mode, args.allow_resource_refusals)
+                        refused = record["summary"].get("refused_attempts_including_warmup", 0) > 0
+                        if result.returncode != int(refused):
+                            raise RuntimeError("probe exit code contradicts query outcomes")
                     except subprocess.TimeoutExpired as error:
                         record.update(error="timeout", stdout=error.stdout.decode() if isinstance(error.stdout, bytes) else error.stdout,
                                       stderr=error.stderr.decode() if isinstance(error.stderr, bytes) else error.stderr)

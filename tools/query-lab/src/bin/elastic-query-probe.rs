@@ -21,6 +21,8 @@ use std::{
 #[cfg(feature = "elastic-memory")]
 #[path = "elastic-query-probe/diagnostics.rs"]
 mod diagnostics;
+#[path = "elastic-query-probe/failure.rs"]
+mod failure;
 #[path = "elastic-query-probe/metrics.rs"]
 mod metrics;
 #[path = "elastic-query-probe/receipt.rs"]
@@ -259,17 +261,17 @@ fn main() -> Result<(), Box<dyn Error>> {
                     #[cfg(feature = "elastic-memory")]
                     let result = if let Some(observation) = &observation {
                         engine.runtime().block_on(hawdb::experimental::query_elastic_tokio_observed(engine, request, pool, options, observation))
-                            .map_err(|e| e.to_string()).and_then(|r| r.map(|r| r.output).map_err(|e| e.to_string()))
+                            .map_err(failure::describe).and_then(|r| r.map(|r| r.output).map_err(failure::describe))
                     } else if elastic {
                         engine.runtime().block_on(hawdb::experimental::query_elastic_tokio(engine, request, pool, options))
-                            .map_err(|e| e.to_string()).and_then(|r| r.map(|r| r.output).map_err(|e| e.to_string()))
+                            .map_err(failure::describe).and_then(|r| r.map(|r| r.output).map_err(failure::describe))
                     } else {
                         engine.runtime().block_on(engine.query_request(request))
-                            .map_err(|e| e.to_string()).and_then(|r| r.map_err(|e| e.to_string()))
+                            .map_err(failure::describe).and_then(|r| r.map_err(failure::describe))
                     };
                     #[cfg(not(feature = "elastic-memory"))]
                     let result = engine.runtime().block_on(engine.query_request(request))
-                        .map_err(|e| e.to_string()).and_then(|r| r.map_err(|e| e.to_string()));
+                        .map_err(failure::describe).and_then(|r| r.map_err(failure::describe));
                     let elapsed_ns = start.elapsed().as_nanos();
                     let validation_cpu_start = metrics::thread_cpu_ns();
                     let mut sample = json!({"worker":worker,"iteration":iteration,"query":query_index,"elapsed_ns":elapsed_ns,"warmup":iteration < manifest.warmup_iterations});
@@ -283,7 +285,9 @@ fn main() -> Result<(), Box<dyn Error>> {
                             record_validation_cpu(&mut sample, validation_cpu_start);
                         }
                         Err(error) => {
-                            sample["status"] = json!("error"); sample["error"] = json!(error);
+                            sample["status"] = json!(if error.refusal.is_some() { "resource_refused" } else { "error" });
+                            sample["error"] = json!(error.message);
+                            sample["refusal"] = json!(error.refusal);
                             record_validation_cpu(&mut sample, validation_cpu_start);
                         }
                     }

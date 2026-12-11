@@ -55,6 +55,72 @@ class QueryReceiptTests(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     measure_queries.summarize(malformed, manifest, "fixed")
 
+    def test_refusals_require_opt_in_and_never_become_speedups(self):
+        with tempfile.TemporaryDirectory() as directory:
+            manifest, report = self.fixture(Path(directory))
+            report["all_results_match"] = False
+            sample = report["samples"][1]
+            sample.update(status="resource_refused", error="hard limit",
+                          refusal={"kind": "elastic_hard_limit"})
+            sample.pop("sha256")
+            with self.assertRaises(ValueError):
+                measure_queries.summarize(report, manifest, "fixed")
+            summary = measure_queries.summarize(report, manifest, "fixed", True)
+            self.assertEqual(summary["completed_queries"], 1)
+            self.assertEqual(summary["refused_queries"], 1)
+            self.assertNotIn("phase_throughput", summary)
+            self.assertNotIn("per_query", summary)
+            records = [{"manifest": "fixture", "label": label, "round": i,
+                        "summary": summary} for label in ("baseline", "fixed") for i in range(10)]
+            self.assertEqual(measure_queries.comparisons(records, ["baseline", "fixed"]), [])
+            for mutate in (
+                lambda r: r["samples"][1].update(refusal=None),
+                lambda r: r["samples"][1].update(status="error"),
+                lambda r: r["samples"][1].update(status="semantic_mismatch"),
+                lambda r: r.update(all_results_match=True),
+            ):
+                malformed = copy.deepcopy(report)
+                mutate(malformed)
+                with self.assertRaises(ValueError):
+                    measure_queries.summarize(malformed, manifest, "fixed", True)
+
+    def test_warmup_refusal_also_excludes_timing(self):
+        with tempfile.TemporaryDirectory() as directory:
+            manifest, report = self.fixture(Path(directory))
+            report["all_results_match"] = False
+            report["samples"][0].update(status="resource_refused", error="capacity",
+                                           refusal={"kind": "elastic_capacity"})
+            summary = measure_queries.summarize(report, manifest, "fixed", True)
+            self.assertEqual(summary["completed_queries"], 2)
+            self.assertEqual(summary["refused_queries"], 0)
+            self.assertEqual(summary["refused_attempts_including_warmup"], 1)
+            self.assertNotIn("phase_throughput", summary)
+
+    def test_opt_in_controller_continues_refused_processes(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            manifest, report = self.fixture(root)
+            report["all_results_match"] = False
+            report["samples"][1].update(status="resource_refused", error="capacity",
+                                           refusal={"kind": "elastic_capacity"})
+            binary = root / "binary"
+            binary.write_bytes(b"refusal control")
+            output = root / "output"
+            args = ["measure_queries.py", "--baseline", str(binary), "--candidate", str(binary),
+                    "--manifest", str(manifest), "--output", str(output), "--mode", "fixed",
+                    "--allow-resource-refusals"]
+            refusal = subprocess.CompletedProcess([], 1, json.dumps(report), "")
+            with patch("sys.argv", args), patch("measure_queries.subprocess.run", return_value=refusal), patch(
+                "measure_queries.platform.platform", return_value="test-platform"
+            ):
+                measure_queries.main()
+            receipt = json.loads((output / "receipt.json").read_text())
+            self.assertTrue(receipt["complete"])
+            self.assertTrue(receipt["allow_resource_refusals"])
+            self.assertEqual(len(receipt["records"]), 20)
+            self.assertEqual(receipt["comparisons"], [])
+            self.assertTrue(all(record["exit_code"] == 1 for record in receipt["records"]))
+
     def test_timeout_retains_completed_and_partial_records(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
