@@ -327,7 +327,6 @@ pub(crate) fn stream_shortest_path_batches(
         execution_limit.output_rows.unwrap_or(usize::MAX),
         blocking_account.clone(),
         task_context,
-        observer,
         &mut |path| {
             runtime_checkpoint(task_context)?;
             let binding = shortest_path_binding(
@@ -613,6 +612,12 @@ pub fn visit_one_hop_relationships_with_budget(
     visit_one_hop_relationships_with_context(store, spec, memory, observer, None, consumer)
 }
 
+#[derive(Clone, Copy, Default)]
+pub(crate) struct OneHopProjection<'a> {
+    pub(crate) target_properties: Option<&'a BTreeSet<String>>,
+    pub(crate) rel_properties: Option<&'a BTreeSet<String>>,
+}
+
 pub(crate) fn visit_one_hop_relationships_with_context(
     store: &dyn GraphExecutionRead,
     spec: OneHopRelationshipSpec<'_>,
@@ -627,21 +632,18 @@ pub(crate) fn visit_one_hop_relationships_with_context(
         memory,
         observer,
         task_context,
-        None,
-        None,
+        OneHopProjection::default(),
         consumer,
     )
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn visit_one_hop_relationships_projected(
     store: &dyn GraphExecutionRead,
     spec: OneHopRelationshipSpec<'_>,
     memory: AdjacencyReadMemory<'_>,
     observer: &dyn ExecutionObserver,
     task_context: Option<&hawdb_core::RuntimeTaskContext>,
-    target_properties: Option<&BTreeSet<String>>,
-    rel_properties_projected: Option<&BTreeSet<String>>,
+    projection: OneHopProjection<'_>,
     consumer: &mut dyn FnMut(RelRecord, NodeRecord) -> Result<ScanControl>,
 ) -> Result<ScanControl> {
     visit_one_hop_relationships_selected(
@@ -650,8 +652,7 @@ pub(crate) fn visit_one_hop_relationships_projected(
         memory,
         observer,
         task_context,
-        target_properties,
-        rel_properties_projected,
+        projection,
         consumer,
     )
 }
@@ -744,17 +745,17 @@ pub(crate) fn projected_node_with_allocation(
     Ok(Some((node, allocation)))
 }
 
-#[allow(clippy::too_many_arguments)]
 fn visit_one_hop_relationships_selected(
     store: &dyn GraphExecutionRead,
     spec: OneHopRelationshipSpec<'_>,
     memory: AdjacencyReadMemory<'_>,
     observer: &dyn ExecutionObserver,
     task_context: Option<&RuntimeTaskContext>,
-    target_properties: Option<&BTreeSet<String>>,
-    rel_properties_projected: Option<&BTreeSet<String>>,
+    projection: OneHopProjection<'_>,
     consumer: &mut dyn FnMut(RelRecord, NodeRecord) -> Result<ScanControl>,
 ) -> Result<ScanControl> {
+    let target_properties = projection.target_properties;
+    let rel_properties_projected = projection.rel_properties;
     let relationship_filter = combine_property_filters(
         property_filter_from_properties(spec.rel_properties),
         spec.relationship_scan_filter.cloned(),
@@ -1438,14 +1439,17 @@ fn count_one_hop_relationships(
             Some(props)
         }
     };
+    let empty_props = BTreeSet::new();
     visit_one_hop_relationships_selected(
         store,
         spec,
         memory,
         observer,
         task_context,
-        Some(&BTreeSet::new()),
-        rel_props.as_ref(),
+        OneHopProjection {
+            target_properties: Some(&empty_props),
+            rel_properties: rel_props.as_ref(),
+        },
         &mut |relationship, _| {
             runtime_checkpoint(task_context)?;
             if relationship_count_filter_matches(&relationship, count_filter) {
@@ -1812,24 +1816,38 @@ pub fn thread_repair_stats_rows(
     Ok(AccountedBindingSet::new(rows, tracker))
 }
 
-#[allow(clippy::too_many_arguments)]
+pub(crate) struct ThreadRepairSchema<'a> {
+    pub(crate) label: &'a str,
+    pub(crate) identity_label: &'a str,
+    pub(crate) identity_ref_property: &'a str,
+    pub(crate) thread_id_property: &'a str,
+    pub(crate) message_rel_type: &'a str,
+    pub(crate) message_label: &'a str,
+    pub(crate) memory_rel_type: &'a str,
+    pub(crate) memory_label: &'a str,
+}
+
 pub(crate) fn stream_thread_repair_stats_batches(
-    catalog: &Catalog,
     store: &dyn GraphExecutionRead,
-    label: &str,
-    identity_label: &str,
-    identity_ref_property: &str,
-    thread_id_property: &str,
-    message_rel_type: &str,
-    message_label: &str,
-    memory_rel_type: &str,
-    memory_label: &str,
-    memory: &ExecutionMemoryConfig,
-    memory_ledger: &QueryMemoryLedger,
-    observer: &dyn ExecutionObserver,
-    task_context: Option<&RuntimeTaskContext>,
+    schema: ThreadRepairSchema<'_>,
+    context: crate::pipeline::BatchExecutionContext<'_>,
     emit: &mut dyn FnMut(crate::pipeline::BindingBatch) -> Result<crate::pipeline::BatchControl>,
 ) -> Result<crate::pipeline::BatchControl> {
+    let catalog = context.catalog;
+    let memory = context.memory;
+    let memory_ledger = context.memory_ledger;
+    let observer = context.observer;
+    let task_context = context.task_context;
+    let ThreadRepairSchema {
+        label,
+        identity_label,
+        identity_ref_property,
+        thread_id_property,
+        message_rel_type,
+        message_label,
+        memory_rel_type,
+        memory_label,
+    } = schema;
     runtime_checkpoint(task_context)?;
     let thread_label_ids = label_ids_for_pattern(catalog, label);
     let identity_label_ids = label_ids_for_pattern(catalog, identity_label);

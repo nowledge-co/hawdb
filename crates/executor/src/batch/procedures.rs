@@ -116,20 +116,18 @@ impl ThreadRepairStatsSpec<'_> {
             memory_label,
         } = self;
         crate::traversal::stream_thread_repair_stats_batches(
-            context.catalog,
             context.store,
-            label,
-            identity_label,
-            identity_ref_property,
-            thread_id_property,
-            message_rel_type,
-            message_label,
-            memory_rel_type,
-            memory_label,
-            context.memory,
-            context.memory_ledger,
-            context.observer,
-            context.task_context,
+            crate::traversal::ThreadRepairSchema {
+                label,
+                identity_label,
+                identity_ref_property,
+                thread_id_property,
+                message_rel_type,
+                message_label,
+                memory_rel_type,
+                memory_label,
+            },
+            context.kernel_context(),
             emit,
         )
     }

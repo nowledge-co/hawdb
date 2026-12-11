@@ -121,6 +121,9 @@ pub(super) fn try_stream_projected_index_plan(
         ),
         _ => return None,
     };
+    if label.contains(':') || context.catalog.label_id(label).is_none() {
+        return None;
+    }
     let required_vec: Vec<String> = required_props.into_iter().collect();
     Some(stream_node_projection_scan_batches_filtered(
         NodeProjectionScanSpec {
@@ -148,6 +151,9 @@ pub(super) fn stream_node_scan_batches(
     emit: &mut dyn FnMut(BindingBatch) -> Result<BatchControl>,
 ) -> Result<BatchControl> {
     if context.store.supports_projected_node_scans()
+        && !label.contains(':')
+        && context.catalog.label_id(label).is_some()
+        && filter.is_none_or(|(_, property_filter)| property_filter.is_none())
         && let Some(required_props) =
             plan.and_then(crate::plan_analysis::active_node_property_projection)
         && context.observer.seed_graph_scoring_input().is_none()

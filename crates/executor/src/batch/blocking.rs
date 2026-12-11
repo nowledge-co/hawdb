@@ -29,11 +29,20 @@ pub(super) fn stream_graph_match_batches(
     execution_limit: ExecutionLimit,
     emit: &mut dyn FnMut(BindingBatch) -> Result<BatchControl>,
 ) -> Result<BatchControl> {
-    let projection_override = crate::plan_analysis::active_graph_match_override(plan);
+    let overridden = crate::plan_analysis::active_graph_match_override(plan).map(|ov| {
+        let mut cloned = program.clone();
+        cloned.projected_nodes = ov.projected_nodes.clone();
+        cloned.projected_relationships = ov.projected_relationships.clone();
+        for branch in &mut cloned.seeded_union {
+            branch.projected_nodes = ov.projected_nodes.clone();
+            branch.projected_relationships = ov.projected_relationships.clone();
+        }
+        cloned
+    });
+    let effective_program = overridden.as_ref().unwrap_or(program);
     let mut source = RecursiveBindingBatchSource { context };
-    crate::graph_match::stream_graph_match_with_override(
-        program,
-        projection_override.as_ref(),
+    crate::graph_match::stream_graph_match(
+        effective_program,
         input,
         &mut source,
         context.store,
@@ -164,23 +173,26 @@ pub(super) fn stream_top_n_batches(
     )
 }
 
-#[allow(clippy::too_many_arguments)]
+pub(super) struct AggregateBatchSpec<'a> {
+    pub(super) plan: &'a PhysicalPlan,
+    pub(super) input: &'a PhysicalPlan,
+    pub(super) group_keys: &'a [Projection],
+    pub(super) items: &'a [Aggregation],
+    pub(super) graph_keys: hawdb_plan_cypher::GraphGroupKeys,
+}
+
 pub(super) fn stream_aggregate_batches(
-    plan: &PhysicalPlan,
-    input: &PhysicalPlan,
-    group_keys: &[Projection],
-    items: &[Aggregation],
-    graph_keys: hawdb_plan_cypher::GraphGroupKeys,
+    spec: AggregateBatchSpec<'_>,
     context: BatchReadContext<'_>,
     execution_limit: ExecutionLimit,
     emit: &mut dyn FnMut(BindingBatch) -> Result<BatchControl>,
 ) -> Result<BatchControl> {
     let mut source = RecursiveBindingBatchSource { context };
-    if crate::plan_analysis::active_is_ordered_aggregate(plan) {
+    if crate::plan_analysis::active_is_ordered_aggregate(spec.plan) {
         return executor_blocking::stream_ordered_grouped_aggregate_batches(
-            input,
-            group_keys,
-            items,
+            spec.input,
+            spec.group_keys,
+            spec.items,
             &mut source,
             context.kernel_context(),
             execution_limit,
@@ -188,10 +200,10 @@ pub(super) fn stream_aggregate_batches(
         );
     }
     executor_blocking::stream_grouped_aggregate_batches(
-        input,
-        group_keys,
-        items,
-        graph_keys,
+        spec.input,
+        spec.group_keys,
+        spec.items,
+        spec.graph_keys,
         &mut source,
         context.kernel_context(),
         execution_limit,

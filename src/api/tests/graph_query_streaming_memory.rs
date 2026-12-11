@@ -563,3 +563,119 @@ fn incremental_streaming_apis_deliver_rows_before_completion_and_enforce_caps() 
     assert_eq!(snapshot.active_foreground_tasks, 0);
     assert_eq!(snapshot.admitted_memory_bytes, 0);
 }
+
+#[test]
+fn graph_match_import_preserves_properties_and_topn_alias_collision_stays_exact() {
+    let mut db = Database::new();
+    for id in 0..8i64 {
+        db.query_with_params(
+            "CREATE (:Seed {id: $id, tag: $tag, score: $score, payload: $payload})",
+            &BTreeMap::from([
+                ("id".into(), Value::Int(id)),
+                ("tag".into(), Value::String(format!("tag-{id}"))),
+                ("score".into(), Value::Int(id * 10)),
+                ("payload".into(), Value::String(format!("payload-{id}"))),
+            ]),
+        )
+        .unwrap();
+    }
+    for id in 0..4i64 {
+        db.query_with_params(
+            "MATCH (a:Seed {id: $src}), (b:Seed {id: $dst}) CREATE (a)-[:LINKS]->(b)",
+            &BTreeMap::from([
+                ("src".into(), Value::Int(id)),
+                ("dst".into(), Value::Int(id + 4)),
+            ]),
+        )
+        .unwrap();
+    }
+
+    // Imported node variable `a` passes from an upstream projected scan into a
+    // second MATCH (`GraphMatchExec` with imports); `a.tag` must remain decoded.
+    let imported = db
+        .query(
+            "MATCH (a:Seed) WHERE a.id < 4 \
+             WITH a \
+             MATCH (a)-[:LINKS]->(b:Seed) \
+             RETURN a.id AS aid, a.tag AS atag, b.id AS bid \
+             ORDER BY aid",
+        )
+        .unwrap();
+    assert_eq!(imported.rows.len(), 4);
+    for (idx, row) in imported.rows.iter().enumerate() {
+        let id = idx as i64;
+        assert_eq!(row.get("aid"), Some(&Value::Int(id)));
+        assert_eq!(row.get("atag"), Some(&Value::String(format!("tag-{id}"))));
+        assert_eq!(row.get("bid"), Some(&Value::Int(id + 4)));
+    }
+
+    // Projection alias colliding with deferred native graph variable name `n`
+    // under TopN must preserve both the aliased sort column and deferred payload.
+    let aliased = db
+        .query(
+            "MATCH (n:Seed) \
+             RETURN n.score AS n, n.payload AS payload \
+             ORDER BY n DESC LIMIT 2",
+        )
+        .unwrap();
+    assert_eq!(aliased.rows.len(), 2);
+    assert_eq!(aliased.rows[0].get("n"), Some(&Value::Int(70)));
+    assert_eq!(
+        aliased.rows[0].get("payload"),
+        Some(&Value::String("payload-7".into()))
+    );
+    assert_eq!(aliased.rows[1].get("n"), Some(&Value::Int(60)));
+    assert_eq!(
+        aliased.rows[1].get("payload"),
+        Some(&Value::String("payload-6".into()))
+    );
+}
+
+#[test]
+fn ordered_collect_distinct_aggregates_spill_under_tight_budget() {
+    let dir = unique_test_dir("graph-streaming-ordered-spill");
+    let mut db = Database::new_with_config(DatabaseConfig {
+        execution_memory: ExecutionMemoryConfig {
+            blocking_operator_bytes: nz(16 * 1024),
+            batch_rows: nz(8),
+            spill_directory: dir.clone(),
+            min_spill_free_bytes: NonZeroU64::MIN,
+            ..ExecutionMemoryConfig::default()
+        },
+        ..DatabaseConfig::default()
+    });
+    db.query("CREATE INDEX ON :Bucket(bucket)").unwrap();
+
+    // 40 rows across 8 buckets (5 distinct 1 KiB strings per bucket: each group
+    // fits in 16 KiB while all 8 groups together exceed 16 KiB) over an ordered
+    // range index scan on `bucket`. DISTINCT / COLLECT aggregates stay on the
+    // spillable grouped aggregate path and produce exact results.
+    for id in 0..40i64 {
+        db.query_with_params(
+            "CREATE (:Bucket {bucket: $bucket, blob: $blob})",
+            &BTreeMap::from([
+                ("bucket".into(), Value::Int(id % 8)),
+                (
+                    "blob".into(),
+                    Value::String(format!("b-{id:02}-{}", "Z".repeat(1024))),
+                ),
+            ]),
+        )
+        .unwrap();
+    }
+    let distinct_agg = db
+        .query(
+            "MATCH (n:Bucket) WHERE n.bucket >= 0 \
+             RETURN n.bucket AS bucket, COUNT(DISTINCT n.blob) AS dcnt \
+             ORDER BY bucket",
+        )
+        .unwrap();
+    assert_eq!(distinct_agg.rows.len(), 8);
+    for (idx, row) in distinct_agg.rows.iter().enumerate() {
+        assert_eq!(row.get("bucket"), Some(&Value::Int(idx as i64)));
+        assert_eq!(row.get("dcnt"), Some(&Value::Int(5)));
+    }
+
+    drop(db);
+    let _ = std::fs::remove_dir_all(&dir);
+}

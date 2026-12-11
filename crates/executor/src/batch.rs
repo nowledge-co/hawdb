@@ -1230,11 +1230,13 @@ fn dispatch_batch_operator<D: BatchDispatch>(plan: &PhysicalPlan, dispatch: D) -
             input,
         } => dispatch.supported(|context, execution_limit, emit| {
             stream_aggregate_batches(
-                plan,
-                input,
-                group_keys,
-                items,
-                *graph_keys,
+                blocking::AggregateBatchSpec {
+                    plan,
+                    input,
+                    group_keys,
+                    items,
+                    graph_keys: *graph_keys,
+                },
                 context,
                 execution_limit,
                 emit,

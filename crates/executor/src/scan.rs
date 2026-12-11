@@ -341,8 +341,10 @@ pub(crate) fn stream_expand_binding_admitted(
             memory,
             observer,
             task_context,
-            target_properties,
-            rel_properties_projected,
+            crate::traversal::OneHopProjection {
+                target_properties,
+                rel_properties: rel_properties_projected,
+            },
             &mut |relationship, target| {
                 runtime_checkpoint(task_context)?;
                 if bound_relationship_id.is_some_and(|id| id != relationship.id)
@@ -1820,10 +1822,15 @@ fn execute_batched_node_column_lookup(
                         .get(spec.property)
                         .is_some_and(|value| values.contains(value));
                 if matched {
+                    let allocation = crate::store::admit_graph_read(
+                        context.memory_account,
+                        context.task_context,
+                        hawdb_core::ids::node_allocation_bytes(&node),
+                    )?;
                     let sequence = matches.as_slice().len();
                     matches.try_push(LookupMatch {
                         node: std::sync::Arc::new(node),
-                        _allocation: None,
+                        _allocation: Some(allocation),
                         sequence,
                     })?;
                 }

@@ -1062,3 +1062,155 @@ fn ordered_distinct_and_aggregate_stream_in_constant_memory_without_spill() {
     assert!(agg_report.peak_tracked_bytes < 2048);
     assert_eq!(ledger.snapshot().used_bytes, 0);
 }
+
+#[test]
+fn multi_label_scans_bypass_single_label_projected_routing_and_match_exact_rows() {
+    let mut catalog = Catalog::default();
+    let label_a = catalog.get_or_create_label("MultiA");
+    let label_b = catalog.get_or_create_label("MultiB");
+    let label_c = catalog.get_or_create_label("MultiC");
+    let store = store::ReadFixture {
+        nodes: (0..6u64)
+            .map(|id| {
+                let label = match id % 3 {
+                    0 => label_a,
+                    1 => label_b,
+                    _ => label_c,
+                };
+                NodeRecord {
+                    id: NodeId(id),
+                    labels: std::collections::BTreeSet::from([label]),
+                    properties: BTreeMap::from([
+                        ("code".into(), Value::Int(id as i64)),
+                        ("unused".into(), Value::String("Z".repeat(256))),
+                    ]),
+                }
+            })
+            .collect(),
+        ..Default::default()
+    };
+    let memory = ExecutionMemoryConfig::default();
+
+    // Disjunction label pattern ("MultiA:MultiB") matches nodes with MultiA or
+    // MultiB (codes 0, 1, 3, 4) and excludes MultiC (codes 2, 5).
+    let seq_plan = PhysicalPlan::ProjectExec {
+        items: vec![Projection {
+            name: "code".into(),
+            expression: ProjectionExpression::Property {
+                variable: "n".into(),
+                property: "code".into(),
+            },
+        }],
+        input: Box::new(PhysicalPlan::SeqNodeScan {
+            variable: "n".into(),
+            label: "MultiA:MultiB".into(),
+        }),
+    };
+    let ledger = QueryMemoryLedger::new(memory.query_memory_bytes);
+    let observer = QueryExecutionObserver::new(&seq_plan);
+    let mut codes = Vec::new();
+    run_plan_with_observer(
+        &seq_plan,
+        TestRun {
+            catalog: &catalog,
+            store: &store,
+            memory: &memory,
+            ledger: &ledger,
+            observer: &observer,
+            host_scorer: None,
+            execution_limit: ExecutionLimit::unlimited(),
+        },
+        &mut |batch| {
+            for row in batch {
+                codes.push(row.values["code"].clone());
+            }
+            Ok(BatchControl::Continue)
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        codes,
+        vec![Value::Int(0), Value::Int(1), Value::Int(3), Value::Int(4)]
+    );
+    assert_eq!(ledger.snapshot().used_bytes, 0);
+
+    // Indexed seek on single label ("MultiB") uses projected index routing and matches node 1.
+    let seek_plan = PhysicalPlan::ProjectExec {
+        items: vec![Projection {
+            name: "code".into(),
+            expression: ProjectionExpression::Property {
+                variable: "n".into(),
+                property: "code".into(),
+            },
+        }],
+        input: Box::new(PhysicalPlan::IndexNodeSeek {
+            variable: "n".into(),
+            label: "MultiB".into(),
+            property: "code".into(),
+            value: Value::Int(1),
+        }),
+    };
+    let ledger = QueryMemoryLedger::new(memory.query_memory_bytes);
+    let observer = QueryExecutionObserver::new(&seek_plan);
+    let mut seek_codes = Vec::new();
+    run_plan_with_observer(
+        &seek_plan,
+        TestRun {
+            catalog: &catalog,
+            store: &store,
+            memory: &memory,
+            ledger: &ledger,
+            observer: &observer,
+            host_scorer: None,
+            execution_limit: ExecutionLimit::unlimited(),
+        },
+        &mut |batch| {
+            for row in batch {
+                seek_codes.push(row.values["code"].clone());
+            }
+            Ok(BatchControl::Continue)
+        },
+    )
+    .unwrap();
+    assert_eq!(seek_codes, vec![Value::Int(1)]);
+    assert_eq!(ledger.snapshot().used_bytes, 0);
+
+    // Unlabeled scan ("") matches all 6 nodes.
+    let unlabeled_plan = PhysicalPlan::ProjectExec {
+        items: vec![Projection {
+            name: "code".into(),
+            expression: ProjectionExpression::Property {
+                variable: "n".into(),
+                property: "code".into(),
+            },
+        }],
+        input: Box::new(PhysicalPlan::SeqNodeScan {
+            variable: "n".into(),
+            label: String::new(),
+        }),
+    };
+    let ledger = QueryMemoryLedger::new(memory.query_memory_bytes);
+    let observer = QueryExecutionObserver::new(&unlabeled_plan);
+    let mut all_codes = Vec::new();
+    run_plan_with_observer(
+        &unlabeled_plan,
+        TestRun {
+            catalog: &catalog,
+            store: &store,
+            memory: &memory,
+            ledger: &ledger,
+            observer: &observer,
+            host_scorer: None,
+            execution_limit: ExecutionLimit::unlimited(),
+        },
+        &mut |batch| {
+            for row in batch {
+                all_codes.push(row.values["code"].clone());
+            }
+            Ok(BatchControl::Continue)
+        },
+    )
+    .unwrap();
+    assert_eq!(all_codes.len(), 6);
+    assert_eq!(ledger.snapshot().used_bytes, 0);
+}

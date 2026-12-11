@@ -192,7 +192,6 @@ pub(super) struct ShortestPathVisitSummary {
     pub(super) control: ScanControl,
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(super) fn visit_shortest_paths(
     store: &dyn GraphExecutionRead,
     search: ShortestPathSearch<'_>,
@@ -200,7 +199,6 @@ pub(super) fn visit_shortest_paths(
     result_limit: usize,
     memory_account: QueryMemoryAccount,
     task_context: Option<&RuntimeTaskContext>,
-    _observer: &dyn ExecutionObserver,
     on_path: &mut dyn FnMut(&[NodeId]) -> Result<ScanControl>,
 ) -> Result<ShortestPathVisitSummary> {
     runtime_checkpoint(task_context)?;

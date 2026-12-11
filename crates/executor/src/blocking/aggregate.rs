@@ -769,7 +769,6 @@ pub fn stream_aggregate_batches(
 
 /// O(1)-group streaming aggregation when upstream rows are guaranteed ordered
 /// on all `group_keys` (and `graph_keys == GraphGroupKeys::Values`) (#2341).
-#[allow(clippy::too_many_arguments)]
 pub fn stream_ordered_grouped_aggregate_batches(
     input: &PhysicalPlan,
     group_keys: &[Projection],
@@ -779,10 +778,11 @@ pub fn stream_ordered_grouped_aggregate_batches(
     execution_limit: ExecutionLimit,
     emit: &mut dyn FnMut(BindingBatch) -> Result<BatchControl>,
 ) -> Result<BatchControl> {
-    if items
-        .iter()
-        .any(|item| matches!(item.target, AggregateTarget::Ranked { .. }))
-        || group_keys.is_empty()
+    if items.iter().any(|item| {
+        item.distinct
+            || item.function == AggregateFunction::Collect
+            || matches!(item.target, AggregateTarget::Ranked { .. })
+    }) || group_keys.is_empty()
     {
         return stream_grouped_aggregate_batches(
             input,

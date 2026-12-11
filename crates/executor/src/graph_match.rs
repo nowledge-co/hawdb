@@ -155,31 +155,6 @@ pub(crate) fn stream_graph_match(
     limit: ExecutionLimit,
     emit: &mut dyn FnMut(BindingBatch) -> Result<BatchControl>,
 ) -> Result<BatchControl> {
-    stream_graph_match_with_override(program, None, input, source, store, context, limit, emit)
-}
-
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn stream_graph_match_with_override(
-    program: &GraphMatchProgram,
-    projection_override: Option<&crate::plan_analysis::GraphMatchProjectionOverride>,
-    input: Option<&PhysicalPlan>,
-    source: &mut dyn BindingBatchSource,
-    store: &dyn GraphExecutionRead,
-    context: BatchExecutionContext<'_>,
-    limit: ExecutionLimit,
-    emit: &mut dyn FnMut(BindingBatch) -> Result<BatchControl>,
-) -> Result<BatchControl> {
-    let overridden = projection_override.map(|ov| {
-        let mut cloned = program.clone();
-        cloned.projected_nodes = ov.projected_nodes.clone();
-        cloned.projected_relationships = ov.projected_relationships.clone();
-        for branch in &mut cloned.seeded_union {
-            branch.projected_nodes = ov.projected_nodes.clone();
-            branch.projected_relationships = ov.projected_relationships.clone();
-        }
-        cloned
-    });
-    let program = overridden.as_ref().unwrap_or(program);
     // Validate before reading input so empty streams cannot bypass shape checks.
     validate_program(program)?;
     let placed = PlacedPredicate::new(program)?;

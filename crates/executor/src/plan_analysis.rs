@@ -467,7 +467,6 @@ pub(crate) fn hydrate_deferred_batch(
                     | ProjectionExpression::Variable { variable } => {
                         !binding.nodes.contains_key(variable)
                             && !binding.relationships.contains_key(variable)
-                            && !binding.values.contains_key(variable)
                     }
                     _ => false,
                 };
@@ -697,10 +696,8 @@ fn collect_sort_columns(items: &[SortItem], cols: &mut BTreeSet<String>) {
 fn collect_expr_columns(expr: &ProjectionExpression, cols: &mut BTreeSet<String>) {
     let mut demand = Demand::default();
     expression_demand(expr, &mut demand);
-    for (name, need) in demand.0 {
-        if matches!(need, Need::Whole) {
-            cols.insert(name);
-        }
+    for name in demand.0.into_keys() {
+        cols.insert(name);
     }
 }
 
@@ -781,6 +778,14 @@ fn split_project_under_limit_or_topn(
     }
 
     if deferred_items.is_empty() {
+        return None;
+    }
+    // Decline splitting if any early projection writes a column alias with the
+    // same name as a deferred graph variable.
+    if early_items
+        .iter()
+        .any(|item| deferred_demand.0.contains_key(&item.name))
+    {
         return None;
     }
 
@@ -1021,13 +1026,10 @@ fn analyze_demand(
             analyze_demand(input, demand, has_deferred_ancestor, true, annotations);
         }
         PhysicalPlan::GraphMatchExec { program, input } => {
-            let (override_proj, mut input_demand) =
+            let (override_proj, input_demand) =
                 compute_graph_match_override(program, &demand, has_deferred_ancestor);
             if let Some(ov) = override_proj {
                 annotations.graph_match_overrides.insert(plan_ptr(plan), ov);
-            }
-            for import in &program.imports {
-                input_demand.identity(&import.column);
             }
             if let Some(input) = input {
                 analyze_demand(
@@ -1071,7 +1073,9 @@ fn analyze_demand(
                 }
                 demand.0.remove(rel_var);
             }
-            demand.0.remove(target_variable);
+            if target_variable != source_variable {
+                demand.0.remove(target_variable);
+            }
             demand.identity(source_variable);
             analyze_demand(input, demand, has_deferred_ancestor, true, annotations);
         }
@@ -1113,11 +1117,11 @@ fn analyze_demand(
                     .node_property_projections
                     .insert(plan_ptr(plan), props);
             }
-            demand.0.remove(variable);
-            demand.whole(column);
             if let Some(pred) = node_visibility_predicate {
                 predicate_demand(pred, &mut demand);
             }
+            demand.0.remove(variable);
+            demand.whole(column);
             analyze_demand(input, demand, has_deferred_ancestor, true, annotations);
         }
         PhysicalPlan::HashJoinExec {
@@ -1291,13 +1295,29 @@ fn compute_graph_match_override(
         None
     };
 
-    let input_demand = Demand(
+    let mut input_demand = Demand(
         total
             .0
-            .into_iter()
-            .filter(|(variable, _)| !bound.contains(variable))
+            .iter()
+            .filter(|(variable, _)| !bound.contains(*variable))
+            .map(|(variable, need)| (variable.clone(), need.clone()))
             .collect(),
     );
+    for import in &program.imports {
+        match import.kind {
+            GraphEntityKind::Node => match total.0.get(&import.variable) {
+                Some(Need::Whole) => input_demand.whole(&import.column),
+                Some(Need::Properties(props)) => {
+                    input_demand.identity(&import.column);
+                    for prop in props {
+                        input_demand.property(&import.column, prop);
+                    }
+                }
+                None => input_demand.identity(&import.column),
+            },
+            GraphEntityKind::Relationship => input_demand.whole(&import.column),
+        }
+    }
     (override_proj, input_demand)
 }
 
@@ -1764,11 +1784,22 @@ fn analyze_ordering(
         }
         PhysicalPlan::AggregateExec {
             group_keys,
+            items,
             graph_keys,
             input,
-            ..
         } => {
-            if !group_keys.is_empty() && matches!(graph_keys, GraphGroupKeys::Values) {
+            let bounded_per_group_state = items.iter().all(|item| {
+                !item.distinct
+                    && item.function != hawdb_plan_cypher::AggregateFunction::Collect
+                    && !matches!(
+                        item.target,
+                        hawdb_plan_cypher::AggregateTarget::Ranked { .. }
+                    )
+            });
+            if !group_keys.is_empty()
+                && matches!(graph_keys, GraphGroupKeys::Values)
+                && bounded_per_group_state
+            {
                 let required: Option<Vec<OrderedKey>> = group_keys
                     .iter()
                     .map(|k| projection_ordered_key(&k.expression))
