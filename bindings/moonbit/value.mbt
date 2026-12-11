@@ -65,6 +65,16 @@ pub fn HawdbError::is_unsupported_storage_format(self : HawdbError) -> Bool {
 }
 
 ///|
+/// Whether the engine refused an operation because a registered system schema
+/// requires an upgrade (`system_schema_upgrade_required`).
+pub fn HawdbError::is_schema_migration_required(self : HawdbError) -> Bool {
+  match self {
+    HawdbError::Engine("system_schema_upgrade_required", _) => true
+    _ => false
+  }
+}
+
+///|
 /// Per-statement Cypher write counters (all zero for reads, SQL statements,
 /// and transaction commits).
 #derive(Debug, Eq)

@@ -83,9 +83,15 @@ adapter against the current local HawDB source with Cargo.
   `Database::export_logical_dump(dest)`, `import_logical_dump(src, dest)`,
   `verify_logical_dump(path)`, `confirm_logical_dump_publication(dest)`, and
   `Database::explain(cypher, params)`.
+- Versioned system schema migrations: `SchemaMigration`,
+  `SchemaMigrationRegistry`, `engine_system_schema_expected_version()`,
+  `Database::schema_migration_status(registries)`,
+  `Database::apply_schema_migration_registry(registry)`, and
+  `Database::apply_schema_migration_registries(registries)`.
 - Structured errors: `HawdbError` (`Engine(code, message)`, `Codec`, `Closed`),
   `HawdbError::describe()`, `HawdbError::code()`,
-  `HawdbError::is_unsupported_storage_format()`, and
+  `HawdbError::is_unsupported_storage_format()`,
+  `HawdbError::is_schema_migration_required()`, and
   `Database::last_error_retryable()` / `Transaction::last_error_retryable()`.
 - Autocommit `query` / `query_sql` calls fail while a write transaction is
   open on the same database; run those statements through the transaction.

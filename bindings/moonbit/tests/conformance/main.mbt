@@ -1947,6 +1947,179 @@ fn maintenance_and_dump_case() -> Bool {
 }
 
 ///|
+fn schema_migrations_case() -> Bool {
+  if @hawdb.engine_system_schema_expected_version() < 1UL {
+    return failed(
+      "schema.engine_ver", "engine_system_schema_expected_version < 1",
+    )
+  }
+  let db_path = "./tests/conformance-maint-schema"
+  let db = match @hawdb.open(db_path) {
+    Ok(v) => v
+    Err(e) => return failed("schema.open", e.describe())
+  }
+  let reg_a_v1 = @hawdb.SchemaMigrationRegistry::new("conformance.alpha", [
+    @hawdb.SchemaMigration::new(1UL, "create_items", [
+      "CREATE TABLE sm_items (id BIGINT PRIMARY KEY, body TEXT)",
+    ]).with_cypher(["CREATE INDEX ON :SmItem(id)"]),
+  ])
+  let reg_b_v1 = @hawdb.SchemaMigrationRegistry::new("conformance.beta", [
+    @hawdb.SchemaMigration::new(1UL, "create_tags", [
+      "CREATE TABLE sm_tags (tag TEXT PRIMARY KEY)",
+    ]),
+  ])
+  // Status before apply: engine current, both app owners pending at 0 -> 1.
+  let statuses_before = match db.schema_migration_status([reg_a_v1, reg_b_v1]) {
+    Ok(s) => s
+    Err(e) => {
+      db.close()
+      return failed("schema.status_before", e.describe())
+    }
+  }
+  if statuses_before.length() != 3 {
+    db.close()
+    return failed(
+      "schema.status_len",
+      "expected 3 statuses (engine + 2 owners), got " +
+      statuses_before.length().to_string(),
+    )
+  }
+  if statuses_before[1].owner != "conformance.alpha" ||
+    statuses_before[1].installed_version != 0UL ||
+    statuses_before[1].expected_version != 1UL ||
+    !statuses_before[1].pending {
+    db.close()
+    return failed("schema.status_alpha", "unexpected alpha initial status")
+  }
+  // Apply both registries in one atomic WAL transaction.
+  let reports_v1 = match
+    db.apply_schema_migration_registries([reg_a_v1, reg_b_v1]) {
+    Ok(r) => r
+    Err(e) => {
+      db.close()
+      return failed("schema.apply_v1", e.describe())
+    }
+  }
+  if reports_v1.length() != 2 ||
+    reports_v1[0].previous_version != 0UL ||
+    reports_v1[0].current_version != 1UL ||
+    reports_v1[0].applied_versions != [1UL] ||
+    reports_v1[1].current_version != 1UL {
+    db.close()
+    return failed("schema.apply_v1_report", "unexpected v1 apply report")
+  }
+  // Insert a row before v2 ALTER TABLE ADD COLUMN to verify row rewrite.
+  match
+    db.query_sql("INSERT INTO sm_items (id, body) VALUES ($1, $2)", [
+      @hawdb.Value::Int(1L),
+      @hawdb.Value::Text("hello"),
+    ]) {
+    Ok(_) => ()
+    Err(e) => {
+      db.close()
+      return failed("schema.insert_v1", e.describe())
+    }
+  }
+  // Upgrade alpha to v2 with ALTER TABLE ADD COLUMN.
+  let reg_a_v2 = @hawdb.SchemaMigrationRegistry::new("conformance.alpha", [
+    @hawdb.SchemaMigration::new(1UL, "create_items", [
+      "CREATE TABLE sm_items (id BIGINT PRIMARY KEY, body TEXT)",
+    ]).with_cypher(["CREATE INDEX ON :SmItem(id)"]),
+    @hawdb.SchemaMigration::new(2UL, "add_label", [
+      "ALTER TABLE sm_items ADD COLUMN label TEXT DEFAULT 'v2'",
+    ]),
+  ])
+  let report_v2 = match db.apply_schema_migration_registry(reg_a_v2) {
+    Ok(r) => r
+    Err(e) => {
+      db.close()
+      return failed("schema.apply_v2", e.describe())
+    }
+  }
+  if report_v2.previous_version != 1UL ||
+    report_v2.current_version != 2UL ||
+    report_v2.applied_versions != [2UL] {
+    db.close()
+    return failed("schema.apply_v2_report", "unexpected v2 report")
+  }
+  // Verify the pre-existing row got the default value for the added column.
+  let row_check = match
+    db.query_sql("SELECT label FROM sm_items WHERE id = 1", []) {
+    Ok(r) => r
+    Err(e) => {
+      db.close()
+      return failed("schema.select_v2", e.describe())
+    }
+  }
+  match row_check.get(0, "label") {
+    Some(@hawdb.Value::Text("v2")) => ()
+    _ => {
+      db.close()
+      return failed(
+        "schema.v2_default", "expected default 'v2' on migrated row",
+      )
+    }
+  }
+  // Idempotent re-apply returns empty applied_versions.
+  let report_noop = match db.apply_schema_migration_registry(reg_a_v2) {
+    Ok(r) => r
+    Err(e) => {
+      db.close()
+      return failed("schema.apply_noop", e.describe())
+    }
+  }
+  if !report_noop.applied_versions.is_empty() {
+    db.close()
+    return failed(
+      "schema.noop_versions", "expected no applied versions on noop",
+    )
+  }
+  // Checksum drift must fail closed.
+  let reg_drifted = @hawdb.SchemaMigrationRegistry::new("conformance.alpha", [
+    @hawdb.SchemaMigration::new(1UL, "create_items", [
+      "CREATE TABLE sm_items (id BIGINT PRIMARY KEY, body TEXT NOT NULL)",
+    ]),
+  ])
+  match db.schema_migration_status([reg_drifted]) {
+    Ok(_) => {
+      db.close()
+      return failed("schema.drift", "expected checksum drift to fail closed")
+    }
+    Err(_) => ()
+  }
+  // Read-only open with pending v3 must return system_schema_upgrade_required.
+  db.close()
+  let ro = match
+    @hawdb.open_with_options(db_path, @hawdb.OpenOptions::read_only()) {
+    Ok(v) => v
+    Err(e) => return failed("schema.open_ro", e.describe())
+  }
+  let reg_a_v3 = @hawdb.SchemaMigrationRegistry::new("conformance.alpha", [
+    @hawdb.SchemaMigration::new(1UL, "create_items", [
+      "CREATE TABLE sm_items (id BIGINT PRIMARY KEY, body TEXT)",
+    ]).with_cypher(["CREATE INDEX ON :SmItem(id)"]),
+    @hawdb.SchemaMigration::new(2UL, "add_label", [
+      "ALTER TABLE sm_items ADD COLUMN label TEXT DEFAULT 'v2'",
+    ]),
+    @hawdb.SchemaMigration::new(3UL, "add_extra", [
+      "ALTER TABLE sm_items ADD COLUMN extra BIGINT DEFAULT 0",
+    ]),
+  ])
+  let ro_refused = match ro.apply_schema_migration_registry(reg_a_v3) {
+    Err(e) => e.is_schema_migration_required()
+    Ok(_) => false
+  }
+  ro.close()
+  if !ro_refused {
+    return failed(
+      "schema.ro_pending", "expected system_schema_upgrade_required on read-only pending upgrade",
+    )
+  }
+  println("CASE_PASS schema.migrations")
+  true
+}
+
+///|
 fn main {
   if !graph_case() {
     return
@@ -2033,6 +2206,9 @@ fn main {
     return
   }
   if !maintenance_and_dump_case() {
+    return
+  }
+  if !schema_migrations_case() {
     return
   }
   println("HAWDB_MOONBIT_BUSINESS_SUITE_PASS")

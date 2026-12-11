@@ -139,14 +139,14 @@ pub(crate) fn build_open_options(
 /// Stateless tagged byte envelope:
 /// - `[1, payload...]` on success
 /// - `[0, error_json...]` on failure
-fn tagged_ok(payload: &[u8]) -> *mut u8 {
+pub(crate) fn tagged_ok(payload: &[u8]) -> *mut u8 {
     let mut out = Vec::with_capacity(1 + payload.len());
     out.push(1);
     out.extend_from_slice(payload);
     to_moonbit_bytes(&out)
 }
 
-fn tagged_err(error: Failure) -> *mut u8 {
+pub(crate) fn tagged_err(error: Failure) -> *mut u8 {
     let encoded = error_json(error);
     let bytes = encoded.as_bytes();
     let mut out = Vec::with_capacity(1 + bytes.len());
@@ -155,7 +155,10 @@ fn tagged_err(error: Failure) -> *mut u8 {
     to_moonbit_bytes(&out)
 }
 
-fn finish_tagged(result: std::thread::Result<Result<Vec<u8>, Failure>>, op: &str) -> *mut u8 {
+pub(crate) fn finish_tagged(
+    result: std::thread::Result<Result<Vec<u8>, Failure>>,
+    op: &str,
+) -> *mut u8 {
     match result {
         Ok(Ok(bytes)) => tagged_ok(&bytes),
         Ok(Err(error)) => tagged_err(error),
@@ -163,7 +166,7 @@ fn finish_tagged(result: std::thread::Result<Result<Vec<u8>, Failure>>, op: &str
     }
 }
 
-fn ensure_no_transaction(db: &HawDBEmbedded, op: &str) -> Result<(), Failure> {
+pub(crate) fn ensure_no_transaction(db: &HawDBEmbedded, op: &str) -> Result<(), Failure> {
     if db.transaction_active() {
         return Err(fail(
             "transaction_open",
