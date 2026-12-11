@@ -736,7 +736,8 @@ impl EmbeddedStoreHandle {
     /// of hard-coding engine defaults: the estimate must not exceed the
     /// configured payload ceiling. A field is `None` when the host configured
     /// no ceiling; admitted typed reads still require a concrete payload
-    /// ceiling.
+    /// ceiling. Any separate runtime-governor result budget is reported via
+    /// [`Self::runtime_governor_snapshot`].
     pub fn read_limits(&self) -> Result<EmbeddedReadLimits> {
         let published = self.lock_published_read()?;
         let published = published.as_ref().ok_or_else(|| {
