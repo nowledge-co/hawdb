@@ -1220,6 +1220,100 @@ fn experimental_elastic_query_memory_preserves_results_and_explicit_caps() {
 }
 
 #[test]
+fn experimental_elastic_rollback_drains_active_and_retained_queries() {
+    use hawdb::experimental::{ElasticBenefitPolicy, ElasticMemoryPolicy, ElasticMemoryPool};
+    use hawdb::QueryStreamOptions;
+    use std::num::{NonZeroU64, NonZeroUsize};
+
+    for weighted in [false, true] {
+        let n = |x| NonZeroU64::new(x).unwrap();
+        let capacity = 8 << 20;
+        let pool =
+            ElasticMemoryPool::new(n(capacity), n(4096), NonZeroUsize::new(4).unwrap()).unwrap();
+        if weighted {
+            pool.set_benefit_policy(Some(
+                ElasticBenefitPolicy::new(
+                    Duration::from_secs(1),
+                    Duration::from_secs(5),
+                    4u8.try_into().unwrap(),
+                )
+                .unwrap(),
+            ));
+        }
+        let admit = || {
+            pool.request(ElasticMemoryPolicy::new(n(4096), n(4096), n(capacity / 2)).unwrap())
+                .unwrap()
+                .try_admit()
+                .unwrap()
+                .unwrap()
+        };
+        let mut db = Database::new();
+        let mut fixed = Database::new();
+        let sql = "UNWIND range(1, 128) AS n RETURN n ORDER BY n DESC";
+        let first = admit();
+        let context = first
+            .bind_task_context(RuntimeTaskContext::default())
+            .unwrap();
+        let held = db.query_with_context(sql, &context).unwrap();
+        drop((first, context));
+        let retained = pool.snapshot();
+        assert_eq!(retained.retained_owners, 1);
+        assert!(retained.granted_bytes > 0);
+        let owner = admit();
+        let task = owner
+            .bind_task_context(RuntimeTaskContext::default())
+            .unwrap();
+        let mut pending = pool
+            .request(ElasticMemoryPolicy::new(n(capacity), n(capacity), n(capacity)).unwrap())
+            .unwrap();
+        assert!(pending.try_admit().unwrap().is_none());
+        let mut pending = Some(pending);
+        let mut tx = db.begin_read_transaction().unwrap();
+        let mut rows = Vec::new();
+        tx.query_with_params_streaming_context(
+            sql,
+            &BTreeMap::new(),
+            QueryStreamOptions::default(),
+            &task,
+            |row| {
+                if rows.is_empty() {
+                    assert_eq!(pool.snapshot().pending_queries, 1);
+                    let old = owner.snapshot();
+                    assert!(old.used_bytes > 0);
+                    // Roll back host routing while the old stream owns a live row.
+                    // Withdraw queued work and send new requests through fixed admission.
+                    drop(pending.take());
+                    let before = pool.snapshot();
+                    assert_eq!(before.pending_queries, 0);
+                    assert_eq!(before.active_queries, 1);
+                    assert_eq!(before.retained_owners, 1);
+                    assert_eq!(owner.snapshot().granted_bytes, old.granted_bytes);
+                    assert_eq!(fixed.query(sql).unwrap().rows, held.rows);
+                    assert_eq!(pool.snapshot(), before);
+                }
+                assert_eq!(row.get("n"), Some(&Value::Int(128 - rows.len() as i64)));
+                rows.push(row);
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(rows.len(), 128);
+        assert_eq!(rows, held.rows);
+        drop((tx, owner, task, rows));
+        let drained = pool.snapshot();
+        assert_eq!(drained.active_queries, 0);
+        assert_eq!(drained.pending_queries, 0);
+        assert_eq!(drained.retained_owners, 1);
+        assert_eq!(drained.granted_bytes, retained.granted_bytes);
+        assert_eq!(db.query(sql).unwrap().rows, held.rows);
+        assert_eq!(pool.snapshot(), drained);
+        drop(held);
+        assert_eq!(pool.snapshot().granted_bytes, 0);
+        assert_eq!(pool.snapshot().retained_owners, 0);
+    }
+}
+
+#[test]
 fn experimental_elastic_governed_results_keep_memory_but_release_execution() {
     use hawdb::experimental::{ElasticMemoryPolicy, ElasticMemoryPool};
     use hawdb::{

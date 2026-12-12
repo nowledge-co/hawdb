@@ -4,6 +4,8 @@
 use super::*;
 use crate::concurrent::BoundedExecutor;
 
+const MAX_DIRECT_RUNS: usize = 8;
+
 struct Group {
     start: usize,
     count: usize,
@@ -23,7 +25,7 @@ pub(super) fn compact(
     let workers = spill::default_compaction_worker_limit();
     let elastic = account.is_elastic();
     while runs.len() > 2 {
-        if direct_output && elastic && runs.len() <= 8 {
+        if direct_output && elastic && runs.len() <= MAX_DIRECT_RUNS {
             runtime_checkpoint(merge.task)?;
             if let Some(replay) = merge.try_replay(&runs, budget.get())? {
                 return Ok((runs, Some(replay)));
@@ -36,6 +38,7 @@ pub(super) fn compact(
             }
             let benefit = merge_benefit(
                 &runs,
+                direct_output,
                 budget.get(),
                 task.memory_benefit_target(account.query_budget_bytes().get() as u64)
                     .saturating_sub(
@@ -199,6 +202,7 @@ pub(super) fn compact(
 
 fn merge_benefit(
     runs: &[spill::SpillRun],
+    direct_output: bool,
     budget: usize,
     target: u64,
 ) -> Option<hawdb_core::RuntimeMemoryBenefit> {
@@ -206,14 +210,28 @@ fn merge_benefit(
     // Unknown or skewed shapes retain the ordinary fair allocation policy.
     let mut head = 0usize;
     let mut remaining = 0u64;
+    let mut record = 0;
     for run in runs {
         if run.sort_key_bytes() == 0 {
             return None;
         }
+        if direct_output {
+            if run.staging_bytes() == 0 || run.merge_record_bytes() == 0 {
+                return None;
+            }
+            record = record.max(run.merge_record_bytes());
+        }
         head = head.max(run.sort_key_bytes().checked_add(run.staging_bytes())?);
         remaining = remaining.checked_add(run.flushed_bytes())?;
     }
-    benefit_for_shape(runs.len(), head, remaining, budget, target)
+    benefit_for_shape(
+        runs.len(),
+        head,
+        remaining,
+        budget,
+        target,
+        direct_output.then_some(record),
+    )
 }
 
 fn benefit_for_shape(
@@ -222,25 +240,38 @@ fn benefit_for_shape(
     remaining: u64,
     budget: usize,
     target: u64,
+    output_record: Option<usize>,
 ) -> Option<hawdb_core::RuntimeMemoryBenefit> {
     let workspace = |fan_in: usize| {
         head.checked_mul(fan_in)?
             .checked_add(Workspace::minimum_bytes(fan_in))
-    };
-    let passes = |fan_in: usize| {
-        let mut count = runs;
-        let mut passes = 0;
-        while count > 2 {
-            count = count.div_ceil(fan_in);
-            passes += 1;
-        }
-        passes
     };
     let baseline_fan_in = [8, 4, 2]
         .into_iter()
         .find(|&fan_in| workspace(fan_in).is_some_and(|bytes| bytes as u64 <= target))
         .unwrap_or(2);
     let baseline = workspace(baseline_fan_in)?;
+    // The observation expires after this level. Compare the two resulting
+    // trees at ordinary fan-in, allowing the same final replay as try_replay.
+    // Admission still rechecks actual heads, descriptors and shared credit.
+    let passes = |first: usize| {
+        let mut count = runs.div_ceil(first);
+        let mut passes = 1;
+        while count > 2 {
+            if count <= MAX_DIRECT_RUNS
+                && output_record.is_some_and(|record| {
+                    workspace(count)
+                        .and_then(|bytes| bytes.checked_add(record.checked_mul(2)?))
+                        .is_some_and(|bytes| bytes <= budget)
+                })
+            {
+                break;
+            }
+            count = count.div_ceil(baseline_fan_in);
+            passes += 1;
+        }
+        passes
+    };
     for fan_in in [4, 8] {
         let wider = workspace(fan_in)?;
         if wider <= budget && wider as u64 > target && passes(fan_in) < passes(baseline_fan_in) {
@@ -261,20 +292,35 @@ mod benefit_tests {
     use super::*;
 
     #[test]
+    fn direct_output_skips_a_write_level_only_when_replay_fits() {
+        let head = 4096;
+        let bytes = |n| head * n + Workspace::minimum_bytes(n);
+        let estimate = |runs, record| {
+            benefit_for_shape(runs, head, 100_000, bytes(8), bytes(4) as u64, record)
+        };
+        // Sixteen runs become four or two. Both can replay immediately.
+        assert!(estimate(16, Some(head)).is_none());
+        assert!(estimate(16, None).is_some());
+        assert!(estimate(16, Some(3 * head)).is_some());
+        // Eight outputs need two extra records, but four outputs fit.
+        assert!(estimate(32, Some(head)).is_some());
+    }
+
+    #[test]
     fn only_an_additional_affordable_pass_reduction_has_benefit() {
         let head = 4096;
         let bytes = |n| head * n + Workspace::minimum_bytes(n);
-        let benefit = benefit_for_shape(8, head, 100_000, bytes(4), bytes(2) as u64)
+        let benefit = benefit_for_shape(8, head, 100_000, bytes(4), bytes(2) as u64, None)
             .expect("four-way merge removes one pass");
         assert_eq!(benefit.additional_bytes(), (bytes(4) - bytes(2)) as u64);
         assert_eq!(benefit.avoided_spill_bytes(), 200_000);
         assert_eq!(benefit.remaining_input_bytes(), 100_000);
-        assert!(benefit_for_shape(8, head, 100_000, bytes(4) - 1, bytes(2) as u64).is_none());
+        assert!(benefit_for_shape(8, head, 100_000, bytes(4) - 1, bytes(2) as u64, None).is_none());
         // Four and eight both finish eight input runs in one compaction pass.
-        assert!(benefit_for_shape(8, head, 100_000, bytes(8), bytes(4) as u64).is_none());
-        assert!(benefit_for_shape(32, head, 100_000, bytes(8), bytes(8) as u64).is_none());
-        assert!(benefit_for_shape(8, usize::MAX, 100_000, usize::MAX, 0).is_none());
-        assert!(benefit_for_shape(8, head, u64::MAX, bytes(8), 0).is_none());
-        assert!(benefit_for_shape(8, head, 0, bytes(8), 0).is_none());
+        assert!(benefit_for_shape(8, head, 100_000, bytes(8), bytes(4) as u64, None).is_none());
+        assert!(benefit_for_shape(32, head, 100_000, bytes(8), bytes(8) as u64, None).is_none());
+        assert!(benefit_for_shape(8, usize::MAX, 100_000, usize::MAX, 0, None).is_none());
+        assert!(benefit_for_shape(8, head, u64::MAX, bytes(8), 0, None).is_none());
+        assert!(benefit_for_shape(8, head, 0, bytes(8), 0, None).is_none());
     }
 }

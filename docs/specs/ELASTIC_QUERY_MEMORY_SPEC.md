@@ -636,7 +636,8 @@ Phase observations are epoch-scoped and expire; old guards cannot remove newer
 observations. Weighted max-min allocation retains protected floors, limits weights
 to four, and ages active query owners toward the maximum weight. Cache owners
 retain weight one. When no useful fresh observation remains, allocation falls
-back to V1. Live leases are never revoked by changing a target or policy.
+back to age-based fairness. Live leases are never revoked by changing a
+target or policy.
 
 A useful estimate can raise demand temporarily. Its extra demand disappears
 on replacement, guard drop, explicit demand reset, or policy disablement.
@@ -656,7 +657,11 @@ Encoded sort compaction supplies an advisory observation only for power-of-two
 run counts with known head bounds. It uses actual flushed input bytes and a
 conservative workspace bound to estimate one avoided read/write pass when a
 wider fan-in reduces passes relative to the currently affordable fan-in. The
-observation lasts for that compaction level. It is not measured speedup, and
+observation lasts for that compaction level. Both estimates use the ordinary
+fan-in for later levels. Direct output stops the estimate as soon as at most
+eight runs fit the blocking budget with their heads, minimum buffers and two
+output records. Unknown bounds suppress the hint. Actual replay still checks
+live credit and descriptors. An estimated saving is not measured speedup, and
 does not authorize allocation. Unsupported shapes retain V1. End-to-end fairness,
 skew, stale-estimate and performance qualification remain pending.
 
@@ -787,7 +792,9 @@ grant but before local publication. Include integer overflow and allocation-fail
 paths. Property tests must assert independent conservation equations rather than
 only reproducing the implementation's counters.
 
-Rollback disables elastic policy for new admissions. Existing elastic queries
+On rollback the host withdraws pending elastic requests and routes new work
+through the fixed API. Pausing growth would also restrict already admitted
+queries, so the old pool remains available to them. Existing elastic queries
 drain under their original grants; never shrink live grants to fixed defaults.
 Retained results remain accounted after drain. No data migration or query replay
 is needed. Default enablement requires explicit review of the measured gates;

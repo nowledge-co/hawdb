@@ -34,6 +34,14 @@ with 4 KiB payloads, a 72 KiB pool, a 48 KiB blocking limit and the default
 run quota. Check full and limited counts and checksums, a spill-free small
 cutoff, zero live temporary bytes and return of all query grants.
 
+The portable rollback control withdraws a queued request on first streamed
+delivery and routes fresh work through fixed admission. With weighting both
+on and off, the active grant survives, all 128 ordinals arrive in order, and
+the old retained charge remains until the last result drops. The executor
+`benefit_tests` compare 16- and 32-run shapes at the same head size, including
+replay with two output records, insufficient output space and compaction
+without direct output.
+
 Additional focused replays:
 
 The weighted allocation tests distinguish measured demand from temporary
