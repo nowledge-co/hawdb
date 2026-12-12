@@ -29,3 +29,12 @@ consults it; with a damaged active selector the recovery returns
 the typed runtime read failure (`code()`, not retryable, artifact in the
 message). Replay: `cargo test --locked -p hawdb-search --lib recovery_tests` and
 `cargo test --locked -p hawdb-ffi --lib search_projection_integrity`.
+
+Review follow-up: `unreadable_artifact_or_selector_is_an_error_and_changes_nothing`
+(chmod 000 on an artifact and on the selector: `Err`, directory byte for byte
+unchanged), `fallback_with_externally_owned_kinds_raises_the_rows_fence`,
+`unreadable_ownership_records_refuse_the_fallback_and_change_nothing`, and the
+error-class tests `admission_and_encode_failures_are_not_projection_integrity`,
+`envelope_admission_limits_are_not_projection_integrity`,
+`a_candidate_without_a_visible_route_is_not_projection_integrity` (replay:
+`cargo test --locked -p hawdb-search --lib -- recovery_tests not_projection_integrity`).

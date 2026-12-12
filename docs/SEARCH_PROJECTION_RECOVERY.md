@@ -3,6 +3,24 @@
 Phase A of search-projection integrity. No on-disk format change and no change
 to any fsync.
 
+## Host contract
+
+Call `recover_out_of_core_projection` BEFORE opening the projection. No handle
+(reader or writer) to the root may be open while it runs: it renames and
+replaces files the handle would still reference. It takes the root's
+publication lease, so a concurrent publisher excludes it.
+
+## What counts as damage
+
+Only these are damage: a closure file that is missing, a file whose length
+differs from the selector, a file whose sha256 differs, and a selector that
+cannot be decoded (or exceeds its size bound). Every other I/O error (failing
+to open or read a file: fd exhaustion, permissions, transient EIO; failing to
+read the selector or the ownership records) is returned as `Err` and changes
+NOTHING on disk: such an error says nothing about the content, and acting on
+it could discard a good newer generation. Tests:
+`unreadable_artifact_or_selector_is_an_error_and_changes_nothing`.
+
 ## Behaviour
 
 `hawdb_search::projection_recovery::recover_out_of_core_projection(root, options)`
@@ -24,7 +42,11 @@ runs before a host opens the projection, under the root's publication lease:
    them, and cleanup deletes them once a verified closure is active.
 3. If the projection records externally owned kinds, whose documents the
    graph change log cannot replay, the rows-required fence is raised so the
-   host re-pushes them.
+   host re-pushes them. The records are read and the fence is raised BEFORE the
+   selector is switched back: an unreadable record or a fence that cannot be
+   raised returns `Err` with nothing changed, so the older generation is never
+   served unfenced. (Tests: `fallback_with_externally_owned_kinds_raises_the_rows_fence`,
+   `unreadable_ownership_records_refuse_the_fallback_and_change_nothing`.)
 4. If the previous selector is absent, damaged or its closure was reclaimed,
    the result is `Unrecoverable` and nothing is changed. The host rebuilds
    from the graph (`rebuild_out_of_core_search_projection`).
@@ -61,20 +83,35 @@ fallback happens. Test: `a_previous_selector_from_a_newer_writer_is_rejected_not
 
 ## Runtime read failures
 
-A block, row, range or lexical-block checksum failure (or structural check)
-while a derived artifact is read is the typed `HawDBError::SearchProjectionIntegrity
+Only a read-content verification failure (sha256, block/row/range/lexical-block
+checksum, or a structurally invalid decode of stored bytes) is the typed `HawDBError::SearchProjectionIntegrity
 { detail, artifact }` (code `search_projection_integrity`, `is_retryable() ==
 false`, does not poison the handle). `artifact` names the damaged artifact
 (`kind`, and `path` when known; either may be empty). The host marks the
-generation bad and falls back or rebuilds. Open-time length/checksum refusals
-are unchanged.
+generation bad and falls back or rebuilds. `artifact` carries the kind and the
+file name wherever the reading segment is known. Open-time length/checksum
+refusals are unchanged.
+
+Everything that is not corruption keeps its original error type and must not
+trigger a fallback or rebuild: read-admission limits (an envelope or
+uncompressed size above the configured limit, a byte budget; memory-budget
+refusals keep their own retryable type), write-time encode failures (an id too
+long to encode, a size overflow: our own bug), and routing misses such as a
+candidate with no visible document route. Tests:
+`admission_and_encode_failures_are_not_projection_integrity`,
+`envelope_admission_limits_are_not_projection_integrity`,
+`a_candidate_without_a_visible_route_is_not_projection_integrity`.
 
 ## Clean-shutdown marker
 
 `mark_clean_shutdown` / `take_clean_shutdown_marker` write and read-and-clear
 `search_projection.clean_shutdown.hawdb`. A host treats an absent marker as an
 unclean shutdown and sets `force_full_verify`. The marker's absence never
-prevents opening.
+prevents opening. Removing the marker does no directory fsync, which is safe:
+the marker only decides whether the host sets `force_full_verify`. A removal
+lost in a crash can at worst leave a stale "clean" marker, which skips only the
+optional full hash of payloads above the budget; length checks, control-file
+hashing and every per-block/row checksum on read still apply.
 
 ## Stage directories
 
