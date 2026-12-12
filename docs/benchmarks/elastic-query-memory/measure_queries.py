@@ -38,6 +38,9 @@ def summarize(report, manifest, mode, allow_resource_refusals=False):
     if (definition.get("batch_payload_bytes") is not None
             and report.get("batch_payload_bytes") != definition["batch_payload_bytes"]):
         raise ValueError("probe batch limit mismatch")
+    if (definition.get("max_spill_runs") is not None
+            and report.get("max_spill_runs") != definition["max_spill_runs"]):
+        raise ValueError("probe spill-run limit mismatch")
     if "elastic_quantum_bytes" in definition:
         expected_quantum = None if mode == "fixed" else definition["elastic_quantum_bytes"]
         if "elastic_quantum_bytes" not in report or report["elastic_quantum_bytes"] != expected_quantum:

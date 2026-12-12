@@ -460,8 +460,9 @@ An affected run records completed/refused attempts, including warmups, and has
 no throughput/latency comparison. Unchanged manifests and independent result
 digests still validate every completed query. The default remains fail-fast.
 Classifier controls cover typed budget units/boundaries and misleading error
-wording; controller controls cover explicit opt-in, mixed outcomes, warmup
-refusals and timing exclusion. These are manual-only harness checks.
+wording; controller controls cover explicit opt-in, mixed outcomes, configured
+spill-run limits, warmup refusals and timing exclusion. These are manual-only
+harness checks.
 Replay: `cargo test --locked --manifest-path tools/query-lab/Cargo.toml --features elastic-memory --bin elastic-query-probe failure::tests`.
 The CLI control also sets the query hard limit to 4096 bytes and requires genuine
 typed query/result memory refusals from fixed and elastic three-way join entrypoints.

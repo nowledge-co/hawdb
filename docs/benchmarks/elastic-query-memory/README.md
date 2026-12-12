@@ -318,6 +318,11 @@ For tuned fixed comparisons, `max_read_result_payload_bytes` and
 both modes. The output ceiling must admit the whole expected result. Keep
 the default-ceiling outcome as its own comparison.
 
+Set `max_spill_runs` to a positive run limit when comparing external graph
+or blocking workloads with a tuned spill quota. Both policies use the same
+limit and report the effective value. Preserve the default-quota result as
+a separate compatibility case.
+
 Before sealing each binary, run `check_source_receipt.py BINARY WORKTREE`.
 It independently hashes the requested Git worktree and verifies the binary's
 `--build-receipt` revision, canonical source root and source digest. A mismatch

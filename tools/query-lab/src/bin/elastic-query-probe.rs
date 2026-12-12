@@ -57,6 +57,8 @@ struct Manifest {
     diagnostics: bool,
     timeout_ms: u64,
     blocking_bytes: usize,
+    #[serde(default)]
+    max_spill_runs: Option<NonZeroUsize>,
     pool_bytes: u64,
     #[serde(default)]
     fixture_setup_pool_bytes: Option<NonZeroU64>,
@@ -215,6 +217,9 @@ fn main() -> Result<(), Box<dyn Error>> {
         config.execution_memory.batch_payload_bytes = batch_limit;
     }
     config.execution_memory.blocking_operator_bytes = manifest.blocking_bytes.try_into()?;
+    if let Some(limit) = manifest.max_spill_runs {
+        config.execution_memory.max_spill_runs = limit;
+    }
     config.execution_memory.query_memory_bytes =
         usize::try_from(manifest.hard_bytes)?.try_into()?;
     let open = |pool_bytes| {
@@ -385,6 +390,7 @@ fn main() -> Result<(), Box<dyn Error>> {
             "governor_budget_before_warmup":governor_budget_before_warmup,
             "max_read_result_payload_bytes":config.max_read_result_payload_bytes,
             "batch_payload_bytes":config.execution_memory.batch_payload_bytes,
+            "max_spill_runs":config.execution_memory.max_spill_runs,
             "revision":env!("QUERY_LAB_BUILD_REVISION"), "source_sha256":env!("QUERY_LAB_BUILD_SOURCE_SHA256"),
             "fixture_setup_ns":setup_ns, "samples":samples, "all_results_match":valid,
             "runtime_after":format!("{:?}",engine.runtime_snapshot()),

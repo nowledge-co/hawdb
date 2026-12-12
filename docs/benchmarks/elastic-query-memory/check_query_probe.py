@@ -117,7 +117,7 @@ def main():
                 assert memory["peak_grant_bytes"] > memory["initial_grant_bytes"], memory
                 assert memory["peak_grant_bytes"] % quantum == 0, memory
         for field in ("segment_cache_capacity_bytes", "elastic_quantum_bytes",
-                      "max_read_result_payload_bytes", "batch_payload_bytes"):
+                      "max_read_result_payload_bytes", "batch_payload_bytes", "max_spill_runs"):
             manifest = json.loads(source.read_text())
             for value in (0, -1):
                 manifest[field] = value
@@ -149,7 +149,8 @@ def main():
                         assert refusal["kind"] == "memory_admission", refusal
                         assert refusal["code"] == "memory_saturated", refusal
                         assert refusal["available"] == budget, refusal
-        manifest.update(max_read_result_payload_bytes=1 << 20, batch_payload_bytes=1 << 20)
+        manifest.update(max_read_result_payload_bytes=1 << 20, batch_payload_bytes=1 << 20,
+                        max_spill_runs=256)
         reopened.write_text(json.dumps(manifest))
         for mode in ("fixed", "elastic"):
             result = run(binary, reopened, root / f"reopened-tuned-{mode}", mode)
@@ -158,6 +159,7 @@ def main():
             assert report["all_results_match"] is True, report
             assert report["max_read_result_payload_bytes"] == 1 << 20, report
             assert report["batch_payload_bytes"] == 1 << 20, report
+            assert report["max_spill_runs"] == 256, report
             assert report["governor_budget_before_warmup"] == 32 << 20, report
         manifest["fixture_setup_pool_bytes"] = (32 << 20) - 1
         reopened.write_text(json.dumps(manifest))
