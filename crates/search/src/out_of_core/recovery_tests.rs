@@ -480,6 +480,7 @@ fn snapshot_dir(path: &Path) -> std::collections::BTreeMap<String, Vec<u8>> {
         .collect()
 }
 
+#[cfg(unix)]
 fn set_mode(path: &Path, mode: u32) {
     use std::os::unix::fs::PermissionsExt;
     // The target may have been renamed away by a recovery that wrongly acted.
@@ -645,6 +646,8 @@ fn a_failing_fence_raise_refuses_the_fallback_before_switching_the_selector() {
         ),
         "the record-read step must not be the failing one: {error:?}"
     );
+    // The wording of "the path is a directory" is the platform's.
+    #[cfg(unix)]
     assert!(
         error.to_string().to_lowercase().contains("directory"),
         "the write of the fence temporary failed: {error}"
