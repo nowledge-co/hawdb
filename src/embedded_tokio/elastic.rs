@@ -262,28 +262,31 @@ async fn query_elastic_tokio_inner(
                     }
                     (prepared, Some((memory, phase)))
                 };
-                let mut read = planning
-                    .begin_read_transaction_with_context(context)
-                    .map_err(ElasticQueryError::Query)?;
-                drop(planning);
-                let result = read
-                    .query_prepared_request(
-                        prepared,
-                        input
-                            .request
-                            .as_request()
-                            .with_task_context(context)
-                            .with_restrictive_output_limits(QueryStreamOptions {
-                                max_rows,
-                                max_payload_bytes: Some(
-                                    usize::try_from(max_payload_bytes).unwrap_or(usize::MAX),
-                                ),
-                            }),
-                    )
-                    .map(|profiled| {
-                        activity.execution(profiled.execution_profile);
-                        profiled.output
+                let request = input
+                    .request
+                    .as_request()
+                    .with_task_context(context)
+                    .with_restrictive_output_limits(QueryStreamOptions {
+                        max_rows,
+                        max_payload_bytes: Some(
+                            usize::try_from(max_payload_bytes).unwrap_or(usize::MAX),
+                        ),
                     });
+                // Batch reads can use the immutable generation directly.
+                // Other plans still need private transaction state.
+                let result = if prepared.uses_borrowed_read() {
+                    planning.query_prepared_request(prepared, request)
+                } else {
+                    let mut read = planning
+                        .begin_read_transaction_with_context(context)
+                        .map_err(ElasticQueryError::Query)?;
+                    drop(planning);
+                    read.query_prepared_request(prepared, request)
+                }
+                .map(|profiled| {
+                    activity.execution(profiled.execution_profile);
+                    profiled.output
+                });
                 let output = embedded
                     .finish_read(result)
                     .map_err(ElasticQueryError::Query)?;

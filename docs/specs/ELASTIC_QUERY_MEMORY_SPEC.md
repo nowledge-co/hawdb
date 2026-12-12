@@ -63,7 +63,13 @@ same grant after dispatch. If the hard limit cannot accommodate the rebuild,
 the existing bounded hard-limit refusal still applies. Returning grants and
 advancing the queue wake the selected async waiter after coordinator locks
 and governor refunds have settled. A bounded timer covers capacity changes
-reported only by the governor. Memory waits use the explicit timeout; CPU
+reported only by the governor.
+
+After admission and compatibility checks, eligible Tokio batch plans borrow
+the immutable published snapshot with request-local limits, controllers and
+cancellation. The existing borrowed-read predicate excludes EXPLAIN and
+non-batch plans. Other supported reads still fork a private transaction.
+Memory waits use the explicit timeout; CPU
 admission retains the runtime policy and caller deadline. Browser hosts retain the explicit request/context API. Full async
 contention, stale-plan and failure qualification remains required.
 

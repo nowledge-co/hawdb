@@ -141,7 +141,7 @@ impl PublishedConcurrentRead {
             )
     }
 
-    pub(super) fn query_prepared_request(
+    pub(crate) fn query_prepared_request(
         &self,
         prepared: PreparedRuntimeQuery,
         request: crate::QueryRequest<'_>,

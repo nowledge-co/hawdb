@@ -104,14 +104,13 @@ fn read(engine: &HawDBTokioEmbedded, sql: bool, id: i64) -> Value {
     output.rows[0]["counter"].clone()
 }
 
-#[test]
-fn elastic_prepared_reads_keep_scheduler_and_retained_result_ownership() {
-    use crate::experimental::{
-        query_elastic_tokio, query_elastic_tokio_observed, ElasticMemoryPool,
-        ElasticQueryObservation, ElasticQueryOptions, ElasticQueryOutcome, ElasticQueryPhase,
-    };
-    let fixture = Fixture::new();
-    let engine = &fixture.engine;
+fn elastic_read_policy(
+    engine: &HawDBTokioEmbedded,
+) -> (
+    crate::experimental::ElasticMemoryPool,
+    crate::experimental::ElasticQueryOptions,
+) {
+    use crate::experimental::{ElasticMemoryPool, ElasticQueryOptions};
     let n = |bytes| std::num::NonZeroU64::new(bytes).unwrap();
     let pool = ElasticMemoryPool::new_governed(
         engine.runtime().governor().clone(),
@@ -121,6 +120,100 @@ fn elastic_prepared_reads_keep_scheduler_and_retained_result_ownership() {
     )
     .unwrap();
     let options = ElasticQueryOptions::new(n(4096), n(4 << 20), Duration::from_secs(5)).unwrap();
+    (pool, options)
+}
+
+#[test]
+fn elastic_prepared_batch_reads_keep_private_limits_and_generations() {
+    use crate::experimental::query_elastic_tokio;
+    let fixture = Fixture::new();
+    let engine = &fixture.engine;
+    let (pool, options) = elastic_read_policy(engine);
+    // A borrowed generation must not retain query-local limits or memory
+    // controllers. Old results keep their values after a new publication.
+    let scan = "MATCH (n:Counter) WHERE n.counter > 0 RETURN n.counter AS counter";
+    assert!(engine
+        .embedded
+        .view()
+        .unwrap()
+        .prepare(crate::QueryRequest::new(scan))
+        .unwrap()
+        .uses_borrowed_read());
+    for limits in [
+        QueryStreamOptions {
+            max_rows: Some(1),
+            max_payload_bytes: None,
+        },
+        QueryStreamOptions {
+            max_rows: None,
+            max_payload_bytes: Some(1),
+        },
+    ] {
+        let rejected = engine
+            .runtime()
+            .block_on(query_elastic_tokio(
+                engine,
+                OwnedQueryRequest::new(scan).with_output_limits(limits),
+                &pool,
+                options,
+            ))
+            .unwrap();
+        let expected = if limits.max_rows.is_some() {
+            crate::ReadBudgetResource::Rows
+        } else {
+            crate::ReadBudgetResource::PayloadBytes
+        };
+        assert!(matches!(
+            rejected,
+            Err(crate::experimental::ElasticTokioQueryError::Task(
+                TokioTaskError::Operation(crate::experimental::ElasticQueryError::Query(
+                    HawDBError::ReadBudgetExceeded(cause)
+                ))
+            )) if cause.resource == expected && cause.limit == 1
+        ));
+        assert_eq!(pool.snapshot().granted_bytes, 0);
+    }
+    let run = || {
+        engine
+            .runtime()
+            .block_on(query_elastic_tokio(
+                engine,
+                OwnedQueryRequest::new(scan),
+                &pool,
+                options,
+            ))
+            .unwrap()
+            .unwrap()
+    };
+    let old = run();
+    write(engine, false, 1, 30).unwrap();
+    let new = run();
+    for (result, expected) in [(&old, [10, 20]), (&new, [20, 30])] {
+        assert_eq!(result.output.rows.len(), 2);
+        for value in expected {
+            assert!(result
+                .output
+                .rows
+                .iter()
+                .any(|row| row["counter"] == Value::Int(value)));
+        }
+    }
+    drop(new);
+    assert!(pool.snapshot().granted_bytes > 0);
+    drop(old);
+    assert_eq!(pool.snapshot().granted_bytes, 0);
+    fixture.close();
+}
+
+#[test]
+fn elastic_prepared_reads_keep_scheduler_and_retained_result_ownership() {
+    use crate::experimental::{
+        query_elastic_tokio, query_elastic_tokio_observed, ElasticQueryObservation,
+        ElasticQueryOutcome, ElasticQueryPhase,
+    };
+    let fixture = Fixture::new();
+    let engine = &fixture.engine;
+    let (pool, options) = elastic_read_policy(engine);
     let before = engine.runtime().query_scheduling_snapshot();
     let observation = ElasticQueryObservation::default();
     let output = engine

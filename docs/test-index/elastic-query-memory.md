@@ -244,6 +244,10 @@ results without execution slots, waiting-plan discard, future drop, cancellation
 re-admitted rebuilding after capacity returns, and typed hard-limit refusal when
 the discarded plan cannot be rebuilt within the query cap. Queue transitions are observed
 by polling the actual future/pool, not by assuming a fixed sleep duration.
+The Tokio batch scan exercises borrowed reads with private row and payload
+limits, then retains results across a publication and verifies independent
+values and release of the final charge. The publication tests also cover
+the EXPLAIN and mutation boundary, cancellation and execution profiles.
 The prepared cases also verify observed terminal success, retained-result
 settlement and queued caller abandonment. The shared runtime scheduler keeps its
 existing cancellation, panic and reusable-state regressions. Its
