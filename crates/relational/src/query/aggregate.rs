@@ -15,7 +15,7 @@
 use std::cmp::Ordering;
 use std::collections::hash_map::RandomState;
 use std::collections::HashMap;
-use std::hash::{BuildHasher, Hash, Hasher};
+use std::hash::{BuildHasher, BuildHasherDefault, Hash, Hasher};
 
 use super::expression::resolve_column_with_type;
 use super::{
@@ -847,9 +847,30 @@ enum InMemoryHashAggregateOutcome {
     Overflowed,
 }
 
+// Only the bucket index uses this identity hasher. Full group keys still use
+// the per-aggregate RandomState below, and hash collisions compare full keys.
+#[derive(Default)]
+struct GroupBucketHasher(u64);
+
+impl Hasher for GroupBucketHasher {
+    fn finish(&self) -> u64 {
+        self.0
+    }
+
+    fn write(&mut self, bytes: &[u8]) {
+        for &byte in bytes {
+            self.0 = self.0.rotate_left(8) ^ u64::from(byte);
+        }
+    }
+
+    fn write_u64(&mut self, value: u64) {
+        self.0 = value;
+    }
+}
+
 struct InMemoryHashAggregate {
     hasher: RandomState,
-    buckets: HashMap<u64, GroupBucket>,
+    buckets: HashMap<u64, GroupBucket, BuildHasherDefault<GroupBucketHasher>>,
     entries: Vec<GroupEntry>,
     tracker: OperatorMemoryTracker,
 }
@@ -861,7 +882,7 @@ impl InMemoryHashAggregate {
     ) -> Self {
         Self {
             hasher: RandomState::new(),
-            buckets: HashMap::new(),
+            buckets: HashMap::with_hasher(BuildHasherDefault::default()),
             entries: Vec::new(),
             tracker: OperatorMemoryTracker::with_account(
                 execution_memory.blocking_operator_bytes,
