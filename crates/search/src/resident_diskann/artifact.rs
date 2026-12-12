@@ -152,14 +152,24 @@ pub(crate) fn sweep_stale_spills(
 pub(super) fn with_spill<T>(
     publication: &crate::out_of_core::SearchProjectionPublishLease,
     name: &str,
-    body: impl FnOnce(File) -> Result<T>,
+    body: impl FnOnce(&mut File) -> Result<T>,
 ) -> Result<T> {
-    let spill = publication.with_captured_directory(|directory| {
+    let mut spill = publication.with_captured_directory(|directory| {
         directory.create_child_new(&directory.operation_context(), name)
     })?;
-    let result = body(spill);
+    let result = body(&mut spill);
+    // Unlink only the file this checkpoint created: a name that now resolves
+    // to a different native file (a replacement) is preserved and reported.
     let removed = publication.with_captured_directory(|directory| {
-        directory.remove_child(&directory.operation_context(), name)
+        let context = directory.operation_context();
+        let named = directory.open_child(&context, name)?;
+        if !spill.same_native_file_as(&named)? {
+            return Err(std::io::Error::other(
+                "spill file was replaced during the checkpoint; replacement preserved",
+            ));
+        }
+        drop(named);
+        directory.remove_child(&context, name)
     });
     let value = result?;
     removed?;
@@ -167,20 +177,18 @@ pub(super) fn with_spill<T>(
 }
 
 /// Writes every embedding as raw little-endian `f32` into `spill` and returns a
-/// read-only mapping of it (reopened by `name`).
+/// read-only mapping of that same handle (never a reopened name).
 fn spill_vectors(
     index: &SearchIndex,
     dimension: usize,
     count: usize,
-    name: &str,
-    mut spill: File,
-    publication: &crate::out_of_core::SearchProjectionPublishLease,
+    spill: &mut File,
     task: &hawdb_core::RuntimeTaskContext,
 ) -> Result<hawdb_vector_projection::diskann::MappedVectors> {
     // Reserve before allocating: a budget that cannot admit the buffer must
     // refuse here, and the guard outlives the buffer (dropped explicitly below).
     let _buffer_memory = reserve(Some(task), 1 << 20)?;
-    let mut buffer = std::io::BufWriter::with_capacity(1 << 20, &mut spill);
+    let mut buffer = std::io::BufWriter::with_capacity(1 << 20, &mut *spill);
     for row in index.documents.values() {
         checkpoint(Some(task))?;
         if let Some(vector) = &row.embedding {
@@ -194,14 +202,10 @@ fn spill_vectors(
     }
     buffer.flush()?;
     drop(buffer);
-    drop(spill);
-    let source = publication.with_captured_directory(|directory| {
-        directory.open_child(&directory.operation_context(), name)
-    })?;
     // SAFETY: the spill file is private to this checkpoint, created exclusively
     // by `with_spill`, fully written and flushed above, and removed only after
     // the mapping is dropped.
-    let mapping = unsafe { source.map_read_only()? };
+    let mapping = unsafe { spill.map_read_only()? };
     // SAFETY: same private-immutable-file contract as the mapping above.
     unsafe { hawdb_vector_projection::diskann::MappedVectors::new(mapping, 0, dimension, count) }
         .map_err(projection_error)
@@ -283,15 +287,7 @@ pub(crate) fn write(
         peak = mapped_peak;
         let spill_name = format!("{name}.source");
         with_spill(publication, &spill_name, |spill| {
-            let vectors = spill_vectors(
-                index,
-                dimension,
-                count,
-                &spill_name,
-                spill,
-                publication,
-                task,
-            )?;
+            let vectors = spill_vectors(index, dimension, count, spill, task)?;
             // The graph owns the mapping and drops at the end of this scope,
             // before `with_spill` removes the spill file.
             let graph =

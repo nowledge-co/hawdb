@@ -1390,7 +1390,7 @@ fn spill_creation_never_removes_an_entry_it_did_not_create() {
     // After a successful create the file is removed on success, on failure
     // (for example cancellation) and is gone for the next attempt.
     for fail in [false, true] {
-        let outcome = artifact::with_spill(&lease, "search_rabitq.9.hawdb.source", |mut file| {
+        let outcome = artifact::with_spill(&lease, "search_rabitq.9.hawdb.source", |file| {
             use std::io::Write;
             file.write_all(b"spill")?;
             if fail {
@@ -1402,6 +1402,31 @@ fn spill_creation_never_removes_an_entry_it_did_not_create() {
         assert_eq!(outcome.is_err(), fail);
         assert!(!sentinel.exists(), "spill must be removed (fail = {fail})");
     }
+    drop(lease);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn spill_replaced_during_the_checkpoint_is_preserved_and_refuses_publication() {
+    let root = std::env::temp_dir().join(format!(
+        "hawdb-spill-replaced-{}",
+        hawdb_core::generate_uuidv7().unwrap()
+    ));
+    std::fs::create_dir_all(&root).unwrap();
+    let lease = crate::out_of_core::SearchProjectionPublishLease::acquire(&root).unwrap();
+    let name = "search_rabitq.9.hawdb.source";
+    let path = root.join(name);
+    let result = artifact::with_spill(&lease, name, |file| {
+        use std::io::Write;
+        file.write_all(b"ours")?;
+        // A same-named replacement appears between the write and the cleanup.
+        std::fs::remove_file(&path)?;
+        std::fs::write(&path, b"replacement")?;
+        Ok(())
+    });
+    assert!(result.is_err(), "a replaced spill must refuse publication");
+    assert_eq!(std::fs::read(&path).unwrap(), b"replacement");
     drop(lease);
     std::fs::remove_dir_all(root).unwrap();
 }
