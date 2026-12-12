@@ -280,9 +280,10 @@ fn issue_2098_handle_compaction_reclaims_superseded_generations() {
     }
 }
 
-/// The cleanup-retry flag a host polls stays clear after a handle compaction,
-/// and the compaction itself, not a later delta, removes the superseded
-/// segment generations.
+/// The cleanup-retry flag a host polls stays clear after a handle compaction.
+/// The pre-compaction closure is kept as the previous selector's closure (the
+/// open-time fallback), so the compaction deletes nothing yet; the next
+/// content publication reclaims the merged segments' generations.
 #[test]
 #[cfg(feature = "background-maintenance")]
 fn issue_2098_handle_compaction_leaves_no_cleanup_retry() {
@@ -314,17 +315,27 @@ fn issue_2098_handle_compaction_leaves_no_cleanup_retry() {
     assert!(!outcome.retry_required, "{outcome:?}");
     assert!(!outcome.closure_unverified, "{outcome:?}");
     assert_eq!(outcome.pending_files, 0, "{outcome:?}");
-    assert!(outcome.deleted_files > 0, "{outcome:?}");
-    // The two merged segments' generations are gone; the unselected ones and
-    // the new generation remain.
+    // The previous selector (the pre-compaction closure) is the open-time
+    // fallback, so cleanup retains its generations: nothing is deleted yet.
+    assert_eq!(outcome.deleted_files, 0, "{outcome:?}");
     let before: Vec<u64> = before.into_iter().collect();
     let newest = *after.last().unwrap();
     assert!(newest > before[3]);
-    assert_eq!(
-        after,
-        BTreeSet::from([before[2], before[3], newest]),
-        "{before:?}"
+    let mut retained = before.clone();
+    retained.push(newest);
+    assert_eq!(after.iter().copied().collect::<Vec<_>>(), retained);
+    // The next content publication moves the previous selector to the
+    // compaction's closure, and its cleanup reclaims the merged segments'
+    // generations.
+    handle
+        .apply_search_projection_delta_and_checkpoint(delta(BOOTSTRAP_DOCUMENTS + 4))
+        .unwrap();
+    let later = file_generations(&search_path);
+    assert!(
+        !later.contains(&before[0]) && !later.contains(&before[1]),
+        "{before:?} -> {later:?}"
     );
+    assert!(later.contains(&before[2]) && later.contains(&before[3]) && later.contains(&newest));
     check_search(&handle, "after compaction");
     let snapshot = handle.runtime_governor_snapshot().unwrap();
     assert_eq!(snapshot.admissions, snapshot.completions);
