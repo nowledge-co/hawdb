@@ -253,6 +253,36 @@ fn plan_query_typed<'a, R: RelationalQueryStoreReader>(
         Some(scoped_state) => (scoped_state, read_modes.with_memory_overlay(&cte_tables)),
         None => (state, read_modes),
     };
+    if let SqlQueryBody::Select(select) = &query.body {
+        let mut select = (**select).clone();
+        let has_positional_order = query
+            .order_by
+            .iter()
+            .any(|item| !matches!(item.expression.kind, ExprKind::Column(_)));
+        let can_fold_tail = !has_positional_order
+            && (query.order_by.is_empty() || select.order_by.is_empty())
+            && (query.limit.is_none() || select.limit.is_none())
+            && (query.offset.is_none() || select.offset.is_none());
+        if can_fold_tail {
+            if !query.order_by.is_empty() {
+                select.order_by = query.order_by.clone();
+            }
+            if query.limit.is_some() {
+                select.limit = query.limit;
+            }
+            if query.offset.is_some() {
+                select.offset = query.offset;
+            }
+            return plan_body_typed(
+                &SqlQueryBody::Select(Box::new(select)),
+                parameters,
+                state,
+                read_modes,
+                resources,
+                stage_timings,
+            );
+        }
+    }
     let planned = plan_body_typed(
         &query.body,
         parameters,
@@ -385,6 +415,8 @@ fn plan_body_typed<'a, R: RelationalQueryStoreReader>(
                         "unknown relational column {column}"
                     )));
                 }
+                bind_bound(select.limit, parameters, "LIMIT")?;
+                bind_bound(select.offset, parameters, "OFFSET")?;
             }
             let schema = select_output_schema(&select, state)?;
             let types = select_output_types(&select, parameters, state)?;
@@ -1096,6 +1128,31 @@ fn execute_query_typed<'a, R: RelationalQueryStoreReader>(
             cte_tables.insert(cte.name);
         }
     }
+    let has_positional_order = order_by
+        .iter()
+        .any(|item| !matches!(item.expression.kind, ExprKind::Column(_)));
+    let (body, tail_order_by, body_resources) = match body {
+        SqlQueryBody::Select(mut select)
+            if !has_positional_order
+                && (order_by.is_empty() || select.order_by.is_empty())
+                && (limit.is_none() || select.limit.is_none())
+                && (offset.is_none() || select.offset.is_none()) =>
+        {
+            if !order_by.is_empty() {
+                select.order_by = order_by;
+            }
+            if limit.is_some() {
+                select.limit = limit;
+            }
+            if offset.is_some() {
+                select.offset = offset;
+            }
+            let mut final_resources = resources;
+            final_resources.limits.hydration = scoped_resources.limits.hydration;
+            (SqlQueryBody::Select(select), None, final_resources)
+        }
+        other => (other, Some(order_by), scoped_resources),
+    };
     let mut output = match &scoped_state {
         Some(scoped_state) => {
             let scoped_read_modes = read_modes.with_memory_overlay(&cte_tables);
@@ -1104,7 +1161,7 @@ fn execute_query_typed<'a, R: RelationalQueryStoreReader>(
                 parameters,
                 scoped_state,
                 scoped_read_modes,
-                scoped_resources,
+                body_resources,
                 stage_timings,
             )?
         }
@@ -1113,18 +1170,20 @@ fn execute_query_typed<'a, R: RelationalQueryStoreReader>(
             parameters,
             state,
             read_modes,
-            scoped_resources,
+            body_resources,
             stage_timings,
         )?,
     };
-    apply_query_tail(
-        &order_by,
-        limit,
-        offset,
-        parameters,
-        resources,
-        &mut output.output,
-    )?;
+    if let Some(order_by) = tail_order_by {
+        apply_query_tail(
+            &order_by,
+            limit,
+            offset,
+            parameters,
+            resources,
+            &mut output.output,
+        )?;
+    }
     add_stage_timings(&mut output.output.stage_timings, cte_stage_timings);
     output.output.row_execution_evidence.recursive_iterations = output
         .output

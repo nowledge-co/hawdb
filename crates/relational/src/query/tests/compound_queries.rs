@@ -898,6 +898,43 @@ fn set_operations_preserve_duplicates_nulls_precedence_and_branch_tails() {
         )),
         vec![vec![Value::Int(5)], vec![Value::Int(20)]]
     );
+    assert_eq!(
+        values(&query(
+            &state,
+            "SELECT n, label FROM numbers UNION ALL SELECT 5 AS n, 'z' AS label \
+             ORDER BY 1 ASC, 2 ASC NULLS FIRST"
+        )),
+        vec![
+            vec![Value::Int(5), Value::String("z".into())],
+            vec![Value::Int(10), Value::String("a".into())],
+            vec![Value::Int(10), Value::String("b".into())],
+            vec![Value::Int(20), Value::Null],
+        ]
+    );
+    let out_of_range = query_with_limits(
+        &state,
+        "SELECT n FROM numbers UNION ALL SELECT 5 AS n ORDER BY 2",
+        &[],
+        batched_index_join_limits(),
+    )
+    .unwrap_err();
+    assert!(
+        out_of_range
+            .to_string()
+            .contains("set-operation ORDER BY position 2 is out of range"),
+        "unexpected out-of-range error: {out_of_range}"
+    );
+    let derived_positional_sql = "SELECT u.n, u.label FROM \
+         (SELECT n, label FROM numbers UNION ALL SELECT 5 AS n, 'z' AS label) AS u \
+         ORDER BY 2 DESC NULLS LAST, 1 ASC LIMIT 2";
+    let _ = query(&state, &format!("EXPLAIN {derived_positional_sql}"));
+    assert_eq!(
+        values(&query(&state, derived_positional_sql)),
+        vec![
+            vec![Value::Int(5), Value::String("z".into())],
+            vec![Value::Int(10), Value::String("b".into())],
+        ]
+    );
 }
 
 #[test]
@@ -967,6 +1004,29 @@ fn ctes_materialize_in_order_apply_aliases_and_shadow_catalog_tables() {
     )
     .unwrap();
     assert_eq!(values(&output), vec![vec![Value::Int(10)]]);
+
+    for sql in [
+        "SELECT u.id AS id FROM (\
+             SELECT id, n FROM numbers WHERE id <= 2 \
+             UNION ALL \
+             SELECT id, n FROM numbers WHERE id = 3\
+         ) AS u ORDER BY u.n DESC, u.id ASC LIMIT 2",
+        "WITH u(id, n) AS (\
+             SELECT id, n FROM numbers WHERE id <= 2 \
+             UNION ALL \
+             SELECT id, n FROM numbers WHERE id = 3\
+         ) SELECT u.id AS id FROM u ORDER BY u.n DESC, u.id ASC LIMIT 2",
+    ] {
+        let explained = query(&state, &format!("EXPLAIN {sql}"));
+        assert_eq!(
+            explained.row_execution_evidence.runtime_path,
+            "not_executed"
+        );
+        assert_eq!(
+            values(&query(&state, sql)),
+            vec![vec![Value::Int(3)], vec![Value::Int(1)]]
+        );
+    }
 
     let output = query(&state, "WITH unused(v) AS (SELECT 1 / 0) SELECT 1 AS v");
     assert_eq!(values(&output), vec![vec![Value::Int(1)]]);
