@@ -932,3 +932,89 @@ fn spill_attribution_saturates_and_concurrent_operators_remain_distinct() {
     assert_eq!(sort.counters.logical_bytes, u64::MAX);
     assert_eq!(sort.counters.created_runs, u64::MAX);
 }
+
+#[test]
+fn growth_preserves_pending_capacity_and_retained_ownership() {
+    let pool = pool(100, 1);
+    let active = admit(&pool, policy(10, 10, 100));
+    let other = admit(&pool, policy(10, 10, 100));
+    let retained = admit(&pool, policy(10, 20, 100));
+    let retained_live = retained.reserve(20).unwrap();
+    drop(retained);
+    let mut pending = pool.request(policy(30, 30, 100)).unwrap();
+    assert_eq!(pool.inner.spare.load(Ordering::Acquire), 30);
+
+    let mut live = active.reserve(35).unwrap();
+    assert_eq!(pool.snapshot().granted_bytes, 65);
+    assert_eq!(pool.inner.spare.load(Ordering::Acquire), 5);
+    assert_eq!(live.grow(10), Err(ElasticMemoryError::Capacity));
+    assert_eq!(active.snapshot().used_bytes, 35);
+    assert_eq!(pool.inner.spare.load(Ordering::Acquire), 5);
+    assert_eq!(other.target_bytes(), 10);
+
+    live.shrink(10);
+    assert_eq!(active.release_unused(), 10);
+    assert_eq!(pool.inner.spare.load(Ordering::Acquire), 15);
+    let admitted = pending.try_admit().unwrap().unwrap();
+    assert_eq!(admitted.snapshot().granted_bytes, 30);
+    assert_eq!(pool.snapshot().retained_owners, 1);
+    assert_eq!(pool.inner.spare.load(Ordering::Acquire), 15);
+    drop((live, active, other, retained_live, admitted));
+    assert_eq!(pool.snapshot().granted_bytes, 0);
+}
+
+#[test]
+fn uncongested_targets_preserve_pending_retained_and_paused_owners() {
+    let pool = pool(100, 1);
+    let active = admit(&pool, policy(10, 10, 100));
+    let active_live = active.reserve(35).unwrap();
+    let other = admit(&pool, policy(5, 5, 100));
+    let retained = admit(&pool, policy(10, 20, 100));
+    let retained_live = retained.reserve(20).unwrap();
+    let retained_target = retained.inner.target.clone();
+    drop(retained);
+    let pending = pool.request(policy(30, 30, 100)).unwrap();
+    pool.set_benefit_policy(Some(
+        ElasticBenefitPolicy::new(
+            Duration::from_secs(60),
+            Duration::from_secs(60),
+            std::num::NonZeroU8::new(4).unwrap(),
+        )
+        .unwrap(),
+    ));
+    let benefit = active
+        .observe_benefit(hawdb_core::RuntimeMemoryBenefit::new(1, 4, 4).unwrap())
+        .unwrap();
+    assert_eq!((active.target_bytes(), other.target_bytes()), (36, 5));
+    assert_eq!(retained_target.load(Ordering::Acquire), 20);
+    assert_eq!(pool.inner.spare.load(Ordering::Acquire), 10);
+    let granted = pool.snapshot().granted_bytes;
+    pool.set_growth_paused(true);
+    assert_eq!((active.target_bytes(), other.target_bytes()), (10, 5));
+    assert_eq!(retained_target.load(Ordering::Acquire), 20);
+    assert_eq!(pool.inner.spare.load(Ordering::Acquire), 0);
+    assert_eq!(pool.snapshot().granted_bytes, granted);
+    pool.set_growth_paused(false);
+    assert_eq!((active.target_bytes(), other.target_bytes()), (36, 5));
+    drop(pending);
+    assert_eq!(pool.inner.spare.load(Ordering::Acquire), 40);
+    drop((benefit, active_live, active, other, retained_live));
+    assert_eq!(pool.snapshot().granted_bytes, 0);
+}
+
+#[test]
+fn overflowing_total_demand_keeps_fair_bounded_targets() {
+    let pool = pool(u64::MAX, 1);
+    let first = admit(&pool, policy(1, 1, u64::MAX));
+    let second = admit(&pool, policy(1, 1, u64::MAX));
+    {
+        let mut state = lock(&pool.inner.state);
+        for entry in state.entries.iter_mut().flatten() {
+            entry.demand = u64::MAX;
+        }
+        state.retarget(u64::MAX);
+    }
+    assert_eq!(first.target_bytes(), u64::MAX / 2 + 1);
+    assert_eq!(second.target_bytes(), u64::MAX / 2);
+    assert_eq!(pool.snapshot().granted_bytes, 2);
+}

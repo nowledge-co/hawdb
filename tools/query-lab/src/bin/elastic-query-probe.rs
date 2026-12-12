@@ -118,6 +118,17 @@ fn record_validation_cpu(sample: &mut Value, start: std::io::Result<Option<u64>>
 
 fn main() -> Result<(), Box<dyn Error>> {
     let args = std::env::args().collect::<Vec<_>>();
+    if args.len() == 2 && args[1] == "--build-receipt" {
+        println!(
+            "{}",
+            json!({
+                "revision": env!("QUERY_LAB_BUILD_REVISION"),
+                "source_sha256": env!("QUERY_LAB_BUILD_SOURCE_SHA256"),
+                "source_root": env!("QUERY_LAB_BUILD_ROOT"),
+            })
+        );
+        return Ok(());
+    }
     if args.len() != 4 {
         return Err("usage: elastic-query-probe MANIFEST NEW_DATABASE_PATH fixed|elastic|v2-benefit|v2-graph|v2-cache|v2-full".into());
     }

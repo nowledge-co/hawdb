@@ -137,6 +137,9 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--baseline", type=pathlib.Path, required=True)
     parser.add_argument("--candidate", type=pathlib.Path, required=True)
+    parser.add_argument("--baseline-mode", default="fixed",
+                        choices=("fixed", "elastic", "v2-benefit", "v2-graph", "v2-cache", "v2-full"),
+                        help="record the actual baseline policy for same-policy optimization comparisons")
     parser.add_argument("--manifest", type=pathlib.Path, action="append", required=True)
     parser.add_argument("--output", type=pathlib.Path, required=True)
     parser.add_argument("--rounds", type=int, default=10)
@@ -159,6 +162,7 @@ def main():
     receipt = {"protocol": "elastic-query-campaign-v1", "platform": platform.platform(),
                "machine": platform.machine(), "rounds": args.rounds,
                "allow_resource_refusals": args.allow_resource_refusals,
+               "baseline_mode": args.baseline_mode,
                "binaries": {str(path): sha256(path) for path in set(binaries.values())},
                "manifests": {str(path): json.loads(path.read_text()) for path in manifests},
                "manifest_sha256": {str(path): sha256(path) for path in manifests},
@@ -176,7 +180,7 @@ def main():
                 order = list(binaries)
                 shift = round_index % len(order)
                 for label in order[shift:] + order[:shift]:
-                    mode = "fixed" if label == "baseline" else label
+                    mode = args.baseline_mode if label == "baseline" else label
                     fixture = args.output / f"fixture-{cell}-{round_index}-{label}"
                     command = [str(binaries[label]), str(manifest), str(fixture), mode]
                     record = {"manifest": str(manifest), "label": label, "round": round_index,

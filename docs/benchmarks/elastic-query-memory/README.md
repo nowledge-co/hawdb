@@ -293,3 +293,19 @@ digests still validate every completed query. The default remains fail-fast.
 Classifier controls cover typed budget units/boundaries and misleading error
 wording; controller controls cover explicit opt-in, mixed outcomes, warmup
 refusals and timing exclusion. These are manual-only harness checks.
+
+For an optimization ablation, `--baseline-mode elastic` compares the previous
+elastic implementation with the candidate's selected modes. The default remains
+`fixed`. The receipt records `baseline_mode`, exact commands and original probe
+modes; it never relabels an elastic execution as fixed. Baseline comparisons must
+be interpreted using that field; current-candidate `fixed` comparisons retain
+their ordinary meaning. Keep the Rust harness and workload identical.
+
+Before sealing each binary, run `check_source_receipt.py BINARY WORKTREE`.
+It independently hashes the requested Git worktree and verifies the binary's
+`--build-receipt` revision, canonical source root and source digest. A mismatch
+refuses qualification. Run immediately after building and preserve the result;
+a later edited checkout cannot requalify an older sealed binary. The Cargo build
+script reads its runtime manifest directory so shared-target build-script reuse
+does not stamp a different worktree into a binary. Binaries predating this control
+require separate source verification and cannot pass this new check.

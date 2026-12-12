@@ -92,6 +92,7 @@ fn stale_process_sample_and_external_owners_refuse_without_leaking_grants() {
     ));
     assert_eq!(pool.snapshot().granted_bytes, 10);
     assert_eq!(governor.snapshot().admitted_memory_bytes, 90);
+    assert_eq!(pool.inner.spare.load(Ordering::Acquire), 90);
     drop(outside);
     process.clear_sample();
     assert!(matches!(
@@ -105,6 +106,7 @@ fn stale_process_sample_and_external_owners_refuse_without_leaking_grants() {
     ));
     assert_eq!(pool.snapshot().granted_bytes, 10);
     assert_eq!(pool.snapshot().pending_queries, 1);
+    assert_eq!(pool.inner.spare.load(Ordering::Acquire), 80);
     drop((pending, owner));
     assert_eq!(governor.snapshot().admitted_memory_bytes, 0);
 }

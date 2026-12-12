@@ -121,6 +121,32 @@ class QueryReceiptTests(unittest.TestCase):
             self.assertEqual(receipt["comparisons"], [])
             self.assertTrue(all(record["exit_code"] == 1 for record in receipt["records"]))
 
+    def test_baseline_mode_is_executed_and_recorded_without_relabelling(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            manifest, report = self.fixture(root)
+            binary = root / "binary"
+            binary.write_bytes(b"mode identity control")
+            output = root / "output"
+            args = ["measure_queries.py", "--baseline", str(binary), "--candidate", str(binary),
+                    "--baseline-mode", "elastic", "--manifest", str(manifest),
+                    "--output", str(output), "--mode", "fixed"]
+            def execute(command, **kwargs):
+                result = copy.deepcopy(report)
+                result["mode"] = command[-1]
+                return subprocess.CompletedProcess(command, 0, json.dumps(result), "")
+            with patch("sys.argv", args), patch("measure_queries.subprocess.run", side_effect=execute), patch(
+                "measure_queries.platform.platform", return_value="test-platform"
+            ):
+                measure_queries.main()
+            receipt = json.loads((output / "receipt.json").read_text())
+            self.assertTrue(receipt["complete"])
+            self.assertEqual(receipt["baseline_mode"], "elastic")
+            for record in receipt["records"]:
+                expected = "elastic" if record["label"] == "baseline" else "fixed"
+                self.assertEqual(record["command"][-1], expected)
+                self.assertEqual(json.loads(record["stdout"])["mode"], expected)
+
     def test_timeout_retains_completed_and_partial_records(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

@@ -496,22 +496,31 @@ impl PoolState {
     /// Equal max-min targets above progress floors, capped by declared demand.
     /// No allocation or callbacks: bounded by owner count and 64 search steps.
     fn retarget(&self, limit: u64) {
-        if self.oldest_pending().is_some() {
+        let entries = || self.entries.iter().flatten();
+        let mut retained = 0;
+        let mut floors = 0;
+        let mut demand = Some(0u64);
+        let mut oldest: Option<&Entry> = None;
+        for entry in entries() {
+            match entry.phase {
+                Phase::Retained => retained += entry.granted,
+                Phase::Active => {
+                    floors += entry.policy.floor;
+                    demand = demand.and_then(|sum| {
+                        sum.checked_add(entry.demand.saturating_sub(entry.policy.floor))
+                    });
+                }
+                Phase::Pending => {
+                    if oldest.is_none_or(|previous| entry.id < previous.id) {
+                        oldest = Some(entry);
+                    }
+                }
+            }
+        }
+        if oldest.is_some() {
             self.wake.notify_all();
         }
-        let entries = || self.entries.iter().flatten();
-        let retained = entries()
-            .filter(|e| e.phase == Phase::Retained)
-            .map(|e| e.granted)
-            .sum::<u64>();
-        let floors = entries()
-            .filter(|e| e.phase == Phase::Active)
-            .map(|e| e.policy.floor)
-            .sum::<u64>();
-        let pending_floor = self
-            .oldest_pending()
-            .and_then(|id| entries().find(|e| e.id == id))
-            .map_or(0, |e| e.policy.floor);
+        let pending_floor = oldest.map_or(0, |entry| entry.policy.floor);
         let available = limit - retained - floors;
         // An infeasible pending floor waits for an owner to finish, rather than
         // demanding that active queries give up their progress guarantees.
@@ -535,6 +544,19 @@ impl PoolState {
         } else {
             available - pending_floor
         };
+        // With enough capacity, weights cannot alter any owner's target.
+        // Avoid repeated inventory scans and clock/weight work on each refill.
+        if demand.is_some_and(|demand| demand <= extra) {
+            for entry in entries() {
+                let target = match entry.phase {
+                    Phase::Active => entry.demand.max(entry.policy.floor),
+                    Phase::Pending => entry.policy.floor,
+                    Phase::Retained => entry.granted,
+                };
+                entry.target.store(target, Ordering::Release);
+            }
+            return;
+        }
         let active_benefits = benefit::active_policy(self);
         let weight_divisor = if active_benefits.is_some() {
             entries()
@@ -1096,7 +1118,15 @@ impl Query {
                 return Err(ElasticMemoryError::Capacity);
             }
             pool.change_grant(self.slot, self.id, grant)?;
-            pool.retarget(self.pool.limit);
+            // The target calculation above already includes this demand. An
+            // active grant changes only spare capacity, not floors, demands,
+            // retained grants or pending order. Publish that delta while the
+            // same pool lock still protects the sampled allocation decision.
+            let spare = pool.spare.load(Ordering::Relaxed);
+            pool.spare.store(
+                spare.saturating_sub(grant - local.granted),
+                Ordering::Release,
+            );
             drop(pool);
             local.granted = match self.back_grant(&mut local, grant, next) {
                 Ok(grant) => grant,

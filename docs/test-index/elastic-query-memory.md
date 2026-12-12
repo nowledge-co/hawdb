@@ -439,3 +439,24 @@ Replay: `cargo test --locked --manifest-path tools/query-lab/Cargo.toml --featur
 The CLI control also sets the query hard limit to 4096 bytes and requires genuine
 typed query/result memory refusals from fixed and elastic three-way join entrypoints.
 Fixture creation remains admitted; setup failures never count as query refusals.
+
+Uncongested target publication bypasses water filling only when the checked sum
+of active demands fits after retained grants, active floors and the oldest pending
+floor. Existing independent equal/weighted round-robin models remain unchanged.
+Additional QoS controls retain pending/retained targets, live grants across pause
+and resume, benefit weights, and overflowing demand sums at maximum capacity.
+Active growth reuses its locked target decision and publishes only the spare
+capacity delta. Controls verify pending-floor protection, retained ownership,
+refused growth, unused-credit return and governor-failure rollback.
+Replay: `cargo test --locked -p hawdb-qos elastic_memory:: -- --test-threads=1`.
+The manual controller's explicit baseline-mode control verifies that both the
+executed argument and raw report retain the selected policy. This supports
+same-policy before/after optimization measurements without relabelling results.
+
+Manual source-receipt qualification uses `check_source_receipt.py BINARY WORKTREE`
+after each build. Shared-target control/candidate builds must match their own
+worktree and reject the other one. This guards cached build-script path reuse;
+no source identity is inferred from a binary filename or matching Git revision.
+Replay: `python3 -B -m unittest discover -s docs/benchmarks/elastic-query-memory -p test_source_receipt.py`.
+Controls reject foreign roots at identical revisions, stale digests/revisions,
+changed source during verification and missing inputs.
