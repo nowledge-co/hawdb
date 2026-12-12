@@ -612,25 +612,33 @@ struct RuntimeAdmissionQueueEntry {
 }
 
 #[derive(Debug, Default)]
-struct RuntimeAdmissionSignal {
+pub(crate) struct RuntimeAdmissionSignal {
     generation: AtomicU64,
     waker: Mutex<Option<Waker>>,
 }
 
 impl RuntimeAdmissionSignal {
-    fn notify(&self) {
+    pub(crate) fn generation(&self) -> u64 {
+        self.generation.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn notify(&self) {
         self.generation.fetch_add(1, Ordering::AcqRel);
-        if let Some(waker) = self
+        let waker = self
             .waker
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .take()
-        {
+            .take();
+        if let Some(waker) = waker {
             waker.wake();
         }
     }
 
-    fn poll_after(&self, observed: u64, context: &mut std::task::Context<'_>) -> Poll<()> {
+    pub(crate) fn poll_after(
+        &self,
+        observed: u64,
+        context: &mut std::task::Context<'_>,
+    ) -> Poll<()> {
         if self.generation.load(Ordering::Acquire) != observed {
             return Poll::Ready(());
         }

@@ -61,6 +61,10 @@ identity exhaustion, stale zero-byte handles, overflow and concurrent ownership.
 Native synchronous wait tests cover cancellation, immediate timeout and wakeup
 after release. Tokio tests cover pending-future drop, cancellation both before
 and after queuing, immediate timeout and admission after capacity returns.
+The coordinator's async-wake regression checks single-waiter notification,
+pause/resume, notification before waker registration, and forwarding after the
+selected request is admitted or cancelled. Its waker checks that the pool lock
+has already been released.
 Governed tests cover exact-once process/governor charging, external-owner
 contention, stale samples, partially observed RSS refund custody,
 floor/exact-growth fallback, pressure reclaim,

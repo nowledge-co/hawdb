@@ -60,9 +60,11 @@ its plan, it adds the known rebuild workspace to its admission floor when the
 hard limit accommodates both phases' overlapping state. It holds no memory or
 CPU while waiting, retains its queue age, and draws the rebuild lease from the
 same grant after dispatch. If the hard limit cannot accommodate the rebuild,
-the existing bounded hard-limit refusal still applies. Memory waits
-use the explicit timeout; CPU admission retains the runtime policy and caller
-deadline. Browser hosts retain the explicit request/context API. Full async
+the existing bounded hard-limit refusal still applies. Returning grants and
+advancing the queue wake the selected async waiter after coordinator locks
+and governor refunds have settled. A bounded timer covers capacity changes
+reported only by the governor. Memory waits use the explicit timeout; CPU
+admission retains the runtime policy and caller deadline. Browser hosts retain the explicit request/context API. Full async
 contention, stale-plan and failure qualification remains required.
 
 Startup requirements count the overlapping pipeline and retained-state minimum,

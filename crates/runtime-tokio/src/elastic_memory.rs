@@ -8,7 +8,8 @@ use hawdb_qos::unstable::{ElasticMemoryError, ElasticMemoryRequest, ElasticQuery
 use std::time::{Duration, Instant};
 
 /// Waits for an elastic grant. Dropping this future drops its queue request.
-/// The timer bounds capacity-change latency; cancellation wakes immediately.
+/// Pool progress wakes the selected waiter. The timer covers governor-only
+/// changes and cancellation wakes immediately.
 /// No blocking worker or task execution permit is held while queued.
 pub async fn admit_elastic_memory(
     mut request: ElasticMemoryRequest,
@@ -18,6 +19,7 @@ pub async fn admit_elastic_memory(
     let deadline = Instant::now()
         .checked_add(timeout)
         .ok_or(ElasticMemoryError::InvalidPolicy)?;
+    let mut notification = request.admission_notification()?;
     let mut first = true;
     loop {
         task.checkpoint().map_err(ElasticMemoryError::Stopped)?;
@@ -42,9 +44,13 @@ pub async fn admit_elastic_memory(
             remaining.min(until.saturating_duration_since(Instant::now()))
         });
         let mut cancelled = std::pin::pin!(task.cancellation().cancelled());
+        let mut available = std::pin::pin!(notification.notified());
         let mut sleep = std::pin::pin!(tokio::time::sleep(remaining.min(Duration::from_millis(5))));
         std::future::poll_fn(|cx| {
-            if cancelled.as_mut().poll(cx).is_ready() || sleep.as_mut().poll(cx).is_ready() {
+            if cancelled.as_mut().poll(cx).is_ready()
+                || available.as_mut().poll(cx).is_ready()
+                || sleep.as_mut().poll(cx).is_ready()
+            {
                 std::task::Poll::Ready(())
             } else {
                 std::task::Poll::Pending

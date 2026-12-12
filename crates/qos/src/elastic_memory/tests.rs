@@ -17,6 +17,89 @@ fn admit(pool: &ElasticMemoryPool, policy: ElasticMemoryPolicy) -> ElasticQueryM
 }
 
 #[test]
+fn async_notifications_follow_selected_waiters_after_refund_and_queue_changes() {
+    use std::future::Future;
+    use std::task::{Context, Poll, Wake, Waker};
+
+    struct WakeProbe {
+        pool: ElasticMemoryPool,
+        count: AtomicUsize,
+    }
+    impl Wake for WakeProbe {
+        fn wake(self: Arc<Self>) {
+            assert!(self.pool.inner.state.try_lock().is_ok());
+            self.count.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    let pool = pool(128, 8);
+    let holder = admit(&pool, policy(128, 128, 128));
+    let mut first = pool.request(policy(16, 16, 16)).unwrap();
+    let mut second = pool.request(policy(16, 16, 16)).unwrap();
+    let mut third = pool.request(policy(16, 16, 16)).unwrap();
+    let mut first_signal = first.admission_notification().unwrap();
+    let mut second_signal = second.admission_notification().unwrap();
+    let mut third_signal = third.admission_notification().unwrap();
+    let first_wake = Arc::new(WakeProbe {
+        pool: pool.clone(),
+        count: AtomicUsize::new(0),
+    });
+    let third_wake = Arc::new(WakeProbe {
+        pool: pool.clone(),
+        count: AtomicUsize::new(0),
+    });
+    let first_waker = Waker::from(first_wake.clone());
+    let third_waker = Waker::from(third_wake.clone());
+    let mut first_context = Context::from_waker(&first_waker);
+    let mut third_context = Context::from_waker(&third_waker);
+    let mut first_poll = std::pin::pin!(first_signal.notified());
+    let mut third_poll = std::pin::pin!(third_signal.notified());
+    assert_eq!(first_poll.as_mut().poll(&mut first_context), Poll::Pending);
+    assert_eq!(third_poll.as_mut().poll(&mut third_context), Poll::Pending);
+
+    pool.set_growth_paused(true);
+    drop(holder);
+    assert_eq!(first_wake.count.load(Ordering::Relaxed), 0);
+    pool.set_growth_paused(false);
+    assert_eq!(first_wake.count.load(Ordering::Relaxed), 1);
+    assert_eq!(third_wake.count.load(Ordering::Relaxed), 0);
+    assert_eq!(
+        first_poll.as_mut().poll(&mut first_context),
+        Poll::Ready(())
+    );
+
+    let active = first.try_admit().unwrap().unwrap();
+    // The signal arrives before the second Waker is registered.
+    let mut second_poll = std::pin::pin!(second_signal.notified());
+    assert_eq!(
+        second_poll.as_mut().poll(&mut first_context),
+        Poll::Ready(())
+    );
+    drop(second);
+    assert_eq!(third_wake.count.load(Ordering::Relaxed), 1);
+    assert_eq!(
+        third_poll.as_mut().poll(&mut third_context),
+        Poll::Ready(())
+    );
+    let third_owner = third.try_admit().unwrap().unwrap();
+    assert_eq!(pool.inner.async_waiters.load(Ordering::Acquire), 0);
+    drop((active, third_owner));
+    assert_eq!(pool.snapshot().granted_bytes, 0);
+
+    let holder = admit(&pool, policy(128, 128, 128));
+    let mut waiting = pool.request(policy(16, 16, 16)).unwrap();
+    let mut signal = waiting.admission_notification().unwrap();
+    let mut notified = std::pin::pin!(signal.notified());
+    assert_eq!(notified.as_mut().poll(&mut first_context), Poll::Pending);
+    drop(holder);
+    assert_eq!(first_wake.count.load(Ordering::Relaxed), 2);
+    assert_eq!(notified.as_mut().poll(&mut first_context), Poll::Ready(()));
+    let admitted = waiting.try_admit().unwrap().unwrap();
+    drop(admitted);
+    assert_eq!(pool.snapshot().granted_bytes, 0);
+}
+
+#[test]
 fn pending_workspace_waits_for_full_capacity_and_retains_original_queue_age() {
     let pool = pool(128, 8);
     let other = admit(&pool, policy(96, 120, 128));

@@ -34,12 +34,13 @@ use std::sync::{Arc, Mutex, RwLock};
 pub mod unstable {
     /// Experimental V1 pool and query binding; production qualification pending.
     pub use crate::elastic_memory::{
-        ElasticBenefitPolicy, ElasticMemoryBenefit, ElasticMemoryBenefitSnapshot,
-        ElasticMemoryError, ElasticMemoryEvents, ElasticMemoryLease, ElasticMemoryObservation,
-        ElasticMemoryOwnershipReport, ElasticMemoryPhase, ElasticMemoryPolicy, ElasticMemoryPool,
-        ElasticMemoryPoolSnapshot, ElasticMemoryReclaimer, ElasticMemoryRequest,
-        ElasticOperatorSpill, ElasticQueryMemory, ElasticQueryMemoryDiagnostics,
-        ElasticQueryMemorySnapshot, ElasticSpillAttribution, ElasticSpillCounters,
+        ElasticBenefitPolicy, ElasticMemoryAdmissionNotification, ElasticMemoryBenefit,
+        ElasticMemoryBenefitSnapshot, ElasticMemoryError, ElasticMemoryEvents, ElasticMemoryLease,
+        ElasticMemoryObservation, ElasticMemoryOwnershipReport, ElasticMemoryPhase,
+        ElasticMemoryPolicy, ElasticMemoryPool, ElasticMemoryPoolSnapshot, ElasticMemoryReclaimer,
+        ElasticMemoryRequest, ElasticOperatorSpill, ElasticQueryMemory,
+        ElasticQueryMemoryDiagnostics, ElasticQueryMemorySnapshot, ElasticSpillAttribution,
+        ElasticSpillCounters,
     };
 
     /// Unstable diagnostics for benchmarks; no compatibility guarantee.

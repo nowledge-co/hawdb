@@ -106,9 +106,9 @@ impl Drop for ElasticMemoryPhase {
             entry.demand = floor;
             pool.retarget(self.query.pool.limit);
         }
-        let (_, refund) = self.query.reclaim_to(&mut local, floor);
+        let refund = self.query.reclaim_to(&mut local, floor);
         drop(local);
-        // Process/governor callbacks must not run under query or pool locks.
-        drop(refund);
+        // Process/governor callbacks must run outside query and pool locks.
+        self.query.finish_refund(refund);
     }
 }

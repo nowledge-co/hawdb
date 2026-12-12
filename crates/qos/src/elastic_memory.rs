@@ -9,6 +9,7 @@
 //! lease represents capacity reserved before allocation and must outlive it.
 //! Global coordination happens on grant changes, never on draws within a grant.
 
+use crate::runtime::RuntimeAdmissionSignal;
 use crate::{
     RuntimeAdmissionError, RuntimeGovernor, RuntimePermit, RuntimeRetainedMemory,
     RuntimeWorkPriority,
@@ -20,7 +21,7 @@ use hawdb_core::{
 };
 use std::fmt;
 use std::num::{NonZeroU64, NonZeroUsize};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, Weak};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -91,6 +92,7 @@ struct Pool {
     wake: Arc<Condvar>,
     state: Mutex<PoolState>,
     reclaiming: AtomicBool,
+    async_waiters: AtomicUsize,
     benefits_enabled: AtomicBool,
     external_graph_spill: AtomicBool,
 }
@@ -114,6 +116,7 @@ struct Entry {
     demand: u64,
     granted: u64,
     phase: Phase,
+    async_signal: Option<Arc<RuntimeAdmissionSignal>>,
     target: Arc<AtomicU64>,
     bypasses: u8,
     reclaimer: Option<Weak<dyn ElasticMemoryReclaimer>>,
@@ -175,6 +178,22 @@ pub struct ElasticQueryMemoryDiagnostics {
 #[derive(Debug)]
 pub struct ElasticMemoryRequest {
     query: Option<Arc<Query>>,
+}
+
+/// Readiness of an age-ordered elastic request may have changed.
+#[doc(hidden)]
+#[derive(Debug)]
+pub struct ElasticMemoryAdmissionNotification {
+    signal: Arc<RuntimeAdmissionSignal>,
+    observed: u64,
+}
+
+impl ElasticMemoryAdmissionNotification {
+    pub async fn notified(&mut self) {
+        let observed = self.observed;
+        std::future::poll_fn(|cx| self.signal.poll_after(observed, cx)).await;
+        self.observed = self.signal.generation();
+    }
 }
 
 /// An active query owner. Dropping it closes new draws but preserves live leases.
@@ -272,6 +291,7 @@ impl ElasticMemoryPool {
                 quantum: quantum.get(),
                 spare: spare.clone(),
                 reclaiming: AtomicBool::new(false),
+                async_waiters: AtomicUsize::new(0),
                 benefits_enabled: AtomicBool::new(false),
                 external_graph_spill: AtomicBool::new(false),
                 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
@@ -343,6 +363,7 @@ impl ElasticMemoryPool {
             demand: policy.initial,
             granted: 0,
             phase: Phase::Pending,
+            async_signal: None,
             target,
             bypasses: 0,
             reclaimer: None,
@@ -360,6 +381,10 @@ impl ElasticMemoryPool {
         let mut state = lock(&self.inner.state);
         state.paused = paused;
         state.retarget(self.inner.limit);
+        drop(state);
+        if !paused {
+            self.inner.notify_selected_async();
+        }
     }
 
     pub fn snapshot(&self) -> ElasticMemoryPoolSnapshot {
@@ -448,6 +473,31 @@ impl Pool {
             }
         }
         called
+    }
+}
+
+impl Pool {
+    fn notify_selected_async(&self) {
+        if self.async_waiters.load(Ordering::Acquire) == 0 {
+            return;
+        }
+        let signal = {
+            let state = lock(&self.state);
+            if state.paused {
+                return;
+            }
+            state.selected_pending(self.limit).and_then(|id| {
+                state
+                    .entries
+                    .iter()
+                    .flatten()
+                    .find(|entry| entry.id == id)
+                    .and_then(|entry| entry.async_signal.clone())
+            })
+        };
+        if let Some(signal) = signal {
+            signal.notify();
+        }
     }
 }
 
@@ -693,6 +743,25 @@ impl ElasticMemoryRequest {
         }
     }
 
+    /// Subscribe before the first waiting attempt. Each pending request has
+    /// one listener; progress notifications advance the selected waiter only.
+    #[doc(hidden)]
+    pub fn admission_notification(
+        &mut self,
+    ) -> Result<ElasticMemoryAdmissionNotification, ElasticMemoryError> {
+        let query = self.query.as_ref().ok_or(ElasticMemoryError::Closed)?;
+        let mut pool = lock(&query.pool.state);
+        let entry = pool.entry_mut(query.slot, query.id)?;
+        if entry.async_signal.is_some() {
+            return Err(ElasticMemoryError::InvalidPolicy);
+        }
+        let signal = Arc::new(RuntimeAdmissionSignal::default());
+        let observed = signal.generation();
+        entry.async_signal = Some(signal.clone());
+        query.pool.async_waiters.fetch_add(1, Ordering::Release);
+        Ok(ElasticMemoryAdmissionNotification { signal, observed })
+    }
+
     /// Protect additional workspace until the admitted owner closes. The
     /// request keeps its queue age and holds no allocation while pending.
     /// Returns false without changing the request if the hard ceiling cannot
@@ -715,6 +784,9 @@ impl ElasticMemoryRequest {
         entry.policy.floor = floor;
         local.phase_floor_bytes = bytes.get();
         pool.retarget(query.pool.limit);
+        drop(pool);
+        drop(local);
+        query.pool.notify_selected_async();
         Ok(true)
     }
 
@@ -791,7 +863,12 @@ impl ElasticMemoryRequest {
             }
         };
         let mut pool = lock(&query.pool.state);
-        pool.entry_mut(query.slot, query.id)?.phase = Phase::Active;
+        let entry = pool.entry_mut(query.slot, query.id)?;
+        entry.phase = Phase::Active;
+        let signal = entry.async_signal.take();
+        if signal.is_some() {
+            query.pool.async_waiters.fetch_sub(1, Ordering::Release);
+        }
         local.granted = grant;
         local.diagnostics.initial_grant_bytes = grant;
         local.diagnostics.peak_grant_bytes = grant;
@@ -799,6 +876,8 @@ impl ElasticMemoryRequest {
         pool.retarget(query.pool.limit);
         drop(pool);
         drop(local);
+        drop(signal);
+        query.pool.notify_selected_async();
         Ok(Some(ElasticQueryMemory {
             inner: self.query.take().unwrap(),
         }))
@@ -814,8 +893,15 @@ impl Drop for ElasticMemoryRequest {
             query.closed.store(true, Ordering::Release);
             let mut pool = lock(&query.pool.state);
             if pool.entry_mut(query.slot, query.id).is_ok() {
-                pool.entries[query.slot] = None;
+                let removed = pool.entries[query.slot].take().unwrap();
+                if removed.async_signal.is_some() {
+                    query.pool.async_waiters.fetch_sub(1, Ordering::Release);
+                }
                 pool.retarget(query.pool.limit);
+                drop(pool);
+                drop(local);
+                drop(removed);
+                query.pool.notify_selected_async();
             }
         }
     }
@@ -868,10 +954,9 @@ impl ElasticQueryMemory {
             }
             pool.retarget(self.inner.pool.limit);
         }
-        let (released, refund) = self.inner.reclaim_to(&mut local, floor);
+        let refund = self.inner.reclaim_to(&mut local, floor);
         drop(local);
-        drop(refund);
-        released
+        self.inner.finish_refund(refund)
     }
     /// Protect additional simultaneous phase workspace without charging it as
     /// live memory. Draws still use ordinary leases from the same grant. Refusal
@@ -965,10 +1050,9 @@ impl ElasticQueryMemory {
             }
             pool.retarget(self.inner.pool.limit);
         }
-        let (released, refund) = self.inner.reclaim(&mut local);
+        let refund = self.inner.reclaim(&mut local);
         drop(local);
-        drop(refund);
-        released
+        self.inner.finish_refund(refund)
     }
 
     pub fn target_bytes(&self) -> u64 {
@@ -1001,10 +1085,9 @@ impl Query {
         });
         let mut local = lock(&self.state);
         let target = target.max(self.policy.floor.saturating_add(local.phase_floor_bytes));
-        let (released, refund) = self.reclaim_to(&mut local, target);
+        let refund = self.reclaim_to(&mut local, target);
         drop(local);
-        drop(refund);
-        released
+        self.finish_refund(refund)
     }
 
     fn diagnostics(&self) -> ElasticQueryMemoryDiagnostics {
@@ -1216,15 +1299,24 @@ impl Query {
         (released, refund)
     }
 
+    fn finish_refund(&self, (released, refund): (u64, Option<RuntimeRetainedMemory>)) -> u64 {
+        // The selected waiter needs both domain and governor capacity back.
+        drop(refund);
+        if released > 0 {
+            self.pool.notify_selected_async();
+        }
+        released
+    }
+
     fn release(&self, bytes: u64) {
         if bytes == 0 {
             return;
         }
         let mut local = lock(&self.state);
         local.used -= bytes;
-        let (_, refund) = self.reclaim(&mut local);
+        let refund = self.reclaim(&mut local);
         drop(local);
-        drop(refund);
+        self.finish_refund(refund);
     }
 }
 
@@ -1241,9 +1333,9 @@ impl Drop for ElasticQueryMemory {
             }
             pool.retarget(self.inner.pool.limit);
         }
-        let (_, refund) = self.inner.reclaim(&mut local);
+        let refund = self.inner.reclaim(&mut local);
         drop(local);
-        drop(refund);
+        self.inner.finish_refund(refund);
     }
 }
 
