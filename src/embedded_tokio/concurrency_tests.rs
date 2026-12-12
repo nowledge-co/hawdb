@@ -282,6 +282,82 @@ fn elastic_prepared_reads_keep_scheduler_and_retained_result_ownership() {
 }
 
 #[test]
+fn elastic_prepared_queue_waits_before_taking_cpu_or_governor_memory() {
+    use crate::experimental::{
+        query_elastic_tokio_observed, ElasticMemoryPool, ElasticQueryObservation,
+        ElasticQueryOptions, ElasticQueryPhase,
+    };
+    use std::future::Future;
+    use std::task::Poll;
+    let fixture = Fixture::new();
+    let engine = &fixture.engine;
+    let n = |bytes| std::num::NonZeroU64::new(bytes).unwrap();
+    let pool = ElasticMemoryPool::new_governed(
+        engine.runtime().governor().clone(),
+        n(8 << 20),
+        n(4096),
+        NonZeroUsize::new(4).unwrap(),
+    )
+    .unwrap();
+    let options = ElasticQueryOptions::new(n(4096), n(4 << 20), Duration::from_secs(5)).unwrap();
+    engine
+        .runtime()
+        .block_on(async {
+            let before = engine.runtime_snapshot();
+            let held = engine
+                .clone()
+                .elastic_planning
+                .acquire(u64::MAX, &RuntimeTaskContext::default(), Duration::ZERO)
+                .await
+                .unwrap()
+                .0;
+            for abandon in [true, false] {
+                let observation = ElasticQueryObservation::default();
+                let mut pending = Box::pin(query_elastic_tokio_observed(
+                    engine,
+                    OwnedQueryRequest::new("MATCH (n:Counter) RETURN n.id AS id ORDER BY id"),
+                    &pool,
+                    options,
+                    &observation,
+                ));
+                std::future::poll_fn(|cx| {
+                    assert!(pending.as_mut().poll(cx).is_pending());
+                    Poll::Ready(())
+                })
+                .await;
+                assert_eq!(observation.report().phase, ElasticQueryPhase::Preparing);
+                let queued = engine.runtime_snapshot();
+                assert_eq!(queued.admissions, before.admissions);
+                assert_eq!(queued.active_cpu_slots, 0);
+                assert_eq!(queued.admitted_memory_bytes, before.admitted_memory_bytes);
+                assert_eq!(pool.snapshot().pending_queries, 0);
+                assert_eq!(pool.snapshot().granted_bytes, 0);
+                if abandon {
+                    drop(pending);
+                    assert!(observation.report().caller_abandoned);
+                    continue;
+                }
+                drop(held);
+                let result = pending.await.unwrap();
+                assert_eq!(
+                    result
+                        .output
+                        .rows
+                        .iter()
+                        .map(|row| row["id"].clone())
+                        .collect::<Vec<_>>(),
+                    vec![Value::Int(1), Value::Int(2)]
+                );
+                drop(result);
+                assert_eq!(pool.snapshot().granted_bytes, 0);
+                break;
+            }
+        })
+        .unwrap();
+    fixture.close();
+}
+
+#[test]
 fn elastic_prepared_wait_releases_plans_and_rebuilds_after_capacity_returns() {
     use crate::experimental::{
         query_elastic_tokio_observed, ElasticMemoryPolicy, ElasticMemoryPool,

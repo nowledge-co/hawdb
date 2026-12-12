@@ -103,11 +103,22 @@ async fn query_elastic_tokio_inner(
         return Err(ElasticMemoryError::InvalidPolicy.into());
     }
     let input = Arc::new(RuntimeQueryInput::new(query));
-    let prepared = engine
-        .prepare_query(
+    let (guard, remaining) = engine
+        .elastic_planning
+        .acquire(
+            input
+                .planning_request(RuntimeWorkPriority::Foreground)
+                .memory_bytes,
+            &context,
+            options.admission_timeout,
+        )
+        .await?;
+    let (prepared, guard) = engine
+        .prepare_query_guarded(
             input.clone(),
             RuntimeWorkPriority::Foreground,
             context.clone(),
+            guard,
         )
         .await
         .map_err(ElasticTokioQueryError::Preparation)?;
@@ -148,7 +159,7 @@ async fn query_elastic_tokio_inner(
     let mut pending = pool.request(policy)?;
     observation.attach(pending.observation());
     observation.phase(ElasticQueryPhase::Queued);
-    let mut prepared = Some(prepared);
+    let mut prepared = Some((prepared, guard));
     let planning_bytes = input.planning_request(request.priority).memory_bytes;
     let (owner, prepaid_rebuild) = match pending.try_admit() {
         Ok(Some(owner)) => (owner, false),
@@ -164,12 +175,8 @@ async fn query_elastic_tokio_inner(
             drop(prepared.take());
             let prepaid = pending
                 .set_pending_workspace(std::num::NonZeroU64::new(planning_bytes).unwrap())?;
-            let owner = hawdb_runtime_tokio::admit_elastic_memory(
-                pending,
-                &context,
-                options.admission_timeout,
-            )
-            .await?;
+            let owner =
+                hawdb_runtime_tokio::admit_elastic_memory(pending, &context, remaining).await?;
             (owner, prepaid)
         }
     };
@@ -191,12 +198,12 @@ async fn query_elastic_tokio_inner(
         .runtime
         .execute_scheduled_with_context_binding_and_observer(
             prepared,
-            move |_, prepared: Option<&Option<crate::api::PreparedRuntimeQuery>>| {
+            move |_, prepared| {
                 request.with_retained_memory_bytes(
                     request_owner.snapshot().granted_bytes.saturating_add(
                         prepared
                             .and_then(Option::as_ref)
-                            .map_or(0, |p| p.planning_memory_bytes()),
+                            .map_or(0, |(p, _)| p.planning_memory_bytes()),
                     ),
                 )
             },
@@ -220,7 +227,10 @@ async fn query_elastic_tokio_inner(
                 input
                     .validate_source(&planning.sql_planning.identity)
                     .map_err(ElasticQueryError::Query)?;
-                let compatible = prepared.flatten().filter(|p| planning.accepts_prepared(p));
+                let compatible = prepared
+                    .flatten()
+                    .filter(|(p, _)| planning.accepts_prepared(p));
+                let (compatible, _guard) = compatible.unzip();
                 let (prepared, rebuild_charges) = if let Some(prepared) = compatible {
                     // This is the same plan whose checked requirements the
                     // owner was admitted with.

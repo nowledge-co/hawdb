@@ -36,7 +36,7 @@ use tokio::task::{JoinError, JoinHandle};
 mod elastic_memory;
 mod segment_read;
 
-pub use elastic_memory::admit_elastic_memory;
+pub use elastic_memory::{admit_elastic_memory, ElasticPlanningGate};
 
 pub use segment_read::{TokioSegmentReadExecutionError, TokioSegmentReadExecutor};
 

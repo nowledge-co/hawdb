@@ -118,6 +118,7 @@ pub struct HawDBTokioEmbedded {
     embedded: Arc<EmbeddedOwner>,
     concurrent: Arc<Mutex<Option<ConcurrentRuntime>>>,
     runtime: TokioRuntimeAdapter,
+    elastic_planning: hawdb_runtime_tokio::ElasticPlanningGate,
 }
 
 #[derive(Debug)]
@@ -304,6 +305,9 @@ impl HawDBTokioEmbedded {
         Ok(Self {
             embedded: Arc::new(EmbeddedOwner::new(embedded)),
             concurrent: Arc::new(Mutex::new(None)),
+            elastic_planning: hawdb_runtime_tokio::ElasticPlanningGate::new(
+                runtime.governor_snapshot().limits.memory_capacity_bytes,
+            ),
             runtime,
         })
     }
@@ -318,6 +322,9 @@ impl HawDBTokioEmbedded {
         Self {
             embedded: Arc::new(EmbeddedOwner::new(embedded)),
             concurrent: Arc::new(Mutex::new(None)),
+            elastic_planning: hawdb_runtime_tokio::ElasticPlanningGate::new(
+                runtime.governor_snapshot().limits.memory_capacity_bytes,
+            ),
             runtime,
         }
     }
@@ -792,6 +799,18 @@ impl HawDBTokioEmbedded {
         priority: RuntimeWorkPriority,
         task_context: RuntimeTaskContext,
     ) -> Result<crate::api::PreparedRuntimeQuery, HawDBTokioEmbeddedError> {
+        self.prepare_query_guarded(input, priority, task_context, ())
+            .await
+            .map(|(prepared, ())| prepared)
+    }
+
+    async fn prepare_query_guarded<G: Send + 'static>(
+        &self,
+        input: Arc<RuntimeQueryInput>,
+        priority: RuntimeWorkPriority,
+        task_context: RuntimeTaskContext,
+        guard: G,
+    ) -> Result<(crate::api::PreparedRuntimeQuery, G), HawDBTokioEmbeddedError> {
         let embedded = Arc::clone(&self.embedded);
         self.runtime
             .prepare_blocking(
@@ -804,11 +823,13 @@ impl HawDBTokioEmbedded {
                     context
                         .checkpoint()
                         .map_err(HawDBError::RuntimeTaskStopped)?;
-                    planning.prepare(input.request.as_request().with_task_context(context))
+                    planning
+                        .prepare(input.request.as_request().with_task_context(context))
+                        .map(|plan| (plan, guard))
                 },
             )
             .await
-            .map(|(prepared, memory)| prepared.with_planning_memory(memory))
+            .map(|((prepared, guard), memory)| (prepared.with_planning_memory(memory), guard))
             .map_err(HawDBTokioEmbeddedError::Task)
     }
 

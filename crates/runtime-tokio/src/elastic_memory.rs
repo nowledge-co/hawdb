@@ -7,6 +7,72 @@ use hawdb_core::RuntimeTaskContext;
 use hawdb_qos::unstable::{ElasticMemoryError, ElasticMemoryRequest, ElasticQueryMemory};
 use std::time::{Duration, Instant};
 
+/// Limits simultaneous retained planning work in an embedded instance.
+/// These permits only schedule work. The governor still charges every byte.
+#[doc(hidden)]
+#[derive(Debug, Clone)]
+pub struct ElasticPlanningGate {
+    permits: std::sync::Arc<tokio::sync::Semaphore>,
+    limit: u32,
+}
+
+impl ElasticPlanningGate {
+    const UNIT: u64 = 4096;
+
+    pub fn new(capacity: u64) -> Self {
+        // Leave about one third for execution. A single large plan must
+        // still be able to reach the governor for an exact admission check.
+        let limit = (capacity.saturating_sub(capacity / 3) / Self::UNIT).clamp(
+            1,
+            tokio::sync::Semaphore::MAX_PERMITS.min(u32::MAX as usize) as u64,
+        ) as u32;
+        Self {
+            permits: std::sync::Arc::new(tokio::sync::Semaphore::new(limit as usize)),
+            limit,
+        }
+    }
+
+    pub async fn acquire(
+        &self,
+        bytes: u64,
+        task: &RuntimeTaskContext,
+        timeout: Duration,
+    ) -> Result<(tokio::sync::OwnedSemaphorePermit, Duration), ElasticMemoryError> {
+        let units = bytes.div_ceil(Self::UNIT).clamp(1, self.limit.into()) as u32;
+        task.checkpoint().map_err(ElasticMemoryError::Stopped)?;
+        if let Ok(permit) = self.permits.clone().try_acquire_many_owned(units) {
+            return Ok((permit, timeout));
+        }
+        if timeout.is_zero() {
+            return Err(ElasticMemoryError::TimedOut);
+        }
+        let start = Instant::now();
+        let deadline = start
+            .checked_add(timeout)
+            .ok_or(ElasticMemoryError::InvalidPolicy)?;
+        let until = task.deadline().map_or(deadline, |d| d.min(deadline));
+        let mut timer = std::pin::pin!(tokio::time::sleep_until(until.into()));
+        let mut cancelled = std::pin::pin!(task.cancellation().cancelled());
+        let mut waiting = std::pin::pin!(self.permits.clone().acquire_many_owned(units));
+        std::future::poll_fn(|cx| {
+            use std::task::Poll;
+            let _ = cancelled.as_mut().poll(cx);
+            task.checkpoint().map_err(ElasticMemoryError::Stopped)?;
+            if Instant::now() >= deadline || timer.as_mut().poll(cx).is_ready() {
+                task.checkpoint().map_err(ElasticMemoryError::Stopped)?;
+                return Poll::Ready(Err(ElasticMemoryError::TimedOut));
+            }
+            waiting.as_mut().poll(cx).map(|permit| {
+                Ok((
+                    permit.expect("planning semaphore stays open"),
+                    timeout.saturating_sub(start.elapsed()),
+                ))
+            })
+        })
+        .await
+    }
+}
+
 /// Waits for an elastic grant. Dropping this future drops its queue request.
 /// Pool progress wakes the selected waiter. The timer covers governor-only
 /// changes and cancellation wakes immediately.
@@ -66,6 +132,50 @@ mod tests {
     use hawdb_qos::unstable::{ElasticMemoryPolicy, ElasticMemoryPool};
     use std::num::{NonZeroU64, NonZeroUsize};
     use std::task::Poll;
+
+    #[test]
+    fn planning_weights_bound_retention_and_cancel_without_losing_units() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let gate = ElasticPlanningGate::new(4 << 20);
+            let task = RuntimeTaskContext::default();
+            let wait = Duration::from_secs(1);
+            let bytes = (1 << 20) + 1;
+            let first = gate.acquire(bytes, &task, wait).await.unwrap().0;
+            let second = gate.acquire(bytes, &task, wait).await.unwrap().0;
+            assert!(matches!(
+                gate.acquire(bytes, &task, Duration::ZERO).await,
+                Err(ElasticMemoryError::TimedOut)
+            ));
+            assert!(matches!(
+                gate.acquire(bytes, &task, Duration::from_millis(1)).await,
+                Err(ElasticMemoryError::TimedOut)
+            ));
+            let cancelled = RuntimeTaskContext::default();
+            let mut pending = Box::pin(gate.acquire(bytes, &cancelled, wait));
+            std::future::poll_fn(|cx| {
+                assert!(pending.as_mut().poll(cx).is_pending());
+                Poll::Ready(())
+            })
+            .await;
+            cancelled.cancellation().cancel();
+            assert!(matches!(pending.await, Err(ElasticMemoryError::Stopped(_))));
+            drop((first, second));
+            // A plan larger than the scheduling share can run alone. The
+            // actual governor charge can still reject it.
+            let all = gate
+                .acquire(u64::MAX, &task, Duration::ZERO)
+                .await
+                .unwrap()
+                .0;
+            assert_eq!(all.num_permits(), gate.limit as usize);
+            drop(all);
+            assert_eq!(gate.permits.available_permits(), gate.limit as usize);
+        });
+    }
 
     #[test]
     fn queued_wait_observes_cancellation_and_capacity_return() {
