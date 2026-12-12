@@ -94,7 +94,12 @@ merge fixtures retain their original cases and add opt-in known-bound cases.
 Executor tests cover shared roots/children, subaccount and transfer accounting,
 exact retry after speculative quantum refusal, smaller contended batches with
 preserved headroom, retained ledger ownership and
-hard-limit/governor refusal. In-place permit growth preserves capacity and
+hard-limit/governor refusal. Executor sort tests also cover occupied and spare
+slot accounting for Sort and TopN, old/new backing overlap, custody during output
+callbacks, and exact spill results when slot growth reaches the blocking cap.
+Replay: `cargo test --locked -p hawdb-executor blocking::sort -- --test-threads=1`.
+
+In-place permit growth preserves capacity and
 retained ownership across refusal, shrink, re-growth and query close. Existing fixed-mode reference-model and unwind tests
 remain unchanged. The portable tests compare actual Cypher sorting and cyclic graph expansion
 output with fixed execution and verify task-context identity/cancellation.

@@ -348,6 +348,14 @@ below current usage while reclaim is pending; a grant cannot. Child/operator
 charges partition their parent's capacity and are not charged twice globally.
 Grant slack is unavailable to other queries until explicitly returned.
 
+In elastic Sort and TopN, occupied and spare slots are charged with their
+container backing. Growth admits the full replacement before the old backing
+can be retired. Payload transfer releases row keys and binding payloads while
+the backing remains charged until the consuming iterator is destroyed.
+When resident growth cannot be admitted, the operator can spill its current
+run before retrying the incoming row. This can move the spill point earlier
+near the blocking limit. The fixed-mode retention model is preserved.
+
 OS pressure checks constrain growth in addition to these equations. A fresh
 sample is not a substitute for reservations. Reuse the existing process-memory
 accounting to avoid adding observed RSS and already-observed reservations twice.

@@ -562,6 +562,20 @@ fn run_case(
     Vec<Binding>,
     crate::QueryMemoryLedgerSnapshot,
 ) {
+    run_case_with_memory(rows, case, false)
+}
+
+fn run_case_with_memory(
+    rows: &[Binding],
+    case: Case,
+    elastic: bool,
+) -> (
+    Result<BatchControl>,
+    Vec<Binding>,
+    crate::QueryMemoryLedgerSnapshot,
+) {
+    use hawdb_qos::unstable::{ElasticMemoryPolicy, ElasticMemoryPool};
+
     let directory = Directory::new();
     // Two merge heads must fit, including each key's direction and Vec storage.
     let merge_row_bytes = rows
@@ -586,9 +600,21 @@ fn run_case(
         ..ExecutionMemoryConfig::default()
     };
     let catalog = Catalog::default();
-    let ledger = QueryMemoryLedger::new(memory.query_memory_bytes);
+    let owner = elastic.then(|| {
+        let capacity = NonZeroU64::new(case.root_bytes as u64).unwrap();
+        let pool = ElasticMemoryPool::new(capacity, NonZeroU64::MIN, NonZeroUsize::MIN).unwrap();
+        let policy = ElasticMemoryPolicy::new(NonZeroU64::MIN, NonZeroU64::MIN, capacity).unwrap();
+        pool.request(policy).unwrap().try_admit().unwrap().unwrap()
+    });
     let token = hawdb_core::RuntimeCancellationToken::new();
     let task = RuntimeTaskContext::without_deadline(token.clone());
+    let (task, ledger) = if let Some(owner) = &owner {
+        let task = owner.bind_task_context(task).unwrap();
+        let ledger = QueryMemoryLedger::for_query(&memory, Some(&task)).unwrap();
+        (task, ledger)
+    } else {
+        (task, QueryMemoryLedger::new(memory.query_memory_bytes))
+    };
     let context = BlockingExecutionContext {
         catalog: &catalog,
         memory: &memory,
@@ -648,6 +674,116 @@ fn run_case(
     assert_eq!(spill.active_runs, 0);
     assert_eq!(spill.active_bytes, 0);
     (result, output, snapshot)
+}
+
+#[test]
+fn elastic_resident_sort_and_top_n_charge_slots_until_output_finishes() {
+    use hawdb_qos::unstable::{ElasticMemoryPolicy, ElasticMemoryPool};
+
+    let budget = NonZeroU64::new(64 * 1024).unwrap();
+    let pool = ElasticMemoryPool::new(budget, NonZeroU64::MIN, NonZeroUsize::MIN).unwrap();
+    let policy = ElasticMemoryPolicy::new(NonZeroU64::MIN, NonZeroU64::MIN, budget).unwrap();
+    let catalog = Catalog::default();
+    let memory = ExecutionMemoryConfig {
+        query_memory_bytes: NonZeroUsize::new(budget.get() as usize).unwrap(),
+        blocking_operator_bytes: NonZeroUsize::new(budget.get() as usize).unwrap(),
+        batch_rows: NonZeroUsize::MIN,
+        ..ExecutionMemoryConfig::default()
+    };
+    let items = [SortItem {
+        key: SortKey::Column("key".into()),
+        direction: SortDirection::Asc,
+    }];
+    let row = |key| Binding::values(BTreeMap::from([("key".into(), Value::Int(key))]));
+    let payload = binding_memory_bytes(&row(0)) - std::mem::size_of::<Binding>()
+        + std::mem::size_of::<(Value, SortDirection)>();
+
+    for top_n in [false, true] {
+        let owner = pool.request(policy).unwrap().try_admit().unwrap().unwrap();
+        let task = owner
+            .bind_task_context(RuntimeTaskContext::default())
+            .unwrap();
+        let ledger = QueryMemoryLedger::for_query(&memory, Some(&task)).unwrap();
+        let context = BlockingExecutionContext {
+            catalog: &catalog,
+            memory: &memory,
+            memory_ledger: &ledger,
+            task_context: Some(&task),
+            observer: &NoopExecutionObserver,
+            graph: None,
+        };
+        let slot = if top_n {
+            std::mem::size_of::<TopNBinding>()
+        } else {
+            std::mem::size_of::<SortRunRow>()
+        };
+        let mut next_key = 0;
+        let mut emit = |batch: BindingBatch| {
+            let blocking = ledger
+                .snapshot()
+                .classes
+                .into_iter()
+                .find(|entry| entry.class == QueryMemoryClass::BlockingState)
+                .unwrap();
+            assert_eq!(batch.as_slice(), &[row(next_key)]);
+            assert_eq!(
+                blocking.used_bytes,
+                4 * slot + (2 - next_key as usize) * payload
+            );
+            next_key += 1;
+            Ok(BatchControl::Continue)
+        };
+        if top_n {
+            let mut operator = TopNOperator::new(&items, 0, 4, context);
+            for key in (0..3).rev() {
+                operator.push(row(key)).unwrap();
+            }
+            assert_eq!(operator.heap.capacity(), 4);
+            assert_eq!(operator.tracker.used_bytes, 4 * slot + 3 * payload);
+            assert!(operator.tracker.peak_bytes >= 6 * slot + 2 * payload);
+            operator
+                .finish(ExecutionLimit::unlimited(), &mut emit)
+                .unwrap();
+        } else {
+            let mut operator = SortOperator::new(&items, context);
+            for key in (0..3).rev() {
+                operator.push(row(key)).unwrap();
+            }
+            assert_eq!(operator.rows.capacity(), 4);
+            assert_eq!(operator.tracker.used_bytes, 4 * slot + 3 * payload);
+            assert!(operator.tracker.peak_bytes >= 6 * slot + 2 * payload);
+            operator
+                .finish(ExecutionLimit::unlimited(), &mut emit)
+                .unwrap();
+        }
+        assert_eq!(next_key, 3);
+        assert_eq!(ledger.snapshot().used_bytes, 0);
+    }
+}
+
+#[test]
+fn elastic_sort_and_top_n_spill_when_slot_growth_exceeds_blocking_budget() {
+    let rows = tied_rows(43);
+    for top_n in [None, Some((2, 12))] {
+        let case = Case {
+            top_n,
+            output_bytes: 2048,
+            blocking_bytes: Some(3 * 1024),
+            root_bytes: 128 * 1024,
+            ..Case::default()
+        };
+        let (result, output, snapshot) = run_case_with_memory(&rows, case, true);
+        let expected_control = if top_n.is_some() {
+            BatchControl::Stop
+        } else {
+            BatchControl::Continue
+        };
+        assert_eq!(result.unwrap(), expected_control);
+        assert_eq!(output, expected_rows(&rows, case));
+        assert!(snapshot.classes.iter().any(|class| {
+            class.class == QueryMemoryClass::SpillStaging && class.peak_bytes > 0
+        }));
+    }
 }
 
 #[test]
