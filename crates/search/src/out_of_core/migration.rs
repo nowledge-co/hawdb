@@ -254,17 +254,17 @@ fn manifest_artifact_bytes(manifest: &SearchOutOfCoreManifestBody) -> u64 {
 /// database alongside process-local and cross-process search reader/publisher
 /// locks.
 #[doc(hidden)]
-pub struct StartupMigrationOwnership<'a> {
-    _graph_lease: &'a hawdb_storage::ownership::DatabaseDirectoryLease,
+pub struct StartupMigrationOwnership {
+    _graph_lease: std::sync::Arc<hawdb_storage::ownership::DatabaseDirectoryLease>,
 }
 
-impl<'a> StartupMigrationOwnership<'a> {
+impl StartupMigrationOwnership {
     /// Constructs a startup migration ownership proof from a live, writable
     /// [`hawdb_storage::ownership::DatabaseDirectoryLease`]. Read-only leases
     /// are rejected.
     #[doc(hidden)]
     pub fn from_database_lease(
-        graph_lease: &'a hawdb_storage::ownership::DatabaseDirectoryLease,
+        graph_lease: &std::sync::Arc<hawdb_storage::ownership::DatabaseDirectoryLease>,
     ) -> Result<Self> {
         if !graph_lease.is_writable() {
             return Err(HawDBError::Semantic(
@@ -273,7 +273,7 @@ impl<'a> StartupMigrationOwnership<'a> {
             ));
         }
         Ok(Self {
-            _graph_lease: graph_lease,
+            _graph_lease: std::sync::Arc::clone(graph_lease),
         })
     }
 }
@@ -300,6 +300,8 @@ pub struct StartupSearchStorageMigration {
     previous_min_reader_version: u16,
     previous_generation: u64,
     previous_disk_bytes: u64,
+    // Release graph admission after the projection's reader and publication guards.
+    _ownership: StartupMigrationOwnership,
 }
 
 impl StartupSearchStorageMigration {
@@ -401,7 +403,7 @@ impl SearchOutOfCoreReader {
         analyzer_lexicon: crate::SearchAnalyzerLexicon,
         lexical_source_policy: crate::SearchLexicalSourcePolicy,
         options: &SearchStorageMigrationOptions,
-        _ownership: StartupMigrationOwnership<'_>,
+        ownership: StartupMigrationOwnership,
     ) -> Result<StartupSearchStorageMigration> {
         let root = path.as_ref().to_path_buf();
         let preflight_task = RuntimeTaskContext::default();
@@ -468,6 +470,7 @@ impl SearchOutOfCoreReader {
             previous_min_reader_version,
             previous_generation,
             previous_disk_bytes,
+            _ownership: ownership,
         })
     }
 

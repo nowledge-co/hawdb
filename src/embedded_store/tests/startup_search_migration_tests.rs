@@ -780,9 +780,10 @@ fn startup_migration_cross_process_child_helper() {
             let dummy = StartupFixture::new("startup_mig_child_dummy_lease");
             let dummy_lease =
                 hawdb_storage::ownership::DatabaseDirectoryLease::acquire(&dummy.graph).unwrap();
-            let ownership =
-                crate::search::StartupMigrationOwnership::from_database_lease(&dummy_lease)
-                    .unwrap();
+            let ownership = crate::search::StartupMigrationOwnership::from_database_lease(
+                &std::sync::Arc::new(dummy_lease),
+            )
+            .unwrap();
             let low_level_err =
                 SearchOutOfCoreReader::preflight_startup_storage_migration_internal(
                     &search_path,

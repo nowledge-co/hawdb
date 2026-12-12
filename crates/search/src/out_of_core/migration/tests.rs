@@ -96,7 +96,8 @@ fn open_migrated_with_policy(
     let graph_dir = TempDir::new("mig-owner-lease");
     let graph_lease = hawdb_storage::ownership::DatabaseDirectoryLease::acquire(&graph_dir.0)
         .map_err(|error| HawDBError::Execution(format!("test graph lease failed: {error}")))?;
-    let ownership = StartupMigrationOwnership::from_database_lease(&graph_lease)?;
+    let ownership =
+        StartupMigrationOwnership::from_database_lease(&std::sync::Arc::new(graph_lease))?;
     let preflighted = SearchOutOfCoreReader::preflight_startup_storage_migration_internal(
         root,
         SearchOutOfCoreConfig::default(),
@@ -106,6 +107,45 @@ fn open_migrated_with_policy(
         ownership,
     )?;
     preflighted.execute()
+}
+
+#[test]
+fn preflight_keeps_graph_exclusive_until_execute_or_drop() {
+    use hawdb_storage::ownership::DatabaseDirectoryLease;
+    use std::sync::Arc;
+
+    for execute in [false, true] {
+        let graph = TempDir::new("retained-graph-lease");
+        let projection = TempDir::new("retained-graph-projection");
+        build_projection(
+            &projection.0,
+            &sample_documents(1, 4),
+            SearchOutOfCoreStorageFormat::Compatible,
+            None,
+        );
+        let lease = Arc::new(DatabaseDirectoryLease::acquire(&graph.0).unwrap());
+        let plan = SearchOutOfCoreReader::preflight_startup_storage_migration_internal(
+            &projection.0,
+            SearchOutOfCoreConfig::default(),
+            crate::SearchAnalyzerLexicon::default(),
+            crate::SearchLexicalSourcePolicy::default(),
+            &SearchStorageMigrationOptions::new(SearchOutOfCoreStorageFormat::MetadataBlocks, true),
+            StartupMigrationOwnership::from_database_lease(&lease).unwrap(),
+        )
+        .unwrap();
+        drop(lease);
+        assert!(
+            DatabaseDirectoryLease::acquire(&graph.0).is_err(),
+            "preflight released graph ownership"
+        );
+        if execute {
+            drop(plan.execute().unwrap());
+        } else {
+            drop(plan);
+        }
+        DatabaseDirectoryLease::acquire(&graph.0)
+            .expect("completed or dropped plan releases graph");
+    }
 }
 
 #[test]
@@ -1253,7 +1293,7 @@ fn startup_migration_enforces_exclusive_publish_lease_and_rejects_future_selecto
         let ro_dir = TempDir::new("mig-ro-lease");
         let ro_lease =
             hawdb_storage::ownership::DatabaseDirectoryLease::acquire_read_only(&ro_dir.0).unwrap();
-        let ro_err = StartupMigrationOwnership::from_database_lease(&ro_lease)
+        let ro_err = StartupMigrationOwnership::from_database_lease(&std::sync::Arc::new(ro_lease))
             .err()
             .expect("read-only database lease must be rejected");
         assert!(
