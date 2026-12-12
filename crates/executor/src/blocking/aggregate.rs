@@ -640,6 +640,18 @@ impl BufferedGroupRow {
     }
 }
 
+#[derive(Clone, Copy)]
+struct DistinctInsertPlan {
+    /// Bytes reserved before cloning/inserting: value payload plus the full new
+    /// `HashSet` table allocation when `len == capacity` (overlapping with the
+    /// already-charged old table while hashbrown reallocates).
+    reserve_bytes: usize,
+    /// Steady-state table charge retained after `insert` drops any old table.
+    next_table_bytes: usize,
+    /// Previously charged table bytes released once `insert` finishes growing.
+    release_after_bytes: usize,
+}
+
 #[derive(Default)]
 struct DistinctValueSet {
     identities: HashSet<(u8, u64)>,
@@ -657,50 +669,83 @@ impl DistinctValueSet {
         }
     }
 
-    fn next_table_bytes<T>(len: usize, cap: usize, charged: usize) -> usize {
-        if len < cap {
+    /// Conservative single-table heap footprint for `buckets` slots in std's
+    /// hashbrown `HashSet<T>`: `buckets * (size_of::<T>() + 1)` plus 64 bytes
+    /// covering SIMD control-group padding (up to 32 B) and alignment rounding.
+    const fn single_table_bytes<T>(buckets: usize) -> usize {
+        if buckets == 0 {
             0
         } else {
-            let next_buckets = cap.saturating_add(1).next_power_of_two().max(4);
-            hash_set_capacity_bytes::<T>(next_buckets).saturating_sub(charged)
+            buckets
+                .saturating_mul(std::mem::size_of::<T>().saturating_add(1))
+                .saturating_add(64)
         }
     }
 
-    fn insertion_bytes(&self, input: &AggregateInput) -> Option<(usize, usize)> {
+    /// Next power-of-two bucket count hashbrown allocates when `len == cap`:
+    /// `cap == 0 -> 4`, `cap == 3 -> 8`, `cap == 7 -> 16`, `cap == 14 -> 32`.
+    const fn next_growth_buckets(cap: usize) -> usize {
+        if cap == 0 {
+            4
+        } else {
+            let pow2 = cap.saturating_add(1).next_power_of_two();
+            let current_buckets = if pow2 < 4 { 4 } else { pow2 };
+            current_buckets.saturating_mul(2)
+        }
+    }
+
+    fn plan_table_growth<T>(len: usize, cap: usize, old_charged: usize) -> (usize, usize, usize) {
+        if len < cap {
+            (0, old_charged, 0)
+        } else {
+            let new_buckets = Self::next_growth_buckets(cap);
+            let new_table = Self::single_table_bytes::<T>(new_buckets);
+            (new_table, new_table, old_charged)
+        }
+    }
+
+    fn plan_insertion(&self, input: &AggregateInput) -> Option<DistinctInsertPlan> {
         match input {
             AggregateInput::Identity(_, _) => {
-                let growth = Self::next_table_bytes::<(u8, u64)>(
-                    self.identities.len(),
-                    self.identities.capacity(),
-                    self.identities_charged_table_bytes,
-                );
-                Some((growth, growth))
+                let (reserve_table, next_table_bytes, release_after_bytes) =
+                    Self::plan_table_growth::<(u8, u64)>(
+                        self.identities.len(),
+                        self.identities.capacity(),
+                        self.identities_charged_table_bytes,
+                    );
+                Some(DistinctInsertPlan {
+                    reserve_bytes: reserve_table,
+                    next_table_bytes,
+                    release_after_bytes,
+                })
             }
             AggregateInput::Value(v) if !matches!(v, Value::Null) => {
-                let growth = Self::next_table_bytes::<Value>(
-                    self.values.len(),
-                    self.values.capacity(),
-                    self.values_charged_table_bytes,
-                );
+                let (reserve_table, next_table_bytes, release_after_bytes) =
+                    Self::plan_table_growth::<Value>(
+                        self.values.len(),
+                        self.values.capacity(),
+                        self.values_charged_table_bytes,
+                    );
                 let val_bytes = value_memory_bytes(v);
-                Some((val_bytes.saturating_add(growth), growth))
+                Some(DistinctInsertPlan {
+                    reserve_bytes: val_bytes.saturating_add(reserve_table),
+                    next_table_bytes,
+                    release_after_bytes,
+                })
             }
             _ => None,
         }
     }
 
-    fn insert_admitted(&mut self, input: &AggregateInput, table_growth: usize) {
+    fn insert_admitted(&mut self, input: &AggregateInput, next_table_bytes: usize) {
         match input {
             AggregateInput::Identity(kind, id) => {
-                self.identities_charged_table_bytes = self
-                    .identities_charged_table_bytes
-                    .saturating_add(table_growth);
                 self.identities.insert((*kind, *id));
+                self.identities_charged_table_bytes = next_table_bytes;
             }
             AggregateInput::Value(v) if !matches!(v, Value::Null) => {
-                self.values_charged_table_bytes =
-                    self.values_charged_table_bytes.saturating_add(table_growth);
                 self.values.insert(v.clone());
+                self.values_charged_table_bytes = next_table_bytes;
             }
             _ => {}
         }
@@ -1194,13 +1239,15 @@ pub fn stream_grouped_aggregate_batches(
                                 match seed_input {
                                     AggregateInput::Identity(_, _) => {
                                         init_bytes = init_bytes.saturating_add(
-                                            hash_set_capacity_bytes::<(u8, u64)>(4),
+                                            DistinctValueSet::single_table_bytes::<(u8, u64)>(4),
                                         );
                                     }
                                     AggregateInput::Value(v) if !matches!(v, Value::Null) => {
                                         init_bytes = init_bytes
                                             .saturating_add(value_memory_bytes(v))
-                                            .saturating_add(hash_set_capacity_bytes::<Value>(4));
+                                            .saturating_add(
+                                                DistinctValueSet::single_table_bytes::<Value>(4),
+                                            );
                                     }
                                     _ => {}
                                 }
@@ -1224,9 +1271,10 @@ pub fn stream_grouped_aggregate_batches(
                                 .enumerate()
                             {
                                 if is_distinct
-                                    && let Some((_, growth)) = sets[idx].insertion_bytes(seed_input)
+                                    && let Some(plan) = sets[idx].plan_insertion(seed_input)
                                 {
-                                    sets[idx].insert_admitted(seed_input, growth);
+                                    debug_assert_eq!(plan.release_after_bytes, 0);
+                                    sets[idx].insert_admitted(seed_input, plan.next_table_bytes);
                                 }
                             }
                         }
@@ -1246,15 +1294,20 @@ pub fn stream_grouped_aggregate_batches(
                         }
                         if sets[idx].contains(input) {
                             *input = AggregateInput::Missing;
-                        } else if let Some((needed, table_growth)) =
-                            sets[idx].insertion_bytes(input)
-                        {
-                            if distinct_seen_bytes.saturating_add(needed) <= distinct_seen_budget
-                                && !tracker.should_spill(needed, task_context)
-                                && tracker.try_charge(needed).is_ok()
+                        } else if let Some(plan) = sets[idx].plan_insertion(input) {
+                            if distinct_seen_bytes.saturating_add(plan.reserve_bytes)
+                                <= distinct_seen_budget
+                                && !tracker.should_spill(plan.reserve_bytes, task_context)
+                                && tracker.try_charge(plan.reserve_bytes).is_ok()
                             {
-                                distinct_seen_bytes = distinct_seen_bytes.saturating_add(needed);
-                                sets[idx].insert_admitted(input, table_growth);
+                                distinct_seen_bytes =
+                                    distinct_seen_bytes.saturating_add(plan.reserve_bytes);
+                                sets[idx].insert_admitted(input, plan.next_table_bytes);
+                                if plan.release_after_bytes > 0 {
+                                    tracker.release(plan.release_after_bytes);
+                                    distinct_seen_bytes = distinct_seen_bytes
+                                        .saturating_sub(plan.release_after_bytes);
+                                }
                             }
                             any_kept = true;
                         }
@@ -1974,5 +2027,84 @@ mod tests {
             )
             .unwrap_err();
         assert!(error.to_string().contains("numeric"), "{error}");
+    }
+
+    #[test]
+    fn distinct_value_set_reserves_overlap_at_every_hashset_growth_boundary() {
+        // Identities: verify 0 -> 3 -> 7 -> 14 -> 28 capacity transitions all
+        // reserve a full new table while the previous table charge is still held.
+        let mut set = DistinctValueSet::default();
+        let mut charged = 0usize;
+        let mut observed_caps = Vec::new();
+        for id in 0..30u64 {
+            let input = AggregateInput::Identity(0, id);
+            assert!(!set.contains(&input));
+            let cap_before = set.identities.capacity();
+            let prev_table = set.identities_charged_table_bytes;
+            let plan = set.plan_insertion(&input).unwrap();
+            let peak_charged = charged.saturating_add(plan.reserve_bytes);
+            set.insert_admitted(&input, plan.next_table_bytes);
+            charged = peak_charged.saturating_sub(plan.release_after_bytes);
+            let cap_after = set.identities.capacity();
+            if cap_after != cap_before {
+                observed_caps.push((cap_before, cap_after));
+                assert!(
+                    plan.reserve_bytes > 0,
+                    "growth {cap_before} -> {cap_after} must reserve new table before insert"
+                );
+                assert_eq!(plan.release_after_bytes, prev_table);
+                assert!(
+                    peak_charged >= prev_table + plan.next_table_bytes,
+                    "peak {peak_charged} must cover old ({prev_table}) + new ({}) overlap",
+                    plan.next_table_bytes
+                );
+                assert!(
+                    set.identities_charged_table_bytes
+                        >= cap_after * (std::mem::size_of::<(u8, u64)>() + 1) + 32,
+                    "steady table charge {} under-accounts capacity {cap_after}",
+                    set.identities_charged_table_bytes
+                );
+            }
+            assert!(set.contains(&input));
+        }
+        assert!(
+            observed_caps.contains(&(3, 7)) && observed_caps.contains(&(7, 14)),
+            "expected 3->7 and 7->14 transitions, saw {observed_caps:?}"
+        );
+        assert_eq!(charged, set.identities_charged_table_bytes);
+
+        // Values: verify 0 -> 3 -> 7 -> 14 -> 28 transitions for HashSet<Value>.
+        let mut val_set = DistinctValueSet::default();
+        let mut val_charged = 0usize;
+        let mut val_caps = Vec::new();
+        for v in 0..30i64 {
+            let input = AggregateInput::Value(Value::Int(v));
+            assert!(!val_set.contains(&input));
+            let cap_before = val_set.values.capacity();
+            let prev_table = val_set.values_charged_table_bytes;
+            let plan = val_set.plan_insertion(&input).unwrap();
+            let peak_charged = val_charged.saturating_add(plan.reserve_bytes);
+            val_set.insert_admitted(&input, plan.next_table_bytes);
+            val_charged = peak_charged.saturating_sub(plan.release_after_bytes);
+            let cap_after = val_set.values.capacity();
+            if cap_after != cap_before {
+                val_caps.push((cap_before, cap_after));
+                assert!(
+                    plan.reserve_bytes > value_memory_bytes(&Value::Int(v)),
+                    "value growth {cap_before} -> {cap_after} must reserve new table before insert"
+                );
+                assert_eq!(plan.release_after_bytes, prev_table);
+                assert!(
+                    val_set.values_charged_table_bytes
+                        >= cap_after * (std::mem::size_of::<Value>() + 1) + 32
+                );
+            }
+            assert!(val_set.contains(&input));
+        }
+        assert!(
+            val_caps.contains(&(3, 7)) && val_caps.contains(&(7, 14)),
+            "expected value 3->7 and 7->14 transitions, saw {val_caps:?}"
+        );
+        assert!(val_charged > val_set.values_charged_table_bytes);
     }
 }
