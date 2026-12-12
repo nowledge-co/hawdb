@@ -173,6 +173,11 @@ pub fn execute_with_request<S: ExecutionStore>(
     hawdb_executor::store::GraphExecutionRead::ensure_graph_data_available(
         &resources.store().as_execution_read(),
     )?;
+    let _plan_annotations = hawdb_executor::plan_analysis::enter_values_stream_plan_annotations(
+        request.plan(),
+        resources.catalog(),
+        &resources.store().as_execution_read(),
+    );
     execute_profiled_rows(request, resources)
 }
 
@@ -188,6 +193,11 @@ pub fn execute_with_request_consumer<S: ExecutionStore>(
     hawdb_executor::store::GraphExecutionRead::ensure_graph_data_available(
         &resources.store().as_execution_read(),
     )?;
+    let _plan_annotations = hawdb_executor::plan_analysis::enter_values_stream_plan_annotations(
+        request.plan(),
+        resources.catalog(),
+        &resources.store().as_execution_read(),
+    );
     execute_profiled_consumer(
         request,
         resources,
@@ -210,6 +220,11 @@ pub(crate) fn execute_with_request_stream<S: ExecutionStore>(
     hawdb_executor::store::GraphExecutionRead::ensure_graph_data_available(
         &resources.store().as_execution_read(),
     )?;
+    let _plan_annotations = hawdb_executor::plan_analysis::enter_values_stream_plan_annotations(
+        request.plan(),
+        resources.catalog(),
+        &resources.store().as_execution_read(),
+    );
     match consumer {
         QueryStreamConsumer::Owned(consumer) => {
             let limits = request.output_limits();

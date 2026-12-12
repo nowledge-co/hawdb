@@ -970,6 +970,12 @@ impl QueryMemoryAccount {
         self.backing.is_some()
     }
 
+    pub(crate) fn elastic_batch_policy(
+        &self,
+    ) -> Option<(usize, Arc<std::sync::atomic::AtomicBool>)> {
+        self.ledger.elastic_batch_policy()
+    }
+
     pub(crate) fn is_elastic(&self) -> bool {
         self.ledger.inner.elastic_quantum != 0
     }

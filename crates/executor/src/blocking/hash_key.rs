@@ -147,6 +147,10 @@ impl<K: Eq, V> HashGroups<K, V> {
         self.find(key).map(|index| &mut self.entries[index].value)
     }
 
+    pub(super) fn values_mut(&mut self) -> impl Iterator<Item = &mut V> {
+        self.entries.iter_mut().map(|entry| &mut entry.value)
+    }
+
     fn next_capacity(&self) -> usize {
         self.buckets.len().saturating_mul(2).max(4)
     }

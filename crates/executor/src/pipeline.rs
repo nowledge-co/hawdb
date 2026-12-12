@@ -313,7 +313,17 @@ impl TransformBatchBuilder {
             format!("{operator} output batch"),
             memory_budget,
         );
-        let (elastic_quantum, elastic_closed) = memory_ledger
+        Self::with_account(batch_rows, memory_budget, &account)
+    }
+
+    /// Reuses an operator-scoped `PipelineBatch` account across batches so
+    /// long streaming pipelines keep `QueryMemoryLedgerState.accounts` O(operators).
+    pub fn with_account(
+        batch_rows: usize,
+        memory_budget: NonZeroUsize,
+        account: &QueryMemoryAccount,
+    ) -> Result<Self> {
+        let (elastic_quantum, elastic_closed) = account
             .elastic_batch_policy()
             .map_or((0, None), |(quantum, closed)| (quantum, Some(closed)));
         let reservation = account.reserve(if elastic_quantum != 0 {

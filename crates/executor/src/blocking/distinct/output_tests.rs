@@ -157,7 +157,7 @@ fn output_preserves_mixed_schema_order_and_batches_variable_widths() {
     for spilled in [false, true] {
         let directory = Directory::new();
         let memory = ExecutionMemoryConfig {
-            blocking_operator_bytes: NonZeroUsize::new(if spilled { 2048 } else { 8192 }).unwrap(),
+            blocking_operator_bytes: NonZeroUsize::new(if spilled { 1024 } else { 8192 }).unwrap(),
             batch_rows: NonZeroUsize::new(3).unwrap(),
             batch_payload_bytes: NonZeroUsize::new(300).unwrap(),
             ..memory(&directory, spilled)

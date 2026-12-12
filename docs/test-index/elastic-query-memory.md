@@ -104,6 +104,10 @@ preserved headroom, retained ledger ownership and
 hard-limit/governor refusal. Executor sort tests also cover occupied and spare
 slot accounting for Sort and TopN, old/new backing overlap, custody during output
 callbacks, and exact spill results when slot growth reaches the blocking cap.
+The spill codec control copies an interned fixed-mode record to an elastic
+run, verifies exact re-encoding and cleanup, and checks the elastic writer's
+inline-key representation.
+Replay: `cargo test --locked -p hawdb-executor elastic_spill_remaps_interned_keys -- --test-threads=1`.
 Replay: `cargo test --locked -p hawdb-executor blocking::sort -- --test-threads=1`.
 
 In-place permit growth preserves capacity and

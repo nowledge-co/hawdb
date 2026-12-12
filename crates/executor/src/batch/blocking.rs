@@ -22,15 +22,27 @@ struct RecursiveBindingBatchSource<'a> {
 }
 
 pub(super) fn stream_graph_match_batches(
+    plan: &PhysicalPlan,
     program: &hawdb_plan_cypher::GraphMatchProgram,
     input: Option<&PhysicalPlan>,
     context: BatchReadContext<'_>,
     execution_limit: ExecutionLimit,
     emit: &mut dyn FnMut(BindingBatch) -> Result<BatchControl>,
 ) -> Result<BatchControl> {
+    let overridden = crate::plan_analysis::active_graph_match_override(plan).map(|ov| {
+        let mut cloned = program.clone();
+        cloned.projected_nodes = ov.projected_nodes.clone();
+        cloned.projected_relationships = ov.projected_relationships.clone();
+        for branch in &mut cloned.seeded_union {
+            branch.projected_nodes = ov.projected_nodes.clone();
+            branch.projected_relationships = ov.projected_relationships.clone();
+        }
+        cloned
+    });
+    let effective_program = overridden.as_ref().unwrap_or(program);
     let mut source = RecursiveBindingBatchSource { context };
     crate::graph_match::stream_graph_match(
-        program,
+        effective_program,
         input,
         &mut source,
         context.store,
@@ -68,12 +80,22 @@ impl BindingBatchSource for RecursiveBindingBatchSource<'_> {
 }
 
 pub(super) fn stream_distinct_batches(
+    plan: &PhysicalPlan,
     input: &PhysicalPlan,
     context: BatchReadContext<'_>,
     execution_limit: ExecutionLimit,
     emit: &mut dyn FnMut(BindingBatch) -> Result<BatchControl>,
 ) -> Result<BatchControl> {
     let mut source = RecursiveBindingBatchSource { context };
+    if crate::plan_analysis::active_is_ordered_distinct(plan) {
+        return executor_blocking::stream_ordered_distinct_batches(
+            input,
+            &mut source,
+            context.kernel_context(),
+            execution_limit,
+            emit,
+        );
+    }
     executor_blocking::stream_distinct_batches(
         input,
         &mut source,
@@ -103,6 +125,7 @@ pub(super) fn stream_sort_batches(
 
 #[allow(clippy::too_many_arguments)]
 pub(super) fn stream_top_n_batches(
+    plan: &PhysicalPlan,
     input: &PhysicalPlan,
     items: &[SortItem],
     offset: usize,
@@ -112,6 +135,32 @@ pub(super) fn stream_top_n_batches(
     emit: &mut dyn FnMut(BindingBatch) -> Result<BatchControl>,
 ) -> Result<BatchControl> {
     let mut source = RecursiveBindingBatchSource { context };
+    if let Some(hydration) = crate::plan_analysis::active_deferred_hydration(plan) {
+        let hydration_account = context
+            .kernel_context()
+            .source_account("TopNExec deferred hydration");
+        let mut hydrating_emit = |mut batch: BindingBatch| {
+            crate::plan_analysis::hydrate_deferred_batch(
+                &mut batch,
+                &hydration,
+                context.catalog,
+                context.store,
+                &hydration_account,
+                context.task_context,
+            )?;
+            emit(batch)
+        };
+        return executor_blocking::stream_top_n_batches(
+            input,
+            items,
+            offset,
+            limit,
+            &mut source,
+            context.kernel_context(),
+            execution_limit,
+            &mut hydrating_emit,
+        );
+    }
     executor_blocking::stream_top_n_batches(
         input,
         items,
@@ -124,21 +173,37 @@ pub(super) fn stream_top_n_batches(
     )
 }
 
+pub(super) struct AggregateBatchSpec<'a> {
+    pub(super) plan: &'a PhysicalPlan,
+    pub(super) input: &'a PhysicalPlan,
+    pub(super) group_keys: &'a [Projection],
+    pub(super) items: &'a [Aggregation],
+    pub(super) graph_keys: hawdb_plan_cypher::GraphGroupKeys,
+}
+
 pub(super) fn stream_aggregate_batches(
-    input: &PhysicalPlan,
-    group_keys: &[Projection],
-    items: &[Aggregation],
-    graph_keys: hawdb_plan_cypher::GraphGroupKeys,
+    spec: AggregateBatchSpec<'_>,
     context: BatchReadContext<'_>,
     execution_limit: ExecutionLimit,
     emit: &mut dyn FnMut(BindingBatch) -> Result<BatchControl>,
 ) -> Result<BatchControl> {
     let mut source = RecursiveBindingBatchSource { context };
+    if crate::plan_analysis::active_is_ordered_aggregate(spec.plan) {
+        return executor_blocking::stream_ordered_grouped_aggregate_batches(
+            spec.input,
+            spec.group_keys,
+            spec.items,
+            &mut source,
+            context.kernel_context(),
+            execution_limit,
+            emit,
+        );
+    }
     executor_blocking::stream_grouped_aggregate_batches(
-        input,
-        group_keys,
-        items,
-        graph_keys,
+        spec.input,
+        spec.group_keys,
+        spec.items,
+        spec.graph_keys,
         &mut source,
         context.kernel_context(),
         execution_limit,

@@ -90,8 +90,9 @@ alongside separately prepaid record/staging child accounts. Serial/output merges
 own their workspace until all streams are destroyed. Fixed execution keeps its
 existing allocation and descriptor paths; iterator-based discovery adds no
 intermediate run-reference vector. Initial spill writers retain their admission
-on the underlying file through flush/drop without changing the fixed writer
-layout. A lazily cached shared I/O account avoids growing the account registry
+on the underlying file through flush/drop. Fixed spill writers use key
+interning. Elastic spill writers encode keys inline while the dictionary's
+builder and frozen representation lack separate memory admission. A lazily cached shared I/O account avoids growing the account registry
 on each run/retry. Join readers/writers protect buffer and decoded/staging
 headroom with phase guards, and Cartesian replay uses the generic admitted reader
 workspace. Complete allocator coverage and wider contention/fault matrices remain
