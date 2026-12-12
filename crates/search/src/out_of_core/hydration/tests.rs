@@ -609,7 +609,10 @@ fn public_lookup_reports_missing_ids_and_keeps_damage_a_storage_error() {
         vec!["document:missing-a".to_string(), document(3).id],
     ] {
         let error = reader.lookup_documents(&request).unwrap_err();
-        assert!(matches!(error, HawDBError::Storage(_)), "{error:?}");
+        assert!(
+            matches!(error, HawDBError::SearchProjectionIntegrity { .. }),
+            "{error:?}"
+        );
         assert!(error.to_string().contains("checksum mismatch"), "{error}");
     }
     // Absence is decided by the published routes, which are intact.

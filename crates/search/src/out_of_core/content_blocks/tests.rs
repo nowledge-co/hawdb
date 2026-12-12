@@ -151,7 +151,7 @@ fn corrupt(root: &Path, reader: &SearchOutOfCoreReader, artifact: usize, offset:
 }
 
 fn is_storage(error: &HawDBError) -> bool {
-    matches!(error, HawDBError::Storage(_))
+    matches!(error, HawDBError::SearchProjectionIntegrity { .. })
 }
 
 #[test]
@@ -365,7 +365,9 @@ fn a_damaged_index_fails_every_request_in_its_segment() {
         let error = reader.hydrate_documents(&[id]).unwrap_err();
         assert_eq!(
             error,
-            HawDBError::Storage("search content blocks payload checksum mismatch".into())
+            HawDBError::SearchProjectionIntegrity {
+                detail: "search content blocks payload checksum mismatch".into()
+            }
         );
     }
     assert!(reader

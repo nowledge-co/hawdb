@@ -119,9 +119,9 @@ pub(super) fn indexed_field(name: &str) -> bool {
 }
 
 fn invalid(segment_id: u64, reason: &str) -> HawDBError {
-    HawDBError::Storage(format!(
-        "search segment {segment_id} metadata postings {reason}"
-    ))
+    HawDBError::SearchProjectionIntegrity {
+        detail: format!("search segment {segment_id} metadata postings {reason}"),
+    }
 }
 
 fn checked_u32(value: usize) -> Result<u32> {
@@ -977,10 +977,12 @@ impl SearchOutOfCoreReader {
             .saturating_add(range.length);
         let checksum = checksum_bytes(&values);
         if checksum != range.checksum {
-            return Err(HawDBError::Storage(format!(
-                "search segment {} postings payload checksum mismatch: expected {}, got {checksum}",
-                segment.segment_id, range.checksum
-            )));
+            return Err(HawDBError::SearchProjectionIntegrity {
+                detail: format!(
+                    "search segment {} postings payload checksum mismatch: expected {}, got {checksum}",
+                    segment.segment_id, range.checksum
+                ),
+            });
         }
         Ok(PostingsBytes {
             values,

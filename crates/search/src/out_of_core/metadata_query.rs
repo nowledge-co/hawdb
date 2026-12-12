@@ -96,7 +96,9 @@ impl SearchOutOfCoreReader {
 }
 
 fn invalid(reason: &str) -> HawDBError {
-    HawDBError::Storage(format!("search metadata {reason}"))
+    HawDBError::SearchProjectionIntegrity {
+        detail: format!("search metadata {reason}"),
+    }
 }
 
 fn visit_records(

@@ -287,7 +287,9 @@ impl<'execution> ReadAdmission<'execution> {
                 Some(self.task),
             )? != range.checksum
             {
-                return Err(HawDBError::Storage("reader range checksum mismatch".into()));
+                return Err(HawDBError::SearchProjectionIntegrity {
+                    detail: "reader range checksum mismatch".into(),
+                });
             }
             Ok(())
         })?;

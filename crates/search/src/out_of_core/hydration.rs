@@ -79,7 +79,9 @@ impl<R: Read> Read for CheckedReader<R> {
 }
 
 fn invalid(reason: impl std::fmt::Display) -> HawDBError {
-    HawDBError::Storage(format!("search hydration {reason}"))
+    HawDBError::SearchProjectionIntegrity {
+        detail: format!("search hydration {reason}"),
+    }
 }
 
 /// The record count and id bounds one scanned range must match: a whole

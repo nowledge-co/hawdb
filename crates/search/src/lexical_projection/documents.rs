@@ -309,9 +309,9 @@ impl LexicalProjectionReader {
         std::io::Read::read_exact(&mut input, &mut bytes)
             .map_err(crate::build_memory::read::io_error)?;
         if super::checksum(&bytes) != block.checksum {
-            return Err(HawDBError::Storage(
-                "lexical document block checksum mismatch".into(),
-            ));
+            return Err(HawDBError::SearchProjectionIntegrity {
+                detail: "lexical document block checksum mismatch".into(),
+            });
         }
         Ok((bytes, memory))
     }

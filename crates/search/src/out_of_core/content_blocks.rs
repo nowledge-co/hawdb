@@ -99,7 +99,9 @@ pub(super) fn written_content_encoding() -> ContentEncoding {
 }
 
 fn invalid(reason: impl std::fmt::Display) -> HawDBError {
-    HawDBError::Storage(format!("search content blocks {reason}"))
+    HawDBError::SearchProjectionIntegrity {
+        detail: format!("search content blocks {reason}"),
+    }
 }
 
 fn u32_at(bytes: &[u8], at: usize) -> u32 {

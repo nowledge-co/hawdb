@@ -36,9 +36,9 @@ const PREFIX_BYTES: usize = 8 << 10;
 const MAX_RUN_BYTES: usize = 256 << 10;
 
 fn invalid(segment_id: u64, reason: &str) -> HawDBError {
-    HawDBError::Storage(format!(
-        "search segment {segment_id} vector sidecar {reason}"
-    ))
+    HawDBError::SearchProjectionIntegrity {
+        detail: format!("search segment {segment_id} vector sidecar {reason}"),
+    }
 }
 
 fn crc32c(bytes: &[u8]) -> u32 {

@@ -545,6 +545,15 @@ pub enum HawDBError {
         marker: String,
         message: String,
     },
+    /// A derived Search projection artifact failed a block, row or range
+    /// checksum (or a structural check) while it was being read. The graph
+    /// store is untouched and nothing was changed: this is not a storage
+    /// failure and does not poison a handle. The host marks the generation
+    /// bad and falls back to the previous generation or rebuilds the
+    /// projection from the graph (`projection_recovery`).
+    SearchProjectionIntegrity {
+        detail: String,
+    },
     Execution(String),
     /// Box the diagnostic so successful Result values do not grow with its fields.
     ResourceBudgetExceeded(Box<ResourceBudgetError>),
@@ -794,6 +803,9 @@ impl Display for HawDBError {
                 "search projection ownership record {marker} in {} is unreadable ({message}); reopen with the externally owned search kinds reset to rewrite it",
                 projection.display()
             ),
+            HawDBError::SearchProjectionIntegrity { detail } => {
+                write!(f, "search projection integrity failure: {detail}")
+            }
             HawDBError::Execution(message) => write!(f, "execution error: {message}"),
             HawDBError::ResourceBudgetExceeded(error) => write!(f, "execution error: {error}"),
             HawDBError::ReadBudgetExceeded(error) => write!(f, "execution error: {error}"),
@@ -2142,6 +2154,7 @@ impl HawDBError {
             Self::SearchProjectionOwnershipMarkerCorrupt { .. } => {
                 "search_projection_ownership_marker_corrupt"
             }
+            Self::SearchProjectionIntegrity { .. } => "search_projection_integrity",
             Self::Execution(..) => "execution",
             Self::ResourceBudgetExceeded(..) => "resource_budget_exceeded",
             Self::ReadBudgetExceeded(..) => "read_budget_exceeded",
@@ -2372,6 +2385,9 @@ pub fn every_variant_sample() -> Vec<HawDBError> {
             marker: "sample".into(),
             message: "sample".into(),
         },
+        HawDBError::SearchProjectionIntegrity {
+            detail: "sample".into(),
+        },
         HawDBError::Execution("sample".into()),
         HawDBError::from(ResourceBudgetError {
             resource: ResourceBudgetKind::MemoryBytes,
@@ -2553,6 +2569,7 @@ fn variant_ordinal(error: &HawDBError) -> usize {
         HawDBError::SearchProjectionRebuildRequired { .. } => 45,
         HawDBError::StorageWritesFenced { .. } => 46,
         HawDBError::DiskCapacity(..) => 47,
+        HawDBError::SearchProjectionIntegrity { .. } => 48,
     }
 }
 

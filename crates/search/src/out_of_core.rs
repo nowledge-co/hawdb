@@ -6746,10 +6746,12 @@ fn read_out_of_core_payload_range(
     metrics.segment_bytes_read = metrics.segment_bytes_read.saturating_add(range.length);
     let actual_checksum = checksum_bytes(&payload);
     if actual_checksum != range.checksum {
-        return Err(HawDBError::Storage(format!(
-            "search segment {segment_id} {kind} payload checksum mismatch: expected {}, got {actual_checksum}",
-            range.checksum
-        )));
+        return Err(HawDBError::SearchProjectionIntegrity {
+            detail: format!(
+                "search segment {segment_id} {kind} payload checksum mismatch: expected {}, got {actual_checksum}",
+                range.checksum
+            ),
+        });
     }
     Ok(payload)
 }

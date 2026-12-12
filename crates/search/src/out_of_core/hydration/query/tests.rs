@@ -212,7 +212,10 @@ fn query_hydration_preserves_wire_grammar_budgets_and_unselected_integrity() {
             )
         },
     );
-    assert!(matches!(result, Err(HawDBError::Storage(_))));
+    assert!(matches!(
+        result,
+        Err(HawDBError::SearchProjectionIntegrity { .. })
+    ));
     assert_eq!(ledger.snapshot().used_bytes, 0);
     let blocker = account.reserve(grant.get() - 1).unwrap();
     assert!(matches!(
