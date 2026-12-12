@@ -98,6 +98,7 @@ impl SearchOutOfCoreReader {
 fn invalid(reason: &str) -> HawDBError {
     HawDBError::SearchProjectionIntegrity {
         detail: format!("search metadata {reason}"),
+        artifact: None,
     }
 }
 

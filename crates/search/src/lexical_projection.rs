@@ -2409,6 +2409,10 @@ impl LexicalProjectionReader {
         if checksum(bytes) != block.checksum {
             return Err(HawDBError::SearchProjectionIntegrity {
                 detail: format!("lexical block {} checksum mismatch", block.block_id),
+                artifact: Some(hawdb_core::SearchProjectionArtifact {
+                    kind: "lexical_block".into(),
+                    path: String::new(),
+                }),
             });
         }
         Ok(())

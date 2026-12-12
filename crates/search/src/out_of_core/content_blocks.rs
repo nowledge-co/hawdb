@@ -101,6 +101,7 @@ pub(super) fn written_content_encoding() -> ContentEncoding {
 fn invalid(reason: impl std::fmt::Display) -> HawDBError {
     HawDBError::SearchProjectionIntegrity {
         detail: format!("search content blocks {reason}"),
+        artifact: None,
     }
 }
 

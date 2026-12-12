@@ -6751,6 +6751,10 @@ fn read_out_of_core_payload_range(
                 "search segment {segment_id} {kind} payload checksum mismatch: expected {}, got {actual_checksum}",
                 range.checksum
             ),
+            artifact: Some(hawdb_core::SearchProjectionArtifact {
+                kind: format!("segment_{kind}_payload"),
+                path: String::new(),
+            }),
         });
     }
     Ok(payload)

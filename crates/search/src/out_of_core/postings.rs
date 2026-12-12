@@ -121,6 +121,7 @@ pub(super) fn indexed_field(name: &str) -> bool {
 fn invalid(segment_id: u64, reason: &str) -> HawDBError {
     HawDBError::SearchProjectionIntegrity {
         detail: format!("search segment {segment_id} metadata postings {reason}"),
+        artifact: None,
     }
 }
 
@@ -982,6 +983,7 @@ impl SearchOutOfCoreReader {
                     "search segment {} postings payload checksum mismatch: expected {}, got {checksum}",
                     segment.segment_id, range.checksum
                 ),
+                artifact: None,
             });
         }
         Ok(PostingsBytes {

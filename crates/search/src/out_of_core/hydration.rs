@@ -81,6 +81,7 @@ impl<R: Read> Read for CheckedReader<R> {
 fn invalid(reason: impl std::fmt::Display) -> HawDBError {
     HawDBError::SearchProjectionIntegrity {
         detail: format!("search hydration {reason}"),
+        artifact: None,
     }
 }
 

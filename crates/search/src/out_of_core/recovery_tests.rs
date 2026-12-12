@@ -418,3 +418,49 @@ fn lost_stage_directories_do_not_block_recovery() {
     ));
     fs::remove_dir_all(path).unwrap();
 }
+
+/// The `.prev` selector is versioned like the active one (`min_reader_version`).
+/// A previous selector that needs a newer reader is explicitly rejected with
+/// the typed `UnsupportedStorageFormat` (never read as data, never treated as
+/// damage), and nothing is rewritten: the damaged active selector and the
+/// newer `.prev` stay byte for byte as they were.
+#[test]
+fn a_previous_selector_from_a_newer_writer_is_rejected_not_read_as_data() {
+    let path = build("recovery-prev-newer", 2);
+    let previous = path.join(PREVIOUS_SELECTOR_FILE);
+    // Re-seal the envelope: the version gate trusts only a checksummed body.
+    let mut envelope: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&previous).unwrap()).unwrap();
+    let fields = envelope["body"].as_object_mut().unwrap();
+    fields.insert("format_version".into(), 99.into());
+    fields.insert("min_reader_version".into(), 99.into());
+    let body = serde_json::to_vec(&envelope["body"]).unwrap();
+    let mut newer = b"{\"body\":".to_vec();
+    newer.extend_from_slice(&body);
+    newer.extend_from_slice(b",\"checksum\":");
+    newer.extend_from_slice(crate::checksum_bytes(&body).to_string().as_bytes());
+    newer.push(b'}');
+    std::fs::write(&previous, &newer).unwrap();
+
+    // An intact active generation never consults `.prev`.
+    assert!(matches!(
+        recover_out_of_core_projection(&path, Default::default()).unwrap(),
+        ProjectionRecovery::Healthy { .. }
+    ));
+
+    // A damaged active generation needs `.prev`: it is rejected, not used.
+    let active = path.join(OUT_OF_CORE_MANIFEST_FILE);
+    let active_bytes = std::fs::read(&active).unwrap();
+    std::fs::write(&active, &active_bytes[..active_bytes.len() / 2]).unwrap();
+    let error = recover_out_of_core_projection(&path, Default::default()).unwrap_err();
+    assert!(
+        matches!(error, HawDBError::UnsupportedStorageFormat(_)),
+        "{error:?}"
+    );
+    assert_eq!(std::fs::read(&previous).unwrap(), newer);
+    assert_eq!(
+        std::fs::read(&active).unwrap(),
+        active_bytes[..active_bytes.len() / 2].to_vec()
+    );
+    fs::remove_dir_all(path).unwrap();
+}

@@ -289,6 +289,7 @@ impl<'execution> ReadAdmission<'execution> {
             {
                 return Err(HawDBError::SearchProjectionIntegrity {
                     detail: "reader range checksum mismatch".into(),
+                    artifact: None,
                 });
             }
             Ok(())

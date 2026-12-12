@@ -38,6 +38,7 @@ const MAX_RUN_BYTES: usize = 256 << 10;
 fn invalid(segment_id: u64, reason: &str) -> HawDBError {
     HawDBError::SearchProjectionIntegrity {
         detail: format!("search segment {segment_id} vector sidecar {reason}"),
+        artifact: None,
     }
 }
 

@@ -198,7 +198,7 @@ fn every_corrupt_head_byte_fails_closed_and_rows_fail_only_when_read() {
         corrupt[position] ^= 0x01;
         let error = visit(&corrupt, expected(&segment, &corrupt, 5, 3), |_| false).unwrap_err();
         assert!(
-            matches!(&error, HawDBError::SearchProjectionIntegrity { detail: message } if message.contains("vector sidecar")),
+            matches!(&error, HawDBError::SearchProjectionIntegrity { detail: message, .. } if message.contains("vector sidecar")),
             "byte {position}: {error:?}"
         );
     }

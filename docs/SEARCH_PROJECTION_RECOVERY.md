@@ -45,6 +45,30 @@ selector replace already performs. A metadata-only epoch advance reuses the
 closure and leaves the previous selector alone. Generation cleanup retains the
 previous selector's closure.
 
+The closure that is verified (and later retained by cleanup) is computed from
+the files the selector itself lists, per segment (`descriptor_file`,
+`layout_file`, `lexical_manifest_file`, `payload_file`, `metadata_payload_file`,
+`vector_payload_file`, the RaBitQ artifact when listed) and per mutation run,
+never from name patterns, so a later layout change that renames or adds listed
+files changes the closure with the selector. (The lexical artifact name is
+derived from the segment's recorded lexical generation, as every reader does.)
+
+The `.prev` selector is read with the same reader-version gate as the active
+one (`min_reader_version`, checked before the body is decoded). A `.prev` that
+needs a newer reader is explicitly rejected with `UnsupportedStorageFormat`: it
+is never read as data, never treated as damage, nothing is rewritten and no
+fallback happens. Test: `a_previous_selector_from_a_newer_writer_is_rejected_not_read_as_data`.
+
+## Runtime read failures
+
+A block, row, range or lexical-block checksum failure (or structural check)
+while a derived artifact is read is the typed `HawDBError::SearchProjectionIntegrity
+{ detail, artifact }` (code `search_projection_integrity`, `is_retryable() ==
+false`, does not poison the handle). `artifact` names the damaged artifact
+(`kind`, and `path` when known; either may be empty). The host marks the
+generation bad and falls back or rebuilds. Open-time length/checksum refusals
+are unchanged.
+
 ## Clean-shutdown marker
 
 `mark_clean_shutdown` / `take_clean_shutdown_marker` write and read-and-clear

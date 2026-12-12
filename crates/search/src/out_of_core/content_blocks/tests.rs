@@ -366,7 +366,8 @@ fn a_damaged_index_fails_every_request_in_its_segment() {
         assert_eq!(
             error,
             HawDBError::SearchProjectionIntegrity {
-                detail: "search content blocks payload checksum mismatch".into()
+                detail: "search content blocks payload checksum mismatch".into(),
+                artifact: None,
             }
         );
     }

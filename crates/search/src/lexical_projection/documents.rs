@@ -311,6 +311,7 @@ impl LexicalProjectionReader {
         if super::checksum(&bytes) != block.checksum {
             return Err(HawDBError::SearchProjectionIntegrity {
                 detail: "lexical document block checksum mismatch".into(),
+                artifact: None,
             });
         }
         Ok((bytes, memory))

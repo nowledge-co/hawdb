@@ -1,4 +1,4 @@
-# Search projection open-time recovery and stage sweep (#TBD)
+# Search projection open-time recovery and stage sweep (#2368)
 
 Owner: `out_of_core::recovery_tests`; `out_of_core::tests::stale_stage_sweep_removes_only_dead_owner_directories`
 Lane: `//crates/search:hawdb_search_tests` (existing required lane)
@@ -20,3 +20,12 @@ open succeeds, and a second recovery is a no-op. Further cases cover both
 generations bad, a reclaimed previous closure, a damaged selector with no
 previous one, the lazy (over-budget) mode, a newer-writer selector and the
 clean-shutdown marker. No new lane, profile or timeout.
+
+`a_previous_selector_from_a_newer_writer_is_rejected_not_read_as_data` writes a
+`.prev` selector with `min_reader_version` 99: an intact active generation never
+consults it; with a damaged active selector the recovery returns
+`UnsupportedStorageFormat`, rewrites nothing and does not fall back.
+`search_projection_integrity_reports_its_kind_and_is_not_retryable` (FFI) checks
+the typed runtime read failure (`code()`, not retryable, artifact in the
+message). Replay: `cargo test --locked -p hawdb-search --lib recovery_tests` and
+`cargo test --locked -p hawdb-ffi --lib search_projection_integrity`.
