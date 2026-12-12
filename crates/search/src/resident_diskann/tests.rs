@@ -1405,3 +1405,90 @@ fn spill_creation_never_removes_an_entry_it_did_not_create() {
     drop(lease);
     std::fs::remove_dir_all(root).unwrap();
 }
+
+#[test]
+fn legacy_graphless_store_is_detected_and_repaired_by_a_governed_checkpoint() {
+    let root = std::env::temp_dir().join(format!(
+        "hawdb-graphless-repair-{}",
+        hawdb_core::generate_uuidv7().unwrap()
+    ));
+    let mut index = SearchIndex::open(&root).unwrap();
+    for id in 0..40 {
+        index
+            .upsert(document(id, Some(vec![1.0, id as f32])))
+            .unwrap();
+    }
+    // The legacy state: a RaBitQ-only artifact without an explicit RaBitQ choice.
+    index.set_rabitq_projection_build_options(Default::default());
+    index.checkpoint().unwrap();
+    drop(index);
+    let mut index = SearchIndex::open(&root).unwrap();
+    index.rabitq_checkpoint = None;
+    assert!(index.vector_graph_repair_needed().unwrap());
+    // A cancelled governed repair publishes nothing and the need persists.
+    let cancellation = hawdb_core::RuntimeCancellationToken::new();
+    cancellation.cancel();
+    let cancelled = hawdb_core::RuntimeTaskContext::without_deadline(cancellation);
+    assert!(index.repair_vector_graph_with_context(&cancelled).is_err());
+    assert!(index.vector_graph_repair_needed().unwrap());
+    let task = hawdb_core::RuntimeTaskContext::default();
+    assert!(index
+        .repair_vector_graph_with_context(&task)
+        .unwrap()
+        .is_some());
+    assert!(!index.vector_graph_repair_needed().unwrap());
+    assert!(index
+        .repair_vector_graph_with_context(&task)
+        .unwrap()
+        .is_none());
+    drop(index);
+    let index = SearchIndex::open(&root).unwrap();
+    assert!(!index.vector_graph_repair_needed().unwrap());
+    // After repair the reopened index navigates a persisted graph.
+    let result = index
+        .try_search_with_options("", Some(&[1.0, 0.0]), SearchMode::Vector, options())
+        .unwrap();
+    assert!(result.retrievers[0].backend.contains("diskann"));
+    assert!(result.retrievers[0].fallback_reason_codes.is_empty());
+    drop(index);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn a_spill_left_by_a_killed_checkpoint_is_swept_and_the_graph_is_correct() {
+    let root = std::env::temp_dir().join(format!(
+        "hawdb-spill-crash-{}",
+        hawdb_core::generate_uuidv7().unwrap()
+    ));
+    let mut index = SearchIndex::open(&root).unwrap();
+    let dimension = 16_384;
+    let mut vector = vec![0.0; dimension];
+    vector[0] = 1.0;
+    for id in 0..1024 {
+        index.upsert(document(id, Some(vector.clone()))).unwrap();
+    }
+    // The state a SIGKILL during graph construction leaves: a partial spill
+    // under the name the next checkpoint would use, and one under an older
+    // generation. Neither may survive, and neither may break the next build.
+    std::fs::write(root.join("search_rabitq.1.hawdb.source"), b"partial spill").unwrap();
+    std::fs::write(root.join("search_rabitq.7.hawdb.source"), b"older partial").unwrap();
+    let bystander = root.join("search_rabitq.1.hawdb.source.keep");
+    std::fs::write(&bystander, b"not a spill").unwrap();
+    index.checkpoint().unwrap();
+    for name in [
+        "search_rabitq.1.hawdb.source",
+        "search_rabitq.7.hawdb.source",
+    ] {
+        assert!(!root.join(name).exists(), "{name} must be swept");
+    }
+    assert!(bystander.exists(), "only exact spill names are swept");
+    drop(index);
+    let index = SearchIndex::open(&root).unwrap();
+    let result = index
+        .try_search_with_options("", Some(&vector), SearchMode::Vector, options())
+        .unwrap();
+    assert!(result.retrievers[0].backend.contains("diskann"));
+    assert_eq!(result.hits.len(), 8);
+    drop(index);
+    std::fs::remove_dir_all(root).unwrap();
+}

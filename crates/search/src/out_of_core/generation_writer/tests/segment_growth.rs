@@ -451,7 +451,7 @@ const MANIFEST_BYTES_PER_SEGMENT: usize = 2_190;
 
 /// The production selector over a modelled manifest, for Mem's cadence and
 /// for a spike above it, with and without a binding DiskANN
-/// bound (#2116; the build is memory-mapped, so 556,902 vectors fit the default 128 MiB budget at d = 1024, up from 30,775 when the build copied every vector onto the heap).
+/// bound (#2116; one merge is capped at `MAX_DISKANN_MERGE_VECTORS` = 32,768 vectors of build work, while the mapped memory bound alone would admit 556,902 at the default 128 MiB budget and d = 1024).
 #[test]
 fn modelled_mem_cadence_stays_bounded_with_and_without_the_vector_bound() {
     modelled_cadence(240); // two hours of 30 s ticks
@@ -462,7 +462,11 @@ fn modelled_cadence(ticks: usize) {
     for (name, arrivals, vector_bound) in [
         ("mem", &[20usize, 30, 40, 50, 35, 25][..], usize::MAX),
         ("spike", &[50, 120, 50, 120][..], usize::MAX),
-        ("diskann-1024", &[20, 30, 40, 50, 35, 25][..], 556_902),
+        (
+            "diskann-1024",
+            &[20, 30, 40, 50, 35, 25][..],
+            super::super::compaction::MAX_DISKANN_MERGE_VECTORS,
+        ),
     ] {
         let mut segments = vec![modelled(0, 40_000, 1)];
         let (mut documents, mut peak, mut terminal_peak) = (1usize, 0usize, 0usize);
@@ -1041,9 +1045,10 @@ mod long {
     }
 }
 
-/// The compaction selector charges the memory-mapped build bound: at the
-/// default 128 MiB budget and d = 1024 exactly 556,902 vectors fit (30,775
-/// when the build copied every vector onto the heap).
+/// The memory-mapped build bound: at the default 128 MiB budget and d = 1024
+/// exactly 556,902 vectors fit (30,775 when the build copied every vector onto
+/// the heap). The selector additionally caps one merge at
+/// `MAX_DISKANN_MERGE_VECTORS` (see `compaction::work_cap_tests`).
 #[test]
 #[cfg(feature = "vector-search")]
 fn mapped_diskann_bound_at_default_budget_and_mem_dimension() {

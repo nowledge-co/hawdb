@@ -96,6 +96,28 @@ fn identity(
     })
 }
 
+/// Removes spill files that an earlier checkpoint left behind when its process
+/// died mid-build. The caller holds the exclusive publication lease, so no
+/// other checkpoint can own a `.source` spill in this directory.
+pub(crate) fn sweep_stale_spills(root: &Path) -> Result<usize> {
+    let mut removed = 0;
+    for entry in std::fs::read_dir(root)? {
+        let entry = entry?;
+        let is_spill = entry.file_name().to_str().is_some_and(|name| {
+            name.strip_prefix("search_rabitq.")
+                .and_then(|rest| rest.strip_suffix(".hawdb.source"))
+                .is_some_and(|generation| {
+                    !generation.is_empty() && generation.bytes().all(|byte| byte.is_ascii_digit())
+                })
+        });
+        if is_spill && entry.file_type()?.is_file() {
+            std::fs::remove_file(entry.path())?;
+            removed += 1;
+        }
+    }
+    Ok(removed)
+}
+
 /// Creates the private spill file `name` and runs `body` with it. Cleanup
 /// ownership starts only once the exclusive create succeeded: a pre-existing
 /// entry of the same name fails the create and is never removed. After a
