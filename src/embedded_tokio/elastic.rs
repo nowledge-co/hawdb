@@ -176,10 +176,10 @@ async fn run_prepared<G: Send + 'static>(
     input.request.as_request().cypher.hash(&mut hasher);
     let key = TaskKey::new(hasher.finish());
     let request = admission
-        .runtime_work_request_for_snapshot(0, engine.runtime.governor_snapshot())
-        .with_cpu_slots(1)
-        .with_memory_bytes(0)
-        .with_result_bytes(0);
+        .elastic_read_request()
+        .ok_or(ElasticTokioQueryError::Query(
+            ElasticQueryError::UnsupportedStatement,
+        ))?;
     let policy = requirements
         .policy(options.initial_bytes, options.hard_bytes)?
         .with_priority(request.priority);
@@ -215,14 +215,18 @@ async fn run_prepared<G: Send + 'static>(
     let request_owner = owner.clone();
     let bind_owner = owner.clone();
     let embedded = engine.embedded.clone();
-    let max_rows = embedded
-        .sql_planning()
-        .map_err(|error| ElasticTokioQueryError::Query(ElasticQueryError::Query(error)))?
-        .config
-        .read_result_row_limit();
-    let max_payload_bytes = engine
-        .admitted_result_budget_bytes()
-        .map_err(|error| ElasticTokioQueryError::Query(ElasticQueryError::Query(error)))?;
+    let (max_rows, max_payload_bytes) = {
+        let metadata = embedded
+            .sql_planning()
+            .map_err(|error| ElasticTokioQueryError::Query(ElasticQueryError::Query(error)))?;
+        (
+            metadata.config.read_result_row_limit(),
+            crate::api::runtime_result_memory_budget(
+                &metadata.config,
+                engine.runtime.governor().result_budget_bytes(),
+            ),
+        )
+    };
     let completion = observation.dispatch(&context);
     let activity = completion.activity();
     engine

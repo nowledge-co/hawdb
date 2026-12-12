@@ -78,6 +78,9 @@ Governed tests cover exact-once process/governor charging, external-owner
 contention, stale samples, partially observed RSS refund custody,
 floor/exact-growth fallback, pressure reclaim,
 foreign/static permit refusal and memory ownership after CPU admission ends.
+CPU/I/O binding checks retain the tighter parent thread limit, cancellation,
+wave admission and zero-slot refusal without creating a fixed memory target.
+Replay: `cargo test --locked -p hawdb-qos --lib -- elastic_execution_keeps lazy_permit --test-threads=1`.
 Bounded bypass tests exhaust the four-bypass allowance and protect the oldest
 pending floor. Refused governor admissions return tentative bypass allowance.
 A lock-isolation test holds the pool mutex across local draws/releases, so adding
@@ -241,6 +244,11 @@ fixture explicitly allows 128 runs; existing run-quota assertions are unchanged.
 Cartesian replay compares all 192 pairs and a three-row early LIMIT with fixed
 and elastic execution, requires actual spill runs and checks complete cleanup.
 Exhaustive operator fault/pressure coverage remains a separate gate.
+
+Executor runtime admission covers the elastic single-slot request across both
+priorities and all scheduling classes, including I/O wave scope, no duplicate
+byte charge and mutation refusal.
+Replay: `cargo test --locked -p hawdb-executor --lib runtime_admission:: -- --test-threads=1`.
 
 Weighted planning admission uses the runtime Tokio elastic memory tests
 (`cargo test --locked -p hawdb-runtime-tokio --lib elastic_memory:: -- --test-threads=1`).

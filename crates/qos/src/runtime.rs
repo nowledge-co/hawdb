@@ -1774,6 +1774,20 @@ impl RuntimePermit {
             Arc::clone(self.memory_target.get_or_init(|| {
                 Arc::new(memory_target::GovernorMemoryTarget::new(&self.governor))
             }));
+        let context = self
+            .bind_cpu_and_io(context)
+            .with_memory_reservation(execution_reservation)
+            .with_memory_target(memory_target);
+        match &self.memory_controller {
+            Some(controller) => context.with_memory_controller(Arc::new(
+                working_memory::GovernorMemoryBinding(controller.clone()),
+            )),
+            None => context,
+        }
+    }
+
+    /// An elastic owner supplies its own memory target and reservation.
+    pub(crate) fn bind_cpu_and_io(&self, context: RuntimeTaskContext) -> RuntimeTaskContext {
         let io_wave_controller = if self.request.io_slots == 0 {
             zero_slot_io_wave_controller()
         } else {
@@ -1795,20 +1809,12 @@ impl RuntimePermit {
                 })
             }))
         };
-        let context = context
+        context
             .with_admitted_parallelism(
                 NonZeroUsize::new(self.request.cpu_slots).unwrap_or(NonZeroUsize::MIN),
             )
             .with_executor_thread_limit(self.executor_thread_limit)
-            .with_memory_reservation(execution_reservation)
-            .with_memory_target(memory_target)
-            .with_io_wave_controller(io_wave_controller);
-        match &self.memory_controller {
-            Some(controller) => context.with_memory_controller(Arc::new(
-                working_memory::GovernorMemoryBinding(controller.clone()),
-            )),
-            None => context,
-        }
+            .with_io_wave_controller(io_wave_controller)
     }
 
     pub fn release(mut self) {
@@ -3591,6 +3597,16 @@ mod tests {
             .unwrap();
         assert!(permit.memory_target.get().is_none());
         assert!(permit.io_wave_controller.get().is_none());
+
+        let cpu_io = permit.bind_cpu_and_io(RuntimeTaskContext::default());
+        assert!(permit.memory_target.get().is_none());
+        assert!(cpu_io.memory_reservation().is_none());
+        assert!(cpu_io.memory_controller().is_none());
+        assert!(cpu_io
+            .io_wave_controller()
+            .unwrap()
+            .try_acquire(NonZeroUsize::MIN, &cpu_io)
+            .is_err());
 
         let context = permit.bind_task_context(RuntimeTaskContext::default());
         assert!(permit.memory_target.get().is_some());

@@ -79,6 +79,39 @@ fn governed_grants_charge_once_and_outlive_execution() {
 }
 
 #[test]
+fn elastic_execution_keeps_parent_limits_and_permit_io_without_static_memory() {
+    let (pool, governor, _) = setup();
+    let owner = pool
+        .request(ElasticMemoryPolicy::new(n(10), n(20), n(100)).unwrap())
+        .unwrap()
+        .try_admit()
+        .unwrap()
+        .unwrap();
+    let execution = governor
+        .try_admit(
+            RuntimeWorkRequest::foreground_query(0, 0)
+                .with_cpu_slots(2)
+                .with_io_wave_slots(1),
+        )
+        .unwrap();
+    let context = RuntimeTaskContext::default().with_executor_thread_limit(NonZeroUsize::MIN);
+    let task = owner
+        .bind_execution_context(&execution, context.clone())
+        .unwrap();
+    assert_eq!(task.admitted_parallelism().get(), 2);
+    assert_eq!(task.executor_thread_limit(), Some(NonZeroUsize::MIN));
+    assert!(task.memory_reservation().is_none());
+    let io = task.io_wave_controller().unwrap();
+    let wave = io.try_acquire(NonZeroUsize::MIN, &task).unwrap();
+    assert_eq!(governor.snapshot().active_foreground_io_slots, 1);
+    drop(wave);
+    assert_eq!(governor.snapshot().active_foreground_io_slots, 0);
+    assert_eq!(governor.snapshot().admitted_memory_bytes, 20);
+    context.cancellation().cancel();
+    assert!(task.checkpoint().is_err());
+}
+
+#[test]
 fn stale_process_sample_and_external_owners_refuse_without_leaking_grants() {
     let (pool, governor, process) = setup();
     let policy = ElasticMemoryPolicy::new(n(10), n(10), n(100)).unwrap();

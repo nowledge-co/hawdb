@@ -1036,16 +1036,7 @@ impl ElasticQueryMemory {
         {
             return Err(ElasticMemoryError::InvalidPolicy);
         }
-        let mut task = self.bind_task_context(context)?;
-        let execution = permit.bind_task_context(RuntimeTaskContext::default());
-        task = task.with_admitted_parallelism(execution.admitted_parallelism());
-        if let Some(limit) = execution.executor_thread_limit() {
-            task = task.with_executor_thread_limit(limit);
-        }
-        if let Some(io) = execution.io_wave_controller() {
-            task = task.with_io_wave_controller(io.clone());
-        }
-        Ok(task)
+        Ok(permit.bind_cpu_and_io(self.bind_task_context(context)?))
     }
 
     pub fn reserve(&self, bytes: u64) -> Result<ElasticMemoryLease, ElasticMemoryError> {
