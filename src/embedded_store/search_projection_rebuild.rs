@@ -45,6 +45,16 @@ pub struct SearchProjectionRebuildOptions {
     pub sorting: SearchUnorderedMutationLimits,
     /// Logical work per sort step between cancellation checks.
     pub sort_step: SearchMutationSortStepLimits,
+    /// Query-result memory the host's own read queries may use inside
+    /// `hydrate_graph_rows` and `visit_host_rows` (for example paging
+    /// relational rows into documents); default 16 MiB. The value actually
+    /// reserved is `min(host_query_result_bytes, maintenance.working_memory_bytes)`:
+    /// a larger value is silently capped at the rebuild's working memory, which
+    /// the reservation never exceeds. A source that runs no queries is
+    /// unaffected. Before this field the rebuild reserved zero result bytes, so
+    /// any host query failed with `runtime-admitted query result reservation
+    /// must be non-zero`.
+    pub host_query_result_bytes: NonZeroU64,
 }
 
 impl Default for SearchProjectionRebuildOptions {
@@ -63,6 +73,7 @@ impl Default for SearchProjectionRebuildOptions {
                 max_sort_work: NonZeroUsize::new(usize::MAX >> 1).unwrap(),
             },
             sort_step: SearchMutationSortStepLimits::default(),
+            host_query_result_bytes: NonZeroU64::new(16 * 1024 * 1024).unwrap(),
         }
     }
 }
@@ -241,9 +252,12 @@ impl EmbeddedStoreHandle {
                     .with_blocking(true),
             )?
         };
-        let task = permit
-            .bind_task_context(task)
-            .with_memory_reservation(hawdb_core::RuntimeMemoryReservation::new(working, 0));
+        let task = permit.bind_task_context(task).with_memory_reservation(
+            hawdb_core::RuntimeMemoryReservation::new(
+                working,
+                options.host_query_result_bytes.get().min(working),
+            ),
+        );
         let owned = Arc::clone(&self.read_store()?.externally_owned_search_kinds);
         let carry_over_available =
             !owned.is_empty() && self.carry_over_unavailable(&owned).is_none();
