@@ -14,12 +14,17 @@ use std::time::{Duration, Instant};
 pub struct ElasticPlanningGate {
     permits: std::sync::Arc<tokio::sync::Semaphore>,
     limit: u32,
+    per_task: u64,
 }
 
 impl ElasticPlanningGate {
     const UNIT: u64 = 4096;
 
-    pub fn new(capacity: u64) -> Self {
+    pub fn for_governor(limits: &hawdb_qos::RuntimeGovernorLimits) -> Self {
+        Self::new(limits.memory_capacity_bytes, limits.foreground_task_limit)
+    }
+
+    fn new(capacity: u64, tasks: std::num::NonZeroUsize) -> Self {
         // Leave about one third for execution. A single large plan must
         // still be able to reach the governor for an exact admission check.
         let limit = (capacity.saturating_sub(capacity / 3) / Self::UNIT).clamp(
@@ -29,7 +34,14 @@ impl ElasticPlanningGate {
         Self {
             permits: std::sync::Arc::new(tokio::sync::Semaphore::new(limit as usize)),
             limit,
+            per_task: u64::from(limit) / tasks.get() as u64 * Self::UNIT,
         }
+    }
+
+    /// If an entire foreground wave of requests this size fits the
+    /// planning share, rely on ordinary governor admission alone.
+    pub fn needs_queue(&self, bytes: u64) -> bool {
+        bytes > self.per_task
     }
 
     pub async fn acquire(
@@ -134,13 +146,23 @@ mod tests {
     use std::task::Poll;
 
     #[test]
+    fn planning_queue_only_applies_above_the_foreground_share() {
+        let tasks = NonZeroUsize::new(4).unwrap();
+        let gate = ElasticPlanningGate::new(6 << 20, tasks);
+        assert!(!gate.needs_queue(1 << 20));
+        assert!(gate.needs_queue((1 << 20) + 1));
+        assert!(gate.needs_queue(u64::MAX));
+        assert!(!ElasticPlanningGate::new(1 << 30, tasks).needs_queue((1 << 20) + 1));
+    }
+
+    #[test]
     fn planning_weights_bound_retention_and_cancel_without_losing_units() {
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_time()
             .build()
             .unwrap();
         runtime.block_on(async {
-            let gate = ElasticPlanningGate::new(4 << 20);
+            let gate = ElasticPlanningGate::new(4 << 20, NonZeroUsize::new(4).unwrap());
             let task = RuntimeTaskContext::default();
             let wait = Duration::from_secs(1);
             let bytes = (1 << 20) + 1;

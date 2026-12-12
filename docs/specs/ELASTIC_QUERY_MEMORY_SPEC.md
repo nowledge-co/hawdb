@@ -71,24 +71,30 @@ advancing the queue wake the selected async waiter after coordinator locks
 and governor refunds have settled. A bounded timer covers capacity changes
 reported only by the governor.
 
-Before parsing, elastic Tokio reads share a weighted FIFO semaphore across
-clones of the same embedded engine. Concurrent retained plans can otherwise
-absorb the execution budget even when each individual statement fits.
-The scheduling share is approximately two thirds of the initial governor
-capacity in 4 KiB units. The current pre-parse estimate is 1 MiB plus source
-length, rounded up for scheduling only. One oversized plan may run alone
-subject to normal governor admission. This heuristic reserves no memory and
-does not guarantee execution headroom. It does not change the query hard cap,
-the pool ceiling or the dynamic governor checks. Non-elastic tasks and retained
-results can also use capacity.
+Before parsing, elastic Tokio reads under planning pressure share a weighted
+FIFO semaphore across clones of the same embedded engine. Concurrent retained
+plans can otherwise absorb the execution budget even when each individual
+statement fits. The scheduling share is approximately two thirds of the
+initial governor capacity in 4 KiB units. The current pre-parse estimate is 1
+MiB plus source length, rounded up for scheduling only. Skip the semaphore
+when this estimate times the configured foreground task count fits the share.
+This avoids shared queue traffic for small statements on uncongested
+configurations. Concurrent mixes of queued and bypassed statements still
+compete at the governor. An oversized queued plan may take all slots subject
+to governor admission. This heuristic reserves no memory and does not
+guarantee execution headroom. It does not change the query hard cap, the pool
+ceiling or the dynamic governor checks. Non-elastic tasks and retained results
+can also use capacity.
 
 Waiting for a planning slot is part of the preparing phase and consumes the
-memory admission timeout. No CPU slot, memory grant or pool queue entry is held
-during that wait. The slot follows the original plan through preparation and
-execution. Discarding a plan before waiting on a grant or CPU returns its slot.
-Rebuilds continue to charge the query directly. This trades planning concurrency
-for execution progress under pressure. A queued rebuild can still exceed a
-small query cap even when the original preparation could fit.
+memory admission timeout. No CPU slot, memory grant or pool queue entry is
+held during that wait. A queued plan keeps its slot through preparation and
+execution. The blocking worker boxes the plan under its original planning
+charge, so the admission future and scheduler move only the pointer and
+ownership guards. Discarding a plan before waiting on a grant or CPU returns
+its slot. Rebuilds continue to charge the query directly. This trades planning
+concurrency for execution progress under pressure. A queued rebuild can still
+exceed a small query cap even when the original preparation could fit.
 
 After admission and compatibility checks, eligible Tokio batch plans borrow
 the immutable published snapshot with request-local limits, controllers and

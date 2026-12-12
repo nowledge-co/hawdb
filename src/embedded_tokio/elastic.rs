@@ -103,25 +103,52 @@ async fn query_elastic_tokio_inner(
         return Err(ElasticMemoryError::InvalidPolicy.into());
     }
     let input = Arc::new(RuntimeQueryInput::new(query));
-    let (guard, remaining) = engine
-        .elastic_planning
-        .acquire(
-            input
-                .planning_request(RuntimeWorkPriority::Foreground)
-                .memory_bytes,
-            &context,
-            options.admission_timeout,
-        )
-        .await?;
-    let (prepared, guard) = engine
-        .prepare_query_guarded(
+    let bytes = input
+        .planning_request(RuntimeWorkPriority::Foreground)
+        .memory_bytes;
+    if engine.elastic_planning.needs_queue(bytes) {
+        let (guard, remaining) = engine
+            .elastic_planning
+            .acquire(bytes, &context, options.admission_timeout)
+            .await?;
+        return Box::pin(run_prepared(
+            engine,
+            input,
+            pool,
+            observation,
+            context,
+            ElasticQueryOptions {
+                admission_timeout: remaining,
+                ..options
+            },
+            guard,
+        ))
+        .await;
+    }
+    run_prepared(engine, input, pool, observation, context, options, ()).await
+}
+
+async fn run_prepared<G: Send + 'static>(
+    engine: &HawDBTokioEmbedded,
+    input: Arc<RuntimeQueryInput>,
+    pool: &ElasticMemoryPool,
+    observation: &mut ObservationGuard,
+    context: RuntimeTaskContext,
+    options: ElasticQueryOptions,
+    guard: G,
+) -> Result<ElasticQueryOutput, ElasticTokioQueryError> {
+    // Keep the plan at a stable address across the blocking worker,
+    // admission future and scheduler queue.
+    let ((mut prepared, guard), memory) = engine
+        .prepare_query_mapped(
             input.clone(),
             RuntimeWorkPriority::Foreground,
             context.clone(),
-            guard,
+            move |plan| (Box::new(plan), guard),
         )
         .await
         .map_err(ElasticTokioQueryError::Preparation)?;
+    prepared.attach_planning_memory(memory);
     if !prepared.uses_read_snapshot() || prepared.uses_external_seed() {
         return Err(ElasticTokioQueryError::Query(
             ElasticQueryError::UnsupportedStatement,
@@ -175,8 +202,12 @@ async fn query_elastic_tokio_inner(
             drop(prepared.take());
             let prepaid = pending
                 .set_pending_workspace(std::num::NonZeroU64::new(planning_bytes).unwrap())?;
-            let owner =
-                hawdb_runtime_tokio::admit_elastic_memory(pending, &context, remaining).await?;
+            let owner = hawdb_runtime_tokio::admit_elastic_memory(
+                pending,
+                &context,
+                options.admission_timeout,
+            )
+            .await?;
             (owner, prepaid)
         }
     };
@@ -203,7 +234,7 @@ async fn query_elastic_tokio_inner(
                     request_owner.snapshot().granted_bytes.saturating_add(
                         prepared
                             .and_then(Option::as_ref)
-                            .map_or(0, |(p, _)| p.planning_memory_bytes()),
+                            .map_or(0, |(plan, _)| plan.planning_memory_bytes()),
                     ),
                 )
             },
@@ -244,7 +275,7 @@ async fn query_elastic_tokio_inner(
                         Some(prepared_fast),
                     )
                     .map_err(ElasticQueryError::Query)?;
-                    (prepared, None)
+                    (*prepared, None)
                 } else {
                     let phase = (!prepaid_rebuild)
                         .then(|| {

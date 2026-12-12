@@ -244,10 +244,11 @@ Exhaustive operator fault/pressure coverage remains a separate gate.
 
 Weighted planning admission uses the runtime Tokio elastic memory tests
 (`cargo test --locked -p hawdb-runtime-tokio --lib elastic_memory:: -- --test-threads=1`).
-They check whole-plan rounding, oversized exclusive admission, cancellation,
-timeout and capacity return. The embedded tests below hold the shared gate across
-engine clones and check that waiting and abandonment consume no CPU, governor
-bytes or pool owner. After release the query must return the exact ordered rows.
+They check the per-task scheduling threshold, whole-plan rounding, oversized
+exclusive admission, cancellation, timeout and capacity return. The embedded
+tests below hold the shared gate across engine clones and check that waiting
+and abandonment consume no CPU, governor bytes or pool owner. After release
+the query must return the exact ordered rows.
 
 Automatic Tokio prepared-read integration is owned by
 `embedded_tokio::concurrency_tests::elastic_prepared_*` in the existing

@@ -289,7 +289,13 @@ fn elastic_prepared_queue_waits_before_taking_cpu_or_governor_memory() {
     };
     use std::future::Future;
     use std::task::Poll;
-    let fixture = Fixture::new();
+    let mut fixture = Fixture::new();
+    // Keep fixture initialization independent of the scheduling threshold.
+    let mut limits = fixture.engine.runtime_snapshot().limits;
+    limits.memory_capacity_bytes = 4 << 20;
+    limits.foreground_task_limit = NonZeroUsize::new(4).unwrap();
+    fixture.engine.elastic_planning =
+        hawdb_runtime_tokio::ElasticPlanningGate::for_governor(&limits);
     let engine = &fixture.engine;
     let n = |bytes| std::num::NonZeroU64::new(bytes).unwrap();
     let pool = ElasticMemoryPool::new_governed(

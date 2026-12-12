@@ -238,8 +238,13 @@ impl PreparedRuntimeQuery {
     }
 
     pub(crate) fn with_planning_memory(mut self, memory: hawdb_qos::RuntimeRetainedMemory) -> Self {
-        self.planning_memory = Some(memory);
+        self.attach_planning_memory(memory);
         self
+    }
+
+    pub(crate) fn attach_planning_memory(&mut self, memory: hawdb_qos::RuntimeRetainedMemory) {
+        debug_assert!(self.planning_memory.is_none());
+        self.planning_memory = Some(memory);
     }
 
     pub(crate) fn planning_memory_bytes(&self) -> u64 {
