@@ -119,6 +119,16 @@ impl<S: std::ops::Deref<Target = GraphStore>> GraphExecutionRead for GraphStoreE
         GraphStore::is_out_of_core(&self.0)
     }
 
+    fn supports_ordered_node_range(&self, label_id: LabelId, property: &str) -> bool {
+        hawdb_storage::graph_engine::GraphReadEngine::supports_ordered_node_range(
+            &*self.0, label_id, property,
+        )
+    }
+
+    fn supports_projected_node_scans(&self) -> bool {
+        true
+    }
+
     fn ensure_graph_data_available(&self) -> Result<()> {
         GraphStore::ensure_graph_data_available(&self.0)
     }

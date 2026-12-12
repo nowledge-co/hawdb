@@ -1102,7 +1102,10 @@ fn distinct_spills_and_deduplicates_across_memory_bounded_runs() {
         }),
     };
     let memory = ExecutionMemoryConfig {
-        blocking_operator_bytes: NonZeroUsize::new(4 * 1024).unwrap(),
+        // Dead graph-slot pruning in ProjectExec and compact DistinctEntry
+        // shrink each distinct entry to ~600 bytes; keep the budget tight
+        // enough to force multi-run spilling across the 5 distinct values.
+        blocking_operator_bytes: NonZeroUsize::new(2 * 1024).unwrap(),
         ..spill_test_config("distinct-admission")
     };
     let mut external = NoExternalReadOperator;

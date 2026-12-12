@@ -360,6 +360,72 @@ impl<S: crate::executor::ExecutionStore> DatabaseReadTransaction<S> {
         )
     }
 
+    /// Streams owned rows incrementally as batches are produced while still
+    /// enforcing `max_rows` and `max_payload_bytes` limits on every emitted row.
+    ///
+    /// Unlike [`Self::query_with_params_streaming`], this method opts into
+    /// incremental delivery (`StreamDelivery::Incremental`) and bypasses
+    /// full-result buffering before invoking `consumer`. Callers must tolerate
+    /// a late execution error or budget violation surfacing after earlier rows
+    /// have already been delivered to `consumer`.
+    pub fn query_with_params_streaming_incremental(
+        &mut self,
+        cypher_text: &str,
+        parameters: &BTreeMap<String, Value>,
+        options: QueryStreamOptions,
+        mut consumer: impl FnMut(Row) -> Result<()>,
+    ) -> Result<QueryStreamReport> {
+        self.store.ensure_usable()?;
+        let task_context = self.task_context.clone();
+        self.query_with_params_streaming_prepared_external_internal(
+            cypher_text,
+            query_runtime::parse_runtime_execution(cypher_text)?,
+            parameters,
+            options,
+            ReadStreamingExecutionContext {
+                task_context: task_context.as_ref(),
+                external: None,
+                delivery: executor::StreamDelivery::Incremental,
+                scoring: None,
+                access_control: None,
+            },
+            executor::QueryStreamConsumer::Owned(&mut consumer),
+        )
+    }
+
+    /// Streams borrowed row views incrementally as batches are produced while
+    /// still enforcing `max_rows` and `max_payload_bytes` limits on every row.
+    ///
+    /// Unlike [`Self::query_with_params_streaming_ref`], this method opts into
+    /// incremental delivery (`StreamDelivery::Incremental`) and bypasses
+    /// full-result buffering before invoking `consumer`. Callers must tolerate
+    /// a late execution error or budget violation surfacing after earlier rows
+    /// have already been delivered to `consumer`.
+    pub fn query_with_params_streaming_ref_incremental(
+        &mut self,
+        cypher_text: &str,
+        parameters: &BTreeMap<String, Value>,
+        options: QueryStreamOptions,
+        mut consumer: impl for<'row> FnMut(RowRef<'row>) -> Result<()>,
+    ) -> Result<QueryStreamReport> {
+        self.store.ensure_usable()?;
+        let task_context = self.task_context.clone();
+        self.query_with_params_streaming_prepared_external_internal(
+            cypher_text,
+            query_runtime::parse_runtime_execution(cypher_text)?,
+            parameters,
+            options,
+            ReadStreamingExecutionContext {
+                task_context: task_context.as_ref(),
+                external: None,
+                delivery: executor::StreamDelivery::Incremental,
+                scoring: None,
+                access_control: None,
+            },
+            executor::QueryStreamConsumer::Borrowed(&mut consumer),
+        )
+    }
+
     #[cfg_attr(not(feature = "tokio-runtime"), allow(dead_code))]
     pub(crate) fn query_prepared_with_params_streaming_context(
         &mut self,

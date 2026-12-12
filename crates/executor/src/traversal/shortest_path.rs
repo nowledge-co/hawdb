@@ -105,24 +105,26 @@ impl SearchDag {
         Ok(())
     }
 
-    fn materialize(
+    fn visit_paths(
         &mut self,
         search: &ShortestPathSearch<'_>,
         depth: usize,
         limit: usize,
         tracker: &mut OperatorMemoryTracker,
         mut checkpoint: impl FnMut() -> Result<()>,
-    ) -> Result<Vec<Vec<NodeId>>> {
+        on_path: &mut dyn FnMut(&[NodeId], &mut OperatorMemoryTracker) -> Result<ScanControl>,
+    ) -> Result<(usize, ScanControl)> {
         self.mark_target(search.target, depth, &mut checkpoint)?;
-        let mut paths = Vec::new();
-        if !self.nodes[0].reaches_target {
-            return Ok(paths);
+        if !self.nodes[0].reaches_target || limit == 0 {
+            return Ok((0, ScanControl::Continue));
         }
         let length = depth.saturating_add(1);
         let scratch_bytes = length.saturating_mul(size_of::<NodeId>() + size_of::<Range<usize>>());
         charge(tracker, scratch_bytes)?;
         let mut path = Vec::with_capacity(length);
         let mut frames = Vec::with_capacity(length);
+        let mut emitted = 0usize;
+        let mut control = ScanControl::Continue;
         path.push(search.source);
         frames.push(self.nodes[0].successors.clone());
         while let Some(frame) = frames.last_mut() {
@@ -138,11 +140,14 @@ impl SearchDag {
             }
             path.push(next.id);
             if next.id == search.target {
-                grow_vec(&mut paths, tracker)?;
-                charge(tracker, path.len().saturating_mul(size_of::<NodeId>()))?;
-                paths.push(path.clone());
+                let step_control = on_path(&path, tracker)?;
                 path.pop();
-                if paths.len() == limit {
+                emitted = emitted.saturating_add(1);
+                if step_control == ScanControl::Stop {
+                    control = ScanControl::Stop;
+                    break;
+                }
+                if emitted == limit {
                     break;
                 }
             } else {
@@ -152,8 +157,180 @@ impl SearchDag {
         drop(frames);
         drop(path);
         tracker.release(scratch_bytes);
+        Ok((emitted, control))
+    }
+
+    fn materialize(
+        &mut self,
+        search: &ShortestPathSearch<'_>,
+        depth: usize,
+        limit: usize,
+        tracker: &mut OperatorMemoryTracker,
+        checkpoint: impl FnMut() -> Result<()>,
+    ) -> Result<Vec<Vec<NodeId>>> {
+        let mut paths = Vec::new();
+        self.visit_paths(
+            search,
+            depth,
+            limit,
+            tracker,
+            checkpoint,
+            &mut |path, tracker| {
+                grow_vec(&mut paths, tracker)?;
+                charge(tracker, path.len().saturating_mul(size_of::<NodeId>()))?;
+                paths.push(path.to_vec());
+                Ok(ScanControl::Continue)
+            },
+        )?;
         Ok(paths)
     }
+}
+
+pub(super) struct ShortestPathVisitSummary {
+    pub(super) tracker: OperatorMemoryTracker,
+    pub(super) visited_paths: usize,
+    pub(super) control: ScanControl,
+}
+
+pub(super) fn visit_shortest_paths(
+    store: &dyn GraphExecutionRead,
+    search: ShortestPathSearch<'_>,
+    memory_budget: NonZeroUsize,
+    result_limit: usize,
+    memory_account: QueryMemoryAccount,
+    task_context: Option<&RuntimeTaskContext>,
+    on_path: &mut dyn FnMut(&[NodeId]) -> Result<ScanControl>,
+) -> Result<ShortestPathVisitSummary> {
+    runtime_checkpoint(task_context)?;
+    let mut tracker = OperatorMemoryTracker::with_account(memory_budget, memory_account.clone());
+    let source_account = memory_account
+        .sibling(
+            QueryMemoryClass::ExternalRead,
+            "ShortestPathExec adjacency",
+            memory_account.query_budget_bytes(),
+        )
+        .with_retained_state(memory_account.clone());
+    let mut visited_paths = 0usize;
+    let mut control = ScanControl::Continue;
+    let max_hops = search
+        .max_hops
+        .min(store.node_count_for_label(None).saturating_sub(1));
+    if result_limit == 0
+        || search.source == search.target
+        || max_hops < search.min_hops
+        || max_hops == 0
+    {
+        return Ok(ShortestPathVisitSummary {
+            tracker,
+            visited_paths,
+            control,
+        });
+    }
+    let visibility_props = search
+        .path_node_visibility_filter
+        .map(property_filter_required_properties);
+    let lower_bounded = search.min_hops > 1;
+    let mut dag = SearchDag::default();
+    dag.node(search.source, 0, lower_bounded, &mut tracker)?;
+    let mut level = 0..1;
+    for depth in 0..max_hops {
+        runtime_checkpoint(task_context)?;
+        let next_depth = depth + 1;
+        let mut found_target = false;
+        for current in level.clone() {
+            runtime_checkpoint(task_context)?;
+            if dag.nodes[current].id == search.target {
+                continue;
+            }
+            visited_paths = visited_paths.saturating_add(1);
+            let edge_start = dag.edges.len();
+            let memory = AdjacencyReadMemory {
+                budget_bytes: source_account.budget_bytes().get(),
+                account: Some(&source_account),
+            };
+            visit_one_hop_adjacency_entries(
+                store,
+                dag.nodes[current].id,
+                search.rel_type_id,
+                search.direction,
+                memory,
+                task_context,
+                &mut |_rel_id, next_id| {
+                    runtime_checkpoint(task_context)?;
+                    if next_id == search.source {
+                        return Ok(ScanControl::Continue);
+                    }
+                    let is_target = next_id == search.target;
+                    if (is_target && next_depth < search.min_hops)
+                        || (!is_target
+                            && (next_depth == max_hops || (found_target && !lower_bounded)))
+                    {
+                        return Ok(ScanControl::Continue);
+                    }
+                    if let (Some(filter), Some(props)) = (
+                        search.path_node_visibility_filter,
+                        visibility_props.as_ref(),
+                    ) {
+                        let Some((node, _alloc)) = projected_node_with_allocation(
+                            store,
+                            next_id,
+                            None,
+                            props,
+                            &mut |bytes| memory.admit_node(bytes, 0, task_context),
+                            task_context,
+                        )?
+                        else {
+                            return Ok(ScanControl::Continue);
+                        };
+                        if !node_matches_property_filter(&node, filter) {
+                            return Ok(ScanControl::Continue);
+                        }
+                    }
+                    let next = dag.node(next_id, next_depth, lower_bounded, &mut tracker)?;
+                    if dag.nodes[next].depth == next_depth {
+                        grow_vec(&mut dag.edges, &mut tracker)?;
+                        dag.edges.push(next);
+                        found_target |= is_target;
+                    }
+                    Ok(ScanControl::Continue)
+                },
+            )?;
+            dag.nodes[current].successors = edge_start..dag.edges.len();
+        }
+        if found_target {
+            let (emitted, visit_control) = dag.visit_paths(
+                &search,
+                next_depth,
+                result_limit,
+                &mut tracker,
+                || {
+                    if let Some(task) = task_context {
+                        task.charge_work(1)?;
+                    }
+                    runtime_checkpoint(task_context)
+                },
+                &mut |path, _| on_path(path),
+            )?;
+            control = visit_control;
+            if emitted > 0 || control == ScanControl::Stop {
+                break;
+            }
+        }
+        level = level.end..dag.nodes.len();
+        if level.is_empty() {
+            break;
+        }
+    }
+    runtime_checkpoint(task_context)?;
+    let dag_bytes = dag.memory_bytes();
+    drop(dag);
+    tracker.release(dag_bytes);
+    debug_assert_eq!(tracker.used_bytes, 0);
+    Ok(ShortestPathVisitSummary {
+        tracker,
+        visited_paths,
+        control,
+    })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -177,8 +354,6 @@ pub(super) fn search_shortest_paths(
         .with_retained_state(memory_account.clone());
     let mut paths = Vec::new();
     let mut visited_paths = 0usize;
-    // A positive node-simple path cannot return to its source or use more than
-    // N - 1 edges. The cap also bounds layered search in cyclic components.
     let max_hops = search
         .max_hops
         .min(store.node_count_for_label(None).saturating_sub(1));
@@ -193,10 +368,14 @@ pub(super) fn search_shortest_paths(
             visited_paths,
         });
     }
+    let visibility_props = search
+        .path_node_visibility_filter
+        .map(property_filter_required_properties);
     let lower_bounded = search.min_hops > 1;
     let mut dag = SearchDag::default();
     dag.node(search.source, 0, lower_bounded, &mut tracker)?;
     let mut level = 0..1;
+    let _ = observer;
     for depth in 0..max_hops {
         runtime_checkpoint(task_context)?;
         let next_depth = depth + 1;
@@ -208,39 +387,49 @@ pub(super) fn search_shortest_paths(
             }
             visited_paths = visited_paths.saturating_add(1);
             let edge_start = dag.edges.len();
-            visit_one_hop_relationships_with_context(
+            let memory = AdjacencyReadMemory {
+                budget_bytes: source_account.budget_bytes().get(),
+                account: Some(&source_account),
+            };
+            visit_one_hop_adjacency_entries(
                 store,
-                OneHopRelationshipSpec {
-                    source: dag.nodes[current].id,
-                    rel_type_id: search.rel_type_id,
-                    target_label_ids: None,
-                    rel_properties: &BTreeMap::new(),
-                    relationship_scan_filter: None,
-                    direction: search.direction,
-                },
-                AdjacencyReadMemory {
-                    budget_bytes: source_account.budget_bytes().get(),
-                    account: Some(&source_account),
-                },
-                observer,
+                dag.nodes[current].id,
+                search.rel_type_id,
+                search.direction,
+                memory,
                 task_context,
-                &mut |_, next| {
+                &mut |_rel_id, next_id| {
                     runtime_checkpoint(task_context)?;
-                    if next.id == search.source
-                        || search
-                            .path_node_visibility_filter
-                            .is_some_and(|filter| !node_matches_property_filter(&next, filter))
-                    {
+                    if next_id == search.source {
                         return Ok(ScanControl::Continue);
                     }
-                    let is_target = next.id == search.target;
+                    let is_target = next_id == search.target;
                     if (is_target && next_depth < search.min_hops)
                         || (!is_target
                             && (next_depth == max_hops || (found_target && !lower_bounded)))
                     {
                         return Ok(ScanControl::Continue);
                     }
-                    let next = dag.node(next.id, next_depth, lower_bounded, &mut tracker)?;
+                    if let (Some(filter), Some(props)) = (
+                        search.path_node_visibility_filter,
+                        visibility_props.as_ref(),
+                    ) {
+                        let Some((node, _alloc)) = projected_node_with_allocation(
+                            store,
+                            next_id,
+                            None,
+                            props,
+                            &mut |bytes| memory.admit_node(bytes, 0, task_context),
+                            task_context,
+                        )?
+                        else {
+                            return Ok(ScanControl::Continue);
+                        };
+                        if !node_matches_property_filter(&node, filter) {
+                            return Ok(ScanControl::Continue);
+                        }
+                    }
+                    let next = dag.node(next_id, next_depth, lower_bounded, &mut tracker)?;
                     if dag.nodes[next].depth == next_depth {
                         grow_vec(&mut dag.edges, &mut tracker)?;
                         dag.edges.push(next);
@@ -261,8 +450,6 @@ pub(super) fn search_shortest_paths(
             if !paths.is_empty() {
                 break;
             }
-            // A layered walk to the target may repeat a node. Only a valid
-            // simple path can end the minimum-hop-constrained search.
         }
         level = level.end..dag.nodes.len();
         if level.is_empty() {

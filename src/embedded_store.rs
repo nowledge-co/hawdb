@@ -1482,6 +1482,59 @@ impl EmbeddedGraph {
         task_context: &RuntimeTaskContext,
         consumer: impl FnMut(BTreeMap<String, Value>) -> Result<()>,
     ) -> Result<QueryStreamReport> {
+        self.read_query_with_params_streaming_with_delivery(
+            cypher,
+            parameters,
+            options,
+            crate::executor::StreamDelivery::Validated,
+            task_context,
+            consumer,
+        )
+    }
+
+    pub fn read_query_with_params_streaming_incremental(
+        &self,
+        cypher: &str,
+        parameters: &BTreeMap<String, Value>,
+        options: &EmbeddedReadOptions,
+        consumer: impl FnMut(BTreeMap<String, Value>) -> Result<()>,
+    ) -> Result<QueryStreamReport> {
+        self.read_query_with_params_streaming_incremental_context(
+            cypher,
+            parameters,
+            options,
+            &RuntimeTaskContext::default(),
+            consumer,
+        )
+    }
+
+    pub fn read_query_with_params_streaming_incremental_context(
+        &self,
+        cypher: &str,
+        parameters: &BTreeMap<String, Value>,
+        options: &EmbeddedReadOptions,
+        task_context: &RuntimeTaskContext,
+        consumer: impl FnMut(BTreeMap<String, Value>) -> Result<()>,
+    ) -> Result<QueryStreamReport> {
+        self.read_query_with_params_streaming_with_delivery(
+            cypher,
+            parameters,
+            options,
+            crate::executor::StreamDelivery::Incremental,
+            task_context,
+            consumer,
+        )
+    }
+
+    fn read_query_with_params_streaming_with_delivery(
+        &self,
+        cypher: &str,
+        parameters: &BTreeMap<String, Value>,
+        options: &EmbeddedReadOptions,
+        delivery: crate::executor::StreamDelivery,
+        task_context: &RuntimeTaskContext,
+        consumer: impl FnMut(BTreeMap<String, Value>) -> Result<()>,
+    ) -> Result<QueryStreamReport> {
         self.check_runtime_context(task_context)?;
         let max_payload_bytes = self.admitted_streaming_result_bytes(options)?;
         let (permit, prepared) = self.admit_streaming_query(
@@ -1500,7 +1553,7 @@ impl EmbeddedGraph {
                     max_rows: options.max_rows,
                     max_payload_bytes: Some(max_payload_bytes),
                 },
-                crate::executor::StreamDelivery::Validated,
+                delivery,
                 &execution_task_context,
                 consumer,
             );
@@ -3683,6 +3736,35 @@ impl EmbeddedStore {
             task_context,
             consumer,
         )
+    }
+
+    pub fn read_query_with_params_streaming_incremental(
+        &self,
+        cypher: &str,
+        parameters: &BTreeMap<String, Value>,
+        options: &EmbeddedReadOptions,
+        consumer: impl FnMut(BTreeMap<String, Value>) -> Result<()>,
+    ) -> Result<QueryStreamReport> {
+        self.graph
+            .read_query_with_params_streaming_incremental(cypher, parameters, options, consumer)
+    }
+
+    pub fn read_query_with_params_streaming_incremental_context(
+        &self,
+        cypher: &str,
+        parameters: &BTreeMap<String, Value>,
+        options: &EmbeddedReadOptions,
+        task_context: &RuntimeTaskContext,
+        consumer: impl FnMut(BTreeMap<String, Value>) -> Result<()>,
+    ) -> Result<QueryStreamReport> {
+        self.graph
+            .read_query_with_params_streaming_incremental_context(
+                cypher,
+                parameters,
+                options,
+                task_context,
+                consumer,
+            )
     }
 
     pub fn read_query_with_params_streaming_collect(

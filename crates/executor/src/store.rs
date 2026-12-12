@@ -230,6 +230,19 @@ pub trait GraphExecutionRead {
 
     fn is_out_of_core(&self) -> bool;
 
+    /// True when a range scan on `(label_id, property)` is guaranteed to emit
+    /// matching nodes in ascending property order.
+    fn supports_ordered_node_range(&self, _label_id: LabelId, _property: &str) -> bool {
+        false
+    }
+
+    /// True when this reader implements the admitted projected node scan family
+    /// (`visit_projected_nodes_admitted`, `visit_projected_nodes_by_access_admitted`,
+    /// and `visit_projected_nodes_by_property_admitted`).
+    fn supports_projected_node_scans(&self) -> bool {
+        false
+    }
+
     /// Fails closed when this store was opened without graph data (for example
     /// relational-only v9 recovery).
     fn ensure_graph_data_available(&self) -> Result<()> {
