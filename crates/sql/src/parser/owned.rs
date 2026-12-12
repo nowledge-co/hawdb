@@ -29,14 +29,22 @@ pub(super) fn parse(input: &str) -> Result<SqlStatement> {
             next = syntax::first_token(&input[offset..])
                 .map_err(|error| HawDBError::Parse(error.to_string()))?;
         }
+        let mut parenthesized = false;
+        while next.kind == syntax::TokenKind::LeftParen {
+            parenthesized = true;
+            offset += next.span.end;
+            next = syntax::first_token(&input[offset..])
+                .map_err(|error| HawDBError::Parse(error.to_string()))?;
+        }
         if !next.is_keyword(&input[offset..], "SELECT")
             && !next.is_keyword(&input[offset..], "WITH")
             && !next.is_keyword(&input[offset..], "VALUES")
         {
             return Err(HawDBError::Semantic(
-                if ["UPDATE", "DELETE", "INSERT", "CREATE", "ALTER", "DROP"]
-                    .iter()
-                    .any(|keyword| next.is_keyword(&input[offset..], keyword))
+                if !parenthesized
+                    && ["UPDATE", "DELETE", "INSERT", "CREATE", "ALTER", "DROP"]
+                        .iter()
+                        .any(|keyword| next.is_keyword(&input[offset..], keyword))
                 {
                     "EXPLAIN only supports relational SELECT"
                 } else {
@@ -721,6 +729,42 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    #[test]
+    fn explain_accepts_parenthesized_compound_queries_and_rejects_options() {
+        for (sql, expected_analyze) in [
+            ("EXPLAIN (SELECT 1 AS v) UNION ALL (SELECT 2 AS v)", false),
+            (
+                "EXPLAIN ANALYZE ((SELECT 1 AS v) UNION ALL (SELECT 2 AS v)) UNION ALL (SELECT 3 AS v)",
+                true,
+            ),
+            (
+                "EXPLAIN (WITH c(v) AS (SELECT 1) SELECT v FROM c) UNION ALL (VALUES (2))",
+                false,
+            ),
+        ] {
+            let SqlStatement::Explain(explain) = parse_postgres_sql(sql)
+                .unwrap_or_else(|error| panic!("parenthesized EXPLAIN should parse: {sql}: {error}"))
+            else {
+                panic!("expected EXPLAIN statement for {sql}");
+            };
+            assert_eq!(explain.analyze, expected_analyze);
+            assert!(matches!(*explain.statement, SqlStatement::Query(_)));
+        }
+        for sql in [
+            "EXPLAIN VERBOSE SELECT 1",
+            "EXPLAIN (FORMAT JSON) SELECT 1",
+            "EXPLAIN (ANALYZE) SELECT 1",
+        ] {
+            let error = parse_postgres_sql(sql).expect_err("unsupported EXPLAIN option must fail");
+            assert!(
+                error
+                    .to_string()
+                    .contains("unsupported PostgreSQL EXPLAIN option"),
+                "unexpected error for {sql}: {error}"
+            );
+        }
     }
 
     #[test]
