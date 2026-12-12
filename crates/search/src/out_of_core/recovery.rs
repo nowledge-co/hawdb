@@ -25,6 +25,7 @@
 //! when that is impossible. The projection is derived data; this module never
 //! touches the graph.
 use super::*;
+use hawdb_core::RuntimeTaskContext;
 use std::collections::BTreeSet;
 
 /// Selector of the generation that preceded the active one *in content*
@@ -206,6 +207,7 @@ fn verify_closure(
     root: &Path,
     manifest: &SearchOutOfCoreManifestBody,
     options: &ProjectionRecoveryOptions,
+    task: Option<&RuntimeTaskContext>,
 ) -> Result<std::result::Result<ProjectionVerification, ProjectionDefect>> {
     let files = closure_files(manifest);
     // Cheap pass first: existence and exact length of every artifact.
@@ -227,10 +229,13 @@ fn verify_closure(
     let hash_payloads = options.force_full_verify || payload_bytes <= options.verify_budget_bytes;
     let mut hashed = 0u64;
     for file in files.iter().filter(|file| file.control || hash_payloads) {
+        if let Some(task) = task {
+            crate::build_control::checkpoint(task)?;
+        }
         // Only a vanished file, a wrong length or a wrong digest is damage.
         // Failing to open or read the file (fd exhaustion, permissions,
         // transient EIO) says nothing about its content: it is an error.
-        match hash_file(&root.join(&file.name), file.object)? {
+        match hash_file(&root.join(&file.name), file.object, task)? {
             FileHash::Matches => hashed = hashed.saturating_add(file.object.byte_length),
             FileHash::Missing => return Ok(Err(defect(&file.name, "missing"))),
             FileHash::Length => return Ok(Err(defect(&file.name, "length"))),
@@ -247,6 +252,9 @@ fn verify_closure(
     }))
 }
 
+/// Hashing checks its task for cancellation about every this many bytes.
+const CHECKPOINT_EVERY_BYTES: usize = 1 << 20;
+
 enum FileHash {
     Matches,
     Missing,
@@ -256,7 +264,11 @@ enum FileHash {
 
 /// Streams the file through the artifact digest. Any I/O error other than the
 /// file being absent is returned, never classified.
-fn hash_file(path: &Path, object: ArtifactObject) -> Result<FileHash> {
+fn hash_file(
+    path: &Path,
+    object: ArtifactObject,
+    task: Option<&RuntimeTaskContext>,
+) -> Result<FileHash> {
     use hawdb_storage::immutable_object::ObjectReferenceWriter;
     use std::io::Read;
     let expected = object.reference();
@@ -275,7 +287,16 @@ fn hash_file(path: &Path, object: ArtifactObject) -> Result<FileHash> {
         ObjectReferenceWriter::new(expected.kind, expected.format_version, expected.byte_length)
             .map_err(|error| HawDBError::StorageIntegrity(error.to_string()))?;
     let mut buffer = vec![0u8; 64 * 1024];
+    let mut since_checkpoint = 0usize;
     loop {
+        // A cancelled or expired task stops between buffers (about every
+        // MiB), so a foreground task preempts a long verification.
+        if since_checkpoint >= CHECKPOINT_EVERY_BYTES {
+            since_checkpoint = 0;
+            if let Some(task) = task {
+                crate::build_control::checkpoint(task)?;
+            }
+        }
         let read = match file.read(&mut buffer) {
             Ok(read) => read,
             Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
@@ -284,6 +305,7 @@ fn hash_file(path: &Path, object: ArtifactObject) -> Result<FileHash> {
         if read == 0 {
             break;
         }
+        since_checkpoint += read;
         writer.write_all(&buffer[..read])?;
     }
     Ok(if writer.finish().ok() == Some(expected) {
@@ -314,10 +336,12 @@ fn check_selector(
     Ok(match read_selector(root, name)? {
         None => None,
         Some(Err(defect)) => Some(Err((defect, None))),
-        Some(Ok((bytes, manifest))) => Some(match verify_closure(root, &manifest, options)? {
-            Ok(verification) => Ok((bytes, manifest, verification)),
-            Err(defect) => Err((defect, Some(manifest))),
-        }),
+        Some(Ok((bytes, manifest))) => {
+            Some(match verify_closure(root, &manifest, options, None)? {
+                Ok(verification) => Ok((bytes, manifest, verification)),
+                Err(defect) => Err((defect, Some(manifest))),
+            })
+        }
     })
 }
 
@@ -535,8 +559,12 @@ pub enum PreviousKept {
     /// The current generation failed full verification: it is the fallback's
     /// reason to exist, so nothing is reclaimed.
     CurrentDamaged(ProjectionDefect),
-    /// The selector no longer names the generation that was verified.
+    /// The selector no longer names the generation that was verified (a
+    /// publication, with its own cleanup, ran meanwhile). Not damage.
     SelectorChanged,
+    /// The verification was not a full sha256 pass (not reachable: the mode
+    /// is forced). Nothing was changed.
+    NotVerified,
 }
 
 /// Outcome of [`verify_current_and_reclaim_previous`].
@@ -564,13 +592,31 @@ pub struct PreviousRetention {
     pub retained_bytes: u64,
 }
 
-/// Test hook: runs after the verification, before the selector is re-read.
+/// Where a test hook runs inside `verify_current_and_reclaim_previous`.
 #[cfg(test)]
-type AfterVerification = Box<dyn FnMut()>;
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Stage {
+    /// Before the current closure is hashed.
+    Hashing,
+    /// After it was hashed, before the lease is taken.
+    Verified,
+    /// With the lease held, before the selector is re-read.
+    Leased,
+}
+#[cfg(test)]
+type AfterVerification = Box<dyn FnMut(Stage)>;
 #[cfg(test)]
 thread_local! {
     static AFTER_VERIFICATION: std::cell::RefCell<Option<AfterVerification>> =
         const { std::cell::RefCell::new(None) };
+}
+#[cfg(test)]
+fn run_hook(stage: Stage) {
+    AFTER_VERIFICATION.with_borrow_mut(|hook| {
+        if let Some(hook) = hook {
+            hook(stage);
+        }
+    });
 }
 #[cfg(test)]
 pub(super) fn set_after_verification_hook(hook: Option<AfterVerification>) {
@@ -623,63 +669,98 @@ pub fn previous_generation_retention(root: impl AsRef<Path>) -> Result<PreviousR
 
 /// Releases the previous generation once the current one is proven intact.
 ///
-/// Under the root's publication lease (so no publisher interleaves): the
-/// current closure gets a FULL sha256 verification (never the budgeted lazy
-/// mode); then the selector is re-read and must still be the verified one.
-/// Only then the previous selector is removed and the files only it owned are
-/// deleted; nothing the current selector names is ever touched. Anything that
-/// is not a definitive pass keeps everything: a defect is
-/// [`PreviousKept::CurrentDamaged`] (the fallback is still needed), and every
-/// I/O error is returned as `Err`, like the damage rules of
+/// The current closure gets a FULL sha256 verification (never the budgeted
+/// lazy mode) WITHOUT the publication lease, so a long verification never
+/// makes a publisher wait. The correctness rests on what happens next, under
+/// the lease: the selector is re-read and must be byte-identical to the
+/// verified one, otherwise a publication ran meanwhile and the result is
+/// [`PreviousKept::SelectorChanged`] (a damage seen without the lease is
+/// confirmed the same way, because a publication's own cleanup may have
+/// deleted the files being hashed). Only then the previous selector is
+/// re-read, removed, and the files only it owned are deleted; nothing the
+/// current selector names is ever touched. Anything that is not a definitive
+/// pass keeps everything: a confirmed defect is
+/// [`PreviousKept::CurrentDamaged`] (the fallback is still needed) and every
+/// I/O error is `Err`, like the damage rules of
 /// [`recover_out_of_core_projection`].
 pub fn verify_current_and_reclaim_previous(root: impl AsRef<Path>) -> Result<PreviousReclaim> {
+    verify_current_and_reclaim_previous_with_task(root, &RuntimeTaskContext::default())
+}
+
+/// [`verify_current_and_reclaim_previous`] under a task context: cancellation
+/// or a deadline stops the hashing between buffers with the typed
+/// `RuntimeTaskStopped` error and nothing is changed.
+pub fn verify_current_and_reclaim_previous_with_task(
+    root: impl AsRef<Path>,
+    task: &RuntimeTaskContext,
+) -> Result<PreviousReclaim> {
     let root = root.as_ref();
     if !root.is_dir() {
         return Ok(PreviousReclaim::NoPrevious);
     }
-    let _lease = SearchProjectionPublishLease::acquire(root)?;
-    let previous = match read_selector(root, PREVIOUS_MANIFEST_FILE)? {
-        None => return Ok(PreviousReclaim::NoPrevious),
-        Some(Ok((_, manifest))) => Some(manifest),
-        Some(Err(_)) => None,
-    };
-    let (verified_bytes, current) = match read_selector(root, OUT_OF_CORE_MANIFEST_FILE)? {
-        None => {
-            return Ok(PreviousReclaim::Kept(PreviousKept::CurrentDamaged(defect(
-                OUT_OF_CORE_MANIFEST_FILE,
-                "missing",
-            ))))
-        }
-        Some(Err(failure)) => {
-            return Ok(PreviousReclaim::Kept(PreviousKept::CurrentDamaged(failure)))
-        }
-        Some(Ok(decoded)) => decoded,
-    };
-    let full = ProjectionRecoveryOptions {
-        verify_budget_bytes: u64::MAX,
-        force_full_verify: true,
-    };
-    match verify_closure(root, &current, &full)? {
-        Ok(ProjectionVerification::Full { .. }) => {}
-        Ok(ProjectionVerification::Lazy { .. }) => {
-            return Err(HawDBError::Storage(
-                "search projection verification was not a full sha256 pass".into(),
-            ))
-        }
-        Err(failure) => return Ok(PreviousReclaim::Kept(PreviousKept::CurrentDamaged(failure))),
+    if read_selector(root, PREVIOUS_MANIFEST_FILE)?.is_none() {
+        return Ok(PreviousReclaim::NoPrevious);
     }
-    #[cfg(test)]
-    AFTER_VERIFICATION.with_borrow_mut(|hook| {
-        if let Some(hook) = hook {
-            hook();
+    crate::build_control::checkpoint(task)?;
+    // Without the lease.
+    let mut started_with = None;
+    let verified = match read_selector(root, OUT_OF_CORE_MANIFEST_FILE)? {
+        None => Err(defect(OUT_OF_CORE_MANIFEST_FILE, "missing")),
+        Some(Err(failure)) => Err(failure),
+        Some(Ok((bytes, current))) => {
+            started_with = Some(bytes.clone());
+            #[cfg(test)]
+            run_hook(Stage::Hashing);
+            let full = ProjectionRecoveryOptions {
+                verify_budget_bytes: u64::MAX,
+                force_full_verify: true,
+            };
+            match verify_closure(root, &current, &full, Some(task))? {
+                Ok(verification) => Ok((bytes, current, verification)),
+                Err(failure) => Err(failure),
+            }
         }
-    });
+    };
+    #[cfg(test)]
+    run_hook(Stage::Verified);
+    crate::build_control::checkpoint(task)?;
+    let _lease = SearchProjectionPublishLease::acquire(root)?;
+    #[cfg(test)]
+    run_hook(Stage::Leased);
+    let (verified_bytes, current) = match verified {
+        Ok((bytes, current, ProjectionVerification::Full { .. })) => (bytes, current),
+        Ok((_, _, ProjectionVerification::Lazy { .. })) => {
+            debug_assert!(false, "verification is forced to be full");
+            return Ok(PreviousReclaim::Kept(PreviousKept::NotVerified));
+        }
+        Err(failure) => {
+            // Damage seen without the lease is confirmed under it: if the
+            // selector moved, a publication (and its cleanup) raced the
+            // hashing and the "damage" says nothing about the current
+            // generation.
+            let now = match read_selector(root, OUT_OF_CORE_MANIFEST_FILE)? {
+                Some(Ok((bytes, _))) => Some(bytes),
+                _ => None,
+            };
+            return Ok(PreviousReclaim::Kept(if now == started_with {
+                PreviousKept::CurrentDamaged(failure)
+            } else {
+                PreviousKept::SelectorChanged
+            }));
+        }
+    };
     // A publication, or anything else, that replaced the selector since it
     // was verified makes the verification stale.
     match read_selector(root, OUT_OF_CORE_MANIFEST_FILE)? {
         Some(Ok((bytes, _))) if bytes == verified_bytes => {}
         _ => return Ok(PreviousReclaim::Kept(PreviousKept::SelectorChanged)),
     }
+    // The previous selector may have changed too: read it under the lease.
+    let previous = match read_selector(root, PREVIOUS_MANIFEST_FILE)? {
+        None => return Ok(PreviousReclaim::NoPrevious),
+        Some(Ok((_, manifest))) => Some(manifest),
+        Some(Err(_)) => None,
+    };
     // The selector goes first: a crash afterwards leaves only unreferenced
     // files, which ordinary cleanup reclaims. A removal that is not durable
     // leaves a previous selector whose files are gone; recovery reports it as

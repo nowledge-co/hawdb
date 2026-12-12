@@ -793,8 +793,10 @@ fn a_publication_during_verification_reclaims_nothing() {
     let path = build_compacted("recovery-reclaim-raced");
     let previous_bytes = std::fs::read(path.join(PREVIOUS_MANIFEST_FILE)).unwrap();
     let root = path.clone();
-    set_after_verification_hook(Some(Box::new(move || {
-        std::fs::write(root.join(OUT_OF_CORE_MANIFEST_FILE), &previous_bytes).unwrap();
+    set_after_verification_hook(Some(Box::new(move |stage| {
+        if stage == Stage::Verified {
+            std::fs::write(root.join(OUT_OF_CORE_MANIFEST_FILE), &previous_bytes).unwrap();
+        }
     })));
     let before_files = snapshot_dir(&path);
     let outcome = verify_current_and_reclaim_previous(&path);
@@ -812,21 +814,126 @@ fn a_publication_during_verification_reclaims_nothing() {
     fs::remove_dir_all(path).unwrap();
 }
 
-/// Verification and reclaim hold the publication lease: a concurrent
-/// publisher is excluded (typed, retryable `ProjectionBusy`) while it runs.
+/// The same with a real publication, which is possible because verification
+/// does not hold the lease.
 #[test]
-fn verification_holds_the_publication_lease() {
-    let path = build_compacted("recovery-reclaim-lease");
-    let observed = std::sync::Arc::new(std::sync::Mutex::new(None));
-    let sink = observed.clone();
+fn a_real_publication_during_verification_is_not_blocked_and_reclaims_nothing() {
+    let path = build_compacted("recovery-reclaim-published");
     let root = path.clone();
-    set_after_verification_hook(Some(Box::new(move || {
-        *sink.lock().unwrap() = Some(SearchProjectionPublishLease::acquire(&root).map(drop));
+    set_after_verification_hook(Some(Box::new(move |stage| {
+        if stage == Stage::Verified {
+            publish_delta(&root, 40);
+        }
+    })));
+    let outcome = verify_current_and_reclaim_previous(&path);
+    set_after_verification_hook(None);
+    assert_eq!(
+        outcome.unwrap(),
+        PreviousReclaim::Kept(PreviousKept::SelectorChanged)
+    );
+    assert_eq!(document_count(&path), 5);
+    assert!(matches!(
+        recover_out_of_core_projection(&path, Default::default()).unwrap(),
+        ProjectionRecovery::Healthy { .. }
+    ));
+    fs::remove_dir_all(path).unwrap();
+}
+
+/// The publication lease is NOT held while the current closure is hashed (a
+/// publisher is never made to wait on a long verification), and IS held
+/// while the selector is re-read and the previous generation reclaimed.
+#[test]
+fn the_lease_is_free_during_hashing_and_held_during_reclaim() {
+    let path = build_compacted("recovery-reclaim-lease");
+    let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let sink = seen.clone();
+    let root = path.clone();
+    set_after_verification_hook(Some(Box::new(move |stage| {
+        let outcome = SearchProjectionPublishLease::acquire(&root).map(drop);
+        sink.lock().unwrap().push((stage, outcome));
     })));
     let outcome = verify_current_and_reclaim_previous(&path);
     set_after_verification_hook(None);
     assert!(matches!(outcome, Ok(PreviousReclaim::Reclaimed { .. })));
-    let seen = observed.lock().unwrap().take().unwrap();
-    assert!(matches!(seen, Err(HawDBError::ProjectionBusy)), "{seen:?}");
+    let seen = seen.lock().unwrap().clone();
+    let at = |wanted: Stage| {
+        seen.iter()
+            .find(|(stage, _)| *stage == wanted)
+            .map(|(_, outcome)| outcome.clone())
+            .unwrap_or_else(|| panic!("{wanted:?} not reached: {seen:?}"))
+    };
+    assert!(at(Stage::Hashing).is_ok(), "{seen:?}");
+    assert!(at(Stage::Verified).is_ok(), "{seen:?}");
+    assert!(
+        matches!(at(Stage::Leased), Err(HawDBError::ProjectionBusy)),
+        "{seen:?}"
+    );
+    fs::remove_dir_all(path).unwrap();
+}
+
+/// Damage seen while hashing without the lease may only be the cleanup of a
+/// publication that raced it. It is confirmed under the lease: when the
+/// selector moved, the result is `SelectorChanged`, never `CurrentDamaged`,
+/// and the next open does not fall back.
+#[test]
+fn files_deleted_by_a_racing_publication_are_not_reported_as_damage() {
+    let path = build_compacted("recovery-reclaim-raced-delete");
+    let active = selector(&path, OUT_OF_CORE_MANIFEST_FILE);
+    let previous = selector(&path, PREVIOUS_MANIFEST_FILE);
+    let victim = files_of(&active)
+        .difference(&files_of(&previous))
+        .next()
+        .cloned()
+        .unwrap();
+    let previous_bytes = std::fs::read(path.join(PREVIOUS_MANIFEST_FILE)).unwrap();
+    let root = path.clone();
+    set_after_verification_hook(Some(Box::new(move |stage| {
+        if stage == Stage::Hashing {
+            // The "publication": a different selector, and its cleanup
+            // removes a file of the closure being hashed.
+            std::fs::write(root.join(OUT_OF_CORE_MANIFEST_FILE), &previous_bytes).unwrap();
+            std::fs::remove_file(root.join(&victim)).unwrap();
+        }
+    })));
+    let outcome = verify_current_and_reclaim_previous(&path);
+    set_after_verification_hook(None);
+    assert_eq!(
+        outcome.unwrap(),
+        PreviousReclaim::Kept(PreviousKept::SelectorChanged)
+    );
+    assert!(matches!(
+        recover_out_of_core_projection(&path, Default::default()).unwrap(),
+        ProjectionRecovery::Healthy { .. }
+    ));
+    fs::remove_dir_all(path).unwrap();
+}
+
+/// A cancelled task stops the verification with the typed stop error (not
+/// damage) and nothing is reclaimed or changed.
+#[test]
+fn a_cancelled_verification_reclaims_nothing() {
+    let path = build_compacted("recovery-reclaim-cancelled");
+    let token = hawdb_core::RuntimeCancellationToken::new();
+    let task = hawdb_core::RuntimeTaskContext::new(token.clone(), None);
+    let before = snapshot_dir(&path);
+    let canceller = token.clone();
+    // Cancelled while hashing.
+    set_after_verification_hook(Some(Box::new(move |stage| {
+        if stage == Stage::Hashing {
+            canceller.cancel();
+        }
+    })));
+    let outcome = verify_current_and_reclaim_previous_with_task(&path, &task);
+    set_after_verification_hook(None);
+    assert!(
+        matches!(outcome, Err(HawDBError::RuntimeTaskStopped(_))),
+        "{outcome:?}"
+    );
+    assert_eq!(snapshot_dir(&path), before);
+    assert!(
+        previous_generation_retention(&path)
+            .unwrap()
+            .awaiting_verification
+    );
     fs::remove_dir_all(path).unwrap();
 }

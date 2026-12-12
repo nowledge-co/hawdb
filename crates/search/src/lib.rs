@@ -120,10 +120,11 @@ pub mod projection_ownership;
 pub mod projection_recovery {
     pub use crate::out_of_core::recovery::{
         mark_clean_shutdown, previous_generation_retention, recover_out_of_core_projection,
-        take_clean_shutdown_marker, verify_current_and_reclaim_previous, PreviousKept,
-        PreviousReclaim, PreviousRetention, ProjectionDefect, ProjectionRecovery,
-        ProjectionRecoveryOptions, ProjectionVerification, CLEAN_SHUTDOWN_MARKER_FILE,
-        DEFAULT_VERIFY_BUDGET_BYTES, PREVIOUS_SELECTOR_FILE,
+        take_clean_shutdown_marker, verify_current_and_reclaim_previous,
+        verify_current_and_reclaim_previous_with_task, PreviousKept, PreviousReclaim,
+        PreviousRetention, ProjectionDefect, ProjectionRecovery, ProjectionRecoveryOptions,
+        ProjectionVerification, CLEAN_SHUTDOWN_MARKER_FILE, DEFAULT_VERIFY_BUDGET_BYTES,
+        PREVIOUS_SELECTOR_FILE,
     };
 }
 mod query_control;

@@ -133,15 +133,26 @@ generation passes verification. `verify_current_and_reclaim_previous(root)`
 (`EmbeddedStoreHandle::verify_search_projection_and_reclaim_previous`, admitted
 as `Background` maintenance, no store lock held):
 
-1. takes the root's publication lease and keeps it to the end, so a
-   publisher is refused with the retryable `ProjectionBusy` meanwhile;
-2. fully sha256-verifies the current closure (never the budgeted lazy mode);
-3. re-reads the selector and requires it to be byte-identical to the verified
-   one (a publication or any replacement since makes the verification stale:
-   `Kept(SelectorChanged)`);
-4. only then removes the previous selector (first, so a crash leaves only
+1. fully sha256-verifies the current closure (never the budgeted lazy mode)
+   WITHOUT the publication lease, so a long verification never makes a
+   publisher wait. It checks its task for cancellation about every MiB and per
+   file (cancelled or expired: typed `RuntimeTaskStopped`, nothing changed);
+2. takes the publication lease only for the rest, and re-reads the selector,
+   which must be byte-identical to the verified one. A publication or any
+   replacement since makes the verification stale: `Kept(SelectorChanged)`.
+   This comparison, not holding the lease while hashing, is what makes the
+   reclaim correct. A defect seen while hashing is confirmed the same way: a
+   publication's own cleanup may have deleted the files being hashed, so when
+   the selector moved the result is `SelectorChanged`, never `CurrentDamaged`;
+3. re-reads the previous selector, removes it first (so a crash leaves only
    unreferenced files that ordinary cleanup reclaims) and deletes the files
    only the previous closure names. Nothing in the current closure is touched.
+
+The handle method is admitted as `Background` maintenance (the governor's
+blocking-operator working memory plus the 64 KiB hash buffer, one I/O slot:
+the closure is read through a single sequential stream; its byte volume is
+bounded by the cancellation points, not by admission), with the store lock
+released.
 
 A defect in the current generation is `Kept(CurrentDamaged)` and every I/O
 error is `Err`: nothing is reclaimed and the next open still falls back. The
@@ -156,5 +167,8 @@ Tests: `previous_generation_is_retained_until_the_current_one_is_verified_then_r
 `failed_verification_reclaims_nothing_and_the_next_open_falls_back`,
 `an_io_error_during_verification_keeps_the_previous_generation`,
 `a_publication_during_verification_reclaims_nothing`,
-`verification_holds_the_publication_lease`,
+`the_lease_is_free_during_hashing_and_held_during_reclaim`,
+`a_real_publication_during_verification_is_not_blocked_and_reclaims_nothing`,
+`files_deleted_by_a_racing_publication_are_not_reported_as_damage`,
+`a_cancelled_verification_reclaims_nothing`,
 `issue_2369_handle_verification_releases_the_retained_previous_generation`.
