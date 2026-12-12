@@ -394,6 +394,8 @@ use vector_serving::vector_projection_error;
 use vector_serving::VectorScoreScan;
 
 pub(crate) const OUT_OF_CORE_MANIFEST_FILE: &str = "search_projection.out_of_core.manifest.hawdb";
+/// The selector that preceded the active one, kept for open-time fallback.
+pub(crate) const PREVIOUS_MANIFEST_FILE: &str = "search_projection.out_of_core.manifest.prev.hawdb";
 const OUT_OF_CORE_FORMAT: &str = "HAWDB_SEARCH_OUT_OF_CORE_V4";
 /// V4 gives per-segment metadata value postings explicit field semantics for
 /// reserved scalar fields (`out_of_core::postings`).
@@ -6190,6 +6192,7 @@ pub(crate) fn resident_checkpoint_fault(step: ResidentCheckpointStep) -> Result<
 /// and generations published by other writers keep their existing behavior.
 pub(super) fn recover_resident_aliases(root: &Path) -> Result<()> {
     sweep_resident_scratch(root);
+    sweep_dead_generation_stages(root);
     let manifest_path = root.join(OUT_OF_CORE_MANIFEST_FILE);
     if !fs::try_exists(&manifest_path)? {
         return Ok(());
@@ -6306,6 +6309,85 @@ fn sweep_resident_scratch(root: &Path) {
         {
             let _ = fs::remove_file(root.join(name));
         }
+    }
+}
+
+/// Owning process id of a generation-writer stage directory name
+/// (`.search-generation.<pid>.<sequence>.stage`), or `None` for any other name.
+fn generation_stage_owner_pid(name: &str) -> Option<u32> {
+    let rest = name
+        .strip_prefix(".search-generation.")?
+        .strip_suffix(".stage")?;
+    let (pid, sequence) = rest.split_once('.')?;
+    let digits = |value: &str| !value.is_empty() && value.bytes().all(|byte| byte.is_ascii_digit());
+    (digits(pid) && digits(sequence))
+        .then(|| pid.parse().ok())
+        .flatten()
+}
+
+/// Whether `pid` is certainly not a live process. Only Linux can say so
+/// without a platform dependency (`/proc`); elsewhere nothing is ever deemed
+/// dead, so the sweep does nothing there.
+fn process_is_certainly_dead(pid: u32) -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        Path::new("/proc/self").exists() && !Path::new("/proc").join(pid.to_string()).exists()
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = pid;
+        false
+    }
+}
+
+/// Removes `.search-generation.<pid>.<seq>.stage` directories left by a dead
+/// writer process. A stage is private build scratch: its artifacts are linked
+/// into the root before a selector names them, so no selector reads one.
+///
+/// Conservative by construction. A directory is kept when its owner pid is
+/// this process or any live process (a pid-reuse false negative only leaks the
+/// directory until a later open), when it is not a real directory (never
+/// follows a symlink), or when the active or previous selector mentions its
+/// name. Runs only under the root's publication lease, like
+/// [`sweep_resident_scratch`]. Best effort: failures are retried on the next
+/// open.
+fn sweep_dead_generation_stages(root: &Path) {
+    let Ok(entries) = fs::read_dir(root) else {
+        return;
+    };
+    let own_pid = std::process::id();
+    let mut selectors: Option<Vec<u8>> = None;
+    for entry in entries.flatten() {
+        let file_name = entry.file_name();
+        let Some(name) = file_name.to_str() else {
+            continue;
+        };
+        let Some(pid) = generation_stage_owner_pid(name) else {
+            continue;
+        };
+        if pid == own_pid || !process_is_certainly_dead(pid) {
+            continue;
+        }
+        let path = root.join(name);
+        if !fs::symlink_metadata(&path).is_ok_and(|metadata| metadata.is_dir()) {
+            continue;
+        }
+        let selectors = selectors.get_or_insert_with(|| {
+            let mut bytes = Vec::new();
+            for file in [OUT_OF_CORE_MANIFEST_FILE, PREVIOUS_MANIFEST_FILE] {
+                if let Ok(contents) = fs::read(root.join(file)) {
+                    bytes.extend_from_slice(&contents);
+                }
+            }
+            bytes
+        });
+        if selectors
+            .windows(name.len())
+            .any(|window| window == name.as_bytes())
+        {
+            continue;
+        }
+        let _ = fs::remove_dir_all(&path);
     }
 }
 
@@ -6939,6 +7021,68 @@ pub(super) fn seal_resident_candidate(
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn stale_stage_sweep_removes_only_dead_owner_directories() {
+        let root = std::env::temp_dir().join(format!(
+            "hawdb-stage-sweep-{}-{}",
+            std::process::id(),
+            TEST_SEQUENCE.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::create_dir_all(&root).unwrap();
+        let dead = 4_194_303u32;
+        assert!(
+            !Path::new("/proc").join(dead.to_string()).exists(),
+            "test pid unexpectedly alive"
+        );
+        let own = std::process::id();
+        let names = [
+            format!(".search-generation.{dead}.1.stage"),
+            format!(".search-generation.{dead}.2.stage"),
+            format!(".search-generation.{own}.7.stage"),
+            ".search-generation.1.3.stage".to_string(),
+            ".search-generation.notapid.4.stage".to_string(),
+            format!(".search-generation.{dead}.5.stage.keep"),
+        ];
+        for name in &names {
+            fs::create_dir_all(root.join(name).join("inner")).unwrap();
+            fs::write(root.join(name).join("inner/f"), b"x").unwrap();
+        }
+        // A dead-owner stage that a selector (or the previous selector)
+        // mentions is kept.
+        fs::write(
+            root.join(PREVIOUS_MANIFEST_FILE),
+            format!(".search-generation.{dead}.2.stage"),
+        )
+        .unwrap();
+        // A symlink named like a dead stage is never followed or removed.
+        let outside = root.join("outside");
+        fs::create_dir_all(&outside).unwrap();
+        fs::write(outside.join("precious"), b"y").unwrap();
+        std::os::unix::fs::symlink(
+            &outside,
+            root.join(format!(".search-generation.{dead}.9.stage")),
+        )
+        .unwrap();
+
+        sweep_dead_generation_stages(&root);
+
+        assert!(!root.join(&names[0]).exists(), "dead stage removed");
+        assert!(root.join(&names[1]).exists(), "selector-referenced kept");
+        assert!(root.join(&names[2]).exists(), "own live stage kept");
+        assert!(root.join(&names[3]).exists(), "other live pid kept");
+        assert!(root.join(&names[4]).exists(), "malformed name kept");
+        assert!(root.join(&names[5]).exists(), "suffix mismatch kept");
+        assert!(
+            outside.join("precious").exists(),
+            "symlink target untouched"
+        );
+        // Idempotent.
+        sweep_dead_generation_stages(&root);
+        assert!(root.join(&names[2]).exists());
+        fs::remove_dir_all(root).unwrap();
+    }
     #[cfg(all(feature = "full-text-search", feature = "vector-search"))]
     mod admitted_working;
     #[cfg(feature = "full-text-search")]
