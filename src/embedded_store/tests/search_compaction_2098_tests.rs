@@ -343,6 +343,66 @@ fn issue_2098_handle_compaction_leaves_no_cleanup_retry() {
     std::fs::remove_dir_all(&root).unwrap();
 }
 
+/// Health and release of the retained previous generation through the handle:
+/// after a compaction the pre-compaction closure is retained and reported; a
+/// full verification of the current generation releases it.
+#[test]
+#[cfg(feature = "background-maintenance")]
+fn issue_2369_handle_verification_releases_the_retained_previous_generation() {
+    let (root, handle, _) = four_segment_store("issue_2369_handle_reclaim");
+    let search_path = root.join("search");
+    let before = file_generations(&search_path);
+    handle
+        .compact_search_projection_segments_with_context(
+            pairwise(),
+            Default::default(),
+            Default::default(),
+        )
+        .unwrap();
+    let retention = handle
+        .search_projection_previous_retention()
+        .unwrap()
+        .expect("maintained store");
+    assert!(retention.awaiting_verification, "{retention:?}");
+    assert!(retention.retained_bytes > 0, "{retention:?}");
+    assert_eq!(file_generations(&search_path).len(), before.len() + 1);
+
+    let outcome = handle
+        .verify_search_projection_and_reclaim_previous()
+        .unwrap();
+    assert!(
+        matches!(
+            outcome,
+            crate::search::projection_recovery::PreviousReclaim::Reclaimed {
+                deleted_files,
+                reclaimed_bytes
+            } if deleted_files > 0 && reclaimed_bytes == retention.retained_bytes
+        ),
+        "{outcome:?}"
+    );
+    let after = handle
+        .search_projection_previous_retention()
+        .unwrap()
+        .unwrap();
+    assert!(!after.awaiting_verification && after.retained_bytes == 0);
+    // A merged segment's generation is gone; a generation shared with the
+    // current closure stays.
+    let generations = file_generations(&search_path);
+    let merged_only = *before.iter().nth(1).unwrap();
+    assert!(
+        !generations.contains(&merged_only),
+        "{before:?} -> {generations:?}"
+    );
+    assert_eq!(
+        generations.len(),
+        before.len(),
+        "{before:?} -> {generations:?}"
+    );
+    check_search(&handle, "after reclaim");
+    drop(handle);
+    std::fs::remove_dir_all(&root).unwrap();
+}
+
 fn manifest_bytes(search_path: &Path) -> Vec<u8> {
     std::fs::read(search_path.join("search_projection.out_of_core.manifest.hawdb")).unwrap()
 }

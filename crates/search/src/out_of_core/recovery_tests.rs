@@ -14,6 +14,7 @@
 
 //! Open-time recovery matrix: every file of the newest generation and the
 //! selector under the seven corruption kinds of the 92-case crash matrix.
+use super::recovery::set_after_verification_hook;
 use super::recovery::*;
 use super::tests::{document, test_dir};
 use super::*;
@@ -471,6 +472,8 @@ fn snapshot_dir(path: &Path) -> std::collections::BTreeMap<String, Vec<u8>> {
         .unwrap()
         .map(|entry| entry.unwrap())
         .filter(|entry| entry.file_type().unwrap().is_file())
+        // Lock files are created by taking a lease; they carry no state.
+        .filter(|entry| !entry.file_name().to_string_lossy().ends_with(".lock"))
         .map(|entry| {
             (
                 entry.file_name().to_string_lossy().into_owned(),
@@ -654,5 +657,176 @@ fn a_failing_fence_raise_refuses_the_fallback_before_switching_the_selector() {
     );
     assert_eq!(snapshot_dir(&path), before, "selector and files unchanged");
     assert_eq!(names(&path), before_names, "nothing quarantined or added");
+    fs::remove_dir_all(path).unwrap();
+}
+
+/// Four delta generations, then one pairwise compaction: the merged segment
+/// supersedes two segments only the previous selector still names.
+fn build_compacted(name: &str) -> PathBuf {
+    let path = build(name, 4);
+    let reader = SearchOutOfCoreReader::open(&path).unwrap();
+    let policy = SearchOutOfCoreSegmentCompactionPolicy::default()
+        .with_max_merge_segments(std::num::NonZeroUsize::new(2).unwrap())
+        .unwrap();
+    SearchOutOfCoreGenerationWriter::compact_segments(&reader, policy, Default::default())
+        .unwrap()
+        .expect("a compaction ran");
+    drop(reader);
+    path
+}
+
+fn exclusive_previous_files(path: &Path) -> BTreeSet<String> {
+    let active = selector(path, OUT_OF_CORE_MANIFEST_FILE);
+    let previous = selector(path, PREVIOUS_MANIFEST_FILE);
+    files_of(&previous)
+        .difference(&files_of(&active))
+        .cloned()
+        .collect()
+}
+
+fn existing(path: &Path, names: &BTreeSet<String>) -> usize {
+    names.iter().filter(|name| path.join(name).exists()).count()
+}
+
+#[test]
+fn previous_generation_is_retained_until_the_current_one_is_verified_then_reclaimed() {
+    let path = build_compacted("recovery-reclaim");
+    let exclusive = exclusive_previous_files(&path);
+    assert!(!exclusive.is_empty());
+    // Before verification: retained, and reported.
+    assert_eq!(existing(&path, &exclusive), exclusive.len());
+    let retention = previous_generation_retention(&path).unwrap();
+    assert!(retention.awaiting_verification);
+    let expected_bytes: u64 = exclusive
+        .iter()
+        .map(|name| std::fs::metadata(path.join(name)).unwrap().len())
+        .sum();
+    assert_eq!(retention.retained_bytes, expected_bytes);
+
+    let current = files_of(&selector(&path, OUT_OF_CORE_MANIFEST_FILE));
+    let outcome = verify_current_and_reclaim_previous(&path).unwrap();
+    assert_eq!(
+        outcome,
+        PreviousReclaim::Reclaimed {
+            deleted_files: exclusive.len(),
+            reclaimed_bytes: expected_bytes
+        }
+    );
+    assert_eq!(existing(&path, &exclusive), 0, "exclusive files reclaimed");
+    assert!(!path.join(PREVIOUS_MANIFEST_FILE).exists());
+    assert_eq!(existing(&path, &current), current.len(), "current intact");
+    assert_eq!(
+        previous_generation_retention(&path).unwrap(),
+        PreviousRetention {
+            awaiting_verification: false,
+            retained_bytes: 0
+        }
+    );
+    assert_eq!(
+        verify_current_and_reclaim_previous(&path).unwrap(),
+        PreviousReclaim::NoPrevious
+    );
+    assert_eq!(document_count(&path), 4);
+    fs::remove_dir_all(path).unwrap();
+}
+
+/// Same-length damage (a lazy length check passes it) must keep the previous
+/// generation, and the next open must still fall back to it.
+#[test]
+fn failed_verification_reclaims_nothing_and_the_next_open_falls_back() {
+    let path = build_compacted("recovery-reclaim-damaged");
+    let active = selector(&path, OUT_OF_CORE_MANIFEST_FILE);
+    let previous = selector(&path, PREVIOUS_MANIFEST_FILE);
+    let newest = files_of(&active)
+        .difference(&files_of(&previous))
+        .find(|name| name.contains("payload"))
+        .cloned()
+        .unwrap();
+    corrupt(&path.join(newest), Corruption::FlipMiddle);
+    let before = snapshot_dir(&path);
+    let outcome = verify_current_and_reclaim_previous(&path).unwrap();
+    assert!(
+        matches!(
+            outcome,
+            PreviousReclaim::Kept(PreviousKept::CurrentDamaged(_))
+        ),
+        "{outcome:?}"
+    );
+    assert_eq!(snapshot_dir(&path), before, "nothing reclaimed or changed");
+    assert!(matches!(
+        recover_out_of_core_projection(&path, Default::default()).unwrap(),
+        ProjectionRecovery::FellBackToPrevious { .. }
+    ));
+    fs::remove_dir_all(path).unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn an_io_error_during_verification_keeps_the_previous_generation() {
+    let path = build_compacted("recovery-reclaim-io");
+    if std::fs::File::open("/proc/1/mem").is_ok() {
+        return;
+    }
+    let active = selector(&path, OUT_OF_CORE_MANIFEST_FILE);
+    let target = files_of(&active)
+        .into_iter()
+        .find(|name| name.contains("payload"))
+        .unwrap();
+    let before = snapshot_dir(&path);
+    set_mode(&path.join(&target), 0o000);
+    if std::fs::File::open(path.join(&target)).is_ok() {
+        set_mode(&path.join(&target), 0o644);
+        return;
+    }
+    let outcome = verify_current_and_reclaim_previous(&path);
+    set_mode(&path.join(&target), 0o644);
+    assert!(outcome.is_err(), "{outcome:?}");
+    assert_eq!(snapshot_dir(&path), before);
+    fs::remove_dir_all(path).unwrap();
+}
+
+/// A publication that lands between verification and reclaim (simulated by a
+/// hook that replaces the selector) makes the verified generation stale: the
+/// selector is re-read under the lease and nothing is reclaimed.
+#[test]
+fn a_publication_during_verification_reclaims_nothing() {
+    let path = build_compacted("recovery-reclaim-raced");
+    let previous_bytes = std::fs::read(path.join(PREVIOUS_MANIFEST_FILE)).unwrap();
+    let root = path.clone();
+    set_after_verification_hook(Some(Box::new(move || {
+        std::fs::write(root.join(OUT_OF_CORE_MANIFEST_FILE), &previous_bytes).unwrap();
+    })));
+    let before_files = snapshot_dir(&path);
+    let outcome = verify_current_and_reclaim_previous(&path);
+    set_after_verification_hook(None);
+    assert_eq!(
+        outcome.unwrap(),
+        PreviousReclaim::Kept(PreviousKept::SelectorChanged)
+    );
+    let mut after = snapshot_dir(&path);
+    let mut expected = before_files;
+    // Only the hook's own rewrite differs.
+    after.remove(OUT_OF_CORE_MANIFEST_FILE);
+    expected.remove(OUT_OF_CORE_MANIFEST_FILE);
+    assert_eq!(after, expected, "nothing reclaimed");
+    fs::remove_dir_all(path).unwrap();
+}
+
+/// Verification and reclaim hold the publication lease: a concurrent
+/// publisher is excluded (typed, retryable `ProjectionBusy`) while it runs.
+#[test]
+fn verification_holds_the_publication_lease() {
+    let path = build_compacted("recovery-reclaim-lease");
+    let observed = std::sync::Arc::new(std::sync::Mutex::new(None));
+    let sink = observed.clone();
+    let root = path.clone();
+    set_after_verification_hook(Some(Box::new(move || {
+        *sink.lock().unwrap() = Some(SearchProjectionPublishLease::acquire(&root).map(drop));
+    })));
+    let outcome = verify_current_and_reclaim_previous(&path);
+    set_after_verification_hook(None);
+    assert!(matches!(outcome, Ok(PreviousReclaim::Reclaimed { .. })));
+    let seen = observed.lock().unwrap().take().unwrap();
+    assert!(matches!(seen, Err(HawDBError::ProjectionBusy)), "{seen:?}");
     fs::remove_dir_all(path).unwrap();
 }

@@ -123,3 +123,39 @@ hashing and every per-block/row checksum on read still apply.
 
 `.search-generation.<pid>.<seq>.stage` directories of a dead writer process
 are removed at open (Linux, via `/proc`) when no selector names them.
+
+## Releasing the previous generation
+
+The previous selector and the files only it owns (typically the segments a
+compaction merged) are retained so a damaged current generation can fall back.
+At most one extra generation is retained, and only until the current
+generation passes verification. `verify_current_and_reclaim_previous(root)`
+(`EmbeddedStoreHandle::verify_search_projection_and_reclaim_previous`, admitted
+as `Background` maintenance, no store lock held):
+
+1. takes the root's publication lease and keeps it to the end, so a
+   publisher is refused with the retryable `ProjectionBusy` meanwhile;
+2. fully sha256-verifies the current closure (never the budgeted lazy mode);
+3. re-reads the selector and requires it to be byte-identical to the verified
+   one (a publication or any replacement since makes the verification stale:
+   `Kept(SelectorChanged)`);
+4. only then removes the previous selector (first, so a crash leaves only
+   unreferenced files that ordinary cleanup reclaims) and deletes the files
+   only the previous closure names. Nothing in the current closure is touched.
+
+A defect in the current generation is `Kept(CurrentDamaged)` and every I/O
+error is `Err`: nothing is reclaimed and the next open still falls back. The
+removal of the previous selector does no directory fsync; if it is lost in a
+crash, the previous selector reappears pointing at deleted files (recovery
+reports it unrecoverable as a fallback) and a repeat call finishes the job.
+
+`previous_generation_retention(root)` / `search_projection_previous_retention()`
+report `awaiting_verification` (a previous selector exists) and
+`retained_bytes`. The engine does not schedule the verification by itself: a
+host calls it after a compaction or content publication (see the PR notes).
+Tests: `previous_generation_is_retained_until_the_current_one_is_verified_then_reclaimed`,
+`failed_verification_reclaims_nothing_and_the_next_open_falls_back`,
+`an_io_error_during_verification_keeps_the_previous_generation`,
+`a_publication_during_verification_reclaims_nothing`,
+`verification_holds_the_publication_lease`,
+`issue_2369_handle_verification_releases_the_retained_previous_generation`.

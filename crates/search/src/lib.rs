@@ -119,9 +119,11 @@ pub mod projection_ownership;
 /// search projections.
 pub mod projection_recovery {
     pub use crate::out_of_core::recovery::{
-        mark_clean_shutdown, recover_out_of_core_projection, take_clean_shutdown_marker,
-        ProjectionDefect, ProjectionRecovery, ProjectionRecoveryOptions, ProjectionVerification,
-        CLEAN_SHUTDOWN_MARKER_FILE, DEFAULT_VERIFY_BUDGET_BYTES, PREVIOUS_SELECTOR_FILE,
+        mark_clean_shutdown, previous_generation_retention, recover_out_of_core_projection,
+        take_clean_shutdown_marker, verify_current_and_reclaim_previous, PreviousKept,
+        PreviousReclaim, PreviousRetention, ProjectionDefect, ProjectionRecovery,
+        ProjectionRecoveryOptions, ProjectionVerification, CLEAN_SHUTDOWN_MARKER_FILE,
+        DEFAULT_VERIFY_BUDGET_BYTES, PREVIOUS_SELECTOR_FILE,
     };
 }
 mod query_control;

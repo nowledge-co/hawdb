@@ -529,6 +529,191 @@ pub(crate) fn merge_previous_closure(root: &Path, generations: &mut PublishedArt
     }
 }
 
+/// Why the previous generation was kept.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PreviousKept {
+    /// The current generation failed full verification: it is the fallback's
+    /// reason to exist, so nothing is reclaimed.
+    CurrentDamaged(ProjectionDefect),
+    /// The selector no longer names the generation that was verified.
+    SelectorChanged,
+}
+
+/// Outcome of [`verify_current_and_reclaim_previous`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PreviousReclaim {
+    /// There is no previous selector: nothing is retained.
+    NoPrevious,
+    /// The current generation passed a full sha256 verification; the previous
+    /// selector and the files only it owned were removed.
+    Reclaimed {
+        deleted_files: usize,
+        reclaimed_bytes: u64,
+    },
+    /// Nothing was changed.
+    Kept(PreviousKept),
+}
+
+/// The previous generation a projection still retains.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PreviousRetention {
+    /// A previous selector exists: the current generation has not yet passed a
+    /// full verification since it was published.
+    pub awaiting_verification: bool,
+    /// Bytes of the files only the previous generation owns.
+    pub retained_bytes: u64,
+}
+
+/// Test hook: runs after the verification, before the selector is re-read.
+#[cfg(test)]
+type AfterVerification = Box<dyn FnMut()>;
+#[cfg(test)]
+thread_local! {
+    static AFTER_VERIFICATION: std::cell::RefCell<Option<AfterVerification>> =
+        const { std::cell::RefCell::new(None) };
+}
+#[cfg(test)]
+pub(super) fn set_after_verification_hook(hook: Option<AfterVerification>) {
+    AFTER_VERIFICATION.with_borrow_mut(|slot| *slot = hook);
+}
+
+/// Files only the previous selector's closure names, with their sizes.
+fn exclusive_to_previous(
+    previous: &SearchOutOfCoreManifestBody,
+    current: &BTreeSet<String>,
+) -> Vec<(String, u64)> {
+    closure_files(previous)
+        .into_iter()
+        .filter(|file| !current.contains(&file.name))
+        .map(|file| (file.name, file.object.byte_length))
+        .collect::<std::collections::BTreeMap<_, _>>()
+        .into_iter()
+        .collect()
+}
+
+/// What the previous generation still costs: whether it is awaiting the
+/// current generation's verification, and the bytes of the files only it owns.
+/// Read-only; a failure to read the selectors is an error, not "no retention".
+pub fn previous_generation_retention(root: impl AsRef<Path>) -> Result<PreviousRetention> {
+    let root = root.as_ref();
+    let Some(previous) = read_selector(root, PREVIOUS_MANIFEST_FILE)? else {
+        return Ok(PreviousRetention {
+            awaiting_verification: false,
+            retained_bytes: 0,
+        });
+    };
+    let Ok((_, previous)) = previous else {
+        // Present but undecodable: awaiting, and its files are unknown.
+        return Ok(PreviousRetention {
+            awaiting_verification: true,
+            retained_bytes: 0,
+        });
+    };
+    let current = match read_selector(root, OUT_OF_CORE_MANIFEST_FILE)? {
+        Some(Ok((_, current))) => closure_names(&current),
+        _ => BTreeSet::new(),
+    };
+    Ok(PreviousRetention {
+        awaiting_verification: true,
+        retained_bytes: exclusive_to_previous(&previous, &current)
+            .iter()
+            .fold(0u64, |total, (_, bytes)| total.saturating_add(*bytes)),
+    })
+}
+
+/// Releases the previous generation once the current one is proven intact.
+///
+/// Under the root's publication lease (so no publisher interleaves): the
+/// current closure gets a FULL sha256 verification (never the budgeted lazy
+/// mode); then the selector is re-read and must still be the verified one.
+/// Only then the previous selector is removed and the files only it owned are
+/// deleted; nothing the current selector names is ever touched. Anything that
+/// is not a definitive pass keeps everything: a defect is
+/// [`PreviousKept::CurrentDamaged`] (the fallback is still needed), and every
+/// I/O error is returned as `Err`, like the damage rules of
+/// [`recover_out_of_core_projection`].
+pub fn verify_current_and_reclaim_previous(root: impl AsRef<Path>) -> Result<PreviousReclaim> {
+    let root = root.as_ref();
+    if !root.is_dir() {
+        return Ok(PreviousReclaim::NoPrevious);
+    }
+    let _lease = SearchProjectionPublishLease::acquire(root)?;
+    let previous = match read_selector(root, PREVIOUS_MANIFEST_FILE)? {
+        None => return Ok(PreviousReclaim::NoPrevious),
+        Some(Ok((_, manifest))) => Some(manifest),
+        Some(Err(_)) => None,
+    };
+    let (verified_bytes, current) = match read_selector(root, OUT_OF_CORE_MANIFEST_FILE)? {
+        None => {
+            return Ok(PreviousReclaim::Kept(PreviousKept::CurrentDamaged(defect(
+                OUT_OF_CORE_MANIFEST_FILE,
+                "missing",
+            ))))
+        }
+        Some(Err(failure)) => {
+            return Ok(PreviousReclaim::Kept(PreviousKept::CurrentDamaged(failure)))
+        }
+        Some(Ok(decoded)) => decoded,
+    };
+    let full = ProjectionRecoveryOptions {
+        verify_budget_bytes: u64::MAX,
+        force_full_verify: true,
+    };
+    match verify_closure(root, &current, &full)? {
+        Ok(ProjectionVerification::Full { .. }) => {}
+        Ok(ProjectionVerification::Lazy { .. }) => {
+            return Err(HawDBError::Storage(
+                "search projection verification was not a full sha256 pass".into(),
+            ))
+        }
+        Err(failure) => return Ok(PreviousReclaim::Kept(PreviousKept::CurrentDamaged(failure))),
+    }
+    #[cfg(test)]
+    AFTER_VERIFICATION.with_borrow_mut(|hook| {
+        if let Some(hook) = hook {
+            hook();
+        }
+    });
+    // A publication, or anything else, that replaced the selector since it
+    // was verified makes the verification stale.
+    match read_selector(root, OUT_OF_CORE_MANIFEST_FILE)? {
+        Some(Ok((bytes, _))) if bytes == verified_bytes => {}
+        _ => return Ok(PreviousReclaim::Kept(PreviousKept::SelectorChanged)),
+    }
+    // The selector goes first: a crash afterwards leaves only unreferenced
+    // files, which ordinary cleanup reclaims. A removal that is not durable
+    // leaves a previous selector whose files are gone; recovery reports it as
+    // unrecoverable and a repeat of this call finishes the job.
+    match std::fs::remove_file(root.join(PREVIOUS_MANIFEST_FILE)) {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error.into()),
+    }
+    let keep = closure_names(&current);
+    let (mut deleted_files, mut reclaimed_bytes) = (0usize, 0u64);
+    for (name, bytes) in previous
+        .as_ref()
+        .map(|previous| exclusive_to_previous(previous, &keep))
+        .unwrap_or_default()
+    {
+        if keep.contains(&name) {
+            continue;
+        }
+        match std::fs::remove_file(root.join(&name)) {
+            Ok(()) => {
+                deleted_files += 1;
+                reclaimed_bytes = reclaimed_bytes.saturating_add(bytes);
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
+        }
+    }
+    Ok(PreviousReclaim::Reclaimed {
+        deleted_files,
+        reclaimed_bytes,
+    })
+}
+
 /// Records a clean shutdown. Absent marker means unclean: the next start
 /// verifies everything. Its absence never prevents opening.
 pub fn mark_clean_shutdown(root: impl AsRef<Path>) -> std::io::Result<()> {

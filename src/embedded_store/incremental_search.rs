@@ -338,6 +338,53 @@ impl EmbeddedStoreHandle {
         )
     }
 
+    /// The previous search projection generation this store still retains:
+    /// whether it awaits the current generation's verification, and the bytes
+    /// only it owns (`None` without incremental search maintenance).
+    /// Read-only; no admission.
+    pub fn search_projection_previous_retention(
+        &self,
+    ) -> Result<Option<crate::search::projection_recovery::PreviousRetention>> {
+        let root = {
+            let store = self.read_store()?;
+            store
+                .out_of_core_search_projection()
+                .and_then(|projection| projection.maintenance.as_ref())
+                .map(|(root, _)| root.clone())
+        };
+        root.map(crate::search::projection_recovery::previous_generation_retention)
+            .transpose()
+    }
+
+    /// Fully verifies (sha256) the current search projection generation and,
+    /// only if it passes, releases the previous generation and the files only
+    /// it owns (see
+    /// [`crate::search::projection_recovery::verify_current_and_reclaim_previous`]).
+    /// Anything that is not a definitive pass keeps the previous generation.
+    ///
+    /// Admitted as `Background` maintenance (a foreground task can preempt
+    /// it) without holding the store lock. It holds the projection's
+    /// publication lease while it hashes, so a concurrent publication is
+    /// refused with the retryable `ProjectionBusy` meanwhile: call it when
+    /// the store is quiet. The engine does not schedule it by itself; a host
+    /// calls it after a compaction or publication.
+    pub fn verify_search_projection_and_reclaim_previous(
+        &self,
+    ) -> Result<crate::search::projection_recovery::PreviousReclaim> {
+        let root = {
+            let store = self.read_store()?;
+            store
+                .out_of_core_search_projection()
+                .and_then(|projection| projection.maintenance.as_ref())
+                .map(|(root, _)| root.clone())
+                .ok_or_else(|| {
+                    HawDBError::Semantic("incremental search maintenance is not configured".into())
+                })?
+        };
+        let _permit = self.admit_typed_maintenance(RuntimeWorkPriority::Background, 0, 1)?;
+        crate::search::projection_recovery::verify_current_and_reclaim_previous(root)
+    }
+
     /// The live segments of this store's out-of-core search projection
     /// (#2140), or `None` when the store has no out-of-core search projection.
     /// See [`EmbeddedStore::search_projection_segment_counts`].
