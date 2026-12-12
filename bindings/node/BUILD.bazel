@@ -25,7 +25,7 @@ cargo_build_script(
     srcs = ["build.rs"],
     crate_name = "hawdb_node",
     edition = "2024",
-    version = "0.47.0",
+    version = "0.48.0",
     deps = ["@node_crates//:napi-build"],
 )
 
@@ -35,7 +35,7 @@ rust_shared_library(
     crate_name = "hawdb_node",
     crate_root = "src/lib.rs",
     edition = "2024",
-    version = "0.47.0",
+    version = "0.48.0",
     deps = [":build_script", "//bindings/ffi:hawdb_ffi_library", "@node_crates//:napi"],
     proc_macro_deps = ["@node_crates//:napi-derive"],
 )
