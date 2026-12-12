@@ -5937,21 +5937,6 @@ fn artifact_generations_from_manifest(
     }
 }
 
-fn capture_ordinary_root_identity(
-    root: &Path,
-    context: &hawdb_storage::file_descriptors::FileOpenContext,
-) -> Result<Option<hawdb_storage::file_io::SourceDirectoryIdentity>> {
-    let directory = match hawdb_storage::file_io::SourceDirectory::capture(root, context) {
-        Ok(directory) => directory,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(error) => return Err(error.into()),
-    };
-    let identity = directory.identity();
-    // Release the directory handle immediately: 0 persistent FDs retained.
-    drop(directory);
-    Ok(Some(identity))
-}
-
 struct ResidentProducerReferences {
     descriptor: ArtifactObject,
     payload: ArtifactObject,

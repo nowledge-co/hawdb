@@ -106,10 +106,11 @@ grep -qx instance-identity-minimal-views "$fixture/snapshots/testlogs/instance-i
 # Preserve every original selection, seven isolated vector recovery selections,
 # three first-crash vector publication cases, both default WAL recovery families,
 # and the Windows legacy bootstrap retirement case (#2170).
-[[ "$(wc -l <"$fixture/commands.txt" | tr -d ' ')" == 42 ]]
+[[ "$(wc -l <"$fixture/commands.txt" | tr -d ' ')" == 43 ]]
 grep -q -- '--test_arg=api::tests::object_reclamation::legacy_file_held_without_share_delete_is_reported_in_use' "$fixture/commands.txt"
 grep -q -- '--test_arg=recovery_995' "$fixture/commands.txt"
 grep -q -- '--test_arg=api::tests::storage_recovery::wal_tail::' "$fixture/commands.txt"
+grep -q -- '--test_arg=out_of_core::migration::tests::read_only_legacy_windows_reader_holds_the_publication_lock_until_close' "$fixture/commands.txt"
 grep -q -- '--test_arg=resident_diskann::tests::' "$fixture/commands.txt"
 grep -q -- '--test_arg=vector_index_incremental --test_arg=vector_index_canonical_completion' "$fixture/commands.txt"
 grep -q -- '--test_arg=--skip --test_arg=api::tests::power_loss::consumer_vector_incremental::faults:: --test_arg=--nocapture' "$fixture/commands.txt"

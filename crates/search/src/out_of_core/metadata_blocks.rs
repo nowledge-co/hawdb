@@ -724,6 +724,11 @@ pub(super) fn read_index(
     Ok(MetadataIndex { header, entries })
 }
 
+pub(super) struct MetadataBlock {
+    bytes: Vec<u8>,
+    _memory: Option<hawdb_executor::QueryMemoryLease>,
+}
+
 /// Reads, CRC-verifies, and decodes one metadata block.
 pub(super) fn read_block(
     artifact: &SearchOutOfCoreSegmentReader,
@@ -733,7 +738,7 @@ pub(super) fn read_block(
     metrics: &mut SearchOutOfCoreMetrics,
     memory: Option<&QueryMemoryAccount>,
     context: Option<QueryContext<'_>>,
-) -> Result<Vec<u8>> {
+) -> Result<MetadataBlock> {
     if u64::from(entry.uncompressed_len) > max_uncompressed_bytes {
         return Err(invalid("block exceeds max uncompressed metadata limit"));
     }
@@ -744,7 +749,7 @@ pub(super) fn read_block(
     } else {
         add(compressed_len, uncompressed_len)?
     };
-    let _lease = memory
+    let mut lease = memory
         .map(|account| account.reserve(reserve_bytes))
         .transpose()?;
     let payload = read_range_bytes(
@@ -771,14 +776,23 @@ pub(super) fn read_block(
             payload
         }
         CODEC_ZSTD => {
-            let mut decoded = Vec::with_capacity(uncompressed_len);
+            let mut decoded = vec![0; uncompressed_len];
             let mut decoder = hawdb_storage::compression::Decoder::new(payload.as_slice())
                 .map_err(|error| invalid(format!("block zstd decode init failed: {error}")))?;
-            std::io::Read::take(&mut decoder, u64::from(entry.uncompressed_len) + 1)
-                .read_to_end(&mut decoded)
+            decoder
+                .read_exact(&mut decoded)
                 .map_err(|error| invalid(format!("block zstd decode failed: {error}")))?;
-            if decoded.len() != uncompressed_len {
+            if decoder
+                .read(&mut [0])
+                .map_err(|error| invalid(format!("block zstd decode failed: {error}")))?
+                != 0
+            {
                 return Err(invalid("decompressed block length mismatch"));
+            }
+            drop(decoder);
+            drop(payload);
+            if let Some(lease) = &mut lease {
+                lease.shrink(compressed_len);
             }
             decoded
         }
@@ -798,7 +812,10 @@ pub(super) fn read_block(
     metrics.peak_metadata_segment_bytes = metrics
         .peak_metadata_segment_bytes
         .max(decoded.len() as u64);
-    Ok(decoded)
+    Ok(MetadataBlock {
+        bytes: decoded,
+        _memory: lease,
+    })
 }
 
 fn parse_block_records(
@@ -976,7 +993,7 @@ pub(super) fn visit_segment(
                 Some(context),
             )?;
             parse_block_records(
-                &block,
+                &block.bytes,
                 entry,
                 plan.keys(),
                 Some(&local),
@@ -1000,7 +1017,7 @@ pub(super) fn visit_segment(
             Some(context),
         )?;
         parse_block_records(
-            &block,
+            &block.bytes,
             entry,
             plan.keys(),
             None,
@@ -1066,7 +1083,7 @@ pub(super) fn read_documents_by_ids(
             context,
         )?;
         let mut matched = 0usize;
-        parse_block_records(&block, entry, None, None, memory, |document| {
+        parse_block_records(&block.bytes, entry, None, None, memory, |document| {
             if wanted.contains(document.id.as_str()) {
                 matched += 1;
                 visit(document)?;
@@ -1124,7 +1141,7 @@ pub(super) fn read_block_for_id(
         None,
     )?;
     let mut docs = Vec::with_capacity(entry.document_count as usize);
-    parse_block_records(&block, entry, None, None, Some(memory), |document| {
+    parse_block_records(&block.bytes, entry, None, None, Some(memory), |document| {
         docs.push(SearchMetadataDocument {
             id: document.id.clone(),
             vector_ordinal: document.vector_ordinal,
@@ -1167,7 +1184,7 @@ pub(super) fn read_all_documents(
             memory,
             None,
         )?;
-        parse_block_records(&block, entry, keys, None, memory, |document| {
+        parse_block_records(&block.bytes, entry, keys, None, memory, |document| {
             if let Some(ordinal) = document.vector_ordinal {
                 if Some(ordinal) != layout.vector_ordinal_base.checked_add(vector_count as u64) {
                     return Err(invalid("vector ordinals differ from layout"));

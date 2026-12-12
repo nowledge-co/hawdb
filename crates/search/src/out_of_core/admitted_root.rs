@@ -409,19 +409,25 @@ pub(super) fn open(context: OpenContext<'_, '_>) -> Result<OpenedRoot> {
     // Pending capture is installed and the exact head inode is open. Decode,
     // validation and artifact hydration need not retain our publication lease.
     drop(owned_publication);
-    let root_identity = if admission.is_none() {
-        super::capture_ordinary_root_identity(&root, &project_files.io_context())?
+    let directory = if admission.is_none() {
+        Some(hawdb_storage::file_io::SourceDirectory::capture(
+            &root,
+            &project_files.io_context(),
+        )?)
     } else {
         None
     };
-    let serving_access = if admission.is_none() && !allow_under_exclusive_migration {
-        root_identity
-            .map(|identity| super::root_registry::ServingReaderGuard::acquire(&root, identity))
+    let root_identity = directory.as_ref().map(|directory| directory.identity());
+    let serving_access = if allow_under_exclusive_migration {
+        None
+    } else {
+        directory
+            .as_ref()
+            .map(super::root_registry::ServingReaderGuard::acquire)
             .transpose()?
             .map(Arc::new)
-    } else {
-        None
     };
+    drop(directory);
     let bytes = match admission {
         Some(admission) => {
             let head = head.as_ref().expect("admitted capture opened its head");

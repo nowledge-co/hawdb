@@ -148,7 +148,9 @@ pub struct SearchStorageMigrationReport {
     pub new_min_reader_version: u16,
     pub previous_generation: u64,
     pub new_generation: u64,
+    /// Total length of the artifacts referenced by the previous selector.
     pub previous_disk_bytes: u64,
+    /// Total length of the artifacts referenced by the newly selected generation.
     pub new_disk_bytes: u64,
     pub document_count: usize,
     /// Peak working memory (bytes) tracked across the streaming rewrite ledger
@@ -233,11 +235,15 @@ fn manifest_artifact_bytes(manifest: &SearchOutOfCoreManifestBody) -> u64 {
                 .saturating_add(segment.vector_payload_len)
                 .saturating_add(segment.layout_len)
                 .saturating_add(segment.lexical_manifest_len)
+                .saturating_add(segment.objects.lexical_payload.byte_length)
                 .saturating_add(segment.rabitq_artifact_len.unwrap_or(0))
         })
         .sum();
     let mutations: u64 = manifest.mutation_runs.iter().map(|run| run.len).sum();
-    segments.saturating_add(mutations)
+    let snapshot = manifest
+        .resident_snapshot
+        .map_or(0, |snapshot| snapshot.object.byte_length);
+    segments.saturating_add(mutations).saturating_add(snapshot)
 }
 
 /// Proof of writable exclusive database startup ownership required before
@@ -406,8 +412,11 @@ impl SearchOutOfCoreReader {
         // serialized against any competing migration across processes.
         let lease =
             SearchProjectionPublishLease::acquire_with_context(&root, &memory, &preflight_task)?;
-        let directory = hawdb_storage::file_io::SourceDirectory::capture_for_path(&root)?;
-        let exclusive_guard = super::root_registry::ExclusiveMigrationGuard::acquire(directory)?;
+        if lease.has_readers() {
+            return Err(HawDBError::ProjectionBusy);
+        }
+        let exclusive_guard = lease
+            .with_captured_directory(super::root_registry::ExclusiveMigrationGuard::acquire)?;
         let reader = Self::open_for_exclusive_migration(
             &root,
             config.clone(),
@@ -480,23 +489,12 @@ impl SearchOutOfCoreReader {
             self.manifest.import_source_graph_commit_epoch;
         build_options.vector_scoring = self.manifest.vector_scoring;
         build_options.analyzer_lexicon = self.analyzer_lexicon.clone();
-        if build_options.embedding_manifest.is_none()
-            && let (Some(model), Some(dimension)) = (
-                self.manifest.embedding_model.clone(),
-                self.manifest.embedding_dimension,
-            )
-        {
-            build_options.embedding_manifest = Some(SearchEmbeddingManifest {
-                model,
-                dimension,
-                version: self.manifest.embedding_version.clone(),
-            });
-        }
-        if build_options.vector_index_descriptor.is_none()
-            && let Some(binding) = &self.manifest.vector_index_binding
-        {
-            build_options.vector_index_descriptor = Some(crate::vector_index::decode(binding)?);
-        }
+        build_options.embedding_manifest = self.embedding_manifest();
+        build_options.vector_index_descriptor = self.vector_index_descriptor()?;
+        build_options.lexical_max_document_source_bytes =
+            self.lexical_source_policy.max_document_source_bytes();
+        build_options.lexical_max_document_tokens =
+            self.lexical_source_policy.max_document_tokens();
 
         let mut writer = SearchOutOfCoreGenerationWriter::create_with_context(
             &self.root,

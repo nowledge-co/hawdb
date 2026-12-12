@@ -143,8 +143,8 @@ fn ordinary_reader_protects(
         .is_some_and(|root_pins| root_pins.contains_key(&key))
 }
 
-pub(in crate::out_of_core) const SEARCH_PROJECTION_ACCESS_LOCK_FILE: &str =
-    ".search_projection.access.lock";
+#[cfg(not(unix))]
+const SEARCH_PROJECTION_ACCESS_LOCK_FILE: &str = ".search_projection.access.lock";
 
 #[derive(Default)]
 struct RootServingAccess {
@@ -164,33 +164,42 @@ struct RootServingAccess {
 static SERVING_ACCESS: LazyLock<Mutex<BTreeMap<SourceDirectoryIdentity, RootServingAccess>>> =
     LazyLock::new(|| Mutex::new(BTreeMap::new()));
 
-fn open_serving_shared_lock(root: &Path) -> Result<Option<File>> {
-    let directory = SourceDirectory::capture_for_path(root)?;
-    open_serving_shared_lock_in_directory(&directory)
-}
-
-fn open_serving_shared_lock_in_directory(directory: &SourceDirectory) -> Result<Option<File>> {
+fn open_access_lock(directory: &SourceDirectory, shared: bool) -> Result<File> {
     let context = directory.operation_context();
     let _operation = context.internal_operation()?;
-    let lock_file = match directory.open_lock_file(
+    #[cfg(unix)]
+    let file = directory.open_directory_lock(&context)?;
+    #[cfg(not(unix))]
+    let file = match directory.open_lock_file(
         &context,
         SEARCH_PROJECTION_ACCESS_LOCK_FILE,
         SourceDirectoryLockMode::ReadWriteCreate,
     ) {
-        Ok(file) => file,
-        // On read-only media where no access lock file exists yet,
-        // `open_lock_file` falls back to `ReadExisting` and reports `NotFound`.
-        // A read-only directory cannot run exclusive format migration anyway.
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(error) => return Err(error.into()),
+        // A read-only view of a legacy projection can coexist with a writable
+        // view in another process. Migration must hold its publication lock,
+        // so a shared hold there excludes migration until this reader closes.
+        Err(error) if shared && error.kind() == std::io::ErrorKind::NotFound => directory
+            .open_lock_file(
+                &context,
+                super::publish_lease::SEARCH_PROJECTION_PUBLISH_LOCK_FILE,
+                SourceDirectoryLockMode::ReadExisting,
+            )?,
+        result => result?,
     };
-    if let Err(error) = lock_file.try_lock_shared() {
-        return match error {
-            std::fs::TryLockError::WouldBlock => Err(HawDBError::ProjectionBusy),
-            std::fs::TryLockError::Error(error) => Err(error.into()),
-        };
+    let acquired = if shared {
+        file.try_lock_shared()
+    } else {
+        file.try_lock()
+    };
+    acquired.map_err(lock_error)?;
+    Ok(file)
+}
+
+fn lock_error(error: std::fs::TryLockError) -> HawDBError {
+    match error {
+        std::fs::TryLockError::WouldBlock => HawDBError::ProjectionBusy,
+        std::fs::TryLockError::Error(error) => error.into(),
     }
-    Ok(Some(lock_file))
 }
 
 #[derive(Debug)]
@@ -199,10 +208,8 @@ pub(in crate::out_of_core) struct ServingReaderGuard {
 }
 
 impl ServingReaderGuard {
-    pub(in crate::out_of_core) fn acquire(
-        root: &Path,
-        identity: SourceDirectoryIdentity,
-    ) -> Result<Self> {
+    pub(in crate::out_of_core) fn acquire(directory: &SourceDirectory) -> Result<Self> {
+        let identity = directory.identity();
         let mut table = SERVING_ACCESS
             .lock()
             .unwrap_or_else(|error| error.into_inner());
@@ -216,18 +223,11 @@ impl ServingReaderGuard {
             .get(&identity)
             .is_none_or(|entry| entry.active_readers == 0);
         let shared_lock = if needs_shared_lock {
-            open_serving_shared_lock(root)?
+            Some(open_access_lock(directory, true)?)
         } else {
             None
         };
         let entry = table.entry(identity).or_default();
-        if entry.exclusive_migration {
-            if let Some(file) = shared_lock {
-                let _ = file.unlock();
-                drop(file);
-            }
-            return Err(HawDBError::ProjectionBusy);
-        }
         let Some(next) = entry.active_readers.checked_add(1) else {
             if let Some(file) = shared_lock {
                 let _ = file.unlock();
@@ -269,7 +269,6 @@ impl Drop for ServingReaderGuard {
 #[derive(Debug)]
 pub(in crate::out_of_core) struct ExclusiveMigrationGuard {
     identity: SourceDirectoryIdentity,
-    directory: SourceDirectory,
     lock_file: Option<File>,
     released: bool,
 }
@@ -281,7 +280,7 @@ impl ExclusiveMigrationGuard {
     /// Fails immediately with [`HawDBError::ProjectionBusy`] if any serving
     /// reader is open in this process or any other process, or if another
     /// startup migration is active.
-    pub(in crate::out_of_core) fn acquire(directory: SourceDirectory) -> Result<Self> {
+    pub(in crate::out_of_core) fn acquire(directory: &SourceDirectory) -> Result<Self> {
         let identity = directory.identity();
         let mut table = SERVING_ACCESS
             .lock()
@@ -292,24 +291,11 @@ impl ExclusiveMigrationGuard {
         {
             return Err(HawDBError::ProjectionBusy);
         }
-        let context = directory.operation_context();
-        let _operation = context.internal_operation()?;
-        let lock_file = directory.open_lock_file(
-            &context,
-            SEARCH_PROJECTION_ACCESS_LOCK_FILE,
-            SourceDirectoryLockMode::ReadWriteCreate,
-        )?;
-        if let Err(error) = lock_file.try_lock() {
-            return match error {
-                std::fs::TryLockError::WouldBlock => Err(HawDBError::ProjectionBusy),
-                std::fs::TryLockError::Error(error) => Err(error.into()),
-            };
-        }
+        let lock_file = open_access_lock(directory, false)?;
         let entry = table.entry(identity).or_default();
         entry.exclusive_migration = true;
         Ok(Self {
             identity,
-            directory,
             lock_file: Some(lock_file),
             released: false,
         })
@@ -322,30 +308,23 @@ impl ExclusiveMigrationGuard {
     pub(in crate::out_of_core) fn transition_to_serving_reader(
         mut self,
     ) -> Result<ServingReaderGuard> {
+        // The publication lease remains held through the unlock/relock pair.
+        // Reuse this exact handle, including its project descriptor admission.
+        let file = self
+            .lock_file
+            .as_ref()
+            .expect("exclusive guard holds its lock");
+        file.unlock()?;
+        file.try_lock_shared().map_err(lock_error)?;
         let mut table = SERVING_ACCESS
             .lock()
             .unwrap_or_else(|error| error.into_inner());
-        if let Some(file) = self.lock_file.take() {
-            let _ = file.unlock();
-            drop(file);
-        }
-        let shared_lock = match open_serving_shared_lock_in_directory(&self.directory) {
-            Ok(lock) => lock,
-            Err(error) => {
-                if let Some(entry) = table.get_mut(&self.identity) {
-                    entry.exclusive_migration = false;
-                    if entry.active_readers == 0 {
-                        table.remove(&self.identity);
-                    }
-                }
-                self.released = true;
-                return Err(error);
-            }
-        };
-        let entry = table.entry(self.identity).or_default();
+        let entry = table
+            .get_mut(&self.identity)
+            .expect("exclusive guard is registered");
         entry.exclusive_migration = false;
-        entry.active_readers = entry.active_readers.saturating_add(1);
-        entry.shared_lock = shared_lock;
+        entry.active_readers = 1;
+        entry.shared_lock = self.lock_file.take();
         self.released = true;
         Ok(ServingReaderGuard {
             identity: self.identity,

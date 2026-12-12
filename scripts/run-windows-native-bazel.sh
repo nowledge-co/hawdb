@@ -129,6 +129,7 @@ case "$shard" in
     rust_case resident-diskann-cache "$search" search_all positive 1 resident_diskann::tests::
     rust_case held-generation-spool "$search" search_all positive 1 generation_spool
     rust_case captured-publication-capacity "$search" search_all positive 1 out_of_core::publish_lease::tests::captured_lease
+    rust_case read-only-search-migration-lock "$search" search_all 1 1 out_of_core::migration::tests::read_only_legacy_windows_reader_holds_the_publication_lock_until_close --exact
     rust_case consumer-publication-refusal "$search" search_all 1 1 consumer::tests::windows_publication_refusal_preserves_receipt_and_native_lease --exact
     ;;
   consumers)

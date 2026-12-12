@@ -85,6 +85,14 @@ fn open_migrated(
     root: &Path,
     options: &SearchStorageMigrationOptions,
 ) -> Result<(SearchOutOfCoreReader, SearchStorageMigrationReport)> {
+    open_migrated_with_policy(root, options, crate::SearchLexicalSourcePolicy::default())
+}
+
+fn open_migrated_with_policy(
+    root: &Path,
+    options: &SearchStorageMigrationOptions,
+    policy: crate::SearchLexicalSourcePolicy,
+) -> Result<(SearchOutOfCoreReader, SearchStorageMigrationReport)> {
     let graph_dir = TempDir::new("mig-owner-lease");
     let graph_lease = hawdb_storage::ownership::DatabaseDirectoryLease::acquire(&graph_dir.0)
         .map_err(|error| HawDBError::Execution(format!("test graph lease failed: {error}")))?;
@@ -93,11 +101,102 @@ fn open_migrated(
         root,
         SearchOutOfCoreConfig::default(),
         crate::SearchAnalyzerLexicon::default(),
-        crate::SearchLexicalSourcePolicy::default(),
+        policy,
         options,
         ownership,
     )?;
     preflighted.execute()
+}
+
+#[test]
+fn startup_migration_keeps_the_model_that_produced_the_vectors() {
+    let dir = TempDir::new("source-model");
+    let source = SearchEmbeddingManifest {
+        model: "source-model".into(),
+        dimension: 4,
+        version: Some("1".into()),
+    };
+    let mut writer = SearchOutOfCoreGenerationWriter::create(
+        &dir.0,
+        SearchOutOfCoreGenerationBuildOptions {
+            embedding_manifest: Some(source.clone()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let docs = sample_documents(1, 4);
+    writer.push(docs[0].clone()).unwrap();
+    writer.finish().unwrap();
+
+    let mut options =
+        SearchStorageMigrationOptions::new(SearchOutOfCoreStorageFormat::MetadataBlocks, true);
+    options.build_options.embedding_manifest = Some(SearchEmbeddingManifest {
+        model: "unrelated-model".into(),
+        ..source.clone()
+    });
+    let (reader, _) = open_migrated(&dir.0, &options).unwrap();
+    assert_eq!(reader.embedding_manifest(), Some(source));
+    assert_documents_bit_exact(
+        &reader
+            .hydrate_documents(std::slice::from_ref(&docs[0].id))
+            .unwrap()
+            .documents,
+        &docs,
+    );
+}
+
+#[test]
+fn startup_migration_keeps_host_lexical_source_limits() {
+    let dir = TempDir::new("source-limits");
+    let policy =
+        crate::SearchLexicalSourcePolicy::new(std::num::NonZeroU64::new(6 * 1024 * 1024).unwrap())
+            .unwrap();
+    let mut docs = sample_documents(1, 4);
+    docs[0].content = " ".repeat(5 * 1024 * 1024);
+    let mut writer = SearchOutOfCoreGenerationWriter::create_with_source_policy(
+        &dir.0,
+        Default::default(),
+        policy,
+    )
+    .unwrap();
+    writer.push(docs[0].clone()).unwrap();
+    writer.finish().unwrap();
+
+    let options =
+        SearchStorageMigrationOptions::new(SearchOutOfCoreStorageFormat::MetadataBlocks, true);
+    let (reader, _) = open_migrated_with_policy(&dir.0, &options, policy).unwrap();
+    assert_documents_bit_exact(
+        &reader
+            .hydrate_documents(std::slice::from_ref(&docs[0].id))
+            .unwrap()
+            .documents,
+        &docs,
+    );
+}
+
+#[test]
+fn startup_migration_counts_the_files_in_each_selected_closure() {
+    fn selected_bytes(root: &Path) -> u64 {
+        let lease = SearchProjectionPublishLease::acquire(root).unwrap();
+        consumer_producer_references(&lease)
+            .unwrap()
+            .artifacts
+            .into_iter()
+            .map(|(name, _)| std::fs::metadata(root.join(name)).unwrap().len())
+            .sum()
+    }
+
+    let dir = TempDir::new("selected-bytes");
+    let mut index = crate::SearchIndex::open(&dir.0).unwrap();
+    index.upsert(sample_documents(1, 4).pop().unwrap()).unwrap();
+    index.checkpoint().unwrap();
+    drop(index);
+    let before = selected_bytes(&dir.0);
+    let options =
+        SearchStorageMigrationOptions::new(SearchOutOfCoreStorageFormat::MetadataBlocks, true);
+    let (_, report) = open_migrated(&dir.0, &options).unwrap();
+    assert_eq!(report.previous_disk_bytes, before);
+    assert_eq!(report.new_disk_bytes, selected_bytes(&dir.0));
 }
 
 fn build_projection(
@@ -2200,4 +2299,184 @@ fn realistic_paired_format_measurement() {
             );
         }
     }
+}
+
+#[test]
+fn metadata_block_remains_charged_until_consumed() {
+    use hawdb_executor::{QueryMemoryClass, QueryMemoryLedger};
+    let dir = TempDir::new("metadata-block-lease");
+    build_projection(
+        &dir.0,
+        &sample_documents(12, 4),
+        SearchOutOfCoreStorageFormat::MetadataBlocks,
+        None,
+    );
+    let reader = SearchOutOfCoreReader::open(&dir.0).unwrap();
+    let artifact = &reader.segments[0];
+    let segment = &artifact.descriptor.segments[0];
+    let range = SearchOutOfCoreReader::artifact_layout_range(artifact, segment.segment_id)
+        .unwrap()
+        .metadata;
+    let mut metrics = SearchOutOfCoreMetrics::default();
+    let index = metadata_blocks::read_index(artifact, segment, range, &mut metrics, None).unwrap();
+    let entry = &index.entries[0];
+    let limit = std::num::NonZeroUsize::new(1024 * 1024).unwrap();
+    let ledger = QueryMemoryLedger::new(limit);
+    let account = ledger.account(QueryMemoryClass::ExternalRead, "metadata block", limit);
+    let block = metadata_blocks::read_block(
+        artifact,
+        range,
+        entry,
+        limit.get() as u64,
+        &mut metrics,
+        Some(&account),
+        None,
+    )
+    .unwrap();
+    assert_eq!(
+        limit.get() - account.available_bytes(),
+        entry.uncompressed_len as usize
+    );
+    drop(block);
+    assert_eq!(account.available_bytes(), limit.get());
+}
+
+#[cfg(unix)]
+#[test]
+fn legacy_read_only_reader_holds_native_migration_exclusion_and_allows_publication() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = TempDir::new("read-only-serving-lock");
+    build_projection(
+        &dir.0,
+        &sample_documents(1, 2),
+        SearchOutOfCoreStorageFormat::Compatible,
+        None,
+    );
+    let permissions = std::fs::metadata(&dir.0).unwrap().permissions();
+    std::fs::set_permissions(&dir.0, std::fs::Permissions::from_mode(0o555)).unwrap();
+    let reader = SearchOutOfCoreReader::open(&dir.0);
+    std::fs::set_permissions(&dir.0, permissions).unwrap();
+    let reader = reader.unwrap();
+    assert!(!dir.0.join(".search_projection.access.lock").exists());
+    // An independent file description bypasses the process-local readers table,
+    // as a writer accessing the same inode through a writable mount would.
+    let writer = std::fs::File::open(&dir.0).unwrap();
+    assert!(matches!(
+        writer.try_lock(),
+        Err(std::fs::TryLockError::WouldBlock)
+    ));
+    drop(SearchProjectionPublishLease::acquire(&dir.0).unwrap());
+    drop(reader);
+    writer.try_lock().unwrap();
+    assert!(matches!(
+        SearchOutOfCoreReader::open(&dir.0),
+        Err(HawDBError::ProjectionBusy)
+    ));
+    writer.unlock().unwrap();
+    SearchOutOfCoreReader::open(&dir.0).unwrap();
+}
+
+#[test]
+fn startup_migration_refuses_live_admitted_reader() {
+    use crate::build_memory::{
+        read::{tests::governor, ReadAdmission, ReadPermit},
+        BuildMemory,
+    };
+    use crate::out_of_core::admitted_root::{self, OpenContext};
+
+    let dir = TempDir::new("admitted-serving-lock");
+    let project = hawdb_storage::file_descriptors::ProjectFileDescriptors::acquire(
+        &dir.0,
+        hawdb_storage::file_descriptors::DEFAULT_MAX_OPEN_FILES,
+    )
+    .unwrap();
+    build_projection(
+        &dir.0,
+        &sample_documents(1, 2),
+        SearchOutOfCoreStorageFormat::Compatible,
+        None,
+    );
+    let governor = governor();
+    let permit = governor
+        .try_admit(
+            hawdb_qos::RuntimeWorkRequest::background_maintenance(16 << 20).with_io_wave_slots(1),
+        )
+        .unwrap();
+    let task = permit.bind_task_context(Default::default());
+    let memory = BuildMemory::new(&task).unwrap();
+    let admission = ReadAdmission {
+        memory: &memory,
+        task: &task,
+        permit: ReadPermit::Governed(&permit),
+    };
+    let reader = admitted_root::open(OpenContext {
+        root: &dir.0,
+        publication: None,
+        stationary: None,
+        expected_stationary_manifest: None,
+        config: Default::default(),
+        analyzer_lexicon: Default::default(),
+        lexical_term_policy: Default::default(),
+        lexical_source_policy: Default::default(),
+        admission: Some(&admission),
+        project: Some(&project),
+        max_artifact_read_bytes: 32 << 20,
+        allow_under_exclusive_migration: false,
+    })
+    .unwrap();
+    let options =
+        SearchStorageMigrationOptions::new(SearchOutOfCoreStorageFormat::CompactDeduplicated, true);
+    assert!(matches!(
+        open_migrated(&dir.0, &options),
+        Err(HawDBError::ProjectionBusy)
+    ));
+    drop(reader);
+    assert!(open_migrated(&dir.0, &options).unwrap().1.migrated);
+}
+
+#[cfg(windows)]
+#[test]
+fn read_only_legacy_windows_reader_holds_the_publication_lock_until_close() {
+    use std::process::Command;
+
+    let dir = TempDir::new("windows-read-only-serving-lock");
+    build_projection(
+        &dir.0,
+        &sample_documents(1, 2),
+        SearchOutOfCoreStorageFormat::Compatible,
+        None,
+    );
+    let access = dir.0.join(".search_projection.access.lock");
+    if access.exists() {
+        // A pre-access-lock legacy generation predates this coordination file.
+        std::fs::remove_file(&access).unwrap();
+    }
+    // Restrict file creation on this directory only. Existing projection and
+    // lock files retain their ACLs. The well-known SID is language-independent.
+    let deny = Command::new("icacls")
+        .arg(&dir.0)
+        .args(["/deny", "*S-1-1-0:(WD)"])
+        .output()
+        .unwrap();
+    assert!(deny.status.success(), "{deny:?}");
+    let reader = SearchOutOfCoreReader::open(&dir.0);
+    let restore = Command::new("icacls")
+        .arg(&dir.0)
+        .args(["/remove:d", "*S-1-1-0"])
+        .output()
+        .unwrap();
+    assert!(restore.status.success(), "{restore:?}");
+    let reader = reader.unwrap();
+    assert!(!access.exists());
+    // A separate writer now has a writable view of the very same directory.
+    assert!(matches!(
+        SearchProjectionPublishLease::acquire(&dir.0),
+        Err(HawDBError::ProjectionBusy)
+    ));
+    drop(reader);
+    let reader = SearchOutOfCoreReader::open(&dir.0).unwrap();
+    assert!(access.is_file());
+    drop(SearchProjectionPublishLease::acquire(&dir.0).unwrap());
+    drop(reader);
 }
