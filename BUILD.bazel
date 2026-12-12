@@ -351,7 +351,7 @@ _HAWDB_DEFAULT_FEATURES = windows_native_features(
 
 rust_library(
     name = "hawdb",
-    version = "0.47.0",
+    version = "0.48.0",
     crate_name = "hawdb",
     crate_root = "src/lib.rs",
     crate_features = _HAWDB_DEFAULT_FEATURES,
@@ -368,7 +368,7 @@ rust_library(
 # Matches `--no-default-features --features full-text-search` for embedded hosts.
 rust_library(
     name = "hawdb_graph_text",
-    version = "0.47.0",
+    version = "0.48.0",
     crate_name = "hawdb",
     crate_root = "src/lib.rs",
     crate_features = ["full-text-search"],
@@ -383,7 +383,7 @@ rust_library(
 # Minimal capability profile. Compression is supplied by the host.
 rust_library(
     name = "hawdb_minimal",
-    version = "0.47.0",
+    version = "0.48.0",
     crate_features = windows_native_features("hawdb", []),
     crate_name = "hawdb",
     crate_root = "src/lib.rs",

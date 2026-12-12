@@ -14,7 +14,7 @@
 
 name = "nowledge-co/hawdb"
 
-version = "0.47.0"
+version = "0.48.0"
 
 preferred_target = "native"
 
