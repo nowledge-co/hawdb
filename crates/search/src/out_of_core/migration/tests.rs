@@ -2348,6 +2348,71 @@ fn metadata_index_admits_prefetch_frame_and_retained_boundary_ids() {
 }
 
 #[test]
+fn text_seed_cache_retains_the_decoded_metadata_charge() {
+    use hawdb_executor::{QueryMemoryClass, QueryMemoryLedger};
+    let dir = TempDir::new("text-seed-cache-lease");
+    let mut docs = sample_documents(2, 4);
+    for doc in &mut docs {
+        doc.metadata = (0..12).map(|i| (format!("k{i}"), "v".into())).collect();
+    }
+    build_projection(
+        &dir.0,
+        &docs,
+        SearchOutOfCoreStorageFormat::MetadataBlocks,
+        None,
+    );
+    let reader = SearchOutOfCoreReader::open(&dir.0).unwrap();
+    let artifact = &reader.segments[0];
+    let segment = &artifact.descriptor.segments[0];
+    let layout =
+        SearchOutOfCoreReader::artifact_layout_range(artifact, segment.segment_id).unwrap();
+    let target = metadata_blocks::SegmentRef {
+        artifact,
+        segment,
+        layout,
+        max_uncompressed_bytes: u64::MAX,
+    };
+    let expected_bytes = docs
+        .iter()
+        .map(|doc| {
+            size_of::<SearchMetadataDocument>()
+                + doc.id.len()
+                + doc
+                    .metadata
+                    .iter()
+                    .map(|(key, value)| {
+                        crate::build_memory::MAP_ENTRY_BYTES + key.len() + value.len()
+                    })
+                    .sum::<usize>()
+        })
+        .sum::<usize>();
+    for bytes in [expected_bytes * 2, expected_bytes - 1] {
+        let limit = std::num::NonZeroUsize::new(bytes).unwrap();
+        let account = QueryMemoryLedger::new(limit).account(
+            QueryMemoryClass::ExternalRead,
+            "text seed",
+            limit,
+        );
+        let result = metadata_blocks::read_block_for_id(
+            target,
+            &docs[0].id,
+            &mut SearchOutOfCoreMetrics::default(),
+            &account,
+            &RuntimeTaskContext::default(),
+        );
+        if bytes >= expected_bytes {
+            let (_, cached, charge) = result.unwrap();
+            assert_eq!(cached.len(), docs.len());
+            assert_eq!(charge.bytes(), expected_bytes);
+            assert_eq!(bytes - account.available_bytes(), expected_bytes);
+        } else {
+            assert!(matches!(result, Err(HawDBError::ResourceBudgetExceeded(_))));
+        }
+        assert_eq!(account.available_bytes(), bytes);
+    }
+}
+
+#[test]
 fn metadata_block_remains_charged_until_consumed() {
     use hawdb_executor::{QueryMemoryClass, QueryMemoryLedger};
     let dir = TempDir::new("metadata-block-lease");

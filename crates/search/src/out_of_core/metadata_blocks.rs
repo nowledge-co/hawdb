@@ -850,19 +850,27 @@ pub(super) fn read_block(
     })
 }
 
+enum RecordMemory<'a> {
+    Temporary(Option<&'a QueryMemoryAccount>),
+    Cached(&'a mut hawdb_executor::QueryMemoryLease),
+}
+
 fn parse_block_records(
     block: &[u8],
     entry: &BlockEntry,
     keys: Option<&crate::MetadataKeys>,
     selected_local: Option<&[usize]>,
-    memory: Option<&QueryMemoryAccount>,
-    mut visit: impl FnMut(&SearchMetadataDocument) -> Result<()>,
+    mut memory: RecordMemory<'_>,
+    mut visit: impl FnMut(SearchMetadataDocument) -> Result<()>,
 ) -> Result<()> {
     let mut at = 0usize;
     let mut count = 0u32;
     let mut previous_id: Option<&str> = None;
     let mut selected_pos = 0usize;
     while at < block.len() {
+        if count == entry.document_count {
+            return Err(invalid("more records than declared in block"));
+        }
         if at + RECORD_PREFIX_BYTES > block.len() {
             return Err(invalid("record header is truncated"));
         }
@@ -898,11 +906,7 @@ fn parse_block_records(
         };
 
         let pairs_start = at;
-        let mut decode_bytes = if include {
-            add(size_of::<SearchMetadataDocument>(), id.len())?
-        } else {
-            0
-        };
+        let mut owned_bytes = id.len();
         for _ in 0..metadata_count {
             if at + PAIR_PREFIX_BYTES > block.len() {
                 return Err(invalid("metadata pair header is truncated"));
@@ -921,17 +925,25 @@ fn parse_block_records(
                 let key_str = std::str::from_utf8(&block[at..at + key_len])
                     .map_err(|_| invalid("metadata key is not UTF-8"))?;
                 if keys.is_none_or(|allowed| allowed.contains_plain(key_str)) {
-                    decode_bytes =
-                        add(decode_bytes, add(add(key_len, val_len)?, MAP_ENTRY_BYTES)?)?;
+                    owned_bytes = add(owned_bytes, add(add(key_len, val_len)?, MAP_ENTRY_BYTES)?)?;
                 }
             }
             at = pair_end;
         }
 
         if include {
-            let _doc_lease = memory
-                .map(|account| account.reserve(decode_bytes))
-                .transpose()?;
+            let _temporary = match &mut memory {
+                RecordMemory::Temporary(account) => account
+                    .map(|account| {
+                        account.reserve(add(size_of::<SearchMetadataDocument>(), owned_bytes)?)
+                    })
+                    .transpose()?,
+                RecordMemory::Cached(lease) => {
+                    // The cache admitted its Vec slots before decoding the block.
+                    lease.grow(owned_bytes)?;
+                    None
+                }
+            };
             let mut metadata = BTreeMap::new();
             let mut cursor = pairs_start;
             for _ in 0..metadata_count {
@@ -955,7 +967,7 @@ fn parse_block_records(
                 vector_ordinal: (has_vector == 1).then_some(vector_ordinal),
                 metadata,
             };
-            visit(&document)?;
+            visit(document)?;
         }
         count = count
             .checked_add(1)
@@ -1036,8 +1048,8 @@ pub(super) fn visit_segment(
                 entry,
                 plan.keys(),
                 Some(&local),
-                Some(context.memory),
-                &mut visit,
+                RecordMemory::Temporary(Some(context.memory)),
+                |document| visit(&document),
             )?;
         }
         return Ok(());
@@ -1060,7 +1072,7 @@ pub(super) fn visit_segment(
             entry,
             plan.keys(),
             None,
-            Some(context.memory),
+            RecordMemory::Temporary(Some(context.memory)),
             |document| {
                 if let Some(ordinal) = document.vector_ordinal {
                     if Some(ordinal) != layout.vector_ordinal_base.checked_add(vector_count as u64)
@@ -1069,7 +1081,7 @@ pub(super) fn visit_segment(
                     }
                     vector_count = add(vector_count, 1)?;
                 }
-                visit(document)
+                visit(&document)
             },
         )?;
     }
@@ -1122,13 +1134,20 @@ pub(super) fn read_documents_by_ids(
             context,
         )?;
         let mut matched = 0usize;
-        parse_block_records(&block.bytes, entry, None, None, memory, |document| {
-            if wanted.contains(document.id.as_str()) {
-                matched += 1;
-                visit(document)?;
-            }
-            Ok(())
-        })?;
+        parse_block_records(
+            &block.bytes,
+            entry,
+            None,
+            None,
+            RecordMemory::Temporary(memory),
+            |document| {
+                if wanted.contains(document.id.as_str()) {
+                    matched += 1;
+                    visit(&document)?;
+                }
+                Ok(())
+            },
+        )?;
         if matched != wanted.len() {
             return Err(invalid(
                 "requested document id is missing from metadata block",
@@ -1165,11 +1184,6 @@ pub(super) fn read_block_for_id(
         .find_block_by_id(id)
         .ok_or_else(|| HawDBError::Storage(format!("text seed document {id} is missing")))?;
     let entry = &index.entries[block_idx];
-    let retained_estimate = add(
-        entry.uncompressed_len as usize,
-        (entry.document_count as usize).saturating_mul(size_of::<SearchMetadataDocument>() + 128),
-    )?;
-    let lease = memory.reserve(retained_estimate)?;
     let block = read_block(
         artifact,
         range,
@@ -1179,15 +1193,26 @@ pub(super) fn read_block_for_id(
         Some(memory),
         None,
     )?;
-    let mut docs = Vec::with_capacity(entry.document_count as usize);
-    parse_block_records(&block.bytes, entry, None, None, Some(memory), |document| {
-        docs.push(SearchMetadataDocument {
-            id: document.id.clone(),
-            vector_ordinal: document.vector_ordinal,
-            metadata: document.metadata.clone(),
-        });
-        Ok(())
-    })?;
+    let count = entry.document_count as usize;
+    if count > block.bytes.len() / RECORD_PREFIX_BYTES {
+        return Err(invalid("metadata block is shorter than its record count"));
+    }
+    let mut lease = memory.reserve(crate::build_memory::checked_mul(
+        count,
+        size_of::<SearchMetadataDocument>(),
+    )?)?;
+    let mut docs = Vec::with_capacity(count);
+    parse_block_records(
+        &block.bytes,
+        entry,
+        None,
+        None,
+        RecordMemory::Cached(&mut lease),
+        |document| {
+            docs.push(document);
+            Ok(())
+        },
+    )?;
     Ok((block_idx, docs, lease))
 }
 
@@ -1223,20 +1248,24 @@ pub(super) fn read_all_documents(
             memory,
             None,
         )?;
-        parse_block_records(&block.bytes, entry, keys, None, memory, |document| {
-            if let Some(ordinal) = document.vector_ordinal {
-                if Some(ordinal) != layout.vector_ordinal_base.checked_add(vector_count as u64) {
-                    return Err(invalid("vector ordinals differ from layout"));
+        parse_block_records(
+            &block.bytes,
+            entry,
+            keys,
+            None,
+            RecordMemory::Temporary(memory),
+            |document| {
+                if let Some(ordinal) = document.vector_ordinal {
+                    if Some(ordinal) != layout.vector_ordinal_base.checked_add(vector_count as u64)
+                    {
+                        return Err(invalid("vector ordinals differ from layout"));
+                    }
+                    vector_count = add(vector_count, 1)?;
                 }
-                vector_count = add(vector_count, 1)?;
-            }
-            documents.push(SearchMetadataDocument {
-                id: document.id.clone(),
-                vector_ordinal: document.vector_ordinal,
-                metadata: document.metadata.clone(),
-            });
-            Ok(())
-        })?;
+                documents.push(document);
+                Ok(())
+            },
+        )?;
     }
     if vector_count != layout.vectors.entry_count {
         return Err(invalid("vector count differs from layout"));
