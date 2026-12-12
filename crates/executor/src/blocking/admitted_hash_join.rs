@@ -574,6 +574,13 @@ impl<'a> AdmittedHashJoin<'a> {
                 &mut self.tracker,
             )
             .map_err(|error| {
+                // Capacity can change after can_insert. Preserve the elastic
+                // refusal so callers can distinguish contention from a hard cap.
+                if self.account.is_elastic()
+                    && matches!(error, HawDBError::ResourceBudgetExceeded(_))
+                {
+                    return error;
+                }
                 HawDBError::or_stop(&error, || {
                     HawDBError::Execution(format!(
                         "{} cannot admit a hash table entry: {error}",
@@ -1082,6 +1089,44 @@ mod tests {
         std::fs::remove_dir_all(&memory.spill_directory)
             .expect("remove constrained hot-partition fixture");
     }
+    #[test]
+    fn elastic_join_insert_preserves_shared_pool_refusal_after_capacity_race() {
+        use hawdb_qos::unstable::{ElasticMemoryPolicy, ElasticMemoryPool};
+        let nz = |bytes| std::num::NonZeroU64::new(bytes).unwrap();
+        let pool = ElasticMemoryPool::new(nz(65536), nz(1), NonZeroUsize::new(2).unwrap()).unwrap();
+        let admit = |floor, hard| {
+            pool.request(ElasticMemoryPolicy::new(nz(floor), nz(floor), nz(hard)).unwrap())
+                .unwrap()
+                .try_admit()
+                .unwrap()
+                .unwrap()
+        };
+        let owner = admit(1, 65536);
+        let task = owner
+            .bind_task_context(RuntimeTaskContext::default())
+            .unwrap();
+        let memory = ExecutionMemoryConfig::default();
+        let ledger = QueryMemoryLedger::for_query(&memory, Some(&task)).unwrap();
+        let mut join = AdmittedHashJoin::new("competing", &memory, &ledger, Some(&task));
+        let row = || EqualityAdapter::binding(7, 128);
+        assert!(join.can_insert(&row()));
+        // Another query takes the remaining capacity after the advisory check.
+        let other = admit(65535, 65535);
+        let error = join.insert(7, row()).unwrap_err();
+        let HawDBError::ResourceBudgetExceeded(refusal) = error else {
+            panic!("lost structured refusal: {error}");
+        };
+        assert_eq!(refusal.scope, hawdb_core::ResourceBudgetScope::SharedPool);
+        assert!(refusal.retryable);
+        assert!(refusal.requested > refusal.budget - refusal.used);
+        assert_eq!(join.table.len(), 0);
+        drop(other);
+        join.insert(7, row()).unwrap();
+        assert_eq!(join.table.len(), 1);
+        drop((join, owner));
+        assert_eq!(pool.snapshot().granted_bytes, 0);
+    }
+
     #[test]
     fn elastic_build_groups_only_prepaid_rows_and_preserves_scalar_accounting() {
         use hawdb_qos::unstable::{ElasticMemoryPolicy, ElasticMemoryPool};

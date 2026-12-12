@@ -232,7 +232,9 @@ Graph join build controls compare per-row admission with grouped debits under
 different refill quanta, checking exact root and operator charges, filtered keys,
 collisions, duplicate counts and final release. A two-thread ledger race spends
 the final credit once and checks the account cap, refusal to refill and closure.
-Replay: `cargo test --locked -p hawdb-executor --lib -- elastic_build_groups cached_debits --test-threads=1`.
+A competing admission between the join capacity check and insertion preserves
+the shared-pool refusal, retryability and empty table. Retrying after release succeeds.
+Replay: `cargo test --locked -p hawdb-executor --lib -- elastic_build_groups elastic_join_insert_preserves cached_debits --test-threads=1`.
 Join replay compares fixed, scalar elastic and grouped elastic builds for partitioned and all-equal
 keys (64 build/probe rows, 64/4096 matches) under a competing grant. This new
 fixture explicitly allows 128 runs; existing run-quota assertions are unchanged.
