@@ -2302,6 +2302,52 @@ fn realistic_paired_format_measurement() {
 }
 
 #[test]
+fn metadata_index_admits_prefetch_frame_and_retained_boundary_ids() {
+    use hawdb_executor::{QueryMemoryClass, QueryMemoryLedger};
+    let dir = TempDir::new("metadata-index-lease");
+    let mut docs = sample_documents(1, 4);
+    docs[0].id = "long-boundary".repeat(400);
+    build_projection(
+        &dir.0,
+        &docs,
+        SearchOutOfCoreStorageFormat::MetadataBlocks,
+        None,
+    );
+    let reader = SearchOutOfCoreReader::open(&dir.0).unwrap();
+    let artifact = &reader.segments[0];
+    let segment = &artifact.descriptor.segments[0];
+    let range = SearchOutOfCoreReader::artifact_layout_range(artifact, segment.segment_id)
+        .unwrap()
+        .metadata;
+    // Bound the prefetch, frame growth, and coexistence of the frame and decoded IDs.
+    for bytes in [1, 8192, 16384, 65536] {
+        let limit = std::num::NonZeroUsize::new(bytes).unwrap();
+        let ledger = QueryMemoryLedger::new(limit);
+        let account = ledger.account(QueryMemoryClass::ExternalRead, "metadata index", limit);
+        let result = metadata_blocks::read_index(
+            artifact,
+            segment,
+            range,
+            &mut SearchOutOfCoreMetrics::default(),
+            Some(&account),
+            None,
+        );
+        if bytes < 65536 {
+            assert!(
+                matches!(result, Err(HawDBError::ResourceBudgetExceeded(_))),
+                "unexpected index admission at {bytes} bytes"
+            );
+        } else {
+            let index = result.unwrap();
+            assert_eq!(index.find_block_by_id(&docs[0].id), Some(0));
+            let retained = size_of::<metadata_blocks::BlockEntry>() + 2 * docs[0].id.len();
+            assert_eq!(bytes - account.available_bytes(), retained);
+        }
+        assert_eq!(account.available_bytes(), bytes);
+    }
+}
+
+#[test]
 fn metadata_block_remains_charged_until_consumed() {
     use hawdb_executor::{QueryMemoryClass, QueryMemoryLedger};
     let dir = TempDir::new("metadata-block-lease");
@@ -2318,7 +2364,8 @@ fn metadata_block_remains_charged_until_consumed() {
         .unwrap()
         .metadata;
     let mut metrics = SearchOutOfCoreMetrics::default();
-    let index = metadata_blocks::read_index(artifact, segment, range, &mut metrics, None).unwrap();
+    let index =
+        metadata_blocks::read_index(artifact, segment, range, &mut metrics, None, None).unwrap();
     let entry = &index.entries[0];
     let limit = std::num::NonZeroUsize::new(1024 * 1024).unwrap();
     let ledger = QueryMemoryLedger::new(limit);

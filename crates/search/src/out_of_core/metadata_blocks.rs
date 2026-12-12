@@ -195,10 +195,11 @@ pub(super) struct BlockEntry {
     pub(super) last_id: String,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub(super) struct MetadataIndex {
     header: Header,
     pub(super) entries: Vec<BlockEntry>,
+    _memory: Option<hawdb_executor::QueryMemoryLease>,
 }
 
 impl MetadataIndex {
@@ -554,28 +555,27 @@ fn compress_block_into(
     }
 }
 
-fn read_range_bytes(
+fn read_range_into(
     artifact: &SearchOutOfCoreSegmentReader,
     offset: u64,
-    len: usize,
+    buffer: &mut [u8],
     context: Option<QueryContext<'_>>,
-) -> Result<Vec<u8>> {
-    let mut buffer = vec![0u8; len];
+) -> Result<()> {
     if let Some(context) = context {
         context.checkpoint()?;
         crate::build_memory::read::QueryFileRange {
             file: &artifact.metadata_payload,
             expected_length: Some(artifact.metadata_payload_length),
             offset,
-            remaining: len as u64,
+            remaining: buffer.len() as u64,
             context,
             require_execution: true,
         }
-        .read_exact_positioned(&mut buffer)?;
+        .read_exact_positioned(buffer)?;
     } else {
-        read_search_range(&artifact.metadata_payload, offset, &mut buffer)?;
+        read_search_range(&artifact.metadata_payload, offset, buffer)?;
     }
-    Ok(buffer)
+    Ok(())
 }
 
 /// Reads and CRC-verifies the `HDMBLK01` header and index for one segment.
@@ -584,6 +584,7 @@ pub(super) fn read_index(
     segment: &SearchSegmentDescriptorEntry,
     range: SearchOutOfCoreRange,
     metrics: &mut SearchOutOfCoreMetrics,
+    memory: Option<&QueryMemoryAccount>,
     context: Option<QueryContext<'_>>,
 ) -> Result<MetadataIndex> {
     if range.length < HEADER_BYTES as u64 {
@@ -595,7 +596,11 @@ pub(super) fn read_index(
             .min((HEADER_BYTES + INDEX_PREFETCH_BYTES) as u64),
     )
     .map_err(|_| invalid("index prefetch overflow"))?;
-    let mut head_bytes = read_range_bytes(artifact, range.offset, initial_len, context)?;
+    let mut frame_memory = memory
+        .map(|account| account.reserve(initial_len))
+        .transpose()?;
+    let mut head_bytes = vec![0; initial_len];
+    read_range_into(artifact, range.offset, &mut head_bytes, context)?;
     let declared_index_len = Header::declared_index_len(&head_bytes)?;
     let frame_len = HEADER_BYTES
         .checked_add(declared_index_len)
@@ -603,21 +608,32 @@ pub(super) fn read_index(
     if frame_len as u64 > range.length {
         return Err(invalid("index extends beyond segment range"));
     }
-    if frame_len > head_bytes.len() {
-        let extra_len = frame_len - head_bytes.len();
-        let extra = read_range_bytes(
+    if frame_len > initial_len {
+        // Growing the prefetch buffer can briefly retain both allocations.
+        if let Some(charge) = &mut frame_memory {
+            charge.grow(frame_len)?;
+        }
+        head_bytes
+            .try_reserve_exact(frame_len - initial_len)
+            .map_err(|error| invalid(format!("cannot allocate index frame: {error}")))?;
+        if let Some(charge) = &mut frame_memory {
+            charge.shrink(initial_len);
+        }
+        head_bytes.resize(frame_len, 0);
+        read_range_into(
             artifact,
-            range.offset + head_bytes.len() as u64,
-            extra_len,
+            range.offset + initial_len as u64,
+            &mut head_bytes[initial_len..],
             context,
         )?;
-        head_bytes.extend_from_slice(&extra);
+        metrics.segment_range_reads = metrics.segment_range_reads.saturating_add(1);
     }
     metrics.segment_range_reads = metrics.segment_range_reads.saturating_add(1);
-    metrics.segment_bytes_read = metrics.segment_bytes_read.saturating_add(frame_len as u64);
+    let bytes_read = head_bytes.len() as u64;
+    metrics.segment_bytes_read = metrics.segment_bytes_read.saturating_add(bytes_read);
     metrics.metadata_segment_bytes_read = metrics
         .metadata_segment_bytes_read
-        .saturating_add(frame_len as u64);
+        .saturating_add(bytes_read);
 
     let frame = &head_bytes[..frame_len];
     if crc32c_u64(frame) != range.checksum {
@@ -627,17 +643,32 @@ pub(super) fn read_index(
     if header.document_count as usize != segment.document_count
         || header.document_count as usize != range.entry_count
         || header.block_count == 0
+        || header.block_count > header.document_count
     {
         return Err(invalid("header document or block count mismatch"));
     }
 
-    let mut entries = Vec::with_capacity(header.block_count as usize);
+    let block_count = header.block_count as usize;
+    let fixed_bytes = crate::build_memory::checked_mul(block_count, ENTRY_FIXED_BYTES)?;
+    let id_bytes = declared_index_len
+        .checked_sub(fixed_bytes)
+        .ok_or_else(|| invalid("index is shorter than its declared entry count"))?;
+    let retained_bytes = add(
+        crate::build_memory::checked_mul(block_count, size_of::<BlockEntry>())?,
+        id_bytes,
+    )?;
+    let retained_memory = memory
+        .map(|account| account.reserve(retained_bytes))
+        .transpose()?;
+    let mut entries: Vec<BlockEntry> = Vec::new();
+    entries
+        .try_reserve_exact(block_count)
+        .map_err(|error| invalid(format!("cannot allocate index entries: {error}")))?;
     let mut at = HEADER_BYTES;
     let mut block_offset = frame_len as u64;
     let mut doc_total = 0u32;
     let mut uncompressed_total = 0u64;
-    let mut previous_last: Option<String> = None;
-    for _ in 0..header.block_count {
+    for i in 0..block_count {
         if at + ENTRY_FIXED_BYTES > frame_len {
             return Err(invalid("index entry is truncated"));
         }
@@ -669,7 +700,11 @@ pub(super) fn read_index(
         let first_id_len = u32_at(frame, at + 28) as usize;
         let last_id_len = u32_at(frame, at + 32) as usize;
         at += ENTRY_FIXED_BYTES;
-        if at + first_id_len + last_id_len > frame_len {
+        let remaining_headers = (block_count - i - 1) * ENTRY_FIXED_BYTES;
+        if first_id_len
+            .checked_add(last_id_len)
+            .is_none_or(|n| n > frame_len - at - remaining_headers)
+        {
             return Err(invalid("index entry IDs are truncated"));
         }
         let first_id = std::str::from_utf8(&frame[at..at + first_id_len])
@@ -683,13 +718,10 @@ pub(super) fn read_index(
         if document_count == 0
             || first_doc_index != doc_total
             || first_id > last_id
-            || previous_last
-                .as_deref()
-                .is_some_and(|prev| prev >= first_id.as_str())
+            || entries.last().is_some_and(|prev| prev.last_id >= first_id)
         {
             return Err(invalid("index block bounds or ordering are invalid"));
         }
-        previous_last = Some(last_id.clone());
         doc_total = doc_total
             .checked_add(document_count)
             .ok_or_else(|| invalid("index document count overflow"))?;
@@ -721,7 +753,11 @@ pub(super) fn read_index(
     {
         return Err(invalid("index does not tile its segment bounds"));
     }
-    Ok(MetadataIndex { header, entries })
+    Ok(MetadataIndex {
+        header,
+        entries,
+        _memory: retained_memory,
+    })
 }
 
 pub(super) struct MetadataBlock {
@@ -752,12 +788,8 @@ pub(super) fn read_block(
     let mut lease = memory
         .map(|account| account.reserve(reserve_bytes))
         .transpose()?;
-    let payload = read_range_bytes(
-        artifact,
-        range.offset + entry.offset,
-        compressed_len,
-        context,
-    )?;
+    let mut payload = vec![0; compressed_len];
+    read_range_into(artifact, range.offset + entry.offset, &mut payload, context)?;
     metrics.segment_range_reads = metrics.segment_range_reads.saturating_add(1);
     metrics.segment_bytes_read = metrics
         .segment_bytes_read
@@ -964,7 +996,14 @@ pub(super) fn visit_segment(
         max_uncompressed_bytes,
     } = target;
     let range = layout.metadata;
-    let index = read_index(artifact, segment, range, metrics, Some(context))?;
+    let index = read_index(
+        artifact,
+        segment,
+        range,
+        metrics,
+        Some(context.memory),
+        Some(context),
+    )?;
     let _ = index.header;
     if let Some(selected) = plan.selected_indexes() {
         let mut cursor = 0usize;
@@ -1060,7 +1099,7 @@ pub(super) fn read_documents_by_ids(
         return Ok(());
     }
     let range = layout.metadata;
-    let index = read_index(artifact, segment, range, metrics, context)?;
+    let index = read_index(artifact, segment, range, metrics, memory, context)?;
     let mut by_block: BTreeMap<usize, BTreeSet<&str>> = BTreeMap::new();
     for &id in ids {
         let block_idx = index
@@ -1121,7 +1160,7 @@ pub(super) fn read_block_for_id(
     } = target;
     crate::query_control::checkpoint(task)?;
     let range = layout.metadata;
-    let index = read_index(artifact, segment, range, metrics, None)?;
+    let index = read_index(artifact, segment, range, metrics, Some(memory), None)?;
     let block_idx = index
         .find_block_by_id(id)
         .ok_or_else(|| HawDBError::Storage(format!("text seed document {id} is missing")))?;
@@ -1168,7 +1207,7 @@ pub(super) fn read_all_documents(
         max_uncompressed_bytes,
     } = target;
     let range = layout.metadata;
-    let index = read_index(artifact, segment, range, metrics, None)?;
+    let index = read_index(artifact, segment, range, metrics, memory, None)?;
     let mut documents = Vec::with_capacity(index.header.document_count as usize);
     let mut vector_count = 0usize;
     for entry in &index.entries {
