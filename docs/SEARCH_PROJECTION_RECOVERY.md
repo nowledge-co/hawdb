@@ -151,8 +151,7 @@ reports it unrecoverable as a fallback) and a repeat call finishes the job.
 
 `previous_generation_retention(root)` / `search_projection_previous_retention()`
 report `awaiting_verification` (a previous selector exists) and
-`retained_bytes`. The engine does not schedule the verification by itself: a
-host calls it after a compaction or content publication (see the PR notes).
+`retained_bytes`. The engine does not schedule the verification by itself. If the host never calls `verify_search_projection_and_reclaim_previous`, `.prev` is never reclaimed and is retained indefinitely. The host (e.g. Mem) should call it after a compaction or content publication.
 Tests: `previous_generation_is_retained_until_the_current_one_is_verified_then_reclaimed`,
 `failed_verification_reclaims_nothing_and_the_next_open_falls_back`,
 `an_io_error_during_verification_keeps_the_previous_generation`,
