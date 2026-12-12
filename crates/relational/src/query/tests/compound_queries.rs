@@ -1028,6 +1028,120 @@ fn ctes_materialize_in_order_apply_aliases_and_shadow_catalog_tables() {
         );
     }
 
+    // Regression for mixed qualified/input columns + positional ordinals in
+    // ORDER BY over derived tables and CTEs (both EXPLAIN and EXECUTE), while
+    // keeping true set-operation tails output-only.
+    for (sql, expected) in [
+        (
+            "SELECT u.id FROM (\
+                 SELECT 1 AS id, 20 AS score \
+                 UNION ALL \
+                 SELECT 2 AS id, 10 AS score\
+             ) AS u ORDER BY u.score, 1",
+            vec![vec![Value::Int(2)], vec![Value::Int(1)]],
+        ),
+        (
+            "SELECT u.id FROM (\
+                 SELECT 1 AS id, 10 AS score \
+                 UNION ALL \
+                 SELECT 2 AS id, 10 AS score \
+                 UNION ALL \
+                 SELECT 3 AS id, 20 AS score\
+             ) AS u ORDER BY u.score ASC, 1 DESC",
+            vec![
+                vec![Value::Int(2)],
+                vec![Value::Int(1)],
+                vec![Value::Int(3)],
+            ],
+        ),
+        (
+            "WITH u(id, score) AS (\
+                 SELECT 1 AS a, 10 AS b \
+                 UNION ALL \
+                 SELECT 2 AS a, 10 AS b \
+                 UNION ALL \
+                 SELECT 3 AS a, 20 AS b\
+             ) SELECT u.id FROM u ORDER BY u.score ASC, 1 DESC",
+            vec![
+                vec![Value::Int(2)],
+                vec![Value::Int(1)],
+                vec![Value::Int(3)],
+            ],
+        ),
+        (
+            "WITH u(id, score) AS (\
+                 SELECT 1 AS a, 20 AS b \
+                 UNION ALL \
+                 SELECT 2 AS a, 10 AS b\
+             ) SELECT u.id + 100 AS shifted FROM u ORDER BY u.score ASC, 1 ASC",
+            vec![vec![Value::Int(102)], vec![Value::Int(101)]],
+        ),
+        (
+            "SELECT u.id + 100 FROM (\
+                 SELECT 1 AS id, 10 AS score \
+                 UNION ALL \
+                 SELECT 2 AS id, 10 AS score\
+             ) AS u ORDER BY u.score ASC, 1 DESC",
+            vec![vec![Value::Int(102)], vec![Value::Int(101)]],
+        ),
+        (
+            "SELECT * FROM (\
+                 SELECT 1 AS id, 20 AS score \
+                 UNION ALL \
+                 SELECT 2 AS id, 10 AS score\
+             ) AS u ORDER BY u.score ASC, 1 ASC",
+            vec![
+                vec![Value::Int(2), Value::Int(10)],
+                vec![Value::Int(1), Value::Int(20)],
+            ],
+        ),
+        (
+            "SELECT id AS first_id, score AS id FROM (\
+                 SELECT 1 AS id, 10 AS score \
+                 UNION ALL \
+                 SELECT 2 AS id, 10 AS score\
+             ) AS u ORDER BY u.score ASC, 1 DESC",
+            vec![
+                vec![Value::Int(2), Value::Int(10)],
+                vec![Value::Int(1), Value::Int(10)],
+            ],
+        ),
+    ] {
+        let explained = query(&state, &format!("EXPLAIN {sql}"));
+        assert_eq!(
+            explained.row_execution_evidence.runtime_path,
+            "not_executed"
+        );
+        assert_eq!(values(&query(&state, sql)), expected, "sql={sql}");
+    }
+
+    for (sql, expected_error) in [
+        (
+            "SELECT u.id FROM (\
+                 SELECT 1 AS id, 20 AS score \
+                 UNION ALL \
+                 SELECT 2 AS id, 10 AS score\
+             ) AS u ORDER BY u.score, 2",
+            "set-operation ORDER BY position 2 is out of range",
+        ),
+        (
+            "SELECT 1 AS id, 20 AS score \
+             UNION ALL \
+             SELECT 2 AS id, 10 AS score \
+             ORDER BY u.score, 1",
+            "set-operation ORDER BY supports output column names or positions",
+        ),
+    ] {
+        for candidate in [format!("EXPLAIN {sql}"), sql.to_owned()] {
+            let error = query_with_limits(&state, &candidate, &[], batched_index_join_limits())
+                .unwrap_err();
+            assert!(
+                error.to_string().contains(expected_error),
+                "candidate={candidate} unexpected error: {error}"
+            );
+        }
+    }
+
     let output = query(&state, "WITH unused(v) AS (SELECT 1 / 0) SELECT 1 AS v");
     assert_eq!(values(&output), vec![vec![Value::Int(1)]]);
     assert!(!output.access_path.name.contains("CTE Materialize"));

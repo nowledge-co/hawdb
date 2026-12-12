@@ -255,17 +255,15 @@ fn plan_query_typed<'a, R: RelationalQueryStoreReader>(
     };
     if let SqlQueryBody::Select(select) = &query.body {
         let mut select = (**select).clone();
-        let has_positional_order = query
-            .order_by
-            .iter()
-            .any(|item| !matches!(item.expression.kind, ExprKind::Column(_)));
-        let can_fold_tail = !has_positional_order
+        let can_fold_tail = select.from.is_some()
+            && !is_aggregate_select(&select)
             && (query.order_by.is_empty() || select.order_by.is_empty())
             && (query.limit.is_none() || select.limit.is_none())
             && (query.offset.is_none() || select.offset.is_none());
         if can_fold_tail {
-            if !query.order_by.is_empty() {
-                select.order_by = query.order_by.clone();
+            let bound_order_by = bind_select_tail_order_by(&mut select, &query.order_by, state)?;
+            if !bound_order_by.is_empty() {
+                select.order_by = bound_order_by;
             }
             if query.limit.is_some() {
                 select.limit = query.limit;
@@ -1128,18 +1126,18 @@ fn execute_query_typed<'a, R: RelationalQueryStoreReader>(
             cte_tables.insert(cte.name);
         }
     }
-    let has_positional_order = order_by
-        .iter()
-        .any(|item| !matches!(item.expression.kind, ExprKind::Column(_)));
+    let active_state = scoped_state.as_ref().unwrap_or(state);
     let (body, tail_order_by, body_resources) = match body {
         SqlQueryBody::Select(mut select)
-            if !has_positional_order
+            if select.from.is_some()
+                && !is_aggregate_select(&select)
                 && (order_by.is_empty() || select.order_by.is_empty())
                 && (limit.is_none() || select.limit.is_none())
                 && (offset.is_none() || select.offset.is_none()) =>
         {
-            if !order_by.is_empty() {
-                select.order_by = order_by;
+            let bound_order_by = bind_select_tail_order_by(&mut select, &order_by, active_state)?;
+            if !bound_order_by.is_empty() {
+                select.order_by = bound_order_by;
             }
             if limit.is_some() {
                 select.limit = limit;
@@ -2483,6 +2481,157 @@ struct BoundOrder {
     column: usize,
     direction: SqlOrderDirection,
     nulls: SqlNullOrder,
+}
+
+fn is_aggregate_select(select: &SelectStatement) -> bool {
+    !select.group_by.is_empty()
+        || select.having.is_some()
+        || select
+            .projection
+            .iter()
+            .any(super::projection_contains_aggregate)
+}
+
+enum SelectOrdinalTarget {
+    Column(hawdb_sql::SqlColumnRef),
+    UnaliasedExpression {
+        projection_index: usize,
+        output_name: String,
+    },
+}
+
+/// Binds any 1-based positional `ORDER BY` ordinals against a `SELECT`'s
+/// projection while preserving input/qualified column resolution for all other
+/// items.
+fn bind_select_tail_order_by(
+    select: &mut SelectStatement,
+    order_by: &[SqlOrderItem],
+    state: &RelationalState,
+) -> Result<Vec<SqlOrderItem>> {
+    if order_by.is_empty() {
+        return Ok(Vec::new());
+    }
+    let has_non_column = order_by
+        .iter()
+        .any(|item| !matches!(item.expression.kind, ExprKind::Column(_)));
+    if !has_non_column {
+        return Ok(order_by.to_vec());
+    }
+    let output_schema = select_output_schema(select, state)?;
+    let mut targets = Vec::with_capacity(output_schema.len());
+    let mut output_index = 0usize;
+    for (projection_index, projection) in select.projection.iter().enumerate() {
+        match projection {
+            SelectProjection::Wildcard => {
+                let relations = select
+                    .from
+                    .iter()
+                    .map(|table| (table, select.from_alias.as_deref()))
+                    .chain(
+                        select
+                            .joins
+                            .iter()
+                            .map(|join| (&join.table, join.alias.as_deref())),
+                    );
+                for (table, alias) in relations {
+                    let schema = state.table_schema(&table.name).ok_or_else(|| {
+                        HawDBError::Semantic(format!("unknown relational table {}", table.name))
+                    })?;
+                    let qualifier = alias.unwrap_or(table.name.as_str()).to_string();
+                    for column in &schema.columns {
+                        targets.push(SelectOrdinalTarget::Column(hawdb_sql::SqlColumnRef {
+                            qualifier: Some(qualifier.clone()),
+                            name: column.name.clone(),
+                        }));
+                        output_index += 1;
+                    }
+                }
+            }
+            SelectProjection::Expression {
+                alias: Some(alias), ..
+            } => {
+                targets.push(SelectOrdinalTarget::Column(hawdb_sql::SqlColumnRef {
+                    qualifier: None,
+                    name: alias.clone(),
+                }));
+                output_index += 1;
+            }
+            SelectProjection::Expression {
+                expression:
+                    Expr {
+                        kind: ExprKind::Column(column),
+                        ..
+                    },
+                alias: None,
+            } => {
+                targets.push(SelectOrdinalTarget::Column(column.clone()));
+                output_index += 1;
+            }
+            SelectProjection::Expression { alias: None, .. } => {
+                let output_name = output_schema
+                    .columns()
+                    .get(output_index)
+                    .cloned()
+                    .ok_or_else(|| {
+                        HawDBError::Execution(
+                            "SELECT output schema shorter than projection list".into(),
+                        )
+                    })?;
+                targets.push(SelectOrdinalTarget::UnaliasedExpression {
+                    projection_index,
+                    output_name,
+                });
+                output_index += 1;
+            }
+        }
+    }
+    let mut bound = Vec::with_capacity(order_by.len());
+    for item in order_by {
+        match &item.expression.kind {
+            ExprKind::Column(_) => bound.push(item.clone()),
+            ExprKind::Value(SqlValue::Literal(Value::Int(position))) if *position > 0 => {
+                let Some(index) = usize::try_from(*position - 1)
+                    .ok()
+                    .filter(|index| *index < targets.len())
+                else {
+                    return Err(HawDBError::Semantic(format!(
+                        "set-operation ORDER BY position {position} is out of range"
+                    )));
+                };
+                let column = match &targets[index] {
+                    SelectOrdinalTarget::Column(column) => column.clone(),
+                    SelectOrdinalTarget::UnaliasedExpression {
+                        projection_index,
+                        output_name,
+                    } => {
+                        if let SelectProjection::Expression { alias, .. } =
+                            &mut select.projection[*projection_index]
+                        {
+                            *alias = Some(output_name.clone());
+                        }
+                        hawdb_sql::SqlColumnRef {
+                            qualifier: None,
+                            name: output_name.clone(),
+                        }
+                    }
+                };
+                bound.push(SqlOrderItem {
+                    expression: Expr {
+                        kind: ExprKind::Column(column),
+                        span: item.expression.span,
+                    },
+                    direction: item.direction,
+                    nulls: item.nulls,
+                });
+            }
+            _ => {
+                return Err(HawDBError::Semantic(
+                    "set-operation ORDER BY supports output column names or positions".into(),
+                ));
+            }
+        }
+    }
+    Ok(bound)
 }
 
 fn resolve_order(item: &SqlOrderItem, schema: &hawdb_executor::QuerySchema) -> Result<BoundOrder> {
