@@ -15,12 +15,11 @@
 //! Complete manifest validation under the writer's existing operation budget.
 
 use super::io::GenerationIo;
-use crate::build_control::{checkpoint, json};
+use crate::build_control::checkpoint;
 use crate::build_memory::{checked_mul as mul, directory, BuildMemory};
 use crate::lexical_projection::admitted_manifest_generation;
 use crate::out_of_core::{
-    manifest_version, SearchOutOfCoreManifestBody, SearchOutOfCoreManifestEnvelope,
-    MAX_OUT_OF_CORE_MANIFEST_BYTES, OUT_OF_CORE_MANIFEST_FILE,
+    SearchOutOfCoreManifestBody, MAX_OUT_OF_CORE_MANIFEST_BYTES, OUT_OF_CORE_MANIFEST_FILE,
 };
 use crate::{HawDBError, Result};
 use hawdb_core::RuntimeTaskContext;
@@ -71,32 +70,17 @@ pub(super) fn active_manifest(
     let bytes = io.read(&manifest, MAX_OUT_OF_CORE_MANIFEST_BYTES)?;
     let capacity = SearchOutOfCoreManifestBody::decode_capacity(&bytes.bytes, task)?;
     let decode_memory = memory.spool.reserve(capacity)?;
-    // A selector written for a newer reader is refused before the strict
-    // decode, as on every other selector read (#1763).
-    manifest_version::check_reader_version(&bytes.bytes, manifest_version::READER_VERSION)?;
-    let envelope: SearchOutOfCoreManifestEnvelope =
-        serde_json::from_slice(&bytes.bytes).map_err(|error| {
-            HawDBError::or_stop(&error, || {
-                HawDBError::Storage(format!("invalid search out-of-core manifest: {error}"))
-            })
-        })?;
-    checkpoint(task)?;
-    if json::checksum_with_context(&envelope.body, Some(task))? != envelope.checksum {
-        return Err(HawDBError::Storage(
-            "search out-of-core manifest checksum mismatch".into(),
-        ));
-    }
-    envelope.body.validate_names()?;
+    let body = SearchOutOfCoreManifestBody::decode_with_context(&bytes.bytes, Some(task))?;
     checkpoint(task)?;
     let identity = ActiveIdentity {
-        generation: envelope.body.generation,
-        source_graph_commit_epoch: envelope.body.source_graph_commit_epoch,
-        resident_snapshot: envelope.body.resident_snapshot,
-        resident_snapshot_absent: envelope.body.resident_snapshot_absent,
+        generation: body.generation,
+        source_graph_commit_epoch: body.source_graph_commit_epoch,
+        resident_snapshot: body.resident_snapshot,
+        resident_snapshot_absent: body.resident_snapshot_absent,
     };
     Ok(Some(ActiveManifest {
         identity,
-        body: envelope.body,
+        body,
         _decode_memory: decode_memory,
     }))
 }

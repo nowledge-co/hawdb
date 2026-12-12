@@ -72,19 +72,20 @@ pub(super) fn install(
             &head.bytes,
             task,
         )?)?;
-    let envelope: SearchOutOfCoreManifestEnvelope =
-        serde_json::from_slice(&head.bytes).map_err(|error| {
-            HawDBError::or_stop(&error, || {
-                HawDBError::Storage(format!("invalid staged initial manifest: {error}"))
-            })
-        })?;
+    let decoded = json::decode_with_context::<SearchOutOfCoreManifestEnvelope>(&head.bytes, task);
+    checkpoint(task)?;
+    let envelope = decoded.map_err(|error| {
+        HawDBError::or_stop(&error, || {
+            HawDBError::Storage(format!("invalid staged initial manifest: {error}"))
+        })
+    })?;
     if json::checksum_with_context(&envelope.body, Some(task))? != envelope.checksum {
         return Err(HawDBError::Storage(
             "staged initial manifest checksum mismatch".into(),
         ));
     }
     let manifest = &envelope.body;
-    manifest.validate_names()?;
+    manifest.validate_names_with_context(Some(task))?;
     if manifest.generation != report.generation
         || manifest.document_count != writer.document_count
         || manifest.documents_digest != writer.documents_digest.finish()
@@ -97,7 +98,7 @@ pub(super) fn install(
     }
     let update = update::prepare(writer, envelope.body, decode)?;
     let manifest = update.manifest();
-    manifest.validate_names()?;
+    manifest.validate_names_with_context(Some(task))?;
     // This head is serialized without `stamp_reader_version`; `update::prepare`
     // stamped the joined closure (#1763, #1746).
     debug_assert_eq!(

@@ -359,6 +359,40 @@ impl<W: Write> Write for EnvelopeOutput<'_, W> {
     }
 }
 
+// Each serde read and identity hash is bounded; cancellation remains visible
+// during parsing rather than only after a potentially large owned expansion.
+pub(crate) fn decode_with_context<T: serde::de::DeserializeOwned>(
+    bytes: &[u8],
+    task: &RuntimeTaskContext,
+) -> serde_json::Result<T> {
+    struct Checked<'a> {
+        bytes: &'a [u8],
+        task: &'a RuntimeTaskContext,
+        until_checkpoint: usize,
+    }
+    impl std::io::Read for Checked<'_> {
+        fn read(&mut self, output: &mut [u8]) -> std::io::Result<usize> {
+            if self.until_checkpoint == 0 {
+                crate::build_control::checkpoint(self.task).map_err(std::io::Error::other)?;
+                self.until_checkpoint = 8192;
+            }
+            let count = output
+                .len()
+                .min(self.bytes.len())
+                .min(self.until_checkpoint);
+            output[..count].copy_from_slice(&self.bytes[..count]);
+            self.bytes = &self.bytes[count..];
+            self.until_checkpoint -= count;
+            Ok(count)
+        }
+    }
+    serde_json::from_reader(Checked {
+        bytes,
+        task,
+        until_checkpoint: 0,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
