@@ -362,6 +362,9 @@ pub(crate) mod mutation_run;
 mod publish_lease;
 mod reuse;
 mod root_registry;
+// Process liveness exists only on unix and Windows; elsewhere the sweep is a
+// no-op (nothing is ever deemed dead).
+#[cfg(any(unix, windows))]
 mod stage_sweep;
 mod text_seed;
 #[cfg(feature = "vector-search")]
@@ -395,9 +398,6 @@ use vector_serving::vector_projection_error;
 use vector_serving::VectorScoreScan;
 
 pub(crate) const OUT_OF_CORE_MANIFEST_FILE: &str = "search_projection.out_of_core.manifest.hawdb";
-/// The selector that preceded the active one. The stage sweep also honors it
-/// so a stage it names is never removed.
-pub(crate) const PREVIOUS_MANIFEST_FILE: &str = "search_projection.out_of_core.manifest.prev.hawdb";
 const OUT_OF_CORE_FORMAT: &str = "HAWDB_SEARCH_OUT_OF_CORE_V4";
 /// V4 gives per-segment metadata value postings explicit field semantics for
 /// reserved scalar fields (`out_of_core::postings`).
@@ -6160,7 +6160,10 @@ pub(crate) fn resident_checkpoint_fault(step: ResidentCheckpointStep) -> Result<
 /// the registered and the unregistered open. Taking the publication lease by
 /// reference makes "only while the lease is held" a compile-time requirement.
 pub(super) fn sweep_stages_under_lease(root: &Path, publication: &SearchProjectionPublishLease) {
+    #[cfg(any(unix, windows))]
     stage_sweep::sweep_under_lease(root, publication);
+    #[cfg(not(any(unix, windows)))]
+    let _ = (root, publication);
 }
 
 /// Reopen half of the resident checkpoint protocol.

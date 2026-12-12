@@ -54,7 +54,11 @@ use hawdb_storage::file_io as fs;
 use std::path::Path;
 use std::time::{Duration, SystemTime};
 
-use super::{OUT_OF_CORE_MANIFEST_FILE, PREVIOUS_MANIFEST_FILE};
+use super::OUT_OF_CORE_MANIFEST_FILE;
+
+/// The selector that preceded the active one. The sweep also honors it so a
+/// stage it names is never removed.
+const PREVIOUS_MANIFEST_FILE: &str = "search_projection.out_of_core.manifest.prev.hawdb";
 
 /// A stage whose tree was modified more recently than this is never removed.
 const QUIET_GRACE: Duration = Duration::from_secs(60 * 60);
@@ -376,11 +380,6 @@ fn filetime_to_system_time(high: u32, low: u32) -> Option<SystemTime> {
         std::time::UNIX_EPOCH
             + Duration::new(ticks / 10_000_000, (ticks % 10_000_000) as u32 * 100),
     )
-}
-
-#[cfg(not(any(unix, windows)))]
-fn probe_process(_pid: u32) -> ProcessState {
-    ProcessState::Unknown
 }
 
 #[cfg(test)]

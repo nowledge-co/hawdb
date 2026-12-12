@@ -14,6 +14,7 @@
 
 use super::*;
 use std::fs;
+#[cfg(unix)]
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 
