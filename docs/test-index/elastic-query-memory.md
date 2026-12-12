@@ -332,6 +332,9 @@ The shortest-path limit control checks that fixed execution keeps its legacy
 error and elastic execution reports a typed operator refusal with the requested,
 live and configured bytes before any allocation. The generated deep-cycle
 probe stays within the supported hop bound even with extra fixture rows.
+The stalled-flush control keeps the spill charge and descriptor live during
+cancellation, then checks that the new graph run is unpublished and both
+resources are released after I/O returns.
 The transform-batch control covers power-of-two and non-power-of-two quanta
 while asserting row order, admitted spare slots and the unchanged hard cap.
 The slow-consumer case fills a two-owner domain with completed results,

@@ -157,6 +157,7 @@ impl<T: Record> External<T> {
             writer.write_fixed(&bytes[..T::WIDTH], &self.spill)?;
         }
         writer.finish()?;
+        checkpoint()?;
         let mut candidate = Chunk {
             run,
             start: self.tail_start,
@@ -182,6 +183,7 @@ impl<T: Record> External<T> {
                 }
             }
             writer.finish()?;
+            checkpoint()?;
             candidate = Chunk {
                 run,
                 start: previous.start,

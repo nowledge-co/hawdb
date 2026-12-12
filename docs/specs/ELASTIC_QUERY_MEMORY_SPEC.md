@@ -569,9 +569,11 @@ custody cleans up. The `ShortestPathExternalState` report exposes actual spill
 bytes/runs and discovery-state peak; its raw records are not binding-row spills.
 Focused fault-injection cases cover external visited and parent-state
 write/flush StorageFull, reader open/read/seek failures, and preserved input state
-on refusal. Failed file deletion retains run/byte quota and exposes its cleanup
-failure counter while the orphan remains. These tests do not model actual full
-volumes or power loss. The public 512-way graph fixture also pins an elastic
+on refusal. A blocked flush retains its descriptor and spill charge until
+the backend returns. A cancellation checkpoint then guards publication of
+the flushed graph run. Failed file deletion retains run/byte quota and exposes
+its cleanup failure counter while the orphan remains. These tests do not model
+actual full volumes or power loss. The public 512-way graph fixture also pins an elastic
 snapshot before a shorter path is committed: the old read keeps its original
 path while a new read observes the direct edge. A separate public slow-consumer
 case retains two completed results, refuses new owners without revoking them,

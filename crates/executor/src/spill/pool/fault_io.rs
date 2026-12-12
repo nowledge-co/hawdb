@@ -1,12 +1,14 @@
 // Copyright 2026 Nowledge
 // SPDX-License-Identifier: Apache-2.0
 
-//! One-shot faults over real temporary files; never installed in production.
+//! One-shot faults and stalls over real temporary files.
 
 use super::*;
 use hawdb_storage_contracts::spill_io::SpillRandomRead;
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
+use std::sync::mpsc::{Receiver, Sender};
+use std::time::Duration;
 
 #[derive(Debug, Clone, Copy)]
 #[repr(u8)]
@@ -24,6 +26,13 @@ struct State {
     fault: AtomicU8,
     fired: AtomicUsize,
     open: AtomicUsize,
+    next_flush: Mutex<Option<PausedFlush>>,
+}
+
+#[derive(Debug)]
+struct PausedFlush {
+    entered: Sender<()>,
+    release: Receiver<()>,
 }
 
 impl State {
@@ -64,6 +73,21 @@ impl FaultIo {
 
     pub(crate) fn context(&self) -> SpillIoContext {
         SpillIoContext::new(self.clone())
+    }
+
+    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+    pub(crate) fn pause_next_flush(&self) -> (Receiver<()>, Sender<()>) {
+        let (entered, entered_rx) = std::sync::mpsc::channel();
+        let (release_tx, release) = std::sync::mpsc::channel();
+        let mut next = lock_unpoisoned(&self.0.next_flush);
+        assert!(next.is_none());
+        *next = Some(PausedFlush { entered, release });
+        (entered_rx, release_tx)
+    }
+
+    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+    pub(crate) fn open_count(&self) -> usize {
+        self.0.open.load(Ordering::SeqCst)
     }
 
     fn file(&self, file: std::fs::File) -> FaultFile {
@@ -108,6 +132,14 @@ impl Write for FaultFile {
 
     fn flush(&mut self) -> io::Result<()> {
         self.state.check(Fault::Flush)?;
+        let paused = lock_unpoisoned(&self.state.next_flush).take();
+        if let Some(paused) = paused {
+            paused.entered.send(()).map_err(io::Error::other)?;
+            paused
+                .release
+                .recv_timeout(Duration::from_secs(30))
+                .map_err(io::Error::other)?;
+        }
         self.file.flush()
     }
 }

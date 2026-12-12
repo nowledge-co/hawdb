@@ -92,6 +92,7 @@ impl Index {
             write(&mut writer, &self.spill, node, value)?;
         }
         writer.finish()?;
+        checkpoint()?;
         let mut candidate = SortedRun {
             run,
             count: self.buffer.len() as u64,
@@ -199,6 +200,7 @@ fn merge(
         }
     }
     writer.finish()?;
+    checkpoint()?;
     Ok(SortedRun {
         run,
         count: left.count + right.count,
@@ -484,6 +486,69 @@ pub(super) mod tests {
             tracker.release(Index::memory_bytes());
             fixture.assert_empty();
         }
+    }
+
+    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+    #[test]
+    fn cancelled_stalled_flush_keeps_ownership_until_io_returns() {
+        use crate::spill::pool::fault_io::FaultIo;
+        use hawdb_core::{RuntimeCancellationReason, RuntimeTaskContext};
+        use std::time::Duration;
+
+        let fixture = Fixture::new(1 << 20);
+        let io = FaultIo::default();
+        let ledger = crate::QueryMemoryLedger::new(NonZeroUsize::new(1 << 20).unwrap())
+            .with_file_descriptors(Some(io.context()));
+        let spill = Arc::new(SpillBudgetTracker::with_ledger(
+            "visited-stalled-flush",
+            &fixture.memory,
+            &ledger,
+        ));
+        let mut tracker = OperatorMemoryTracker::new(NonZeroUsize::new(1 << 20).unwrap());
+        let mut index = Index::new(spill, &mut tracker).unwrap();
+        for value in 0..BUFFER_ENTRIES {
+            index
+                .insert(NodeId(value as u64), value as u32, &mut || Ok(()))
+                .unwrap();
+        }
+        let (entered, release) = io.pause_next_flush();
+        let task = RuntimeTaskContext::default();
+        let worker_task = task.clone();
+        let (index, error) = std::thread::scope(|scope| {
+            let flush_release = release;
+            let worker = scope.spawn(move || {
+                let result = index.insert(NodeId(1000), 1000, &mut || {
+                    worker_task
+                        .checkpoint()
+                        .map_err(HawDBError::RuntimeTaskStopped)
+                });
+                (index, result.unwrap_err())
+            });
+            entered.recv_timeout(Duration::from_secs(30)).unwrap();
+            task.cancellation().cancel();
+            let stalled = fixture.memory.spill_pool_snapshot().unwrap();
+            assert_eq!(stalled.active_runs, 1);
+            assert!(stalled.active_bytes > 0);
+            assert_eq!(io.open_count(), 1);
+            flush_release.send(()).unwrap();
+            worker.join().unwrap()
+        });
+        assert!(matches!(
+            error,
+            HawDBError::RuntimeTaskStopped(RuntimeCancellationReason::Cancelled)
+        ));
+        assert!(index.runs.iter().all(Option::is_none));
+        assert_eq!(index.get(NodeId(1000), &mut || Ok(())).unwrap(), None);
+        for value in 0..BUFFER_ENTRIES {
+            assert_eq!(
+                index.get(NodeId(value as u64), &mut || Ok(())).unwrap(),
+                Some(value as u32)
+            );
+        }
+        assert_eq!(io.open_count(), 0);
+        fixture.assert_empty();
+        drop(index);
+        tracker.release(Index::memory_bytes());
     }
 
     #[test]
