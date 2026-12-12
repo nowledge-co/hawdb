@@ -25,6 +25,12 @@ completion of the V1 delivery sequence below.
 - Existing cooperative operator targets receive the pool's hints. Idle pool
   capacity can be borrowed before a soft target requests spilling. Actual grants
   still require the fair capacity check; a hint grants no memory.
+- Elastic graph hash joins charge up to 16 consecutive build rows together
+  inside the current pressure sample, using only credit already held by
+  the root ledger. A successful debit covers the exact payload in existing
+  slots. It cannot refill, initiate reclamation or bypass a closed owner.
+  Slot growth, insufficient credit, spill and replay retain row admission.
+  No worker owns an independent budget across queries or scheduler yields.
 - Known-size transform rows use bounded local credit instead of prepaying the
   full batch ceiling. Spare slots are admitted before allocation, with exact
   fallback and batch-boundary retry; unknown-size rows retain full preflight.

@@ -191,6 +191,25 @@ impl OperatorMemoryTracker {
         Ok(())
     }
 
+    /// Only combine rows inside a sampled pressure window. A miss leaves
+    /// both the sampling cadence and the ordinary per-row spill path intact.
+    pub(crate) fn try_charge_cached_rows(&mut self, rows: usize, bytes: usize) -> bool {
+        if rows > usize::from(self.target_checks_remaining)
+            || self.would_exceed(bytes)
+            || self.used_bytes + bytes > self.soft_target_bytes
+            || !self
+                .lease
+                .as_mut()
+                .is_some_and(|lease| lease.try_grow_from_credit(bytes))
+        {
+            return false;
+        }
+        self.target_checks_remaining -= rows as u8;
+        self.used_bytes += bytes;
+        self.peak_bytes = self.peak_bytes.max(self.used_bytes);
+        true
+    }
+
     pub(crate) fn try_charge_up_to_units(
         &mut self,
         max_units: usize,

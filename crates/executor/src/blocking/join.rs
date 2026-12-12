@@ -129,11 +129,9 @@ fn execute_hash_join(
         emit,
     };
     source.execute(right, ExecutionLimit::unlimited(), &mut |batch| {
-        for binding in batch {
-            if let Some(record) = adapter.record(binding, right_key) {
-                join.push_build(record)?;
-            }
-        }
+        join.push_build_batch(batch, |binding| {
+            join_key(binding, right_key).map(|value| adapter.hash_state.hash_one(value))
+        })?;
         Ok(BatchControl::Continue)
     })?;
     join.finish_build()?;

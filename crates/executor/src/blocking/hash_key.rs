@@ -219,6 +219,17 @@ impl<K: Eq, V> HashGroups<K, V> {
             self.bucket_tails = bucket_tails;
             tracker.release(old_bytes);
         }
+        self.insert_charged(key, value);
+        Ok(())
+    }
+
+    pub(super) fn spare_slots(&self) -> usize {
+        self.buckets.len() - self.entries.len()
+    }
+
+    /// The caller has charged the payload and the existing arrays have room.
+    pub(super) fn insert_charged(&mut self, key: HashedKey<K>, value: V) {
+        assert!(self.spare_slots() > 0);
         let bucket = key.hash as usize & (self.buckets.len() - 1);
         let next = NonZeroUsize::new(self.entries.len() + 1);
         self.entries.push(GroupEntry {
@@ -232,7 +243,6 @@ impl<K: Eq, V> HashGroups<K, V> {
             self.buckets[bucket] = next;
         }
         self.bucket_tails[bucket] = next;
-        Ok(())
     }
 }
 

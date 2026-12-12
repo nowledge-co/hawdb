@@ -793,6 +793,7 @@ impl QueryMemoryLedgerInner {
         max_units: usize,
         unit_bytes: usize,
         reserve_headroom_bytes: usize,
+        cached_only: bool,
     ) -> usize {
         if max_units == 0 || unit_bytes == 0 {
             return 0;
@@ -802,8 +803,15 @@ impl QueryMemoryLedgerInner {
             return 0;
         };
         let account_avail = account.budget_bytes.saturating_sub(account.used_bytes);
-        let root_avail = self
-            .budget_bytes
+        let ceiling = if cached_only {
+            let Some(elastic) = &state.elastic else {
+                return 0;
+            };
+            self.budget_bytes.min(elastic.admitted_bytes)
+        } else {
+            self.budget_bytes
+        };
+        let root_avail = ceiling
             .saturating_sub(state.used_bytes)
             .saturating_sub(reserve_headroom_bytes);
         let mut granted_units = max_units.min(account_avail.min(root_avail) / unit_bytes);
@@ -1255,6 +1263,21 @@ impl QueryMemoryLease {
         Ok(())
     }
 
+    /// Try one exact charge without refilling the root or starting reclamation.
+    /// The admission check and debit share the ledger lock.
+    pub(crate) fn try_grow_from_credit(&mut self, bytes: usize) -> bool {
+        if self
+            .owner
+            .ledger
+            .reserve_up_to_units(self.owner.account_id, 1, bytes, 0, true)
+            == 0
+        {
+            return false;
+        }
+        self.bytes += bytes;
+        true
+    }
+
     pub(crate) fn grow_up_to_units(
         &mut self,
         max_units: usize,
@@ -1266,6 +1289,7 @@ impl QueryMemoryLease {
             max_units,
             unit_bytes,
             reserve_headroom_bytes,
+            false,
         );
         self.bytes = self
             .bytes

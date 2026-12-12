@@ -262,6 +262,61 @@ impl<'a> AdmittedHashJoin<'a> {
         Ok(())
     }
 
+    /// Use one debit for a bounded prefix of a graph batch. Only exact row
+    /// charges survive the call. Array growth and replay keep scalar admission.
+    pub(super) fn push_build_batch(
+        &mut self,
+        batch: Vec<Binding>,
+        hash_key: impl Fn(&Binding) -> Option<u64>,
+    ) -> Result<usize> {
+        if !self.account.is_elastic() || self.build_writer.is_some() || self.build_finished {
+            for binding in batch {
+                if let Some(hash) = hash_key(&binding) {
+                    self.push_build(AdmittedHashJoinRecord { hash, binding })?;
+                }
+            }
+            return Ok(0);
+        }
+        const WIDTH: usize = 16;
+        let mut rows = batch.into_iter();
+        let mut grouped = 0;
+        while !rows.as_slice().is_empty() {
+            let count = rows.len().min(self.table.spare_slots()).min(WIDTH);
+            if self.build_writer.is_none() && count >= 2 {
+                let mut hashes = [0; WIDTH];
+                let mut bytes = 0usize;
+                let mut n = 0;
+                for row in &rows.as_slice()[..count] {
+                    let Some(hash) = hash_key(row) else { break };
+                    runtime_checkpoint(self.task_context)?;
+                    hashes[n] = hash;
+                    bytes = bytes.saturating_add(binding_memory_bytes(row));
+                    n += 1;
+                }
+                if n >= 2 {
+                    if self.tracker.try_charge_cached_rows(n, bytes) {
+                        self.work.input_rows = self.work.input_rows.saturating_add(n);
+                        for (hash, row) in hashes.into_iter().zip(rows.by_ref().take(n)) {
+                            self.table
+                                .insert_charged(HashedKey::with_hash(self.table.len(), hash), row);
+                        }
+                        grouped += n;
+                    } else {
+                        for (hash, binding) in hashes.into_iter().zip(rows.by_ref().take(n)) {
+                            self.push_build(AdmittedHashJoinRecord { hash, binding })?;
+                        }
+                    }
+                    continue;
+                }
+            }
+            let binding = rows.next().expect("nonempty build batch");
+            if let Some(hash) = hash_key(&binding) {
+                self.push_build(AdmittedHashJoinRecord { hash, binding })?;
+            }
+        }
+        Ok(grouped)
+    }
+
     pub fn push_build(&mut self, record: AdmittedHashJoinRecord) -> Result<()> {
         if self.build_finished {
             return Err(HawDBError::Execution(
@@ -1028,14 +1083,89 @@ mod tests {
             .expect("remove constrained hot-partition fixture");
     }
     #[test]
+    fn elastic_build_groups_only_prepaid_rows_and_preserves_scalar_accounting() {
+        use hawdb_qos::unstable::{ElasticMemoryPolicy, ElasticMemoryPool};
+        let nz = |bytes| std::num::NonZeroU64::new(bytes).unwrap();
+        let mut reference = None;
+        for quantum in [1, 65536] {
+            let pool = ElasticMemoryPool::new(nz(1 << 20), nz(quantum), NonZeroUsize::MIN).unwrap();
+            let owner = pool
+                .request(ElasticMemoryPolicy::new(nz(1), nz(1), nz(1 << 20)).unwrap())
+                .unwrap()
+                .try_admit()
+                .unwrap()
+                .unwrap();
+            let task = owner
+                .bind_task_context(RuntimeTaskContext::default())
+                .unwrap();
+            let memory = ExecutionMemoryConfig::default();
+            let ledger = QueryMemoryLedger::for_query(&memory, Some(&task)).unwrap();
+            let mut join = AdmittedHashJoin::new("grouped", &memory, &ledger, Some(&task));
+            let rows = (0..130)
+                .map(|i| EqualityAdapter::binding(i % 5, i as usize % 19))
+                .collect();
+            let grouped = join
+                .push_build_batch(rows, |row| {
+                    let value = EqualityAdapter::value(row).unwrap();
+                    (value != 3).then_some(0)
+                })
+                .unwrap();
+            if quantum == 1 {
+                assert_eq!(grouped, 0);
+            } else {
+                assert!(grouped > 64, "only {grouped} grouped rows");
+            }
+            let snapshot = ledger.snapshot();
+            let charges = (
+                snapshot.used_bytes,
+                snapshot.peak_bytes,
+                join.tracker.used_bytes,
+            );
+            assert_eq!(charges, *reference.get_or_insert(charges));
+            assert_eq!(join.table.len(), 104);
+            join.finish_build().unwrap();
+            let mut adapter = EqualityAdapter {
+                matches: Vec::new(),
+            };
+            for value in 0..5 {
+                join.push_probe(
+                    AdmittedHashJoinRecord {
+                        hash: 0,
+                        binding: EqualityAdapter::binding(value, 0),
+                    },
+                    &mut adapter,
+                )
+                .unwrap();
+            }
+            join.finish(&mut adapter).unwrap();
+            assert_eq!(
+                adapter.matches,
+                [0, 1, 2, 4]
+                    .into_iter()
+                    .flat_map(|value| std::iter::repeat_n(value, 26))
+                    .collect::<Vec<_>>()
+            );
+            drop(join);
+            assert_eq!(ledger.snapshot().used_bytes, 0);
+            assert_eq!(owner.snapshot().used_bytes, 0);
+            drop(owner);
+            assert_eq!(pool.snapshot().granted_bytes, 0);
+        }
+    }
+
+    #[test]
     fn elastic_join_replay_preserves_hot_and_partitioned_results_under_contention() {
         use hawdb_qos::unstable::{ElasticMemoryPolicy, ElasticMemoryPool};
         let n = |bytes| std::num::NonZeroU64::new(bytes).unwrap();
         for hot in [false, true] {
-            for elastic in [false, true] {
-                let pool =
-                    ElasticMemoryPool::new(n(256 * 1024), n(64), NonZeroUsize::new(4).unwrap())
-                        .unwrap();
+            for (elastic, grouped) in [(false, false), (true, false), (true, true)] {
+                let quantum = if grouped { 16 * 1024 } else { 64 };
+                let pool = ElasticMemoryPool::new(
+                    n(256 * 1024),
+                    n(quantum),
+                    NonZeroUsize::new(4).unwrap(),
+                )
+                .unwrap();
                 let owner = pool
                     .request(ElasticMemoryPolicy::new(n(64), n(64), n(128 * 1024)).unwrap())
                     .unwrap()
@@ -1062,13 +1192,23 @@ mod tests {
                 let mut adapter = EqualityAdapter {
                     matches: Vec::new(),
                 };
-                for index in 0..64 {
-                    let value = if hot { 0 } else { index };
-                    join.push_build(AdmittedHashJoinRecord {
-                        hash: value as u64,
-                        binding: EqualityAdapter::binding(value, 1024),
-                    })
-                    .unwrap();
+                let rows = (0..64)
+                    .map(|index| EqualityAdapter::binding(if hot { 0 } else { index }, 1024));
+                let hash_key = |row: &Binding| EqualityAdapter::value(row).unwrap() as u64;
+                if grouped {
+                    assert!(
+                        join.push_build_batch(rows.collect(), |row| Some(hash_key(row)))
+                            .unwrap()
+                            > 0
+                    );
+                } else {
+                    for binding in rows {
+                        join.push_build(AdmittedHashJoinRecord {
+                            hash: hash_key(&binding),
+                            binding,
+                        })
+                        .unwrap();
+                    }
                 }
                 join.finish_build().unwrap();
                 for index in 0..64 {

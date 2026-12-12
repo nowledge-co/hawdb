@@ -228,7 +228,12 @@ fixtures retain metadata through cancellation and charge prepaid child outputs
 to the original root. The 32 KiB DISTINCT fixture exercises tiered run compaction
 under the original query cap. Replay:
 `cargo test --locked -p hawdb-executor --lib spill::compaction -- --test-threads=1`.
-Join replay compares fixed/elastic results for both partitioned and all-equal
+Graph join build controls compare per-row admission with grouped debits under
+different refill quanta, checking exact root and operator charges, filtered keys,
+collisions, duplicate counts and final release. A two-thread ledger race spends
+the final credit once and checks the account cap, refusal to refill and closure.
+Replay: `cargo test --locked -p hawdb-executor --lib -- elastic_build_groups cached_debits --test-threads=1`.
+Join replay compares fixed, scalar elastic and grouped elastic builds for partitioned and all-equal
 keys (64 build/probe rows, 64/4096 matches) under a competing grant. This new
 fixture explicitly allows 128 runs; existing run-quota assertions are unchanged.
 Cartesian replay compares all 192 pairs and a three-row early LIMIT with fixed

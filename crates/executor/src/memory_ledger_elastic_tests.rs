@@ -269,3 +269,37 @@ fn spill_summary_waits_for_merge_children_and_survives_unwind() {
     drop((ledger, task, query));
     assert_eq!(pool.snapshot().granted_bytes, 0);
 }
+
+#[test]
+fn cached_debits_share_the_last_credit_and_cannot_refill_or_outlive_the_owner() {
+    let (pool, query, task) = setup(128, 64, 16);
+    let ledger = ledger(&task);
+    let a = account(&ledger);
+    let b = account(&ledger);
+    let seed = a.reserve(1).unwrap();
+    assert_eq!(query.snapshot().used_bytes, 16);
+    let small = ledger.account(QueryMemoryClass::BlockingState, "small", NonZeroUsize::MIN);
+    assert!(!small.reserve(0).unwrap().try_grow_from_credit(2));
+    let start = std::sync::Barrier::new(2);
+    let debit = |mut lease: QueryMemoryLease| {
+        start.wait();
+        let ok = lease.try_grow_from_credit(10);
+        (lease, ok)
+    };
+    let ((mut left, first), (right, second)) = std::thread::scope(|scope| {
+        let worker = scope.spawn(|| debit(a.reserve(0).unwrap()));
+        let other = debit(b.reserve(0).unwrap());
+        (worker.join().unwrap(), other)
+    });
+    assert_ne!(first, second);
+    assert_eq!(ledger.snapshot().used_bytes, 11);
+    assert_eq!(query.snapshot().used_bytes, 16);
+    assert!(!left.try_grow_from_credit(6));
+    assert!(left.try_grow_from_credit(4));
+    drop(query);
+    assert!(!left.try_grow_from_credit(1));
+    assert_eq!(ledger.snapshot().used_bytes, 15);
+    drop((left, right, seed));
+    assert_eq!(ledger.snapshot().used_bytes, 0);
+    assert_eq!(pool.snapshot().granted_bytes, 0);
+}
