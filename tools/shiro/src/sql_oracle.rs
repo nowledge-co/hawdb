@@ -24,10 +24,20 @@ use hawdb::{
 use serde_json::{json, Value as JsonValue};
 use std::collections::BTreeMap;
 
+#[cfg(test)]
+pub(crate) mod compound_fuzz;
+#[cfg(test)]
+pub(crate) mod dml_and_index_fuzz;
 mod extended;
 mod generator;
 pub(crate) mod plan_guidance;
+pub(crate) mod pushdown_and_cache;
 pub(crate) mod stateful;
+mod union_all;
+
+pub(crate) fn extended_oracle_names() -> Vec<&'static str> {
+    extended::oracle_names()
+}
 
 pub(crate) fn extended_coverage(cases: &[JsonValue]) -> JsonValue {
     extended::coverage(cases)
