@@ -214,19 +214,9 @@ impl<'a> Lowerer<'a> {
         if with.is_empty() && select.subquery_predicate.is_none() {
             Ok(SqlStatement::Select(select))
         } else {
-            let has_positional_order = select
-                .order_by
-                .iter()
-                .any(|item| !matches!(item.expression.kind, ExprKind::Column(_)));
-            let (order_by, limit, offset) = if has_positional_order {
-                (
-                    std::mem::take(&mut select.order_by),
-                    select.limit.take(),
-                    select.offset.take(),
-                )
-            } else {
-                (Vec::new(), None, None)
-            };
+            let order_by = std::mem::take(&mut select.order_by);
+            let limit = select.limit.take();
+            let offset = select.offset.take();
             Ok(SqlStatement::Query(SqlQueryStatement {
                 recursive: false,
                 with,

@@ -1161,6 +1161,55 @@ fn ctes_materialize_in_order_apply_aliases_and_shadow_catalog_tables() {
 }
 
 #[test]
+fn select_tails_preserve_output_names_and_grouped_input_keys() {
+    let state = state();
+    for (sql, expected) in [
+        (
+            "WITH u(n, expression) AS (VALUES (1,9),(2,0)) \
+             SELECT n + 10 FROM u ORDER BY expression LIMIT 1",
+            vec![vec![Value::Int(11)]],
+        ),
+        (
+            "WITH u(n, expression) AS (VALUES (1,9),(2,0)) \
+             SELECT n + 10 FROM u ORDER BY u.expression LIMIT 1",
+            vec![vec![Value::Int(12)]],
+        ),
+        (
+            "WITH u(n) AS (VALUES (2),(1)), v(n) AS (VALUES (1),(2)) \
+             SELECT u.n FROM u JOIN v ON u.n = v.n ORDER BY 1 LIMIT 1",
+            vec![vec![Value::Int(1)]],
+        ),
+        (
+            "WITH u(n) AS (VALUES (2),(1),(2)) \
+             SELECT u.n AS bucket, count(*) AS c FROM u GROUP BY u.n ORDER BY u.n, 2",
+            vec![
+                vec![Value::Int(1), Value::Int(1)],
+                vec![Value::Int(2), Value::Int(2)],
+            ],
+        ),
+        (
+            "SELECT count(*) AS __hawdb_group_order_0 FROM \
+             (VALUES (2),(1),(2)) AS u(n) GROUP BY u.n ORDER BY u.n DESC LIMIT 1",
+            vec![vec![Value::Int(2)]],
+        ),
+    ] {
+        let _ = query(&state, &format!("EXPLAIN {sql}"));
+        assert_eq!(values(&query(&state, sql)), expected, "sql={sql}");
+    }
+    for (sql, error) in [
+        ("WITH u(n,m) AS (VALUES (1,2)) SELECT count(*) AS c FROM u GROUP BY u.n ORDER BY u.n, 2",
+         "position 2 is out of range"),
+        ("WITH u(n,m) AS (VALUES (1,2)) SELECT count(*) AS c FROM u GROUP BY u.n ORDER BY u.m",
+         "must appear in GROUP BY"),
+    ] {
+        for candidate in [format!("EXPLAIN {sql}"), sql.to_owned()] {
+            let result = query_with_limits(&state, &candidate, &[], batched_index_join_limits()).unwrap_err();
+            assert!(result.to_string().contains(error), "{candidate}: {result}");
+        }
+    }
+}
+
+#[test]
 fn set_operations_resolve_numeric_common_types_and_fail_closed_on_shape_or_work() {
     let state = state();
     assert_eq!(

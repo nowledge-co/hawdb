@@ -175,7 +175,11 @@ impl<'a> HavingBindings<'a> {
         Ok(first)
     }
 
-    fn column_type(&self, column: &SqlColumnRef, grouped: bool) -> Result<RelationalScalarType> {
+    pub(super) fn column_type(
+        &self,
+        column: &SqlColumnRef,
+        grouped: bool,
+    ) -> Result<RelationalScalarType> {
         let (binding, position) = self.column(column)?;
         let schema = self.relations[binding].1;
         let determined_by_key = !schema.primary_key.is_empty()
