@@ -58,11 +58,18 @@ fn tiered_governor() -> RuntimeGovernor {
 }
 
 fn handle(governor: &RuntimeGovernor) -> EmbeddedStoreHandle {
-    let mut database = Database::new_with_config(DatabaseConfig {
-        max_read_result_rows: Some(16),
-        max_read_result_payload_bytes: Some(16 * 1024),
-        ..DatabaseConfig::default()
-    });
+    handle_with_config(
+        governor,
+        DatabaseConfig {
+            max_read_result_rows: Some(16),
+            max_read_result_payload_bytes: Some(16 * 1024),
+            ..DatabaseConfig::default()
+        },
+    )
+}
+
+fn handle_with_config(governor: &RuntimeGovernor, config: DatabaseConfig) -> EmbeddedStoreHandle {
+    let mut database = Database::new_with_config(config);
     database
         .query("CREATE (:Memory {id: 'seed', title: 'Seed memory'})")
         .unwrap();
@@ -1669,6 +1676,85 @@ fn rebuild_host_query_result_bytes_are_capped_at_the_result_budget() {
             RuntimeTaskContext::default(),
         )
         .unwrap();
+    assert_eq!(report.host_query_result_bytes, budget);
+    let _ = std::fs::remove_dir_all(&target);
+}
+
+/// Realistic host-query volume under the mobile cap: the host streams more
+/// result bytes than the 2 MiB budget in total, and the rebuild reads them in
+/// bounded batches instead of failing once the total exceeds the reservation.
+#[test]
+#[cfg(all(feature = "full-text-search", feature = "vector-search"))]
+fn rebuild_streams_more_host_rows_than_the_capped_result_budget() {
+    use crate::SearchProjectionRebuildOptions;
+    struct StreamSource {
+        rows: usize,
+        bytes: usize,
+    }
+    impl crate::SearchProjectionRebuildSource for StreamSource {
+        fn visit_host_rows(
+            &mut self,
+            snapshot: &mut crate::DatabaseReadTransaction,
+            _emit: &mut dyn FnMut(SearchProjectionRow) -> crate::Result<()>,
+        ) -> crate::Result<()> {
+            // Page like Mem pages relational rows: each page is one bounded
+            // streaming query (<= 1 MiB payload, under the 2 MiB reservation);
+            // together the pages exceed the reservation.
+            const PAGE: usize = 400;
+            let mut skip = 0usize;
+            loop {
+                let mut page_rows = 0usize;
+                snapshot.query_with_params_streaming(
+                    &format!(
+                        "MATCH (m:Memory) RETURN m.title ORDER BY m.id SKIP {skip} LIMIT {PAGE}"
+                    ),
+                    &BTreeMap::new(),
+                    crate::QueryStreamOptions {
+                        max_rows: Some(PAGE),
+                        max_payload_bytes: Some(1 << 20),
+                    },
+                    |row| {
+                        page_rows += 1;
+                        self.bytes += format!("{row:?}").len();
+                        Ok(())
+                    },
+                )?;
+                self.rows += page_rows;
+                if page_rows < PAGE {
+                    break;
+                }
+                skip += PAGE;
+            }
+            Ok(())
+        }
+    }
+    let budget = 2u64 << 20;
+    let governor = rebuild_governor(2 << 30, budget);
+    let store = handle_with_config(&governor, DatabaseConfig::default());
+    let big = "x".repeat(2048);
+    for i in 0..1500 {
+        store
+            .query_with_report(&format!(
+                "CREATE (:Memory {{id: 'big-{i}', title: '{big}'}})"
+            ))
+            .unwrap();
+    }
+    let target = rebuild_target("streamed");
+    let mut source = StreamSource { rows: 0, bytes: 0 };
+    let report = store
+        .rebuild_out_of_core_search_projection(
+            &target,
+            SearchProjectionRebuildOptions::default(),
+            &mut source,
+            RuntimeTaskContext::default(),
+        )
+        .unwrap();
+    assert!(source.rows >= 1500, "streamed {} rows", source.rows);
+    assert!(
+        source.bytes as u64 > budget,
+        "the host streamed more than the capped result budget: {} bytes",
+        source.bytes
+    );
     assert_eq!(report.host_query_result_bytes, budget);
     let _ = std::fs::remove_dir_all(&target);
 }
