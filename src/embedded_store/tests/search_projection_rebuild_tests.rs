@@ -516,6 +516,11 @@ fn rebuild_host_rows_may_run_read_queries() {
     let report = rebuild(&handle, &target, &mut source, RuntimeTaskContext::default()).unwrap();
     assert!(source.queried, "the host query ran inside the rebuild");
     assert_eq!(report.host_documents, 1);
+    // The reservation is reported: min(16 MiB default, working memory).
+    assert_eq!(
+        report.host_query_result_bytes,
+        (16u64 << 20).min(report.working_memory_bytes)
+    );
 }
 
 #[test]

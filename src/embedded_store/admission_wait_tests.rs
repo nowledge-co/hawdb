@@ -1617,3 +1617,49 @@ fn handle_lists_active_background_tasks() {
     assert!(handle.active_background_tasks().unwrap().is_empty());
     assert_idle(&governor);
 }
+
+/// The rebuild's host-query result reservation is admitted with the work
+/// memory, so a governor whose result budget cannot fund it rejects the
+/// rebuild with the ordinary admission error, and one that can fund it admits.
+#[test]
+#[cfg(all(feature = "full-text-search", feature = "vector-search"))]
+fn rebuild_host_query_result_bytes_are_admitted_against_the_result_budget() {
+    use crate::SearchProjectionRebuildOptions;
+    let requested = SearchProjectionRebuildOptions::default()
+        .host_query_result_bytes
+        .get();
+    let build = |budget: u64| {
+        RuntimeGovernor::new(
+            RuntimeGovernorConfig {
+                memory_budget_bytes: Some(2 << 30),
+                result_budget_bytes: budget,
+                background_task_limit: NonZeroUsize::new(1),
+                ..RuntimeGovernorConfig::shared_host()
+            },
+            RuntimeResourceSnapshot::from_parts(
+                RuntimeResourceBudget::from_limits(NonZeroUsize::new(2).unwrap(), None, None),
+                RuntimeMemorySnapshot::from_limits(Some(8 << 30), Some(6 << 30), None, None, None),
+            ),
+            IoConcurrencyBudget::new(2, 1),
+        )
+    };
+    let small = build(requested - 1);
+    let target = std::env::temp_dir().join(format!(
+        "hawdb-rebuild-admission-{}-small",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&target);
+    let error = handle(&small)
+        .rebuild_out_of_core_search_projection(
+            &target,
+            SearchProjectionRebuildOptions::default(),
+            &mut crate::GraphOnlySearchProjectionRebuild,
+            RuntimeTaskContext::default(),
+        )
+        .unwrap_err();
+    assert!(
+        error.to_string().to_lowercase().contains("result"),
+        "a governor that cannot fund the host-query result bytes must reject the rebuild at admission: {error}"
+    );
+    let _ = std::fs::remove_dir_all(&target);
+}
