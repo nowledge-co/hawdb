@@ -35,6 +35,7 @@ use std::collections::BTreeSet;
 mod having;
 mod state;
 
+pub(crate) use having::validate_grouped_order_columns;
 pub use having::{filter_group, projection_template, validate_having};
 pub use state::{
     aggregate_group_base_memory_bytes, charge_aggregate_memory, AggregateMemoryDelta,

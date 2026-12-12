@@ -267,19 +267,32 @@ fn plan_query_typed<'a, R: RelationalQueryStoreReader>(
         Some(scoped_state) => (scoped_state, read_modes.with_memory_overlay(&cte_tables)),
         None => (state, read_modes),
     };
-    let planned = plan_body_typed(
-        &query.body,
+    let mut body = std::borrow::Cow::Borrowed(&query.body);
+    let mut order = query.order_by.clone();
+    let tail = if matches!(body.as_ref(), SqlQueryBody::Select(_)) {
+        bind_query_tail(body.to_mut(), &mut order, query.limit, query.offset, state)?
+    } else {
+        QueryTail::Output
+    };
+    let mut planned = plan_body_typed(
+        &body,
         parameters,
         state,
         read_modes,
         resources,
         stage_timings,
     )?;
-    for item in &query.order_by {
-        resolve_order(item, &planned.schema)?;
+    if !matches!(tail, QueryTail::Folded) {
+        for item in &order {
+            resolve_order(item, &planned.schema)?;
+        }
+        bind_bound(query.limit, parameters, "LIMIT")?;
+        bind_bound(query.offset, parameters, "OFFSET")?;
     }
-    bind_bound(query.limit, parameters, "LIMIT")?;
-    bind_bound(query.offset, parameters, "OFFSET")?;
+    if let QueryTail::Grouped(schema) = tail {
+        planned.types.truncate(schema.len());
+        planned.schema = schema;
+    }
     Ok(planned)
 }
 
@@ -1144,6 +1157,15 @@ fn execute_query_typed<'a, R: RelationalQueryStoreReader>(
             cte_tables.insert(cte.name);
         }
     }
+    let active_state = scoped_state.as_ref().unwrap_or(state);
+    let mut body = body;
+    let mut order_by = order_by;
+    let tail = bind_query_tail(&mut body, &mut order_by, limit, offset, active_state)?;
+    let mut body_resources = scoped_resources;
+    if matches!(tail, QueryTail::Folded) {
+        body_resources = resources;
+        body_resources.limits.hydration = scoped_resources.limits.hydration;
+    }
     let mut output = match &scoped_state {
         Some(scoped_state) => {
             let scoped_read_modes = read_modes.with_memory_overlay(&cte_tables);
@@ -1152,7 +1174,7 @@ fn execute_query_typed<'a, R: RelationalQueryStoreReader>(
                 parameters,
                 scoped_state,
                 scoped_read_modes,
-                scoped_resources,
+                body_resources,
                 stage_timings,
             )?
         }
@@ -1161,18 +1183,28 @@ fn execute_query_typed<'a, R: RelationalQueryStoreReader>(
             parameters,
             state,
             read_modes,
-            scoped_resources,
+            body_resources,
             stage_timings,
         )?,
     };
-    apply_query_tail(
-        &order_by,
-        limit,
-        offset,
-        parameters,
-        resources,
-        &mut output.output,
-    )?;
+    if !matches!(tail, QueryTail::Folded) {
+        let visible_schema = match tail {
+            QueryTail::Grouped(schema) => {
+                output.types.truncate(schema.len());
+                Some(schema)
+            }
+            _ => None,
+        };
+        apply_query_tail(
+            &order_by,
+            limit,
+            offset,
+            parameters,
+            resources,
+            visible_schema,
+            &mut output.output,
+        )?;
+    }
     add_stage_timings(&mut output.output.stage_timings, cte_stage_timings);
     output.output.row_execution_evidence.recursive_iterations = output
         .output
@@ -2405,9 +2437,11 @@ fn apply_query_tail(
     offset: Option<hawdb_sql::SqlBound>,
     parameters: &[Value],
     resources: RelationalQueryResourceContext<'_>,
+    visible_schema: Option<QuerySchema>,
     output: &mut RelationalQueryOutput,
 ) -> Result<()> {
     let schema = output.rows.schema().clone();
+    let visible_schema = visible_schema.unwrap_or_else(|| schema.clone());
     let offset = usize::try_from(bind_bound(offset, parameters, "OFFSET")?.unwrap_or(0))
         .unwrap_or(usize::MAX);
     let limit = bind_bound(limit, parameters, "LIMIT")?
@@ -2417,7 +2451,7 @@ fn apply_query_tail(
     let mut rows = Vec::new();
     if order_by.is_empty() {
         for values in output.rows.value_rows().skip(offset).take(limit) {
-            let row = schema
+            let row = visible_schema
                 .columns()
                 .iter()
                 .cloned()
@@ -2446,7 +2480,7 @@ fn apply_query_tail(
         let mut values = owned_values(&output.rows);
         values.sort_by(|left, right| compare_rows(left, right, &order));
         for values in values.into_iter().skip(offset).take(limit) {
-            let row = schema
+            let row = visible_schema
                 .columns()
                 .iter()
                 .cloned()
@@ -2464,7 +2498,7 @@ fn apply_query_tail(
                 resources.execution_memory,
             ));
     }
-    output.rows = QueryRows::try_from_named_rows(schema, rows)?;
+    output.rows = QueryRows::try_from_named_rows(visible_schema, rows)?;
     Ok(())
 }
 
@@ -2473,6 +2507,140 @@ struct BoundOrder {
     column: usize,
     direction: SqlOrderDirection,
     nulls: SqlNullOrder,
+}
+
+fn is_aggregate_select(select: &SelectStatement) -> bool {
+    !select.group_by.is_empty()
+        || select.having.is_some()
+        || select
+            .projection
+            .iter()
+            .any(super::projection_contains_aggregate)
+}
+
+enum QueryTail {
+    Folded,
+    Output,
+    // The grouping executor materializes extra sort keys after these user-visible columns.
+    Grouped(QuerySchema),
+}
+
+fn bind_query_tail(
+    body: &mut SqlQueryBody,
+    order: &mut [SqlOrderItem],
+    limit: Option<SqlBound>,
+    offset: Option<SqlBound>,
+    state: &RelationalState,
+) -> Result<QueryTail> {
+    let SqlQueryBody::Select(select) = body else {
+        return Ok(QueryTail::Output);
+    };
+    if select.from.is_none() {
+        return Ok(QueryTail::Output);
+    }
+    if is_aggregate_select(select) {
+        if order.is_empty() {
+            return Ok(QueryTail::Output);
+        }
+        return bind_grouped_order(select, order, state);
+    }
+    if (!order.is_empty() && !select.order_by.is_empty())
+        || (limit.is_some() && select.limit.is_some())
+        || (offset.is_some() && select.offset.is_some())
+    {
+        return Ok(QueryTail::Output);
+    }
+    if !order.is_empty() {
+        let schema = select_output_schema(select, state)?;
+        // The SELECT sorter resolves expression aliases before input columns. Give
+        // each output its existing schema name so labels and ordinals bind to the
+        // projected expression, including a qualified column in a join.
+        for projection in &mut select.projection {
+            if let SelectProjection::Expression { expression, alias } = projection
+                && alias.is_none()
+            {
+                *alias = Some(crate::query_value::expression_name(expression));
+            }
+        }
+        for item in order.iter_mut() {
+            if !matches!(item.expression.kind, ExprKind::Column(_)) {
+                let ordinal = resolve_order(item, &schema)?.column;
+                item.expression.kind = output_column(schema.columns()[ordinal].clone());
+            }
+        }
+        select.order_by = order.to_vec();
+    }
+    select.limit = limit.or(select.limit);
+    select.offset = offset.or(select.offset);
+    Ok(QueryTail::Folded)
+}
+
+fn output_column(name: String) -> ExprKind {
+    ExprKind::Column(hawdb_sql::SqlColumnRef {
+        qualifier: None,
+        name,
+    })
+}
+
+fn bind_grouped_order(
+    select: &mut SelectStatement,
+    order: &mut [SqlOrderItem],
+    state: &RelationalState,
+) -> Result<QueryTail> {
+    let visible = select_output_schema(select, state)?;
+    crate::aggregate::validate_grouped_order_columns(
+        select,
+        state,
+        order.iter().filter_map(|item| match &item.expression.kind {
+            ExprKind::Column(column)
+                if column.qualifier.is_some() || visible.position(&column.name).is_none() =>
+            {
+                Some(column)
+            }
+            _ => None,
+        }),
+    )?;
+    let mut suffix = 0;
+    for item in order {
+        let ExprKind::Column(column) = &item.expression.kind else {
+            // Ordinals are scoped to the original SELECT list.
+            resolve_order(item, &visible)?;
+            continue;
+        };
+        if column.qualifier.is_none() && visible.position(&column.name).is_some() {
+            continue;
+        }
+        if let Some(name) = select
+            .projection
+            .iter()
+            .find_map(|projection| match projection {
+                SelectProjection::Expression { expression, alias }
+                    if expression.kind == item.expression.kind =>
+                {
+                    Some(alias.clone().unwrap_or_else(|| column.name.clone()))
+                }
+                _ => None,
+            })
+        {
+            item.expression.kind = output_column(name);
+            continue;
+        }
+        // The aggregate binder validates this input against GROUP BY in the same
+        // way as a projected key. Keep its value until sorting and paging finish.
+        let name = loop {
+            let name = format!("__hawdb_group_order_{suffix}");
+            suffix += 1;
+            if visible.position(&name).is_none() {
+                break name;
+            }
+        };
+        select.projection.push(SelectProjection::Expression {
+            expression: item.expression.clone(),
+            alias: Some(name.clone()),
+        });
+        item.expression.kind = output_column(name);
+    }
+    Ok(QueryTail::Grouped(visible))
 }
 
 pub(super) fn validate_output_order_item(

@@ -898,6 +898,43 @@ fn set_operations_preserve_duplicates_nulls_precedence_and_branch_tails() {
         )),
         vec![vec![Value::Int(5)], vec![Value::Int(20)]]
     );
+    assert_eq!(
+        values(&query(
+            &state,
+            "SELECT n, label FROM numbers UNION ALL SELECT 5 AS n, 'z' AS label \
+             ORDER BY 1 ASC, 2 ASC NULLS FIRST"
+        )),
+        vec![
+            vec![Value::Int(5), Value::String("z".into())],
+            vec![Value::Int(10), Value::String("a".into())],
+            vec![Value::Int(10), Value::String("b".into())],
+            vec![Value::Int(20), Value::Null],
+        ]
+    );
+    let out_of_range = query_with_limits(
+        &state,
+        "SELECT n FROM numbers UNION ALL SELECT 5 AS n ORDER BY 2",
+        &[],
+        batched_index_join_limits(),
+    )
+    .unwrap_err();
+    assert!(
+        out_of_range
+            .to_string()
+            .contains("set-operation ORDER BY position 2 is out of range"),
+        "unexpected out-of-range error: {out_of_range}"
+    );
+    let derived_positional_sql = "SELECT u.n, u.label FROM \
+         (SELECT n, label FROM numbers UNION ALL SELECT 5 AS n, 'z' AS label) AS u \
+         ORDER BY 2 DESC NULLS LAST, 1 ASC LIMIT 2";
+    let _ = query(&state, &format!("EXPLAIN {derived_positional_sql}"));
+    assert_eq!(
+        values(&query(&state, derived_positional_sql)),
+        vec![
+            vec![Value::Int(5), Value::String("z".into())],
+            vec![Value::Int(10), Value::String("b".into())],
+        ]
+    );
     let explained_branch_tail = query(
         &state,
         "EXPLAIN (SELECT num.n AS n FROM numbers AS num ORDER BY num.id DESC LIMIT 1) \
@@ -1032,6 +1069,143 @@ fn ctes_materialize_in_order_apply_aliases_and_shadow_catalog_tables() {
     .unwrap();
     assert_eq!(values(&output), vec![vec![Value::Int(10)]]);
 
+    for sql in [
+        "SELECT u.id AS id FROM (\
+             SELECT id, n FROM numbers WHERE id <= 2 \
+             UNION ALL \
+             SELECT id, n FROM numbers WHERE id = 3\
+         ) AS u ORDER BY u.n DESC, u.id ASC LIMIT 2",
+        "WITH u(id, n) AS (\
+             SELECT id, n FROM numbers WHERE id <= 2 \
+             UNION ALL \
+             SELECT id, n FROM numbers WHERE id = 3\
+         ) SELECT u.id AS id FROM u ORDER BY u.n DESC, u.id ASC LIMIT 2",
+    ] {
+        let explained = query(&state, &format!("EXPLAIN {sql}"));
+        assert_eq!(
+            explained.row_execution_evidence.runtime_path,
+            "not_executed"
+        );
+        assert_eq!(
+            values(&query(&state, sql)),
+            vec![vec![Value::Int(3)], vec![Value::Int(1)]]
+        );
+    }
+
+    // Regression for mixed qualified/input columns + positional ordinals in
+    // ORDER BY over derived tables and CTEs (both EXPLAIN and EXECUTE), while
+    // keeping true set-operation tails output-only.
+    for (sql, expected) in [
+        (
+            "SELECT u.id FROM (\
+                 SELECT 1 AS id, 20 AS score \
+                 UNION ALL \
+                 SELECT 2 AS id, 10 AS score\
+             ) AS u ORDER BY u.score, 1",
+            vec![vec![Value::Int(2)], vec![Value::Int(1)]],
+        ),
+        (
+            "SELECT u.id FROM (\
+                 SELECT 1 AS id, 10 AS score \
+                 UNION ALL \
+                 SELECT 2 AS id, 10 AS score \
+                 UNION ALL \
+                 SELECT 3 AS id, 20 AS score\
+             ) AS u ORDER BY u.score ASC, 1 DESC",
+            vec![
+                vec![Value::Int(2)],
+                vec![Value::Int(1)],
+                vec![Value::Int(3)],
+            ],
+        ),
+        (
+            "WITH u(id, score) AS (\
+                 SELECT 1 AS a, 10 AS b \
+                 UNION ALL \
+                 SELECT 2 AS a, 10 AS b \
+                 UNION ALL \
+                 SELECT 3 AS a, 20 AS b\
+             ) SELECT u.id FROM u ORDER BY u.score ASC, 1 DESC",
+            vec![
+                vec![Value::Int(2)],
+                vec![Value::Int(1)],
+                vec![Value::Int(3)],
+            ],
+        ),
+        (
+            "WITH u(id, score) AS (\
+                 SELECT 1 AS a, 20 AS b \
+                 UNION ALL \
+                 SELECT 2 AS a, 10 AS b\
+             ) SELECT u.id + 100 AS shifted FROM u ORDER BY u.score ASC, 1 ASC",
+            vec![vec![Value::Int(102)], vec![Value::Int(101)]],
+        ),
+        (
+            "SELECT u.id + 100 FROM (\
+                 SELECT 1 AS id, 10 AS score \
+                 UNION ALL \
+                 SELECT 2 AS id, 10 AS score\
+             ) AS u ORDER BY u.score ASC, 1 DESC",
+            vec![vec![Value::Int(102)], vec![Value::Int(101)]],
+        ),
+        (
+            "SELECT * FROM (\
+                 SELECT 1 AS id, 20 AS score \
+                 UNION ALL \
+                 SELECT 2 AS id, 10 AS score\
+             ) AS u ORDER BY u.score ASC, 1 ASC",
+            vec![
+                vec![Value::Int(2), Value::Int(10)],
+                vec![Value::Int(1), Value::Int(20)],
+            ],
+        ),
+        (
+            "SELECT id AS first_id, score AS id FROM (\
+                 SELECT 1 AS id, 10 AS score \
+                 UNION ALL \
+                 SELECT 2 AS id, 10 AS score\
+             ) AS u ORDER BY u.score ASC, 1 DESC",
+            vec![
+                vec![Value::Int(2), Value::Int(10)],
+                vec![Value::Int(1), Value::Int(10)],
+            ],
+        ),
+    ] {
+        let explained = query(&state, &format!("EXPLAIN {sql}"));
+        assert_eq!(
+            explained.row_execution_evidence.runtime_path,
+            "not_executed"
+        );
+        assert_eq!(values(&query(&state, sql)), expected, "sql={sql}");
+    }
+
+    for (sql, expected_error) in [
+        (
+            "SELECT u.id FROM (\
+                 SELECT 1 AS id, 20 AS score \
+                 UNION ALL \
+                 SELECT 2 AS id, 10 AS score\
+             ) AS u ORDER BY u.score, 2",
+            "set-operation ORDER BY position 2 is out of range",
+        ),
+        (
+            "SELECT 1 AS id, 20 AS score \
+             UNION ALL \
+             SELECT 2 AS id, 10 AS score \
+             ORDER BY u.score, 1",
+            "set-operation ORDER BY supports output column names or positions",
+        ),
+    ] {
+        for candidate in [format!("EXPLAIN {sql}"), sql.to_owned()] {
+            let error = query_with_limits(&state, &candidate, &[], batched_index_join_limits())
+                .unwrap_err();
+            assert!(
+                error.to_string().contains(expected_error),
+                "candidate={candidate} unexpected error: {error}"
+            );
+        }
+    }
+
     let output = query(&state, "WITH unused(v) AS (SELECT 1 / 0) SELECT 1 AS v");
     assert_eq!(values(&output), vec![vec![Value::Int(1)]]);
     assert!(!output.access_path.name.contains("CTE Materialize"));
@@ -1048,6 +1222,55 @@ fn ctes_materialize_in_order_apply_aliases_and_shadow_catalog_tables() {
             .contains("unknown relational table missing"),
         "unexpected error: {error}"
     );
+}
+
+#[test]
+fn select_tails_preserve_output_names_and_grouped_input_keys() {
+    let state = state();
+    for (sql, expected) in [
+        (
+            "WITH u(n, expression) AS (VALUES (1,9),(2,0)) \
+             SELECT n + 10 FROM u ORDER BY expression LIMIT 1",
+            vec![vec![Value::Int(11)]],
+        ),
+        (
+            "WITH u(n, expression) AS (VALUES (1,9),(2,0)) \
+             SELECT n + 10 FROM u ORDER BY u.expression LIMIT 1",
+            vec![vec![Value::Int(12)]],
+        ),
+        (
+            "WITH u(n) AS (VALUES (2),(1)), v(n) AS (VALUES (1),(2)) \
+             SELECT u.n FROM u JOIN v ON u.n = v.n ORDER BY 1 LIMIT 1",
+            vec![vec![Value::Int(1)]],
+        ),
+        (
+            "WITH u(n) AS (VALUES (2),(1),(2)) \
+             SELECT u.n AS bucket, count(*) AS c FROM u GROUP BY u.n ORDER BY u.n, 2",
+            vec![
+                vec![Value::Int(1), Value::Int(1)],
+                vec![Value::Int(2), Value::Int(2)],
+            ],
+        ),
+        (
+            "SELECT count(*) AS __hawdb_group_order_0 FROM \
+             (VALUES (2),(1),(2)) AS u(n) GROUP BY u.n ORDER BY u.n DESC LIMIT 1",
+            vec![vec![Value::Int(2)]],
+        ),
+    ] {
+        let _ = query(&state, &format!("EXPLAIN {sql}"));
+        assert_eq!(values(&query(&state, sql)), expected, "sql={sql}");
+    }
+    for (sql, error) in [
+        ("WITH u(n,m) AS (VALUES (1,2)) SELECT count(*) AS c FROM u GROUP BY u.n ORDER BY u.n, 2",
+         "position 2 is out of range"),
+        ("WITH u(n,m) AS (VALUES (1,2)) SELECT count(*) AS c FROM u GROUP BY u.n ORDER BY u.m",
+         "must appear in GROUP BY"),
+    ] {
+        for candidate in [format!("EXPLAIN {sql}"), sql.to_owned()] {
+            let result = query_with_limits(&state, &candidate, &[], batched_index_join_limits()).unwrap_err();
+            assert!(result.to_string().contains(error), "{candidate}: {result}");
+        }
+    }
 }
 
 #[test]
