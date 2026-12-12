@@ -1600,7 +1600,6 @@ impl SearchOutOfCoreReader {
             .metric(self.vector_index_descriptor()?.as_ref()))
     }
 
-    #[cfg(feature = "vector-search")]
     /// Whether the store is configured for DiskANN yet a persisted vector
     /// layer has no graph. A bound vector index declares its backend; an
     /// unbound store has no recorded choice, so only a layer that lacks a
@@ -1643,6 +1642,7 @@ impl SearchOutOfCoreReader {
         bound_diskann || with_graph > 0
     }
 
+    #[cfg(feature = "vector-search")]
     fn vector_layers_use_diskann(&self) -> bool {
         let mut found = false;
         for artifact in &self.segments {
