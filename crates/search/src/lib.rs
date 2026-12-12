@@ -3086,6 +3086,50 @@ impl SearchIndex {
         self.checkpoint_with_report().map(|_| ())
     }
 
+    /// Whether the latest persisted vector artifact is a graph-less RaBitQ
+    /// projection that an ordinary (unbound, non-explicit) checkpoint would now
+    /// replace with a DiskANN graph. True for stores written before graphs were
+    /// built at every scale: their default vector queries scan exactly and
+    /// report `diskann_graph_unavailable`. An explicit RaBitQ choice or a bound
+    /// vector index descriptor is never reported.
+    #[cfg(feature = "vector-search")]
+    pub fn vector_graph_repair_needed(&self) -> Result<bool> {
+        let Some(path) = &self.path else {
+            return Ok(false);
+        };
+        if self.vector_index_descriptor.is_some()
+            || self.rabitq_checkpoint.is_some()
+            || self.documents.values().all(|row| row.embedding.is_none())
+        {
+            return Ok(false);
+        }
+        let Some((_, artifact)) = latest_rabitq_artifact(path)? else {
+            return Ok(false);
+        };
+        let mut magic = [0u8; 8];
+        let mut file = fs::File::open(artifact)?;
+        std::io::Read::read_exact(&mut file, &mut magic).ok();
+        Ok(&magic != b"HDANN002")
+    }
+
+    /// Governed repair of [`Self::vector_graph_repair_needed`]: publishes one
+    /// checkpoint that builds the missing DiskANN graph under the task's CPU,
+    /// memory and cancellation budget. A stopped task publishes nothing and
+    /// removes its spill file; the repair restarts from scratch on the next
+    /// call (it is interruptible, not resumable). Returns `None` when no repair
+    /// is needed.
+    #[cfg(feature = "vector-search")]
+    pub fn repair_vector_graph_with_context(
+        &self,
+        task: &RuntimeTaskContext,
+    ) -> Result<Option<SearchCheckpointReport>> {
+        if !self.vector_graph_repair_needed()? {
+            return Ok(None);
+        }
+        self.require_unregistered_publication()?;
+        self.checkpoint_with_task(None, task).map(Some)
+    }
+
     pub fn checkpoint_with_report(&self) -> Result<SearchCheckpointReport> {
         self.require_unregistered_publication()?;
         self.checkpoint_with_lease(None)
@@ -3256,6 +3300,9 @@ impl SearchIndex {
         task: &RuntimeTaskContext,
         publication: &out_of_core::SearchProjectionPublishLease,
     ) -> Result<(u64, u64, Option<out_of_core::ResidentRaBitQArtifact>)> {
+        // The exclusive publication lease is held: a spill left by a killed
+        // checkpoint is stale whatever this checkpoint builds.
+        resident_diskann::artifact::sweep_stale_spills(path)?;
         if self
             .documents
             .values()

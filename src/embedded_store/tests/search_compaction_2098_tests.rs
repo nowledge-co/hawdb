@@ -670,15 +670,16 @@ mod diskann_budget {
             bound(2 * segment),
             unbounded(10_001) - unbounded(10_000),
         );
-        // 128 MiB (#2098): the build is memory-mapped, so the selector charges
-        // only graph, scratch and build state; many full 8,192-document
-        // segments merge (556,902 vectors at d = 1024; 30,775 when the build
-        // copied every vector onto the heap), and 69 do not.
+        // 128 MiB (#2098): the build is memory-mapped, so the memory bound
+        // charges only graph, scratch and build state: 556,902 vectors at
+        // d = 1024 (30,775 when the build copied every vector onto the heap),
+        // that is 67 full 8,192-document segments fit and 68 do not. One merge
+        // is further capped by build work (`MAX_DISKANN_MERGE_VECTORS`).
         assert_eq!(budget, 128 * 1024 * 1024);
         assert_eq!(maximum, 556_902);
-        assert!(fits(4 * segment, DIMENSION, budget));
         assert!(fits(2 * segment, DIMENSION, budget));
-        assert!(!fits(69 * segment, DIMENSION, budget));
+        assert!(fits(67 * segment, DIMENSION, budget));
+        assert!(!fits(68 * segment, DIMENSION, budget));
         assert!(fits(maximum, DIMENSION, budget));
         assert!(!fits(maximum + 1, DIMENSION, budget));
         // The default maintenance reservation leaves the full budget beside the

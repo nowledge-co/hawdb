@@ -2357,3 +2357,83 @@ fn compaction_process_abort_worker() {
         Default::default(),
     );
 }
+
+/// A scheduled merge that fails (here: cancelled) is not retried from scratch
+/// on every tick: the next rounds back off, do no work, and say why; the delay
+/// doubles with each consecutive failure and a completed merge clears it.
+#[test]
+#[cfg(feature = "background-maintenance")]
+fn failed_scheduled_merge_backs_off_instead_of_restarting_every_tick() {
+    use super::super::compaction::slices_for_tests::backoff;
+    use hawdb_core::time::Duration;
+
+    let root = append_only_root("scheduled_compaction_backoff", 4);
+    let reader = SearchOutOfCoreReader::open(&root).unwrap();
+    let scheduler = LocalQosScheduler::new(LocalQosPolicy::default());
+    let run = |task: RuntimeTaskContext| {
+        SearchOutOfCoreGenerationWriter::compact_scheduled_background_segments_with_context(
+            &reader,
+            &scheduler,
+            policy(256 * 1024 * 1024),
+            BackgroundWorkHint::default(),
+            Default::default(),
+            task,
+        )
+    };
+    // Large base so the first failure's window is visible; tests default to zero.
+    backoff::set_base_for_test(Some(Duration::from_secs(3600)));
+    let cancelled = || {
+        let token = RuntimeCancellationToken::new();
+        assert!(token.cancel());
+        RuntimeTaskContext::without_deadline(token)
+    };
+    assert!(run(cancelled()).is_err(), "first attempt fails");
+    // Inside the window: no merge work, no error, an explicit reason.
+    for expected_failures in [1u64, 1] {
+        let report = run(RuntimeTaskContext::default()).unwrap();
+        match report.stop_reason() {
+            SearchOutOfCoreSegmentCompactionStopReason::BackedOff {
+                failures,
+                retry_after,
+            } => {
+                assert_eq!(failures, expected_failures);
+                assert!(retry_after > Duration::from_secs(3000), "{retry_after:?}");
+            }
+            other => panic!("expected BackedOff, got {other:?}"),
+        }
+        assert!(report.compaction().is_none());
+    }
+    // The delay doubles with consecutive failures and is capped at four hours.
+    backoff::set_base_for_test(Some(Duration::ZERO));
+    assert!(run(cancelled()).is_err());
+    assert!(run(cancelled()).is_err());
+    backoff::set_base_for_test(Some(Duration::from_secs(3600)));
+    match run(RuntimeTaskContext::default()).unwrap().stop_reason() {
+        SearchOutOfCoreSegmentCompactionStopReason::BackedOff {
+            failures,
+            retry_after,
+        } => {
+            assert_eq!(failures, 3);
+            // 3600 s * 2^2 = 4 h = the cap.
+            assert!(
+                retry_after > Duration::from_secs(3 * 3600),
+                "{retry_after:?}"
+            );
+            assert!(retry_after <= Duration::from_secs(4 * 3600));
+        }
+        other => panic!("expected BackedOff, got {other:?}"),
+    }
+    // Once the window has passed, the next round runs and a completed merge
+    // clears the backoff.
+    backoff::set_base_for_test(Some(Duration::ZERO));
+    let report = run(RuntimeTaskContext::default()).unwrap();
+    assert_eq!(
+        report.stop_reason(),
+        SearchOutOfCoreSegmentCompactionStopReason::Completed
+    );
+    backoff::set_base_for_test(Some(Duration::from_secs(3600)));
+    assert!(backoff::remaining(&root).is_none());
+    backoff::set_base_for_test(Some(Duration::ZERO));
+    drop(reader);
+    fs::remove_dir_all(root).unwrap();
+}
