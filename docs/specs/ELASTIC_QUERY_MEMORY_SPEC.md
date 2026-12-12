@@ -545,6 +545,13 @@ to four, and ages active query owners toward the maximum weight. Cache owners
 retain weight one. When no useful fresh observation remains, allocation falls
 back to V1. Live leases are never revoked by changing a target or policy.
 
+A useful estimate can raise demand temporarily. Its extra demand disappears
+on replacement, guard drop, explicit demand reset, or policy disablement.
+The next allocation decision after expiry ignores the estimate. Draws made
+during the observation keep their own demand. The query report counts accepted
+observations and immediate target increases separately. Neither count measures
+bytes granted or spill passes saved.
+
 Encoded sort compaction supplies an advisory observation only for power-of-two
 run counts with known head bounds. It uses actual flushed input bytes and a
 conservative workspace bound to estimate one avoided read/write pass when a

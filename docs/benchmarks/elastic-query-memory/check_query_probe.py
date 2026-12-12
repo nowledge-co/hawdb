@@ -90,6 +90,8 @@ def main():
             assert observation["memory"]["retained_charge_bytes"] == 0, observation
             assert observation["execution"] is not None, observation
             memory = observation["memory"]
+            assert memory["benefit_observations"] == 0, observation
+            assert memory["benefit_target_increases"] == 0, observation
             attribution = memory["spill_attribution"]
             assert len(attribution["operators"]) <= 8, observation
             assert len({entry["operator"] for entry in attribution["operators"]}) == len(attribution["operators"]), observation

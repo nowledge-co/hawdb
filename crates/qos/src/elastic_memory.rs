@@ -547,6 +547,12 @@ impl PoolState {
     /// No allocation or callbacks: bounded by owner count and 64 search steps.
     fn retarget(&self, limit: u64) {
         let entries = || self.entries.iter().flatten();
+        // Use one freshness decision for the fit check and every water level.
+        let active_benefits = benefit::active_policy(self);
+        let desired = |e: &Entry| {
+            e.effective_demand(active_benefits)
+                .saturating_sub(e.policy.floor)
+        };
         let mut retained = 0;
         let mut floors = 0;
         let mut demand = Some(0u64);
@@ -556,9 +562,7 @@ impl PoolState {
                 Phase::Retained => retained += entry.granted,
                 Phase::Active => {
                     floors += entry.policy.floor;
-                    demand = demand.and_then(|sum| {
-                        sum.checked_add(entry.demand.saturating_sub(entry.policy.floor))
-                    });
+                    demand = demand.and_then(|sum| sum.checked_add(desired(entry)));
                 }
                 Phase::Pending => {
                     if oldest.is_none_or(|previous| entry.id < previous.id) {
@@ -595,11 +599,13 @@ impl PoolState {
             available - pending_floor
         };
         // With enough capacity, weights cannot alter any owner's target.
-        // Avoid repeated inventory scans and clock/weight work on each refill.
+        // Skip the water-level search when all effective demands fit.
         if demand.is_some_and(|demand| demand <= extra) {
             for entry in entries() {
                 let target = match entry.phase {
-                    Phase::Active => entry.demand.max(entry.policy.floor),
+                    Phase::Active => entry
+                        .effective_demand(active_benefits)
+                        .max(entry.policy.floor),
                     Phase::Pending => entry.policy.floor,
                     Phase::Retained => entry.granted,
                 };
@@ -607,7 +613,6 @@ impl PoolState {
             }
             return;
         }
-        let active_benefits = benefit::active_policy(self);
         let weight_divisor = if active_benefits.is_some() {
             entries()
                 .filter(|entry| entry.phase == Phase::Active)
@@ -623,11 +628,8 @@ impl PoolState {
             1
         };
         let weight = |entry: &Entry| benefit::weight(entry, active_benefits) / weight_divisor;
-        let desired_at = |entry: &Entry, water: u64| {
-            water
-                .saturating_mul(weight(entry))
-                .min(entry.demand.saturating_sub(entry.policy.floor))
-        };
+        let desired_at =
+            |entry: &Entry, water: u64| water.saturating_mul(weight(entry)).min(desired(entry));
         let fits = |water: u64| {
             let mut remaining = extra;
             for e in entries().filter(|e| e.phase == Phase::Active) {
@@ -641,7 +643,7 @@ impl PoolState {
         };
         let maximum_demand = entries()
             .filter(|e| e.phase == Phase::Active)
-            .map(|e| e.demand.saturating_sub(e.policy.floor))
+            .map(desired)
             .max()
             .unwrap_or(0);
         let mut high = extra.min(maximum_demand);
@@ -666,7 +668,7 @@ impl PoolState {
                 Phase::Pending => e.policy.floor,
                 Phase::Retained => e.granted,
                 Phase::Active => {
-                    let desired = e.demand.saturating_sub(e.policy.floor);
+                    let desired = desired(e);
                     let mut part = desired_at(e, low);
                     if part < desired && remainder > 0 {
                         let increment = weight(e).min(desired - part).min(remainder);
@@ -950,7 +952,7 @@ impl ElasticQueryMemory {
         if !local.closed {
             let mut pool = lock(&self.inner.pool.state);
             if let Ok(entry) = pool.entry_mut(self.inner.slot, self.inner.id) {
-                entry.demand = local.used.max(floor);
+                entry.reset_demand(local.used.max(floor));
             }
             pool.retarget(self.inner.pool.limit);
         }
@@ -1046,7 +1048,7 @@ impl ElasticQueryMemory {
         {
             let mut pool = lock(&self.inner.pool.state);
             if let Ok(entry) = pool.entry_mut(self.inner.slot, self.inner.id) {
-                entry.demand = local.used.max(entry.policy.floor);
+                entry.reset_demand(local.used.max(entry.policy.floor));
             }
             pool.retarget(self.inner.pool.limit);
         }

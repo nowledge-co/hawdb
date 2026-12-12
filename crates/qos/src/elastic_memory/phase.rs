@@ -103,7 +103,7 @@ impl Drop for ElasticMemoryPhase {
             // Live leases still protect their grants. Do not turn allocations
             // awaiting destruction into fresh demand after their phase ends:
             // their later release must be able to return to the remaining floor.
-            entry.demand = floor;
+            entry.reset_demand(floor);
             pool.retarget(self.query.pool.limit);
         }
         let refund = self.query.reclaim_to(&mut local, floor);

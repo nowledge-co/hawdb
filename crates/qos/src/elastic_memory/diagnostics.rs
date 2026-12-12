@@ -21,6 +21,11 @@ pub struct ElasticMemoryEvents {
     pub reclaim_duration: Duration,
     /// A draw, phase entry or queued admission that succeeded after callbacks.
     pub recovered_retries: u64,
+    /// Accepted phase estimates, including estimates below the usefulness threshold.
+    pub benefit_observations: u64,
+    /// Observations followed by a higher target under the same pool lock.
+    /// This does not imply an actual grant or a saved spill pass.
+    pub benefit_target_increases: u64,
     pub completed_spill_trackers: u64,
     /// Logical bytes accepted by writers, including buffers whose flush failed.
     pub logical_spill_bytes: u64,

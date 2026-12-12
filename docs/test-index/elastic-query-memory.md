@@ -23,6 +23,11 @@ Replay: `cargo test --locked -p hawdb-qos elastic_memory:: -- --test-threads=1`
 
 Additional focused replays:
 
+The weighted allocation tests distinguish measured demand from temporary
+benefit estimates. They cover replacement, stale guards, weak estimates,
+expiration and disablement while a real allocation remains live. The
+query-lab diagnostic control requires zero benefit counters in V1.
+
 The QoS lane covers refusal-event classification, retained diagnostic custody,
 successful donor recovery for draws and phase entry, and governor-phase refusal.
 A deterministic phase-before-allocation-drop case protects delayed credit return;

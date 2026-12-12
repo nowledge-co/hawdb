@@ -17,6 +17,8 @@ pub fn report(report: ElasticQueryReport) -> Value {
             "reclaim_attempts":memory.events.reclaim_attempts,
             "reclaim_callback_passes":memory.events.reclaim_callback_passes,
             "recovered_retries":memory.events.recovered_retries,
+            "benefit_observations":memory.events.benefit_observations,
+            "benefit_target_increases":memory.events.benefit_target_increases,
             "completed_spill_trackers":memory.events.completed_spill_trackers,
             "logical_spill_bytes":memory.events.logical_spill_bytes,
             "spill_runs":memory.events.spill_runs,

@@ -36,6 +36,7 @@ impl ElasticBenefitPolicy {
 pub(super) struct Observation {
     value: RuntimeMemoryBenefit,
     observed_at: Instant,
+    requested: u64,
 }
 
 #[derive(Debug)]
@@ -122,15 +123,23 @@ pub(super) fn observe(
     entry.benefit = Some(Observation {
         value,
         observed_at: Instant::now(),
-    });
-    entry.demand = entry.demand.max(
-        entry
+        requested: entry
             .granted
             .saturating_add(value.additional_bytes())
             .min(entry.policy.hard),
-    );
+    });
+    let before = query.target.load(Ordering::Relaxed);
     pool.retarget(query.pool.limit);
+    let increased = query.target.load(Ordering::Relaxed) > before;
     drop(pool);
+    // Never acquire a query lock while holding the pool lock.
+    {
+        let events = &mut lock(&query.state).events;
+        events.benefit_observations = events.benefit_observations.saturating_add(1);
+        if increased {
+            events.benefit_target_increases = events.benefit_target_increases.saturating_add(1);
+        }
+    }
     Ok(ElasticMemoryBenefit { query, epoch })
 }
 
@@ -142,6 +151,27 @@ impl Drop for ElasticMemoryBenefit {
         {
             entry.benefit = None;
             pool.retarget(self.query.pool.limit);
+        }
+    }
+}
+
+impl Entry {
+    // An estimate may raise the target but must never become a durable draw.
+    // Real growth can occur while the observation is live, so restoring a
+    // saved demand on guard drop would also lose legitimate requests.
+    pub(super) fn effective_demand(&self, active: Option<(ElasticBenefitPolicy, Instant)>) -> u64 {
+        match (active, self.benefit) {
+            (Some((policy, now)), Some(sample)) if sample.useful(policy, now) => {
+                self.demand.max(sample.requested)
+            }
+            _ => self.demand,
+        }
+    }
+
+    pub(super) fn reset_demand(&mut self, demand: u64) {
+        self.demand = demand;
+        if let Some(sample) = &mut self.benefit {
+            sample.requested = 0;
         }
     }
 }
@@ -272,6 +302,52 @@ mod tests {
     }
 
     #[test]
+    fn advisory_demand_expires_without_undoing_real_draws() {
+        let (pool, a, b) = setup();
+        b.release_unused();
+        let large = || RuntimeMemoryBenefit::new(80, 320, 320).unwrap();
+        assert_eq!((target(&a), target(&b)), (100, 10));
+        let weak = b
+            .observe_benefit(RuntimeMemoryBenefit::new(80, 40, 40).unwrap())
+            .unwrap();
+        assert_eq!((target(&a), target(&b)), (100, 10));
+        drop(weak);
+        let old = b.observe_benefit(large()).unwrap();
+        assert_eq!((target(&a), target(&b)), (30, 90));
+        let current = b.observe_benefit(sample()).unwrap();
+        drop(old);
+        assert_eq!((target(&a), target(&b)), (100, 20));
+        drop(current);
+        assert_eq!((target(&a), target(&b)), (100, 10));
+
+        let guard = b.observe_benefit(large()).unwrap();
+        let live = b.reserve(35).unwrap();
+        {
+            let mut state = lock(&pool.inner.state);
+            state
+                .entry_mut(b.inner.slot, b.inner.id)
+                .unwrap()
+                .benefit
+                .as_mut()
+                .unwrap()
+                .observed_at = Instant::now() - Duration::from_secs(11);
+            state.retarget(120);
+        }
+        assert_eq!((target(&a), target(&b)), (85, 35));
+        drop(guard);
+        assert_eq!(b.snapshot().used_bytes, 35);
+        let guard = b.observe_benefit(large()).unwrap();
+        pool.set_benefit_policy(None);
+        assert_eq!((target(&a), target(&b)), (85, 35));
+        let trace = b.observation();
+        drop((guard, live, a, b));
+        let events = trace.report().events;
+        assert_eq!(events.benefit_observations, 5);
+        assert_eq!(events.benefit_target_increases, 3);
+        assert_eq!(pool.snapshot().granted_bytes, 0);
+    }
+
+    #[test]
     fn stale_samples_fall_back_and_aging_restores_equal_weight() {
         let (pool, a, b) = setup();
         let guard = b.observe_benefit(sample()).unwrap();
@@ -338,7 +414,7 @@ mod tests {
                         state
                             .entry_mut(owner.inner.slot, owner.inner.id)
                             .unwrap()
-                            .demand = demand;
+                            .reset_demand(demand);
                     }
                     state.retarget(capacity);
                 }
