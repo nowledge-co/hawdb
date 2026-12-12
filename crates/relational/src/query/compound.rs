@@ -403,6 +403,11 @@ fn plan_body_typed<'a, R: RelationalQueryStoreReader>(
                 bind_bound(select.offset, parameters, "OFFSET")?;
             }
             let schema = select_output_schema(&select, state)?;
+            if select.from.is_none() {
+                for item in &select.order_by {
+                    resolve_order(item, &schema)?;
+                }
+            }
             let types = select_output_types(&select, parameters, state)?;
             Ok(PlannedOutput { schema, types })
         }
@@ -2445,6 +2450,13 @@ struct BoundOrder {
     column: usize,
     direction: SqlOrderDirection,
     nulls: SqlNullOrder,
+}
+
+pub(super) fn validate_output_order_item(
+    item: &SqlOrderItem,
+    schema: &hawdb_executor::QuerySchema,
+) -> Result<()> {
+    resolve_order(item, schema).map(|_| ())
 }
 
 fn resolve_order(item: &SqlOrderItem, schema: &hawdb_executor::QuerySchema) -> Result<BoundOrder> {
