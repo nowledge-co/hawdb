@@ -597,6 +597,7 @@ impl SearchOutOfCoreReader {
         }
         match options.compressed {
             CompressedVectorSearchMode::Disabled => {
+                #[cfg_attr(not(feature = "vector-search"), allow(unused_mut))]
                 let mut scan = self.scan_scalar_vector_scores(
                     query_embedding,
                     candidate_set,
