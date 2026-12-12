@@ -1619,6 +1619,10 @@ fn search_fallback_reason_codes_have_stable_string_encodings() {
             "diskann_cache_budget_exceeded",
         ),
         (
+            SearchFallbackReasonCode::DiskAnnGraphUnavailable,
+            "diskann_graph_unavailable",
+        ),
+        (
             SearchFallbackReasonCode::QueryEmbeddingMissing,
             "query_embedding_missing",
         ),
