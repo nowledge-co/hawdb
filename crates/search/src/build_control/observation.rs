@@ -14,14 +14,26 @@
 
 //! Count actual cooperative checks on the current test thread only.
 
-use std::cell::Cell;
+use hawdb_core::RuntimeCancellationToken;
+use std::cell::{Cell, RefCell};
 
 thread_local! {
     static CALLS: Cell<Option<usize>> = const { Cell::new(None) };
+    static CANCEL: RefCell<Option<(usize, RuntimeCancellationToken)>> = const { RefCell::new(None) };
 }
 
 pub(super) fn record() {
     CALLS.with(|calls| calls.set(calls.get().map(|count| count + 1)));
+    CANCEL.with(|cancel| {
+        let mut cancel = cancel.borrow_mut();
+        if let Some((remaining, token)) = cancel.as_mut() {
+            *remaining -= 1;
+            if *remaining == 0 {
+                token.cancel();
+                *cancel = None;
+            }
+        }
+    });
 }
 
 pub(crate) fn measure<T>(work: impl FnOnce() -> T) -> (T, usize) {
@@ -34,4 +46,21 @@ pub(crate) fn measure<T>(work: impl FnOnce() -> T) -> (T, usize) {
     let _restore = Restore(CALLS.replace(Some(0)));
     let result = work();
     (result, CALLS.get().expect("active checkpoint observation"))
+}
+
+/// Inject cancellation at an actual cooperative boundary on this test thread.
+pub(crate) fn cancel_after<T>(
+    checks: usize,
+    token: RuntimeCancellationToken,
+    work: impl FnOnce() -> T,
+) -> T {
+    assert!(checks > 0);
+    struct Restore(Option<(usize, RuntimeCancellationToken)>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            CANCEL.with(|cancel| *cancel.borrow_mut() = self.0.take());
+        }
+    }
+    let _restore = Restore(CANCEL.with(|cancel| cancel.replace(Some((checks, token)))));
+    work()
 }

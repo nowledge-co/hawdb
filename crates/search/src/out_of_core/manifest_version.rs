@@ -70,13 +70,41 @@ struct VersionProbe {
 /// checksum matches; anything else is left to the strict decode, which keeps
 /// reporting malformed or damaged selectors as storage failures.
 pub(super) fn check_reader_version(bytes: &[u8], supported: u16) -> Result<()> {
-    let Some((body, checksum)) = split_envelope(bytes) else {
+    check_reader_version_with_context(bytes, supported, None)
+}
+
+pub(super) fn check_reader_version_with_context(
+    bytes: &[u8],
+    supported: u16,
+    task: Option<&hawdb_core::RuntimeTaskContext>,
+) -> Result<()> {
+    task.map_or(Ok(()), crate::build_control::checkpoint)?;
+    let envelope = match task {
+        Some(task) => split_envelope_with_context(bytes, task)?,
+        None => split_envelope(bytes),
+    };
+    let Some((body, checksum)) = envelope else {
         return Ok(());
     };
-    if checksum_bytes(body) != checksum {
+    let digest = if let Some(task) = task {
+        let mut digest = hawdb_integrity::Crc32cHasher::new();
+        for chunk in body.chunks(8192) {
+            crate::build_control::checkpoint(task)?;
+            digest.update(chunk);
+        }
+        digest.finish()
+    } else {
+        checksum_bytes(body)
+    };
+    if digest != checksum {
         return Ok(());
     }
-    let Ok(probe) = serde_json::from_slice::<VersionProbe>(body) else {
+    let probe = match task {
+        Some(task) => crate::build_control::json::decode_with_context::<VersionProbe>(body, task),
+        None => serde_json::from_slice::<VersionProbe>(body),
+    };
+    task.map_or(Ok(()), crate::build_control::checkpoint)?;
+    let Ok(probe) = probe else {
         return Ok(());
     };
     let required = probe.min_reader_version.unwrap_or(u64::from(BASE_VERSION));
@@ -107,6 +135,61 @@ fn split_envelope(bytes: &[u8]) -> Option<(&[u8], u64)> {
     }
     let checksum = std::str::from_utf8(digits).ok()?.parse().ok()?;
     Some((&rest[..marker], checksum))
+}
+
+fn split_envelope_with_context<'a>(
+    bytes: &'a [u8],
+    task: &hawdb_core::RuntimeTaskContext,
+) -> Result<Option<(&'a [u8], u64)>> {
+    crate::build_control::checkpoint(task)?;
+    let Some(rest) = bytes.strip_prefix(BODY_PREFIX) else {
+        return Ok(None);
+    };
+    let Some(positions) = rest
+        .len()
+        .checked_sub(CHECKSUM_MARKER.len())
+        .and_then(|n| n.checked_add(1))
+    else {
+        return Ok(None);
+    };
+    let mut marker = None;
+    for start in (0..positions).step_by(8192).rev() {
+        crate::build_control::checkpoint(task)?;
+        let end = start.saturating_add(8192).min(positions);
+        if let Some(position) = (start..end)
+            .rev()
+            .find(|&position| &rest[position..position + CHECKSUM_MARKER.len()] == CHECKSUM_MARKER)
+        {
+            marker = Some(position);
+            break;
+        }
+    }
+    let Some(marker) = marker else {
+        return Ok(None);
+    };
+    let Some(digits) = rest[marker + CHECKSUM_MARKER.len()..].strip_suffix(b"}") else {
+        return Ok(None);
+    };
+    if digits.is_empty() {
+        return Ok(None);
+    }
+    let mut checksum = 0_u64;
+    for chunk in digits.chunks(8192) {
+        crate::build_control::checkpoint(task)?;
+        for byte in chunk {
+            if !byte.is_ascii_digit() {
+                return Ok(None);
+            }
+            let Some(next) = checksum
+                .checked_mul(10)
+                .and_then(|n| n.checked_add(u64::from(byte - b'0')))
+            else {
+                return Ok(None);
+            };
+            checksum = next;
+        }
+    }
+    Ok(Some((&rest[..marker], checksum)))
 }
 
 #[cfg(test)]

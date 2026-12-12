@@ -16,6 +16,7 @@ use super::*;
 use crate::out_of_core::generation_writer::{
     tests::document, tests::test_dir, SearchOutOfCoreGenerationWriter,
 };
+use crate::out_of_core::SearchOutOfCoreManifestEnvelope;
 use crate::test_allocation as allocation;
 use hawdb_core::RuntimeMemoryReservation;
 use std::path::PathBuf;
