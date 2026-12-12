@@ -18,9 +18,37 @@ pub(super) fn compact(
     mut runs: Vec<spill::SpillRun>,
     budget: NonZeroUsize,
     account: &QueryMemoryAccount,
-) -> Result<Vec<spill::SpillRun>> {
+    direct_output: bool,
+) -> Result<(Vec<spill::SpillRun>, Option<Replay>)> {
     let workers = spill::default_compaction_worker_limit();
+    let elastic = account.is_elastic();
     while runs.len() > 2 {
+        if direct_output && elastic && runs.len() <= 8 {
+            runtime_checkpoint(merge.task)?;
+            if let Some(replay) = merge.try_replay(&runs, budget.get())? {
+                return Ok((runs, Some(replay)));
+            }
+        }
+        let pass = merge.spill.begin_compaction_pass();
+        let _benefit = merge.task.and_then(|task| {
+            if !task.memory_benefit_enabled() {
+                return None;
+            }
+            let benefit = merge_benefit(
+                &runs,
+                budget.get(),
+                task.working_memory_target(account.query_budget_bytes().get() as u64)
+                    .saturating_sub(
+                        account
+                            .query_budget_bytes()
+                            .get()
+                            .saturating_sub(account.query_available_bytes())
+                            as u64,
+                    )
+                    .min(budget.get() as u64),
+            )?;
+            task.observe_memory_benefit(benefit)
+        });
         let mut pending = runs.into_iter();
         let mut merged = Vec::new();
         while pending.len() > 1 {
@@ -33,8 +61,18 @@ pub(super) fn compact(
             let mut wave_bytes = 0usize;
             'wave: while pending.len() - offset > 1 && wave.len() < workers.get() {
                 let mut admitted = None;
-                for count in [8, 4, 2] {
-                    if pending.len() - offset < count {
+                // A seven-run tail split as 4 + 2 + 1 forces another full
+                // pass. Try the exact tail first under the same reservations.
+                let remaining = pending.len() - offset;
+                let tail = match remaining {
+                    6 | 7 if elastic => remaining,
+                    // Keep a lone run for final replay if 2+1 or 4+1
+                    // already finishes this level with two outputs.
+                    3 | 5 if elastic && (offset != 0 || !merged.is_empty()) => remaining,
+                    _ => 0,
+                };
+                for count in [8, tail, 4, 2] {
+                    if count == 0 || remaining < count {
                         continue;
                     }
                     let inputs = &pending.as_slice()[offset..offset + count];
@@ -154,6 +192,92 @@ pub(super) fn compact(
         }
         merged.extend(pending);
         runs = merged;
+        pass.complete();
     }
-    Ok(runs)
+    Ok((runs, None))
+}
+
+fn merge_benefit(
+    runs: &[spill::SpillRun],
+    budget: usize,
+    target: u64,
+) -> Option<hawdb_core::RuntimeMemoryBenefit> {
+    // Restrict the estimate to complete merge trees with known head bounds.
+    // Unknown or skewed shapes retain the ordinary fair allocation policy.
+    if runs.len() < 8 || !runs.len().is_power_of_two() {
+        return None;
+    }
+    let mut head = 0usize;
+    let mut remaining = 0u64;
+    for run in runs {
+        if run.sort_key_bytes() == 0 {
+            return None;
+        }
+        head = head.max(run.sort_key_bytes().checked_add(run.staging_bytes())?);
+        remaining = remaining.checked_add(run.flushed_bytes())?;
+    }
+    benefit_for_shape(runs.len(), head, remaining, budget, target)
+}
+
+fn benefit_for_shape(
+    runs: usize,
+    head: usize,
+    remaining: u64,
+    budget: usize,
+    target: u64,
+) -> Option<hawdb_core::RuntimeMemoryBenefit> {
+    let workspace = |fan_in: usize| {
+        head.checked_mul(fan_in)?
+            .checked_add(Workspace::minimum_bytes(fan_in))
+    };
+    let passes = |fan_in: usize| {
+        let mut count = runs;
+        let mut passes = 0;
+        while count > 2 {
+            count = count.div_ceil(fan_in);
+            passes += 1;
+        }
+        passes
+    };
+    let baseline_fan_in = [8, 4, 2]
+        .into_iter()
+        .find(|&fan_in| workspace(fan_in).is_some_and(|bytes| bytes as u64 <= target))
+        .unwrap_or(2);
+    let baseline = workspace(baseline_fan_in)?;
+    for fan_in in [4, 8] {
+        let wider = workspace(fan_in)?;
+        if wider <= budget && wider as u64 > target && passes(fan_in) < passes(baseline_fan_in) {
+            // Advertise at most one avoided read/write pass, using flushed
+            // bytes. This is an advisory estimate, never an allocation grant.
+            return hawdb_core::RuntimeMemoryBenefit::new(
+                wider.checked_sub(baseline)? as u64,
+                remaining.checked_mul(2)?,
+                remaining,
+            );
+        }
+    }
+    None
+}
+
+#[cfg(test)]
+mod benefit_tests {
+    use super::*;
+
+    #[test]
+    fn only_an_additional_affordable_pass_reduction_has_benefit() {
+        let head = 4096;
+        let bytes = |n| head * n + Workspace::minimum_bytes(n);
+        let benefit = benefit_for_shape(8, head, 100_000, bytes(4), bytes(2) as u64)
+            .expect("four-way merge removes one pass");
+        assert_eq!(benefit.additional_bytes(), (bytes(4) - bytes(2)) as u64);
+        assert_eq!(benefit.avoided_spill_bytes(), 200_000);
+        assert_eq!(benefit.remaining_input_bytes(), 100_000);
+        assert!(benefit_for_shape(8, head, 100_000, bytes(4) - 1, bytes(2) as u64).is_none());
+        // Four and eight both finish eight input runs in one compaction pass.
+        assert!(benefit_for_shape(8, head, 100_000, bytes(8), bytes(4) as u64).is_none());
+        assert!(benefit_for_shape(32, head, 100_000, bytes(8), bytes(8) as u64).is_none());
+        assert!(benefit_for_shape(8, usize::MAX, 100_000, usize::MAX, 0).is_none());
+        assert!(benefit_for_shape(8, head, u64::MAX, bytes(8), 0).is_none());
+        assert!(benefit_for_shape(8, head, 0, bytes(8), 0).is_none());
+    }
 }

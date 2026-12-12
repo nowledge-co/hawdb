@@ -1,0 +1,347 @@
+// Copyright 2026 Nowledge
+// SPDX-License-Identifier: Apache-2.0
+
+//! Append-only graph state with a mutable resident tail. External mode is used
+//! only by single-shortest-path discovery, whose older parent links never change.
+
+use super::*;
+use crate::kernel::SpillBudgetTracker;
+use crate::spill::SpillRun;
+use std::io::SeekFrom;
+use std::sync::Arc;
+
+const TAIL: usize = 256;
+const LEVELS: usize = 32;
+
+pub(super) trait Record: Copy {
+    const WIDTH: usize;
+    fn encode(self, bytes: &mut [u8]);
+    fn decode(bytes: &[u8]) -> Self;
+}
+
+pub(super) enum StateArray<T> {
+    Memory(Vec<T>),
+    External(Box<External<T>>),
+}
+
+impl<T> Default for StateArray<T> {
+    fn default() -> Self {
+        Self::Memory(Vec::new())
+    }
+}
+
+pub(super) struct External<T> {
+    tail: Vec<T>,
+    tail_start: usize,
+    runs: [Option<Chunk>; LEVELS],
+    spill: Arc<SpillBudgetTracker>,
+}
+
+struct Chunk {
+    run: SpillRun,
+    start: usize,
+    len: usize,
+}
+
+impl<T: Record> StateArray<T> {
+    pub(super) fn external_memory_bytes() -> usize {
+        External::<T>::memory_bytes()
+    }
+
+    pub(super) fn external(
+        spill: Arc<SpillBudgetTracker>,
+        tracker: &mut OperatorMemoryTracker,
+    ) -> Result<Self> {
+        charge(tracker, External::<T>::memory_bytes())?;
+        let mut tail = Vec::new();
+        tail.try_reserve_exact(TAIL).map_err(|error| {
+            HawDBError::or_stop(&error, || {
+                HawDBError::Execution(format!("cannot allocate external graph tail: {error}"))
+            })
+        })?;
+        Ok(Self::External(Box::new(External {
+            tail,
+            tail_start: 0,
+            runs: std::array::from_fn(|_| None),
+            spill,
+        })))
+    }
+
+    pub(super) fn len(&self) -> usize {
+        match self {
+            Self::Memory(values) => values.len(),
+            Self::External(values) => values.tail_start + values.tail.len(),
+        }
+    }
+
+    pub(super) fn memory_bytes(&self) -> usize {
+        match self {
+            Self::Memory(values) => vector_bytes(values),
+            Self::External(_) => External::<T>::memory_bytes(),
+        }
+    }
+
+    pub(super) fn get(&self, index: usize) -> Result<T> {
+        match self {
+            Self::Memory(values) => values.get(index).copied().ok_or_else(invalid_index),
+            Self::External(values) if index >= values.tail_start => values
+                .tail
+                .get(index - values.tail_start)
+                .copied()
+                .ok_or_else(invalid_index),
+            Self::External(values) => {
+                let chunk = values
+                    .runs
+                    .iter()
+                    .flatten()
+                    .find(|chunk| index >= chunk.start && index - chunk.start < chunk.len)
+                    .ok_or_else(invalid_index)?;
+                let mut reader = chunk.run.random_reader()?;
+                reader.seek(SeekFrom::Start(
+                    ((index - chunk.start) as u64) * T::WIDTH as u64,
+                ))?;
+                let mut bytes = [0u8; 32];
+                reader.read_exact(&mut bytes[..T::WIDTH])?;
+                Ok(T::decode(&bytes[..T::WIDTH]))
+            }
+        }
+    }
+
+    pub(super) fn get_mut(&mut self, index: usize) -> Result<&mut T> {
+        match self {
+            Self::Memory(values) => values.get_mut(index).ok_or_else(invalid_index),
+            Self::External(values) => index
+                .checked_sub(values.tail_start)
+                .and_then(|index| values.tail.get_mut(index))
+                .ok_or_else(invalid_index),
+        }
+    }
+
+    pub(super) fn push(
+        &mut self,
+        value: T,
+        tracker: &mut OperatorMemoryTracker,
+        checkpoint: &mut dyn FnMut() -> Result<()>,
+    ) -> Result<()> {
+        match self {
+            Self::Memory(values) => {
+                grow_vec(values, tracker)?;
+                values.push(value);
+            }
+            Self::External(values) => {
+                if values.tail.len() == TAIL {
+                    values.flush(checkpoint)?;
+                }
+                values.tail.push(value);
+            }
+        }
+        Ok(())
+    }
+}
+
+fn invalid_index() -> HawDBError {
+    HawDBError::Execution("invalid external graph state index or immutable mutation".into())
+}
+
+impl<T: Record> External<T> {
+    fn memory_bytes() -> usize {
+        size_of::<Self>() + TAIL * size_of::<T>()
+    }
+
+    fn flush(&mut self, checkpoint: &mut dyn FnMut() -> Result<()>) -> Result<()> {
+        let (run, mut writer) = self.spill.create_run("graph-state")?;
+        let mut bytes = [0u8; 32];
+        for value in &self.tail {
+            checkpoint()?;
+            value.encode(&mut bytes[..T::WIDTH]);
+            writer.write_fixed(&bytes[..T::WIDTH], &self.spill)?;
+        }
+        writer.finish()?;
+        checkpoint()?;
+        let mut candidate = Chunk {
+            run,
+            start: self.tail_start,
+            len: self.tail.len(),
+        };
+        for slot in &mut self.runs {
+            let Some(previous) = slot.as_ref() else {
+                *slot = Some(candidate);
+                self.tail_start += self.tail.len();
+                self.tail.clear();
+                return Ok(());
+            };
+            if previous.start + previous.len != candidate.start {
+                return Err(invalid_index());
+            }
+            let (run, mut writer) = self.spill.create_run("graph-state-merge")?;
+            for input in [previous, &candidate] {
+                let mut reader = input.run.random_reader()?;
+                for _ in 0..input.len {
+                    checkpoint()?;
+                    reader.read_exact(&mut bytes[..T::WIDTH])?;
+                    writer.write_fixed(&bytes[..T::WIDTH], &self.spill)?;
+                }
+            }
+            writer.finish()?;
+            checkpoint()?;
+            candidate = Chunk {
+                run,
+                start: previous.start,
+                len: previous.len + candidate.len,
+            };
+            *slot = None;
+        }
+        Err(HawDBError::Execution(
+            "external graph array exceeds its level limit".into(),
+        ))
+    }
+}
+
+impl Record for Entry {
+    const WIDTH: usize = 20;
+
+    fn encode(self, bytes: &mut [u8]) {
+        bytes[..8].copy_from_slice(&self.node.0.to_le_bytes());
+        bytes[8..12].copy_from_slice(&self.depth.to_le_bytes());
+        bytes[12..16].copy_from_slice(&self.first_link.to_le_bytes());
+        bytes[16..20].copy_from_slice(&self.last_link.to_le_bytes());
+    }
+
+    fn decode(bytes: &[u8]) -> Self {
+        Self {
+            node: NodeId(u64::from_le_bytes(bytes[..8].try_into().unwrap())),
+            depth: u32::from_le_bytes(bytes[8..12].try_into().unwrap()),
+            first_link: u32::from_le_bytes(bytes[12..16].try_into().unwrap()),
+            last_link: u32::from_le_bytes(bytes[16..20].try_into().unwrap()),
+        }
+    }
+}
+
+impl Record for Link {
+    const WIDTH: usize = 16;
+
+    fn encode(self, bytes: &mut [u8]) {
+        bytes[..4].copy_from_slice(&self.parent.to_le_bytes());
+        bytes[4..12].copy_from_slice(&self.relationship.0.to_le_bytes());
+        bytes[12..16].copy_from_slice(&self.next.to_le_bytes());
+    }
+
+    fn decode(bytes: &[u8]) -> Self {
+        Self {
+            parent: u32::from_le_bytes(bytes[..4].try_into().unwrap()),
+            relationship: RelId(u64::from_le_bytes(bytes[4..12].try_into().unwrap())),
+            next: u32::from_le_bytes(bytes[12..16].try_into().unwrap()),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::num::NonZeroUsize;
+
+    #[test]
+    fn external_parent_io_refusal_preserves_published_length_and_cleans_up() {
+        use crate::spill::pool::fault_io::{Fault, FaultIo};
+        for fault in [
+            Fault::Write,
+            Fault::Flush,
+            Fault::OpenRead,
+            Fault::Read,
+            Fault::Seek,
+        ] {
+            let fixture = external_index::tests::Fixture::new(1 << 24);
+            let io = FaultIo::default();
+            let ledger = crate::QueryMemoryLedger::new(NonZeroUsize::new(1 << 20).unwrap())
+                .with_file_descriptors(Some(io.context()));
+            let spill = Arc::new(SpillBudgetTracker::with_ledger(
+                "parent-io-test",
+                &fixture.memory,
+                &ledger,
+            ));
+            let mut tracker = OperatorMemoryTracker::new(NonZeroUsize::new(1 << 20).unwrap());
+            let mut array = StateArray::<Link>::external(spill, &mut tracker).unwrap();
+            let record = |index: usize| Link {
+                parent: index as u32,
+                relationship: RelId(index as u64),
+                next: NONE,
+            };
+            for index in 0..TAIL {
+                array
+                    .push(record(index), &mut tracker, &mut || Ok(()))
+                    .unwrap();
+            }
+            let error = if matches!(fault, Fault::Write | Fault::Flush) {
+                io.arm(fault);
+                let error = array
+                    .push(record(TAIL), &mut tracker, &mut || Ok(()))
+                    .unwrap_err();
+                assert_eq!(array.len(), TAIL);
+                assert!(array.get(TAIL).is_err());
+                error
+            } else {
+                array
+                    .push(record(TAIL), &mut tracker, &mut || Ok(()))
+                    .unwrap();
+                io.arm(fault);
+                let error = array.get(0).err().unwrap();
+                assert_eq!(array.len(), TAIL + 1);
+                error
+            };
+            assert!(
+                error
+                    .to_string()
+                    .contains("injected graph spill IO failure"),
+                "{error}"
+            );
+            for index in 0..array.len() {
+                let value = array.get(index).unwrap();
+                assert_eq!(value.parent, index as u32);
+                assert_eq!(value.relationship, RelId(index as u64));
+                assert_eq!(value.next, NONE);
+            }
+            io.assert_fired_and_closed();
+            let bytes = array.memory_bytes();
+            drop(array);
+            tracker.release(bytes);
+            fixture.assert_empty();
+        }
+    }
+
+    #[test]
+    fn external_parent_array_preserves_indexes_and_resident_mutations() {
+        let fixture = external_index::tests::Fixture::new(1 << 24);
+        let mut tracker = OperatorMemoryTracker::new(NonZeroUsize::new(64 * 1024).unwrap());
+        let mut array = StateArray::<Link>::external(fixture.spill.clone(), &mut tracker).unwrap();
+        for index in 0..2049 {
+            array
+                .push(
+                    Link {
+                        parent: index,
+                        relationship: RelId(index as u64 * 17),
+                        next: NONE,
+                    },
+                    &mut tracker,
+                    &mut || Ok(()),
+                )
+                .unwrap();
+            array.get_mut(index as usize).unwrap().next = index + 1;
+        }
+        assert_eq!(array.len(), 2049);
+        assert!(array.get_mut(0).is_err());
+        assert!(array.get(2049).is_err());
+        for index in (0..2049).rev() {
+            let value = array.get(index as usize).unwrap();
+            assert_eq!(value.parent, index);
+            assert_eq!(value.relationship, RelId(index as u64 * 17));
+            assert_eq!(value.next, index + 1);
+        }
+        fixture.truncate_runs();
+        assert!(array.get(0).is_err());
+        let bytes = array.memory_bytes();
+        assert!(bytes < 16 * 1024);
+        drop(array);
+        tracker.release(bytes);
+        fixture.assert_empty();
+    }
+}

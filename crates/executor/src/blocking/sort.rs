@@ -36,6 +36,7 @@ struct SortOperator<'plan, 'runtime> {
     task_context: Option<&'runtime RuntimeTaskContext>,
     observer: &'runtime dyn ExecutionObserver,
     blocking_account: QueryMemoryAccount,
+    resident_slot_bytes: usize,
     key_memory: KeyMemory,
     spill_budget: SpillBudgetTracker,
     rows: Vec<SortRunRow>,
@@ -162,6 +163,11 @@ impl<'plan, 'runtime> SortOperator<'plan, 'runtime> {
             memory_ledger: context.memory_ledger,
             task_context: context.task_context,
             observer: context.observer,
+            resident_slot_bytes: if blocking_account.is_elastic() {
+                std::mem::size_of::<SortRunRow>()
+            } else {
+                0
+            },
             blocking_account,
             key_memory,
             tracker,
@@ -188,27 +194,59 @@ impl<'plan, 'runtime> SortOperator<'plan, 'runtime> {
             &self.key_memory,
             self.task_context,
         )?;
-        let bytes = row.memory_bytes();
+        let bytes = row.memory_bytes() - inline_row_bytes(self.resident_slot_bytes);
         ensure_operator_item_fits("SortExec", bytes, &self.tracker)?;
         if self.tracker.should_spill(bytes, self.task_context) {
-            self.runs.push(spill_sort_run(
-                &mut self.rows,
-                &mut self.spill_budget,
-                self.task_context,
-            )?);
-            self.tracker.reset();
-            // A pressure spill must release the row-vector backing as well as
-            // its payloads; ordinary capacity spills can reuse that allocation.
-            if self.task_context.is_some_and(|task| {
-                task.working_memory_target(self.tracker.budget_bytes as u64)
-                    < self.tracker.budget_bytes as u64
-            }) {
-                self.rows = Vec::new();
+            self.spill_rows()?;
+        }
+        if let Err(error) = self.reserve_row_slot(bytes) {
+            if self.rows.is_empty() || !matches!(error, HawDBError::ResourceBudgetExceeded(_)) {
+                return Err(error);
             }
+            self.spill_rows()?;
+            self.reserve_row_slot(bytes)?;
         }
         self.tracker.try_charge_from(&mut allocation, bytes)?;
         self.rows.push(row);
         self.input_rows = self.input_rows.saturating_add(1);
+        Ok(())
+    }
+
+    fn reserve_row_slot(&mut self, row_bytes: usize) -> Result<()> {
+        let capacity = self.rows.capacity();
+        reserve_resident_slots(
+            &mut self.tracker,
+            self.resident_slot_bytes,
+            self.rows.len(),
+            capacity,
+            usize::MAX,
+            row_bytes,
+            |additional| {
+                self.rows.try_reserve_exact(additional)?;
+                Ok(self.rows.capacity())
+            },
+        )
+    }
+
+    fn spill_rows(&mut self) -> Result<()> {
+        self.runs.push(spill_sort_run(
+            &mut self.rows,
+            &mut self.spill_budget,
+            self.task_context,
+        )?);
+        // Elastic custody includes the backing buffer until it is freed.
+        if self.resident_slot_bytes != 0 {
+            self.rows = Vec::new();
+        }
+        self.tracker.reset();
+        if self.resident_slot_bytes == 0
+            && self.task_context.is_some_and(|task| {
+                task.working_memory_target(self.tracker.budget_bytes as u64)
+                    < self.tracker.budget_bytes as u64
+            })
+        {
+            self.rows = Vec::new();
+        }
         Ok(())
     }
 
@@ -221,11 +259,11 @@ impl<'plan, 'runtime> SortOperator<'plan, 'runtime> {
             runtime_checkpoint(self.task_context)?;
             self.record_memory_report(0);
             self.rows.sort_unstable_by(SortRunRow::cmp_key);
+            let inline_bytes = inline_row_bytes(self.resident_slot_bytes);
             return emit_sorted_output(
-                self.rows.into_iter().map(|row| {
-                    let bytes = row.memory_bytes();
-                    (bytes, row.binding)
-                }),
+                self.rows
+                    .into_iter()
+                    .map(|row| resident_output(row.binding, row.sort_values, inline_bytes)),
                 &mut self.tracker,
                 AccountedBindingBatch::with_ledger(
                     "SortExec",
@@ -245,11 +283,11 @@ impl<'plan, 'runtime> SortOperator<'plan, 'runtime> {
                 &mut self.spill_budget,
                 self.task_context,
             )?);
-            self.tracker.reset();
         }
-        // Run generation reuses this allocation; merging no longer needs it.
+        // Release backing before surrendering its slot charge.
         self.rows = Vec::new();
-        self.runs = compact_sort_runs(
+        self.tracker.reset();
+        let (runs, replay) = prepare_sort_output(
             self.runs,
             self.items,
             self.catalog,
@@ -258,8 +296,10 @@ impl<'plan, 'runtime> SortOperator<'plan, 'runtime> {
             &self.blocking_account,
             self.task_context,
         )?;
+        self.runs = runs;
         self.record_memory_report(self.input_rows as usize);
         merge_sort_runs_with_output(
+            replay,
             &self.runs,
             self.items,
             self.catalog,
@@ -333,6 +373,7 @@ struct TopNOperator<'plan, 'runtime> {
     task_context: Option<&'runtime RuntimeTaskContext>,
     observer: &'runtime dyn ExecutionObserver,
     blocking_account: QueryMemoryAccount,
+    resident_slot_bytes: usize,
     key_memory: KeyMemory,
     spill_budget: SpillBudgetTracker,
     runs: Vec<spill::SpillRun>,
@@ -371,6 +412,11 @@ impl<'plan, 'runtime> TopNOperator<'plan, 'runtime> {
             memory_ledger: context.memory_ledger,
             task_context: context.task_context,
             observer: context.observer,
+            resident_slot_bytes: if blocking_account.is_elastic() {
+                std::mem::size_of::<TopNBinding>()
+            } else {
+                0
+            },
             blocking_account,
             key_memory,
             tracker,
@@ -399,7 +445,8 @@ impl<'plan, 'runtime> TopNOperator<'plan, 'runtime> {
             binding,
         };
         self.input_rows = self.input_rows.saturating_add(1);
-        let bytes = candidate.memory_bytes();
+        let inline_bytes = inline_row_bytes(self.resident_slot_bytes);
+        let bytes = candidate.memory_bytes() - inline_bytes;
         ensure_operator_item_fits("TopNExec", bytes, &self.tracker)?;
         // TopN already bounds its state by retained. Soft-pressure spills would
         // discard its cutoff and write otherwise rejected input repeatedly.
@@ -407,10 +454,17 @@ impl<'plan, 'runtime> TopNOperator<'plan, 'runtime> {
             if self.tracker.would_exceed(bytes) {
                 self.spill_heap()?;
             }
+            if let Err(error) = self.reserve_heap_slot(bytes) {
+                if self.heap.is_empty() || !matches!(error, HawDBError::ResourceBudgetExceeded(_)) {
+                    return Err(error);
+                }
+                self.spill_heap()?;
+                self.reserve_heap_slot(bytes)?;
+            }
             self.tracker.try_charge_from(&mut allocation, bytes)?;
             self.heap.push(candidate);
         } else if self.heap.peek().is_some_and(|worst| candidate < *worst) {
-            let worst_bytes = self.heap.peek().map(TopNBinding::memory_bytes).unwrap_or(0);
+            let worst_bytes = self.heap.peek().unwrap().memory_bytes() - inline_bytes;
             if self
                 .tracker
                 .used_bytes
@@ -419,6 +473,7 @@ impl<'plan, 'runtime> TopNOperator<'plan, 'runtime> {
                 > self.tracker.budget_bytes
             {
                 self.spill_heap()?;
+                self.reserve_heap_slot(bytes)?;
             } else {
                 self.heap.pop();
                 self.tracker.release(worst_bytes);
@@ -427,6 +482,22 @@ impl<'plan, 'runtime> TopNOperator<'plan, 'runtime> {
             self.heap.push(candidate);
         }
         Ok(())
+    }
+
+    fn reserve_heap_slot(&mut self, row_bytes: usize) -> Result<()> {
+        let capacity = self.heap.capacity();
+        reserve_resident_slots(
+            &mut self.tracker,
+            self.resident_slot_bytes,
+            self.heap.len(),
+            capacity,
+            self.retained,
+            row_bytes,
+            |additional| {
+                self.heap.try_reserve_exact(additional)?;
+                Ok(self.heap.capacity())
+            },
+        )
     }
 
     fn spill_heap(&mut self) -> Result<()> {
@@ -449,7 +520,7 @@ impl<'plan, 'runtime> TopNOperator<'plan, 'runtime> {
             if !self.heap.is_empty() {
                 self.spill_heap()?;
             }
-            self.runs = compact_sort_runs(
+            let (runs, replay) = prepare_sort_output(
                 self.runs,
                 self.items,
                 self.catalog,
@@ -458,8 +529,10 @@ impl<'plan, 'runtime> TopNOperator<'plan, 'runtime> {
                 &self.blocking_account,
                 self.task_context,
             )?;
+            self.runs = runs;
             self.record_memory_report();
             return merge_sort_runs_with_output(
+                replay,
                 &self.runs,
                 self.items,
                 self.catalog,
@@ -485,11 +558,11 @@ impl<'plan, 'runtime> TopNOperator<'plan, 'runtime> {
         self.record_memory_report();
         let mut selected = self.heap.into_vec();
         selected.sort_unstable();
+        let inline_bytes = inline_row_bytes(self.resident_slot_bytes);
         emit_sorted_output(
-            selected.into_iter().map(|entry| {
-                let bytes = entry.memory_bytes();
-                (bytes, entry.binding)
-            }),
+            selected
+                .into_iter()
+                .map(|entry| resident_output(entry.binding, entry.sort_values, inline_bytes)),
             &mut self.tracker,
             AccountedBindingBatch::with_ledger(
                 "TopNExec",
@@ -518,8 +591,93 @@ impl<'plan, 'runtime> TopNOperator<'plan, 'runtime> {
     }
 }
 
+fn inline_row_bytes(slot_bytes: usize) -> usize {
+    if slot_bytes == 0 {
+        return 0;
+    }
+    std::mem::size_of::<Binding>() + std::mem::size_of::<Vec<(Value, SortDirection)>>()
+}
+
+fn reserve_resident_slots(
+    tracker: &mut OperatorMemoryTracker,
+    slot_bytes: usize,
+    len: usize,
+    capacity: usize,
+    limit: usize,
+    row_bytes: usize,
+    reserve: impl FnOnce(usize) -> std::result::Result<usize, std::collections::TryReserveError>,
+) -> Result<()> {
+    if slot_bytes == 0 || len < capacity {
+        return Ok(());
+    }
+    debug_assert!(limit > len);
+    let doubled = capacity.saturating_mul(2).max(1).min(limit);
+    // Near the end of a run, another doubling can force a spill even if
+    // the final rows fit. Estimate their width while the old buffer is
+    // still small enough to admit the replacement alongside it.
+    let target = if len > 0 && tracker.used_bytes >= tracker.budget_bytes / 3 {
+        let row_width = tracker.used_bytes.div_ceil(len);
+        let projected = tracker.budget_bytes / row_width;
+        let available = tracker
+            .budget_bytes
+            .saturating_sub(tracker.used_bytes)
+            .saturating_sub(row_bytes);
+        projected
+            .min(limit)
+            .min(available / slot_bytes)
+            .max(len + 1)
+    } else {
+        doubled
+    };
+    let old_bytes = capacity.saturating_mul(slot_bytes);
+    let requested = target.saturating_mul(slot_bytes);
+    if tracker.would_exceed(requested.saturating_add(row_bytes)) {
+        return Err(tracker.state_error(
+            requested.saturating_add(row_bytes),
+            "resident sort growth exceeds blocking budget".into(),
+        ));
+    }
+    // Charge the full replacement before reallocating while the old backing
+    // is live. Occupied slots are accounted here, separately from row payloads.
+    let target = match tracker.try_charge(requested) {
+        Ok(()) => target,
+        Err(HawDBError::ResourceBudgetExceeded(_)) if target > doubled => {
+            tracker.try_charge(doubled * slot_bytes)?;
+            doubled
+        }
+        Err(error) => return Err(error),
+    };
+    let requested = target * slot_bytes;
+    let actual_capacity = match reserve(target - len) {
+        Ok(actual_capacity) => actual_capacity,
+        Err(error) => {
+            tracker.release(requested);
+            return Err(HawDBError::Execution(format!(
+                "resident sort allocation failed: {error}"
+            )));
+        }
+    };
+    let actual = actual_capacity.saturating_mul(slot_bytes);
+    if actual > requested {
+        tracker.try_charge(actual - requested)?;
+    }
+    tracker.release(old_bytes.saturating_add(requested.saturating_sub(actual)));
+    Ok(())
+}
+
+fn resident_output(
+    binding: Binding,
+    sort_values: Vec<(Value, SortDirection)>,
+    inline_bytes: usize,
+) -> (usize, usize, Binding) {
+    let binding_bytes = binding_memory_bytes(&binding);
+    let key_bytes = crate::binding::sort_values_memory_bytes(&sort_values);
+    let source_bytes = binding_bytes.saturating_add(key_bytes) - inline_bytes;
+    (source_bytes, binding_bytes, binding)
+}
+
 fn emit_sorted_output(
-    rows: impl IntoIterator<Item = (usize, Binding)>,
+    rows: impl IntoIterator<Item = (usize, usize, Binding)>,
     tracker: &mut OperatorMemoryTracker,
     mut output: AccountedBindingBatch,
     offset: usize,
@@ -528,7 +686,7 @@ fn emit_sorted_output(
     emit: &mut dyn FnMut(BindingBatch) -> Result<BatchControl>,
 ) -> Result<BatchControl> {
     let mut emitted = 0usize;
-    for (ordinal, (source_bytes, binding)) in rows.into_iter().enumerate() {
+    for (ordinal, (source_bytes, binding_bytes, binding)) in rows.into_iter().enumerate() {
         runtime_checkpoint(task_context)?;
         if ordinal < offset {
             drop(binding);
@@ -538,7 +696,9 @@ fn emit_sorted_output(
         if emitted == limit {
             break;
         }
-        if output.transfer_from(tracker, source_bytes, binding, emit)? == BatchControl::Stop {
+        if output.transfer_sized_from(tracker, source_bytes, binding_bytes, binding, emit)?
+            == BatchControl::Stop
+        {
             return Ok(BatchControl::Stop);
         }
         emitted += 1;
@@ -597,6 +757,34 @@ pub fn spill_top_n_run(
     Ok(run)
 }
 
+fn prepare_sort_output(
+    runs: Vec<spill::SpillRun>,
+    items: &[SortItem],
+    catalog: &Catalog,
+    memory: &ExecutionMemoryConfig,
+    spill_budget: &SpillBudgetTracker,
+    blocking_account: &QueryMemoryAccount,
+    task_context: Option<&RuntimeTaskContext>,
+) -> Result<(Vec<spill::SpillRun>, Option<encoded::Replay>)> {
+    if !has_expression_key(items) {
+        return encoded::Merge::new(items, spill_budget, task_context).prepare_output(
+            runs,
+            memory.blocking_operator_bytes,
+            blocking_account,
+        );
+    }
+    compact_sort_runs(
+        runs,
+        items,
+        catalog,
+        memory,
+        spill_budget,
+        blocking_account,
+        task_context,
+    )
+    .map(|runs| (runs, None))
+}
+
 pub fn compact_sort_runs(
     runs: Vec<spill::SpillRun>,
     items: &[SortItem],
@@ -611,6 +799,7 @@ pub fn compact_sort_runs(
         // Share the query root serially until merges can reserve both separately.
         return spill::compact_runs_serial(
             runs,
+            spill_budget,
             NonZeroUsize::new(2).unwrap(),
             task_context,
             |left, right| {
@@ -748,6 +937,7 @@ pub fn merge_sort_runs(
         "SortExec merge keys",
     );
     merge_sort_runs_with_output(
+        None,
         runs,
         items,
         catalog,
@@ -764,6 +954,7 @@ pub fn merge_sort_runs(
 
 #[allow(clippy::too_many_arguments)]
 fn merge_sort_runs_with_output(
+    replay: Option<encoded::Replay>,
     runs: &[spill::SpillRun],
     items: &[SortItem],
     catalog: &Catalog,
@@ -782,8 +973,8 @@ fn merge_sort_runs_with_output(
             runs,
             tracker,
             output,
-            skip_rows,
-            output_rows,
+            (skip_rows, output_rows),
+            replay,
             emit,
         );
     }

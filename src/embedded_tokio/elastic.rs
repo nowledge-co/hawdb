@@ -1,0 +1,300 @@
+// Copyright 2026 Nowledge
+// SPDX-License-Identifier: Apache-2.0
+
+use super::*;
+use crate::elastic_query::observation::ObservationGuard;
+use crate::elastic_query::{
+    ElasticQueryError, ElasticQueryObservation, ElasticQueryOptions, ElasticQueryOutcome,
+    ElasticQueryOutput, ElasticQueryPhase,
+};
+use hawdb_qos::unstable::{ElasticMemoryError, ElasticMemoryPool};
+
+#[derive(Debug)]
+pub enum ElasticTokioQueryError {
+    Preparation(HawDBTokioEmbeddedError),
+    Query(ElasticQueryError),
+    Task(TokioTaskError<ElasticQueryError>),
+}
+
+impl Display for ElasticTokioQueryError {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Preparation(error) => error.fmt(f),
+            Self::Query(error) => error.fmt(f),
+            Self::Task(error) => error.fmt(f),
+        }
+    }
+}
+
+impl Error for ElasticTokioQueryError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        match self {
+            Self::Preparation(error) => Some(error),
+            Self::Query(error) => Some(error),
+            Self::Task(error) => Some(error),
+        }
+    }
+}
+
+impl From<ElasticMemoryError> for ElasticTokioQueryError {
+    fn from(error: ElasticMemoryError) -> Self {
+        Self::Query(ElasticQueryError::Memory(error))
+    }
+}
+
+/// Experimental prepared read execution through the embedded Tokio scheduler.
+/// Use a pool backed by this engine's governor. Memory waits retain neither CPU
+/// slots nor prepared-plan memory; CPU admission may also discard the plan.
+/// Rebuilding a discarded/stale plan is charged to the query before allocation.
+/// The timeout bounds memory admission; CPU admission uses the runtime's existing
+/// policy and the caller's task deadline. Mutations and external seeds are refused.
+pub async fn query_elastic_tokio(
+    engine: &HawDBTokioEmbedded,
+    query: OwnedQueryRequest,
+    pool: &ElasticMemoryPool,
+    options: ElasticQueryOptions,
+) -> Result<ElasticQueryOutput, ElasticTokioQueryError> {
+    let mut observation = ObservationGuard::begin(None).map_err(ElasticTokioQueryError::Query)?;
+    query_elastic_tokio_inner(engine, query, pool, options, &mut observation).await
+}
+
+/// Observe execution independently of caller-future lifetime. Dropping the
+/// caller marks abandonment; dispatched completion owns the terminal outcome.
+pub async fn query_elastic_tokio_observed(
+    engine: &HawDBTokioEmbedded,
+    query: OwnedQueryRequest,
+    pool: &ElasticMemoryPool,
+    options: ElasticQueryOptions,
+    observation: &ElasticQueryObservation,
+) -> Result<ElasticQueryOutput, ElasticTokioQueryError> {
+    let mut observation =
+        ObservationGuard::begin(Some(observation)).map_err(ElasticTokioQueryError::Query)?;
+    let result = query_elastic_tokio_inner(engine, query, pool, options, &mut observation).await;
+    let outcome = match &result {
+        Ok(_) => ElasticQueryOutcome::Succeeded,
+        Err(ElasticTokioQueryError::Query(error)) => ElasticQueryOutcome::from_error(error),
+        Err(ElasticTokioQueryError::Task(error)) => {
+            ElasticQueryOutcome::from_task_error(error, ElasticQueryOutcome::from_error)
+        }
+        Err(ElasticTokioQueryError::Preparation(HawDBTokioEmbeddedError::Database(error))) => {
+            ElasticQueryOutcome::from_query_error(error)
+        }
+        Err(ElasticTokioQueryError::Preparation(HawDBTokioEmbeddedError::Task(error))) => {
+            ElasticQueryOutcome::from_task_error(error, ElasticQueryOutcome::from_query_error)
+        }
+        Err(ElasticTokioQueryError::Preparation(_)) => ElasticQueryOutcome::QueryFailed,
+    };
+    observation.finish(outcome);
+    result
+}
+
+async fn query_elastic_tokio_inner(
+    engine: &HawDBTokioEmbedded,
+    query: OwnedQueryRequest,
+    pool: &ElasticMemoryPool,
+    options: ElasticQueryOptions,
+    observation: &mut ObservationGuard,
+) -> Result<ElasticQueryOutput, ElasticTokioQueryError> {
+    let context = query.as_request().task_context.cloned().unwrap_or_default();
+    if pool.governor().is_none()
+        || context.has_resource_controllers()
+        || context.memory_reservation().is_some()
+    {
+        return Err(ElasticMemoryError::InvalidPolicy.into());
+    }
+    let input = Arc::new(RuntimeQueryInput::new(query));
+    let prepared = engine
+        .prepare_query(
+            input.clone(),
+            RuntimeWorkPriority::Foreground,
+            context.clone(),
+        )
+        .await
+        .map_err(ElasticTokioQueryError::Preparation)?;
+    if !prepared.uses_read_snapshot() || prepared.uses_external_seed() {
+        return Err(ElasticTokioQueryError::Query(
+            ElasticQueryError::UnsupportedStatement,
+        ));
+    }
+    let requirements =
+        prepared
+            .elastic_memory_requirements()
+            .ok_or(ElasticTokioQueryError::Query(
+                ElasticQueryError::UnsupportedStatement,
+            ))?;
+    let admission = prepared.admission().clone();
+    let prepared_fast = prepared.scheduling_fast();
+    let priority = if prepared_fast
+        && context.admission_priority() == RuntimeWorkPriority::Foreground
+        && context.admission_queue_priority() == RuntimeWorkPriority::Foreground
+    {
+        SchedulingPriority::High
+    } else {
+        SchedulingPriority::Normal
+    };
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    "cypher".hash(&mut hasher);
+    priority.hash(&mut hasher);
+    input.request.as_request().cypher.hash(&mut hasher);
+    let key = TaskKey::new(hasher.finish());
+    let request = admission
+        .runtime_work_request_for_snapshot(0, engine.runtime.governor_snapshot())
+        .with_cpu_slots(1)
+        .with_memory_bytes(0)
+        .with_result_bytes(0);
+    let policy = requirements
+        .policy(options.initial_bytes, options.hard_bytes)?
+        .with_priority(request.priority);
+    let mut pending = pool.request(policy)?;
+    observation.attach(pending.observation());
+    observation.phase(ElasticQueryPhase::Queued);
+    let mut prepared = Some(prepared);
+    let planning_bytes = input.planning_request(request.priority).memory_bytes;
+    let (owner, prepaid_rebuild) = match pending.try_admit() {
+        Ok(Some(owner)) => (owner, false),
+        outcome => {
+            match outcome {
+                Ok(None) => {}
+                Err(ElasticMemoryError::Governor(error)) if error.retryable => {}
+                Err(error) => return Err(error.into()),
+                Ok(Some(_)) => unreachable!(),
+            }
+            // Waiting plans must not consume all governor memory while the
+            // queries capable of freeing capacity wait behind them.
+            drop(prepared.take());
+            let prepaid = pending
+                .set_pending_workspace(std::num::NonZeroU64::new(planning_bytes).unwrap())?;
+            let owner = hawdb_runtime_tokio::admit_elastic_memory(
+                pending,
+                &context,
+                options.admission_timeout,
+            )
+            .await?;
+            (owner, prepaid)
+        }
+    };
+    let owner = Arc::new(owner);
+    let request_owner = owner.clone();
+    let bind_owner = owner.clone();
+    let embedded = engine.embedded.clone();
+    let max_rows = embedded
+        .sql_planning()
+        .map_err(|error| ElasticTokioQueryError::Query(ElasticQueryError::Query(error)))?
+        .config
+        .read_result_row_limit();
+    let max_payload_bytes = engine
+        .admitted_result_budget_bytes()
+        .map_err(|error| ElasticTokioQueryError::Query(ElasticQueryError::Query(error)))?;
+    let completion = observation.dispatch(&context);
+    let activity = completion.activity();
+    engine
+        .runtime
+        .execute_scheduled_with_context_binding_and_observer(
+            prepared,
+            move |_, prepared: Option<&Option<crate::api::PreparedRuntimeQuery>>| {
+                request.with_retained_memory_bytes(
+                    request_owner.snapshot().granted_bytes.saturating_add(
+                        prepared
+                            .and_then(Option::as_ref)
+                            .map_or(0, |p| p.planning_memory_bytes()),
+                    ),
+                )
+            },
+            context,
+            (key, priority),
+            (
+                |message| ElasticQueryError::Query(HawDBError::Execution(message)),
+                move |permit: &hawdb_qos::RuntimePermit, context| {
+                    bind_owner
+                        .bind_execution_context(permit, context)
+                        .map_err(ElasticQueryError::Memory)
+                },
+                move |result: &Result<ElasticQueryOutput, TokioTaskError<ElasticQueryError>>| {
+                    completion.complete(result);
+                },
+            ),
+            move |prepared, context| {
+                let activity = activity;
+                activity.start();
+                let planning = embedded.view().map_err(ElasticQueryError::Query)?;
+                input
+                    .validate_source(&planning.sql_planning.identity)
+                    .map_err(ElasticQueryError::Query)?;
+                let compatible = prepared.flatten().filter(|p| planning.accepts_prepared(p));
+                let (prepared, rebuild_charges) = if let Some(prepared) = compatible {
+                    // This is the same plan whose checked requirements the
+                    // owner was admitted with.
+                    context
+                        .checkpoint()
+                        .map_err(HawDBError::RuntimeTaskStopped)
+                        .map_err(ElasticQueryError::Query)?;
+                    RuntimeQueryInput::validate_admission(
+                        &prepared,
+                        &admission,
+                        Some(prepared_fast),
+                    )
+                    .map_err(ElasticQueryError::Query)?;
+                    (prepared, None)
+                } else {
+                    let phase = (!prepaid_rebuild)
+                        .then(|| {
+                            owner.enter_phase(std::num::NonZeroU64::new(planning_bytes).unwrap())
+                        })
+                        .transpose()
+                        .map_err(ElasticQueryError::Memory)?;
+                    let memory = owner
+                        .reserve(planning_bytes)
+                        .map_err(ElasticQueryError::Memory)?;
+                    let prepared = input
+                        .prepare_for_execution(
+                            &planning,
+                            None,
+                            &admission,
+                            Some(prepared_fast),
+                            context,
+                        )
+                        .map_err(ElasticQueryError::Query)?;
+                    if !prepared.uses_read_snapshot()
+                        || prepared.uses_external_seed()
+                        || prepared.elastic_memory_requirements() != Some(requirements)
+                    {
+                        return Err(ElasticQueryError::UnsupportedStatement);
+                    }
+                    (prepared, Some((memory, phase)))
+                };
+                let mut read = planning
+                    .begin_read_transaction_with_context(context)
+                    .map_err(ElasticQueryError::Query)?;
+                drop(planning);
+                let result = read
+                    .query_prepared_request(
+                        prepared,
+                        input
+                            .request
+                            .as_request()
+                            .with_task_context(context)
+                            .with_restrictive_output_limits(QueryStreamOptions {
+                                max_rows,
+                                max_payload_bytes: Some(
+                                    usize::try_from(max_payload_bytes).unwrap_or(usize::MAX),
+                                ),
+                            }),
+                    )
+                    .map(|profiled| {
+                        activity.execution(profiled.execution_profile);
+                        profiled.output
+                    });
+                let output = embedded
+                    .finish_read(result)
+                    .map_err(ElasticQueryError::Query)?;
+                drop(rebuild_charges);
+                Ok(ElasticQueryOutput {
+                    output,
+                    requirements,
+                    memory: owner.snapshot(),
+                })
+            },
+        )
+        .await
+        .map_err(ElasticTokioQueryError::Task)
+}

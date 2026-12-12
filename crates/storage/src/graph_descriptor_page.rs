@@ -675,10 +675,10 @@ fn decode_body(
                 if tag != INTERIOR_ENTRY_FIELD {
                     continue;
                 }
+                ensure_not_overdeclared(entry_count, entries.len() + 1)?;
                 entries.push(GraphDescriptorInteriorEntry {
                     child: decode_page_ref(bytes, limits)?,
                 });
-                ensure_not_overdeclared(entry_count, entries.len())?;
             }
             ensure_entry_count(entry_count, entries.len())?;
             Ok(ImmutableGraphDescriptorPageBody::Interior(entries))
@@ -690,6 +690,7 @@ fn decode_body(
                 if tag != LEAF_ENTRY_FIELD {
                     continue;
                 }
+                ensure_not_overdeclared(entry_count, entries.len() + 1)?;
                 let (key, offset) = decode_bytes(bytes, 0, limits.max_key_bytes.get(), "leaf key")?;
                 let (value, offset) = decode_bytes(
                     bytes,
@@ -706,7 +707,6 @@ fn decode_body(
                     key: key.to_vec(),
                     value: value.to_vec(),
                 });
-                ensure_not_overdeclared(entry_count, entries.len())?;
             }
             ensure_entry_count(entry_count, entries.len())?;
             Ok(ImmutableGraphDescriptorPageBody::Leaf(entries))

@@ -728,22 +728,30 @@ impl GraphDescriptorTreeDemandReader {
         file.seek(SeekFrom::Start(reference.offset))?;
         let page_bytes = usize::try_from(reference.length.get())
             .map_err(|_| admission("graph descriptor page length does not fit this platform"))?;
+        let input_memory = self
+            .cache
+            .reserve_read_buffer(page_bytes)
+            .map_err(|error| admission(error.to_string()))?;
         let mut encoded = vec![0u8; page_bytes];
         file.read_exact(&mut encoded)?;
         report.storage_bytes_read = next_storage_bytes;
-        let encoded = encode_verified_view(
+        let (encoded, mut memory) = encode_verified_view(
             reference,
             self.root.kind,
             self.root.source_commit_epoch,
             encoded,
             self.config.page_limits,
+            &self.cache,
         )
         .map_err(GraphDescriptorTreeError::Page)?;
+        drop(input_memory);
         let encoded = if use_cache {
-            match self
-                .cache
-                .insert_verified(cache_key, verification_tag, encoded)
-            {
+            match self.cache.insert_verified_admitted(
+                cache_key,
+                verification_tag,
+                encoded,
+                &mut memory,
+            ) {
                 Ok(lease) => lease.into_bytes(),
                 Err(error) => {
                     let (reason, encoded) = error.into_parts();
@@ -758,7 +766,8 @@ impl GraphDescriptorTreeDemandReader {
                                         "graph descriptor cache rejection accounting overflow",
                                     )
                                 })?;
-                            encoded.into()
+                            crate::cache::SegmentBytes::from_admitted(encoded, memory.take())
+                                .map_err(|error| admission(error.to_string()))?
                         }
                         error => {
                             return Err(corrupt(format!(
@@ -769,7 +778,8 @@ impl GraphDescriptorTreeDemandReader {
                 }
             }
         } else {
-            encoded.into()
+            crate::cache::SegmentBytes::from_admitted(encoded, memory.take())
+                .map_err(|error| admission(error.to_string()))?
         };
         GraphDescriptorPageView::from_verified_cache(
             encoded,

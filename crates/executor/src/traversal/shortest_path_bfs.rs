@@ -44,6 +44,10 @@ use crate::store::ScanControl;
 
 const NONE: u32 = u32::MAX;
 
+mod external_index;
+mod state_array;
+use state_array::StateArray;
+
 /// One shortest-path search between already bound endpoints.
 pub(crate) struct ShortestPathBfsSpec<'a> {
     pub(crate) source: NodeId,
@@ -98,16 +102,37 @@ struct Link {
 struct Side {
     index: HashMap<NodeId, u32>,
     index_bytes: usize,
-    entries: Vec<Entry>,
-    links: Vec<Link>,
+    external_index: Option<Box<external_index::Index>>,
+    entries: StateArray<Entry>,
+    links: StateArray<Link>,
     level: Range<usize>,
     depth: usize,
 }
 
+fn index_allowance(capacity: usize) -> usize {
+    capacity
+        .saturating_mul(4)
+        .saturating_mul(size_of::<(NodeId, u32)>() + size_of::<usize>())
+        .saturating_add(128)
+}
+
 impl Side {
-    fn root(node: NodeId, tracker: &mut OperatorMemoryTracker) -> Result<Self> {
+    fn root(
+        node: NodeId,
+        tracker: &mut OperatorMemoryTracker,
+        spill: Option<&std::sync::Arc<crate::kernel::SpillBudgetTracker>>,
+        checkpoint: &mut dyn FnMut() -> Result<()>,
+    ) -> Result<Self> {
         let mut side = Self::default();
-        side.insert(node, 0, tracker)?;
+        if let Some(spill) = spill {
+            side.entries = StateArray::external(spill.clone(), tracker)?;
+            side.links = StateArray::external(spill.clone(), tracker)?;
+            side.external_index = Some(Box::new(external_index::Index::new(
+                spill.clone(),
+                tracker,
+            )?));
+        }
+        side.insert(node, 0, tracker, checkpoint)?;
         side.level = 0..1;
         Ok(side)
     }
@@ -117,15 +142,13 @@ impl Side {
         node: NodeId,
         depth: u32,
         tracker: &mut OperatorMemoryTracker,
+        checkpoint: &mut dyn FnMut() -> Result<()>,
     ) -> Result<u32> {
-        if self.index.len() == self.index.capacity() {
+        if self.external_index.is_none() && self.index.len() == self.index.capacity() {
             let capacity = self.index.capacity().saturating_mul(2).max(8);
             // Conservative allowance for bucket slack, control bytes and
             // alignment; the old table stays charged while rehashing.
-            let bytes = capacity
-                .saturating_mul(4)
-                .saturating_mul(size_of::<(NodeId, u32)>() + size_of::<usize>())
-                .saturating_add(128);
+            let bytes = index_allowance(capacity);
             charge(tracker, bytes)?;
             let mut index = HashMap::with_capacity(capacity);
             index.extend(self.index.drain());
@@ -133,18 +156,36 @@ impl Side {
             tracker.release(self.index_bytes);
             self.index_bytes = bytes;
         }
-        grow_vec(&mut self.entries, tracker)?;
         let entry = u32::try_from(self.entries.len()).map_err(|_| {
             HawDBError::Execution("shortestPath search exceeds its node index limit".into())
         })?;
-        self.entries.push(Entry {
-            node,
-            depth,
-            first_link: NONE,
-            last_link: NONE,
-        });
-        self.index.insert(node, entry);
+        self.entries.push(
+            Entry {
+                node,
+                depth,
+                first_link: NONE,
+                last_link: NONE,
+            },
+            tracker,
+            checkpoint,
+        )?;
+        if let Some(index) = &mut self.external_index {
+            index.insert(node, entry, checkpoint)?;
+        } else {
+            self.index.insert(node, entry);
+        }
         Ok(entry)
+    }
+
+    fn lookup(
+        &self,
+        node: NodeId,
+        checkpoint: &mut dyn FnMut() -> Result<()>,
+    ) -> Result<Option<u32>> {
+        match &self.external_index {
+            Some(index) => index.get(node, checkpoint),
+            None => Ok(self.index.get(&node).copied()),
+        }
     }
 
     fn link(
@@ -153,21 +194,25 @@ impl Side {
         parent: u32,
         relationship: RelId,
         tracker: &mut OperatorMemoryTracker,
+        checkpoint: &mut dyn FnMut() -> Result<()>,
     ) -> Result<()> {
-        grow_vec(&mut self.links, tracker)?;
         let link = u32::try_from(self.links.len()).map_err(|_| {
             HawDBError::Execution("shortestPath search exceeds its parent link limit".into())
         })?;
-        self.links.push(Link {
-            parent,
-            relationship,
-            next: NONE,
-        });
-        let entry = &mut self.entries[entry as usize];
+        self.links.push(
+            Link {
+                parent,
+                relationship,
+                next: NONE,
+            },
+            tracker,
+            checkpoint,
+        )?;
+        let entry = self.entries.get_mut(entry as usize)?;
         if entry.last_link == NONE {
             entry.first_link = link;
         } else {
-            self.links[entry.last_link as usize].next = link;
+            self.links.get_mut(entry.last_link as usize)?.next = link;
         }
         entry.last_link = link;
         Ok(())
@@ -175,8 +220,13 @@ impl Side {
 
     fn memory_bytes(&self) -> usize {
         self.index_bytes
-            .saturating_add(vector_bytes(&self.entries))
-            .saturating_add(vector_bytes(&self.links))
+            .saturating_add(
+                self.external_index
+                    .as_ref()
+                    .map_or(0, |_| external_index::Index::memory_bytes()),
+            )
+            .saturating_add(self.entries.memory_bytes())
+            .saturating_add(self.links.memory_bytes())
     }
 
     /// Visits every parent chain from `start` to this side's root, in
@@ -189,7 +239,7 @@ impl Side {
         checkpoint: &mut dyn FnMut() -> Result<()>,
         visit: &mut ChainVisitor<'_>,
     ) -> Result<ScanControl> {
-        let depth = self.entries[start as usize].depth as usize;
+        let depth = self.entries.get(start as usize)?.depth as usize;
         let scratch = depth
             .saturating_add(1)
             .saturating_mul(2 * size_of::<u32>() + size_of::<RelId>());
@@ -201,9 +251,9 @@ impl Side {
         let control = loop {
             checkpoint()?;
             let top = *entries.last().expect("chain keeps its start entry");
-            let first = self.entries[top as usize].first_link;
+            let first = self.entries.get(top as usize)?.first_link;
             if first != NONE {
-                let link = self.links[first as usize];
+                let link = self.links.get(first as usize)?;
                 cursors.push(first);
                 relationships.push(link.relationship);
                 entries.push(link.parent);
@@ -219,9 +269,9 @@ impl Side {
                 };
                 relationships.pop();
                 entries.pop();
-                let next = self.links[link as usize].next;
+                let next = self.links.get(link as usize)?.next;
                 if next != NONE {
-                    let link = self.links[next as usize];
+                    let link = self.links.get(next as usize)?;
                     cursors.push(next);
                     relationships.push(link.relationship);
                     entries.push(link.parent);
@@ -256,13 +306,42 @@ pub(crate) enum ShortestPathBfsOutcome {
 }
 
 impl ShortestPathBfs {
+    /// A planning hint for single-path discovery. Each side can discover
+    /// every vertex once, with one parent link. Allow for growth and the old
+    /// buffers during replacement, leaving half the available space for
+    /// adjacency, path construction and downstream work. No bytes are
+    /// reserved by this estimate. Every actual allocation is still charged.
+    pub(crate) fn prefer_resident(nodes: usize, available: usize) -> bool {
+        if nodes == 0 {
+            return false;
+        }
+        let Some(slots) = nodes.max(8).checked_next_power_of_two() else {
+            return false;
+        };
+        let side = index_allowance(slots)
+            .saturating_add(slots.saturating_mul(size_of::<Entry>() + size_of::<Link>()));
+        side.saturating_mul(3).saturating_mul(2) <= available / 2
+    }
+
+    /// Protect both discovery sides before allocating either one. Later spill
+    /// files and enumeration scratch still require their own admission.
+    pub(crate) fn external_startup_bytes() -> usize {
+        2 * (external_index::Index::memory_bytes()
+            + StateArray::<Entry>::external_memory_bytes()
+            + StateArray::<Link>::external_memory_bytes())
+    }
+
     pub(crate) fn search(
         spec: &ShortestPathBfsSpec<'_>,
         adjacency: &mut AdjacencyVisitor<'_>,
         tracker: &mut OperatorMemoryTracker,
         checkpoint: &mut dyn FnMut() -> Result<()>,
+        spill: Option<std::sync::Arc<crate::kernel::SpillBudgetTracker>>,
     ) -> Result<ShortestPathBfsOutcome> {
         checkpoint()?;
+        // All-shortest-path discovery mutates older sibling links. Preserve its
+        // admitted memory representation until mutable external state is qualified.
+        let spill = spill.filter(|_| !spec.all);
         if spec.source == spec.target {
             return Ok(if spec.min_hops == 0 {
                 ShortestPathBfsOutcome::ZeroLength
@@ -271,8 +350,8 @@ impl ShortestPathBfs {
             });
         }
         let mut search = Self {
-            forward: Side::root(spec.source, tracker)?,
-            backward: Side::root(spec.target, tracker)?,
+            forward: Side::root(spec.source, tracker, spill.as_ref(), checkpoint)?,
+            backward: Side::root(spec.target, tracker, spill.as_ref(), checkpoint)?,
             meetings: Vec::new(),
             all: spec.all,
         };
@@ -334,10 +413,13 @@ impl ShortestPathBfs {
         } else {
             &self.meetings[..1]
         };
-        let length = meetings.first().map_or(0, |&(forward, backward)| {
-            (self.forward.entries[forward as usize].depth
-                + self.backward.entries[backward as usize].depth) as usize
-        });
+        let length = match meetings.first() {
+            Some(&(forward, backward)) => {
+                (self.forward.entries.get(forward as usize)?.depth
+                    + self.backward.entries.get(backward as usize)?.depth) as usize
+            }
+            None => 0,
+        };
         let path_bytes = length
             .saturating_add(1)
             .saturating_mul(size_of::<NodeId>())
@@ -359,17 +441,12 @@ impl ShortestPathBfs {
                         &mut |suffix, suffix_relationships, _| {
                             nodes.clear();
                             relationships.clear();
-                            nodes.extend(
-                                prefix
-                                    .iter()
-                                    .rev()
-                                    .map(|&entry| self.forward.entries[entry as usize].node),
-                            );
-                            nodes.extend(
-                                suffix[1..]
-                                    .iter()
-                                    .map(|&entry| self.backward.entries[entry as usize].node),
-                            );
+                            for &entry in prefix.iter().rev() {
+                                nodes.push(self.forward.entries.get(entry as usize)?.node);
+                            }
+                            for &entry in &suffix[1..] {
+                                nodes.push(self.backward.entries.get(entry as usize)?.node);
+                            }
                             relationships.extend(prefix_relationships.iter().rev().copied());
                             relationships.extend(suffix_relationships.iter().copied());
                             stopped = consumer(&nodes, &relationships)? == ScanControl::Stop;
@@ -442,25 +519,25 @@ impl ShortestPathBfs {
         'level: for current in level.clone() {
             checkpoint()?;
             let current = current as u32;
-            let node = side.entries[current as usize].node;
+            let node = side.entries.get(current as usize)?.node;
             for &direction in directions {
                 let control = adjacency(node, direction, &mut |relationship, neighbor| {
                     checkpoint()?;
                     if spec.excluded.contains(&relationship) {
                         return Ok(ScanControl::Continue);
                     }
-                    match side.index.get(&neighbor) {
-                        Some(&entry) if side.entries[entry as usize].depth == next_depth => {
+                    match side.lookup(neighbor, *checkpoint)? {
+                        Some(entry) if side.entries.get(entry as usize)?.depth == next_depth => {
                             if spec.all {
-                                side.link(entry, current, relationship, tracker)?;
+                                side.link(entry, current, relationship, tracker, *checkpoint)?;
                             }
                             Ok(ScanControl::Continue)
                         }
                         Some(_) => Ok(ScanControl::Continue),
                         None => {
-                            let entry = side.insert(neighbor, next_depth, tracker)?;
-                            side.link(entry, current, relationship, tracker)?;
-                            if let Some(&met) = other.index.get(&neighbor) {
+                            let entry = side.insert(neighbor, next_depth, tracker, *checkpoint)?;
+                            side.link(entry, current, relationship, tracker, *checkpoint)?;
+                            if let Some(met) = other.lookup(neighbor, *checkpoint)? {
                                 grow_vec(meetings, tracker)?;
                                 meetings.push(if forward { (entry, met) } else { (met, entry) });
                                 if !spec.all {
@@ -502,10 +579,11 @@ fn reverse(direction: RelationshipDirection) -> RelationshipDirection {
 
 fn charge(tracker: &mut OperatorMemoryTracker, bytes: usize) -> Result<()> {
     if tracker.would_exceed(bytes) {
-        return Err(HawDBError::Execution(format!(
+        let message = format!(
             "shortestPath search state exceeds blocking_operator_bytes {}",
             tracker.budget_bytes
-        )));
+        );
+        return Err(tracker.blocking_limit_error(bytes, message));
     }
     tracker.try_charge(bytes)
 }

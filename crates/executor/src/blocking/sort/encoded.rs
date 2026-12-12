@@ -39,6 +39,9 @@ impl Ord for Entry {
     }
 }
 
+// Hold both reservations across the decision to skip the last write pass.
+pub(super) struct Replay(Workspace);
+
 pub(super) struct Merge<'a> {
     items: &'a [SortItem],
     spill: &'a SpillBudgetTracker,
@@ -163,7 +166,41 @@ impl<'a> Merge<'a> {
         budget: NonZeroUsize,
         account: &QueryMemoryAccount,
     ) -> Result<Vec<spill::SpillRun>> {
-        compaction::compact(self, runs, budget, account)
+        compaction::compact(self, runs, budget, account, false).map(|(runs, _)| runs)
+    }
+
+    pub(super) fn prepare_output(
+        &self,
+        runs: Vec<spill::SpillRun>,
+        budget: NonZeroUsize,
+        account: &QueryMemoryAccount,
+    ) -> Result<(Vec<spill::SpillRun>, Option<Replay>)> {
+        compaction::compact(self, runs, budget, account, true)
+    }
+
+    fn try_replay(&self, runs: &[spill::SpillRun], budget: usize) -> Result<Option<Replay>> {
+        if runs.iter().any(|run| {
+            run.sort_key_bytes() == 0 || run.staging_bytes() == 0 || run.merge_record_bytes() == 0
+        }) {
+            return Ok(None);
+        }
+        let headroom = replay_headroom(runs);
+        let available = budget.saturating_sub(headroom);
+        if available < Workspace::minimum_bytes(runs.len()) {
+            return Ok(None);
+        }
+        match Workspace::new(
+            self.spill,
+            self.io_account.as_ref(),
+            runs.len(),
+            headroom,
+            false,
+            Some(available),
+        ) {
+            Ok(workspace) => Ok(Some(Replay(workspace))),
+            Err(error) if workspace::is_capacity_error(&error) => Ok(None),
+            Err(error) => Err(error),
+        }
     }
 
     pub(super) fn emit(
@@ -171,31 +208,24 @@ impl<'a> Merge<'a> {
         runs: &[spill::SpillRun],
         mut tracker: OperatorMemoryTracker,
         mut output: AccountedBindingBatch,
-        skip: usize,
-        limit: usize,
+        (skip, limit): (usize, usize),
+        replay: Option<Replay>,
         emit: &mut dyn FnMut(BindingBatch) -> Result<BatchControl>,
     ) -> Result<BatchControl> {
         if limit == 0 {
             return Ok(BatchControl::Continue);
         }
-        let retained = runs.iter().fold(0usize, |bytes, run| {
-            bytes
-                .saturating_add(run.staging_bytes())
-                .saturating_add(run.sort_key_bytes())
-        });
-        let output_headroom = runs
-            .iter()
-            .map(spill::SpillRun::merge_record_bytes)
-            .max()
-            .unwrap_or(0);
-        let workspace = Workspace::new(
-            self.spill,
-            self.io_account.as_ref(),
-            runs.len(),
-            retained.saturating_add(output_headroom.saturating_mul(2)),
-            false,
-            None,
-        )?;
+        let workspace = match replay {
+            Some(Replay(workspace)) => workspace,
+            None => Workspace::new(
+                self.spill,
+                self.io_account.as_ref(),
+                runs.len(),
+                replay_headroom(runs),
+                false,
+                None,
+            )?,
+        };
         let mut readers = runs
             .iter()
             .map(|run| run.reader_with_context(workspace.buffer, &workspace.files))
@@ -252,4 +282,18 @@ impl<'a> Merge<'a> {
         runtime_checkpoint(self.task)?;
         output.emit(emit)
     }
+}
+
+fn replay_headroom(runs: &[spill::SpillRun]) -> usize {
+    let retained = runs.iter().fold(0usize, |bytes, run| {
+        bytes
+            .saturating_add(run.staging_bytes())
+            .saturating_add(run.sort_key_bytes())
+    });
+    let output_headroom = runs
+        .iter()
+        .map(spill::SpillRun::merge_record_bytes)
+        .max()
+        .unwrap_or(0);
+    retained.saturating_add(output_headroom.saturating_mul(2))
 }

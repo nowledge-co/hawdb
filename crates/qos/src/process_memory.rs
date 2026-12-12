@@ -380,12 +380,22 @@ impl ProcessMemoryReservation {
     /// Moves up to `bytes` of this reservation's unobserved backing into a
     /// new reservation of the same policy, leaving the total unchanged.
     pub(crate) fn split_off(&mut self, bytes: u64) -> Self {
+        self.split_off_retaining(bytes, 0)
+    }
+
+    /// Transfers only backing above the remaining live allocation. Observed
+    /// bytes cannot identify which portion of an allocation was freed.
+    pub(crate) fn split_excess(&mut self, retained_bytes: u64) -> Self {
+        self.split_off_retaining(u64::MAX, retained_bytes)
+    }
+
+    fn split_off_retaining(&mut self, bytes: u64, retained_bytes: u64) -> Self {
         let mut state = policy_lock(&self.policy.inner);
         let id = state.next_reservation_id;
         state.next_reservation_id = state.next_reservation_id.wrapping_add(1).max(1);
         let moved = match state.unobserved_reservations.get_mut(&self.id) {
             Some(remaining) if !self.released => {
-                let moved = (*remaining).min(bytes);
+                let moved = remaining.saturating_sub(retained_bytes).min(bytes);
                 *remaining -= moved;
                 moved
             }

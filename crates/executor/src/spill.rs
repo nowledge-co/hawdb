@@ -27,6 +27,7 @@ use std::sync::{Arc, OnceLock};
 mod compaction;
 pub(crate) mod pool;
 mod sort_keys;
+pub(crate) mod workspace;
 
 pub(crate) use compaction::{
     compact_runs_serial, compact_runs_with_memory, default_compaction_worker_limit,
@@ -43,6 +44,7 @@ const SPILL_KEY_TAG_DICT: u8 = 0;
 const SPILL_KEY_TAG_INLINE: u8 = 1;
 pub(crate) const SPILL_IO_BUFFER_BYTES: usize = 8 * 1024;
 static NEXT_SPILL_ID: AtomicU64 = AtomicU64::new(0);
+const MAX_SPILL_OPERATOR_NAME_BYTES: usize = 64;
 
 fn spill_io_error(action: &str, path: &std::path::Path, error: std::io::Error) -> HawDBError {
     match hawdb_core::error::file_descriptor_error(&error) {
@@ -128,19 +130,84 @@ impl SpillKeyDictBuilder {
 pub struct SpillRun {
     lease: Arc<RunLease>,
     memory: Arc<RunMemory>,
-    key_dict: Arc<OnceLock<Arc<[String]>>>,
+    key_dict: Option<Arc<OnceLock<Arc<[String]>>>>,
 }
 
 // Ephemeral bounds collected while producing a run; never persisted or inferred
 // from file lengths. Codecs without a mapped-row bound use serial admission.
-#[derive(Default)]
+#[derive(Debug, Default)]
 struct RunMemory {
     record: AtomicUsize,
     staging: AtomicUsize,
     sort_key: AtomicUsize,
+    _metadata: Option<QueryMemoryLease>,
 }
 
 impl SpillRun {
+    pub(crate) fn random_reader(
+        &self,
+    ) -> Result<Box<dyn hawdb_storage_contracts::spill_io::SpillRandomRead>> {
+        let context = self.lease.file_descriptors();
+        let memory = self
+            .memory
+            ._metadata
+            .as_ref()
+            .map(|lease| {
+                let bytes = context.random_reader_heap_bytes().ok_or_else(|| {
+                    HawDBError::Execution(
+                        "random spill reader has no memory footprint contract".into(),
+                    )
+                })?;
+                lease.reserve_related(
+                    bytes.saturating_add(std::mem::size_of::<AdmittedRandomReader>()),
+                )
+            })
+            .transpose()?;
+        let file = context
+            .open_random_read(self.lease.path())
+            .map_err(|error| spill_io_error("open indexed spill run", self.lease.path(), error))?;
+        Ok(Box::new(AdmittedRandomReader {
+            file,
+            _run: Arc::clone(&self.lease),
+            _memory: memory,
+        }))
+    }
+
+    pub(crate) fn metadata_bytes(pool: &SpillPool, operator: &str) -> usize {
+        Self::metadata_bound(pool, operator.len().min(MAX_SPILL_OPERATOR_NAME_BYTES))
+    }
+
+    pub(crate) fn max_metadata_bytes(pool: &SpillPool) -> usize {
+        Self::metadata_bound(pool, MAX_SPILL_OPERATOR_NAME_BYTES)
+    }
+
+    fn metadata_bound(pool: &SpillPool, operator_bytes: usize) -> usize {
+        let name = SPILL_FILE_PREFIX
+            .len()
+            .saturating_add(process_marker().len())
+            .saturating_add(operator_bytes)
+            .saturating_add(22)
+            .saturating_add(SPILL_FILE_SUFFIX.len());
+        let path = pool
+            .directory()
+            .as_os_str()
+            .len()
+            .saturating_add(name)
+            .saturating_add(1);
+        // Include Arc headers and peak path construction, not only the retained
+        // path. Double capacity covers PathBuf's geometric growth while joining.
+        std::mem::size_of::<RunLease>()
+            .saturating_add(std::mem::size_of::<RunMemory>())
+            .saturating_add(4 * std::mem::size_of::<usize>())
+            .saturating_add(operator_bytes.saturating_mul(2).max(8))
+            .saturating_add(name.saturating_mul(2))
+            .saturating_add(path.saturating_mul(if cfg!(windows) { 4 } else { 2 }))
+    }
+
+    pub(crate) fn flushed_bytes(&self) -> u64 {
+        self.lease.flushed_bytes()
+    }
+
     pub(crate) fn merge_record_bytes(&self) -> usize {
         self.memory.record.load(Ordering::Relaxed)
     }
@@ -153,14 +220,17 @@ impl SpillRun {
         self.memory.sort_key.load(Ordering::Relaxed)
     }
 
-    pub(crate) fn create_with_buffer_bytes(
+    pub(crate) fn create_with_admission(
         pool: SpillPool,
         operator: &str,
         buffer_bytes: NonZeroUsize,
+        memory: Option<workspace::SpillWorkspaceMemory>,
+        metadata: Option<QueryMemoryLease>,
     ) -> Result<(Self, SpillWriter)> {
         pool.begin_run(operator)?;
         let safe_operator: String = operator
             .chars()
+            .take(MAX_SPILL_OPERATOR_NAME_BYTES)
             .map(|character| {
                 if character.is_ascii_alphanumeric() || character == '-' {
                     character
@@ -177,14 +247,44 @@ impl SpillRun {
             ));
             match pool.file_descriptors().open_create_new_write(&path) {
                 Ok(file) => {
-                    let lease = Arc::new(RunLease::new(path, pool));
-                    let memory = Arc::new(RunMemory::default());
-                    let key_dict = Arc::new(OnceLock::new());
+                    drop(safe_operator);
+                    let metadata = metadata.map(|mut metadata| {
+                        let retained = std::mem::size_of::<RunLease>()
+                            .saturating_add(std::mem::size_of::<RunMemory>())
+                            .saturating_add(4 * std::mem::size_of::<usize>())
+                            .saturating_add(path.capacity().saturating_mul(if cfg!(windows) {
+                                2
+                            } else {
+                                1
+                            }));
+                        metadata.shrink(metadata.bytes().saturating_sub(retained));
+                        metadata
+                    });
+                    // The file wrapper keeps admission through BufWriter's
+                    // final flush/drop without enlarging every SpillWriter.
+                    let file: Box<dyn Write + Send> = match memory {
+                        Some(memory) => Box::new(AdmittedSpillFile {
+                            file,
+                            _memory: memory,
+                        }),
+                        None => file,
+                    };
+                    let memory = Arc::new(RunMemory {
+                        _metadata: metadata,
+                        ..RunMemory::default()
+                    });
+                    let lease = Arc::new(RunLease::new(path, pool, Arc::clone(&memory)));
+                    // Elastic runs encode keys inline until the dictionary's
+                    // growth and frozen representation have their own admission.
+                    let key_dict = memory
+                        ._metadata
+                        .is_none()
+                        .then(|| Arc::new(OnceLock::new()));
                     return Ok((
                         Self {
                             lease: Arc::clone(&lease),
                             memory: Arc::clone(&memory),
-                            key_dict: Arc::clone(&key_dict),
+                            key_dict: key_dict.clone(),
                         },
                         SpillWriter {
                             writer: BufWriter::with_capacity(buffer_bytes.get(), file),
@@ -234,8 +334,43 @@ impl SpillRun {
         Ok(SpillReader {
             reader: BufReader::with_capacity(buffer_bytes.get(), file),
             _lease: Arc::clone(&self.lease),
-            key_dict: self.key_dict.get().cloned(),
+            key_dict: self.key_dict.as_ref().and_then(|dict| dict.get().cloned()),
         })
+    }
+}
+
+struct AdmittedSpillFile {
+    file: Box<dyn Write + Send>,
+    _memory: workspace::SpillWorkspaceMemory,
+}
+
+struct AdmittedRandomReader {
+    file: Box<dyn hawdb_storage_contracts::spill_io::SpillRandomRead>,
+    _run: Arc<RunLease>,
+    _memory: Option<QueryMemoryLease>,
+}
+
+impl Read for AdmittedRandomReader {
+    fn read(&mut self, bytes: &mut [u8]) -> std::io::Result<usize> {
+        self.file.read(bytes)
+    }
+}
+
+impl std::io::Seek for AdmittedRandomReader {
+    fn seek(&mut self, position: std::io::SeekFrom) -> std::io::Result<u64> {
+        self.file.seek(position)
+    }
+}
+
+impl Write for AdmittedSpillFile {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.file.write(bytes)
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.file.flush()
+    }
+    fn write_vectored(&mut self, bytes: &[std::io::IoSlice<'_>]) -> std::io::Result<usize> {
+        self.file.write_vectored(bytes)
     }
 }
 
@@ -246,10 +381,23 @@ pub struct SpillWriter {
     key_dict_builder: SpillKeyDictBuilder,
     uses_key_dict: bool,
     written_any: bool,
-    run_key_dict: Arc<OnceLock<Arc<[String]>>>,
+    run_key_dict: Option<Arc<OnceLock<Arc<[String]>>>>,
 }
 
 impl SpillWriter {
+    /// Fixed-width private temporary records; callers own framing and indexes.
+    pub(crate) fn write_fixed(&mut self, bytes: &[u8], spill: &SpillBudgetTracker) -> Result<()> {
+        let (reservation, budget_reservation) = spill.reserve_write(bytes.len() as u64)?;
+        self.writer.write_all(bytes)?;
+        reservation.commit(&self.lease);
+        budget_reservation.commit();
+        Ok(())
+    }
+
+    pub(crate) fn admission_metadata_bytes() -> usize {
+        std::mem::size_of::<Self>() + std::mem::size_of::<AdmittedSpillFile>()
+    }
+
     pub(crate) fn note_sort_key_bytes(&self, bytes: usize) {
         self.memory.sort_key.fetch_max(bytes, Ordering::Relaxed);
     }
@@ -264,10 +412,12 @@ impl SpillWriter {
         binding: &Binding,
         spill_budget: &SpillBudgetTracker,
     ) -> Result<u64> {
-        self.key_dict_builder.intern_binding(binding);
-        self.uses_key_dict = true;
+        if self.run_key_dict.is_some() {
+            self.key_dict_builder.intern_binding(binding);
+            self.uses_key_dict = true;
+        }
         self.written_any = true;
-        let dict = Some(&self.key_dict_builder.ids);
+        let dict = self.uses_key_dict.then_some(&self.key_dict_builder.ids);
         let encoded_len = binding_record_encoded_len_with_dict(binding, dict)?;
         self.note_merge_record_bytes(crate::binding::binding_memory_bytes(binding));
         self.memory
@@ -334,7 +484,7 @@ impl SpillWriter {
         let src_dict = record.key_dict.as_deref();
         match (src_dict, self.uses_key_dict, self.written_any) {
             (None, false, _) => self.write_record_payload(record.payload(), spill_budget),
-            (Some(src), false, false) => {
+            (Some(src), false, false) if self.run_key_dict.is_some() => {
                 self.key_dict_builder.adopt(src);
                 self.uses_key_dict = true;
                 self.write_record_payload(record.payload(), spill_budget)
@@ -343,7 +493,9 @@ impl SpillWriter {
                 self.write_record_payload(record.payload(), spill_budget)
             }
             _ => {
-                if let Some(src) = src_dict {
+                if self.uses_key_dict
+                    && let Some(src) = src_dict
+                {
                     self.key_dict_builder.adopt(src);
                 }
                 let dst_dict = self.uses_key_dict.then_some(&self.key_dict_builder.ids);
@@ -382,9 +534,11 @@ impl SpillWriter {
                 HawDBError::Execution(format!("failed to flush spill run: {error}"))
             })
         })?;
-        if self.uses_key_dict {
+        if self.uses_key_dict
+            && let Some(key_dict) = self.run_key_dict
+        {
             let frozen: Arc<[String]> = self.key_dict_builder.strings.into();
-            let _ = self.run_key_dict.set(frozen);
+            let _ = key_dict.set(frozen);
         }
         self.lease.mark_flushed();
         Ok(())
@@ -2264,6 +2418,49 @@ mod tests {
         );
         assert_eq!(cursor.position() as usize, size);
         assert_eq!(read_value(&mut cursor, 0).unwrap(), Value::Int(42));
+    }
+
+    #[test]
+    fn elastic_spill_remaps_interned_keys_without_retaining_a_dictionary() {
+        use hawdb_qos::unstable::{ElasticMemoryPolicy, ElasticMemoryPool};
+
+        let memory = test_memory("elastic-inline");
+        let fixed = SpillBudgetTracker::new("Fixed", &memory);
+        let binding = Binding::scalar("payload", Value::String("value".into()));
+        let (fixed_run, mut writer) = fixed.create_run("fixed").unwrap();
+        writer.write(1, &binding, &fixed).unwrap();
+        writer.finish().unwrap();
+        let record = fixed_run
+            .reader()
+            .unwrap()
+            .read_binding_record(4096, &fixed)
+            .unwrap()
+            .unwrap();
+        assert!(record.key_dict.is_some());
+
+        let capacity = NonZeroU64::new(64 * 1024).unwrap();
+        let pool = ElasticMemoryPool::new(capacity, NonZeroU64::MIN, NonZeroUsize::MIN).unwrap();
+        let policy = ElasticMemoryPolicy::new(NonZeroU64::MIN, NonZeroU64::MIN, capacity).unwrap();
+        let owner = pool.request(policy).unwrap().try_admit().unwrap().unwrap();
+        let task = owner
+            .bind_task_context(hawdb_core::RuntimeTaskContext::default())
+            .unwrap();
+        let ledger = QueryMemoryLedger::for_query(&memory, Some(&task)).unwrap();
+        let elastic = SpillBudgetTracker::with_ledger("Elastic", &memory, &ledger);
+        let (run, mut writer) = elastic.create_run("elastic").unwrap();
+        writer.write_binding_record(&record, &elastic).unwrap();
+        writer.write(2, &binding, &elastic).unwrap();
+        writer.finish().unwrap();
+
+        assert!(run.key_dict.is_none());
+        let mut reader = run.reader().unwrap();
+        assert_eq!(reader.read(4096).unwrap(), Some((1, binding.clone())));
+        assert_eq!(reader.read(4096).unwrap(), Some((2, binding)));
+        assert_eq!(reader.read(4096).unwrap(), None);
+        drop((reader, run, record, fixed_run));
+        assert_eq!(ledger.snapshot().used_bytes, 0);
+        assert_eq!(memory.spill_pool_snapshot().unwrap().active_runs, 0);
+        std::fs::remove_dir(&memory.spill_directory).unwrap();
     }
 
     #[test]

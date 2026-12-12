@@ -562,6 +562,20 @@ fn run_case(
     Vec<Binding>,
     crate::QueryMemoryLedgerSnapshot,
 ) {
+    run_case_with_memory(rows, case, false)
+}
+
+fn run_case_with_memory(
+    rows: &[Binding],
+    case: Case,
+    elastic: bool,
+) -> (
+    Result<BatchControl>,
+    Vec<Binding>,
+    crate::QueryMemoryLedgerSnapshot,
+) {
+    use hawdb_qos::unstable::{ElasticMemoryPolicy, ElasticMemoryPool};
+
     let directory = Directory::new();
     // Two merge heads must fit, including each key's direction and Vec storage.
     let merge_row_bytes = rows
@@ -586,9 +600,21 @@ fn run_case(
         ..ExecutionMemoryConfig::default()
     };
     let catalog = Catalog::default();
-    let ledger = QueryMemoryLedger::new(memory.query_memory_bytes);
+    let owner = elastic.then(|| {
+        let capacity = NonZeroU64::new(case.root_bytes as u64).unwrap();
+        let pool = ElasticMemoryPool::new(capacity, NonZeroU64::MIN, NonZeroUsize::MIN).unwrap();
+        let policy = ElasticMemoryPolicy::new(NonZeroU64::MIN, NonZeroU64::MIN, capacity).unwrap();
+        pool.request(policy).unwrap().try_admit().unwrap().unwrap()
+    });
     let token = hawdb_core::RuntimeCancellationToken::new();
     let task = RuntimeTaskContext::without_deadline(token.clone());
+    let (task, ledger) = if let Some(owner) = &owner {
+        let task = owner.bind_task_context(task).unwrap();
+        let ledger = QueryMemoryLedger::for_query(&memory, Some(&task)).unwrap();
+        (task, ledger)
+    } else {
+        (task, QueryMemoryLedger::new(memory.query_memory_bytes))
+    };
     let context = BlockingExecutionContext {
         catalog: &catalog,
         memory: &memory,
@@ -651,6 +677,143 @@ fn run_case(
 }
 
 #[test]
+fn elastic_resident_sort_and_top_n_charge_slots_until_output_finishes() {
+    use hawdb_qos::unstable::{ElasticMemoryPolicy, ElasticMemoryPool};
+
+    let budget = NonZeroU64::new(64 * 1024).unwrap();
+    let pool = ElasticMemoryPool::new(budget, NonZeroU64::MIN, NonZeroUsize::MIN).unwrap();
+    let policy = ElasticMemoryPolicy::new(NonZeroU64::MIN, NonZeroU64::MIN, budget).unwrap();
+    let catalog = Catalog::default();
+    let memory = ExecutionMemoryConfig {
+        query_memory_bytes: NonZeroUsize::new(budget.get() as usize).unwrap(),
+        blocking_operator_bytes: NonZeroUsize::new(budget.get() as usize).unwrap(),
+        batch_rows: NonZeroUsize::MIN,
+        ..ExecutionMemoryConfig::default()
+    };
+    let items = [SortItem {
+        key: SortKey::Column("key".into()),
+        direction: SortDirection::Asc,
+    }];
+    let row = |key| Binding::values(BTreeMap::from([("key".into(), Value::Int(key))]));
+    let payload = binding_memory_bytes(&row(0)) - std::mem::size_of::<Binding>()
+        + std::mem::size_of::<(Value, SortDirection)>();
+
+    for top_n in [false, true] {
+        let owner = pool.request(policy).unwrap().try_admit().unwrap().unwrap();
+        let task = owner
+            .bind_task_context(RuntimeTaskContext::default())
+            .unwrap();
+        let ledger = QueryMemoryLedger::for_query(&memory, Some(&task)).unwrap();
+        let context = BlockingExecutionContext {
+            catalog: &catalog,
+            memory: &memory,
+            memory_ledger: &ledger,
+            task_context: Some(&task),
+            observer: &NoopExecutionObserver,
+            graph: None,
+        };
+        let slot = if top_n {
+            std::mem::size_of::<TopNBinding>()
+        } else {
+            std::mem::size_of::<SortRunRow>()
+        };
+        let mut next_key = 0;
+        let mut emit = |batch: BindingBatch| {
+            let blocking = ledger
+                .snapshot()
+                .classes
+                .into_iter()
+                .find(|entry| entry.class == QueryMemoryClass::BlockingState)
+                .unwrap();
+            assert_eq!(batch.as_slice(), &[row(next_key)]);
+            assert_eq!(
+                blocking.used_bytes,
+                4 * slot + (2 - next_key as usize) * payload
+            );
+            next_key += 1;
+            Ok(BatchControl::Continue)
+        };
+        if top_n {
+            let mut operator = TopNOperator::new(&items, 0, 4, context);
+            for key in (0..3).rev() {
+                operator.push(row(key)).unwrap();
+            }
+            assert_eq!(operator.heap.capacity(), 4);
+            assert_eq!(operator.tracker.used_bytes, 4 * slot + 3 * payload);
+            assert!(operator.tracker.peak_bytes >= 6 * slot + 2 * payload);
+            operator
+                .finish(ExecutionLimit::unlimited(), &mut emit)
+                .unwrap();
+        } else {
+            let mut operator = SortOperator::new(&items, context);
+            for key in (0..3).rev() {
+                operator.push(row(key)).unwrap();
+            }
+            assert_eq!(operator.rows.capacity(), 4);
+            assert_eq!(operator.tracker.used_bytes, 4 * slot + 3 * payload);
+            assert!(operator.tracker.peak_bytes >= 6 * slot + 2 * payload);
+            operator
+                .finish(ExecutionLimit::unlimited(), &mut emit)
+                .unwrap();
+        }
+        assert_eq!(next_key, 3);
+        assert_eq!(ledger.snapshot().used_bytes, 0);
+    }
+}
+
+#[test]
+fn elastic_uniform_run_uses_the_last_slot_without_spilling() {
+    let rows = &tied_rows(43)[..17];
+    let payload = binding_memory_bytes(&rows[0]) - std::mem::size_of::<Binding>()
+        + std::mem::size_of::<(Value, SortDirection)>();
+    for top_n in [None, Some((0, 24))] {
+        let slot = if top_n.is_some() {
+            std::mem::size_of::<TopNBinding>()
+        } else {
+            std::mem::size_of::<SortRunRow>()
+        };
+        let case = Case {
+            top_n,
+            output_bytes: 2048,
+            blocking_bytes: Some(rows.len() * (slot + payload)),
+            root_bytes: 128 * 1024,
+            ..Case::default()
+        };
+        let (result, output, snapshot) = run_case_with_memory(rows, case, true);
+        result.unwrap();
+        assert_eq!(output, expected_rows(rows, case));
+        assert!(!snapshot.classes.iter().any(|class| {
+            class.class == QueryMemoryClass::SpillStaging && class.peak_bytes > 0
+        }));
+    }
+}
+
+#[test]
+fn elastic_sort_and_top_n_spill_when_slot_growth_exceeds_blocking_budget() {
+    let rows = tied_rows(43);
+    for top_n in [None, Some((2, 12))] {
+        let case = Case {
+            top_n,
+            output_bytes: 2048,
+            blocking_bytes: Some(3 * 1024),
+            root_bytes: 128 * 1024,
+            ..Case::default()
+        };
+        let (result, output, snapshot) = run_case_with_memory(&rows, case, true);
+        let expected_control = if top_n.is_some() {
+            BatchControl::Stop
+        } else {
+            BatchControl::Continue
+        };
+        assert_eq!(result.unwrap(), expected_control);
+        assert_eq!(output, expected_rows(&rows, case));
+        assert!(snapshot.classes.iter().any(|class| {
+            class.class == QueryMemoryClass::SpillStaging && class.peak_bytes > 0
+        }));
+    }
+}
+
+#[test]
 fn in_place_sort_preserves_tie_order_with_and_without_spilling() {
     let rows = tied_rows(43);
     for blocking_bytes in [None, Some(16 * 1024)] {
@@ -699,6 +862,52 @@ fn spilled_sort_and_top_n_preserve_wide_rows() {
         assert!(snapshot.classes.iter().any(|class| {
             class.class == QueryMemoryClass::SpillStaging && class.peak_bytes > 0
         }));
+    }
+}
+
+#[test]
+fn resident_nested_rows_preserve_order_payload_limits_and_cleanup() {
+    let mut rows = tied_rows(47);
+    for (index, row) in rows.iter_mut().enumerate() {
+        row.values.insert(
+            "payload".into(),
+            Value::List(vec![Value::Map(BTreeMap::from([
+                ("text".into(), Value::String("x".repeat(512 + index))),
+                ("bytes".into(), Value::Binary(vec![index as u8; 128])),
+                ("null".into(), Value::Null),
+            ]))]),
+        );
+    }
+    let output_bytes = rows.iter().map(binding_memory_bytes).max().unwrap();
+    for top_n in [None, Some((2, 12))] {
+        for exit in [Exit::Complete, Exit::Stop, Exit::Error, Exit::Cancel] {
+            let case = Case {
+                top_n,
+                exit,
+                output_bytes,
+                blocking_bytes: Some(1 << 20),
+                root_bytes: 2 << 20,
+                ..Case::default()
+            };
+            let (result, output, snapshot) = run_case(&rows, case);
+            match exit {
+                Exit::Complete => assert_eq!(result.unwrap(), BatchControl::Continue),
+                Exit::Stop => assert_eq!(result.unwrap(), BatchControl::Stop),
+                Exit::Error => assert!(result.unwrap_err().to_string().contains("callback error")),
+                Exit::Cancel => assert!(result
+                    .unwrap_err()
+                    .to_string()
+                    .contains("runtime task stopped")),
+            }
+            let mut expected = expected_rows(&rows, case);
+            if !matches!(exit, Exit::Complete) {
+                expected.truncate(1);
+            }
+            assert_eq!(output, expected);
+            assert!(snapshot.classes.iter().all(|class| {
+                class.class != QueryMemoryClass::SpillStaging || class.peak_bytes == 0
+            }));
+        }
     }
 }
 
@@ -1050,6 +1259,7 @@ fn spilled_json_sort_keys_use_query_working_memory_during_merge_and_compaction()
                     assert_eq!(runs.len(), 2);
                 }
                 merge_sort_runs_with_output(
+                    None,
                     &runs,
                     &items,
                     &catalog,
@@ -1467,6 +1677,280 @@ fn top_n_keeps_its_cutoff_under_sustained_pressure() {
             })
             .unwrap();
         assert_eq!(actual, (3..48).map(binding).collect::<Vec<_>>());
+        assert_eq!(ledger.snapshot().used_bytes, 0);
+        assert_eq!(memory.spill_pool_snapshot().unwrap().active_runs, 0);
+    }
+}
+
+#[test]
+fn elastic_encoded_merge_preserves_wide_rows_under_competing_grants() {
+    use hawdb_qos::unstable::{ElasticBenefitPolicy, ElasticMemoryPolicy, ElasticMemoryPool};
+    for (run_count, pool_kib, blocking_kib, benefit_aware) in [
+        (2, 128, 32, false),
+        (7, 256, 128, true),
+        (32, 128, 32, false),
+        (32, 256, 128, false),
+        (32, 128, 32, true),
+        (32, 256, 128, true),
+    ] {
+        let n = |bytes| NonZeroU64::new(bytes).unwrap();
+        let pool = ElasticMemoryPool::new(n(pool_kib * 1024), n(1), NonZeroUsize::new(4).unwrap())
+            .unwrap();
+        if benefit_aware {
+            pool.set_benefit_policy(Some(
+                ElasticBenefitPolicy::new(
+                    std::time::Duration::from_secs(10),
+                    std::time::Duration::from_secs(60),
+                    std::num::NonZeroU8::new(4).unwrap(),
+                )
+                .unwrap(),
+            ));
+        }
+        let policy = ElasticMemoryPolicy::new(n(1024), n(1024), n(128 * 1024)).unwrap();
+        let owner = pool.request(policy).unwrap().try_admit().unwrap().unwrap();
+        let other = pool
+            .request(ElasticMemoryPolicy::new(n(64 * 1024), n(64 * 1024), n(128 * 1024)).unwrap())
+            .unwrap()
+            .try_admit()
+            .unwrap()
+            .unwrap();
+        let task = owner
+            .bind_task_context(RuntimeTaskContext::default())
+            .unwrap();
+        let directory = Directory::new();
+        let memory = ExecutionMemoryConfig {
+            query_memory_bytes: NonZeroUsize::new(128 * 1024).unwrap(),
+            blocking_operator_bytes: NonZeroUsize::new(blocking_kib * 1024).unwrap(),
+            min_spill_free_bytes: NonZeroU64::MIN,
+            spill_directory: directory.0.clone(),
+            ..ExecutionMemoryConfig::default()
+        };
+        let ledger = QueryMemoryLedger::for_query(&memory, Some(&task)).unwrap();
+        let account = ledger.account(
+            QueryMemoryClass::BlockingState,
+            "elastic merge",
+            memory.blocking_operator_bytes,
+        );
+        let spill = SpillBudgetTracker::with_ledger("elastic merge", &memory, &ledger);
+        let items = [SortItem {
+            key: SortKey::Column("key".into()),
+            direction: SortDirection::Asc,
+        }];
+        let binding = |key| {
+            Binding::values(BTreeMap::from([
+                ("key".into(), Value::Int(key)),
+                ("payload".into(), Value::String("x".repeat(4096))),
+            ]))
+        };
+        let mut runs = Vec::new();
+        for key in (0..run_count).rev() {
+            let (run, mut writer) = spill.create_run("elastic").unwrap();
+            if benefit_aware {
+                writer.note_sort_key_bytes(crate::binding::sort_values_memory_bytes(&vec![(
+                    Value::Int(key),
+                    SortDirection::Asc,
+                )]));
+            }
+            writer.write(key as u64, &binding(key), &spill).unwrap();
+            writer.finish().unwrap();
+            runs.push(run);
+        }
+        if benefit_aware {
+            owner.reclaim_to_floor();
+        }
+        // Preserve 16 KiB of actual merge workspace after charging the input
+        // run inventory; live metadata is no longer invisible to this fixture.
+        let competing_lease = (benefit_aware && pool_kib == 128).then(|| {
+            other
+                .reserve(128 * 1024 - owner.snapshot().used_bytes - 16 * 1024)
+                .unwrap()
+        });
+        let merged = if run_count == 2 {
+            let output = encoded::Merge::new(&items, &spill, Some(&task))
+                .compact(
+                    &[&runs[0], &runs[1]],
+                    OperatorMemoryTracker::with_account(
+                        memory.blocking_operator_bytes,
+                        account.clone(),
+                    ),
+                )
+                .unwrap();
+            drop(runs);
+            vec![output]
+        } else {
+            compact_sort_runs(
+                runs,
+                &items,
+                &Catalog::default(),
+                &memory,
+                &spill,
+                &account,
+                Some(&task),
+            )
+            .unwrap()
+        };
+        let passes = owner.memory_events();
+        assert_eq!(passes.interrupted_compaction_passes, 0);
+        if run_count == 2 {
+            // A direct pair merge is not an intermediate compaction level.
+            assert_eq!(passes.completed_compaction_passes, 0);
+        } else if run_count == 7 {
+            assert_eq!(passes.completed_compaction_passes, 1);
+            assert_eq!(merged.len(), 1);
+        } else {
+            // Fan-in is bounded to 2..=8. Even initially opaque runs gain key
+            // bounds after their first merge, so later levels may widen.
+            assert!((2..=4).contains(&passes.completed_compaction_passes));
+        }
+        let retained_metadata = ledger.snapshot().used_bytes;
+        assert!(retained_metadata > 0);
+        assert_eq!(owner.snapshot().used_bytes, retained_metadata as u64);
+        let benefit = owner.benefit_snapshot().unwrap();
+        assert!(!benefit.active);
+        assert_eq!(benefit.weight, 1);
+        if benefit_aware && pool_kib == 128 {
+            assert!(benefit.observations > 0);
+        } else {
+            assert_eq!(benefit.observations, 0);
+        }
+        let mut actual = Vec::new();
+        for run in &merged {
+            let mut reader = run.reader().unwrap();
+            let mut previous = None;
+            while let Some((ordinal, row)) = reader.read(usize::MAX).unwrap() {
+                if let Some(previous) = previous {
+                    assert!(previous < ordinal);
+                }
+                previous = Some(ordinal);
+                assert_eq!(row, binding(ordinal as i64));
+                actual.push(ordinal);
+            }
+        }
+        actual.sort_unstable();
+        assert_eq!(actual, (0..run_count as u64).collect::<Vec<_>>());
+        task.cancellation().cancel();
+        let before = memory.spill_pool_snapshot().unwrap();
+        let error = encoded::Merge::new(&items, &spill, Some(&task))
+            .compact(
+                &[&merged[0], &merged[0]],
+                OperatorMemoryTracker::with_account(
+                    memory.blocking_operator_bytes,
+                    account.clone(),
+                ),
+            )
+            .err()
+            .expect("cancelled merge must fail");
+        assert!(matches!(error, HawDBError::RuntimeTaskStopped(_)));
+        assert_eq!(ledger.snapshot().used_bytes, retained_metadata);
+        assert_eq!(owner.snapshot().used_bytes, retained_metadata as u64);
+        assert_eq!(
+            memory.spill_pool_snapshot().unwrap().active_bytes,
+            before.active_bytes
+        );
+        assert_eq!(
+            memory.spill_pool_snapshot().unwrap().active_runs,
+            before.active_runs
+        );
+        drop((merged, owner, competing_lease, other));
+        assert_eq!(ledger.snapshot().used_bytes, 0);
+        assert_eq!(pool.snapshot().granted_bytes, 0);
+    }
+}
+
+#[test]
+fn elastic_final_replay_holds_descriptors_or_compacts_before_output() {
+    use hawdb_qos::unstable::{ElasticMemoryPolicy, ElasticMemoryPool};
+
+    for descriptors in [3, 8] {
+        let directory = Directory::new();
+        let files = crate::spill::pool::test_descriptors::TestSpillDescriptors::new(
+            &directory.0,
+            descriptors,
+        )
+        .unwrap();
+        let memory = ExecutionMemoryConfig {
+            query_memory_bytes: NonZeroUsize::new(512 * 1024).unwrap(),
+            blocking_operator_bytes: NonZeroUsize::new(64 * 1024).unwrap(),
+            min_spill_free_bytes: NonZeroU64::MIN,
+            spill_directory: directory.0.join("spill"),
+            ..ExecutionMemoryConfig::default()
+        };
+        let budget = NonZeroU64::new(memory.query_memory_bytes.get() as u64).unwrap();
+        let pool = ElasticMemoryPool::new(budget, NonZeroU64::MIN, NonZeroUsize::MIN).unwrap();
+        let policy = ElasticMemoryPolicy::new(NonZeroU64::MIN, NonZeroU64::MIN, budget).unwrap();
+        let owner = pool.request(policy).unwrap().try_admit().unwrap().unwrap();
+        let task = owner
+            .bind_task_context(RuntimeTaskContext::default())
+            .unwrap();
+        let ledger = QueryMemoryLedger::for_query(&memory, Some(&task))
+            .unwrap()
+            .with_file_descriptors(Some(files.io_context()));
+        let account = ledger.account(
+            QueryMemoryClass::BlockingState,
+            "replay",
+            memory.blocking_operator_bytes,
+        );
+        let mut spill = SpillBudgetTracker::with_ledger("replay", &memory, &ledger);
+        let items = [SortItem {
+            key: SortKey::Column("key".into()),
+            direction: SortDirection::Asc,
+        }];
+        let row = |key| Binding::scalar("key", Value::Int(key));
+        let mut runs = Vec::new();
+        for key in (0..8).rev() {
+            runs.push(
+                spill_sort_run(
+                    &mut vec![SortRunRow {
+                        ordinal: key as u64,
+                        sort_values: vec![(Value::Int(key), SortDirection::Asc)],
+                        binding: row(key),
+                    }],
+                    &mut spill,
+                    Some(&task),
+                )
+                .unwrap(),
+            );
+        }
+        let before = spill.used_bytes();
+        let merge = encoded::Merge::new(&items, &spill, Some(&task));
+        let (runs, replay) = merge
+            .prepare_output(runs, memory.blocking_operator_bytes, &account)
+            .unwrap();
+        if descriptors == 8 {
+            assert!(replay.is_some());
+            assert_eq!(runs.len(), 8);
+            assert_eq!(spill.used_bytes(), before);
+            assert_eq!(owner.memory_events().completed_compaction_passes, 0);
+        } else {
+            assert!(runs.len() <= 3);
+            assert!(spill.used_bytes() > before);
+            assert!(owner.memory_events().completed_compaction_passes > 0);
+        }
+        let mut rows = Vec::new();
+        merge
+            .emit(
+                &runs,
+                OperatorMemoryTracker::with_blocking_account(
+                    memory.blocking_operator_bytes,
+                    account,
+                ),
+                AccountedBindingBatch::with_ledger(
+                    "replay",
+                    2,
+                    memory.batch_payload_bytes,
+                    &ledger,
+                ),
+                (1, 5),
+                replay,
+                &mut |batch| {
+                    rows.extend(batch);
+                    Ok(BatchControl::Continue)
+                },
+            )
+            .unwrap();
+        assert_eq!(rows, (1..6).map(row).collect::<Vec<_>>());
+        assert!(files.metrics().high_water <= descriptors);
+        drop(runs);
         assert_eq!(ledger.snapshot().used_bytes, 0);
         assert_eq!(memory.spill_pool_snapshot().unwrap().active_runs, 0);
     }

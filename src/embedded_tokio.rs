@@ -35,6 +35,7 @@ use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 
 #[cfg(test)]
 mod concurrency_tests;
+pub(crate) mod elastic;
 use crate::embedded_concurrent::owner::{ConcurrentRuntime, EmbeddedOwner};
 
 const DEFAULT_STREAM_CHANNEL_CAPACITY: usize = 2;
@@ -92,6 +93,15 @@ impl RuntimeQueryInput {
                 planning.prepare(self.request.as_request().with_task_context(context))?
             }
         };
+        Self::validate_admission(&prepared, admitted, scheduling_fast)?;
+        Ok(prepared)
+    }
+
+    fn validate_admission(
+        prepared: &crate::api::PreparedRuntimeQuery,
+        admitted: &crate::api::RuntimeAdmissionPlan,
+        scheduling_fast: Option<bool>,
+    ) -> Result<(), HawDBError> {
         if prepared.admission() != admitted
             || scheduling_fast.is_some_and(|fast| prepared.scheduling_fast() != fast)
         {
@@ -99,7 +109,7 @@ impl RuntimeQueryInput {
                 "query admission changed during preparation; retry the query".to_string(),
             ));
         }
-        Ok(prepared)
+        Ok(())
     }
 }
 

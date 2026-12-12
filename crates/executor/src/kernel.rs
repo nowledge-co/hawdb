@@ -112,6 +112,22 @@ impl OperatorMemoryTracker {
         self.limit_error(requested, self.used_bytes, self.budget_bytes, message)
     }
 
+    /// Preserve legacy fixed-mode errors for operators that predate typed limits.
+    pub(crate) fn blocking_limit_error(&self, requested: usize, message: String) -> HawDBError {
+        if let Some(lease) = &self.lease
+            && lease.has_elastic_owner()
+        {
+            return lease.operator_budget_error(
+                requested,
+                self.used_bytes,
+                self.budget_bytes,
+                "ExecutionMemoryConfig.blocking_operator_bytes",
+                message,
+            );
+        }
+        HawDBError::Execution(message)
+    }
+
     pub fn would_exceed(&self, bytes: usize) -> bool {
         self.used_bytes
             .checked_add(bytes)
@@ -135,6 +151,7 @@ impl OperatorMemoryTracker {
             return false;
         };
         if self.target_checks_remaining == 0 {
+            task.reclaim_unused_memory();
             self.soft_target_bytes = task.working_memory_target(self.budget_bytes as u64) as usize;
             self.target_checks_remaining = MEMORY_TARGET_SAMPLE_INTERVAL;
         }
@@ -268,12 +285,74 @@ pub struct SpillBudgetTracker {
     used_bytes: Arc<AtomicU64>,
     run_count: Arc<AtomicUsize>,
     staging_account: Option<QueryMemoryAccount>,
+    elastic_io_account: Option<QueryMemoryAccount>,
+    merge_buffers: Option<crate::spill::workspace::MergeBuffers>,
 }
 
 struct SpillPoolAdmission {
     memory: ExecutionMemoryConfig,
     file_descriptors: Option<hawdb_storage_contracts::spill_io::SpillIoContext>,
     admitted: Mutex<Option<SpillPool>>,
+    elastic_io: std::sync::OnceLock<QueryMemoryAccount>,
+    elastic_metadata: std::sync::OnceLock<QueryMemoryAccount>,
+    completion: Option<SpillCompletion>,
+}
+
+struct SpillCompletion {
+    operator: &'static str,
+    observer: Arc<dyn hawdb_core::RuntimeMemoryController>,
+    bytes: Arc<AtomicU64>,
+    runs: Arc<AtomicUsize>,
+}
+
+impl Drop for SpillCompletion {
+    fn drop(&mut self) {
+        // A diagnostic callback must not replace the query error during unwind.
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            self.observer.record_query_operator_spill(
+                self.operator,
+                self.bytes.load(Ordering::Acquire),
+                self.runs.load(Ordering::Acquire) as u64,
+            );
+        }));
+    }
+}
+
+/// Stack-only diagnostic scope; fixed execution has no observer or allocation.
+pub(crate) struct SpillPass<'a> {
+    operator: &'static str,
+    observer: Option<&'a dyn hawdb_core::RuntimeMemoryController>,
+    completed: bool,
+}
+
+impl SpillPass<'_> {
+    pub(crate) fn complete(mut self) {
+        self.completed = true;
+    }
+}
+
+impl Drop for SpillPass<'_> {
+    fn drop(&mut self) {
+        if let Some(observer) = self.observer {
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                observer.record_query_operator_spill_pass(self.operator, self.completed);
+            }));
+        }
+    }
+}
+
+impl SpillBudgetTracker {
+    pub(crate) fn begin_compaction_pass(&self) -> SpillPass<'_> {
+        SpillPass {
+            operator: self.operator,
+            observer: self
+                .pool
+                .completion
+                .as_ref()
+                .map(|value| value.observer.as_ref()),
+            completed: false,
+        }
+    }
 }
 
 impl SpillPoolAdmission {
@@ -294,6 +373,15 @@ impl SpillPoolAdmission {
 }
 
 impl SpillBudgetTracker {
+    pub(crate) fn supports_random_read(&self) -> Result<bool> {
+        if cfg!(all(target_arch = "wasm32", target_os = "unknown")) {
+            return Ok(false);
+        }
+        let pool = self.pool.get()?;
+        let context = pool.file_descriptors();
+        Ok(context.supports_random_read() && context.random_reader_heap_bytes().is_some())
+    }
+
     pub fn used_bytes(&self) -> u64 {
         self.used_bytes.load(Ordering::Acquire)
     }
@@ -335,12 +423,17 @@ impl SpillBudgetTracker {
                 memory: memory.clone(),
                 file_descriptors,
                 admitted: Mutex::new(None),
+                elastic_io: std::sync::OnceLock::new(),
+                elastic_metadata: std::sync::OnceLock::new(),
+                completion: None,
             }),
             max_bytes: memory.max_spill_bytes.get(),
             max_runs: memory.max_spill_runs.get(),
             used_bytes: Arc::new(AtomicU64::new(0)),
             run_count: Arc::new(AtomicUsize::new(0)),
             staging_account: None,
+            elastic_io_account: None,
+            merge_buffers: None,
         }
     }
 
@@ -363,7 +456,7 @@ impl SpillBudgetTracker {
         memory_ledger: &QueryMemoryLedger,
         staging_budget: NonZeroUsize,
     ) -> Self {
-        Self {
+        let mut tracker = Self {
             staging_account: Some(memory_ledger.account(
                 QueryMemoryClass::SpillStaging,
                 format!("{operator} spill staging"),
@@ -374,7 +467,24 @@ impl SpillBudgetTracker {
                 memory,
                 memory_ledger.file_descriptor_context().cloned(),
             )
+        };
+        if let Some(observer) = memory_ledger.spill_observer() {
+            Arc::get_mut(&mut tracker.pool)
+                .expect("new spill admission is private")
+                .completion = Some(SpillCompletion {
+                operator,
+                observer,
+                bytes: tracker.used_bytes.clone(),
+                runs: tracker.run_count.clone(),
+            });
         }
+        tracker
+    }
+
+    pub(crate) fn has_prepaid_staging(&self) -> bool {
+        self.staging_account
+            .as_ref()
+            .is_some_and(QueryMemoryAccount::is_prepaid)
     }
 
     pub(crate) fn staging_budget_bytes(&self) -> usize {
@@ -391,11 +501,59 @@ impl SpillBudgetTracker {
             max_runs: self.max_runs,
             used_bytes: Arc::clone(&self.used_bytes),
             run_count: Arc::clone(&self.run_count),
+            elastic_io_account: self.elastic_io_account.clone(),
+            merge_buffers: None,
             staging_account: self
                 .staging_account
                 .as_ref()
                 .map(|account| account.sub_account(staging_bytes))
                 .transpose()?,
+        })
+    }
+
+    pub(crate) fn merge_buffers(&self) -> Option<&crate::spill::workspace::MergeBuffers> {
+        self.merge_buffers.as_ref()
+    }
+
+    pub(crate) fn with_merge_buffers(
+        mut self,
+        buffers: Option<crate::spill::workspace::MergeBuffers>,
+    ) -> Self {
+        self.merge_buffers = buffers;
+        self
+    }
+
+    pub(crate) fn with_elastic_io_account(mut self, account: Option<QueryMemoryAccount>) -> Self {
+        self.elastic_io_account = account;
+        self
+    }
+
+    /// Parallel children share the parent's I/O allowance; their staging
+    /// subaccounts already own record bytes and must not charge those twice.
+    pub(crate) fn elastic_io_account(&self) -> Option<QueryMemoryAccount> {
+        self.elastic_io_account.clone().or_else(|| {
+            let account = self
+                .staging_account
+                .as_ref()
+                .filter(|account| account.is_elastic())?;
+            Some(
+                self.pool
+                    .elastic_io
+                    .get_or_init(|| {
+                        account.sibling(
+                            QueryMemoryClass::SpillStaging,
+                            format!("{} spill IO", self.operator),
+                            NonZeroUsize::new(
+                                account
+                                    .budget_bytes()
+                                    .get()
+                                    .max(crate::spill::SPILL_IO_BUFFER_BYTES * 2),
+                            )
+                            .unwrap(),
+                        )
+                    })
+                    .clone(),
+            )
         })
     }
 
@@ -447,6 +605,24 @@ impl SpillBudgetTracker {
     }
 
     pub fn create_run(&self, file_operator: &str) -> Result<(SpillRun, SpillWriter)> {
+        if let Some(account) = self.elastic_io_account() {
+            let metadata = self.reserve_run_metadata(file_operator)?;
+            let memory = crate::spill::workspace::SpillWorkspaceMemory::reserve(
+                Some(&account),
+                1,
+                SpillWriter::admission_metadata_bytes(),
+                0,
+                None,
+                4,
+            )?;
+            return self.create_run_admitted(
+                file_operator,
+                memory.buffer,
+                None,
+                Some(memory),
+                metadata,
+            );
+        }
         self.create_run_with_buffer_bytes(
             file_operator,
             NonZeroUsize::new(crate::spill::SPILL_IO_BUFFER_BYTES)
@@ -467,6 +643,50 @@ impl SpillBudgetTracker {
         file_operator: &str,
         buffer_bytes: NonZeroUsize,
         context: Option<&hawdb_storage_contracts::spill_io::SpillIoContext>,
+    ) -> Result<(SpillRun, SpillWriter)> {
+        let metadata = self.reserve_run_metadata(file_operator)?;
+        self.create_run_admitted(file_operator, buffer_bytes, context, None, metadata)
+    }
+
+    fn reserve_run_metadata(&self, operator: &str) -> Result<Option<QueryMemoryLease>> {
+        if let Some(account) = self.pool.elastic_metadata.get() {
+            let pool = self.pool.get().map_err(|error| self.pool_error(error))?;
+            return account
+                .reserve(SpillRun::metadata_bytes(&pool, operator))
+                .map(Some);
+        }
+        let Some(account) = self.elastic_io_account() else {
+            return Ok(None);
+        };
+        let pool = self.pool.get().map_err(|error| self.pool_error(error))?;
+        self.pool
+            .elastic_metadata
+            .get_or_init(|| {
+                account.sibling(
+                    QueryMemoryClass::SpillStaging,
+                    format!("{} spill metadata", self.operator),
+                    account.query_budget_bytes(),
+                )
+            })
+            .reserve(SpillRun::metadata_bytes(&pool, operator))
+            .map(Some)
+    }
+
+    pub(crate) fn merge_metadata_headroom(&self) -> Result<usize> {
+        if self.pool.elastic_metadata.get().is_none() && self.elastic_io_account().is_none() {
+            return Ok(0);
+        }
+        let pool = self.pool.get().map_err(|error| self.pool_error(error))?;
+        Ok(SpillRun::max_metadata_bytes(&pool))
+    }
+
+    fn create_run_admitted(
+        &self,
+        file_operator: &str,
+        buffer_bytes: NonZeroUsize,
+        context: Option<&hawdb_storage_contracts::spill_io::SpillIoContext>,
+        memory: Option<crate::spill::workspace::SpillWorkspaceMemory>,
+        metadata: Option<QueryMemoryLease>,
     ) -> Result<(SpillRun, SpillWriter)> {
         let mut pool = self.pool.get().map_err(|error| self.pool_error(error))?;
         if let Some(context) = context {
@@ -501,7 +721,7 @@ impl SpillBudgetTracker {
                 Err(observed) => current = observed,
             }
         }
-        match SpillRun::create_with_buffer_bytes(pool, file_operator, buffer_bytes) {
+        match SpillRun::create_with_admission(pool, file_operator, buffer_bytes, memory, metadata) {
             Ok(run) => Ok(run),
             Err(error) => {
                 // A run that never opened must not consume its slot.
@@ -676,13 +896,104 @@ mod tests {
     use std::collections::BTreeMap;
 
     #[test]
+    fn spill_pass_reports_success_and_unwind_without_allocating_a_run() {
+        #[derive(Debug, Default)]
+        struct Observer(Mutex<Vec<bool>>);
+        impl hawdb_core::RuntimeMemoryController for Observer {
+            fn reserve(
+                &self,
+                _: u64,
+                _: u64,
+            ) -> std::result::Result<
+                Box<dyn hawdb_core::RuntimeMemoryPermit>,
+                hawdb_core::RuntimeMemoryError,
+            > {
+                Err(hawdb_core::RuntimeMemoryError::Closed)
+            }
+            fn record_query_spill_pass(&self, completed: bool) {
+                self.0.lock().unwrap().push(completed);
+            }
+        }
+        let observer = Observer::default();
+        SpillPass {
+            operator: "test",
+            observer: Some(&observer),
+            completed: false,
+        }
+        .complete();
+        drop(SpillPass {
+            operator: "test",
+            observer: Some(&observer),
+            completed: false,
+        });
+        let failure = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _pass = SpillPass {
+                operator: "test",
+                observer: Some(&observer),
+                completed: false,
+            };
+            panic!("merge failed");
+        }));
+        assert!(failure.is_err());
+        assert_eq!(*observer.0.lock().unwrap(), [true, false, false]);
+    }
+
+    #[test]
+    fn spill_summary_callback_panic_does_not_replace_worker_unwind() {
+        #[derive(Debug)]
+        struct Observer;
+        impl hawdb_core::RuntimeMemoryController for Observer {
+            fn reserve(
+                &self,
+                _: u64,
+                _: u64,
+            ) -> std::result::Result<
+                Box<dyn hawdb_core::RuntimeMemoryPermit>,
+                hawdb_core::RuntimeMemoryError,
+            > {
+                Err(hawdb_core::RuntimeMemoryError::Closed)
+            }
+
+            fn record_query_spill(&self, _: u64, _: u64) {
+                panic!("observer panic");
+            }
+            fn record_query_spill_pass(&self, _: bool) {
+                panic!("pass observer panic");
+            }
+        }
+        let failure = std::panic::catch_unwind(|| {
+            let _completion = SpillCompletion {
+                operator: "test",
+                observer: Arc::new(Observer),
+                bytes: Arc::new(AtomicU64::new(1)),
+                runs: Arc::new(AtomicUsize::new(1)),
+            };
+            let _pass = SpillPass {
+                operator: "test",
+                observer: Some(_completion.observer.as_ref()),
+                completed: false,
+            };
+            panic!("original worker panic");
+        });
+        assert_eq!(
+            failure.unwrap_err().downcast_ref::<&str>(),
+            Some(&"original worker panic")
+        );
+    }
+
+    #[test]
     fn soft_target_sampling_bounds_feedback_cost_without_delaying_hard_limits() {
         #[derive(Debug)]
         struct Target {
             polls: AtomicUsize,
+            reclaims: AtomicUsize,
             bytes: AtomicU64,
         }
         impl hawdb_core::RuntimeMemoryTarget for Target {
+            fn reclaim_unused(&self) -> u64 {
+                self.reclaims.fetch_add(1, Ordering::Relaxed);
+                0
+            }
             fn target_bytes(&self, hard: u64) -> u64 {
                 self.polls.fetch_add(1, Ordering::Relaxed);
                 self.bytes.load(Ordering::Relaxed).min(hard)
@@ -690,6 +1001,7 @@ mod tests {
         }
         let target = Arc::new(Target {
             polls: AtomicUsize::new(0),
+            reclaims: AtomicUsize::new(0),
             bytes: AtomicU64::new(u64::MAX),
         });
         let task = hawdb_core::RuntimeTaskContext::default().with_memory_target(target.clone());
@@ -705,6 +1017,7 @@ mod tests {
         assert_eq!(target.polls.load(Ordering::Relaxed), 1);
         assert!(tracker.should_spill(0, Some(&task)));
         assert_eq!(target.polls.load(Ordering::Relaxed), 2);
+        assert_eq!(target.reclaims.load(Ordering::Relaxed), 2);
         tracker.reset();
         assert!(!tracker.should_spill(0, Some(&task)));
         tracker.try_charge(1024).unwrap();

@@ -49,7 +49,8 @@ pub(crate) fn compact_runs_with_memory(
         ) -> Result<SpillRun>
         + Sync,
 ) -> Result<Vec<SpillRun>> {
-    compact_levels(runs, final_run_count, task_context, |pairs| {
+    let io_account = memory.spill.elastic_io_account();
+    compact_levels(runs, memory.spill, final_run_count, task_context, |pairs| {
         // Existing retained state (e.g. DISTINCT schemas) keeps its parent
         // charge. Bounds exceeding a whole serial allowance retain that
         // allowance, so conservative run maxima never tighten item admission.
@@ -59,6 +60,7 @@ pub(crate) fn compact_runs_with_memory(
         while offset < pairs.len() {
             runtime_checkpoint(task_context)?;
             let mut wave = Vec::new();
+            let mut descriptors = Vec::new();
             for (index, (left, right)) in pairs
                 .iter()
                 .enumerate()
@@ -89,11 +91,28 @@ pub(crate) fn compact_runs_with_memory(
                         .sub_account(NonZeroUsize::new(record_bytes.max(1)).unwrap())?;
                     let spill = memory
                         .spill
-                        .for_merge(NonZeroUsize::new(staging_bytes).unwrap())?;
-                    Ok::<_, HawDBError>((index, blocking, spill))
+                        .for_merge(NonZeroUsize::new(staging_bytes).unwrap())?
+                        .with_elastic_io_account(io_account.clone());
+                    // Complete I/O and phase admission before any worker is
+                    // dispatched. Descriptor custody stays on this thread.
+                    let workspace = super::workspace::MergeWorkspace::new(
+                        &spill,
+                        [left, right].into_iter(),
+                        true,
+                    )?;
+                    let (buffers, descriptors) = workspace.into_parts();
+                    Ok::<_, HawDBError>((
+                        index,
+                        blocking,
+                        spill.with_merge_buffers(buffers),
+                        descriptors,
+                    ))
                 })();
                 match admitted {
-                    Ok(merge) => wave.push(merge),
+                    Ok((index, blocking, spill, guard)) => {
+                        wave.push((index, blocking, spill));
+                        descriptors.push(guard);
+                    }
                     Err(_) => break, // Release this wave before retrying admission.
                 }
             }
@@ -124,6 +143,8 @@ pub(crate) fn compact_runs_with_memory(
             };
             offset += wave.len();
             outputs.extend(results.into_iter().collect::<Result<Vec<_>>>()?);
+            drop(wave);
+            drop(descriptors);
         }
         Ok(outputs)
     })
@@ -131,11 +152,12 @@ pub(crate) fn compact_runs_with_memory(
 
 pub(crate) fn compact_runs_serial(
     runs: Vec<SpillRun>,
+    spill: &crate::kernel::SpillBudgetTracker,
     final_run_count: NonZeroUsize,
     task_context: Option<&RuntimeTaskContext>,
     merge_pair: impl Fn(&SpillRun, &SpillRun) -> Result<SpillRun>,
 ) -> Result<Vec<SpillRun>> {
-    compact_levels(runs, final_run_count, task_context, |pairs| {
+    compact_levels(runs, spill, final_run_count, task_context, |pairs| {
         pairs
             .iter()
             .map(|(left, right)| {
@@ -148,11 +170,13 @@ pub(crate) fn compact_runs_serial(
 
 fn compact_levels(
     mut runs: Vec<SpillRun>,
+    spill: &crate::kernel::SpillBudgetTracker,
     final_run_count: NonZeroUsize,
     task_context: Option<&RuntimeTaskContext>,
     merge: impl Fn(&[(SpillRun, SpillRun)]) -> Result<Vec<SpillRun>>,
 ) -> Result<Vec<SpillRun>> {
     while runs.len() > final_run_count.get() {
+        let pass = spill.begin_compaction_pass();
         runtime_checkpoint(task_context)?;
         let mut pending = runs.into_iter();
         let mut pairs = Vec::with_capacity(pending.len() / 2);
@@ -172,6 +196,7 @@ fn compact_levels(
         let mut compacted = merge(&pairs)?;
         compacted.extend(leftover);
         runs = compacted;
+        pass.complete();
     }
     Ok(runs)
 }

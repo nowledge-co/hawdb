@@ -638,8 +638,10 @@ fn merge_partial_run_pair(
     blocking_account: &QueryMemoryAccount,
     task_context: Option<&RuntimeTaskContext>,
 ) -> Result<spill::SpillRun> {
-    let mut left_reader = left.reader()?;
-    let mut right_reader = right.reader()?;
+    let workspace =
+        spill::workspace::MergeWorkspace::new(spill_budget, [left, right].into_iter(), true)?;
+    let mut left_reader = workspace.reader(left)?;
+    let mut right_reader = workspace.reader(right)?;
     let mut tracker =
         OperatorMemoryTracker::with_blocking_account(memory_budget, blocking_account.clone());
     let mut left_row = read_partial_row(
@@ -656,7 +658,7 @@ fn merge_partial_run_pair(
         spill_budget,
         &mut tracker,
     )?;
-    let (run, mut writer) = spill_budget.create_run("aggregate-partial-merge")?;
+    let (run, mut writer) = workspace.create_run(spill_budget, "aggregate-partial-merge")?;
     while left_row.is_some() || right_row.is_some() {
         runtime_checkpoint(task_context)?;
         let Some(selection) = take_next_partial_row(&mut left_row, &mut right_row)? else {
@@ -702,9 +704,10 @@ fn merge_partial_runs(
     context: AggregateExecutionContext<'_>,
     emit: &mut dyn FnMut(BindingBatch) -> Result<BatchControl>,
 ) -> Result<BatchControl> {
+    let workspace = spill::workspace::MergeWorkspace::new(spill_budget, runs.iter(), false)?;
     let mut readers = runs
         .iter()
-        .map(spill::SpillRun::reader)
+        .map(|run| workspace.reader(run))
         .collect::<Result<Vec<_>>>()?;
     if readers.len() > 2 {
         return Err(HawDBError::Execution(

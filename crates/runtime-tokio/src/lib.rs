@@ -33,7 +33,10 @@ use tokio::sync::mpsc;
 use tokio::sync::oneshot;
 use tokio::task::{JoinError, JoinHandle};
 
+mod elastic_memory;
 mod segment_read;
+
+pub use elastic_memory::admit_elastic_memory;
 
 pub use segment_read::{TokioSegmentReadExecutionError, TokioSegmentReadExecutor};
 
@@ -215,18 +218,26 @@ pub struct QuerySchedulingSnapshot {
 
 struct QueuedWork<T>(Arc<Mutex<Option<T>>>);
 
-struct ScheduledCompletion<T, E> {
+struct ScheduledCompletion<T, E, C: FnOnce(&Result<T, TokioTaskError<E>>)> {
     permit: Option<hawdb_qos::RuntimePermit>,
     sender: Option<oneshot::Sender<Result<T, TokioTaskError<E>>>>,
     result: Option<Result<T, TokioTaskError<E>>>,
+    observer: Option<C>,
 }
 
-impl<T, E> Drop for ScheduledCompletion<T, E> {
+impl<T, E, C: FnOnce(&Result<T, TokioTaskError<E>>)> Drop for ScheduledCompletion<T, E, C> {
     fn drop(&mut self) {
         // The scheduler publishes its feedback before dropping its output.
         // Release admission only after that publication is visible.
         drop(self.permit.take());
         if let (Some(sender), Some(result)) = (self.sender.take(), self.result.take()) {
+            if let Some(observer) = self.observer.take() {
+                // Diagnostics cannot replace the operation's result or strand
+                // its receiver if an observer panics.
+                let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    observer(&result);
+                }));
+            }
             let _ = sender.send(result);
         }
     }
@@ -616,7 +627,7 @@ impl TokioRuntimeAdapter {
     pub async fn execute_scheduled_with_reusable_state<T, E, S, F, R>(
         &self,
         state: S,
-        mut request_for_snapshot: R,
+        request_for_snapshot: R,
         context: RuntimeTaskContext,
         scheduling: (TaskKey, SchedulingPriority),
         scheduler_error: impl Fn(String) -> E + Clone + Send + Sync + 'static,
@@ -629,6 +640,80 @@ impl TokioRuntimeAdapter {
         F: FnOnce(Option<S>, &RuntimeTaskContext) -> Result<T, E> + Send + 'static,
         R: FnMut(RuntimeGovernorSnapshot, Option<&S>) -> RuntimeWorkRequest + Send,
     {
+        self.execute_scheduled_with_context_binding(
+            state,
+            request_for_snapshot,
+            context,
+            scheduling,
+            (
+                scheduler_error,
+                |permit: &hawdb_qos::RuntimePermit, context| Ok(permit.bind_task_context(context)),
+            ),
+            operation,
+        )
+        .await
+    }
+
+    /// Uses the ordinary admission, queue and cancellation lifecycle with a
+    /// separately owned memory controller. Binding must preserve permit CPU/I/O
+    /// limits and reject a foreign governor or duplicate memory reservation.
+    #[doc(hidden)]
+    pub async fn execute_scheduled_with_context_binding<T, E, S, F, R, B>(
+        &self,
+        state: S,
+        request_for_snapshot: R,
+        context: RuntimeTaskContext,
+        scheduling: (TaskKey, SchedulingPriority),
+        binding: (impl Fn(String) -> E + Clone + Send + Sync + 'static, B),
+        operation: F,
+    ) -> Result<T, TokioTaskError<E>>
+    where
+        T: Send + 'static,
+        E: Send + 'static,
+        S: Send + 'static,
+        F: FnOnce(Option<S>, &RuntimeTaskContext) -> Result<T, E> + Send + 'static,
+        R: FnMut(RuntimeGovernorSnapshot, Option<&S>) -> RuntimeWorkRequest + Send,
+        B: FnOnce(&hawdb_qos::RuntimePermit, RuntimeTaskContext) -> Result<RuntimeTaskContext, E>
+            + Send,
+    {
+        self.execute_scheduled_with_context_binding_and_observer(
+            state,
+            request_for_snapshot,
+            context,
+            scheduling,
+            (binding.0, binding.1, |_: &Result<T, TokioTaskError<E>>| {}),
+            operation,
+        )
+        .await
+    }
+
+    /// Observe dispatched completion after scheduler feedback and permit
+    /// release, including post-operation cancellation and worker panic results.
+    /// The bounded, nonblocking observer runs even if the receiver was dropped;
+    /// its panic cannot change the result. Pre-dispatch refusals or queue removal
+    /// drop the observer without calling it. Ordinary callers use a zero-sized
+    /// no-op observer and need no boxed callback allocation.
+    #[doc(hidden)]
+    pub async fn execute_scheduled_with_context_binding_and_observer<T, E, S, F, R, B, C>(
+        &self,
+        state: S,
+        mut request_for_snapshot: R,
+        context: RuntimeTaskContext,
+        scheduling: (TaskKey, SchedulingPriority),
+        binding: (impl Fn(String) -> E + Clone + Send + Sync + 'static, B, C),
+        operation: F,
+    ) -> Result<T, TokioTaskError<E>>
+    where
+        T: Send + 'static,
+        E: Send + 'static,
+        S: Send + 'static,
+        F: FnOnce(Option<S>, &RuntimeTaskContext) -> Result<T, E> + Send + 'static,
+        R: FnMut(RuntimeGovernorSnapshot, Option<&S>) -> RuntimeWorkRequest + Send,
+        B: FnOnce(&hawdb_qos::RuntimePermit, RuntimeTaskContext) -> Result<RuntimeTaskContext, E>
+            + Send,
+        C: FnOnce(&Result<T, TokioTaskError<E>>) + Send + 'static,
+    {
+        let (scheduler_error, bind_context, observer) = binding;
         let (key, priority) = scheduling;
         let scheduler = self.query_scheduler().map_err(|error| {
             TokioTaskError::Operation(scheduler_error(format!("query scheduler failed: {error}")))
@@ -647,8 +732,15 @@ impl TokioRuntimeAdapter {
             )
             .await?;
         let observe_cancellation = permit.request().kind != RuntimeWorkKind::Mutation;
-        let task_context = permit.bind_task_context(context.clone());
-        let work = Arc::new(Mutex::new(Some((state, permit, task_context, operation))));
+        let task_context =
+            bind_context(&permit, context.clone()).map_err(TokioTaskError::Operation)?;
+        let work = Arc::new(Mutex::new(Some((
+            state,
+            permit,
+            task_context,
+            operation,
+            observer,
+        ))));
         let _queued_guard = QueuedWork(Arc::clone(&work));
         let queued = Arc::clone(&work);
         let scheduler_lifetime = Arc::clone(scheduler);
@@ -657,7 +749,7 @@ impl TokioRuntimeAdapter {
         scheduler
             .spawn_detached(key, priority, move || {
                 let _scheduler_lifetime = scheduler_lifetime;
-                let (state, permit, task_context, operation) = queued
+                let (state, permit, task_context, operation, observer) = queued
                     .lock()
                     .unwrap_or_else(|error| error.into_inner())
                     .take()?;
@@ -678,6 +770,7 @@ impl TokioRuntimeAdapter {
                     permit: Some(permit),
                     sender: Some(sender),
                     result: Some(result),
+                    observer: Some(observer),
                 })
             })
             .map_err(|error| {
@@ -1046,6 +1139,145 @@ mod tests {
             runtime_resources(cpu),
             IoConcurrencyBudget::new(4, 1),
         )
+    }
+
+    #[test]
+    fn scheduled_completion_observer_sees_post_operation_cancellation_after_permit_release() {
+        let governor = governor(1);
+        governor.pin_resources();
+        let adapter = TokioRuntimeAdapter::owned(
+            governor.clone(),
+            TokioRuntimeConfig::from_governor(&governor),
+        )
+        .unwrap();
+        let called = Arc::new(AtomicUsize::new(0));
+        let observed = called.clone();
+        let observed_governor = governor.clone();
+        let result = adapter
+            .block_on(adapter.execute_scheduled_with_context_binding_and_observer(
+                (),
+                |_, _| RuntimeWorkRequest::foreground_query(1, 0),
+                RuntimeTaskContext::default(),
+                (TaskKey::new(1), SchedulingPriority::Normal),
+                (
+                    |error| error,
+                    |permit: &hawdb_qos::RuntimePermit, context| {
+                        Ok(permit.bind_task_context(context))
+                    },
+                    move |result: &Result<u8, TokioTaskError<String>>| {
+                        assert!(matches!(
+                            result,
+                            Err(TokioTaskError::Stopped(
+                                RuntimeCancellationReason::Cancelled
+                            ))
+                        ));
+                        assert_eq!(observed_governor.snapshot().active_cpu_slots, 0);
+                        observed.fetch_add(1, Ordering::SeqCst);
+                    },
+                ),
+                |_, context| {
+                    context.cancellation().cancel();
+                    Ok(7)
+                },
+            ))
+            .unwrap();
+        assert!(matches!(
+            result,
+            Err(TokioTaskError::Stopped(
+                RuntimeCancellationReason::Cancelled
+            ))
+        ));
+        assert_eq!(called.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn scheduled_completion_observer_panic_preserves_result_delivery() {
+        let governor = governor(1);
+        let permit = governor
+            .try_admit(RuntimeWorkRequest::foreground_query(1, 0))
+            .unwrap();
+        let (sender, mut receiver) = oneshot::channel();
+        let called = Arc::new(AtomicUsize::new(0));
+        let observed = called.clone();
+        let observed_governor = governor.clone();
+        drop(ScheduledCompletion {
+            permit: Some(permit),
+            sender: Some(sender),
+            result: Some(Ok::<u8, TokioTaskError<String>>(7)),
+            observer: Some(move |result: &Result<u8, TokioTaskError<String>>| {
+                assert!(matches!(result, Ok(7)));
+                assert_eq!(observed_governor.snapshot().active_cpu_slots, 0);
+                observed.fetch_add(1, Ordering::SeqCst);
+                panic!("diagnostic observer panic");
+            }),
+        });
+        assert_eq!(receiver.try_recv().unwrap().unwrap(), 7);
+        assert_eq!(called.load(Ordering::SeqCst), 1);
+        assert_eq!(governor.snapshot().active_cpu_slots, 0);
+    }
+
+    #[test]
+    fn scheduled_completion_observer_outlives_abandoned_running_caller() {
+        let governor = governor(1);
+        governor.pin_resources();
+        let adapter = TokioRuntimeAdapter::owned(
+            governor.clone(),
+            TokioRuntimeConfig::from_governor(&governor),
+        )
+        .unwrap();
+        adapter
+            .block_on(async {
+                let (started_tx, started_rx) = oneshot::channel();
+                let (release_tx, release_rx) = std::sync::mpsc::channel();
+                let (completed_tx, completed_rx) = std::sync::mpsc::channel();
+                let worker_adapter = adapter.clone();
+                let observed_governor = governor.clone();
+                let caller = tokio::spawn(async move {
+                    worker_adapter
+                        .execute_scheduled_with_context_binding_and_observer(
+                            (),
+                            |_, _| RuntimeWorkRequest::foreground_query(1, 0),
+                            RuntimeTaskContext::default(),
+                            (TaskKey::new(2), SchedulingPriority::Normal),
+                            (
+                                |error| error,
+                                |permit: &hawdb_qos::RuntimePermit, context| {
+                                    Ok(permit.bind_task_context(context))
+                                },
+                                move |result: &Result<u8, TokioTaskError<String>>| {
+                                    assert!(matches!(result, Ok(7)));
+                                    completed_tx
+                                        .send(observed_governor.snapshot().active_cpu_slots)
+                                        .unwrap();
+                                },
+                            ),
+                            move |_, _| {
+                                started_tx.send(()).unwrap();
+                                release_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+                                Ok(7)
+                            },
+                        )
+                        .await
+                });
+                tokio::time::timeout(Duration::from_secs(5), started_rx)
+                    .await
+                    .unwrap()
+                    .unwrap();
+                caller.abort();
+                assert!(caller.await.unwrap_err().is_cancelled());
+                assert_eq!(governor.snapshot().active_cpu_slots, 1);
+                assert!(matches!(
+                    completed_rx.try_recv(),
+                    Err(std::sync::mpsc::TryRecvError::Empty)
+                ));
+                release_tx.send(()).unwrap();
+                assert_eq!(
+                    completed_rx.recv_timeout(Duration::from_secs(5)).unwrap(),
+                    0
+                );
+            })
+            .unwrap();
+        assert_eq!(governor.snapshot().active_cpu_slots, 0);
     }
 
     #[test]

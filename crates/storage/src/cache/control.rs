@@ -1,0 +1,321 @@
+// Copyright 2026 Nowledge
+// SPDX-License-Identifier: Apache-2.0
+
+//! Admission for retained index capacity, independently of resident payloads.
+
+use super::*;
+use hawdb_qos::unstable::ElasticMemoryLease;
+
+#[derive(Debug, Default)]
+pub(super) struct ShardControl {
+    map: Option<ElasticMemoryLease>,
+    clock: Option<ElasticMemoryLease>,
+}
+
+pub(super) struct PreparedControl {
+    map: Option<ElasticMemoryLease>,
+    clock: Option<ElasticMemoryLease>,
+}
+
+fn map_bytes(shard: &SegmentCacheShard) -> Option<usize> {
+    let entries = shard.entries.len().checked_add(1)?;
+    // Allow the next power-of-two bucket array, load-factor slack, control
+    // bytes and alignment. The old array keeps its own lease during rehash.
+    let buckets = entries.checked_next_power_of_two()?.checked_mul(2)?.max(4);
+    let pair = std::mem::size_of::<(SegmentCacheIdentity, SegmentCacheEntry)>();
+    let bytes = buckets
+        .checked_mul(pair.checked_add(1)?)?
+        .checked_add(64)?
+        .checked_add(std::mem::size_of::<ShardControl>())?;
+    Some(
+        bytes.max(
+            shard
+                .control
+                .as_ref()
+                .and_then(|control| control.map.as_ref())
+                .map_or(0, |lease| lease.bytes() as usize),
+        ),
+    )
+}
+
+fn clock_bytes(shard: &SegmentCacheShard) -> Option<usize> {
+    shard
+        .clock
+        .len()
+        .checked_add(1)?
+        .checked_next_power_of_two()?
+        .max(8)
+        .checked_mul(std::mem::size_of::<SegmentCacheIdentity>())
+}
+
+impl SegmentCache {
+    pub(super) fn prepare_retirement(
+        &self,
+        requested_bytes: usize,
+    ) -> Result<(Option<ElasticMemoryLease>, Vec<Arc<SegmentPayload>>), ()> {
+        if self.elastic.get().is_none() || requested_bytes as u64 > self.capacity_bytes {
+            return Ok((None, Vec::new()));
+        }
+        let count = {
+            let admission = self.lock_admission();
+            if admission
+                .resident_bytes
+                .saturating_add(requested_bytes as u64)
+                <= admission.capacity_bytes
+            {
+                return Ok((None, Vec::new()));
+            }
+            self.lock_shards()
+                .iter()
+                .map(|shard| shard.entries.len())
+                .sum::<usize>()
+        };
+        let bytes = count
+            .checked_mul(std::mem::size_of::<Arc<SegmentPayload>>())
+            .ok_or(())?;
+        let memory = self.reserve_control(bytes)?;
+        let mut retired = Vec::new();
+        retired.try_reserve_exact(count).map_err(|_| ())?;
+        Ok((memory, retired))
+    }
+
+    pub(super) fn prepare_control(
+        &self,
+        identity: &SegmentCacheIdentity,
+    ) -> Result<Option<PreparedControl>, ()> {
+        if self.elastic.get().is_none() {
+            return Ok(None);
+        }
+        let (map, clock) = {
+            let shard = read_unpoisoned(&self.shards[self.shard_index(identity)].inner);
+            let map = if shard.entries.len() >= shard.entries.capacity() {
+                Some(map_bytes(&shard).ok_or(())?)
+            } else {
+                None
+            };
+            let clock = if shard.clock.len() >= shard.clock.capacity() {
+                Some(clock_bytes(&shard).ok_or(())?)
+            } else {
+                None
+            };
+            (map, clock)
+        };
+        // Reclaimer callbacks may lock this cache; all reservations happen
+        // after releasing the shard observation lock.
+        Ok(Some(PreparedControl {
+            map: map
+                .map(|bytes| self.reserve_control(bytes))
+                .transpose()?
+                .flatten(),
+            clock: clock
+                .map(|bytes| self.reserve_control(bytes))
+                .transpose()?
+                .flatten(),
+        }))
+    }
+}
+
+impl PreparedControl {
+    pub(super) fn apply(&mut self, shard: &mut SegmentCacheShard) -> Result<(), ()> {
+        if shard.entries.len() >= shard.entries.capacity() {
+            let required = map_bytes(shard).ok_or(())?;
+            if self
+                .map
+                .as_ref()
+                .is_none_or(|lease| lease.bytes() < required as u64)
+            {
+                // A racing insertion consumed the observed capacity. Refuse
+                // before allocating; callers can retry with a fresh snapshot.
+                return Err(());
+            }
+            shard.entries.try_reserve(1).map_err(|_| ())?;
+            let control = shard
+                .control
+                .get_or_insert_with(|| Box::new(ShardControl::default()));
+            std::mem::swap(&mut control.map, &mut self.map);
+        }
+        if shard.clock.len() >= shard.clock.capacity() {
+            let required = clock_bytes(shard).ok_or(())?;
+            if self
+                .clock
+                .as_ref()
+                .is_none_or(|lease| lease.bytes() < required as u64)
+            {
+                return Err(());
+            }
+            let capacity = required / std::mem::size_of::<SegmentCacheIdentity>();
+            shard
+                .clock
+                .try_reserve_exact(capacity - shard.clock.len())
+                .map_err(|_| ())?;
+            std::mem::swap(
+                &mut shard.control.as_mut().ok_or(())?.clock,
+                &mut self.clock,
+            );
+        }
+        // Superseded leases remain in this preflight until the caller releases
+        // cache locks. Allocations have already been destroyed by reserve.
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use hawdb_qos::unstable::ElasticMemoryPool;
+    use std::num::{NonZeroU64, NonZeroUsize};
+
+    #[test]
+    fn ordinary_eviction_preowns_retirement_storage_and_rejects_stale_capacity() {
+        let n = |bytes| NonZeroU64::new(bytes).unwrap();
+        let pool = ElasticMemoryPool::new(n(1 << 20), n(1), NonZeroUsize::new(2).unwrap()).unwrap();
+        let cache = SegmentCache::new_elastic(&pool, n(1), n(64), n(1)).unwrap();
+        let key = |id, bytes: &[u8]| SegmentCacheKey {
+            store_id: StoreId(1),
+            manifest_generation: ManifestGeneration(1),
+            segment_id: id,
+            content_digest: content_digest(bytes),
+            representation: RepresentationKind::RawBytes,
+        };
+        drop(cache.insert(key(1, &[1; 32]), vec![1; 32]).unwrap());
+        drop(cache.insert(key(2, &[2; 32]), vec![2; 32]).unwrap());
+        let before = cache.snapshot();
+        {
+            let mut admission = cache.lock_admission();
+            let mut unprepared = Vec::new();
+            assert!(!cache.evict_for(&mut admission, 32, &mut unprepared));
+            assert_eq!(unprepared.capacity(), 0);
+        }
+        assert_eq!(cache.snapshot(), before);
+        let (memory, retired) = cache.prepare_retirement(32).unwrap();
+        assert!(
+            memory.as_ref().unwrap().bytes()
+                >= (2 * std::mem::size_of::<Arc<SegmentPayload>>()) as u64
+        );
+        assert!(retired.capacity() >= 2);
+        drop((retired, memory));
+        let replacement = cache.insert(key(3, &[3; 32]), vec![3; 32]).unwrap();
+        assert_eq!(replacement.as_ref(), &[3; 32]);
+        assert_eq!(cache.snapshot().resident_bytes, 64);
+        assert_eq!(cache.snapshot().eviction_count, 1);
+        drop((replacement, cache));
+        assert_eq!(pool.snapshot().granted_bytes, 0);
+    }
+
+    #[test]
+    fn empty_payloads_cannot_bypass_domain_admission_and_retained_capacity_is_charged() {
+        let pool = ElasticMemoryPool::new(
+            NonZeroU64::new(32 * 1024).unwrap(),
+            NonZeroU64::MIN,
+            NonZeroUsize::new(2).unwrap(),
+        )
+        .unwrap();
+        let cache =
+            SegmentCache::new_elastic(&pool, NonZeroU64::MIN, NonZeroU64::MIN, NonZeroU64::MIN)
+                .unwrap();
+        let mut pins = Vec::new();
+        let mut refused = false;
+        for id in 0..10_000 {
+            let key = SegmentCacheKey {
+                store_id: StoreId(1),
+                manifest_generation: ManifestGeneration(1),
+                segment_id: id,
+                content_digest: content_digest(&[]),
+                representation: RepresentationKind::RawBytes,
+            };
+            match cache.insert(key, Vec::new()) {
+                Ok(pin) => pins.push(pin),
+                Err(error) => {
+                    assert!(matches!(
+                        error.error(),
+                        SegmentCacheError::PinnedCapacity { .. }
+                    ));
+                    refused = true;
+                    break;
+                }
+            }
+        }
+        assert!(refused);
+        assert!(!pins.is_empty());
+        assert_eq!(cache.snapshot().resident_bytes, 0);
+        assert_eq!(cache.snapshot().entry_count, pins.len());
+        assert!(pool.snapshot().granted_bytes <= pool.snapshot().limit_bytes);
+        drop(cache);
+        assert_eq!(
+            pool.snapshot().granted_bytes,
+            (pins.len() * super::super::bytes::payload_control_bytes()) as u64
+        );
+        drop(pins);
+        assert_eq!(pool.snapshot().granted_bytes, 0);
+    }
+
+    #[test]
+    fn stale_preflight_refuses_growth_without_unaccounted_allocation() {
+        let mut shard = SegmentCacheShard::new(IdentityBuildHasher { seed: 1 });
+        let mut prepared = PreparedControl {
+            map: None,
+            clock: None,
+        };
+        assert!(prepared.apply(&mut shard).is_err());
+        assert_eq!(shard.entries.capacity(), 0);
+        assert_eq!(shard.clock.capacity(), 0);
+        assert!(shard.control.is_none());
+    }
+
+    #[test]
+    fn capacity_growth_keeps_old_and_new_arrays_admitted_until_replacement() {
+        let pool = ElasticMemoryPool::new(
+            NonZeroU64::new(1 << 20).unwrap(),
+            NonZeroU64::MIN,
+            NonZeroUsize::new(2).unwrap(),
+        )
+        .unwrap();
+        let cache = SegmentCache::new_elastic(
+            &pool,
+            NonZeroU64::MIN,
+            NonZeroU64::new(1024).unwrap(),
+            NonZeroU64::MIN,
+        )
+        .unwrap();
+        let mut count = 0;
+        for id in 0..100_000 {
+            let identity = SegmentCacheIdentity {
+                store_id: StoreId(1),
+                manifest_generation: ManifestGeneration(1),
+                segment_id: id,
+                representation: RepresentationKind::RawBytes,
+            };
+            if cache.shard_index(&identity) != 0 {
+                continue;
+            }
+            let key = SegmentCacheKey {
+                store_id: identity.store_id,
+                manifest_generation: identity.manifest_generation,
+                segment_id: id,
+                representation: identity.representation,
+                content_digest: content_digest(&[]),
+            };
+            drop(cache.insert(key, Vec::new()).unwrap());
+            count += 1;
+            let shard = read_unpoisoned(&cache.shards[0].inner);
+            let control = shard.control.as_ref().unwrap();
+            assert!(
+                control.map.as_ref().unwrap().bytes()
+                    >= (shard.entries.capacity()
+                        * std::mem::size_of::<(SegmentCacheIdentity, SegmentCacheEntry)>())
+                        as u64
+            );
+            assert!(
+                control.clock.as_ref().unwrap().bytes()
+                    >= (shard.clock.capacity() * std::mem::size_of::<SegmentCacheIdentity>())
+                        as u64
+            );
+            if count == 128 {
+                break;
+            }
+        }
+        assert_eq!(count, 128);
+        drop(cache);
+        assert_eq!(pool.snapshot().granted_bytes, 0);
+    }
+}
