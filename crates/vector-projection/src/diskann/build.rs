@@ -469,6 +469,10 @@ impl DiskAnnIndex {
                         let mut candidates = Vec::with_capacity(config.max_degree + sources.len());
                         candidates.extend_from_slice(&index.nodes[*other as usize].neighbors);
                         candidates.extend_from_slice(sources);
+                        if candidates.len() < config.max_degree {
+                            candidates.sort_unstable();
+                            return Ok(candidates);
+                        }
                         index.prune(*other, &candidates, alpha, task)
                     },
                 )?;
@@ -546,6 +550,13 @@ impl DiskAnnIndex {
                         continue;
                     }
                     candidates.push(ordinal);
+                    if candidates.len() < config.max_degree {
+                        // Room left: a reverse link is just appended (the
+                        // standard Vamana rule); only a full list is pruned.
+                        candidates.sort_unstable();
+                        self.nodes[other as usize].neighbors = candidates;
+                        continue;
+                    }
                     self.nodes[other as usize].neighbors =
                         self.prune(other, &candidates, alpha, task)?;
                 }
@@ -652,6 +663,15 @@ impl DiskAnnIndex {
         // Provider ordinals are unique and traversal visits each at most once;
         // reciprocal lists also preserve uniqueness.
         scored.sort_unstable_by(Neighbor::compare);
+        // Robust prune scans the candidates nearest-first and each kept one
+        // occludes later ones, so the far tail of a large visited set rarely
+        // survives; checking it costs one distance per selected neighbour per
+        // candidate. Only the nearest `build_beam` candidates (never fewer than
+        // `max_degree`) are considered. On 100K real-text 1,024-d vectors this
+        // builds 2.7x faster; a pool of `max_degree` is 4.7x faster but loses
+        // filtered-search recall (role filter 0.99 -> 0.86), so the pool follows
+        // the build beam (see the PR for the sweep).
+        scored.truncate(self.config.build_beam.max(self.config.max_degree).max(1));
         let mut selected = Vec::with_capacity(self.config.max_degree);
         for candidate in scored {
             checkpoint(task)?;

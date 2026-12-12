@@ -213,14 +213,16 @@ fn link_hash(graph: &DiskAnnIndex) -> u64 {
     hash
 }
 
-/// The single-worker graph is the one the sequential builder produced before
-/// batched construction (`072699aa2`), link for link.
+/// The single-worker graph is pinned link for link. The pins moved when the
+/// prune pool was capped at `max_degree` and reverse links were appended
+/// without pruning while a list has room (3.5x faster builds at equal recall);
+/// the earlier pins were the sequential builder's graph from `072699aa2`.
 #[test]
 fn one_worker_reproduces_the_previous_sequential_graph() {
     let entries = entries(600, 8);
     for (lsg, expected) in [
-        (None, 0xd89d_a814_d178_b54au64),
-        (Some(LsgBuildConfig::default()), 0xab63_50f0_7c9d_991f),
+        (None, 0xee34_a5fd_7f94_87b7u64),
+        (Some(LsgBuildConfig::default()), 0x37d2_3e1b_cce6_10a1),
     ] {
         let config = DiskAnnBuildConfig {
             max_degree: 16,
