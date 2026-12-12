@@ -1,0 +1,503 @@
+// Copyright 2026 Nowledge
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//! Open-time integrity verification and previous-generation fallback for an
+//! out-of-core search projection (phase A, no on-disk format change).
+//!
+//! The selector stores `{byte_length, sha256}` for every artifact of its
+//! closure. [`recover_out_of_core_projection`] re-verifies them before a host
+//! opens the projection, and when the active generation is damaged it
+//! reinstates the previous complete selector (`PREVIOUS_SELECTOR_FILE`, kept at
+//! publication by hard link, so no extra fsync) and quarantines the files only
+//! the damaged generation owned. The host then catches the projection up from
+//! the graph change log exactly as for any lagging projection, or rebuilds
+//! when that is impossible. The projection is derived data; this module never
+//! touches the graph.
+use super::*;
+use std::collections::BTreeSet;
+
+/// Selector of the generation that preceded the active one *in content*
+/// (a metadata-only epoch advance does not replace it).
+pub const PREVIOUS_SELECTOR_FILE: &str = PREVIOUS_MANIFEST_FILE;
+/// Marker written at a clean shutdown and removed at the next start.
+pub const CLEAN_SHUTDOWN_MARKER_FILE: &str = "search_projection.clean_shutdown.hawdb";
+/// Default closure size up to which payload files are fully hashed at open.
+pub const DEFAULT_VERIFY_BUDGET_BYTES: u64 = 256 * 1024 * 1024;
+
+/// Options for [`recover_out_of_core_projection`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ProjectionRecoveryOptions {
+    /// Payload artifacts (segment, metadata, vector, lexical and RaBitQ files)
+    /// are fully hashed when their total size is at most this many bytes.
+    /// Above it they are only length-checked here; their per-block and
+    /// per-row checksums still run on every read, before any byte is used.
+    /// Small control files (descriptor, layout, lexical manifest, mutation
+    /// runs) are always fully hashed.
+    pub verify_budget_bytes: u64,
+    /// Hash every artifact regardless of the budget (after an unclean
+    /// shutdown, or on operator request).
+    pub force_full_verify: bool,
+}
+
+impl Default for ProjectionRecoveryOptions {
+    fn default() -> Self {
+        Self {
+            verify_budget_bytes: DEFAULT_VERIFY_BUDGET_BYTES,
+            force_full_verify: false,
+        }
+    }
+}
+
+/// What was verified for one selector's closure.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProjectionVerification {
+    /// Every artifact was length-checked and hashed.
+    Full { bytes: u64 },
+    /// Payload artifacts exceeded the budget: they are length-checked only and
+    /// verified block by block on read.
+    Lazy {
+        hashed_bytes: u64,
+        deferred_bytes: u64,
+    },
+}
+
+/// The first defect found in a generation's closure.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProjectionDefect {
+    /// Artifact file (or the selector) that failed.
+    pub file: String,
+    /// Short reason: `missing`, `length`, `sha256`, `selector`.
+    pub reason: String,
+}
+
+impl std::fmt::Display for ProjectionDefect {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(formatter, "{}: {}", self.file, self.reason)
+    }
+}
+
+/// Outcome of [`recover_out_of_core_projection`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ProjectionRecovery {
+    /// No selector exists: nothing to verify.
+    NoProjection,
+    /// The active generation is intact.
+    Healthy {
+        generation: u64,
+        verification: ProjectionVerification,
+    },
+    /// The active generation was damaged; the previous complete generation is
+    /// selected again and must be caught up from the graph change log.
+    FellBackToPrevious {
+        failed: ProjectionDefect,
+        failed_generation: Option<u64>,
+        restored_generation: u64,
+        quarantined_files: usize,
+        /// The projection records externally owned kinds, whose documents the
+        /// graph change log cannot replay: the rows-required fence was raised
+        /// and the host must re-push them.
+        rows_required_raised: bool,
+    },
+    /// Neither generation is usable. Nothing was changed. The host rebuilds
+    /// the projection from the graph.
+    Unrecoverable {
+        active: ProjectionDefect,
+        previous: Option<ProjectionDefect>,
+    },
+}
+
+struct ClosureFile {
+    name: String,
+    object: ArtifactObject,
+    /// Control files are hashed whatever the budget.
+    control: bool,
+}
+
+fn closure_files(manifest: &SearchOutOfCoreManifestBody) -> Vec<ClosureFile> {
+    let mut files = Vec::new();
+    for segment in &manifest.segments {
+        let objects = &segment.objects;
+        let mut push = |name: String, object: ArtifactObject, control: bool| {
+            files.push(ClosureFile {
+                name,
+                object,
+                control,
+            })
+        };
+        push(segment.descriptor_file.clone(), objects.descriptor, true);
+        push(segment.layout_file.clone(), objects.layout, true);
+        push(
+            segment.lexical_manifest_file.clone(),
+            objects.lexical_manifest,
+            true,
+        );
+        push(segment.payload_file.clone(), objects.payload, false);
+        push(
+            segment.metadata_payload_file.clone(),
+            objects.metadata,
+            false,
+        );
+        push(segment.vector_payload_file.clone(), objects.vector, false);
+        push(
+            crate::lexical_projection::artifact_file(objects.lexical_generation),
+            objects.lexical_payload,
+            false,
+        );
+        if let (Some(name), Some(object)) = (&segment.rabitq_artifact_file, objects.rabitq) {
+            push(name.clone(), object, false);
+        }
+    }
+    for run in &manifest.mutation_runs {
+        files.push(ClosureFile {
+            name: run.file.clone(),
+            object: run.object,
+            control: true,
+        });
+    }
+    files
+}
+
+fn defect(file: &str, reason: &str) -> ProjectionDefect {
+    ProjectionDefect {
+        file: file.to_string(),
+        reason: reason.to_string(),
+    }
+}
+
+/// Reads and decodes a selector. `Ok(Err(defect))` is a damaged selector;
+/// `Err` is a refusal that is not damage (newer format) or an I/O failure on
+/// an existing file that is not evidence of damage.
+type DecodedSelector =
+    std::result::Result<(Vec<u8>, SearchOutOfCoreManifestBody), ProjectionDefect>;
+
+fn read_selector(root: &Path, name: &str) -> Result<Option<DecodedSelector>> {
+    use std::io::Read;
+    let path = root.join(name);
+    let mut file = match std::fs::File::open(&path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error.into()),
+    };
+    let mut bytes = Vec::new();
+    if Read::take(&mut file, MAX_OUT_OF_CORE_MANIFEST_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .is_err()
+        || bytes.len() as u64 > MAX_OUT_OF_CORE_MANIFEST_BYTES
+    {
+        return Ok(Some(Err(defect(name, "selector"))));
+    }
+    match SearchOutOfCoreManifestBody::decode(&bytes) {
+        Ok(manifest) => Ok(Some(Ok((bytes, manifest)))),
+        Err(error @ HawDBError::UnsupportedStorageFormat(_)) => Err(error),
+        Err(_) => Ok(Some(Err(defect(name, "selector")))),
+    }
+}
+
+fn verify_closure(
+    root: &Path,
+    manifest: &SearchOutOfCoreManifestBody,
+    options: &ProjectionRecoveryOptions,
+) -> Result<std::result::Result<ProjectionVerification, ProjectionDefect>> {
+    let files = closure_files(manifest);
+    // Cheap pass first: existence and exact length of every artifact.
+    for file in &files {
+        match std::fs::metadata(root.join(&file.name)) {
+            Ok(metadata) if metadata.len() == file.object.byte_length => {}
+            Ok(_) => return Ok(Err(defect(&file.name, "length"))),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(Err(defect(&file.name, "missing")))
+            }
+            Err(error) => return Err(error.into()),
+        }
+    }
+    let payload_bytes: u64 = files
+        .iter()
+        .filter(|file| !file.control)
+        .map(|file| file.object.byte_length)
+        .sum();
+    let hash_payloads = options.force_full_verify || payload_bytes <= options.verify_budget_bytes;
+    let mut hashed = 0u64;
+    for file in files.iter().filter(|file| file.control || hash_payloads) {
+        match file_matches_object(&root.join(&file.name), file.object) {
+            Ok(true) => hashed = hashed.saturating_add(file.object.byte_length),
+            Ok(false) => return Ok(Err(defect(&file.name, "sha256"))),
+            Err(_) => return Ok(Err(defect(&file.name, "unreadable"))),
+        }
+    }
+    Ok(Ok(if hash_payloads {
+        ProjectionVerification::Full { bytes: hashed }
+    } else {
+        ProjectionVerification::Lazy {
+            hashed_bytes: hashed,
+            deferred_bytes: payload_bytes,
+        }
+    }))
+}
+
+pub(super) fn closure_names(manifest: &SearchOutOfCoreManifestBody) -> BTreeSet<String> {
+    closure_files(manifest)
+        .into_iter()
+        .map(|file| file.name)
+        .collect()
+}
+
+/// Checks one selector: `Ok(None)` when the file is absent.
+type CheckedSelector = std::result::Result<
+    (Vec<u8>, SearchOutOfCoreManifestBody, ProjectionVerification),
+    (ProjectionDefect, Option<SearchOutOfCoreManifestBody>),
+>;
+
+fn check_selector(
+    root: &Path,
+    name: &str,
+    options: &ProjectionRecoveryOptions,
+) -> Result<Option<CheckedSelector>> {
+    Ok(match read_selector(root, name)? {
+        None => None,
+        Some(Err(defect)) => Some(Err((defect, None))),
+        Some(Ok((bytes, manifest))) => Some(match verify_closure(root, &manifest, options)? {
+            Ok(verification) => Ok((bytes, manifest, verification)),
+            Err(defect) => Err((defect, Some(manifest))),
+        }),
+    })
+}
+
+fn unix_millis() -> u128 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |elapsed| elapsed.as_millis())
+}
+
+/// Renames artifact files that no longer belong to any selected closure and
+/// are newer than the restored generation. Their generation numbers would
+/// otherwise collide with the next publication's file names. They keep the
+/// ordinary `.corrupt.<id>` quarantine name that generation cleanup deletes
+/// once a verified closure is active.
+fn quarantine_unselected_newer_artifacts(
+    root: &Path,
+    restored: &SearchOutOfCoreManifestBody,
+    failed: Option<&SearchOutOfCoreManifestBody>,
+) -> Result<usize> {
+    let keep = closure_names(restored);
+    let newest = restored
+        .segments
+        .iter()
+        .flat_map(|segment| [segment.generation, segment.objects.lexical_generation])
+        .chain(restored.mutation_runs.iter().map(|run| run.generation))
+        .max()
+        .unwrap_or(restored.generation);
+    let mut candidates: BTreeSet<String> = failed.map(closure_names).unwrap_or_default();
+    for entry in std::fs::read_dir(root)? {
+        let entry = entry?;
+        let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
+            continue;
+        };
+        if let Some(key) = artifact_key::ArtifactKey::from_file_name(&name)
+            && key.generation() > newest
+        {
+            candidates.insert(name);
+        }
+    }
+    let stamp = unix_millis();
+    let mut moved = 0usize;
+    for name in candidates {
+        if keep.contains(&name) {
+            continue;
+        }
+        let from = root.join(&name);
+        if !from.exists() {
+            continue;
+        }
+        let to = root.join(format!("{name}.corrupt.{stamp}"));
+        if std::fs::rename(&from, &to).is_ok() {
+            moved += 1;
+        }
+    }
+    Ok(moved)
+}
+
+/// Verifies the active generation of the projection at `root` and falls back
+/// to the previous complete generation when it is damaged.
+///
+/// Must run while no handle has the projection open. It takes the root's
+/// publication lease, so a concurrent publisher excludes it. A damaged
+/// generation is never repaired in place: only a verified previous selector is
+/// reinstated (durable replace of the selector; evidence kept as
+/// `<selector>.corrupt.<id>`).
+///
+/// A refusal that is not damage (a selector from a newer HawDB) is returned as
+/// the typed error and nothing is changed.
+pub fn recover_out_of_core_projection(
+    root: impl AsRef<Path>,
+    options: ProjectionRecoveryOptions,
+) -> Result<ProjectionRecovery> {
+    let root = root.as_ref();
+    if !root.is_dir() {
+        return Ok(ProjectionRecovery::NoProjection);
+    }
+    let _lease = SearchProjectionPublishLease::acquire(root)?;
+    let (active_defect, active_manifest) =
+        match check_selector(root, OUT_OF_CORE_MANIFEST_FILE, &options)? {
+            // A vanished selector with a previous one beside it is damage (the
+            // selector is never absent once published); with nothing beside it
+            // there is no projection.
+            None if root.join(PREVIOUS_MANIFEST_FILE).exists() => {
+                (defect(OUT_OF_CORE_MANIFEST_FILE, "missing"), None)
+            }
+            None => return Ok(ProjectionRecovery::NoProjection),
+            Some(Ok((_, manifest, verification))) => {
+                return Ok(ProjectionRecovery::Healthy {
+                    generation: manifest.generation,
+                    verification,
+                })
+            }
+            Some(Err(failure)) => failure,
+        };
+    match check_selector(root, PREVIOUS_MANIFEST_FILE, &options)? {
+        Some(Ok((bytes, previous, _))) => {
+            // Keep the damaged selector as evidence, then reinstate the
+            // previous one durably.
+            let selector = root.join(OUT_OF_CORE_MANIFEST_FILE);
+            if selector.exists() {
+                let evidence = root.join(format!(
+                    "{OUT_OF_CORE_MANIFEST_FILE}.corrupt.{}",
+                    unix_millis()
+                ));
+                if std::fs::hard_link(&selector, &evidence).is_err() {
+                    let _ = std::fs::copy(&selector, &evidence);
+                }
+            }
+            let temporary = root.join(format!(
+                "{OUT_OF_CORE_MANIFEST_FILE}.restore.{}.tmp",
+                std::process::id()
+            ));
+            {
+                let mut file = std::fs::File::create(&temporary)?;
+                file.write_all(&bytes)?;
+                file.sync_all()?;
+            }
+            durable_replace_file(&temporary, &selector)?;
+            let quarantined =
+                quarantine_unselected_newer_artifacts(root, &previous, active_manifest.as_ref())?;
+            let owned_kinds = crate::projection_ownership::read_recorded_kinds(root)
+                .ok()
+                .flatten()
+                .is_some_and(|kinds| !kinds.is_empty());
+            let rows_required_raised =
+                owned_kinds && crate::projection_ownership::raise_rows_required(root).is_ok();
+            Ok(ProjectionRecovery::FellBackToPrevious {
+                failed: active_defect,
+                failed_generation: active_manifest.map(|manifest| manifest.generation),
+                restored_generation: previous.generation,
+                quarantined_files: quarantined,
+                rows_required_raised,
+            })
+        }
+        Some(Err((previous_defect, _))) => Ok(ProjectionRecovery::Unrecoverable {
+            active: active_defect,
+            previous: Some(previous_defect),
+        }),
+        None => Ok(ProjectionRecovery::Unrecoverable {
+            active: active_defect,
+            previous: None,
+        }),
+    }
+}
+
+/// Preserves the selector that is about to be replaced as the previous one,
+/// but only when the replacement changes the closure (a metadata-only epoch
+/// advance reuses the closure, so the previous selector would protect
+/// nothing). A hard link, so no data is written or synced: the caller's own
+/// durable selector replace and directory sync also persist this entry.
+/// Best effort: a failure here never fails a publication.
+pub(super) fn retain_previous_selector(root: &Path, next_selector: &[u8]) {
+    let selector = root.join(OUT_OF_CORE_MANIFEST_FILE);
+    let Ok(current_bytes) = read_bounded_file(&selector, MAX_OUT_OF_CORE_MANIFEST_BYTES) else {
+        return;
+    };
+    let (Ok(current), Ok(next)) = (
+        SearchOutOfCoreManifestBody::decode(&current_bytes),
+        SearchOutOfCoreManifestBody::decode(next_selector),
+    ) else {
+        return;
+    };
+    if current.segments == next.segments && current.mutation_runs == next.mutation_runs {
+        return;
+    }
+    let temporary = root.join(format!(
+        "{PREVIOUS_MANIFEST_FILE}.link.{}.tmp",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_file(&temporary);
+    let linked = std::fs::hard_link(&selector, &temporary).is_ok()
+        || std::fs::write(&temporary, &current_bytes).is_ok();
+    if linked && std::fs::rename(&temporary, root.join(PREVIOUS_MANIFEST_FILE)).is_err() {
+        let _ = std::fs::remove_file(&temporary);
+    }
+}
+
+/// Generations a retention-aware cleanup must keep for the previous selector,
+/// or `None` when there is no readable previous selector.
+pub(super) fn previous_closure_generations(root: &Path) -> Option<PublishedArtifactGenerations> {
+    let bytes = read_bounded_file(
+        &root.join(PREVIOUS_MANIFEST_FILE),
+        MAX_OUT_OF_CORE_MANIFEST_BYTES,
+    )
+    .ok()?;
+    let manifest = SearchOutOfCoreManifestBody::decode(&bytes).ok()?;
+    Some(artifact_generations_from_manifest(&manifest))
+}
+
+/// Unions the previous selector's closure into `generations`.
+pub(crate) fn merge_previous_closure(root: &Path, generations: &mut PublishedArtifactGenerations) {
+    if let Some(previous) = previous_closure_generations(root) {
+        generations
+            .lexical_generations
+            .extend(previous.lexical_generations);
+        generations
+            .out_of_core_generations
+            .extend(previous.out_of_core_generations);
+        generations
+            .mutation_run_generations
+            .extend(previous.mutation_run_generations);
+        generations
+            .rabitq_generations
+            .extend(previous.rabitq_generations);
+    }
+}
+
+/// Records a clean shutdown. Absent marker means unclean: the next start
+/// verifies everything. Its absence never prevents opening.
+pub fn mark_clean_shutdown(root: impl AsRef<Path>) -> std::io::Result<()> {
+    let root = root.as_ref();
+    if !root.is_dir() {
+        return Ok(());
+    }
+    let marker = root.join(CLEAN_SHUTDOWN_MARKER_FILE);
+    let temporary = root.join(format!(
+        "{CLEAN_SHUTDOWN_MARKER_FILE}.{}.tmp",
+        std::process::id()
+    ));
+    {
+        let mut file = std::fs::File::create(&temporary)?;
+        file.write_all(b"clean\n")?;
+        file.sync_all()?;
+    }
+    std::fs::rename(&temporary, marker)
+}
+
+/// Reads and removes the clean-shutdown marker. `true` only when it existed.
+pub fn take_clean_shutdown_marker(root: impl AsRef<Path>) -> bool {
+    std::fs::remove_file(root.as_ref().join(CLEAN_SHUTDOWN_MARKER_FILE)).is_ok()
+}

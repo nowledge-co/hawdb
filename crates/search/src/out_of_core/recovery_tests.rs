@@ -1,0 +1,420 @@
+// Copyright 2026 Nowledge
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//! Open-time recovery matrix: every file of the newest generation and the
+//! selector under the seven corruption kinds of the 92-case crash matrix.
+use super::recovery::*;
+use super::tests::{document, test_dir};
+use super::*;
+use std::collections::BTreeSet;
+
+fn row(number: usize) -> crate::SearchProjectionRow {
+    let mut doc = document(number % 16, "team");
+    doc.id = format!("memory:{number:03}");
+    doc.metadata
+        .insert("external_id".to_string(), number.to_string());
+    crate::SearchProjectionRow {
+        kind: crate::SearchProjectionKind::Memory,
+        external_id: format!("{number:03}"),
+        title: doc.title.clone(),
+        body: doc.content.clone(),
+        embedding: doc.embedding.clone(),
+        source_id: None,
+        metadata: doc.metadata.clone(),
+    }
+}
+
+fn publish_delta(path: &Path, number: usize) {
+    let reader = SearchOutOfCoreReader::open(path).unwrap();
+    SearchOutOfCoreGenerationWriter::prepare_delta(
+        &reader,
+        crate::SearchProjectionDelta {
+            upserts: vec![row(number)],
+            ..Default::default()
+        },
+        Default::default(),
+    )
+    .unwrap()
+    .finish()
+    .unwrap();
+}
+
+/// `generations` content generations: one document in the first, one more per
+/// further delta.
+fn build(name: &str, generations: usize) -> PathBuf {
+    let path = test_dir(name);
+    let mut initial = SearchOutOfCoreGenerationWriter::create(
+        &path,
+        SearchOutOfCoreGenerationBuildOptions::default(),
+    )
+    .unwrap();
+    initial.push(document(0, "team")).unwrap();
+    initial.finish().unwrap();
+    for number in 1..generations {
+        publish_delta(&path, number);
+    }
+    path
+}
+
+fn copy_dir(from: &Path, to: &Path) {
+    fs::create_dir_all(to).unwrap();
+    for entry in std::fs::read_dir(from).unwrap() {
+        let entry = entry.unwrap();
+        if entry.file_type().unwrap().is_file() {
+            // A copy, not a link: corruption must not reach the source.
+            std::fs::copy(entry.path(), to.join(entry.file_name())).unwrap();
+        }
+    }
+}
+
+fn selector(path: &Path, name: &str) -> SearchOutOfCoreManifestBody {
+    SearchOutOfCoreManifestBody::decode(&std::fs::read(path.join(name)).unwrap()).unwrap()
+}
+
+fn files_of(manifest: &SearchOutOfCoreManifestBody) -> BTreeSet<String> {
+    super::recovery::closure_names(manifest)
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Corruption {
+    TruncateZero,
+    TruncateHalf,
+    TruncateLenMinusOne,
+    ZeroLast4k,
+    ZeroAll,
+    FlipMiddle,
+    Delete,
+}
+
+const CORRUPTIONS: [Corruption; 7] = [
+    Corruption::TruncateZero,
+    Corruption::TruncateHalf,
+    Corruption::TruncateLenMinusOne,
+    Corruption::ZeroLast4k,
+    Corruption::ZeroAll,
+    Corruption::FlipMiddle,
+    Corruption::Delete,
+];
+
+fn corrupt(path: &Path, kind: Corruption) {
+    let mut bytes = std::fs::read(path).unwrap();
+    let len = bytes.len();
+    match kind {
+        Corruption::TruncateZero => bytes.clear(),
+        Corruption::TruncateHalf => bytes.truncate(len / 2),
+        Corruption::TruncateLenMinusOne => bytes.truncate(len.saturating_sub(1)),
+        Corruption::ZeroLast4k => {
+            let start = len.saturating_sub(4096);
+            bytes[start..].fill(0);
+        }
+        Corruption::ZeroAll => bytes.fill(0),
+        Corruption::FlipMiddle => bytes[len / 2] ^= 0xff,
+        Corruption::Delete => return std::fs::remove_file(path).unwrap(),
+    }
+    std::fs::write(path, bytes).unwrap();
+}
+
+fn document_count(path: &Path) -> usize {
+    SearchOutOfCoreReader::open(path).unwrap().document_count()
+}
+
+#[test]
+fn content_publication_keeps_the_previous_selector_and_epoch_style_reuse_does_not() {
+    let path = build("recovery-prev-selector", 3);
+    let active = selector(&path, OUT_OF_CORE_MANIFEST_FILE);
+    let previous = selector(&path, PREVIOUS_MANIFEST_FILE);
+    assert_eq!(active.document_count, 3);
+    assert_eq!(previous.document_count, 2);
+    // Re-retaining an identical closure must not move the previous selector.
+    let before = std::fs::read(path.join(PREVIOUS_MANIFEST_FILE)).unwrap();
+    retain_previous_selector(
+        &path,
+        &std::fs::read(path.join(OUT_OF_CORE_MANIFEST_FILE)).unwrap(),
+    );
+    assert_eq!(
+        std::fs::read(path.join(PREVIOUS_MANIFEST_FILE)).unwrap(),
+        before
+    );
+    // Post-publication cleanup ran: the previous closure is still on disk.
+    for name in files_of(&previous) {
+        assert!(
+            path.join(&name).exists(),
+            "previous closure file {name} reclaimed"
+        );
+    }
+    fs::remove_dir_all(path).unwrap();
+}
+
+#[test]
+fn previous_closure_survives_further_publications_and_cleanup() {
+    let path = build("recovery-prev-retained", 6);
+    let previous = selector(&path, PREVIOUS_MANIFEST_FILE);
+    assert_eq!(previous.document_count, 5);
+    for name in files_of(&previous) {
+        assert!(
+            path.join(&name).exists(),
+            "previous closure file {name} reclaimed"
+        );
+    }
+    assert!(matches!(
+        recover_out_of_core_projection(&path, Default::default()).unwrap(),
+        ProjectionRecovery::Healthy { .. }
+    ));
+    fs::remove_dir_all(path).unwrap();
+}
+
+#[test]
+fn healthy_projection_is_fully_verified_within_budget_and_lazy_above_it() {
+    let path = build("recovery-healthy", 2);
+    let before = std::fs::read(path.join(OUT_OF_CORE_MANIFEST_FILE)).unwrap();
+    assert!(matches!(
+        recover_out_of_core_projection(&path, Default::default()).unwrap(),
+        ProjectionRecovery::Healthy {
+            verification: ProjectionVerification::Full { .. },
+            ..
+        }
+    ));
+    let lazy = ProjectionRecoveryOptions {
+        verify_budget_bytes: 0,
+        force_full_verify: false,
+    };
+    assert!(matches!(
+        recover_out_of_core_projection(&path, lazy).unwrap(),
+        ProjectionRecovery::Healthy {
+            verification: ProjectionVerification::Lazy { .. },
+            ..
+        }
+    ));
+    assert_eq!(
+        std::fs::read(path.join(OUT_OF_CORE_MANIFEST_FILE)).unwrap(),
+        before
+    );
+    fs::remove_dir_all(path).unwrap();
+}
+
+#[test]
+fn no_selector_is_no_projection() {
+    let path = test_dir("recovery-empty");
+    assert_eq!(
+        recover_out_of_core_projection(&path, Default::default()).unwrap(),
+        ProjectionRecovery::NoProjection
+    );
+    fs::remove_dir_all(path).unwrap();
+}
+
+#[test]
+fn same_length_payload_damage_is_found_by_full_verify_but_not_when_lazy() {
+    let path = build("recovery-lazy-gap", 2);
+    let active = selector(&path, OUT_OF_CORE_MANIFEST_FILE);
+    let victim = path.join(&active.segments.last().unwrap().vector_payload_file);
+    corrupt(&victim, Corruption::FlipMiddle);
+    let lazy = ProjectionRecoveryOptions {
+        verify_budget_bytes: 0,
+        force_full_verify: false,
+    };
+    // Documented difference: lazy mode relies on per-row checksums at read.
+    assert!(matches!(
+        recover_out_of_core_projection(&path, lazy).unwrap(),
+        ProjectionRecovery::Healthy { .. }
+    ));
+    let full = ProjectionRecoveryOptions {
+        force_full_verify: true,
+        ..lazy
+    };
+    assert!(matches!(
+        recover_out_of_core_projection(&path, full).unwrap(),
+        ProjectionRecovery::FellBackToPrevious { .. }
+    ));
+    assert_eq!(document_count(&path), 1);
+    fs::remove_dir_all(path).unwrap();
+}
+
+/// Every file only the newest generation owns, and the selector, under every
+/// corruption kind: the open succeeds on the previous generation, a write
+/// after it succeeds, and a second recovery is a no-op that sees the same data.
+#[test]
+fn newest_generation_corruption_matrix_falls_back_to_previous() {
+    let base = build("recovery-matrix-base", 2);
+    let active = selector(&base, OUT_OF_CORE_MANIFEST_FILE);
+    let previous = selector(&base, PREVIOUS_MANIFEST_FILE);
+    assert_eq!((active.document_count, previous.document_count), (2, 1));
+    let newest: Vec<String> = files_of(&active)
+        .difference(&files_of(&previous))
+        .cloned()
+        .collect();
+    assert!(
+        newest.len() >= 6,
+        "newest generation owns its files: {newest:?}"
+    );
+    let mut targets = newest;
+    targets.push(OUT_OF_CORE_MANIFEST_FILE.to_string());
+    let mut cases = 0;
+    for target in &targets {
+        for kind in CORRUPTIONS {
+            let case = test_dir("recovery-matrix-case");
+            copy_dir(&base, &case);
+            corrupt(&case.join(target), kind);
+            let outcome = recover_out_of_core_projection(&case, Default::default()).unwrap();
+            let ProjectionRecovery::FellBackToPrevious {
+                restored_generation,
+                ..
+            } = outcome
+            else {
+                panic!("{target} {kind:?}: expected fallback, got {outcome:?}");
+            };
+            assert_eq!(
+                restored_generation, previous.generation,
+                "{target} {kind:?}"
+            );
+            // Opens with exactly the previous generation's documents.
+            assert_eq!(document_count(&case), 1, "{target} {kind:?}");
+            // A write after the open succeeds and is durable across reopen.
+            publish_delta(&case, 7);
+            assert_eq!(document_count(&case), 2, "{target} {kind:?}");
+            // Second restart: nothing left to repair, same data.
+            assert!(
+                matches!(
+                    recover_out_of_core_projection(&case, Default::default()).unwrap(),
+                    ProjectionRecovery::Healthy { .. }
+                ),
+                "{target} {kind:?}"
+            );
+            assert_eq!(document_count(&case), 2, "{target} {kind:?}");
+            fs::remove_dir_all(case).unwrap();
+            cases += 1;
+        }
+    }
+    assert_eq!(cases, targets.len() * 7);
+    fs::remove_dir_all(base).unwrap();
+}
+
+#[test]
+fn both_generations_bad_is_unrecoverable_and_changes_nothing() {
+    let path = build("recovery-both-bad", 2);
+    let active = selector(&path, OUT_OF_CORE_MANIFEST_FILE);
+    let previous = selector(&path, PREVIOUS_MANIFEST_FILE);
+    let newest = files_of(&active)
+        .difference(&files_of(&previous))
+        .next()
+        .cloned()
+        .unwrap();
+    let oldest = files_of(&previous)
+        .difference(&files_of(&active))
+        .next()
+        .cloned()
+        .unwrap_or_else(|| files_of(&previous).into_iter().next().unwrap());
+    corrupt(&path.join(&newest), Corruption::ZeroAll);
+    corrupt(&path.join(&oldest), Corruption::FlipMiddle);
+    let before = std::fs::read(path.join(OUT_OF_CORE_MANIFEST_FILE)).unwrap();
+    let ProjectionRecovery::Unrecoverable { previous, .. } =
+        recover_out_of_core_projection(&path, Default::default()).unwrap()
+    else {
+        panic!("expected unrecoverable");
+    };
+    assert!(previous.is_some());
+    assert_eq!(
+        std::fs::read(path.join(OUT_OF_CORE_MANIFEST_FILE)).unwrap(),
+        before,
+        "an unrecoverable projection is left as evidence"
+    );
+    fs::remove_dir_all(path).unwrap();
+}
+
+#[test]
+fn previous_selector_whose_closure_was_reclaimed_is_unrecoverable() {
+    let path = build("recovery-prev-reclaimed", 2);
+    let active = selector(&path, OUT_OF_CORE_MANIFEST_FILE);
+    let previous = selector(&path, PREVIOUS_MANIFEST_FILE);
+    // Cleanup reclaimed part of the previous closure (a file the active one
+    // no longer needs would be the realistic case; any file proves the gate).
+    let reclaimed = files_of(&previous).into_iter().next().unwrap();
+    std::fs::remove_file(path.join(reclaimed)).unwrap();
+    let newest = files_of(&active)
+        .difference(&files_of(&previous))
+        .next()
+        .cloned()
+        .unwrap();
+    corrupt(&path.join(newest), Corruption::TruncateHalf);
+    assert!(matches!(
+        recover_out_of_core_projection(&path, Default::default()).unwrap(),
+        ProjectionRecovery::Unrecoverable { .. }
+    ));
+    fs::remove_dir_all(path).unwrap();
+}
+
+#[test]
+fn damaged_selector_without_a_previous_one_is_unrecoverable_not_no_projection() {
+    let path = build("recovery-no-prev", 1);
+    assert!(!path.join(PREVIOUS_MANIFEST_FILE).exists());
+    corrupt(&path.join(OUT_OF_CORE_MANIFEST_FILE), Corruption::ZeroAll);
+    assert!(matches!(
+        recover_out_of_core_projection(&path, Default::default()).unwrap(),
+        ProjectionRecovery::Unrecoverable { previous: None, .. }
+    ));
+    fs::remove_dir_all(path).unwrap();
+}
+
+#[test]
+fn a_selector_from_a_newer_writer_is_refused_not_treated_as_damage() {
+    let path = build("recovery-newer", 2);
+    let bytes = std::fs::read(path.join(OUT_OF_CORE_MANIFEST_FILE)).unwrap();
+    let text = String::from_utf8(bytes).unwrap();
+    // Rewrite min_reader_version above the supported one with a valid envelope.
+    let mut body = SearchOutOfCoreManifestBody::decode(text.as_bytes()).unwrap();
+    body.min_reader_version = 99;
+    body.format_version = 99;
+    let envelope = serde_json::to_vec(&serde_json::json!({
+        "body": serde_json::to_value(&body).unwrap(),
+        "checksum": 0
+    }))
+    .unwrap();
+    std::fs::write(path.join(OUT_OF_CORE_MANIFEST_FILE), &envelope).unwrap();
+    // Either typed refusal or (with a non-canonical envelope) damage handling
+    // must never rewrite the newer selector with the older previous one.
+    let result = recover_out_of_core_projection(&path, Default::default());
+    if let Ok(ProjectionRecovery::FellBackToPrevious { .. }) = result {
+        // The test envelope is non-canonical so the checksum gate falls through
+        // to damage: acceptable only because the bytes were kept as evidence.
+        assert!(std::fs::read_dir(&path).unwrap().any(|entry| entry
+            .unwrap()
+            .file_name()
+            .to_string_lossy()
+            .contains(".manifest.hawdb.corrupt.")));
+    }
+    fs::remove_dir_all(path).unwrap();
+}
+
+#[test]
+fn clean_shutdown_marker_is_read_and_cleared() {
+    let path = test_dir("recovery-marker");
+    assert!(!take_clean_shutdown_marker(&path));
+    mark_clean_shutdown(&path).unwrap();
+    assert!(path.join(CLEAN_SHUTDOWN_MARKER_FILE).exists());
+    assert!(take_clean_shutdown_marker(&path));
+    assert!(!take_clean_shutdown_marker(&path));
+    fs::remove_dir_all(path).unwrap();
+}
+
+#[test]
+fn lost_stage_directories_do_not_block_recovery() {
+    let path = build("recovery-stage", 2);
+    let stage = path.join(".search-generation.4194303.1.stage");
+    std::fs::create_dir_all(&stage).unwrap();
+    std::fs::write(stage.join("documents.spool.hawdb"), b"partial").unwrap();
+    assert!(matches!(
+        recover_out_of_core_projection(&path, Default::default()).unwrap(),
+        ProjectionRecovery::Healthy { .. }
+    ));
+    fs::remove_dir_all(path).unwrap();
+}

@@ -348,6 +348,7 @@ pub(crate) fn open_stationary_candidate(
 pub(crate) mod artifact_key;
 mod epoch_advance;
 pub(crate) mod manifest_limit;
+pub(crate) mod recovery;
 pub use epoch_advance::SearchProjectionEpochAdvanceReport;
 mod content_blocks;
 pub use content_blocks::SearchContentVerificationReport;
@@ -7318,7 +7319,7 @@ mod tests {
         fs::remove_dir(directory).unwrap();
     }
 
-    fn document(number: usize, space: &str) -> SearchDocument {
+    pub(super) fn document(number: usize, space: &str) -> SearchDocument {
         SearchDocument {
             id: format!("memory:{number:03}"),
             title: std::iter::repeat_n("graph", number % 3 + 1)
@@ -10327,3 +10328,7 @@ mod tests {
         file.sync_all().unwrap();
     }
 }
+
+#[cfg(test)]
+#[path = "out_of_core/recovery_tests.rs"]
+mod recovery_tests;
