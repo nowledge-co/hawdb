@@ -31,7 +31,10 @@ use std::path::{Path, PathBuf};
 /// next checkpoint.
 pub const SEARCH_STALE_SPILL_SWEEP_FAILED_CODE: &str = "search_stale_spill_sweep_failed";
 
+/// Engine output: read it, never construct it (`#[non_exhaustive]`, so later
+/// fields do not break external code).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[non_exhaustive]
 pub struct SearchCheckpointReport {
     /// Number of logical documents included in the checkpoint.
     pub document_count: usize,
