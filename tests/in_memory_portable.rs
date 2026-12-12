@@ -1931,6 +1931,25 @@ fn experimental_elastic_external_shortest_path_preserves_public_results() {
     }
     let statement = "MATCH (a:ExternalPath {id: 0}), (b:ExternalPath {id: 513}) MATCH p = shortestPath((a)-[:LINK*1..4]->(b)) RETURN properties(nodes(p), 'id') AS ids, relationships(p) AS rels";
     let expected = db.query(statement).unwrap();
+    // The same graph should not touch disk when both search sides fit.
+    {
+        let roomy = ElasticMemoryPool::new(n(16 << 20), n(4096), NonZeroUsize::MIN).unwrap();
+        roomy.set_external_graph_spill(true);
+        let owner = roomy
+            .request(ElasticMemoryPolicy::new(n(4096), n(4096), n(8 << 20)).unwrap())
+            .unwrap()
+            .try_admit()
+            .unwrap()
+            .unwrap();
+        let task = owner
+            .bind_task_context(RuntimeTaskContext::default())
+            .unwrap();
+        let actual = db.query_with_context(statement, &task).unwrap();
+        assert_eq!(actual.rows, expected.rows);
+        assert_eq!(memory.spill_pool_snapshot().unwrap().peak_active_bytes, 0);
+        drop((actual, task, owner));
+        assert_eq!(roomy.snapshot().granted_bytes, 0);
+    }
     let pool = ElasticMemoryPool::new(n(2 << 20), n(4096), NonZeroUsize::new(4).unwrap()).unwrap();
     pool.set_external_graph_spill(true);
     let owner = pool

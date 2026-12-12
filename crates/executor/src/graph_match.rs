@@ -1387,10 +1387,22 @@ impl MatchRuntime<'_> {
                     },
                 )
             };
-        let spill = if source != target
+        let adaptive = source != target
             && !spec.all
-            && task_context.is_some_and(|task| task.external_graph_spill_enabled())
-        {
+            && self.context.spill.is_some()
+            && task_context.is_some_and(|task| task.external_graph_spill_enabled());
+        let resident = adaptive
+            && task_context.is_some_and(|task| {
+                let hard = self.account.query_budget_bytes().get();
+                let used = hard.saturating_sub(self.account.query_available_bytes());
+                let target = task.working_memory_target(hard as u64) as usize;
+                let available = self
+                    .account
+                    .available_bytes()
+                    .min(target.saturating_sub(used));
+                ShortestPathBfs::prefer_resident(self.store.node_count_for_label(None), available)
+            });
+        let spill = if adaptive && !resident {
             self.context
                 .spill
                 .map(|(memory, ledger)| {
@@ -1436,6 +1448,16 @@ impl MatchRuntime<'_> {
                     0,
                 ),
             );
+        } else if resident && let Some((memory, _)) = self.context.spill {
+            self.context
+                .observer
+                .record_blocking_memory_report(crate::blocking::in_memory_report(
+                    "ShortestPathResidentState",
+                    &tracker,
+                    tracker.peak_bytes,
+                    1,
+                    memory,
+                ));
         }
         let search = match outcome {
             ShortestPathBfsOutcome::NotFound => return Ok(ScanControl::Continue),

@@ -484,3 +484,16 @@ fn checkpoints_interrupt_discovery_and_enumeration() {
         assert!(error.to_string().contains("cancelled"));
     }
 }
+
+#[test]
+fn resident_hint_requires_headroom_and_rejects_unknown_or_overflowing_counts() {
+    assert!(ShortestPathBfs::prefer_resident(257, 8 << 20));
+    assert!(!ShortestPathBfs::prefer_resident(257, 64 << 10));
+    assert!(!ShortestPathBfs::prefer_resident(8192, 128 << 10));
+    assert!(!ShortestPathBfs::prefer_resident(0, usize::MAX));
+    assert!(!ShortestPathBfs::prefer_resident(usize::MAX, usize::MAX));
+    assert!(!ShortestPathBfs::prefer_resident(
+        usize::MAX / 2,
+        usize::MAX
+    ));
+}

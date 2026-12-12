@@ -574,9 +574,19 @@ observation lasts for that compaction level. It is not measured speedup, and
 does not authorize allocation. Unsupported shapes retain V1. End-to-end fairness,
 skew, stale-estimate and performance qualification remain pending.
 
-The V2-C prototype is independently selected with `set_external_graph_spill`.
-For supported bound-endpoint `shortestPath` plans, the existing bidirectional BFS
-uses an exact insert-only visited index and external entry/parent arrays. Fixed
+The V2-C prototype becomes eligible with `set_external_graph_spill`.
+For supported bound-endpoint single `shortestPath` plans with spill configured,
+the snapshot node count guides a one-time choice before discovery. A known
+nonzero count rounded up to a power of two (minimum eight slots) sizes the
+visited index, entries and one parent per vertex on each side. Allow three
+times that estimate for growth and overlapping buffers. Choose
+`ShortestPathResidentState` only if this fits in half the smaller of remaining
+account capacity and unused working target. This leaves room for adjacency
+and output. Unknown counts and arithmetic overflow favor external discovery.
+The estimate grants no credit. Actual allocations still require admission,
+and a later refusal never restarts discovery or publishes a partial path.
+
+When selected, the external bidirectional BFS uses an exact insert-only visited index and external entry/parent arrays. Fixed
 256-record tails and 32 merge levels bound their resident state. Immutable sorted
 visited runs use binary search; ordered array runs preserve discovery indexes.
 Frontiers remain ranges over those indexes. The algorithm's first meeting,

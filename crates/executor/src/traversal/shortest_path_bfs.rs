@@ -109,6 +109,13 @@ struct Side {
     depth: usize,
 }
 
+fn index_allowance(capacity: usize) -> usize {
+    capacity
+        .saturating_mul(4)
+        .saturating_mul(size_of::<(NodeId, u32)>() + size_of::<usize>())
+        .saturating_add(128)
+}
+
 impl Side {
     fn root(
         node: NodeId,
@@ -141,10 +148,7 @@ impl Side {
             let capacity = self.index.capacity().saturating_mul(2).max(8);
             // Conservative allowance for bucket slack, control bytes and
             // alignment; the old table stays charged while rehashing.
-            let bytes = capacity
-                .saturating_mul(4)
-                .saturating_mul(size_of::<(NodeId, u32)>() + size_of::<usize>())
-                .saturating_add(128);
+            let bytes = index_allowance(capacity);
             charge(tracker, bytes)?;
             let mut index = HashMap::with_capacity(capacity);
             index.extend(self.index.drain());
@@ -302,6 +306,23 @@ pub(crate) enum ShortestPathBfsOutcome {
 }
 
 impl ShortestPathBfs {
+    /// A planning hint for single-path discovery. Each side can discover
+    /// every vertex once, with one parent link. Allow for growth and the old
+    /// buffers during replacement, leaving half the available space for
+    /// adjacency, path construction and downstream work. No bytes are
+    /// reserved by this estimate. Every actual allocation is still charged.
+    pub(crate) fn prefer_resident(nodes: usize, available: usize) -> bool {
+        if nodes == 0 {
+            return false;
+        }
+        let Some(slots) = nodes.max(8).checked_next_power_of_two() else {
+            return false;
+        };
+        let side = index_allowance(slots)
+            .saturating_add(slots.saturating_mul(size_of::<Entry>() + size_of::<Link>()));
+        side.saturating_mul(3).saturating_mul(2) <= available / 2
+    }
+
     /// Protect both discovery sides before allocating either one. Later spill
     /// files and enumeration scratch still require their own admission.
     pub(crate) fn external_startup_bytes() -> usize {

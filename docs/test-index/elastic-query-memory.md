@@ -368,8 +368,10 @@ The slow-consumer case fills a two-owner domain with completed results,
 requires explicit refusal without revoking either result, releases one result,
 checks admission remains paused with no queued leak, then admits a replacement
 after pressure clears. Old observations survive slot reuse; all exact rows and
-final governor/pool settlement are checked. The existing 512-way external graph
-fixture pins an elastic read before committing a shorter direct path: the pinned
+final governor/pool settlement are checked. The 512-way graph fixture checks the exact
+path with zero spill at an 8 MiB query cap before checking external execution
+at 1 MiB. Executor controls cover unknown counts, overflow and limited headroom.
+The external case pins an elastic read before committing a shorter direct path: the pinned
 query must retain the old exact path while a new read sees the direct edge. This
 uses overlapping transaction lifetimes rather than timing-dependent threads.
 Both stay in native `in_memory_portable` lanes; no new large CI lane is introduced.
