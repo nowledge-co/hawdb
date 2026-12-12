@@ -103,6 +103,7 @@ struct PoolState {
     next_id: u64,
     granted: u64,
     paused: bool,
+    pressure_epoch: u64,
     grant_changes: u64,
     spare: Arc<AtomicU64>,
     wake: Arc<Condvar>,
@@ -149,6 +150,8 @@ pub struct ElasticMemoryPoolSnapshot {
     pub pending_queries: usize,
     pub retained_owners: usize,
     pub growth_paused: bool,
+    /// Number of pause/resume transitions, excluding repeated samples.
+    pub pressure_epoch: u64,
     pub grant_changes: u64,
 }
 
@@ -301,6 +304,7 @@ impl ElasticMemoryPool {
                     next_id: 0,
                     granted: 0,
                     paused: false,
+                    pressure_epoch: 0,
                     grant_changes: 0,
                     benefit_policy: None,
                     spare,
@@ -379,7 +383,10 @@ impl ElasticMemoryPool {
     /// Recovery hysteresis and process sample freshness belong to the caller.
     pub fn set_growth_paused(&self, paused: bool) {
         let mut state = lock(&self.inner.state);
-        state.paused = paused;
+        if state.paused != paused {
+            state.pressure_epoch = state.pressure_epoch.saturating_add(1);
+            state.paused = paused;
+        }
         state.retarget(self.inner.limit);
         drop(state);
         if !paused {
@@ -404,15 +411,16 @@ impl ElasticMemoryPool {
             pending_queries: count(Phase::Pending),
             retained_owners: count(Phase::Retained),
             growth_paused: state.paused,
+            pressure_epoch: state.pressure_epoch,
             grant_changes: state.grant_changes,
         }
     }
 }
 
 impl Pool {
-    fn reclaim(&self, requester: usize, bytes: u64) -> bool {
+    fn reclaim(&self, requester: usize, bytes: u64) -> Option<u64> {
         if self.reclaiming.swap(true, Ordering::AcqRel) {
-            return false;
+            return None;
         }
         struct Reset<'a>(&'a AtomicBool);
         impl Drop for Reset<'_> {
@@ -443,11 +451,11 @@ impl Pool {
                                 ) > self.limit)
                     })
             {
-                return false;
+                return None;
             }
             pool.entries.len()
         };
-        let mut called = false;
+        let mut donated: Option<u64> = None;
         let mut remaining = bytes;
         for slot in 0..slots {
             if remaining == 0 {
@@ -459,20 +467,32 @@ impl Pool {
             let donor = {
                 let pool = lock(&self.state);
                 pool.entries[slot].as_ref().and_then(|entry| {
-                    (entry.phase == Phase::Active)
-                        .then(|| entry.reclaimer.clone())
-                        .flatten()
+                    if entry.phase != Phase::Active {
+                        return None;
+                    }
+                    let callback = entry.reclaimer.as_ref()?.upgrade()?;
+                    Some((callback, entry.id, entry.granted, pool.granted))
                 })
             };
-            if let Some(donor) = donor.and_then(|weak| weak.upgrade()) {
-                let before = lock(&self.state).granted;
+            if let Some((donor, id, grant, before)) = donor {
                 donor.reclaim(remaining);
-                let released = before.saturating_sub(lock(&self.state).granted);
-                remaining = remaining.saturating_sub(released);
-                called = true;
+                let pool = lock(&self.state);
+                // Only net pool relief can satisfy this request. Track the
+                // donor separately: concurrent draws can consume its refund,
+                // and a new owner may already occupy the vacated slot.
+                remaining = remaining.saturating_sub(before.saturating_sub(pool.granted));
+                let after = pool.entries[slot]
+                    .as_ref()
+                    .filter(|entry| entry.id == id)
+                    .map_or(0, |entry| entry.granted);
+                donated = Some(
+                    donated
+                        .unwrap_or(0)
+                        .saturating_add(grant.saturating_sub(after)),
+                );
             }
         }
-        called
+        donated
     }
 }
 

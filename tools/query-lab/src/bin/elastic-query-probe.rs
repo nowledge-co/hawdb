@@ -380,6 +380,20 @@ fn main() -> Result<(), Box<dyn Error>> {
         Ok(report) => (Some(report), None),
         Err(error) => (None, Some(error.to_string())),
     };
+    #[cfg(feature = "elastic-memory")]
+    let domain_after = elastic.then(|| {
+        let snapshot = pool.snapshot();
+        json!({
+            "granted_bytes": snapshot.granted_bytes,
+            "grant_changes": snapshot.grant_changes,
+            "pressure_epoch": snapshot.pressure_epoch,
+            "growth_paused": snapshot.growth_paused,
+            "pending_queries": snapshot.pending_queries,
+            "retained_owners": snapshot.retained_owners,
+        })
+    });
+    #[cfg(not(feature = "elastic-memory"))]
+    let domain_after = serde_json::Value::Null;
     let valid = samples.iter().all(|sample| sample["status"] == "completed");
     println!(
         "{}",
@@ -393,6 +407,7 @@ fn main() -> Result<(), Box<dyn Error>> {
             "max_spill_runs":config.execution_memory.max_spill_runs,
             "revision":env!("QUERY_LAB_BUILD_REVISION"), "source_sha256":env!("QUERY_LAB_BUILD_SOURCE_SHA256"),
             "fixture_setup_ns":setup_ns, "samples":samples, "all_results_match":valid,
+            "domain_after":domain_after,
             "runtime_after":format!("{:?}",engine.runtime_snapshot()),
             "storage_before_warmup":storage_before_warmup,
             "storage_before":storage_before, "storage_after":storage_after,

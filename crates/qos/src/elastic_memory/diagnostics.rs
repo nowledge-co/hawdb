@@ -16,6 +16,11 @@ pub struct ElasticMemoryEvents {
     pub last_refusal: Option<ElasticMemoryError>,
     /// Calls into bounded donor discovery, including attempts finding no donor.
     pub reclaim_attempts: u64,
+    /// Requested work across attempts, including searches without donors.
+    pub reclaim_requested_bytes: u64,
+    /// Net grant decreases of the selected donor generations during callbacks.
+    /// Not necessarily free at retry time, and not a measure of RSS.
+    pub donor_released_bytes: u64,
     /// Attempts that invoked at least one callback, not bytes recovered.
     pub reclaim_callback_passes: u64,
     pub reclaim_duration: Duration,
@@ -186,16 +191,20 @@ impl Query {
         let started = Instant::now();
         // Callbacks can release this or another owner's allocations. Hold no
         // query-state lock until the entire callback pass has returned.
-        let called = self.pool.reclaim(self.slot, bytes);
+        let donation = self.pool.reclaim(self.slot, bytes);
         let elapsed = started.elapsed();
         let mut state = lock(&self.state);
         let events = &mut state.events;
         events.reclaim_attempts = events.reclaim_attempts.saturating_add(1);
+        events.reclaim_requested_bytes = events.reclaim_requested_bytes.saturating_add(bytes);
+        events.donor_released_bytes = events
+            .donor_released_bytes
+            .saturating_add(donation.unwrap_or(0));
         events.reclaim_callback_passes = events
             .reclaim_callback_passes
-            .saturating_add(u64::from(called));
+            .saturating_add(u64::from(donation.is_some()));
         events.reclaim_duration = events.reclaim_duration.saturating_add(elapsed);
-        called
+        donation.is_some()
     }
 
     pub(super) fn record_recovered_retry(&self) {

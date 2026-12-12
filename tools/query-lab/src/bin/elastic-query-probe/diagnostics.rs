@@ -13,6 +13,8 @@ pub fn report(report: ElasticQueryReport) -> Value {
             "released_grant_bytes":memory.diagnostics.released_grant_bytes,
             "retained_charge_bytes":memory.retained_charge_bytes,
             "queue_ns":memory.diagnostics.queue_duration.as_nanos(),
+            "reclaim_requested_bytes":memory.events.reclaim_requested_bytes,
+            "donor_released_bytes":memory.events.donor_released_bytes,
             "reclaim_ns":memory.events.reclaim_duration.as_nanos(),
             "reclaim_attempts":memory.events.reclaim_attempts,
             "reclaim_callback_passes":memory.events.reclaim_callback_passes,

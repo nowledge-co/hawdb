@@ -30,6 +30,10 @@ query-lab diagnostic control requires zero benefit counters in V1.
 
 The QoS lane covers refusal-event classification, retained diagnostic custody,
 successful donor recovery for draws and phase entry, and governor-phase refusal.
+It distinguishes donated bytes from successful retries when an owner closes
+and its slot is immediately reused. Repeated pressure samples must leave the
+epoch stable. The manual CLI control checks settled domain counters after
+worker joins and zero donated bytes without registered cache donors.
 A deterministic phase-before-allocation-drop case protects delayed credit return;
 the parallel phase/unwind case retains its exact final-floor assertion. Live
 allocations must remain charged after their phase ends, then return their credit

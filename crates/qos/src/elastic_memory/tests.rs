@@ -914,6 +914,8 @@ fn donor_recovery_is_distinct_from_terminal_failure_for_draws_and_phases() {
         assert_eq!(events.phase_refusals, u64::from(phase));
         assert_eq!(events.reclaim_attempts, 1);
         assert_eq!(events.reclaim_callback_passes, 1);
+        assert_eq!(events.reclaim_requested_bytes, 16);
+        assert_eq!(events.donor_released_bytes, 55);
         assert_eq!(events.recovered_retries, 1);
         assert_eq!(events.last_refusal, Some(ElasticMemoryError::Capacity));
         drop((owner, donor, donor_owner));
@@ -1125,4 +1127,58 @@ fn overflowing_total_demand_keeps_fair_bounded_targets() {
     assert_eq!(first.target_bytes(), u64::MAX / 2 + 1);
     assert_eq!(second.target_bytes(), u64::MAX / 2);
     assert_eq!(pool.snapshot().granted_bytes, 2);
+}
+
+#[test]
+fn pressure_epoch_counts_only_transitions() {
+    let pool = pool(64, 1);
+    for (paused, epoch) in [(false, 0), (true, 1), (true, 1), (false, 2), (false, 2)] {
+        pool.set_growth_paused(paused);
+        let snapshot = pool.snapshot();
+        assert_eq!(snapshot.growth_paused, paused);
+        assert_eq!(snapshot.pressure_epoch, epoch);
+    }
+}
+
+#[test]
+fn donor_refund_survives_slot_reuse_even_when_retry_fails() {
+    #[derive(Debug)]
+    struct Replacement {
+        pool: ElasticMemoryPool,
+        owner: Mutex<Option<ElasticQueryMemory>>,
+    }
+    impl ElasticMemoryReclaimer for Replacement {
+        fn reclaim(&self, _: u64) {
+            let old = lock(&self.owner).take().unwrap();
+            let slot = old.inner.slot;
+            drop(old);
+            let new = admit(&self.pool, policy(56, 56, 64));
+            assert_eq!(new.inner.slot, slot);
+            *lock(&self.owner) = Some(new);
+        }
+    }
+    let pool = pool(64, 1);
+    let requester = admit(&pool, policy(8, 8, 64));
+    let original = admit(&pool, policy(1, 56, 64));
+    let donor = Arc::new(Replacement {
+        pool: pool.clone(),
+        owner: Mutex::new(Some(original)),
+    });
+    let callback: Arc<dyn ElasticMemoryReclaimer> = donor.clone();
+    lock(&donor.owner)
+        .as_ref()
+        .unwrap()
+        .register_reclaimer(Arc::downgrade(&callback))
+        .unwrap();
+    assert!(matches!(
+        requester.reserve(16),
+        Err(ElasticMemoryError::Capacity)
+    ));
+    assert_eq!(pool.snapshot().granted_bytes, 64);
+    let events = requester.memory_events();
+    assert_eq!(events.reclaim_callback_passes, 1);
+    assert_eq!(events.donor_released_bytes, 56);
+    assert_eq!(events.recovered_retries, 0);
+    drop((callback, donor, requester));
+    assert_eq!(pool.snapshot().granted_bytes, 0);
 }

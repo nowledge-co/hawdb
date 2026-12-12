@@ -82,6 +82,10 @@ def main():
         result = run(binary, diagnostic, root / "diagnostic", "elastic")
         assert result.returncode == 0, (result.stdout, result.stderr)
         report = json.loads(result.stdout)
+        domain = report["domain_after"]
+        assert domain["pressure_epoch"] == 0 and not domain["growth_paused"], domain
+        assert domain["grant_changes"] > 0, domain
+        assert domain["granted_bytes"] == domain["pending_queries"] == domain["retained_owners"] == 0, domain
         assert len(report["samples"]) == 16, report
         assert sum(sample["warmup"] for sample in report["samples"]) == 8, report
         for sample in report["samples"]:
@@ -90,6 +94,8 @@ def main():
             assert observation["memory"]["retained_charge_bytes"] == 0, observation
             assert observation["execution"] is not None, observation
             memory = observation["memory"]
+            assert memory["reclaim_requested_bytes"] >= memory["reclaim_attempts"], observation
+            assert memory["donor_released_bytes"] == 0, observation
             assert memory["benefit_observations"] == 0, observation
             assert memory["benefit_target_increases"] == 0, observation
             attribution = memory["spill_attribution"]

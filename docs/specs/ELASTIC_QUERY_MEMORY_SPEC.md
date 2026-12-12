@@ -182,7 +182,13 @@ These counters are partial diagnostics, not the complete acceptance report.
 
 The separate `ElasticMemoryEvents` report records typed allocation refusal
 history, hard/capacity/governor/closed counts, phase refusals, donor-discovery
-attempts, callback passes, elapsed reclaim work and successful retries. It is
+attempts, requested bytes, callback passes, elapsed reclaim work and successful
+retries. Each callback records the net grant decrease of its donor generation
+over the callback window. A reused slot belongs to a new generation. Concurrent
+work on the same donor can affect this delta. Donation can exceed the request
+or be consumed before retry. Pool-wide net relief still governs when to stop
+searching. The pool pressure epoch counts explicit pause/resume transitions,
+excluding repeated samples and independent governor feedback. It is
 available through the owner and retained lease; it does not change the existing
 snapshot layouts. A recovered refusal stays in history and is never classified
 as terminal query failure. Ordinary successful draws add no diagnostic lock.
