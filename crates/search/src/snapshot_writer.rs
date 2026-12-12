@@ -25,6 +25,12 @@ use serde::Serialize;
 use std::io::{Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
+/// Reason code reported when a checkpoint could not remove a stale spill file
+/// (see [`SearchCheckpointReport::stale_spill_sweep_failures`]). The report
+/// carries the count only; the failed paths are left in place and retried by the
+/// next checkpoint.
+pub const SEARCH_STALE_SPILL_SWEEP_FAILED_CODE: &str = "search_stale_spill_sweep_failed";
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 pub struct SearchCheckpointReport {
     /// Number of logical documents included in the checkpoint.
@@ -49,7 +55,7 @@ pub struct SearchCheckpointReport {
     /// this checkpoint removed under its publication lease.
     pub stale_spills_removed: usize,
     /// Stale spills (or the directory listing) this checkpoint could not
-    /// remove, reason code `search_stale_spill_sweep_failed`. A failed sweep
+    /// remove, reason code [`SEARCH_STALE_SPILL_SWEEP_FAILED_CODE`]. A failed sweep
     /// is a disk leak, never a failed checkpoint; the next checkpoint retries.
     pub stale_spill_sweep_failures: usize,
 }

@@ -291,7 +291,7 @@ pub use recall_validation::{
     MAX_VECTOR_RECALL_VALIDATION_TOP_K, MINIMUM_VECTOR_QUALIFICATION_DOCUMENT_COUNT,
     VECTOR_RECALL_PRODUCTION_QUALIFICATION_PROTOCOL, VECTOR_RECALL_VALIDATION_PROTOCOL,
 };
-pub use snapshot_writer::SearchCheckpointReport;
+pub use snapshot_writer::{SearchCheckpointReport, SEARCH_STALE_SPILL_SWEEP_FAILED_CODE};
 use vector_execution::{execute_search_vector_plan, SearchVectorExecutionRequest};
 
 #[cfg(feature = "vector-search")]
