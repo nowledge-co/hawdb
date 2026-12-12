@@ -205,6 +205,20 @@ fn plan_query_typed<'a, R: RelationalQueryStoreReader>(
             "locking clauses are not supported on CTE or set-operation queries".into(),
         ));
     }
+    if query.with.is_empty() && matches!(query.body, SqlQueryBody::Select(_)) {
+        let select = query
+            .clone()
+            .into_simple_select()
+            .expect("simple query shape was checked");
+        return plan_body_typed(
+            &SqlQueryBody::Select(Box::new(select)),
+            parameters,
+            state,
+            read_modes,
+            resources,
+            stage_timings,
+        );
+    }
     let mut scoped_state = (!query.with.is_empty()).then(|| state.clone());
     let mut cte_tables = BTreeSet::new();
     if let Some(scoped_state) = &mut scoped_state {
@@ -385,6 +399,8 @@ fn plan_body_typed<'a, R: RelationalQueryStoreReader>(
                         "unknown relational column {column}"
                     )));
                 }
+                bind_bound(select.limit, parameters, "LIMIT")?;
+                bind_bound(select.offset, parameters, "OFFSET")?;
             }
             let schema = select_output_schema(&select, state)?;
             let types = select_output_types(&select, parameters, state)?;
@@ -914,6 +930,11 @@ fn execute_query_typed<'a, R: RelationalQueryStoreReader>(
     resources: RelationalQueryResourceContext<'_>,
     stage_timings: RelationalSqlStageTimings,
 ) -> Result<TypedOutput> {
+    if query.contains_locking_clause() {
+        return Err(HawDBError::Semantic(
+            "locking clauses are not supported on CTE or set-operation queries".into(),
+        ));
+    }
     if query.with.is_empty() && matches!(query.body, SqlQueryBody::Select(_)) {
         let select = query
             .into_simple_select()

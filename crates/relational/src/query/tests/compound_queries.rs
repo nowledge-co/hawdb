@@ -898,6 +898,46 @@ fn set_operations_preserve_duplicates_nulls_precedence_and_branch_tails() {
         )),
         vec![vec![Value::Int(5)], vec![Value::Int(20)]]
     );
+    let explained_branch_tail = query(
+        &state,
+        "EXPLAIN (SELECT num.n AS n FROM numbers AS num ORDER BY num.id DESC LIMIT 1) \
+         UNION ALL SELECT 5 AS n ORDER BY n",
+    );
+    assert_eq!(
+        explained_branch_tail.rows.row(0).unwrap().get("id"),
+        Some(&Value::String("SetOperationExec".into()))
+    );
+    assert_eq!(
+        explained_branch_tail.row_execution_evidence.runtime_path,
+        "not_executed"
+    );
+    for locking_sql in [
+        "(SELECT n FROM numbers FOR UPDATE) UNION ALL SELECT 5 AS n",
+        "SELECT u.n FROM (SELECT n FROM numbers) AS u FOR UPDATE",
+        "WITH c AS (SELECT n FROM numbers FOR SHARE) SELECT n FROM c",
+    ] {
+        let explain_err = query_with_limits(
+            &state,
+            &format!("EXPLAIN {locking_sql}"),
+            &[],
+            batched_index_join_limits(),
+        )
+        .unwrap_err();
+        let exec_err =
+            query_with_limits(&state, locking_sql, &[], batched_index_join_limits()).unwrap_err();
+        assert!(
+            explain_err
+                .to_string()
+                .contains("locking clauses are not supported on CTE or set-operation queries"),
+            "unexpected EXPLAIN error for {locking_sql}: {explain_err}"
+        );
+        assert!(
+            exec_err
+                .to_string()
+                .contains("locking clauses are not supported on CTE or set-operation queries"),
+            "unexpected EXECUTE error for {locking_sql}: {exec_err}"
+        );
+    }
 }
 
 #[test]
