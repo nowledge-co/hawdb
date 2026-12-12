@@ -80,7 +80,8 @@ impl SearchOutOfCoreReader {
                 expected,
                 selected,
                 visit,
-            )?,
+            )
+            .map_err(|error| artifact.locate(SegmentFile::Vector, error))?,
             None => vector_segment::visit_selected_by_id(
                 &mut PlainVectorSource {
                     file: &artifact.vector_payload,
@@ -89,7 +90,8 @@ impl SearchOutOfCoreReader {
                 expected,
                 selected,
                 visit,
-            )?,
+            )
+            .map_err(|error| artifact.locate(SegmentFile::Vector, error))?,
         };
         record_vector_reads(metrics, stats);
         Ok(())
@@ -112,7 +114,8 @@ impl SearchOutOfCoreReader {
                 expected,
                 selected,
                 visit,
-            )?,
+            )
+            .map_err(|error| artifact.locate(SegmentFile::Vector, error))?,
             None => vector_segment::visit_selected(
                 &mut PlainVectorSource {
                     file: &artifact.vector_payload,
@@ -121,7 +124,8 @@ impl SearchOutOfCoreReader {
                 expected,
                 selected,
                 visit,
-            )?,
+            )
+            .map_err(|error| artifact.locate(SegmentFile::Vector, error))?,
         };
         record_vector_reads(metrics, stats);
         Ok(())
@@ -190,7 +194,8 @@ impl SearchOutOfCoreReader {
                 expected,
                 ordinals,
                 visit,
-            )?,
+            )
+            .map_err(|error| artifact.locate(SegmentFile::Vector, error))?,
             None => vector_segment::visit_selected_ids(
                 &mut PlainVectorSource {
                     file: &artifact.vector_payload,
@@ -199,7 +204,8 @@ impl SearchOutOfCoreReader {
                 expected,
                 ordinals,
                 visit,
-            )?,
+            )
+            .map_err(|error| artifact.locate(SegmentFile::Vector, error))?,
         };
         record_vector_reads(metrics, stats);
         Ok(())

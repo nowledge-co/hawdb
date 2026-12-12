@@ -125,6 +125,14 @@ fn invalid(segment_id: u64, reason: &str) -> HawDBError {
     }
 }
 
+/// A refusal that is not evidence of damage (a byte budget, the platform
+/// address space): the original error type.
+fn refused(segment_id: u64, reason: &str) -> HawDBError {
+    HawDBError::Storage(format!(
+        "search segment {segment_id} metadata postings {reason}"
+    ))
+}
+
 fn checked_u32(value: usize) -> Result<u32> {
     u32::try_from(value)
         .map_err(|_| HawDBError::Storage("search metadata postings value exceeds u32".into()))
@@ -928,8 +936,20 @@ impl SearchOutOfCoreReader {
         metrics: &mut SearchOutOfCoreMetrics,
         context: Option<QueryContext<'_>>,
     ) -> Result<PostingsBytes> {
+        self.read_postings_range_unlocated(artifact, segment, range, metrics, context)
+            .map_err(|error| artifact.locate(super::SegmentFile::Metadata, error))
+    }
+
+    fn read_postings_range_unlocated(
+        &self,
+        artifact: &SearchOutOfCoreSegmentReader,
+        segment: &SearchSegmentDescriptorEntry,
+        range: SearchOutOfCoreRange,
+        metrics: &mut SearchOutOfCoreMetrics,
+        context: Option<QueryContext<'_>>,
+    ) -> Result<PostingsBytes> {
         if range.length > self.postings_byte_limit() {
-            return Err(invalid(
+            return Err(refused(
                 segment.segment_id,
                 "exceed the segment byte budget",
             ));
@@ -951,7 +971,7 @@ impl SearchOutOfCoreReader {
             });
         };
         let length = usize::try_from(range.length).map_err(|_| {
-            invalid(
+            refused(
                 segment.segment_id,
                 "length exceeds the platform address space",
             )

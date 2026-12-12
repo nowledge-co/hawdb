@@ -42,6 +42,13 @@ fn invalid(segment_id: u64, reason: &str) -> HawDBError {
     }
 }
 
+/// A refusal that is not evidence of damage: the original error type.
+fn refused(segment_id: u64, reason: &str) -> HawDBError {
+    HawDBError::Storage(format!(
+        "search segment {segment_id} vector sidecar {reason}"
+    ))
+}
+
 fn crc32c(bytes: &[u8]) -> u32 {
     let mut hasher = Crc32cHasher::new();
     hasher.update(bytes);
@@ -220,7 +227,7 @@ fn read_head(
 ) -> Result<Head> {
     let segment_id = expected.segment.segment_id;
     let payload_len = usize::try_from(expected.payload_len)
-        .map_err(|_| invalid(segment_id, "exceeds the platform address space"))?;
+        .map_err(|_| refused(segment_id, "exceeds the platform address space"))?;
     if payload_len < FIXED_BYTES {
         return Err(invalid(segment_id, "is shorter than its header"));
     }
@@ -232,14 +239,15 @@ fn read_head(
     stats.bytes += prefix as u64;
     if &bytes[..8] != MAGIC {
         // V1 stored zstd-compressed text behind the shared compressed envelope.
-        return Err(invalid(
-            segment_id,
-            if bytes.starts_with(b"HAWDB_COMPRESSED_V1\n") {
-                "uses the superseded text format; rebuild the search projection"
-            } else {
-                "has an invalid header"
-            },
-        ));
+        return Err(if bytes.starts_with(b"HAWDB_COMPRESSED_V1\n") {
+            // A released format, not damage.
+            refused(
+                segment_id,
+                "uses the superseded text format; rebuild the search projection",
+            )
+        } else {
+            invalid(segment_id, "has an invalid header")
+        });
     }
     let count = u32_at(&bytes, 8) as usize;
     let dimension = u32_at(&bytes, 12) as usize;

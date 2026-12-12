@@ -367,7 +367,10 @@ fn a_damaged_index_fails_every_request_in_its_segment() {
             error,
             HawDBError::SearchProjectionIntegrity {
                 detail: "search content blocks payload checksum mismatch".into(),
-                artifact: None,
+                artifact: Some(hawdb_core::SearchProjectionArtifact {
+                    kind: "segment_payload".into(),
+                    path: reader.manifest.segments[artifact].payload_file.clone(),
+                }),
             }
         );
     }
@@ -844,4 +847,52 @@ fn streamed_blocks_validate_every_record_id_like_sparse_reads() {
         drop(reader);
         fs::remove_dir_all(root).unwrap();
     }
+}
+
+/// A refusal that is not corruption keeps its original error type: a stored
+/// limit below the segment's declared size is an admission refusal, and an id
+/// or entry size that cannot be encoded is a write-time failure of our own.
+/// Neither is `SearchProjectionIntegrity`, which would let a host rebuild.
+#[test]
+fn admission_and_encode_failures_are_not_projection_integrity() {
+    let root = build(false);
+    let reader = open(&root, 0);
+    let (_, range, index) = locate(&reader, "document:0007");
+    let (bytes, checksum) = reframe(&index, |_| {});
+    let admission = Index::parse(
+        bytes,
+        Expect {
+            length: range.length,
+            checksum,
+            max_uncompressed_bytes: 1,
+            descriptor: None,
+        },
+        None,
+    )
+    .map(drop)
+    .unwrap_err();
+    assert_eq!(admission.code(), "storage", "{admission:?}");
+    assert!(!is_storage(&admission), "{admission:?}");
+
+    let too_long = id_length(u32::MAX as usize + 1).unwrap_err();
+    assert_eq!(too_long.code(), "storage", "{too_long:?}");
+    let overflow = entry_len_of(usize::MAX, 1).unwrap_err();
+    assert_eq!(overflow.code(), "storage", "{overflow:?}");
+
+    // Real damage keeps the typed code.
+    let (damaged, _) = reframe(&index, |bytes| bytes.truncate(bytes.len() - 1));
+    let damage = Index::parse(
+        damaged,
+        Expect {
+            length: range.length,
+            checksum,
+            max_uncompressed_bytes: u64::MAX,
+            descriptor: None,
+        },
+        None,
+    )
+    .map(drop)
+    .unwrap_err();
+    assert_eq!(damage.code(), "search_projection_integrity");
+    fs::remove_dir_all(root).unwrap();
 }

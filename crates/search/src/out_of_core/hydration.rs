@@ -85,6 +85,12 @@ fn invalid(reason: impl std::fmt::Display) -> HawDBError {
     }
 }
 
+/// A refusal that is not evidence of damage (an admission limit, a routing
+/// miss, an arithmetic bound): the original error type.
+fn refused(reason: impl std::fmt::Display) -> HawDBError {
+    HawDBError::Storage(format!("search hydration {reason}"))
+}
+
 /// The record count and id bounds one scanned range must match: a whole
 /// descriptor segment, or one indexed content block (#1917).
 #[derive(Debug, Clone, Copy)]
@@ -126,7 +132,7 @@ impl super::content_blocks::SegmentSource for PlainSource<'_> {
         let offset = self
             .base
             .checked_add(offset)
-            .ok_or_else(|| invalid("range offset overflow"))?;
+            .ok_or_else(|| refused("range offset overflow"))?;
         read_search_range(self.file, offset, output)
     }
 }
@@ -157,7 +163,7 @@ pub(super) fn route_candidates<'r, 'c>(
     let routes = reader.segments_for_documents_with_context(&ids, query, metrics)?;
     for (id, route) in ids.into_iter().zip(&routes.routes) {
         let (artifact_index, segment) =
-            route.ok_or_else(|| invalid("candidate has no visible document route"))?;
+            route.ok_or_else(|| refused("candidate has no visible document route"))?;
         visit(id, artifact_index, segment)?;
     }
     Ok(())
@@ -186,6 +192,26 @@ pub(super) struct HydrationBudget {
 
 impl SearchOutOfCoreSegmentReader {
     pub(super) fn read_selected_hydration_segment(
+        &self,
+        config: &SearchOutOfCoreConfig,
+        segment: &SearchSegmentDescriptorEntry,
+        wanted: Wanted<'_>,
+        hydrated_bytes: u64,
+        metrics: &mut SearchOutOfCoreMetrics,
+        cache: &super::content_blocks::ContentCache,
+    ) -> Result<(Vec<SearchDocument>, u64)> {
+        self.read_selected_hydration_segment_unlocated(
+            config,
+            segment,
+            wanted,
+            hydrated_bytes,
+            metrics,
+            cache,
+        )
+        .map_err(|error| self.locate(super::SegmentFile::Content, error))
+    }
+
+    fn read_selected_hydration_segment_unlocated(
         &self,
         config: &SearchOutOfCoreConfig,
         segment: &SearchSegmentDescriptorEntry,
@@ -497,7 +523,7 @@ fn read_envelope<T>(
             .checked_add(count)
             .ok_or_else(|| invalid("envelope size overflow"))?;
         if admission.is_some_and(|admission| required > admission.max_header_bytes) {
-            return Err(invalid("envelope header exceeds admission"));
+            return Err(refused("envelope header exceeds admission"));
         }
         if let Some(memory) = &mut header_memory {
             crate::build_memory::reserve_capacity(&mut header, required, memory)?;
@@ -541,7 +567,7 @@ fn read_envelope<T>(
         return Err(invalid("compressed length mismatch"));
     }
     if expected_len > max_uncompressed_bytes {
-        return Err(invalid(format_args!("uncompressed payload requires {expected_len} bytes, exceeding {max_uncompressed_bytes}")));
+        return Err(refused(format_args!("uncompressed payload requires {expected_len} bytes, exceeding {max_uncompressed_bytes}")));
     }
 
     let mut compressed = CheckedReader::new(buffered);
@@ -703,7 +729,7 @@ fn admit_selected(
     selected.bytes = selected
         .bytes
         .checked_add(bytes)
-        .ok_or_else(|| invalid("byte count overflow"))?;
+        .ok_or_else(|| refused("byte count overflow"))?;
     if selected.bytes > remaining_bytes {
         return Err(ResourceBudgetError {
             resource: ResourceBudgetKind::MemoryBytes,

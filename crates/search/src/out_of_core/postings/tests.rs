@@ -548,6 +548,11 @@ fn corrupt_postings_ranges_fail_closed() {
         matches!(&error, HawDBError::SearchProjectionIntegrity { detail, .. } if detail.contains("postings payload checksum mismatch")),
         "{error:?}"
     );
+    assert!(
+        matches!(&error, HawDBError::SearchProjectionIntegrity { artifact: Some(artifact), .. }
+            if artifact.path == reader.manifest.segments[0].metadata_payload_file),
+        "the damaged file is named: {error:?}"
+    );
     let mut options = options(10, None);
     options.metadata_filters = filter.clone();
     if cfg!(feature = "full-text-search") {

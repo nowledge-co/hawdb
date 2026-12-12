@@ -659,6 +659,41 @@ pub(super) struct SearchOutOfCoreSegmentReader(
     crate::build_memory::shared::Shared<SegmentReaderContents>,
 );
 
+/// Which payload file of a segment a read came from.
+#[derive(Debug, Clone, Copy)]
+pub(super) enum SegmentFile {
+    Content,
+    Metadata,
+    Vector,
+}
+
+impl SearchOutOfCoreSegmentReader {
+    /// Names the artifact on an integrity error raised while reading `file`
+    /// (its kind and file name, where the reader had not set them). Any other
+    /// error passes through unchanged.
+    pub(super) fn locate(&self, file: SegmentFile, error: HawDBError) -> HawDBError {
+        let HawDBError::SearchProjectionIntegrity { detail, artifact } = error else {
+            return error;
+        };
+        let (kind, name) = match file {
+            SegmentFile::Content => ("segment_payload", &self.payload_file),
+            SegmentFile::Metadata => ("segment_metadata_payload", &self.metadata_payload_file),
+            SegmentFile::Vector => ("segment_vector_payload", &self.vector_payload_file),
+        };
+        let mut artifact = artifact.unwrap_or_default();
+        if artifact.kind.is_empty() {
+            artifact.kind = kind.to_string();
+        }
+        if artifact.path.is_empty() {
+            artifact.path = name.clone();
+        }
+        HawDBError::SearchProjectionIntegrity {
+            detail,
+            artifact: Some(artifact),
+        }
+    }
+}
+
 // Share one complete immutable payload. A future retained admission can live
 // beside these values and follow every snapshot/reuse clone, rather than being
 // detached from independently cloned descriptor/layout/lexical metadata.
@@ -668,6 +703,10 @@ pub(super) struct SegmentReaderContents {
     descriptor: crate::document_encoding::DecodedDescriptor,
     payload: File,
     payload_length: u64,
+    /// File names, so a damaged read can name the artifact it came from.
+    payload_file: String,
+    metadata_payload_file: String,
+    vector_payload_file: String,
     /// Selector-declared framing of `payload` (#1917).
     content_encoding: content_blocks::ContentEncoding,
     /// The payload's SHA-256 and generation: its content-cache identity.
@@ -2310,6 +2349,9 @@ impl SearchOutOfCoreSegmentReader {
                 descriptor,
                 payload,
                 payload_length: manifest.payload_len,
+                payload_file: manifest.payload_file.clone(),
+                metadata_payload_file: manifest.metadata_payload_file.clone(),
+                vector_payload_file: manifest.vector_payload_file.clone(),
                 content_encoding: manifest.content_encoding,
                 payload_sha256: manifest.objects.payload.sha256(),
                 payload_generation: manifest.generation,
@@ -4625,6 +4667,18 @@ impl SearchOutOfCoreReader {
     }
 
     fn read_metadata_segment_with(
+        &self,
+        artifact: &SearchOutOfCoreSegmentReader,
+        segment: &SearchSegmentDescriptorEntry,
+        metrics: &mut SearchOutOfCoreMetrics,
+        decode: impl FnOnce(&[u8], u64) -> Result<String>,
+        keys: Option<&crate::MetadataKeys>,
+    ) -> Result<Vec<SearchMetadataDocument>> {
+        self.read_metadata_segment_unlocated(artifact, segment, metrics, decode, keys)
+            .map_err(|error| artifact.locate(SegmentFile::Metadata, error))
+    }
+
+    fn read_metadata_segment_unlocated(
         &self,
         artifact: &SearchOutOfCoreSegmentReader,
         segment: &SearchSegmentDescriptorEntry,
