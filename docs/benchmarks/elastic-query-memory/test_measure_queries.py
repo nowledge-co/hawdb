@@ -44,6 +44,22 @@ class QueryReceiptTests(unittest.TestCase):
         }
         return manifest, report
 
+    def test_explicit_quantum_requires_matching_raw_probe_receipt(self):
+        with tempfile.TemporaryDirectory() as directory:
+            manifest, report = self.fixture(Path(directory))
+            definition = json.loads(manifest.read_text())
+            definition["elastic_quantum_bytes"] = 16384
+            manifest.write_text(json.dumps(definition))
+            report.update(manifest_sha256=measure_queries.sha256(manifest), mode="elastic")
+            for wrong in (None, 4096):
+                report["elastic_quantum_bytes"] = wrong
+                with self.assertRaisesRegex(ValueError, "elastic quantum mismatch"):
+                    measure_queries.summarize(report, manifest, "elastic")
+            report["elastic_quantum_bytes"] = 16384
+            self.assertEqual(measure_queries.summarize(report, manifest, "elastic")["queries"], 2)
+            report.update(mode="fixed", elastic_quantum_bytes=None)
+            self.assertEqual(measure_queries.summarize(report, manifest, "fixed")["queries"], 2)
+
     def test_complete_inventory_and_warmup_exclusion(self):
         with tempfile.TemporaryDirectory() as directory:
             manifest, report = self.fixture(Path(directory))

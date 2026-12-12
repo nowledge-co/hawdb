@@ -301,6 +301,12 @@ modes; it never relabels an elastic execution as fixed. Baseline comparisons mus
 be interpreted using that field; current-candidate `fixed` comparisons retain
 their ordinary meaning. Keep the Rust harness and workload identical.
 
+Manual sensitivity studies may set `elastic_quantum_bytes` in the manifest.
+The default is 4,096 bytes. Elastic reports include the selected grant
+quantum; fixed reports use null. Compare identical workloads and hard limits
+at each setting, and report the setting when interpreting CPU, unused credit
+and pressure behavior. The cache owner's initial target is independent.
+
 Before sealing each binary, run `check_source_receipt.py BINARY WORKTREE`.
 It independently hashes the requested Git worktree and verifies the binary's
 `--build-receipt` revision, canonical source root and source digest. A mismatch

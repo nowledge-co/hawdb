@@ -212,47 +212,46 @@ async fn query_elastic_tokio_inner(
                 input
                     .validate_source(&planning.sql_planning.identity)
                     .map_err(ElasticQueryError::Query)?;
-                let mut prepared = prepared.flatten();
-                if prepared
-                    .as_ref()
-                    .is_some_and(|p| !planning.accepts_prepared(p))
-                {
-                    drop(prepared.take());
-                }
-                let planning_bytes = input.planning_request(request.priority).memory_bytes;
-                let _planning_phase = if prepared.is_none() {
-                    Some(
-                        owner
-                            .enter_phase(std::num::NonZeroU64::new(planning_bytes).unwrap())
-                            .map_err(ElasticQueryError::Memory)?,
-                    )
-                } else {
-                    None
-                };
-                let _planning_memory = if prepared.is_none() {
-                    Some(
-                        owner
-                            .reserve(planning_bytes)
-                            .map_err(ElasticQueryError::Memory)?,
-                    )
-                } else {
-                    None
-                };
-                let prepared = input
-                    .prepare_for_execution(
-                        &planning,
-                        prepared,
+                let compatible = prepared.flatten().filter(|p| planning.accepts_prepared(p));
+                let (prepared, rebuild_charges) = if let Some(prepared) = compatible {
+                    // This is the same plan whose checked requirements the
+                    // owner was admitted with.
+                    context
+                        .checkpoint()
+                        .map_err(HawDBError::RuntimeTaskStopped)
+                        .map_err(ElasticQueryError::Query)?;
+                    RuntimeQueryInput::validate_admission(
+                        &prepared,
                         &admission,
                         Some(prepared_fast),
-                        context,
                     )
                     .map_err(ElasticQueryError::Query)?;
-                if !prepared.uses_read_snapshot()
-                    || prepared.uses_external_seed()
-                    || prepared.elastic_memory_requirements() != Some(requirements)
-                {
-                    return Err(ElasticQueryError::UnsupportedStatement);
-                }
+                    (prepared, None)
+                } else {
+                    let planning_bytes = input.planning_request(request.priority).memory_bytes;
+                    let phase = owner
+                        .enter_phase(std::num::NonZeroU64::new(planning_bytes).unwrap())
+                        .map_err(ElasticQueryError::Memory)?;
+                    let memory = owner
+                        .reserve(planning_bytes)
+                        .map_err(ElasticQueryError::Memory)?;
+                    let prepared = input
+                        .prepare_for_execution(
+                            &planning,
+                            None,
+                            &admission,
+                            Some(prepared_fast),
+                            context,
+                        )
+                        .map_err(ElasticQueryError::Query)?;
+                    if !prepared.uses_read_snapshot()
+                        || prepared.uses_external_seed()
+                        || prepared.elastic_memory_requirements() != Some(requirements)
+                    {
+                        return Err(ElasticQueryError::UnsupportedStatement);
+                    }
+                    (prepared, Some((memory, phase)))
+                };
                 let mut read = planning
                     .begin_read_transaction_with_context(context)
                     .map_err(ElasticQueryError::Query)?;
@@ -278,7 +277,7 @@ async fn query_elastic_tokio_inner(
                 let output = embedded
                     .finish_read(result)
                     .map_err(ElasticQueryError::Query)?;
-                drop((_planning_memory, _planning_phase));
+                drop(rebuild_charges);
                 Ok(ElasticQueryOutput {
                     output,
                     requirements,

@@ -349,6 +349,8 @@ queued without its plan. After capacity returns, rebuilding must read the new
 three-row view rather than reuse the earlier two-row preparation. Mutation and
 index creation complete while memory admission remains queued. Existing drop,
 cancel, release and hard-limit branches retain their checks.
+An immediately admitted compatible plan reuses its validated requirements;
+the rebuild path validates requirements again after charging planning memory.
 
 Observed execution profiles reuse the existing per-operator reports and pipeline
 ledger report, preserving planned blocking kinds separately from actual reports.
@@ -462,6 +464,8 @@ Replay: `cargo test --locked -p hawdb-qos elastic_memory:: -- --test-threads=1`.
 The manual controller's explicit baseline-mode control verifies that both the
 executed argument and raw report retain the selected policy. This supports
 same-policy before/after optimization measurements without relabelling results.
+Quantum controls verify the default, positive explicit settings, refusal of
+invalid values before fixture creation, and detection of receipt mismatches.
 
 Manual source-receipt qualification uses `check_source_receipt.py BINARY WORKTREE`
 after each build. Shared-target control/candidate builds must match their own

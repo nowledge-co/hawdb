@@ -28,6 +28,10 @@ def summarize(report, manifest, mode, allow_resource_refusals=False):
     if report["manifest_sha256"] != sha256(manifest):
         raise ValueError("probe manifest mismatch")
     definition = json.loads(manifest.read_text())
+    if "elastic_quantum_bytes" in definition:
+        expected_quantum = None if mode == "fixed" else definition["elastic_quantum_bytes"]
+        if "elastic_quantum_bytes" not in report or report["elastic_quantum_bytes"] != expected_quantum:
+            raise ValueError("probe elastic quantum mismatch")
     samples = report["samples"]
     warmups = definition.get("warmup_iterations", 0)
     expected = {(worker, iteration) for worker in range(definition["concurrency"])

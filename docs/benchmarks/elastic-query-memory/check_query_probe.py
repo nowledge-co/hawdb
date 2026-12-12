@@ -31,6 +31,7 @@ def main():
             report = json.loads(result.stdout)
             assert report["all_results_match"] is True, report
             assert report["resource_error"] is None, report
+            assert report["elastic_quantum_bytes"] == (None if mode == "fixed" else 4096), report
             resources = report["resources"]
             assert resources["wall_ns"] > 0, report
             if sys.platform in ("darwin", "linux"):
@@ -101,15 +102,30 @@ def main():
                 ("interrupted_compaction_passes", "interrupted_compaction_passes"),
             ):
                 assert sum(counter[bucket] for counter in counters) == memory[aggregate], observation
-        for capacity in (0, -1):
+        for quantum in (3000, 16384):
             manifest = json.loads(source.read_text())
-            manifest["segment_cache_capacity_bytes"] = capacity
-            invalid = root / "invalid-cache.json"
-            invalid.write_text(json.dumps(manifest))
-            destination = root / f"invalid-cache-{capacity}"
-            result = run(binary, invalid, destination, "fixed")
-            assert result.returncode != 0, result
-            assert not destination.exists(), destination
+            manifest.update(elastic_quantum_bytes=quantum, diagnostics=True)
+            fixture = root / f"quantum-{quantum}.json"
+            fixture.write_text(json.dumps(manifest))
+            result = run(binary, fixture, root / f"quantum-{quantum}", "elastic")
+            assert result.returncode == 0, (result.stdout, result.stderr)
+            report = json.loads(result.stdout)
+            assert report["all_results_match"] is True, report
+            assert report["elastic_quantum_bytes"] == quantum, report
+            for sample in report["samples"]:
+                memory = sample["diagnostics"]["memory"]
+                assert memory["peak_grant_bytes"] > memory["initial_grant_bytes"], memory
+                assert memory["peak_grant_bytes"] % quantum == 0, memory
+        for field in ("segment_cache_capacity_bytes", "elastic_quantum_bytes"):
+            manifest = json.loads(source.read_text())
+            for value in (0, -1):
+                manifest[field] = value
+                invalid = root / f"invalid-{field}.json"
+                invalid.write_text(json.dumps(manifest))
+                destination = root / f"invalid-{field}-{value}"
+                result = run(binary, invalid, destination, "fixed")
+                assert result.returncode != 0, result
+                assert not destination.exists(), destination
         manifest = json.loads(source.read_text())
         manifest.update(hard_bytes=4096, initial_bytes=4096,
                         queries=["MATCH (a:Probe), (b:Probe), (c:Probe) RETURN a.position AS a, b.position AS b, c.position AS c ORDER BY a, b, c"],

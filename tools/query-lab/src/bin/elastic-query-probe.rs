@@ -13,6 +13,7 @@ use std::{
     collections::BTreeMap,
     error::Error,
     fs,
+    num::NonZeroU64,
     path::PathBuf,
     sync::Barrier,
     time::{Duration, Instant},
@@ -57,10 +58,16 @@ struct Manifest {
     timeout_ms: u64,
     blocking_bytes: usize,
     pool_bytes: u64,
+    #[serde(default = "default_elastic_quantum")]
+    elastic_quantum_bytes: NonZeroU64,
     initial_bytes: u64,
     hard_bytes: u64,
     /// Compare ordered typed rows; unordered fixtures must explicitly ORDER BY.
     expected_sha256: Vec<String>,
+}
+
+fn default_elastic_quantum() -> NonZeroU64 {
+    NonZeroU64::new(4096).unwrap()
 }
 
 fn storage_snapshot(engine: &HawDBTokioEmbedded) -> Result<Value, hawdb::HawDBError> {
@@ -142,6 +149,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         || manifest.segment_cache_capacity_bytes == Some(0)
         || manifest.blocking_bytes == 0
         || manifest.pool_bytes == 0
+        || usize::try_from(manifest.elastic_quantum_bytes.get()).is_err()
         || manifest.initial_bytes == 0
         || manifest.initial_bytes > manifest.hard_bytes
         || (!manifest.worker_queries.is_empty()
@@ -213,7 +221,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     let pool = hawdb::experimental::ElasticMemoryPool::new_governed(
         engine.runtime().governor().clone(),
         manifest.pool_bytes.try_into()?,
-        4096_u64.try_into()?,
+        manifest.elastic_quantum_bytes,
         manifest
             .concurrency
             .checked_add(1)
@@ -340,6 +348,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         "{}",
         serde_json::to_string(&json!({
             "protocol":"elastic-query-probe-v1", "mode":args[3], "manifest_sha256":digest(&raw),
+            "elastic_quantum_bytes":elastic.then_some(manifest.elastic_quantum_bytes),
             "revision":env!("QUERY_LAB_BUILD_REVISION"), "source_sha256":env!("QUERY_LAB_BUILD_SOURCE_SHA256"),
             "fixture_setup_ns":setup_ns, "samples":samples, "all_results_match":valid,
             "runtime_after":format!("{:?}",engine.runtime_snapshot()),
