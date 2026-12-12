@@ -597,11 +597,13 @@ dependencies = [
  "hawdb-vector-planning",
  "hawdb-vector-projection",
  "jieba-rs",
+ "libc",
  "regex",
  "regex-automata",
  "regex-syntax",
  "serde",
  "serde_json",
+ "windows-sys",
 ]
 
 [[package]]

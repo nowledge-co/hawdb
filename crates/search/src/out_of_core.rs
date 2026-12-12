@@ -362,6 +362,10 @@ pub(crate) mod mutation_run;
 mod publish_lease;
 mod reuse;
 mod root_registry;
+// Process liveness exists only on unix and Windows; elsewhere the sweep is a
+// no-op (nothing is ever deemed dead).
+#[cfg(any(unix, windows))]
+mod stage_sweep;
 mod text_seed;
 #[cfg(feature = "vector-search")]
 mod vector_qualification;
@@ -6150,6 +6154,16 @@ pub(crate) fn resident_checkpoint_fault(step: ResidentCheckpointStep) -> Result<
         )));
     }
     Ok(())
+}
+
+/// Removes stage directories of dead generation writers under `root`, for both
+/// the registered and the unregistered open. Taking the publication lease by
+/// reference makes "only while the lease is held" a compile-time requirement.
+pub(super) fn sweep_stages_under_lease(root: &Path, publication: &SearchProjectionPublishLease) {
+    #[cfg(any(unix, windows))]
+    stage_sweep::sweep_under_lease(root, publication);
+    #[cfg(not(any(unix, windows)))]
+    let _ = (root, publication);
 }
 
 /// Reopen half of the resident checkpoint protocol.

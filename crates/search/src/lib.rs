@@ -1822,6 +1822,8 @@ impl SearchIndex {
             }),
             ..Self::default()
         };
+        // Both opens hold the publication lease here; the sweep requires it.
+        out_of_core::sweep_stages_under_lease(path, publication);
         let loaded = if registered {
             index.load_snapshot_from_publication(publication)
         } else {

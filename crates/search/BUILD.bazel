@@ -1,4 +1,4 @@
-load("@crate_index//:defs.bzl", "aliases", "all_crate_deps")
+load("@crate_index//:defs.bzl", "aliases", "all_crate_deps", "crate_deps")
 load("@rules_rust//rust:defs.bzl", "rust_library", "rust_test")
 load("@rules_shell//shell:sh_test.bzl", "sh_test")
 
@@ -64,7 +64,13 @@ _SEARCH_BASE_DEPS = [
     "//crates/qos:hawdb_qos",
     "//crates/storage:hawdb_storage",
     "//crates/telemetry:hawdb_telemetry",
-]
+] + select({
+    # Process liveness for the stage sweep (out_of_core/stage_sweep.rs);
+    # mirrors the target-gated dependencies in Cargo.toml.
+    "@platforms//cpu:wasm32": [],
+    "@platforms//os:windows": crate_deps(["windows-sys"]),
+    "//conditions:default": crate_deps(["libc"]),
+})
 
 _SEARCH_VECTOR_DEPS = [
     "//crates/vector-projection:hawdb_vector_projection",
