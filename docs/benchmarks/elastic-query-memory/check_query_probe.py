@@ -116,7 +116,8 @@ def main():
                 memory = sample["diagnostics"]["memory"]
                 assert memory["peak_grant_bytes"] > memory["initial_grant_bytes"], memory
                 assert memory["peak_grant_bytes"] % quantum == 0, memory
-        for field in ("segment_cache_capacity_bytes", "elastic_quantum_bytes"):
+        for field in ("segment_cache_capacity_bytes", "elastic_quantum_bytes",
+                      "max_read_result_payload_bytes", "batch_payload_bytes"):
             manifest = json.loads(source.read_text())
             for value in (0, -1):
                 manifest[field] = value
@@ -126,6 +127,49 @@ def main():
                 result = run(binary, invalid, destination, "fixed")
                 assert result.returncode != 0, result
                 assert not destination.exists(), destination
+        manifest = json.loads(source.read_text())
+        manifest.update(fixture_setup_pool_bytes=256 << 20,
+                        hard_bytes=4 << 20, blocking_bytes=64 << 10)
+        reopened = root / "reopened-budget.json"
+        for budget in (96 << 20, 32 << 20):
+            manifest["pool_bytes"] = budget
+            reopened.write_text(json.dumps(manifest))
+            for mode in ("fixed", "elastic"):
+                refused = budget == 32 << 20 and mode == "fixed"
+                result = run(binary, reopened, root / f"reopened-{budget}-{mode}", mode)
+                assert result.returncode == int(refused), (result.stdout, result.stderr)
+                report = json.loads(result.stdout)
+                assert report["all_results_match"] is not refused, report
+                assert report["fixture_setup_pool_bytes"] == 256 << 20, report
+                assert report["governor_budget_before_warmup"] == budget, report
+                if refused:
+                    for sample in report["samples"]:
+                        assert sample["status"] == "resource_refused", sample
+                        refusal = sample["refusal"]
+                        assert refusal["kind"] == "memory_admission", refusal
+                        assert refusal["code"] == "memory_saturated", refusal
+                        assert refusal["available"] == budget, refusal
+        manifest.update(max_read_result_payload_bytes=1 << 20, batch_payload_bytes=1 << 20)
+        reopened.write_text(json.dumps(manifest))
+        for mode in ("fixed", "elastic"):
+            result = run(binary, reopened, root / f"reopened-tuned-{mode}", mode)
+            assert result.returncode == 0, (result.stdout, result.stderr)
+            report = json.loads(result.stdout)
+            assert report["all_results_match"] is True, report
+            assert report["max_read_result_payload_bytes"] == 1 << 20, report
+            assert report["batch_payload_bytes"] == 1 << 20, report
+            assert report["governor_budget_before_warmup"] == 32 << 20, report
+        manifest["fixture_setup_pool_bytes"] = (32 << 20) - 1
+        reopened.write_text(json.dumps(manifest))
+        invalid_setup = root / "invalid-setup-cap"
+        result = run(binary, reopened, invalid_setup, "fixed")
+        assert result.returncode != 0 and not invalid_setup.exists(), result
+        manifest.update(fixture_setup_pool_bytes=256 << 20, hard_bytes=64 << 20)
+        reopened.write_text(json.dumps(manifest))
+        invalid_domain = root / "invalid-query-domain"
+        result = run(binary, reopened, invalid_domain, "elastic")
+        assert result.returncode != 0 and not invalid_domain.exists(), result
+        assert "elastic hard_bytes exceeds pool_bytes" in result.stderr, result
         manifest = json.loads(source.read_text())
         manifest.update(hard_bytes=4096, initial_bytes=4096,
                         queries=["MATCH (a:Probe), (b:Probe), (c:Probe) RETURN a.position AS a, b.position AS b, c.position AS c ORDER BY a, b, c"],

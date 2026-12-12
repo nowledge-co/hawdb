@@ -13,7 +13,7 @@ use std::{
     collections::BTreeMap,
     error::Error,
     fs,
-    num::NonZeroU64,
+    num::{NonZeroU64, NonZeroUsize},
     path::PathBuf,
     sync::Barrier,
     time::{Duration, Instant},
@@ -58,6 +58,12 @@ struct Manifest {
     timeout_ms: u64,
     blocking_bytes: usize,
     pool_bytes: u64,
+    #[serde(default)]
+    fixture_setup_pool_bytes: Option<NonZeroU64>,
+    #[serde(default)]
+    max_read_result_payload_bytes: Option<NonZeroUsize>,
+    #[serde(default)]
+    batch_payload_bytes: Option<NonZeroUsize>,
     #[serde(default = "default_elastic_quantum")]
     elastic_quantum_bytes: NonZeroU64,
     initial_bytes: u64,
@@ -149,6 +155,9 @@ fn main() -> Result<(), Box<dyn Error>> {
         || manifest.segment_cache_capacity_bytes == Some(0)
         || manifest.blocking_bytes == 0
         || manifest.pool_bytes == 0
+        || manifest
+            .fixture_setup_pool_bytes
+            .is_some_and(|setup| setup.get() < manifest.pool_bytes)
         || usize::try_from(manifest.elastic_quantum_bytes.get()).is_err()
         || manifest.initial_bytes == 0
         || manifest.initial_bytes > manifest.hard_bytes
@@ -182,6 +191,9 @@ fn main() -> Result<(), Box<dyn Error>> {
     if manifest.diagnostics && !elastic {
         return Err("per-query diagnostics require an elastic mode".into());
     }
+    if elastic && manifest.hard_bytes > manifest.pool_bytes {
+        return Err("elastic hard_bytes exceeds pool_bytes".into());
+    }
     let path = PathBuf::from(&args[2]);
     // Keep the fixture and all failure artifacts; never adopt or delete user data.
     fs::create_dir(&path)?;
@@ -196,19 +208,30 @@ fn main() -> Result<(), Box<dyn Error>> {
     if let Some(capacity) = manifest.segment_cache_capacity_bytes {
         config.segment_cache_capacity_bytes = capacity;
     }
+    if let Some(result_limit) = manifest.max_read_result_payload_bytes {
+        config.max_read_result_payload_bytes = Some(result_limit.get());
+    }
+    if let Some(batch_limit) = manifest.batch_payload_bytes {
+        config.execution_memory.batch_payload_bytes = batch_limit;
+    }
     config.execution_memory.blocking_operator_bytes = manifest.blocking_bytes.try_into()?;
     config.execution_memory.query_memory_bytes =
         usize::try_from(manifest.hard_bytes)?.try_into()?;
-    let governor = hawdb::RuntimeGovernorConfig {
-        memory_budget_bytes: Some(manifest.pool_bytes),
-        ..hawdb::RuntimeGovernorConfig::shared_host()
+    let open = |pool_bytes| {
+        HawDBTokioEmbedded::open_owned(
+            HawDBEmbeddedOpenOptions::new(&path)
+                .with_config(config.clone())
+                .with_runtime_governor_config(hawdb::RuntimeGovernorConfig {
+                    memory_budget_bytes: Some(pool_bytes),
+                    ..hawdb::RuntimeGovernorConfig::shared_host()
+                }),
+        )
     };
+    let setup_pool_bytes = manifest
+        .fixture_setup_pool_bytes
+        .map_or(manifest.pool_bytes, NonZeroU64::get);
     let setup_start = Instant::now();
-    let engine = HawDBTokioEmbedded::open_owned(
-        HawDBEmbeddedOpenOptions::new(&path)
-            .with_config(config)
-            .with_runtime_governor_config(governor),
-    )?;
+    let engine = open(setup_pool_bytes)?;
     engine.with_embedded_mut(|embedded| -> Result<(), hawdb::HawDBError> {
         for statement in &manifest.setup {
             embedded.database_mut().query(statement)?;
@@ -216,6 +239,14 @@ fn main() -> Result<(), Box<dyn Error>> {
         embedded.database_mut().checkpoint()?;
         Ok(())
     })?;
+    let engine = if setup_pool_bytes > manifest.pool_bytes {
+        // Prepare and checkpoint outside the measured governor. Reopening
+        // also gives both policy modes the same cold cache boundary.
+        drop(engine);
+        open(manifest.pool_bytes)?
+    } else {
+        engine
+    };
     let setup_ns = setup_start.elapsed().as_nanos();
     #[cfg(feature = "elastic-memory")]
     let pool = hawdb::experimental::ElasticMemoryPool::new_governed(
@@ -256,6 +287,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         }
     }
     let storage_before_warmup = storage_snapshot(&engine)?;
+    let governor_budget_before_warmup = engine.runtime_snapshot().limits.memory_budget_bytes;
     let barrier = Barrier::new(manifest.concurrency + 1);
     let (samples, resources, storage_before, storage_after) = std::thread::scope(|scope| {
         let mut workers = Vec::new();
@@ -349,6 +381,10 @@ fn main() -> Result<(), Box<dyn Error>> {
         serde_json::to_string(&json!({
             "protocol":"elastic-query-probe-v1", "mode":args[3], "manifest_sha256":digest(&raw),
             "elastic_quantum_bytes":elastic.then_some(manifest.elastic_quantum_bytes),
+            "fixture_setup_pool_bytes":setup_pool_bytes,
+            "governor_budget_before_warmup":governor_budget_before_warmup,
+            "max_read_result_payload_bytes":config.max_read_result_payload_bytes,
+            "batch_payload_bytes":config.execution_memory.batch_payload_bytes,
             "revision":env!("QUERY_LAB_BUILD_REVISION"), "source_sha256":env!("QUERY_LAB_BUILD_SOURCE_SHA256"),
             "fixture_setup_ns":setup_ns, "samples":samples, "all_results_match":valid,
             "runtime_after":format!("{:?}",engine.runtime_snapshot()),

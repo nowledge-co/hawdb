@@ -307,6 +307,17 @@ quantum; fixed reports use null. Compare identical workloads and hard limits
 at each setting, and report the setting when interpreting CPU, unused credit
 and pressure behavior. The cache owner's initial target is independent.
 
+For pressure cells, `fixture_setup_pool_bytes` can admit fixture initialization
+and its checkpoint under a larger ceiling. The probe closes that engine and
+reopens the same persistent fixture under `pool_bytes` before warmup. Both
+budgets are recorded, and the controller requires the requested measured
+governor budget. This also gives each mode a cold database cache boundary.
+An elastic query's explicit `hard_bytes` must fit within `pool_bytes`.
+For tuned fixed comparisons, `max_read_result_payload_bytes` and
+`batch_payload_bytes` set the same explicit output and batch ceilings in
+both modes. The output ceiling must admit the whole expected result. Keep
+the default-ceiling outcome as its own comparison.
+
 Before sealing each binary, run `check_source_receipt.py BINARY WORKTREE`.
 It independently hashes the requested Git worktree and verifies the binary's
 `--build-receipt` revision, canonical source root and source digest. A mismatch

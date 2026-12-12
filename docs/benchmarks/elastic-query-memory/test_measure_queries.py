@@ -60,6 +60,29 @@ class QueryReceiptTests(unittest.TestCase):
             report.update(mode="fixed", elastic_quantum_bytes=None)
             self.assertEqual(measure_queries.summarize(report, manifest, "fixed")["queries"], 2)
 
+    def test_split_budgets_require_requested_setup_and_measured_limits(self):
+        with tempfile.TemporaryDirectory() as directory:
+            manifest, report = self.fixture(Path(directory))
+            definition = json.loads(manifest.read_text())
+            definition.update(fixture_setup_pool_bytes=256 << 20, pool_bytes=32 << 20,
+                              max_read_result_payload_bytes=1 << 20, batch_payload_bytes=1 << 20)
+            manifest.write_text(json.dumps(definition))
+            report.update(manifest_sha256=measure_queries.sha256(manifest),
+                          fixture_setup_pool_bytes=256 << 20,
+                          governor_budget_before_warmup=32 << 20,
+                          max_read_result_payload_bytes=1 << 20, batch_payload_bytes=1 << 20)
+            self.assertEqual(measure_queries.summarize(report, manifest, "fixed")["queries"], 2)
+            for field, wrong in (("fixture_setup_pool_bytes", 64 << 20),
+                                 ("governor_budget_before_warmup", 256 << 20)):
+                with self.assertRaisesRegex(ValueError, "governor budget mismatch"):
+                    measure_queries.summarize({**report, field: wrong}, manifest, "fixed")
+            with self.assertRaisesRegex(ValueError, "result limit mismatch"):
+                measure_queries.summarize(
+                    {**report, "max_read_result_payload_bytes": 2 << 20}, manifest, "fixed")
+            with self.assertRaisesRegex(ValueError, "batch limit mismatch"):
+                measure_queries.summarize(
+                    {**report, "batch_payload_bytes": 2 << 20}, manifest, "fixed")
+
     def test_complete_inventory_and_warmup_exclusion(self):
         with tempfile.TemporaryDirectory() as directory:
             manifest, report = self.fixture(Path(directory))

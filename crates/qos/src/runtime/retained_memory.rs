@@ -133,7 +133,7 @@ impl RuntimeRetainedMemory {
         if additional_bytes == 0 {
             return Ok(());
         }
-        if self.bytes.checked_add(additional_bytes).is_none() {
+        let Some(total) = self.bytes.checked_add(additional_bytes) else {
             self.governor.note_memory_refusal();
             return Err(admission_error_value(
                 RuntimeAdmissionCode::MemorySaturated,
@@ -141,6 +141,19 @@ impl RuntimeRetainedMemory {
                 0,
                 false,
             ));
+        };
+        if self.governor.process_memory_policy.is_none() {
+            // The existing owner can absorb this charge directly. A separate
+            // reservation is needed only to transfer process-policy backing.
+            let backing = self.governor.charge_retained_memory(
+                priority,
+                additional_bytes,
+                self.bytes,
+                false,
+            )?;
+            debug_assert!(backing.is_none());
+            self.bytes = total;
+            return Ok(());
         }
         let mut extra = self.governor.reserve_retained_memory_with_floor(
             priority,
@@ -277,6 +290,22 @@ impl RuntimeGovernorInner {
         irreducible_bytes: u64,
         progress_floor: bool,
     ) -> Result<RuntimeRetainedMemory, RuntimeAdmissionError> {
+        let process_memory =
+            self.charge_retained_memory(priority, bytes, irreducible_bytes, progress_floor)?;
+        Ok(RuntimeRetainedMemory::from_admitted(
+            self.clone(),
+            bytes,
+            process_memory,
+        ))
+    }
+
+    fn charge_retained_memory(
+        &self,
+        priority: RuntimeWorkPriority,
+        bytes: u64,
+        irreducible_bytes: u64,
+        progress_floor: bool,
+    ) -> Result<Option<ProcessMemoryReservation>, RuntimeAdmissionError> {
         let result = self.admit_retained_memory(priority, bytes, irreducible_bytes, progress_floor);
         if result.is_err() {
             self.note_memory_refusal();
@@ -285,12 +314,12 @@ impl RuntimeGovernorInner {
     }
 
     fn admit_retained_memory(
-        self: &Arc<Self>,
+        &self,
         priority: RuntimeWorkPriority,
         bytes: u64,
         irreducible_bytes: u64,
         progress_floor: bool,
-    ) -> Result<RuntimeRetainedMemory, RuntimeAdmissionError> {
+    ) -> Result<Option<ProcessMemoryReservation>, RuntimeAdmissionError> {
         let mut state = mutex_lock(&self.state);
         let capacity = self.process_memory_policy.as_ref().map_or(
             state.limits.memory_capacity_bytes,
@@ -358,11 +387,7 @@ impl RuntimeGovernorInner {
             })
             .transpose()?;
         state.admitted_memory_bytes += bytes;
-        Ok(RuntimeRetainedMemory {
-            governor: self.clone(),
-            bytes,
-            process_memory,
-        })
+        Ok(process_memory)
     }
 }
 

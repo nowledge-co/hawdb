@@ -28,6 +28,16 @@ def summarize(report, manifest, mode, allow_resource_refusals=False):
     if report["manifest_sha256"] != sha256(manifest):
         raise ValueError("probe manifest mismatch")
     definition = json.loads(manifest.read_text())
+    if definition.get("fixture_setup_pool_bytes") is not None:
+        if (report.get("fixture_setup_pool_bytes") != definition["fixture_setup_pool_bytes"]
+                or report.get("governor_budget_before_warmup") != definition["pool_bytes"]):
+            raise ValueError("probe setup or measured governor budget mismatch")
+    if (definition.get("max_read_result_payload_bytes") is not None
+            and report.get("max_read_result_payload_bytes") != definition["max_read_result_payload_bytes"]):
+        raise ValueError("probe result limit mismatch")
+    if (definition.get("batch_payload_bytes") is not None
+            and report.get("batch_payload_bytes") != definition["batch_payload_bytes"]):
+        raise ValueError("probe batch limit mismatch")
     if "elastic_quantum_bytes" in definition:
         expected_quantum = None if mode == "fixed" else definition["elastic_quantum_bytes"]
         if "elastic_quantum_bytes" not in report or report["elastic_quantum_bytes"] != expected_quantum:

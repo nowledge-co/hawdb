@@ -460,12 +460,21 @@ and resume, benefit weights, and overflowing demand sums at maximum capacity.
 Active growth reuses its locked target decision and publishes only the spare
 capacity delta. Controls verify pending-floor protection, retained ownership,
 refused growth, unused-credit return and governor-failure rollback.
+Retained governor growth without a process policy updates the existing owner
+directly. The runtime control covers transient and hard refusals, one charge
+on successful growth, and exact refund after dropping both owners.
 Replay: `cargo test --locked -p hawdb-qos elastic_memory:: -- --test-threads=1`.
 The manual controller's explicit baseline-mode control verifies that both the
 executed argument and raw report retain the selected policy. This supports
 same-policy before/after optimization measurements without relabelling results.
 Quantum controls verify the default, positive explicit settings, refusal of
 invalid values before fixture creation, and detection of receipt mismatches.
+The split-budget CLI control reopens a persisted fixture with a lower measured
+governor budget. Both modes return exact reads when admitted; at the smaller
+ceiling, fixed gives a typed memory admission refusal and elastic still
+returns exact rows. Both complete with smaller explicit result and batch
+allowances under that same governor budget. Invalid setup ceilings, result
+and batch limits, and mismatched receipt budgets are rejected.
 
 Manual source-receipt qualification uses `check_source_receipt.py BINARY WORKTREE`
 after each build. Shared-target control/candidate builds must match their own
