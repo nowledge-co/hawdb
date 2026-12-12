@@ -309,15 +309,26 @@ fn elastic_prepared_queue_waits_before_taking_cpu_or_governor_memory() {
     engine
         .runtime()
         .block_on(async {
-            let before = engine.runtime_snapshot();
-            let held = engine
-                .clone()
-                .elastic_planning
-                .acquire(u64::MAX, &RuntimeTaskContext::default(), Duration::ZERO)
-                .await
-                .unwrap()
-                .0;
-            for abandon in [true, false] {
+            enum Action {
+                DropPreparing,
+                DropQueued,
+                CompleteDirect,
+                CompleteRebuilt,
+            }
+            for action in [
+                Action::DropPreparing,
+                Action::DropQueued,
+                Action::CompleteDirect,
+                Action::CompleteRebuilt,
+            ] {
+                let before = engine.runtime_snapshot();
+                let held = engine
+                    .clone()
+                    .elastic_planning
+                    .acquire(u64::MAX, &RuntimeTaskContext::default(), Duration::ZERO)
+                    .await
+                    .unwrap()
+                    .0;
                 let observation = ElasticQueryObservation::default();
                 let mut pending = Box::pin(query_elastic_tokio_observed(
                     engine,
@@ -338,12 +349,57 @@ fn elastic_prepared_queue_waits_before_taking_cpu_or_governor_memory() {
                 assert_eq!(queued.admitted_memory_bytes, before.admitted_memory_bytes);
                 assert_eq!(pool.snapshot().pending_queries, 0);
                 assert_eq!(pool.snapshot().granted_bytes, 0);
-                if abandon {
+                if matches!(action, Action::DropPreparing) {
                     drop(pending);
                     assert!(observation.report().caller_abandoned);
                     continue;
                 }
-                drop(held);
+                if matches!(action, Action::CompleteDirect) {
+                    drop(held);
+                } else {
+                    let bytes = n(8 << 20);
+                    let other = pool
+                        .request(
+                            crate::experimental::ElasticMemoryPolicy::new(bytes, bytes, bytes)
+                                .unwrap(),
+                        )
+                        .unwrap()
+                        .try_admit()
+                        .unwrap()
+                        .unwrap();
+                    drop(held);
+                    std::future::poll_fn(|cx| {
+                        assert!(pending.as_mut().poll(cx).is_pending());
+                        if pool.snapshot().pending_queries == 1 {
+                            Poll::Ready(())
+                        } else {
+                            Poll::Pending
+                        }
+                    })
+                    .await;
+                    // The pending query released its plan and CPU but still needs
+                    // a slot to rebuild. The only byte charge is the other owner.
+                    let blocked = engine.runtime_snapshot();
+                    assert_eq!(blocked.admitted_memory_bytes, bytes.get());
+                    assert_eq!(blocked.active_cpu_slots, 0);
+                    assert!(matches!(
+                        engine
+                            .elastic_planning
+                            .acquire(u64::MAX, &RuntimeTaskContext::default(), Duration::ZERO)
+                            .await,
+                        Err(crate::experimental::ElasticMemoryError::TimedOut)
+                    ));
+                    if matches!(action, Action::DropQueued) {
+                        drop(pending);
+                        assert!(observation.report().caller_abandoned);
+                        assert_eq!(pool.snapshot().pending_queries, 0);
+                        drop(other);
+                        assert_eq!(pool.snapshot().granted_bytes, 0);
+                        // The next iteration immediately needs the entire gate.
+                        continue;
+                    }
+                    drop(other);
+                }
                 let result = pending.await.unwrap();
                 assert_eq!(
                     result
@@ -354,9 +410,13 @@ fn elastic_prepared_queue_waits_before_taking_cpu_or_governor_memory() {
                         .collect::<Vec<_>>(),
                     vec![Value::Int(1), Value::Int(2)]
                 );
+                let _all = engine
+                    .elastic_planning
+                    .acquire(u64::MAX, &RuntimeTaskContext::default(), Duration::ZERO)
+                    .await
+                    .unwrap();
                 drop(result);
                 assert_eq!(pool.snapshot().granted_bytes, 0);
-                break;
             }
         })
         .unwrap();

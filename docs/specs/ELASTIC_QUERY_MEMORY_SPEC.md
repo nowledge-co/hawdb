@@ -91,9 +91,12 @@ memory admission timeout. No CPU slot, memory grant or pool queue entry is
 held during that wait. A queued plan keeps its slot through preparation and
 execution. The blocking worker boxes the plan under its original planning
 charge, so the admission future and scheduler move only the pointer and
-ownership guards. Discarding a plan before waiting on a grant or CPU returns
-its slot. Rebuilds continue to charge the query directly. This trades planning
-concurrency for execution progress under pressure. A queued rebuild can still
+ownership guards. Discarding a plan before waiting on memory or CPU releases
+its byte charge. The query keeps its scheduling slot through any rebuild until
+execution ends or the work is abandoned. Otherwise new plans can crowd out
+rebuilds. Reacquiring a slot while holding a grant would risk a circular wait.
+Rebuilds still charge the query directly. This can delay other queued work
+on the same engine, including work from another pool. A queued rebuild can still
 exceed a small query cap even when the original preparation could fit.
 
 After admission and compatibility checks, eligible Tokio batch plans borrow

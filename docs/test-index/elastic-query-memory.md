@@ -247,8 +247,10 @@ Weighted planning admission uses the runtime Tokio elastic memory tests
 They check the per-task scheduling threshold, whole-plan rounding, oversized
 exclusive admission, cancellation, timeout and capacity return. The embedded
 tests below hold the shared gate across engine clones and check that waiting
-and abandonment consume no CPU, governor bytes or pool owner. After release
-the query must return the exact ordered rows.
+and abandonment consume no CPU, governor bytes or pool owner. Discarding
+the plan on a pool wait releases its byte charge while preserving its slot.
+Abandonment returns the slot. On successful execution the slot returns even
+while the caller holds the exact ordered result.
 
 Automatic Tokio prepared-read integration is owned by
 `embedded_tokio::concurrency_tests::elastic_prepared_*` in the existing

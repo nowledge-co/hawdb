@@ -186,7 +186,7 @@ async fn run_prepared<G: Send + 'static>(
     let mut pending = pool.request(policy)?;
     observation.attach(pending.observation());
     observation.phase(ElasticQueryPhase::Queued);
-    let mut prepared = Some((prepared, guard));
+    let mut prepared = Some(prepared);
     let planning_bytes = input.planning_request(request.priority).memory_bytes;
     let (owner, prepaid_rebuild) = match pending.try_admit() {
         Ok(Some(owner)) => (owner, false),
@@ -234,7 +234,7 @@ async fn run_prepared<G: Send + 'static>(
                     request_owner.snapshot().granted_bytes.saturating_add(
                         prepared
                             .and_then(Option::as_ref)
-                            .map_or(0, |(plan, _)| plan.planning_memory_bytes()),
+                            .map_or(0, |plan| plan.planning_memory_bytes()),
                     ),
                 )
             },
@@ -252,16 +252,17 @@ async fn run_prepared<G: Send + 'static>(
                 },
             ),
             move |prepared, context| {
+                // Dropping a prepared plan only defers its planning work.
+                // Keep its scheduling slot through a possible rebuild without
+                // retaining the old governor charge or reacquiring under load.
+                let _planning_slot = guard;
                 let activity = activity;
                 activity.start();
                 let planning = embedded.view().map_err(ElasticQueryError::Query)?;
                 input
                     .validate_source(&planning.sql_planning.identity)
                     .map_err(ElasticQueryError::Query)?;
-                let compatible = prepared
-                    .flatten()
-                    .filter(|(p, _)| planning.accepts_prepared(p));
-                let (compatible, _guard) = compatible.unzip();
+                let compatible = prepared.flatten().filter(|p| planning.accepts_prepared(p));
                 let (prepared, rebuild_charges) = if let Some(prepared) = compatible {
                     // This is the same plan whose checked requirements the
                     // owner was admitted with.
