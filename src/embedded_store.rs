@@ -2494,6 +2494,9 @@ fn vector_fallback_reason_code(
         SearchFallbackReasonCode::DiskAnnCacheBudgetExceeded => {
             Some(hawdb_executor::VectorFallbackReasonCode::DiskAnnCacheBudgetExceeded)
         }
+        SearchFallbackReasonCode::DiskAnnGraphUnavailable => {
+            Some(hawdb_executor::VectorFallbackReasonCode::DiskAnnGraphUnavailable)
+        }
         SearchFallbackReasonCode::QueryEmbeddingMissing => {
             Some(hawdb_executor::VectorFallbackReasonCode::QueryEmbeddingMissing)
         }

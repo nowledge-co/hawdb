@@ -26,8 +26,9 @@ earlier pairs that do not fit, no merge when no prefix fits (work plan and
 compaction agree), a three-segment run shrinking to its fitting pair, and
 building the selected merges within a budget of exactly three 2-d vectors.
 `issue_2098_diskann_bound_at_default_budget_and_mem_dimension` pins the bound
-at the 128 MiB default and d = 1024 (30,775 vectors; two full segments merge,
-four do not) and that the default 256 MiB reservation leaves the full budget
+at the 128 MiB default and d = 1024 (30,775 vectors for the heap-copy build;
+the selector now charges the mapped bound, `mapped_diskann_bound_at_default_budget_and_mem_dimension`:
+556,902 vectors) and that the default 256 MiB reservation leaves the full budget
 beside the lexical build memory.
 `issue_2098_scaled_compaction_of_full_segments_fits_diskann_budget` (512-vector
 1024-d deltas, budget = bound(768)) merges once and then stops with

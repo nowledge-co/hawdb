@@ -291,7 +291,7 @@ pub use recall_validation::{
     MAX_VECTOR_RECALL_VALIDATION_TOP_K, MINIMUM_VECTOR_QUALIFICATION_DOCUMENT_COUNT,
     VECTOR_RECALL_PRODUCTION_QUALIFICATION_PROTOCOL, VECTOR_RECALL_VALIDATION_PROTOCOL,
 };
-pub use snapshot_writer::SearchCheckpointReport;
+pub use snapshot_writer::{SearchCheckpointReport, SEARCH_STALE_SPILL_SWEEP_FAILED_CODE};
 use vector_execution::{execute_search_vector_plan, SearchVectorExecutionRequest};
 
 #[cfg(feature = "vector-search")]
@@ -619,6 +619,9 @@ pub enum SearchFallbackReasonCode {
     CompressedVectorProjectionUnavailable,
     CompressedVectorBudgetExceeded,
     DiskAnnCacheBudgetExceeded,
+    /// The persisted vector generation has no DiskANN graph, so the default
+    /// vector search used the exact scalar scan instead of graph navigation.
+    DiskAnnGraphUnavailable,
     QueryEmbeddingMissing,
     TextQueryEmpty,
     /// The analyzed text query exceeded the scored-term cap; only its most
@@ -638,6 +641,7 @@ impl SearchFallbackReasonCode {
                 "compressed_vector_budget_exceeded"
             }
             SearchFallbackReasonCode::DiskAnnCacheBudgetExceeded => "diskann_cache_budget_exceeded",
+            SearchFallbackReasonCode::DiskAnnGraphUnavailable => "diskann_graph_unavailable",
             SearchFallbackReasonCode::QueryEmbeddingMissing => "query_embedding_missing",
             SearchFallbackReasonCode::TextQueryEmpty => "text_query_empty",
             SearchFallbackReasonCode::TextQueryTermsReduced => "text_query_terms_reduced",
@@ -661,6 +665,7 @@ impl FromStr for SearchFallbackReasonCode {
             "diskann_cache_budget_exceeded" => {
                 Ok(SearchFallbackReasonCode::DiskAnnCacheBudgetExceeded)
             }
+            "diskann_graph_unavailable" => Ok(SearchFallbackReasonCode::DiskAnnGraphUnavailable),
             "query_embedding_missing" => Ok(SearchFallbackReasonCode::QueryEmbeddingMissing),
             "text_query_empty" => Ok(SearchFallbackReasonCode::TextQueryEmpty),
             "text_query_terms_reduced" => Ok(SearchFallbackReasonCode::TextQueryTermsReduced),
@@ -3081,6 +3086,54 @@ impl SearchIndex {
         self.checkpoint_with_report().map(|_| ())
     }
 
+    /// Whether the latest persisted vector artifact is a graph-less RaBitQ
+    /// projection that an ordinary (unbound, non-explicit) checkpoint would now
+    /// replace with a DiskANN graph. True for stores written before graphs were
+    /// built at every scale: their default vector queries scan exactly and
+    /// report `diskann_graph_unavailable`. An explicit RaBitQ choice or a bound
+    /// vector index descriptor is never reported.
+    #[cfg(feature = "vector-search")]
+    pub fn vector_graph_repair_needed(&self) -> Result<bool> {
+        let Some(path) = &self.path else {
+            return Ok(false);
+        };
+        if self.vector_index_descriptor.is_some()
+            || self.rabitq_checkpoint.is_some()
+            || self.documents.values().all(|row| row.embedding.is_none())
+        {
+            return Ok(false);
+        }
+        let Some((_, artifact)) = latest_rabitq_artifact(path)? else {
+            return Ok(false);
+        };
+        let mut magic = [0u8; 8];
+        let mut file = fs::File::open(artifact)?;
+        match std::io::Read::read_exact(&mut file, &mut magic) {
+            Ok(()) => Ok(&magic != b"HDANN002"),
+            // A file shorter than the magic cannot be a graph artifact.
+            Err(error) if error.kind() == std::io::ErrorKind::UnexpectedEof => Ok(true),
+            Err(error) => Err(error.into()),
+        }
+    }
+
+    /// Governed repair of [`Self::vector_graph_repair_needed`]: publishes one
+    /// checkpoint that builds the missing DiskANN graph under the task's CPU,
+    /// memory and cancellation budget. A stopped task publishes nothing and
+    /// removes its spill file; the repair restarts from scratch on the next
+    /// call (it is interruptible, not resumable). Returns `None` when no repair
+    /// is needed.
+    #[cfg(feature = "vector-search")]
+    pub fn repair_vector_graph_with_context(
+        &self,
+        task: &RuntimeTaskContext,
+    ) -> Result<Option<SearchCheckpointReport>> {
+        if !self.vector_graph_repair_needed()? {
+            return Ok(None);
+        }
+        self.require_unregistered_publication()?;
+        self.checkpoint_with_task(None, task).map(Some)
+    }
+
     pub fn checkpoint_with_report(&self) -> Result<SearchCheckpointReport> {
         self.require_unregistered_publication()?;
         self.checkpoint_with_lease(None)
@@ -3155,6 +3208,11 @@ impl SearchIndex {
             };
             let generation =
                 out_of_core::next_generation(path, self.lexical_config.max_manifest_bytes.get())?;
+            // The exclusive publication lease is held: a spill left by a killed
+            // checkpoint is stale whatever this checkpoint builds. A failed
+            // sweep is only a disk leak: it is reported, never fatal.
+            #[cfg(feature = "vector-search")]
+            let spill_sweep = resident_diskann::artifact::sweep_stale_spills(publication_lease);
             #[cfg(feature = "vector-search")]
             let (generation, rabitq_bytes_written, rabitq) =
                 self.write_rabitq_projection(path, generation, task, publication_lease)?;
@@ -3212,11 +3270,18 @@ impl SearchIndex {
                         sha256: snapshot.encoded_sha256.to_string(),
                     });
             }
-            Ok(snapshot.finish(
+            #[cfg_attr(not(feature = "vector-search"), allow(unused_mut))]
+            let mut report = snapshot.finish(
                 publication.generation,
                 projection_bytes_written,
                 Some(SearchProjectionCleanupOutcome::from(&cleanup)),
-            ))
+            );
+            #[cfg(feature = "vector-search")]
+            {
+                report.stale_spills_removed = spill_sweep.removed;
+                report.stale_spill_sweep_failures = spill_sweep.failures;
+            }
+            Ok(report)
         })();
         if let Some(telemetry) = &self.telemetry {
             let (byte_count, generation) = result

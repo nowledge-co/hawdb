@@ -168,12 +168,14 @@ pub struct SearchOutOfCoreGenerationBuildOptions {
     pub cleanup_options: SearchProjectionCleanupOptions,
 }
 
-/// Default `rabitq_build_memory_bytes`: the vector index build budget. At
-/// d = 1024 a DiskANN build needs about 4.36 KB per vector, so 128 MiB fits
-/// 30,775 vectors: a merge of two full 8,192-document segments and more
-/// (#2098). It is a cap, charged only as needed, inside the build's memory
-/// reservation (`working_memory_bytes`, 256 MiB by default for incremental
-/// maintenance).
+/// Default `rabitq_build_memory_bytes`: the vector index build budget. The
+/// build navigates a memory-mapped spill of the source vectors, so it charges
+/// only graph, scratch and build state (about 241 B per vector at d = 1024 and
+/// degree 32): 128 MiB fits 556,902 vectors by memory alone. Compaction
+/// selection additionally caps one merge by build work
+/// (`MAX_DISKANN_MERGE_VECTORS`). The budget is a cap, charged only as needed,
+/// inside the build's memory reservation (`working_memory_bytes`, 256 MiB by
+/// default for incremental maintenance) (#2098).
 const DEFAULT_RABITQ_BUILD_MEMORY_BYTES: usize = 128 * 1024 * 1024;
 /// Default `lexical_build_memory_bytes`.
 const DEFAULT_LEXICAL_BUILD_MEMORY_BYTES: usize = 32 * 1024 * 1024;

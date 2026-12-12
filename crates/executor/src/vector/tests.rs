@@ -184,6 +184,10 @@ fn vector_observability_codes_have_stable_strings() {
         VectorFallbackReasonCode::DiskAnnCacheBudgetExceeded.as_str(),
         "diskann_cache_budget_exceeded"
     );
+    assert_eq!(
+        VectorFallbackReasonCode::DiskAnnGraphUnavailable.as_str(),
+        "diskann_graph_unavailable"
+    );
 }
 
 #[test]

@@ -188,6 +188,7 @@ pub enum VectorFallbackReasonCode {
     CompressedVectorProjectionUnavailable,
     CompressedVectorBudgetExceeded,
     DiskAnnCacheBudgetExceeded,
+    DiskAnnGraphUnavailable,
     QueryEmbeddingMissing,
 }
 
@@ -201,6 +202,7 @@ impl VectorFallbackReasonCode {
             }
             Self::CompressedVectorBudgetExceeded => "compressed_vector_budget_exceeded",
             Self::DiskAnnCacheBudgetExceeded => "diskann_cache_budget_exceeded",
+            Self::DiskAnnGraphUnavailable => "diskann_graph_unavailable",
             Self::QueryEmbeddingMissing => "query_embedding_missing",
         }
     }

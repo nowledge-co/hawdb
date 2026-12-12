@@ -25,6 +25,12 @@ use serde::Serialize;
 use std::io::{Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
+/// Reason code reported when a checkpoint could not remove a stale spill file
+/// (see [`SearchCheckpointReport::stale_spill_sweep_failures`]). The report
+/// carries the count only; the failed paths are left in place and retried by the
+/// next checkpoint.
+pub const SEARCH_STALE_SPILL_SWEEP_FAILED_CODE: &str = "search_stale_spill_sweep_failed";
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 pub struct SearchCheckpointReport {
     /// Number of logical documents included in the checkpoint.
@@ -45,6 +51,13 @@ pub struct SearchCheckpointReport {
     /// Generation cleanup run after publication; `None` for in-memory indexes.
     /// A `retry_required` outcome leaves superseded generations on disk.
     pub projection_cleanup: Option<crate::SearchProjectionCleanupOutcome>,
+    /// Stale `search_rabitq.N.hawdb.source` spills of killed checkpoints that
+    /// this checkpoint removed under its publication lease.
+    pub stale_spills_removed: usize,
+    /// Stale spills (or the directory listing) this checkpoint could not
+    /// remove, reason code [`SEARCH_STALE_SPILL_SWEEP_FAILED_CODE`]. A failed sweep
+    /// is a disk leak, never a failed checkpoint; the next checkpoint retries.
+    pub stale_spill_sweep_failures: usize,
 }
 
 impl SearchCheckpointReport {
@@ -58,6 +71,8 @@ impl SearchCheckpointReport {
             projection_bytes_written: 0,
             snapshot_streamed: false,
             projection_cleanup: None,
+            stale_spills_removed: 0,
+            stale_spill_sweep_failures: 0,
         }
     }
 }
@@ -90,6 +105,8 @@ impl SearchSnapshotWriteReport {
             projection_bytes_written,
             snapshot_streamed: true,
             projection_cleanup,
+            stale_spills_removed: 0,
+            stale_spill_sweep_failures: 0,
         }
     }
 }

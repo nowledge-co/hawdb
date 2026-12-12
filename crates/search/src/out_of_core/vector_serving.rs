@@ -596,14 +596,29 @@ impl SearchOutOfCoreReader {
                 .map_err(RabitqScanError::into_error);
         }
         match options.compressed {
-            CompressedVectorSearchMode::Disabled => self.scan_scalar_vector_scores(
-                query_embedding,
-                candidate_set,
-                retained_limit,
-                vector_execution_options,
-                metrics,
-                options.query,
-            ),
+            CompressedVectorSearchMode::Disabled => {
+                #[cfg_attr(not(feature = "vector-search"), allow(unused_mut))]
+                let mut scan = self.scan_scalar_vector_scores(
+                    query_embedding,
+                    candidate_set,
+                    retained_limit,
+                    vector_execution_options,
+                    metrics,
+                    options.query,
+                )?;
+                // A default (non-exact) query over vector layers without a
+                // DiskANN graph is an exact scan; never leave that silent.
+                #[cfg(feature = "vector-search")]
+                if !vector_execution_options.exact && self.diskann_configured_but_graph_missing() {
+                    scan.fallback_reason_codes
+                        .push(SearchFallbackReasonCode::DiskAnnGraphUnavailable);
+                    scan.fallback_reasons.push(
+                        "one or more out-of-core vector layers have no DiskANN graph; used exact scalar vector segments"
+                            .to_string(),
+                    );
+                }
+                Ok(scan)
+            }
             CompressedVectorSearchMode::Preferred => {
                 #[cfg(feature = "vector-search")]
                 if self.segments.iter().all(|artifact| {
@@ -1583,6 +1598,48 @@ impl SearchOutOfCoreReader {
         Ok(self
             .vector_scoring()
             .metric(self.vector_index_descriptor()?.as_ref()))
+    }
+
+    /// Whether the store is configured for DiskANN yet a persisted vector
+    /// layer has no graph. A bound vector index declares its backend; an
+    /// unbound store has no recorded choice, so only a layer that lacks a
+    /// graph beside layers that have one is a missing graph. An all-RaBitQ
+    /// unbound store is indistinguishable from an explicit RaBitQ choice, so
+    /// its exact default scan is not reported here;
+    /// `SearchIndex::vector_graph_repair_needed` sees the explicit choice.
+    #[cfg(feature = "vector-search")]
+    fn diskann_configured_but_graph_missing(&self) -> bool {
+        let mut with_graph = 0usize;
+        let mut without_graph = 0usize;
+        for artifact in &self.segments {
+            if !Self::layer_has_vectors(artifact) {
+                continue;
+            }
+            if artifact
+                .rabitq_projection
+                .as_ref()
+                .is_some_and(|value| value.is_diskann())
+            {
+                with_graph += 1;
+            } else {
+                without_graph += 1;
+            }
+        }
+        if without_graph == 0 {
+            return false;
+        }
+        let bound_diskann = self
+            .manifest
+            .vector_index_binding
+            .as_deref()
+            .and_then(|binding| crate::vector_index::decode(binding).ok())
+            .is_some_and(|definition| {
+                matches!(
+                    definition.backend(),
+                    hawdb_core::VectorIndexBackend::DiskAnn { .. }
+                )
+            });
+        bound_diskann || with_graph > 0
     }
 
     #[cfg(feature = "vector-search")]

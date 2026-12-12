@@ -24,7 +24,7 @@ mod parallel_build_tests;
 mod tests;
 
 pub use artifact::{DiskAnnArtifactIdentity, DiskAnnArtifactMetadata, FileDiskAnn};
-pub use build::{DiskAnnBuildConfig, DiskAnnIndex, LsgBuildConfig};
+pub use build::{DiskAnnBuildConfig, DiskAnnIndex, LsgBuildConfig, MappedVectors};
 
 /// A single immutable graph. Ordinals and links must belong to this same view.
 /// Implementations validate links, dimensions and vector payloads before serving.

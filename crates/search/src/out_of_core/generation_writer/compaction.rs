@@ -33,12 +33,16 @@ use std::num::{NonZeroU32, NonZeroU64, NonZeroUsize};
 
 mod segment_counts;
 mod slices;
+#[cfg(test)]
+pub(in crate::out_of_core::generation_writer) mod slices_for_tests {
+    pub(in crate::out_of_core::generation_writer) use super::slices::backoff;
+}
 mod streaming;
 
 pub(in crate::out_of_core) use segment_counts::segment_counts;
 pub use segment_counts::SearchProjectionSegmentCounts;
 
-use slices::{unfinished_rounds, SliceGate};
+use slices::{backoff, unfinished_rounds, SliceGate};
 
 /// Selection limits for one immutable out-of-core segment compaction.
 ///
@@ -303,6 +307,16 @@ pub enum SearchOutOfCoreSegmentCompactionStopReason {
     Deferred(QosAdmissionCode),
     /// The QoS scheduler rejected the work before it began.
     Rejected(QosAdmissionCode),
+    /// A previous scheduled merge on this root failed after at least five
+    /// seconds of build work (cancelled late, errored; a busy publication
+    /// lease or an early refusal does not count) and the retry backoff has not elapsed: the
+    /// round did no work. `failures` consecutive failures delay the next
+    /// attempt by `60 s * 2^(failures - 1)`, capped at four hours; a completed
+    /// merge or an empty selection clears it. Kept per process.
+    BackedOff {
+        failures: u64,
+        retry_after: hawdb_core::time::Duration,
+    },
     /// The scheduler admitted the work and the attempt completed.
     Completed,
 }
@@ -489,6 +503,18 @@ pub(super) fn scheduled(
     task: RuntimeTaskContext,
     host_admission: Option<HostAdmission>,
 ) -> Result<ScheduledSearchOutOfCoreSegmentCompactionReport> {
+    if let Some((failures, retry_after)) = backoff::remaining(&reader.root) {
+        return Ok(ScheduledSearchOutOfCoreSegmentCompactionReport {
+            compaction: None,
+            skipped_for_vector_budget: 0,
+            stop_reason: SearchOutOfCoreSegmentCompactionStopReason::BackedOff {
+                failures,
+                retry_after,
+            },
+            consecutive_unfinished_rounds: unfinished_rounds::count(&reader.root),
+        });
+    }
+    let started = hawdb_core::time::Instant::now();
     let result = schedule_round(
         reader,
         scheduler,
@@ -503,6 +529,7 @@ pub(super) fn scheduled(
             match report.stop_reason {
                 SearchOutOfCoreSegmentCompactionStopReason::Completed => {
                     unfinished_rounds::clear(&reader.root);
+                    backoff::clear(&reader.root);
                 }
                 // Nothing to merge resets the count; merges blocked by the
                 // vector build budget leave it unfinished.
@@ -510,10 +537,12 @@ pub(super) fn scheduled(
                     if report.skipped_for_vector_budget == 0 =>
                 {
                     unfinished_rounds::clear(&reader.root);
+                    backoff::clear(&reader.root);
                 }
                 SearchOutOfCoreSegmentCompactionStopReason::NoEligibleSegments
                 | SearchOutOfCoreSegmentCompactionStopReason::Deferred(_)
-                | SearchOutOfCoreSegmentCompactionStopReason::Rejected(_) => {
+                | SearchOutOfCoreSegmentCompactionStopReason::Rejected(_)
+                | SearchOutOfCoreSegmentCompactionStopReason::BackedOff { .. } => {
                     report.consecutive_unfinished_rounds = unfinished_rounds::record(&reader.root);
                 }
             }
@@ -521,6 +550,11 @@ pub(super) fn scheduled(
         }
         Err(error) => {
             unfinished_rounds::record(&reader.root);
+            // Only a round that burned real build time backs off; a busy
+            // lease or early refusal is retried at the next tick.
+            if started.elapsed() >= backoff::min_work() {
+                backoff::record_failure(&reader.root);
+            }
             Err(error)
         }
     }
@@ -1018,10 +1052,13 @@ impl VectorBuildLimit {
         if vectors == 0 {
             return Ok(true);
         }
-        if vectors > u32::MAX as usize {
+        if vectors > u32::MAX as usize || vectors > MAX_DISKANN_MERGE_VECTORS {
             return Ok(false);
         }
-        match hawdb_vector_projection::diskann::DiskAnnIndex::build_memory_bound(
+        // The output builder spills its source and builds over a read-only
+        // mapping, so selection charges the mapped bound: graph, scratch and
+        // build state, without a per-vector heap copy.
+        match hawdb_vector_projection::diskann::DiskAnnIndex::build_memory_bound_mapped(
             vectors,
             self.dimension,
             self.config,
@@ -1041,6 +1078,18 @@ impl VectorBuildLimit {
         match *self {}
     }
 }
+
+/// Work cap of one merge, separate from the memory bound. The mapped build no
+/// longer charges the per-vector copy, so the memory bound alone would admit
+/// 556,902 vectors (about 2.8 hours single-threaded at the measured ~18 ms per
+/// inserted vector, and N x d x 4 bytes of spill). This caps one merge at about
+/// ten minutes of single-threaded build (32,768 x 18 ms ~ 9.8 min) and about
+/// 128 MiB of spill at d = 1024, equivalent to the former 30,775-vector
+/// effect. Raise it from measurements once #wg-hawdb:#20 speeds the build up,
+/// and replace it with a bound on inserted vectors once #wg-hawdb:#23 merges
+/// small layers into an existing graph instead of rebuilding it.
+#[cfg_attr(not(feature = "vector-search"), allow(dead_code))]
+pub(crate) const MAX_DISKANN_MERGE_VECTORS: usize = 32_768;
 
 /// Stored vectors in one active segment: an upper bound on the vectors its
 /// visible documents contribute to a compaction output.
@@ -1545,4 +1594,33 @@ fn segment_bytes(
                 .checked_add(bytes)
                 .ok_or_else(|| HawDBError::Storage("search segment byte count overflows".into()))
         })
+}
+
+#[cfg(all(test, feature = "vector-search"))]
+mod work_cap_tests {
+    use super::*;
+
+    /// One merge is capped by build work, not only by memory: the mapped bound
+    /// alone would admit 556,902 vectors at d = 1024 and the default 128 MiB.
+    #[test]
+    fn merge_selection_is_capped_by_build_work_beside_the_memory_bound() {
+        let backend = hawdb_core::VectorIndexBackend::default();
+        let config = crate::vector_index::diskann_build_config(backend, 128 << 20).unwrap();
+        let limit = VectorBuildLimit {
+            dimension: 1024,
+            config,
+        };
+        assert!(
+            hawdb_vector_projection::diskann::DiskAnnIndex::build_memory_bound_mapped(
+                MAX_DISKANN_MERGE_VECTORS + 1,
+                1024,
+                config
+            )
+            .is_ok(),
+            "the cap, not memory, must be what refuses this merge"
+        );
+        assert!(limit.fits(MAX_DISKANN_MERGE_VECTORS).unwrap());
+        assert!(!limit.fits(MAX_DISKANN_MERGE_VECTORS + 1).unwrap());
+        assert!(!limit.fits(556_902).unwrap());
+    }
 }

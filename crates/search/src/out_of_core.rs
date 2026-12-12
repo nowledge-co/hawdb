@@ -7478,6 +7478,71 @@ mod tests {
         fs::remove_dir_all(path).unwrap();
     }
 
+    /// `diskann_graph_unavailable` means "DiskANN is configured but a layer has
+    /// no graph". A plain RaBitQ store scans exactly by design and a DiskANN
+    /// store navigates its graph; neither reports it. A DiskANN store with one
+    /// layer lacking a graph (a delta whose zero vector keeps the legacy
+    /// encoding) reports it.
+    #[test]
+    #[cfg(feature = "vector-search")]
+    fn diskann_graph_unavailable_is_reported_only_where_diskann_is_configured() {
+        let code = |path: &Path| {
+            let reader = SearchOutOfCoreReader::open(path).unwrap();
+            reader
+                .search_with_options_compressed_vector_projection_mode(
+                    "",
+                    Some(&[1.0, 0.5]),
+                    SearchMode::Vector,
+                    options(1, None),
+                    CompressedVectorSearchMode::Disabled,
+                )
+                .unwrap()
+                .result
+                .fallback_reason_codes
+                .contains(&SearchFallbackReasonCode::DiskAnnGraphUnavailable)
+        };
+        for diskann in [false, true] {
+            let path = test_dir("diskann-graph-unavailable");
+            let mut index = SearchIndex::open(&path).unwrap();
+            if !diskann {
+                index.set_rabitq_projection_build_options(Default::default());
+            }
+            index.upsert(document(0, "team")).unwrap();
+            index.checkpoint().unwrap();
+            drop(index);
+            assert!(!code(&path), "diskann = {diskann}");
+        }
+        // Mixed layers: a DiskANN base plus a delta whose all-zero vector keeps
+        // the legacy RaBitQ encoding.
+        let path = test_dir("diskann-graph-unavailable-mixed");
+        let mut index = SearchIndex::open(&path).unwrap();
+        index.upsert(document(0, "team")).unwrap();
+        index.checkpoint().unwrap();
+        drop(index);
+        let reader = SearchOutOfCoreReader::open(&path).unwrap();
+        SearchOutOfCoreGenerationWriter::prepare_delta(
+            &reader,
+            crate::SearchProjectionDelta {
+                upserts: vec![crate::SearchProjectionRow {
+                    kind: crate::SearchProjectionKind::Memory,
+                    external_id: "zero".into(),
+                    title: "zero".into(),
+                    body: "zero vector".into(),
+                    embedding: Some(vec![0.0, 0.0]),
+                    source_id: None,
+                    metadata: BTreeMap::new(),
+                }],
+                ..Default::default()
+            },
+            Default::default(),
+        )
+        .unwrap()
+        .finish()
+        .unwrap();
+        drop(reader);
+        assert!(code(&path));
+    }
+
     #[test]
     #[cfg(feature = "vector-search")]
     fn out_of_core_vector_execution_options_enforce_memory_and_cancellation() {
