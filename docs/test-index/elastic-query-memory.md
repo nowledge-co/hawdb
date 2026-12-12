@@ -29,6 +29,11 @@ lane separately delivers one batch so a refused row transfer must recover
 without a producer handoff. Tied keys and offsets expose dropped, duplicated
 or reordered rows.
 
+The native `experimental_elastic_small_run_carry` control uses 168 rows
+with 4 KiB payloads, a 72 KiB pool, a 48 KiB blocking limit and the default
+run quota. Check full and limited counts and checksums, a spill-free small
+cutoff, zero live temporary bytes and return of all query grants.
+
 Additional focused replays:
 
 The weighted allocation tests distinguish measured demand from temporary

@@ -65,6 +65,23 @@ impl InputHeadroom {
         target != usize::MAX
             && resident.saturating_add(resident.div_ceil(rows).saturating_mul(2)) > target
     }
+
+    fn after_flush(
+        &mut self,
+        rows: usize,
+        runs: &mut Vec<spill::SpillRun>,
+        items: &[SortItem],
+        spill: &SpillBudgetTracker,
+        account: &QueryMemoryAccount,
+        task: Option<&RuntimeTaskContext>,
+    ) -> Result<()> {
+        // Consolidation can bring the run count back to a previous value.
+        self.run_target = None;
+        if rows <= 2 && runs.len() >= 8 && !has_expression_key(items) {
+            encoded::Merge::new(items, spill, task).compact_small_runs(runs, account)?;
+        }
+        Ok(())
+    }
 }
 
 fn has_expression_key(items: &[SortItem]) -> bool {
@@ -196,7 +213,16 @@ pub fn stream_sort_batches(
             operator.tracker.used_bytes,
             operator.rows.len(),
         ) {
+            let rows = operator.rows.len();
             operator.spill_rows()?;
+            headroom.after_flush(
+                rows,
+                &mut operator.runs,
+                operator.items,
+                &operator.spill_budget,
+                &operator.blocking_account,
+                operator.task_context,
+            )?;
         }
         Ok(BatchControl::Continue)
     })?;
@@ -438,7 +464,16 @@ pub fn stream_top_n_batches<P>(
                 operator.heap.len(),
             )
         {
+            let rows = operator.heap.len();
             operator.spill_heap()?;
+            headroom.after_flush(
+                rows,
+                &mut operator.runs,
+                operator.items,
+                &operator.spill_budget,
+                &operator.blocking_account,
+                operator.task_context,
+            )?;
         }
         Ok(BatchControl::Continue)
     })?;

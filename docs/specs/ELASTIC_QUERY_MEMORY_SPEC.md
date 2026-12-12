@@ -9,9 +9,10 @@ V1 and V2 name delivery milestones and benchmark controls. Hosts configure
 one elastic pool and one set of query limits. No version selector is required.
 The coordinator always protects progress floors, retained leases and hard
 limits. It distributes discretionary capacity fairly and can weight useful
-work when fresh evidence is available. Missing or stale estimates fall back
-to equal weights in the same coordinator. No query restarts or transfers its
-grants when the weighting changes.
+work when fresh evidence is available. Missing or stale estimates contribute
+no benefit bonus. Age can still raise a query's weight to prevent starvation.
+Disabling weighting restores equal weights in the same coordinator. No query
+restarts or transfers its grants when the weighting changes.
 
 Cache participation, benefit weighting and external graph state remain
 independent experimental capabilities during qualification. Fixed admission
@@ -547,6 +548,15 @@ during row transfer, the original key lease stays live. Sort and TopN may
 spill the resident state and retry that transfer once. Empty state, hard
 refusals, cancellation and spill failures propagate without another retry.
 
+One- or two-row pressure flushes can consume the remaining grant through
+run metadata alone. With at least eight live runs, encoded sort and partial
+TopN inspect at most the last 64 slots and combine at most four runs from
+the smallest eligible power-of-two byte class per handoff. The output keeps
+original ordinals. Only a successful flush retires inputs. An unavailable
+workspace defers this optional work before opening readers. Once started,
+a failed merge fails the query. The extra write consumes the existing
+cumulative spill quotas, so this does not guarantee completion at every limit.
+
 ### Operator capability boundary
 
 | State | V1 behavior | V2 candidate |
@@ -819,7 +829,8 @@ unchanged declarations into a claim that every binding has been exercised.
 
 Observed elastic execution now counts completed and interrupted intermediate
 compaction levels for shared pairwise compaction, expression sort and encoded
-sort. Parallel waves within one level count once. Error, cancellation and unwind
+sort. Each early four-way handoff merge counts as one pass.
+Parallel waves within one level count once. Error, cancellation and unwind
 settle entered scopes as interrupted; diagnostic callback panics never replace
 the original failure. Fixed execution creates no diagnostic allocation. These
 counters exclude final output replay and graph-index maintenance, and do not

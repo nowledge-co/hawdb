@@ -1439,6 +1439,24 @@ fn experimental_elastic_observation_preserves_terminal_cause_and_retained_owners
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 #[test]
 fn experimental_elastic_sort_spills_before_competing_row_growth_is_refused() {
+    check_sort_with_competing_demand(192, 96, 8192, false);
+}
+
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+#[test]
+fn experimental_elastic_small_run_carry() {
+    // A narrow live share makes run descriptors compete with each input.
+    // Keep the default cumulative run limit even under this pressure.
+    check_sort_with_competing_demand(72, 48, 4096, true);
+}
+
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+fn check_sort_with_competing_demand(
+    pool_kib: u64,
+    blocking_kib: usize,
+    width: usize,
+    aggregate: bool,
+) {
     use hawdb::experimental::{
         query_elastic_observed, ElasticMemoryError, ElasticMemoryPolicy, ElasticMemoryPool,
         ElasticQueryObservation, ElasticQueryOptions,
@@ -1458,15 +1476,15 @@ fn experimental_elastic_sort_spills_before_competing_row_growth_is_refused() {
     let memory = hawdb::executor::ExecutionMemoryConfig {
         spill_directory: path.clone(),
         min_spill_free_bytes: NonZeroU64::MIN,
-        blocking_operator_bytes: NonZeroUsize::new(96 << 10).unwrap(),
-        batch_payload_bytes: NonZeroUsize::new(16 << 10).unwrap(),
+        blocking_operator_bytes: NonZeroUsize::new(blocking_kib << 10).unwrap(),
+        batch_payload_bytes: NonZeroUsize::new(width * 2).unwrap(),
         ..Default::default()
     };
     let mut db = Database::new_with_config(DatabaseConfig {
         execution_memory: memory.clone(),
         ..Default::default()
     });
-    let capacity = 192 << 10;
+    let capacity = pool_kib << 10;
     let pool = ElasticMemoryPool::new(n(capacity), n(1024), NonZeroUsize::new(4).unwrap()).unwrap();
     let admit = || {
         pool.request(ElasticMemoryPolicy::new(n(1024), n(1024), n(capacity)).unwrap())
@@ -1483,14 +1501,19 @@ fn experimental_elastic_sort_spills_before_competing_row_growth_is_refused() {
         Err(ElasticMemoryError::Capacity)
     ));
     drop(anchor);
-    let params = BTreeMap::from([("payload".into(), Value::String("x".repeat(8192)))]);
+    let params = BTreeMap::from([("payload".into(), Value::String("x".repeat(width)))]);
     for (suffix, expected, spills) in [
         ("", 168, true),
         (" LIMIT 24", 24, true),
         (" LIMIT 3", 3, false),
     ] {
         let observation = ElasticQueryObservation::default();
-        let statement = format!("UNWIND range(1, 168) AS n WITH n, $payload AS payload ORDER BY n DESC{suffix} RETURN n, size(payload) AS bytes");
+        let projection = if aggregate {
+            "count(*) AS total, sum(n) AS checksum"
+        } else {
+            "n, size(payload) AS bytes"
+        };
+        let statement = format!("UNWIND range(1, 168) AS n WITH n, $payload AS payload ORDER BY n DESC{suffix} RETURN {projection}");
         let result = query_elastic_observed(
             &mut db,
             hawdb::QueryRequest::new(&statement).with_params(&params),
@@ -1499,15 +1522,27 @@ fn experimental_elastic_sort_spills_before_competing_row_growth_is_refused() {
             &observation,
         )
         .unwrap_or_else(|error| panic!("{statement}: {error:?}"));
-        assert_eq!(result.output.rows.len(), expected);
-        for (index, row) in result.output.rows.iter().enumerate() {
-            assert_eq!(row.get("n"), Some(&Value::Int(168 - index as i64)));
-            assert_eq!(row.get("bytes"), Some(&Value::Int(8192)));
+        if aggregate {
+            let total = expected as i64;
+            assert_eq!(result.output.rows.len(), 1);
+            let row = &result.output.rows[0];
+            assert_eq!(row.get("total"), Some(&Value::Int(total)));
+            assert_eq!(
+                row.get("checksum"),
+                Some(&Value::Int(total * (337 - total) / 2))
+            );
+        } else {
+            assert_eq!(result.output.rows.len(), expected);
+            for (index, row) in result.output.rows.iter().enumerate() {
+                assert_eq!(row.get("n"), Some(&Value::Int(168 - index as i64)));
+                assert_eq!(row.get("bytes"), Some(&Value::Int(width as i64)));
+            }
         }
         let report = observation.report().memory.unwrap();
         assert_eq!(report.events.spill_runs > 0, spills, "{statement}");
         assert!(report.diagnostics.peak_grant_bytes <= capacity - 1024);
         assert_eq!(memory.spill_pool_snapshot().unwrap().active_runs, 0);
+        assert_eq!(memory.spill_pool_snapshot().unwrap().active_bytes, 0);
         drop(result);
         assert_eq!(pool.snapshot().granted_bytes, peer.snapshot().granted_bytes);
     }
