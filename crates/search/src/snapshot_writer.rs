@@ -45,6 +45,13 @@ pub struct SearchCheckpointReport {
     /// Generation cleanup run after publication; `None` for in-memory indexes.
     /// A `retry_required` outcome leaves superseded generations on disk.
     pub projection_cleanup: Option<crate::SearchProjectionCleanupOutcome>,
+    /// Stale `search_rabitq.N.hawdb.source` spills of killed checkpoints that
+    /// this checkpoint removed under its publication lease.
+    pub stale_spills_removed: usize,
+    /// Stale spills (or the directory listing) this checkpoint could not
+    /// remove, reason code `search_stale_spill_sweep_failed`. A failed sweep
+    /// is a disk leak, never a failed checkpoint; the next checkpoint retries.
+    pub stale_spill_sweep_failures: usize,
 }
 
 impl SearchCheckpointReport {
@@ -58,6 +65,8 @@ impl SearchCheckpointReport {
             projection_bytes_written: 0,
             snapshot_streamed: false,
             projection_cleanup: None,
+            stale_spills_removed: 0,
+            stale_spill_sweep_failures: 0,
         }
     }
 }
@@ -90,6 +99,8 @@ impl SearchSnapshotWriteReport {
             projection_bytes_written,
             snapshot_streamed: true,
             projection_cleanup,
+            stale_spills_removed: 0,
+            stale_spill_sweep_failures: 0,
         }
     }
 }

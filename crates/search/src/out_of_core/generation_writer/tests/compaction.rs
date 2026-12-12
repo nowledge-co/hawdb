@@ -2437,3 +2437,36 @@ fn failed_scheduled_merge_backs_off_instead_of_restarting_every_tick() {
     drop(reader);
     fs::remove_dir_all(root).unwrap();
 }
+
+/// The production rule: a failed round that did no real work (here a
+/// pre-cancelled task) never starts a backoff, so it is retried at once.
+#[test]
+#[cfg(feature = "background-maintenance")]
+fn fast_failures_do_not_back_off_under_the_production_rule() {
+    use super::super::compaction::slices_for_tests::backoff;
+
+    let root = append_only_root("scheduled_compaction_fast_failure", 2);
+    let reader = SearchOutOfCoreReader::open(&root).unwrap();
+    let scheduler = LocalQosScheduler::new(LocalQosPolicy::default());
+    // `None` restores the real base and the real five-second minimum.
+    backoff::set_base_for_test(None);
+    for _ in 0..3 {
+        let token = RuntimeCancellationToken::new();
+        assert!(token.cancel());
+        assert!(
+            SearchOutOfCoreGenerationWriter::compact_scheduled_background_segments_with_context(
+                &reader,
+                &scheduler,
+                policy(256 * 1024 * 1024),
+                BackgroundWorkHint::default(),
+                Default::default(),
+                RuntimeTaskContext::without_deadline(token),
+            )
+            .is_err()
+        );
+        assert!(backoff::remaining(&root).is_none());
+    }
+    backoff::set_base_for_test(Some(hawdb_core::time::Duration::ZERO));
+    drop(reader);
+    fs::remove_dir_all(root).unwrap();
+}

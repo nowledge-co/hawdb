@@ -96,26 +96,52 @@ fn identity(
     })
 }
 
+/// What one stale-spill sweep did.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct SpillSweep {
+    pub(crate) removed: usize,
+    pub(crate) failures: usize,
+}
+
+fn is_spill_name(name: &str) -> bool {
+    name.strip_prefix("search_rabitq.")
+        .and_then(|rest| rest.strip_suffix(".hawdb.source"))
+        .is_some_and(|generation| {
+            !generation.is_empty() && generation.bytes().all(|byte| byte.is_ascii_digit())
+        })
+}
+
 /// Removes spill files that an earlier checkpoint left behind when its process
-/// died mid-build. The caller holds the exclusive publication lease, so no
-/// other checkpoint can own a `.source` spill in this directory.
-pub(crate) fn sweep_stale_spills(root: &Path) -> Result<usize> {
-    let mut removed = 0;
-    for entry in std::fs::read_dir(root)? {
-        let entry = entry?;
-        let is_spill = entry.file_name().to_str().is_some_and(|name| {
-            name.strip_prefix("search_rabitq.")
-                .and_then(|rest| rest.strip_suffix(".hawdb.source"))
-                .is_some_and(|generation| {
-                    !generation.is_empty() && generation.bytes().all(|byte| byte.is_ascii_digit())
-                })
+/// died mid-build. Listing and removal go through the directory the exclusive
+/// publication lease captured, so the sweep cannot act on a different
+/// directory than the lease owns. Failures are counted, never returned: a
+/// leftover spill is a disk leak and the next checkpoint retries.
+pub(crate) fn sweep_stale_spills(
+    publication: &crate::out_of_core::SearchProjectionPublishLease,
+) -> SpillSweep {
+    let mut sweep = SpillSweep::default();
+    let mut names = Vec::new();
+    let listed = publication.with_captured_directory(|directory| {
+        directory.visit_children(&directory.operation_context(), 1 << 20, |name| {
+            if is_spill_name(name) {
+                names.push(name.to_owned());
+            }
+            Ok(())
+        })
+    });
+    if listed.is_err() {
+        sweep.failures += 1;
+    }
+    for name in names {
+        let removed = publication.with_captured_directory(|directory| {
+            directory.remove_child(&directory.operation_context(), &name)
         });
-        if is_spill && entry.file_type()?.is_file() {
-            std::fs::remove_file(entry.path())?;
-            removed += 1;
+        match removed {
+            Ok(()) => sweep.removed += 1,
+            Err(_) => sweep.failures += 1,
         }
     }
-    Ok(removed)
+    sweep
 }
 
 /// Creates the private spill file `name` and runs `body` with it. Cleanup
