@@ -718,9 +718,13 @@ pub(super) struct PublishedOutOfCoreProjection {
 mod artifact_reference;
 mod captured_cleanup;
 mod manifest_version;
+mod metadata_inspection;
 #[cfg(test)]
 pub(crate) use captured_cleanup::set_snapshot_decode_limit_for_test;
 pub(crate) use captured_cleanup::VerificationWork;
+pub use metadata_inspection::{
+    SearchMetadataInspection, SearchMetadataInspectionLimits, SearchMetadataInspectionReport,
+};
 mod scratch_directory;
 use artifact_reference::{ArtifactObject, ResidentSnapshot, SegmentObjects};
 pub(crate) use scratch_directory::{ScratchDirectory, SpillFile};
@@ -997,8 +1001,25 @@ impl SearchOutOfCoreManifestBody {
         task: Option<&hawdb_core::RuntimeTaskContext>,
         supported: u16,
     ) -> Result<Self> {
-        manifest_version::check_reader_version(bytes, supported)?;
-        let envelope = serde_json::from_slice::<SearchOutOfCoreManifestEnvelope>(bytes);
+        match task {
+            Some(task) => {
+                manifest_version::check_reader_version_with_context(bytes, supported, Some(task))?
+            }
+            None => manifest_version::check_reader_version(bytes, supported)?,
+        }
+        let envelope = match task {
+            Some(task) => crate::build_control::json::decode_with_context::<
+                SearchOutOfCoreManifestEnvelope,
+            >(bytes, task),
+            None => serde_json::from_slice::<SearchOutOfCoreManifestEnvelope>(bytes),
+        };
+        Self::finish_decode(envelope, task)
+    }
+
+    fn finish_decode(
+        envelope: serde_json::Result<SearchOutOfCoreManifestEnvelope>,
+        task: Option<&hawdb_core::RuntimeTaskContext>,
+    ) -> Result<Self> {
         task.map_or(Ok(()), crate::build_control::checkpoint)?;
         let envelope = envelope.map_err(|error| {
             HawDBError::or_stop(&error, || {

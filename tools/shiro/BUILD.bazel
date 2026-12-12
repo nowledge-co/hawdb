@@ -2,6 +2,13 @@ load("@rules_rust//rust:defs.bzl", "rust_binary", "rust_library", "rust_test")
 
 package(default_visibility = ["//visibility:public"])
 
+# The smoke validator's fast fixture follows the actual producer protocol.
+filegroup(
+    name = "campaign_protocol_source",
+    srcs = ["src/lib.rs"],
+    visibility = ["//:__pkg__"],
+)
+
 _HAWDB_FUZZ_DEFAULT_FEATURES = [
     "background-maintenance",
     "full-text-search",

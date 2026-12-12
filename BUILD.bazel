@@ -1569,9 +1569,14 @@ sh_test(
     name = "hawdb_linux_ci_benchmark_dispatch_tests",
     size = "small",
     srcs = ["scripts/check-linux-ci-smokes.test.sh"],
-    args = ["$(location scripts/check-linux-ci-smokes.sh)"] +
-           _HAWDB_OPTIMIZER_GROUP_2_BENCHMARKS + ["--"] + HAWDB_BENCHMARKS,
-    data = ["scripts/check-linux-ci-smokes.sh"],
+    args = [
+        "$(location scripts/check-linux-ci-smokes.sh)",
+        "$(location //tools/shiro:campaign_protocol_source)",
+    ] + _HAWDB_OPTIMIZER_GROUP_2_BENCHMARKS + ["--"] + HAWDB_BENCHMARKS,
+    data = [
+        "scripts/check-linux-ci-smokes.sh",
+        "//tools/shiro:campaign_protocol_source",
+    ],
     tags = ["manual"],
 )
 

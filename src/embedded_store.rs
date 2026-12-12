@@ -62,6 +62,11 @@ use crate::{
 };
 use hawdb_core::{RuntimeAdmissionWait, RuntimeTaskContext};
 mod concurrent_owner;
+mod search_metadata;
+pub use search_metadata::{
+    SearchMetadataInspection, SearchMetadataInspectionLimits, SearchMetadataInspectionReport,
+    SearchMetadataInspectionResources,
+};
 mod incremental_search;
 mod read_execution;
 mod resident_read;

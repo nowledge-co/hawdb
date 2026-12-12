@@ -69,6 +69,32 @@ impl SearchGenerationAdmission {
         self.permit.request()
     }
 
+    /// Internal facade seam: inspect only a selector using the supplied project
+    /// domain. The public embedded facade owns pre-open domain policy.
+    #[doc(hidden)]
+    pub fn inspect_metadata_in_project(
+        self,
+        root: &Path,
+        project: &hawdb_storage::file_descriptors::ProjectFileDescriptors,
+        limits: crate::SearchMetadataInspectionLimits,
+        task: RuntimeTaskContext,
+        resources: std::sync::Arc<hawdb_qos::RuntimeRetainedMemory>,
+    ) -> Result<crate::SearchMetadataInspection> {
+        if !resources.shares_governor_with(&self.permit) {
+            return Err(crate::HawDBError::Execution(
+                "metadata resources belong to another governor".into(),
+            ));
+        }
+        super::super::metadata_inspection::inspect(
+            root,
+            project,
+            self.permit,
+            limits,
+            task,
+            resources,
+        )
+    }
+
     /// Verifies and stages one selected body while retaining shared admission
     /// through the consumer's complete transfer and scratch-file closure.
     pub fn open_verified_body<'reader>(

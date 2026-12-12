@@ -521,3 +521,33 @@ fn content_encoding_and_value_summary_versions_compose_across_publication() {
         }
     }
 }
+
+#[test]
+fn metadata_version_probe_cancels_while_splitting_a_malformed_envelope() {
+    let mut bytes = BODY_PREFIX.to_vec();
+    bytes.extend(std::iter::repeat_n(b' ', 64 << 10));
+    let token = hawdb_core::RuntimeCancellationToken::new();
+    let task = hawdb_core::RuntimeTaskContext::new(token.clone(), None);
+    let result = crate::build_control::observation::cancel_after(4, token, || {
+        check_reader_version_with_context(&bytes, READER_VERSION, Some(&task))
+    });
+    assert!(
+        matches!(result, Err(HawDBError::RuntimeTaskStopped(_))),
+        "selector splitting must observe cancellation during its bounded scan: {result:?}"
+    );
+}
+
+#[test]
+fn governed_manifest_decode_cancels_while_splitting_a_malformed_envelope() {
+    let mut bytes = BODY_PREFIX.to_vec();
+    bytes.extend(std::iter::repeat_n(b' ', 64 << 10));
+    let token = hawdb_core::RuntimeCancellationToken::new();
+    let task = hawdb_core::RuntimeTaskContext::new(token.clone(), None);
+    let result = crate::build_control::observation::cancel_after(4, token, || {
+        SearchOutOfCoreManifestBody::decode_with_context(&bytes, Some(&task))
+    });
+    assert!(
+        matches!(result, Err(HawDBError::RuntimeTaskStopped(_))),
+        "an existing governed decoder must observe scan cancellation: {result:?}"
+    );
+}
