@@ -362,6 +362,7 @@ pub(crate) mod mutation_run;
 mod publish_lease;
 mod reuse;
 mod root_registry;
+mod stage_sweep;
 mod text_seed;
 #[cfg(feature = "vector-search")]
 mod vector_qualification;
@@ -394,6 +395,9 @@ use vector_serving::vector_projection_error;
 use vector_serving::VectorScoreScan;
 
 pub(crate) const OUT_OF_CORE_MANIFEST_FILE: &str = "search_projection.out_of_core.manifest.hawdb";
+/// The selector that preceded the active one. The stage sweep also honors it
+/// so a stage it names is never removed.
+pub(crate) const PREVIOUS_MANIFEST_FILE: &str = "search_projection.out_of_core.manifest.prev.hawdb";
 const OUT_OF_CORE_FORMAT: &str = "HAWDB_SEARCH_OUT_OF_CORE_V4";
 /// V4 gives per-segment metadata value postings explicit field semantics for
 /// reserved scalar fields (`out_of_core::postings`).
@@ -6152,6 +6156,11 @@ pub(crate) fn resident_checkpoint_fault(step: ResidentCheckpointStep) -> Result<
     Ok(())
 }
 
+/// Registered-reopen counterpart of the sweep inside [`recover_resident_aliases`].
+pub(super) fn sweep_registered_stages(root: &Path, publication: &SearchProjectionPublishLease) {
+    stage_sweep::sweep_registered_root(root, publication);
+}
+
 /// Reopen half of the resident checkpoint protocol.
 ///
 /// A resident checkpoint writes every artifact, including its snapshot, under
@@ -6169,6 +6178,7 @@ pub(crate) fn resident_checkpoint_fault(step: ResidentCheckpointStep) -> Result<
 /// and generations published by other writers keep their existing behavior.
 pub(super) fn recover_resident_aliases(root: &Path) -> Result<()> {
     sweep_resident_scratch(root);
+    stage_sweep::sweep_dead_generation_stages(root);
     let manifest_path = root.join(OUT_OF_CORE_MANIFEST_FILE);
     if !fs::try_exists(&manifest_path)? {
         return Ok(());

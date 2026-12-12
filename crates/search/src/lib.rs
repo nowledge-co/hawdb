@@ -1823,6 +1823,7 @@ impl SearchIndex {
             ..Self::default()
         };
         let loaded = if registered {
+            out_of_core::sweep_registered_stages(path, publication);
             index.load_snapshot_from_publication(publication)
         } else {
             out_of_core::recover_resident_aliases(path).and_then(|()| index.load_snapshot())

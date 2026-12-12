@@ -35,6 +35,18 @@ hawdb-vector-projection = { path = "../vector-projection", version = "0.48.0", o
 [target.'cfg(not(all(target_arch = "wasm32", target_os = "unknown")))'.dependencies]
 jieba-rs = { version = "=0.11.0", default-features = false }
 
+# Process liveness and start time for the open-time sweep of stage directories
+# left by dead writers (`out_of_core::stage_sweep`). Both crates are already in
+# the dependency graph through hawdb-qos and hawdb-storage.
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.101", features = [
+    "Win32_Foundation",
+    "Win32_System_Threading",
+] }
+
 [features]
 test-zstd = ["hawdb-storage/test-zstd"]
 default = [

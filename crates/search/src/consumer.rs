@@ -1922,6 +1922,107 @@ mod tests {
     }
 
     #[cfg(unix)]
+    fn age_tree(path: &std::path::Path) {
+        let old = std::time::SystemTime::now() - std::time::Duration::from_secs(7200);
+        if std::fs::symlink_metadata(path).unwrap().is_dir() {
+            for entry in std::fs::read_dir(path).unwrap() {
+                age_tree(&entry.unwrap().path());
+            }
+        }
+        std::fs::File::open(path)
+            .unwrap()
+            .set_modified(old)
+            .unwrap();
+    }
+
+    /// Mem reopens through the registered native path, not `SearchIndex::open`.
+    /// That open must sweep stages of dead writers and keep those of live ones.
+    #[cfg(unix)]
+    #[test]
+    fn registered_open_sweeps_dead_writer_stages_and_keeps_live_ones() {
+        let root = directory();
+        let owner = ConsumerProjection::initialize(&root, binding(), 0, |index| {
+            index.upsert(crate::SearchDocument {
+                id: "memory:original".into(),
+                title: String::new(),
+                content: "original".into(),
+                embedding: None,
+                metadata: Default::default(),
+            })
+        })
+        .unwrap();
+        drop(owner);
+        let mut live = std::process::Command::new("sleep")
+            .arg("30")
+            .stdin(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let dead = ".search-generation.4194303.1.stage".to_string();
+        let alive = format!(".search-generation.{}.1.stage", live.id());
+        for name in [&dead, &alive] {
+            fs::create_dir_all(root.join(name).join("inner")).unwrap();
+            fs::write(root.join(name).join("inner/f"), b"x").unwrap();
+            age_tree(&root.join(name));
+        }
+        let manifest = root.join(crate::out_of_core::OUT_OF_CORE_MANIFEST_FILE);
+        let selected = fs::read(&manifest).unwrap();
+
+        let reopened = ConsumerProjection::open(&root);
+        let outcome = (
+            reopened.is_ok(),
+            root.join(&dead).exists(),
+            root.join(&alive).exists(),
+        );
+        drop(reopened);
+        live.kill().unwrap();
+        live.wait().unwrap();
+        assert_eq!(
+            outcome,
+            (true, false, true),
+            "(opened, dead kept, live kept)"
+        );
+        assert_eq!(fs::read(&manifest).unwrap(), selected);
+
+        // Once the live owner is reaped, the next registered open sweeps it too.
+        drop(ConsumerProjection::open(&root).unwrap());
+        assert!(!root.join(&alive).exists());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    /// A saved pathname that no longer designates the leased directory is not
+    /// swept: the stage there belongs to another namespace.
+    #[cfg(unix)]
+    #[test]
+    fn registered_open_does_not_sweep_a_replaced_root() {
+        let root = directory();
+        let moved = root.with_extension("moved");
+        drop(
+            ConsumerProjection::initialize(&root, binding(), 0, |index| {
+                index.upsert(crate::SearchDocument {
+                    id: "memory:original".into(),
+                    title: String::new(),
+                    content: "original".into(),
+                    embedding: None,
+                    metadata: Default::default(),
+                })
+            })
+            .unwrap(),
+        );
+        let lease = SearchProjectionPublishLease::acquire_for_consumer(&root).unwrap();
+        fs::rename(&root, &moved).unwrap();
+        fs::create_dir(&root).unwrap();
+        let foreign = root.join(".search-generation.4194303.1.stage");
+        fs::create_dir_all(foreign.join("inner")).unwrap();
+        fs::write(foreign.join("inner/f"), b"x").unwrap();
+        age_tree(&foreign);
+        let _ = SearchIndex::open_under_lease(&root, true, &lease);
+        assert!(foreign.join("inner/f").exists(), "replaced root untouched");
+        drop(lease);
+        fs::remove_dir_all(root).unwrap();
+        fs::remove_dir_all(moved).unwrap();
+    }
+
+    #[cfg(unix)]
     #[test]
     fn registered_snapshot_load_uses_captured_directory_after_path_replacement() {
         let root = directory();
