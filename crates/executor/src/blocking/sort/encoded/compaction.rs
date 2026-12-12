@@ -31,13 +31,13 @@ pub(super) fn compact(
         }
         let pass = merge.spill.begin_compaction_pass();
         let _benefit = merge.task.and_then(|task| {
-            if !task.memory_benefit_enabled() {
+            if !task.memory_benefit_enabled() || runs.len() < 8 || !runs.len().is_power_of_two() {
                 return None;
             }
             let benefit = merge_benefit(
                 &runs,
                 budget.get(),
-                task.working_memory_target(account.query_budget_bytes().get() as u64)
+                task.memory_benefit_target(account.query_budget_bytes().get() as u64)
                     .saturating_sub(
                         account
                             .query_budget_bytes()
@@ -204,9 +204,6 @@ fn merge_benefit(
 ) -> Option<hawdb_core::RuntimeMemoryBenefit> {
     // Restrict the estimate to complete merge trees with known head bounds.
     // Unknown or skewed shapes retain the ordinary fair allocation policy.
-    if runs.len() < 8 || !runs.len().is_power_of_two() {
-        return None;
-    }
     let mut head = 0usize;
     let mut remaining = 0u64;
     for run in runs {

@@ -1,11 +1,24 @@
-# Elastic query memory: V1 and V2
+# Elastic query memory
 
-Status: proposed production design with an experimental V1 vertical slice.
-Neither complete V1 nor V2 is production/performance-qualified. Requirements
-below are prospective acceptance criteria; implementation status is listed next.
+Status: experimental. Production and performance qualification remain open.
 Existing APIs, limits, result semantics and defaults remain authoritative.
 
-## Implementation status: experimental V1 slice
+## One budget policy
+
+V1 and V2 name delivery milestones and benchmark controls. Hosts configure
+one elastic pool and one set of query limits. No version selector is required.
+The coordinator always protects progress floors, retained leases and hard
+limits. It distributes discretionary capacity fairly and can weight useful
+work when fresh evidence is available. Missing or stale estimates fall back
+to equal weights in the same coordinator. No query restarts or transfers its
+grants when the weighting changes.
+
+Cache participation, benefit weighting and external graph state remain
+independent experimental capabilities during qualification. Fixed admission
+remains the default. The benchmark keeps the fair-only control to isolate the
+incremental cost and benefit of each capability.
+
+## Implementation status
 
 The current change implements the pool ownership protocol, query-ledger credit
 binding and a public Rust facade under `hawdb::experimental`. It does not claim
@@ -611,6 +624,13 @@ The next allocation decision after expiry ignores the estimate. Draws made
 during the observation keep their own demand. The query report counts accepted
 observations and immediate target increases separately. Neither count measures
 bytes granted or spill passes saved.
+
+At an eligible merge boundary V2-B projects the owner's maximum demand through
+the same weighted max-min distribution used for real draws. This distinguishes
+free bytes from bytes available after satisfying competing demands. Existing
+grants remain usable. Free credits after protecting waiters and the host limit bound
+any projected growth. This read-only pass publishes no targets or spare capacity,
+wakes no waiters and records no demand. Actual draws still require admission.
 
 Encoded sort compaction supplies an advisory observation only for power-of-two
 run counts with known head bounds. It uses actual flushed input bytes and a

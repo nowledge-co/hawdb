@@ -1685,7 +1685,10 @@ fn top_n_keeps_its_cutoff_under_sustained_pressure() {
 #[test]
 fn elastic_encoded_merge_preserves_wide_rows_under_competing_grants() {
     use hawdb_qos::unstable::{ElasticBenefitPolicy, ElasticMemoryPolicy, ElasticMemoryPool};
+    let mut spill_bytes = [0; 2];
     for (run_count, pool_kib, blocking_kib, benefit_aware) in [
+        (16, 512, 448, false),
+        (16, 512, 448, true),
         (2, 128, 32, false),
         (7, 256, 128, true),
         (32, 128, 32, false),
@@ -1706,10 +1709,18 @@ fn elastic_encoded_merge_preserves_wide_rows_under_competing_grants() {
                 .unwrap(),
             ));
         }
-        let policy = ElasticMemoryPolicy::new(n(1024), n(1024), n(128 * 1024)).unwrap();
+        // The 16-run pair varies only the benefit policy. Both sides expose
+        // known head bounds and leave the peer's full-pool draw outstanding.
+        let unmet_peer_demand = run_count == 16;
+        let hard = if unmet_peer_demand {
+            512 * 1024
+        } else {
+            128 * 1024
+        };
+        let policy = ElasticMemoryPolicy::new(n(1024), n(1024), n(hard)).unwrap();
         let owner = pool.request(policy).unwrap().try_admit().unwrap().unwrap();
         let other = pool
-            .request(ElasticMemoryPolicy::new(n(64 * 1024), n(64 * 1024), n(128 * 1024)).unwrap())
+            .request(ElasticMemoryPolicy::new(n(64 * 1024), n(64 * 1024), n(hard)).unwrap())
             .unwrap()
             .try_admit()
             .unwrap()
@@ -1719,7 +1730,7 @@ fn elastic_encoded_merge_preserves_wide_rows_under_competing_grants() {
             .unwrap();
         let directory = Directory::new();
         let memory = ExecutionMemoryConfig {
-            query_memory_bytes: NonZeroUsize::new(128 * 1024).unwrap(),
+            query_memory_bytes: NonZeroUsize::new(hard as usize).unwrap(),
             blocking_operator_bytes: NonZeroUsize::new(blocking_kib * 1024).unwrap(),
             min_spill_free_bytes: NonZeroU64::MIN,
             spill_directory: directory.0.clone(),
@@ -1739,13 +1750,16 @@ fn elastic_encoded_merge_preserves_wide_rows_under_competing_grants() {
         let binding = |key| {
             Binding::values(BTreeMap::from([
                 ("key".into(), Value::Int(key)),
-                ("payload".into(), Value::String("x".repeat(4096))),
+                (
+                    "payload".into(),
+                    Value::String("x".repeat(if unmet_peer_demand { 40 * 1024 } else { 4096 })),
+                ),
             ]))
         };
         let mut runs = Vec::new();
         for key in (0..run_count).rev() {
             let (run, mut writer) = spill.create_run("elastic").unwrap();
-            if benefit_aware {
+            if benefit_aware || unmet_peer_demand {
                 writer.note_sort_key_bytes(crate::binding::sort_values_memory_bytes(&vec![(
                     Value::Int(key),
                     SortDirection::Asc,
@@ -1755,7 +1769,15 @@ fn elastic_encoded_merge_preserves_wide_rows_under_competing_grants() {
             writer.finish().unwrap();
             runs.push(run);
         }
-        if benefit_aware {
+        if unmet_peer_demand {
+            // An outstanding peer draw competes for the same free bytes.
+            // Its demand remains visible even though the full draw cannot fit.
+            assert!(matches!(
+                other.reserve(hard),
+                Err(hawdb_qos::unstable::ElasticMemoryError::Capacity)
+            ));
+        }
+        if benefit_aware || unmet_peer_demand {
             owner.reclaim_to_floor();
         }
         // Preserve 16 KiB of actual merge workspace after charging the input
@@ -1791,7 +1813,12 @@ fn elastic_encoded_merge_preserves_wide_rows_under_competing_grants() {
         };
         let passes = owner.memory_events();
         assert_eq!(passes.interrupted_compaction_passes, 0);
-        if run_count == 2 {
+        if unmet_peer_demand {
+            assert_eq!(
+                passes.completed_compaction_passes,
+                if benefit_aware { 1 } else { 2 }
+            );
+        } else if run_count == 2 {
             // A direct pair merge is not an intermediate compaction level.
             assert_eq!(passes.completed_compaction_passes, 0);
         } else if run_count == 7 {
@@ -1808,7 +1835,7 @@ fn elastic_encoded_merge_preserves_wide_rows_under_competing_grants() {
         let benefit = owner.benefit_snapshot().unwrap();
         assert!(!benefit.active);
         assert_eq!(benefit.weight, 1);
-        if benefit_aware && pool_kib == 128 {
+        if benefit_aware && (pool_kib == 128 || unmet_peer_demand) {
             assert!(benefit.observations > 0);
         } else {
             assert_eq!(benefit.observations, 0);
@@ -1851,10 +1878,20 @@ fn elastic_encoded_merge_preserves_wide_rows_under_competing_grants() {
             memory.spill_pool_snapshot().unwrap().active_runs,
             before.active_runs
         );
-        drop((merged, owner, competing_lease, other));
+        drop(merged);
+        // Cumulative bytes are reported when the final spill tracker drops.
+        drop(spill);
+        if unmet_peer_demand {
+            let bytes = owner.memory_events().logical_spill_bytes;
+            assert!(bytes > 0);
+            spill_bytes[usize::from(benefit_aware)] = bytes;
+        }
+        drop((owner, competing_lease, other));
         assert_eq!(ledger.snapshot().used_bytes, 0);
         assert_eq!(pool.snapshot().granted_bytes, 0);
     }
+    let [fair, weighted] = spill_bytes;
+    assert!(weighted < fair, "weighted {weighted}, fair {fair}");
 }
 
 #[test]

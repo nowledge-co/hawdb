@@ -263,6 +263,52 @@ mod tests {
     }
 
     #[test]
+    fn benefit_projection_prices_competing_demand_without_publishing_a_draw() {
+        let (pool, peer, owner) = setup();
+        owner.release_unused();
+        let task = owner
+            .bind_task_context(RuntimeTaskContext::default())
+            .unwrap();
+        // Both grants are ten. The peer wants a hundred, but has no live draw.
+        assert_eq!(task.working_memory_target(100), 100);
+        let before = (pool.snapshot(), peer.snapshot(), owner.snapshot());
+        assert_eq!(task.memory_benefit_target(100), 60);
+        assert_eq!(task.memory_benefit_target(40), 40);
+        assert_eq!((pool.snapshot(), peer.snapshot(), owner.snapshot()), before);
+        assert_eq!(task.working_memory_target(100), 100);
+        assert_eq!(owner.benefit_snapshot().unwrap().observations, 0);
+
+        // The ordinary draw cannot cross the projected share. The exact same
+        // draw succeeds with a useful observation and sufficient free capacity.
+        assert!(matches!(
+            owner.reserve(80),
+            Err(ElasticMemoryError::Capacity)
+        ));
+        let guard = owner.observe_benefit(sample()).unwrap();
+        let lease = owner.reserve(80).unwrap();
+        drop(guard);
+        assert_eq!(target(&owner), 60);
+        let peer_lease = peer.reserve(40).unwrap();
+        assert_eq!(pool.snapshot().granted_bytes, 120);
+        assert_eq!(task.memory_benefit_target(100), 80);
+        assert_eq!(owner.snapshot().used_bytes, 80);
+        drop((peer_lease, lease));
+        owner.release_unused();
+        let pending = pool
+            .request(ElasticMemoryPolicy::new(n(20), n(20), n(20)).unwrap())
+            .unwrap();
+        assert_eq!(task.memory_benefit_target(100), 50);
+        drop(pending);
+        pool.set_growth_paused(true);
+        assert_eq!(task.memory_benefit_target(100), 10);
+        pool.set_growth_paused(false);
+        peer.release_unused();
+        assert_eq!(task.memory_benefit_target(100), 100);
+        drop(owner);
+        assert_eq!(task.memory_benefit_target(100), 0);
+    }
+
+    #[test]
     fn weighted_targets_preserve_live_grants_caps_and_return_to_fairness() {
         let (pool, a, b) = setup();
         assert_eq!((target(&a), target(&b)), (60, 60));

@@ -566,13 +566,25 @@ impl PoolState {
     /// Equal max-min targets above progress floors, capped by declared demand.
     /// No allocation or callbacks: bounded by owner count and 64 search steps.
     fn retarget(&self, limit: u64) {
+        self.distribute(limit, None, |entry, target| {
+            entry.target.store(target, Ordering::Release);
+        });
+    }
+
+    // Projecting one owner's maximum demand gives the fair ceiling for its
+    // next draw. A projection must never publish targets, spare or wakeups.
+    fn distribute(&self, limit: u64, projected: Option<u64>, mut visit: impl FnMut(&Entry, u64)) {
         let entries = || self.entries.iter().flatten();
         // Use one freshness decision for the fit check and every water level.
         let active_benefits = benefit::active_policy(self);
-        let desired = |e: &Entry| {
-            e.effective_demand(active_benefits)
-                .saturating_sub(e.policy.floor)
+        let demand_for = |entry: &Entry| {
+            if projected == Some(entry.id) {
+                entry.policy.hard
+            } else {
+                entry.effective_demand(active_benefits)
+            }
         };
+        let desired = |e: &Entry| demand_for(e).saturating_sub(e.policy.floor);
         let mut retained = 0;
         let mut floors = 0;
         let mut demand = Some(0u64);
@@ -591,9 +603,6 @@ impl PoolState {
                 }
             }
         }
-        if oldest.is_some() {
-            self.wake.notify_all();
-        }
         let pending_floor = oldest.map_or(0, |entry| entry.policy.floor);
         let available = limit - retained - floors;
         // An infeasible pending floor waits for an owner to finish, rather than
@@ -603,16 +612,21 @@ impl PoolState {
         } else {
             0
         };
-        self.spare.store(
-            if self.paused {
-                0
-            } else {
-                limit
-                    .saturating_sub(self.granted)
-                    .saturating_sub(pending_floor)
-            },
-            Ordering::Release,
-        );
+        if projected.is_none() {
+            if oldest.is_some() {
+                self.wake.notify_all();
+            }
+            self.spare.store(
+                if self.paused {
+                    0
+                } else {
+                    limit
+                        .saturating_sub(self.granted)
+                        .saturating_sub(pending_floor)
+                },
+                Ordering::Release,
+            );
+        }
         let extra = if self.paused {
             0
         } else {
@@ -623,13 +637,11 @@ impl PoolState {
         if demand.is_some_and(|demand| demand <= extra) {
             for entry in entries() {
                 let target = match entry.phase {
-                    Phase::Active => entry
-                        .effective_demand(active_benefits)
-                        .max(entry.policy.floor),
+                    Phase::Active => demand_for(entry).max(entry.policy.floor),
                     Phase::Pending => entry.policy.floor,
                     Phase::Retained => entry.granted,
                 };
-                entry.target.store(target, Ordering::Release);
+                visit(entry, target);
             }
             return;
         }
@@ -698,7 +710,7 @@ impl PoolState {
                     e.policy.floor + part
                 }
             };
-            e.target.store(target, Ordering::Release);
+            visit(e, target);
         }
     }
 
@@ -1499,15 +1511,20 @@ impl RuntimeMemoryController for QueryController {
     }
 }
 
+impl Query {
+    fn host_target(&self, hard_limit: u64) -> u64 {
+        self.pool
+            .feedback
+            .as_ref()
+            .map_or(hard_limit, |target| target.target_bytes(hard_limit))
+    }
+}
+
 impl RuntimeMemoryTarget for Query {
     fn target_bytes(&self, hard_limit: u64) -> u64 {
         // Idle capacity can be borrowed before spilling. This is only a hint;
         // growth still goes through the fair, globally bounded grant decision.
-        let hard_limit = self
-            .pool
-            .feedback
-            .as_ref()
-            .map_or(hard_limit, |target| target.target_bytes(hard_limit));
+        let hard_limit = self.host_target(hard_limit);
         self.target
             .load(Ordering::Acquire)
             .saturating_add(self.pool.spare.load(Ordering::Acquire))
@@ -1571,6 +1588,23 @@ struct QueryTarget {
 impl RuntimeMemoryTarget for QueryTarget {
     fn external_graph_spill_enabled(&self) -> bool {
         self.query.pool.external_graph_spill.load(Ordering::Acquire)
+    }
+
+    fn benefit_target_bytes(&self, hard_limit: u64) -> u64 {
+        let query = &self.query;
+        // Host feedback may invoke user code. Sample it outside the pool lock.
+        let ceiling = query.host_target(hard_limit);
+        let pool = lock(&query.pool.state);
+        let mut attainable = 0;
+        pool.distribute(query.pool.limit, Some(query.id), |entry, target| {
+            if entry.id == query.id && entry.phase == Phase::Active {
+                // Already granted bytes remain available even above the fair
+                // share. A higher target still needs physically free credits.
+                let spare = pool.spare.load(Ordering::Acquire);
+                attainable = target.clamp(entry.granted, entry.granted.saturating_add(spare));
+            }
+        });
+        ceiling.min(attainable)
     }
 
     fn memory_benefit_enabled(&self) -> bool {

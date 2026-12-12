@@ -67,6 +67,12 @@ pub trait RuntimeMemoryTarget: std::fmt::Debug + Send + Sync {
 
     fn target_bytes(&self, hard_limit: u64) -> u64;
 
+    /// Estimate the attainable target before applying a new benefit weight.
+    #[doc(hidden)]
+    fn benefit_target_bytes(&self, hard_limit: u64) -> u64 {
+        self.target_bytes(hard_limit)
+    }
+
     #[doc(hidden)]
     fn memory_benefit_enabled(&self) -> bool {
         false

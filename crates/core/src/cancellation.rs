@@ -752,6 +752,14 @@ impl RuntimeTaskContext {
             .map_or(0, |target| target.reclaim_unused())
     }
 
+    /// Sample only at a benefit-aware phase boundary. This can inspect peers.
+    #[doc(hidden)]
+    pub fn memory_benefit_target(&self, hard_limit: u64) -> u64 {
+        self.memory_target.as_ref().map_or(hard_limit, |target| {
+            target.benefit_target_bytes(hard_limit).min(hard_limit)
+        })
+    }
+
     #[doc(hidden)]
     pub fn memory_benefit_enabled(&self) -> bool {
         self.memory_target

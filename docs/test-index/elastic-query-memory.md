@@ -27,6 +27,13 @@ The weighted allocation tests distinguish measured demand from temporary
 benefit estimates. They cover replacement, stale guards, weak estimates,
 expiration and disablement while a real allocation remains live. The
 query-lab diagnostic control requires zero benefit counters in V1.
+The projection control compares the ordinary idle-capacity hint with a fair
+draw under competing demand. It checks the same draw before and after weighting,
+unchanged published grants and targets, live leases, a pending floor, pressure
+pause, idle recovery and a closed task binding.
+The executor's wide-row merge control compares identical known-key runs under
+unmet peer demand with V1 and V2-B. It requires fewer completed levels and
+logical spill bytes with exact ordinal and payload preservation in both modes.
 
 The QoS lane covers refusal-event classification, retained diagnostic custody,
 successful donor recovery for draws and phase entry, and governor-phase refusal.
