@@ -465,11 +465,11 @@ fn values_select(row: &[hawdb_sql::SqlExpression]) -> SelectStatement {
     }
 }
 
-fn plan_values(
+fn plan_values_rows(
     rows: &[Vec<hawdb_sql::SqlExpression>],
     parameters: &[Value],
     state: &RelationalState,
-) -> Result<PlannedOutput> {
+) -> Result<(PlannedOutput, Vec<Vec<hawdb_sql::SqlExpression>>)> {
     let Some(first) = rows.first() else {
         return Err(HawDBError::Semantic(
             "VALUES requires at least one row".into(),
@@ -487,6 +487,7 @@ fn plan_values(
             .collect::<Vec<_>>(),
     )?;
     let mut types = vec![None; arity];
+    let mut coerced_rows = Vec::with_capacity(rows.len());
     for (row_index, row) in rows.iter().enumerate() {
         if row.len() != arity {
             return Err(HawDBError::Semantic(format!(
@@ -495,14 +496,35 @@ fn plan_values(
                 row.len()
             )));
         }
-        let select = values_select(row);
+        let mut select = values_select(row);
+        crate::literal_coercion::coerce_select(&mut select, state, parameters)?;
         validate_scalar_expressions(&select, parameters, state)?;
         let row_types = select_output_types(&select, parameters, state)?;
         for (column, candidate) in row_types.into_iter().enumerate() {
             types[column] = common_type(types[column], candidate, column + 1)?;
         }
+        coerced_rows.push(
+            select
+                .projection
+                .into_iter()
+                .map(|item| match item {
+                    SelectProjection::Expression { expression, .. } => expression,
+                    SelectProjection::Wildcard => {
+                        unreachable!("VALUES projections are expressions")
+                    }
+                })
+                .collect(),
+        );
     }
-    Ok(PlannedOutput { schema, types })
+    Ok((PlannedOutput { schema, types }, coerced_rows))
+}
+
+fn plan_values(
+    rows: &[Vec<hawdb_sql::SqlExpression>],
+    parameters: &[Value],
+    state: &RelationalState,
+) -> Result<PlannedOutput> {
+    plan_values_rows(rows, parameters, state).map(|(planned, _)| planned)
 }
 
 fn execute_values(
@@ -512,7 +534,7 @@ fn execute_values(
     resources: RelationalQueryResourceContext<'_>,
     stage_timings: RelationalSqlStageTimings,
 ) -> Result<TypedOutput> {
-    let planned = plan_values(&expressions, parameters, state)?;
+    let (planned, expressions) = plan_values_rows(&expressions, parameters, state)?;
     if expressions.len() > resources.limits.max_candidate_work {
         return Err(super::expression::work_budget_exceeded(
             "max_candidate_work",
@@ -1798,8 +1820,9 @@ fn execute_body<'a, R: RelationalQueryStoreReader>(
     stage_timings: RelationalSqlStageTimings,
 ) -> Result<TypedOutput> {
     match body {
-        SqlQueryBody::Select(select) => {
+        SqlQueryBody::Select(mut select) => {
             validate_select_relations(&select, state)?;
+            crate::literal_coercion::coerce_select(&mut select, state, parameters)?;
             let type_hints = select_output_types(&select, parameters, state)?;
             let output = if select.subquery_predicate.is_some() {
                 subquery::execute_select_with_subqueries(

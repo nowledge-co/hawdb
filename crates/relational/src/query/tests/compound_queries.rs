@@ -1003,6 +1003,25 @@ fn set_operations_resolve_numeric_common_types_and_fail_closed_on_shape_or_work(
         )),
         vec![vec![Value::Float(1.5)], vec![Value::Float(2.5)]]
     );
+    assert_eq!(
+        values(&query(
+            &state,
+            "SELECT n FROM numbers WHERE id = 1 \
+             UNION ALL \
+             SELECT CAST(n AS DOUBLE PRECISION) + 0.5 FROM numbers WHERE id < 0"
+        )),
+        vec![vec![Value::Float(10.0)]]
+    );
+    assert_eq!(
+        values(&query(
+            &state,
+            "SELECT n FROM numbers WHERE id = 1 \
+             UNION ALL \
+             VALUES (CAST(1 AS DOUBLE PRECISION) + 0.5) \
+             ORDER BY n"
+        )),
+        vec![vec![Value::Float(1.5)], vec![Value::Float(10.0)]]
+    );
     let error = query_with_limits(
         &state,
         "SELECT 1 AS a UNION SELECT 1 AS a, 2 AS b",
