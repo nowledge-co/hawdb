@@ -96,20 +96,39 @@ fn identity(
     })
 }
 
-/// Writes every embedding as raw little-endian `f32` into a private spill file
-/// next to the artifact and returns a read-only mapping of it. The caller
-/// removes the spill after the graph (which owns the mapping) is dropped.
+/// Creates the private spill file `name` and runs `body` with it. Cleanup
+/// ownership starts only once the exclusive create succeeded: a pre-existing
+/// entry of the same name fails the create and is never removed. After a
+/// successful create the file is removed whether `body` succeeds, fails or is
+/// cancelled; the body must drop everything that maps it before returning.
+pub(super) fn with_spill<T>(
+    publication: &crate::out_of_core::SearchProjectionPublishLease,
+    name: &str,
+    body: impl FnOnce(File) -> Result<T>,
+) -> Result<T> {
+    let spill = publication.with_captured_directory(|directory| {
+        directory.create_child_new(&directory.operation_context(), name)
+    })?;
+    let result = body(spill);
+    let removed = publication.with_captured_directory(|directory| {
+        directory.remove_child(&directory.operation_context(), name)
+    });
+    let value = result?;
+    removed?;
+    Ok(value)
+}
+
+/// Writes every embedding as raw little-endian `f32` into `spill` and returns a
+/// read-only mapping of it (reopened by `name`).
 fn spill_vectors(
     index: &SearchIndex,
     dimension: usize,
     count: usize,
     name: &str,
+    mut spill: File,
     publication: &crate::out_of_core::SearchProjectionPublishLease,
     task: &hawdb_core::RuntimeTaskContext,
 ) -> Result<hawdb_vector_projection::diskann::MappedVectors> {
-    let mut spill = publication.with_captured_directory(|directory| {
-        directory.create_child_new(&directory.operation_context(), name)
-    })?;
     let mut buffer = std::io::BufWriter::with_capacity(1 << 20, &mut spill);
     let _buffer_memory = reserve(Some(task), 1 << 20)?;
     for row in index.documents.values() {
@@ -129,8 +148,9 @@ fn spill_vectors(
     let source = publication.with_captured_directory(|directory| {
         directory.open_child(&directory.operation_context(), name)
     })?;
-    // SAFETY: the spill file is private to this checkpoint, fully written and
-    // flushed above, and removed only after the mapping is dropped.
+    // SAFETY: the spill file is private to this checkpoint, created exclusively
+    // by `with_spill`, fully written and flushed above, and removed only after
+    // the mapping is dropped.
     let mapping = unsafe { source.map_read_only()? };
     // SAFETY: same private-immutable-file contract as the mapping above.
     unsafe { hawdb_vector_projection::diskann::MappedVectors::new(mapping, 0, dimension, count) }
@@ -212,22 +232,26 @@ pub(crate) fn write(
     } else if mapped {
         peak = mapped_peak;
         let spill_name = format!("{name}.source");
-        let built = spill_vectors(index, dimension, count, &spill_name, publication, task)
-            .and_then(|vectors| {
+        with_spill(publication, &spill_name, |spill| {
+            let vectors = spill_vectors(
+                index,
+                dimension,
+                count,
+                &spill_name,
+                spill,
+                publication,
+                task,
+            )?;
+            // The graph owns the mapping and drops at the end of this scope,
+            // before `with_spill` removes the spill file.
+            let graph =
                 DiskAnnIndex::build_mapped(dimension, metric, vectors, mapped_config, Some(task))
-                    .map_err(projection_error)
-            });
-        // The graph owns the mapping; it must drop before the spill is removed.
-        let written = built.and_then(|graph| {
+                    .map_err(projection_error)?;
             graph
                 .write_artifact(&mut output, identity, Some(task))
-                .map_err(projection_error)
-        });
-        let removed = publication.with_captured_directory(|directory| {
-            directory.remove_child(&directory.operation_context(), &spill_name)
-        });
-        written?;
-        removed?;
+                .map_err(projection_error)?;
+            Ok(())
+        })?;
     } else {
         peak =
             DiskAnnIndex::build_memory_bound(count, dimension, config).map_err(projection_error)?;

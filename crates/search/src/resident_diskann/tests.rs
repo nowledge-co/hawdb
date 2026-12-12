@@ -1368,3 +1368,40 @@ fn twenty_thousand_vectors_checkpoint_builds_a_graph_and_keeps_recall() {
     drop(index);
     std::fs::remove_dir_all(root).unwrap();
 }
+
+#[test]
+fn spill_creation_never_removes_an_entry_it_did_not_create() {
+    let root = std::env::temp_dir().join(format!(
+        "hawdb-spill-owner-{}",
+        hawdb_core::generate_uuidv7().unwrap()
+    ));
+    std::fs::create_dir_all(&root).unwrap();
+    let lease = crate::out_of_core::SearchProjectionPublishLease::acquire(&root).unwrap();
+    let sentinel = root.join("search_rabitq.9.hawdb.source");
+    std::fs::write(&sentinel, b"not ours").unwrap();
+    let error = artifact::with_spill::<()>(&lease, "search_rabitq.9.hawdb.source", |_| {
+        panic!("the body must not run when the exclusive create fails")
+    })
+    .unwrap_err();
+    assert!(!error.to_string().is_empty());
+    assert_eq!(std::fs::read(&sentinel).unwrap(), b"not ours");
+    std::fs::remove_file(&sentinel).unwrap();
+
+    // After a successful create the file is removed on success, on failure
+    // (for example cancellation) and is gone for the next attempt.
+    for fail in [false, true] {
+        let outcome = artifact::with_spill(&lease, "search_rabitq.9.hawdb.source", |mut file| {
+            use std::io::Write;
+            file.write_all(b"spill")?;
+            if fail {
+                Err(HawDBError::Execution("cancelled".into()))
+            } else {
+                Ok(())
+            }
+        });
+        assert_eq!(outcome.is_err(), fail);
+        assert!(!sentinel.exists(), "spill must be removed (fail = {fail})");
+    }
+    drop(lease);
+    std::fs::remove_dir_all(root).unwrap();
+}
