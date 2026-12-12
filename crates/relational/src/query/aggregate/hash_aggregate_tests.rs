@@ -150,6 +150,55 @@ fn wide_limits() -> RelationalQueryLimits {
 }
 
 #[test]
+fn hash_buckets_preserve_full_key_equality_across_collisions_and_growth() {
+    use super::{GroupEntry, InMemoryHashAggregate};
+    use hawdb_executor::QueryMemoryLedger;
+
+    let memory = ExecutionMemoryConfig::default();
+    let ledger = QueryMemoryLedger::new(memory.query_memory_bytes);
+    let mut aggregate = InMemoryHashAggregate::new(&memory, &ledger);
+    let mut keys = vec![
+        vec![RelationalValue::Null],
+        vec![RelationalValue::Null, RelationalValue::Null],
+        vec![RelationalValue::Text(String::new())],
+        vec![RelationalValue::BigInt(0)],
+    ];
+    keys.extend((0..256).map(|index| {
+        vec![
+            RelationalValue::Text(format!("group-\u{e9}-{index}")),
+            RelationalValue::BigInt(index),
+        ]
+    }));
+    // Force complete hash collisions as well as distinct hashes across table
+    // growth. Lookup must still distinguish NULLs, types and key arity.
+    let hash_for = |index: usize| {
+        if index.is_multiple_of(3) || index < 4 {
+            u64::MAX
+        } else {
+            index as u64
+        }
+    };
+    for (index, key) in keys.iter().enumerate() {
+        let refs = key.iter().collect::<Vec<_>>();
+        assert_eq!(aggregate.find_entry(hash_for(index), &refs), None);
+        aggregate.entries.push(GroupEntry {
+            key: key.clone(),
+            state: Ok(Vec::new()),
+        });
+        aggregate.insert_bucket(hash_for(index), index);
+    }
+    for (index, key) in keys.iter().enumerate() {
+        let refs = key.iter().collect::<Vec<_>>();
+        assert_eq!(aggregate.find_entry(hash_for(index), &refs), Some(index));
+    }
+    assert_eq!(
+        aggregate.find_entry(u64::MAX, &[&RelationalValue::BigInt(-1)]),
+        None
+    );
+    assert_eq!(aggregate.entries.len(), keys.len());
+}
+
+#[test]
 fn in_memory_hash_aggregate_matches_spilled_sort_aggregate_order_and_values() {
     let state = grouped_fixture(320, 48);
     let in_memory_cfg = ExecutionMemoryConfig::default();
