@@ -322,16 +322,15 @@ fn killed_writer_stage_is_removed_by_recovery_and_selected_content_is_untouched(
         b"selected"
     );
 
-    // The open path: recovery without any selector removes the leftover.
+    // The real unregistered open (which holds the publication lease): without
+    // any selector it removes the leftover.
+    // (The placeholder snapshot is not a real one, so drop it before opening.)
     fs::remove_file(root.join(OUT_OF_CORE_MANIFEST_FILE)).unwrap();
-    super::super::recover_resident_aliases(&root).unwrap();
+    fs::remove_file(root.join("search_projection.hawdb")).unwrap();
+    crate::SearchIndex::open(&root).unwrap();
     assert!(
         !root.join(&referenced).exists(),
         "open-time recovery sweeps it"
-    );
-    assert_eq!(
-        fs::read(root.join("search_projection.hawdb")).unwrap(),
-        b"selected"
     );
     fs::remove_dir_all(root).unwrap();
 }

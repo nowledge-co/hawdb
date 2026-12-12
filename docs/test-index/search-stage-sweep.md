@@ -5,8 +5,7 @@ Lane: `//crates/search:hawdb_search_tests` (existing search unit lane)
 Replay: `cargo test --locked -p hawdb-search --lib stage_sweep`; `cargo test --locked -p hawdb-search --lib registered_open`
 
 A crash leaves `.search-generation.<pid>.<seq>.stage` directories that nothing
-removed. `recover_resident_aliases` (called under the publication lease at open)
-(unregistered open) and `SearchIndex::open_under_lease` (registered native reopen, only while the path still designates the leased directory) now remove one only on positive evidence: owner pid gone, or reused by a process
+removed. `SearchIndex::open_under_lease` (registered and unregistered open, under the publication lease and only while the path still designates the leased directory) now remove one only on positive evidence: owner pid gone, or reused by a process
 that started after the stage was born; tree quiet for one hour; no active or
 previous selector names it; real directory (symlinks never followed). Anything
 ambiguous keeps the directory. Pure cases (decision table, `/proc` stat and

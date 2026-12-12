@@ -17,9 +17,9 @@
 //! A writer builds `.search-generation.<pid>.<sequence>.stage` under the
 //! projection root and links finished artifacts into the root before a
 //! selector names them. A crash (SIGKILL, power loss, abort) leaves the stage
-//! behind forever. The sweep runs from `recover_resident_aliases`, under the
-//! root's publication lease, and removes a stage only on positive evidence
-//! that its owner is gone. Every ambiguity keeps the directory: the cost of a
+//! behind forever. The sweep runs at open from `SearchIndex::open_under_lease`
+//! (registered and unregistered), under the root's publication lease, and
+//! removes a stage only on positive evidence that its owner is gone. Every ambiguity keeps the directory: the cost of a
 //! wrong "keep" is a bounded disk leak until a later open, the cost of a wrong
 //! "remove" is destroying a live writer's data.
 //!
@@ -38,6 +38,14 @@
 //!   another pid namespace or container sharing the directory is invisible to
 //!   (or aliased in) this process's process table. A live writer keeps writing
 //!   inside its stage, so an old tree is the namespace-independent evidence.
+//!
+//! Two properties worth stating. The selector check is a raw substring search
+//! over the selector bytes, so it can only over-match (a name that merely
+//! appears inside other text), which biases toward keeping. And process
+//! liveness is a hint, not proof: under a restricted `/proc` (for example
+//! mounted with `hidepid`) or in another pid namespace a live process can look
+//! gone, which is exactly why the quiet-tree rule, not the pid check, is the
+//! protection for a live writer.
 //!
 //! Where liveness or the birth time cannot be determined (unsupported
 //! platform, permission failure, unreadable metadata), the stage is kept.
@@ -137,23 +145,23 @@ fn newest_modification(path: &Path) -> Option<SystemTime> {
     Some(newest)
 }
 
-/// Registered (native reopen) entry point: sweeps `root` only while it still
-/// designates the directory captured by the publication lease, because a saved
-/// pathname may have been replaced by another projection namespace.
-pub(super) fn sweep_registered_root(
-    root: &Path,
-    publication: &super::SearchProjectionPublishLease,
-) {
+/// Sweeps `root` for an open that holds `publication`. The lease is taken by
+/// reference only as proof: stages are removed solely under the publication
+/// lease, like the resident scratch sweep. The root is swept only if its path
+/// still designates the directory the lease captured, because a saved pathname
+/// may since have been replaced by another projection namespace.
+pub(super) fn sweep_under_lease(root: &Path, publication: &super::SearchProjectionPublishLease) {
     if publication.matches_source_directory(root).unwrap_or(false) {
         sweep_dead_generation_stages(root);
     }
 }
 
-/// Removes stale stage directories under `root`. Best effort: any failure
+/// Removes stale stage directories under `root`; reach it through
+/// [`sweep_under_lease`]. Best effort: any failure
 /// leaves the directory for the next open. All file access goes through the
 /// accounted `file_io` wrappers, so it stays within the project descriptor
 /// budget of the open that calls it.
-pub(super) fn sweep_dead_generation_stages(root: &Path) {
+fn sweep_dead_generation_stages(root: &Path) {
     sweep_with(root, QUIET_GRACE, SystemTime::now(), probe_process);
 }
 

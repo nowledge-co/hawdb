@@ -6156,9 +6156,11 @@ pub(crate) fn resident_checkpoint_fault(step: ResidentCheckpointStep) -> Result<
     Ok(())
 }
 
-/// Registered-reopen counterpart of the sweep inside [`recover_resident_aliases`].
-pub(super) fn sweep_registered_stages(root: &Path, publication: &SearchProjectionPublishLease) {
-    stage_sweep::sweep_registered_root(root, publication);
+/// Removes stage directories of dead generation writers under `root`, for both
+/// the registered and the unregistered open. Taking the publication lease by
+/// reference makes "only while the lease is held" a compile-time requirement.
+pub(super) fn sweep_stages_under_lease(root: &Path, publication: &SearchProjectionPublishLease) {
+    stage_sweep::sweep_under_lease(root, publication);
 }
 
 /// Reopen half of the resident checkpoint protocol.
@@ -6178,7 +6180,6 @@ pub(super) fn sweep_registered_stages(root: &Path, publication: &SearchProjectio
 /// and generations published by other writers keep their existing behavior.
 pub(super) fn recover_resident_aliases(root: &Path) -> Result<()> {
     sweep_resident_scratch(root);
-    stage_sweep::sweep_dead_generation_stages(root);
     let manifest_path = root.join(OUT_OF_CORE_MANIFEST_FILE);
     if !fs::try_exists(&manifest_path)? {
         return Ok(());
