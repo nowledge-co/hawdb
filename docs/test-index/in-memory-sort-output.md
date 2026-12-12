@@ -6,6 +6,11 @@ Replay: `cargo test --locked -p hawdb-executor --lib blocking::sort::tests -- --
 
 Also replay `cargo test --locked -p hawdb-executor --lib pipeline::tests -- --test-threads=1`.
 
+The single-batch elastic sort/TopN case holds a competing peer demand during
+row transfer. It requires exact stable order, offset and limit, a positive
+spill staging peak and full cleanup. The paired producer-handoff case uses the
+[native portable facade](elastic-query-memory.md).
+
 Resident sort/TopN output computes each binding's payload size once, then reuses
 it for source-charge release and pipeline admission. The sized transfer accepts
 an owned, unchanged binding; checked builds independently verify the supplied

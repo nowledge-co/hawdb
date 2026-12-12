@@ -537,6 +537,16 @@ epochs and batched credit changes are required. A safe-point count is not a
 wall-clock reclaim bound: long loops and blocked I/O need cancellation/deadline
 checks and separately measured response latency.
 
+At an elastic sort input handoff, sample the projected fair share once per
+resident run. Under competing demand, subtract other live query charges and
+estimate the producer's next input and projection from two average resident
+rows. A non-empty run can spill before returning control to the producer.
+This estimate neither reserves bytes nor guarantees progress for wider rows.
+A full TopN heap preserves its cutoff. On a retryable shared-memory refusal
+during row transfer, the original key lease stays live. Sort and TopN may
+spill the resident state and retry that transfer once. Empty state, hard
+refusals, cancellation and spill failures propagate without another retry.
+
 ### Operator capability boundary
 
 | State | V1 behavior | V2 candidate |

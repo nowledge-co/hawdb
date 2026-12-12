@@ -16,6 +16,57 @@ use super::*;
 
 mod encoded;
 
+fn retryable_shared_memory(error: &HawDBError) -> bool {
+    matches!(error, HawDBError::ResourceBudgetExceeded(cause)
+        if cause.retryable
+            && cause.resource == hawdb_core::ResourceBudgetKind::MemoryBytes
+            && cause.scope == hawdb_core::ResourceBudgetScope::SharedPool)
+}
+
+// Sample at most once per resident run. The producer may need an input
+// row and its projection before the sort can react to pressure again.
+#[derive(Default)]
+struct InputHeadroom {
+    run_target: Option<(usize, usize)>,
+}
+
+impl InputHeadroom {
+    fn needs_flush(
+        &mut self,
+        account: &QueryMemoryAccount,
+        task: Option<&RuntimeTaskContext>,
+        run: usize,
+        resident: usize,
+        rows: usize,
+    ) -> bool {
+        let Some(task) = task else {
+            return false;
+        };
+        if rows == 0 || !account.is_elastic() {
+            return false;
+        }
+        let target = match self.run_target {
+            Some((sampled, target)) if sampled == run => target,
+            _ => {
+                let budget = account.query_budget_bytes().get();
+                let projected = task.memory_benefit_target(budget as u64);
+                let target = if projected < budget as u64
+                    && projected < task.working_memory_target(budget as u64)
+                {
+                    let used = budget.saturating_sub(account.query_available_bytes());
+                    (projected as usize).saturating_sub(used.saturating_sub(resident))
+                } else {
+                    usize::MAX
+                };
+                self.run_target = Some((run, target));
+                target
+            }
+        };
+        target != usize::MAX
+            && resident.saturating_add(resident.div_ceil(rows).saturating_mul(2)) > target
+    }
+}
+
 fn has_expression_key(items: &[SortItem]) -> bool {
     items
         .iter()
@@ -132,10 +183,20 @@ pub fn stream_sort_batches(
 ) -> Result<BatchControl> {
     let mut operator = SortOperator::new(items, context);
     runtime_checkpoint(operator.task_context)?;
+    let mut headroom = InputHeadroom::default();
     source.execute(input, ExecutionLimit::unlimited(), &mut |batch| {
         runtime_checkpoint(operator.task_context)?;
         for binding in batch {
             operator.push(binding)?;
+        }
+        if headroom.needs_flush(
+            &operator.blocking_account,
+            operator.task_context,
+            operator.runs.len(),
+            operator.tracker.used_bytes,
+            operator.rows.len(),
+        ) {
+            operator.spill_rows()?;
         }
         Ok(BatchControl::Continue)
     })?;
@@ -206,7 +267,16 @@ impl<'plan, 'runtime> SortOperator<'plan, 'runtime> {
             self.spill_rows()?;
             self.reserve_row_slot(bytes)?;
         }
-        self.tracker.try_charge_from(&mut allocation, bytes)?;
+        if let Err(error) = self.tracker.try_charge_from(&mut allocation, bytes) {
+            if self.rows.is_empty() || !retryable_shared_memory(&error) {
+                return Err(error);
+            }
+            // A failed transfer preserves the incoming key lease. Flush only
+            // resident rows, then acquire the new backing and retry once.
+            self.spill_rows()?;
+            self.reserve_row_slot(bytes)?;
+            self.tracker.try_charge_from(&mut allocation, bytes)?;
+        }
         self.rows.push(row);
         self.input_rows = self.input_rows.saturating_add(1);
         Ok(())
@@ -352,10 +422,23 @@ pub fn stream_top_n_batches<P>(
     }
     let mut operator = TopNOperator::new(items, offset, limit, context);
     runtime_checkpoint(operator.task_context)?;
+    let mut headroom = InputHeadroom::default();
     source.execute(input, ExecutionLimit::unlimited(), &mut |batch| {
         runtime_checkpoint(operator.task_context)?;
         for binding in batch {
             operator.push(binding)?;
+        }
+        // A full heap already has a cutoff. Keep it for rejected input.
+        if operator.heap.len() < operator.retained
+            && headroom.needs_flush(
+                &operator.blocking_account,
+                operator.task_context,
+                operator.runs.len(),
+                operator.tracker.used_bytes,
+                operator.heap.len(),
+            )
+        {
+            operator.spill_heap()?;
         }
         Ok(BatchControl::Continue)
     })?;
@@ -461,8 +544,6 @@ impl<'plan, 'runtime> TopNOperator<'plan, 'runtime> {
                 self.spill_heap()?;
                 self.reserve_heap_slot(bytes)?;
             }
-            self.tracker.try_charge_from(&mut allocation, bytes)?;
-            self.heap.push(candidate);
         } else if self.heap.peek().is_some_and(|worst| candidate < *worst) {
             let worst_bytes = self.heap.peek().unwrap().memory_bytes() - inline_bytes;
             if self
@@ -478,9 +559,18 @@ impl<'plan, 'runtime> TopNOperator<'plan, 'runtime> {
                 self.heap.pop();
                 self.tracker.release(worst_bytes);
             }
-            self.tracker.try_charge_from(&mut allocation, bytes)?;
-            self.heap.push(candidate);
+        } else {
+            return Ok(());
         }
+        if let Err(error) = self.tracker.try_charge_from(&mut allocation, bytes) {
+            if self.heap.is_empty() || !retryable_shared_memory(&error) {
+                return Err(error);
+            }
+            self.spill_heap()?;
+            self.reserve_heap_slot(bytes)?;
+            self.tracker.try_charge_from(&mut allocation, bytes)?;
+        }
+        self.heap.push(candidate);
         Ok(())
     }
 

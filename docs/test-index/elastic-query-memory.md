@@ -21,6 +21,14 @@ Lane: existing `//crates/qos:hawdb_qos_tests`,
 `//:hawdb_in_memory_portable_tests` native/browser contract lanes; no new large fixture lane
 Replay: `cargo test --locked -p hawdb-qos elastic_memory:: -- --test-threads=1`
 
+The native portable sort handoff control sets a 192 KiB pool, 96 KiB
+blocking ceiling and an active peer with unmet demand. It verifies every
+descending ordinal and payload length for full sort and TopN, a resident
+small cutoff, spill cleanup and complete grant return. The executor sort
+lane separately delivers one batch so a refused row transfer must recover
+without a producer handoff. Tied keys and offsets expose dropped, duplicated
+or reordered rows.
+
 Additional focused replays:
 
 The weighted allocation tests distinguish measured demand from temporary

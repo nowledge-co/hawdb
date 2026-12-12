@@ -505,6 +505,7 @@ struct Case {
     output_bytes: usize,
     blocking_bytes: Option<usize>,
     root_bytes: usize,
+    competing_demand: bool,
     exit: Exit,
 }
 
@@ -517,6 +518,7 @@ impl Default for Case {
             output_bytes: 512,
             blocking_bytes: None,
             root_bytes: 4096,
+            competing_demand: false,
             exit: Exit::Complete,
         }
     }
@@ -600,11 +602,23 @@ fn run_case_with_memory(
         ..ExecutionMemoryConfig::default()
     };
     let catalog = Catalog::default();
+    let mut peer = None;
     let owner = elastic.then(|| {
         let capacity = NonZeroU64::new(case.root_bytes as u64).unwrap();
-        let pool = ElasticMemoryPool::new(capacity, NonZeroU64::MIN, NonZeroUsize::MIN).unwrap();
+        let slots = NonZeroUsize::new(1 + usize::from(case.competing_demand)).unwrap();
+        let pool = ElasticMemoryPool::new(capacity, NonZeroU64::MIN, slots).unwrap();
         let policy = ElasticMemoryPolicy::new(NonZeroU64::MIN, NonZeroU64::MIN, capacity).unwrap();
-        pool.request(policy).unwrap().try_admit().unwrap().unwrap()
+        let admit = || pool.request(policy).unwrap().try_admit().unwrap().unwrap();
+        let owner = admit();
+        if case.competing_demand {
+            let other = admit();
+            assert!(matches!(
+                other.reserve(capacity.get()),
+                Err(hawdb_qos::unstable::ElasticMemoryError::Capacity)
+            ));
+            peer = Some(other);
+        }
+        owner
     });
     let token = hawdb_core::RuntimeCancellationToken::new();
     let task = RuntimeTaskContext::without_deadline(token.clone());
@@ -673,6 +687,7 @@ fn run_case_with_memory(
     let spill = memory.spill_pool_snapshot().unwrap();
     assert_eq!(spill.active_runs, 0);
     assert_eq!(spill.active_bytes, 0);
+    drop(peer);
     (result, output, snapshot)
 }
 
@@ -758,6 +773,33 @@ fn elastic_resident_sort_and_top_n_charge_slots_until_output_finishes() {
         }
         assert_eq!(next_key, 3);
         assert_eq!(ledger.snapshot().used_bytes, 0);
+    }
+}
+
+#[test]
+fn elastic_sort_and_top_n_retry_a_denied_transfer_inside_one_batch() {
+    // One batch keeps the producer boundary out of the recovery path.
+    let mut rows = tied_rows(43);
+    for row in &mut rows {
+        row.values
+            .insert("payload".into(), Value::String("x".repeat(8192)));
+    }
+    for top_n in [None, Some((3, 13))] {
+        let case = Case {
+            top_n,
+            competing_demand: true,
+            root_bytes: 192 << 10,
+            blocking_bytes: Some(160 << 10),
+            output_bytes: 16 << 10,
+            ..Case::default()
+        };
+        let (result, output, snapshot) = run_case_with_memory(&rows, case, true);
+        result.unwrap();
+        assert_eq!(output, expected_rows(&rows, case));
+        assert!(snapshot
+            .classes
+            .iter()
+            .any(|class| class.class == QueryMemoryClass::SpillStaging && class.peak_bytes > 0));
     }
 }
 

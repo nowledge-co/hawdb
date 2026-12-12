@@ -1438,6 +1438,86 @@ fn experimental_elastic_observation_preserves_terminal_cause_and_retained_owners
 
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 #[test]
+fn experimental_elastic_sort_spills_before_competing_row_growth_is_refused() {
+    use hawdb::experimental::{
+        query_elastic_observed, ElasticMemoryError, ElasticMemoryPolicy, ElasticMemoryPool,
+        ElasticQueryObservation, ElasticQueryOptions,
+    };
+    use std::num::{NonZeroU64, NonZeroUsize};
+
+    let n = |bytes| NonZeroU64::new(bytes).unwrap();
+    let path = std::env::temp_dir().join(format!(
+        "hawdb-sort-credit-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos(),
+    ));
+    std::fs::create_dir(&path).unwrap();
+    let memory = hawdb::executor::ExecutionMemoryConfig {
+        spill_directory: path.clone(),
+        min_spill_free_bytes: NonZeroU64::MIN,
+        blocking_operator_bytes: NonZeroUsize::new(96 << 10).unwrap(),
+        batch_payload_bytes: NonZeroUsize::new(16 << 10).unwrap(),
+        ..Default::default()
+    };
+    let mut db = Database::new_with_config(DatabaseConfig {
+        execution_memory: memory.clone(),
+        ..Default::default()
+    });
+    let capacity = 192 << 10;
+    let pool = ElasticMemoryPool::new(n(capacity), n(1024), NonZeroUsize::new(4).unwrap()).unwrap();
+    let admit = || {
+        pool.request(ElasticMemoryPolicy::new(n(1024), n(1024), n(capacity)).unwrap())
+            .unwrap()
+            .try_admit()
+            .unwrap()
+            .unwrap()
+    };
+    let anchor = admit();
+    let peer = admit();
+    // Leave unmet demand without physically pinning half the pool.
+    assert!(matches!(
+        peer.reserve(capacity),
+        Err(ElasticMemoryError::Capacity)
+    ));
+    drop(anchor);
+    let params = BTreeMap::from([("payload".into(), Value::String("x".repeat(8192)))]);
+    for (suffix, expected, spills) in [
+        ("", 168, true),
+        (" LIMIT 24", 24, true),
+        (" LIMIT 3", 3, false),
+    ] {
+        let observation = ElasticQueryObservation::default();
+        let statement = format!("UNWIND range(1, 168) AS n WITH n, $payload AS payload ORDER BY n DESC{suffix} RETURN n, size(payload) AS bytes");
+        let result = query_elastic_observed(
+            &mut db,
+            hawdb::QueryRequest::new(&statement).with_params(&params),
+            &pool,
+            ElasticQueryOptions::new(n(4096), n(capacity), Duration::from_secs(1)).unwrap(),
+            &observation,
+        )
+        .unwrap_or_else(|error| panic!("{statement}: {error:?}"));
+        assert_eq!(result.output.rows.len(), expected);
+        for (index, row) in result.output.rows.iter().enumerate() {
+            assert_eq!(row.get("n"), Some(&Value::Int(168 - index as i64)));
+            assert_eq!(row.get("bytes"), Some(&Value::Int(8192)));
+        }
+        let report = observation.report().memory.unwrap();
+        assert_eq!(report.events.spill_runs > 0, spills, "{statement}");
+        assert!(report.diagnostics.peak_grant_bytes <= capacity - 1024);
+        assert_eq!(memory.spill_pool_snapshot().unwrap().active_runs, 0);
+        drop(result);
+        assert_eq!(pool.snapshot().granted_bytes, peer.snapshot().granted_bytes);
+    }
+    drop(peer);
+    assert_eq!(pool.snapshot().granted_bytes, 0);
+    std::fs::remove_dir_all(path).unwrap();
+}
+
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+#[test]
 fn experimental_elastic_observation_retains_actual_spill_reports_after_cleanup() {
     use hawdb::experimental::{
         query_elastic_observed, ElasticMemoryPool, ElasticQueryObservation, ElasticQueryOptions,
