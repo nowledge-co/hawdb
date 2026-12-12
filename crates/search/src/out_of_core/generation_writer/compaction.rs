@@ -1088,6 +1088,7 @@ impl VectorBuildLimit {
 /// effect. Raise it from measurements once #wg-hawdb:#20 speeds the build up,
 /// and replace it with a bound on inserted vectors once #wg-hawdb:#23 merges
 /// small layers into an existing graph instead of rebuilding it.
+#[cfg_attr(not(feature = "vector-search"), allow(dead_code))]
 pub(crate) const MAX_DISKANN_MERGE_VECTORS: usize = 32_768;
 
 /// Stored vectors in one active segment: an upper bound on the vectors its
