@@ -245,6 +245,34 @@ fn rand_where_items(rng: &mut Rng) -> String {
     }
 }
 
+fn rand_dml_where_items(rng: &mut Rng) -> String {
+    match rng.range(8) {
+        0 => format!("id = {}", rng.range(14) + 1),
+        1 => format!("bucket = {}", rng.range(5)),
+        2 => format!(
+            "active = true AND amount >= {}",
+            rng.pick(&["-5.00", "0.00", "10.00"])
+        ),
+        3 => format!(
+            "active = true AND amount IS NOT NULL AND amount <= {}",
+            rng.pick(&["10.00", "30.00"])
+        ),
+        4 => format!("code = {}", rng.pick(&["'c0'", "'c1'", "'c2'", "'c3'"])),
+        5 => "bucket IS NULL OR active IS NULL".into(),
+        6 => format!(
+            "id IN ({}, {}, {})",
+            rng.range(14) + 1,
+            rng.range(14) + 1,
+            rng.range(14) + 1
+        ),
+        _ => format!(
+            "bucket >= {} AND bucket <= {}",
+            rng.range(3),
+            rng.range(3) + 2
+        ),
+    }
+}
+
 fn gen_dml(rng: &mut Rng, seq_counter: &mut i64) -> String {
     match rng.range(9) {
         0 | 1 => {
@@ -307,7 +335,7 @@ fn gen_dml(rng: &mut Rng, seq_counter: &mut i64) -> String {
         }
         3 | 4 => {
             // UPDATE ... RETURNING
-            let pred = rand_where_items(rng);
+            let pred = rand_dml_where_items(rng);
             match rng.range(3) {
                 0 => format!(
                     "UPDATE items SET amount = {}, active = {}, tag = {} WHERE {pred} RETURNING id, bucket, amount, active, tag",
@@ -327,7 +355,7 @@ fn gen_dml(rng: &mut Rng, seq_counter: &mut i64) -> String {
         }
         5 => {
             // DELETE ... RETURNING
-            let pred = rand_where_items(rng);
+            let pred = rand_dml_where_items(rng);
             format!("DELETE FROM items WHERE {pred} RETURNING id, bucket, code, amount, active")
         }
         6 => {
@@ -343,7 +371,7 @@ fn gen_dml(rng: &mut Rng, seq_counter: &mut i64) -> String {
         }
         7 => {
             // Data-modifying CTE: UPDATE RETURNING joined / unioned with audit!
-            let pred = rand_where_items(rng);
+            let pred = rand_dml_where_items(rng);
             let new_active = rand_opt_bool(rng);
             format!(
                 "WITH changed AS (UPDATE items SET active = {new_active} WHERE {pred} RETURNING id, bucket, amount) \
@@ -363,7 +391,15 @@ fn gen_dml(rng: &mut Rng, seq_counter: &mut i64) -> String {
     }
 }
 
-fn compare_outcomes(
+fn dml_error_identity(err: &hawdb::HawDBError) -> (&'static str, &'static str) {
+    (crate::error_class(err), err.code())
+}
+
+fn is_expected_dml_refusal(err: &hawdb::HawDBError) -> bool {
+    matches!(err, hawdb::HawDBError::Constraint { .. })
+}
+
+fn compare_mandatory_probe(
     label: &str,
     sql: &str,
     bare: Result<Vec<hawdb::executor::Row>, hawdb::HawDBError>,
@@ -379,15 +415,120 @@ fn compare_outcomes(
             }
             Ok(())
         }
-        (Err(_), Err(_)) => Ok(()),
-        (Ok(b_rows), Err(i_err)) => Err(format!(
-            "{label}: bare succeeded ({} rows) but indexed failed for `{sql}`: {i_err}",
-            b_rows.len()
-        )),
-        (Err(b_err), Ok(i_rows)) => Err(format!(
-            "{label}: bare failed ({b_err}) but indexed succeeded ({} rows) for `{sql}`",
-            i_rows.len()
-        )),
+        (Err(b_err), Err(i_err)) => {
+            let (b_class, b_code) = dml_error_identity(&b_err);
+            let (i_class, i_code) = dml_error_identity(&i_err);
+            Err(format!(
+                "{label}: mandatory probe failed on both sides for `{sql}`: \
+                 bare={b_class}/{b_code} ({b_err}) vs indexed={i_class}/{i_code} ({i_err})"
+            ))
+        }
+        (Ok(b_rows), Err(i_err)) => {
+            let (i_class, i_code) = dml_error_identity(&i_err);
+            Err(format!(
+                "{label}: mandatory probe bare succeeded ({} rows) but indexed failed ({i_class}/{i_code}) for `{sql}`: {i_err}",
+                b_rows.len()
+            ))
+        }
+        (Err(b_err), Ok(i_rows)) => {
+            let (b_class, b_code) = dml_error_identity(&b_err);
+            Err(format!(
+                "{label}: mandatory probe bare failed ({b_class}/{b_code}: {b_err}) but indexed succeeded ({} rows) for `{sql}`",
+                i_rows.len()
+            ))
+        }
+    }
+}
+
+/// Compares bare vs indexed DML outcomes. Returns `Ok(true)` when both succeeded
+/// with matching rows, `Ok(false)` only when both returned the exact same typed
+/// expected refusal class/code, and `Err` on any mismatch or unexpected failure.
+fn compare_dml_outcomes(
+    label: &str,
+    sql: &str,
+    bare: Result<Vec<hawdb::executor::Row>, hawdb::HawDBError>,
+    indexed: Result<Vec<hawdb::executor::Row>, hawdb::HawDBError>,
+    semantics: ResultSemantics,
+) -> Result<bool, String> {
+    match (bare, indexed) {
+        (Ok(b_rows), Ok(i_rows)) => {
+            if let Err(diff) = compare_rows(&b_rows, &i_rows, semantics) {
+                return Err(format!(
+                    "{label}: row mismatch for `{sql}`:\nbare={b_rows:?}\nindexed={i_rows:?}\ndiff={diff}"
+                ));
+            }
+            Ok(true)
+        }
+        (Err(b_err), Err(i_err)) => {
+            let (b_class, b_code) = dml_error_identity(&b_err);
+            let (i_class, i_code) = dml_error_identity(&i_err);
+            if (b_class, b_code) != (i_class, i_code) {
+                return Err(format!(
+                    "{label}: error class mismatch for `{sql}`: \
+                     bare={b_class}/{b_code} ({b_err}) vs indexed={i_class}/{i_code} ({i_err})"
+                ));
+            }
+            if !is_expected_dml_refusal(&b_err) || !is_expected_dml_refusal(&i_err) {
+                return Err(format!(
+                    "{label}: unexpected error on both sides for `{sql}`: \
+                     bare={b_class}/{b_code} ({b_err}) vs indexed={i_class}/{i_code} ({i_err})"
+                ));
+            }
+            Ok(false)
+        }
+        (Ok(b_rows), Err(i_err)) => {
+            let (i_class, i_code) = dml_error_identity(&i_err);
+            Err(format!(
+                "{label}: bare succeeded ({} rows) but indexed failed ({i_class}/{i_code}) for `{sql}`: {i_err}",
+                b_rows.len()
+            ))
+        }
+        (Err(b_err), Ok(i_rows)) => {
+            let (b_class, b_code) = dml_error_identity(&b_err);
+            Err(format!(
+                "{label}: bare failed ({b_class}/{b_code}: {b_err}) but indexed succeeded ({} rows) for `{sql}`",
+                i_rows.len()
+            ))
+        }
+    }
+}
+
+fn compare_commit_outcomes<T>(
+    label: &str,
+    bare: Result<T, hawdb::HawDBError>,
+    indexed: Result<T, hawdb::HawDBError>,
+) -> Result<(), String> {
+    match (bare, indexed) {
+        (Ok(_), Ok(_)) => Ok(()),
+        (Err(b_err), Err(i_err)) => {
+            let (b_class, b_code) = dml_error_identity(&b_err);
+            let (i_class, i_code) = dml_error_identity(&i_err);
+            if (b_class, b_code) != (i_class, i_code) {
+                return Err(format!(
+                    "{label}: commit error class mismatch: \
+                     bare={b_class}/{b_code} ({b_err}) vs indexed={i_class}/{i_code} ({i_err})"
+                ));
+            }
+            if !is_expected_dml_refusal(&b_err) || !is_expected_dml_refusal(&i_err) {
+                return Err(format!(
+                    "{label}: unexpected commit error on both sides: \
+                     bare={b_class}/{b_code} ({b_err}) vs indexed={i_class}/{i_code} ({i_err})"
+                ));
+            }
+            Ok(())
+        }
+        (Ok(_), Err(i_err)) => {
+            let (i_class, i_code) = dml_error_identity(&i_err);
+            Err(format!(
+                "{label}: bare commit ok, indexed commit err ({i_class}/{i_code}): {i_err}"
+            ))
+        }
+        (Err(b_err), Ok(_)) => {
+            let (b_class, b_code) = dml_error_identity(&b_err);
+            Err(format!(
+                "{label}: bare commit err ({b_class}/{b_code}: {b_err}), indexed commit ok"
+            ))
+        }
     }
 }
 
@@ -466,7 +607,7 @@ fn verify_read_probes(
     for (sql, semantics) in &probes {
         let b_res = bare.query_sql(sql).map(|o| o.rows.into_rows());
         let i_res = indexed.query_sql(sql).map(|o| o.rows.into_rows());
-        compare_outcomes(
+        compare_mandatory_probe(
             &format!("seed={seed} step={step} probe"),
             sql,
             b_res,
@@ -544,26 +685,24 @@ pub(crate) fn run_dml_and_index_fuzz_seed(seed: u64, steps: usize) -> Result<usi
                 let sql = gen_dml(&mut rng, &mut seq_counter);
                 let b_res = b_tx.query_sql(&sql).map(|o| o.rows.into_rows());
                 let i_res = i_tx.query_sql(&sql).map(|o| o.rows.into_rows());
-                let b_is_ok = b_res.is_ok();
-                let i_is_ok = i_res.is_ok();
-                compare_outcomes(
+                let succeeded = compare_dml_outcomes(
                     &format!("seed={seed} step={step} tx_op={op} commit={commit}"),
                     &sql,
                     b_res,
                     i_res,
                     ResultSemantics::Bag,
                 )?;
-                executed += 1;
-                if !b_is_ok || !i_is_ok {
+                if !succeeded {
                     both_ok = false;
                     break;
                 }
+                executed += 1;
                 // Read-your-writes inside transaction!
                 let ryw_sql =
                     "SELECT id, bucket, amount, active FROM items WHERE active = true ORDER BY id";
                 let b_ryw = b_tx.query_sql(ryw_sql).map(|o| o.rows.into_rows());
                 let i_ryw = i_tx.query_sql(ryw_sql).map(|o| o.rows.into_rows());
-                compare_outcomes(
+                compare_mandatory_probe(
                     &format!("seed={seed} step={step} tx_op={op} ryw"),
                     ryw_sql,
                     b_ryw,
@@ -572,21 +711,11 @@ pub(crate) fn run_dml_and_index_fuzz_seed(seed: u64, steps: usize) -> Result<usi
                 )?;
             }
             if commit && both_ok {
-                let b_c = b_tx.commit();
-                let i_c = i_tx.commit();
-                match (b_c, i_c) {
-                    (Ok(_), Ok(_)) | (Err(_), Err(_)) => {}
-                    (Ok(_), Err(e)) => {
-                        return Err(format!(
-                            "seed={seed} step={step}: bare commit ok, indexed commit err: {e}"
-                        ));
-                    }
-                    (Err(e), Ok(_)) => {
-                        return Err(format!(
-                            "seed={seed} step={step}: bare commit err ({e}), indexed commit ok"
-                        ));
-                    }
-                }
+                compare_commit_outcomes(
+                    &format!("seed={seed} step={step} commit"),
+                    b_tx.commit(),
+                    i_tx.commit(),
+                )?;
             } else {
                 b_tx.rollback();
                 i_tx.rollback();
@@ -595,14 +724,15 @@ pub(crate) fn run_dml_and_index_fuzz_seed(seed: u64, steps: usize) -> Result<usi
             let sql = gen_dml(&mut rng, &mut seq_counter);
             let b_res = bare.query_sql(&sql).map(|o| o.rows.into_rows());
             let i_res = indexed.query_sql(&sql).map(|o| o.rows.into_rows());
-            compare_outcomes(
+            if compare_dml_outcomes(
                 &format!("seed={seed} step={step} autocommit"),
                 &sql,
                 b_res,
                 i_res,
                 ResultSemantics::Bag,
-            )?;
-            executed += 1;
+            )? {
+                executed += 1;
+            }
         }
 
         // Periodic checkpoint + reopen of indexed DB to test OutOfCore/DemandPaged durability!
@@ -640,8 +770,8 @@ pub(crate) fn run_dml_and_index_fuzz_seed(seed: u64, steps: usize) -> Result<usi
     let i_p = indexed
         .query_sql_with_params(param_sql, &params)
         .map(|o| o.rows.into_rows());
-    compare_outcomes(
-        &format!("seed={seed} param_upsert"),
+    compare_mandatory_probe(
+        &format!("seed={seed} step={steps} param_upsert"),
         param_sql,
         b_p,
         i_p,
@@ -654,6 +784,84 @@ pub(crate) fn run_dml_and_index_fuzz_seed(seed: u64, steps: usize) -> Result<usi
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dml_oracle_rejects_mismatched_and_unexpected_errors_and_failed_probes() {
+        let sql = "INSERT INTO items (id) VALUES (1) RETURNING id";
+        let constraint = || hawdb::HawDBError::Constraint {
+            surface: hawdb::RelationalErrorSurface::Execution,
+            message: "duplicate key".into(),
+        };
+        let storage_err = || hawdb::HawDBError::StorageIntegrity("corrupt page".into());
+        let semantic_err = || hawdb::HawDBError::Semantic("unknown column".into());
+
+        // 1. Different error classes must fail and retain seed, step, SQL, and classes.
+        let mismatch = compare_dml_outcomes(
+            "seed=42 step=7 autocommit",
+            sql,
+            Err(constraint()),
+            Err(storage_err()),
+            ResultSemantics::Bag,
+        )
+        .expect_err("different error classes must not pass");
+        assert!(mismatch.contains("seed=42"), "{mismatch}");
+        assert!(mismatch.contains("step=7"), "{mismatch}");
+        assert!(mismatch.contains(sql), "{mismatch}");
+        assert!(mismatch.contains("error class mismatch"), "{mismatch}");
+
+        // 2. Identical unexpected errors (e.g. storage integrity / semantic) must fail closed.
+        let unexpected = compare_dml_outcomes(
+            "seed=42 step=8 autocommit",
+            sql,
+            Err(storage_err()),
+            Err(storage_err()),
+            ResultSemantics::Bag,
+        )
+        .expect_err("unexpected storage error on both sides must fail");
+        assert!(unexpected.contains("seed=42"), "{unexpected}");
+        assert!(unexpected.contains("step=8"), "{unexpected}");
+        assert!(unexpected.contains(sql), "{unexpected}");
+        assert!(unexpected.contains("unexpected error"), "{unexpected}");
+
+        // 3. Matching expected constraint refusals agree without incrementing executed count.
+        let expected_refusal = compare_dml_outcomes(
+            "seed=42 step=9 autocommit",
+            sql,
+            Err(constraint()),
+            Err(constraint()),
+            ResultSemantics::Bag,
+        )
+        .expect("matching expected constraint refusals should agree");
+        assert!(!expected_refusal);
+
+        // 4. Mandatory read probes must fail even when both sides return the same error.
+        let probe_sql = "SELECT id FROM items ORDER BY id";
+        let failed_probe = compare_mandatory_probe(
+            "seed=42 step=10 probe",
+            probe_sql,
+            Err(semantic_err()),
+            Err(semantic_err()),
+            ResultSemantics::Ordered,
+        )
+        .expect_err("mandatory probe failing on both sides must fail");
+        assert!(failed_probe.contains("seed=42"), "{failed_probe}");
+        assert!(failed_probe.contains("step=10"), "{failed_probe}");
+        assert!(failed_probe.contains(probe_sql), "{failed_probe}");
+
+        // 5. Commit comparison rejects different error classes and preserves seed/step.
+        let commit_mismatch = compare_commit_outcomes::<()>(
+            "seed=42 step=11 commit",
+            Err(constraint()),
+            Err(storage_err()),
+        )
+        .expect_err("mismatched commit errors must fail");
+        assert!(commit_mismatch.contains("seed=42"), "{commit_mismatch}");
+        assert!(commit_mismatch.contains("step=11"), "{commit_mismatch}");
+        assert!(
+            commit_mismatch.contains("commit error class mismatch"),
+            "{commit_mismatch}"
+        );
+    }
 
     #[test]
     fn dml_upsert_partial_covering_index_and_mv_fuzzer_matches_bare_oracle() {
