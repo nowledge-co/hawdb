@@ -1618,48 +1618,99 @@ fn handle_lists_active_background_tasks() {
     assert_idle(&governor);
 }
 
-/// The rebuild's host-query result reservation is admitted with the work
-/// memory, so a governor whose result budget cannot fund it rejects the
-/// rebuild with the ordinary admission error, and one that can fund it admits.
-#[test]
-#[cfg(all(feature = "full-text-search", feature = "vector-search"))]
-fn rebuild_host_query_result_bytes_are_admitted_against_the_result_budget() {
-    use crate::SearchProjectionRebuildOptions;
-    let requested = SearchProjectionRebuildOptions::default()
-        .host_query_result_bytes
-        .get();
-    let build = |budget: u64| {
-        RuntimeGovernor::new(
-            RuntimeGovernorConfig {
-                memory_budget_bytes: Some(2 << 30),
-                result_budget_bytes: budget,
-                background_task_limit: NonZeroUsize::new(1),
-                ..RuntimeGovernorConfig::shared_host()
-            },
-            RuntimeResourceSnapshot::from_parts(
-                RuntimeResourceBudget::from_limits(NonZeroUsize::new(2).unwrap(), None, None),
-                RuntimeMemorySnapshot::from_limits(Some(8 << 30), Some(6 << 30), None, None, None),
-            ),
-            IoConcurrencyBudget::new(2, 1),
-        )
-    };
-    let small = build(requested - 1);
+fn rebuild_governor(memory_budget_bytes: u64, result_budget_bytes: u64) -> RuntimeGovernor {
+    RuntimeGovernor::new(
+        RuntimeGovernorConfig {
+            memory_budget_bytes: Some(memory_budget_bytes),
+            result_budget_bytes,
+            background_task_limit: NonZeroUsize::new(1),
+            ..RuntimeGovernorConfig::shared_host()
+        },
+        RuntimeResourceSnapshot::from_parts(
+            RuntimeResourceBudget::from_limits(NonZeroUsize::new(2).unwrap(), None, None),
+            RuntimeMemorySnapshot::from_limits(Some(8 << 30), Some(6 << 30), None, None, None),
+        ),
+        IoConcurrencyBudget::new(2, 1),
+    )
+}
+
+fn rebuild_target(tag: &str) -> std::path::PathBuf {
     let target = std::env::temp_dir().join(format!(
-        "hawdb-rebuild-admission-{}-small",
+        "hawdb-rebuild-admission-{}-{tag}",
         std::process::id()
     ));
     let _ = std::fs::remove_dir_all(&target);
-    let error = handle(&small)
+    target
+}
+
+/// The default host-query result bytes (16 MiB) exceed a small host's static
+/// per-request result budget (mobile: 2 MiB), which the governor refuses as
+/// non-retryable. The rebuild caps the reservation at that budget instead, so
+/// default options still rebuild there, and the report states the effective
+/// value.
+#[test]
+#[cfg(all(feature = "full-text-search", feature = "vector-search"))]
+fn rebuild_host_query_result_bytes_are_capped_at_the_result_budget() {
+    use crate::SearchProjectionRebuildOptions;
+    let budget = 2u64 << 20;
+    assert!(
+        SearchProjectionRebuildOptions::default()
+            .host_query_result_bytes
+            .get()
+            > budget
+    );
+    let governor = rebuild_governor(2 << 30, budget);
+    let target = rebuild_target("capped");
+    let report = handle(&governor)
         .rebuild_out_of_core_search_projection(
             &target,
             SearchProjectionRebuildOptions::default(),
             &mut crate::GraphOnlySearchProjectionRebuild,
             RuntimeTaskContext::default(),
         )
+        .unwrap();
+    assert_eq!(report.host_query_result_bytes, budget);
+    let _ = std::fs::remove_dir_all(&target);
+}
+
+/// The reservation is admitted as work memory PLUS result bytes. A governor
+/// whose free memory fits the working memory but not working + result
+/// refuses with a typed, retryable capacity refusal (never the static
+/// non-retryable result-budget one).
+#[test]
+#[cfg(all(feature = "full-text-search", feature = "vector-search"))]
+fn rebuild_host_query_result_bytes_are_admitted_with_the_work_memory() {
+    use crate::SearchProjectionRebuildOptions;
+    let options = SearchProjectionRebuildOptions::default();
+    let working = options.maintenance.working_memory_bytes.get();
+    let result = options.host_query_result_bytes.get();
+    // The whole budget could fund the request, but another task already holds
+    // enough that the free capacity fits `working` yet not `working + result`:
+    // a dynamic capacity refusal. (A request larger than the entire budget would
+    // be a static, non-retryable refusal.)
+    let governor = rebuild_governor(working + result + 1, 128 << 20);
+    let _held = governor
+        .try_admit(RuntimeWorkRequest::foreground_query(2, 0).with_blocking(false))
+        .unwrap();
+    let target = rebuild_target("capacity");
+    let error = handle(&governor)
+        .rebuild_out_of_core_search_projection(
+            &target,
+            options,
+            &mut crate::GraphOnlySearchProjectionRebuild,
+            RuntimeTaskContext::default(),
+        )
         .unwrap_err();
-    assert!(
-        error.to_string().to_lowercase().contains("result"),
-        "a governor that cannot fund the host-query result bytes must reject the rebuild at admission: {error}"
-    );
+    match &error {
+        crate::HawDBError::RuntimeAdmissionRefused(refusal) => {
+            assert!(
+                refusal.retryable,
+                "a capacity refusal is retryable: {refusal}"
+            );
+            assert_ne!(refusal.code, "result_budget_exceeded", "{refusal}");
+            eprintln!("capacity refusal code: {}", refusal.code);
+        }
+        other => panic!("expected a typed admission refusal, got {other}"),
+    }
     let _ = std::fs::remove_dir_all(&target);
 }

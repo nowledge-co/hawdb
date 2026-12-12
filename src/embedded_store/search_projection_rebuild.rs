@@ -48,7 +48,8 @@ pub struct SearchProjectionRebuildOptions {
     /// Query-result memory the host's own read queries may use inside
     /// `hydrate_graph_rows` and `visit_host_rows` (for example paging
     /// relational rows into documents); default 16 MiB. The value actually
-    /// reserved is `min(host_query_result_bytes, maintenance.working_memory_bytes)`,
+    /// reserved is `min(host_query_result_bytes, maintenance.working_memory_bytes,
+    /// the governor's result budget)`,
     /// reported in [`SearchProjectionRebuildReport::host_query_result_bytes`].
     /// The scheduler admits the rebuild as work memory PLUS these result bytes,
     /// so they count against the governor's result budget and a governor that
@@ -175,7 +176,8 @@ pub struct SearchProjectionRebuildReport {
     /// The memory reservation every phase ran under.
     pub working_memory_bytes: u64,
     /// The query-result bytes actually reserved for host read queries:
-    /// `min(options.host_query_result_bytes, working_memory_bytes)`. When it is
+    /// `min(options.host_query_result_bytes, working_memory_bytes, the governor's
+    /// result budget)`. When it is
     /// below the requested `host_query_result_bytes` the request was capped.
     pub host_query_result_bytes: u64,
     pub elapsed_micros: u64,
@@ -252,7 +254,20 @@ impl EmbeddedStoreHandle {
         // reserving task: the scheduler also checks the result bytes against its
         // result budget, so the host-query reservation is never spent outside
         // admission.
-        let host_query_result_bytes = options.host_query_result_bytes.get().min(working);
+        // Capped by the governor's static per-request result budget too: a
+        // request above it would be refused as non-retryable at admission on a
+        // small host (mobile: 2 MiB) however long it waited, so the default would
+        // make every rebuild fail there. What remains refusable is capacity.
+        let result_budget = self
+            .read_store()?
+            .graph
+            .runtime_governor()
+            .result_budget_bytes();
+        let host_query_result_bytes = options
+            .host_query_result_bytes
+            .get()
+            .min(working)
+            .min(result_budget);
         let permit = {
             let store = self.read_store()?;
             store.graph.check_runtime_context(&task)?;
