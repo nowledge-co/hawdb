@@ -177,8 +177,10 @@ fn spill_vectors(
     publication: &crate::out_of_core::SearchProjectionPublishLease,
     task: &hawdb_core::RuntimeTaskContext,
 ) -> Result<hawdb_vector_projection::diskann::MappedVectors> {
-    let mut buffer = std::io::BufWriter::with_capacity(1 << 20, &mut spill);
+    // Reserve before allocating: a budget that cannot admit the buffer must
+    // refuse here, and the guard outlives the buffer (dropped explicitly below).
     let _buffer_memory = reserve(Some(task), 1 << 20)?;
+    let mut buffer = std::io::BufWriter::with_capacity(1 << 20, &mut spill);
     for row in index.documents.values() {
         checkpoint(Some(task))?;
         if let Some(vector) = &row.embedding {
