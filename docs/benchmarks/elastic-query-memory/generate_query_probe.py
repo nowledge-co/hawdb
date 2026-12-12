@@ -8,6 +8,9 @@ import json
 import pathlib
 
 
+MAX_SHORTEST_PATH_HOPS = 256
+
+
 def typed(value):
     if value is None:
         return {"type": "null"}
@@ -84,13 +87,15 @@ def generate(rows, width, concurrency, iterations, shape="plain", graph_topology
             edges += [(rows - 1, 0), (0, 1)]
             expected_path = [0, 1, rows - 1]
         else:
-            edges = [(index, (index + 1) % rows) for index in range(rows)]
-            expected_path = list(range(rows))
+            # Keep the last node as the target and stay within the engine's
+            # bounded shortest-path contract even for larger data fixtures.
+            expected_path = list(range(min(rows - 1, MAX_SHORTEST_PATH_HOPS))) + [rows - 1]
+            edges = list(zip(expected_path, expected_path[1:])) + [(rows - 1, 0)]
         graph["setup"] = setup + ["CREATE INDEX ON :Probe(id)"] + [
             f"MATCH (a:Probe {{id: {left}}}), (b:Probe {{id: {right}}}) CREATE (a)-[:LINK]->(b)"
             for left, right in edges
         ]
-        hop_limit = 2 if graph_topology == "fanout" and rows >= 3 else rows
+        hop_limit = len(expected_path) - 1
         graph["queries"] = [f"MATCH (a:Probe {{id: 0}}), (b:Probe {{id: {rows - 1}}}) MATCH p = shortestPath((a)-[:LINK*1..{hop_limit}]->(b)) RETURN properties(nodes(p), 'id') AS ids"]
         graph["expected_sha256"] = [digest(["ids"], [(expected_path,)])]
         manifests["graph"] = graph

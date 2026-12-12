@@ -438,13 +438,14 @@ impl TransformBatchBuilder {
         let required_capacity = required(desired_capacity);
         // Batch-local credit avoids a ledger lock for every small row. The
         // quantum is the same bounded credit already used by the query root.
-        let desired = required_capacity
-            .saturating_add(self.elastic_quantum - 1)
-            .checked_div(self.elastic_quantum)
-            .unwrap_or(0)
-            .saturating_mul(self.elastic_quantum)
-            .max(required_capacity)
-            .min(self.payload_bytes);
+        let quantum = self.elastic_quantum;
+        let rounding_bound = required_capacity.saturating_add(quantum - 1);
+        let rounded = if quantum.is_power_of_two() {
+            rounding_bound & !(quantum - 1)
+        } else {
+            rounding_bound / quantum * quantum
+        };
+        let desired = rounded.max(required_capacity).min(self.payload_bytes);
         let held = self.reservation.bytes();
         // Geometric spare slots are optional. On refusal admit the exact next
         // row before allocating either slots or owned values.
@@ -1067,7 +1068,7 @@ mod tests {
         use std::num::NonZeroU64;
         let row_bytes = binding_memory_bytes(&binding(0));
         let hard = row_bytes * 2;
-        for quantum in [1, hard] {
+        for quantum in [1, 16, 17, hard] {
             let n = |v| NonZeroU64::new(v).unwrap();
             let pool = ElasticMemoryPool::new(
                 n(hard as u64),

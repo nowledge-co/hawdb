@@ -475,6 +475,10 @@ or silently changes path uniqueness, ordering, duplicate or snapshot semantics.
 | Reclaim timeout | Do not manufacture a release; stop growth and refuse the waiting work as necessary |
 | Cancellation / task panic | Release only after owners and children settle; retain diagnostic evidence |
 
+Opt-in shortest-path searches report an operator memory refusal with the
+requested, live and configured bytes when their blocking cap is reached.
+Existing fixed-mode shortest-path errors retain their category and message.
+
 Current SQLSTATE coverage in `crates/core/src/error.rs` is partial. Preserve
 existing `53100` disk-full/quota mapping. Proposed new mappings distinguish
 `53400` explicit configuration limits from `53200` memory exhaustion and `53000`

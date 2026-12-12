@@ -1175,6 +1175,11 @@ pub struct QueryMemoryLease {
 }
 
 impl QueryMemoryLease {
+    pub(crate) fn has_elastic_owner(&self) -> bool {
+        let ledger = &self.owner.ledger;
+        ledger.elastic_quantum != 0 || ledger.elastic_closed.is_some()
+    }
+
     pub(crate) fn reserve_related(&self, bytes: usize) -> Result<Self> {
         self.owner.ledger.reserve(self.owner.account_id, bytes)?;
         Ok(Self {

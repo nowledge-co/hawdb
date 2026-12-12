@@ -1231,7 +1231,7 @@ fn experimental_elastic_governed_results_keep_memory_but_release_execution() {
     let nz = |v| NonZeroU64::new(v).unwrap();
     let governor = RuntimeGovernor::new(
         RuntimeGovernorConfig {
-            memory_budget_bytes: Some(8 << 20),
+            memory_budget_bytes: Some(256 << 20),
             ..RuntimeGovernorConfig::shared_host()
         },
         RuntimeResourceSnapshot::from_parts(
@@ -1261,14 +1261,28 @@ fn experimental_elastic_governed_results_keep_memory_but_release_execution() {
         .unwrap();
     let mut db = Database::new();
     let statement = "UNWIND range(1, 128) AS n RETURN n ORDER BY n DESC";
-    let expected = db.query(statement).unwrap();
+    let before_switch = owner.snapshot();
+    // The host switches new admissions to fixed budgets while the existing
+    // elastic query still owns its original context and execution permit.
+    let fixed = governor
+        .try_admit(RuntimeWorkRequest::foreground_query(128 << 20, 4 << 20))
+        .unwrap();
+    let fixed_task = fixed.bind_task_context(RuntimeTaskContext::default());
+    let expected = db.query_with_context(statement, &fixed_task).unwrap();
+    assert_eq!(owner.snapshot(), before_switch);
+    assert_eq!(pool.snapshot().granted_bytes, before_switch.granted_bytes);
+    drop((fixed_task, fixed));
     let actual = db.query_with_context(statement, &task).unwrap();
     assert_eq!(actual.rows, expected.rows);
+    assert_eq!(actual.rows.len(), 128);
+    assert_eq!(actual.rows[0]["n"], Value::Int(128));
+    assert_eq!(actual.rows[127]["n"], Value::Int(1));
+    drop(expected);
     assert_eq!(
         governor.snapshot().admitted_memory_bytes,
         pool.snapshot().granted_bytes
     );
-    assert!(owner.snapshot().peak_bytes > 4096);
+    assert!(owner.snapshot().peak_bytes > before_switch.granted_bytes);
     drop((execution, owner, task));
     assert_eq!(governor.snapshot().active_cpu_slots, 0);
     assert!(governor.snapshot().admitted_memory_bytes > 0);

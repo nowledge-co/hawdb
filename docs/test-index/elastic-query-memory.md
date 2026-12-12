@@ -324,7 +324,17 @@ reads expose an error and remain retryable after fault removal. Every parent,
 relationship and next-link field is checked after recovery before final cleanup.
 
 Public native qualification additionally covers slow consumers and snapshot
-isolation. The slow-consumer case fills a two-owner domain with completed results,
+isolation. The governed rollback control switches new admissions to the fixed
+path while an earlier elastic execution permit is live. The elastic execution
+can still grow and return the same ordered rows. Its result remains charged
+after the execution ends and releases its charge on drop.
+The shortest-path limit control checks that fixed execution keeps its legacy
+error and elastic execution reports a typed operator refusal with the requested,
+live and configured bytes before any allocation. The generated deep-cycle
+probe stays within the supported hop bound even with extra fixture rows.
+The transform-batch control covers power-of-two and non-power-of-two quanta
+while asserting row order, admitted spare slots and the unchanged hard cap.
+The slow-consumer case fills a two-owner domain with completed results,
 requires explicit refusal without revoking either result, releases one result,
 checks admission remains paused with no queued leak, then admits a replacement
 after pressure clears. Old observations survive slot reuse; all exact rows and

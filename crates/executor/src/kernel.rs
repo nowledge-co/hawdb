@@ -112,6 +112,22 @@ impl OperatorMemoryTracker {
         self.limit_error(requested, self.used_bytes, self.budget_bytes, message)
     }
 
+    /// Preserve legacy fixed-mode errors for operators that predate typed limits.
+    pub(crate) fn blocking_limit_error(&self, requested: usize, message: String) -> HawDBError {
+        if let Some(lease) = &self.lease
+            && lease.has_elastic_owner()
+        {
+            return lease.operator_budget_error(
+                requested,
+                self.used_bytes,
+                self.budget_bytes,
+                "ExecutionMemoryConfig.blocking_operator_bytes",
+                message,
+            );
+        }
+        HawDBError::Execution(message)
+    }
+
     pub fn would_exceed(&self, bytes: usize) -> bool {
         self.used_bytes
             .checked_add(bytes)

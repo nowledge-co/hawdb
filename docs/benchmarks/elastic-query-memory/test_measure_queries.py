@@ -9,10 +9,22 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
+import generate_query_probe
 import measure_queries
 
 
 class QueryReceiptTests(unittest.TestCase):
+    def test_large_cycle_uses_supported_hop_bound_and_preserves_endpoint(self):
+        graph = generate_query_probe.generate(1024, 0, 16, 1)["graph"]
+        self.assertIn("id: 1023", graph["queries"][0])
+        self.assertIn("[:LINK*1..256]", graph["queries"][0])
+        self.assertEqual(
+            graph["expected_sha256"],
+            [generate_query_probe.digest(["ids"], [(list(range(256)) + [1023],)])],
+        )
+        self.assertTrue(graph["setup"][-2].startswith("MATCH (a:Probe {id: 255}), (b:Probe {id: 1023})"))
+        self.assertTrue(graph["setup"][-1].startswith("MATCH (a:Probe {id: 1023}), (b:Probe {id: 0})"))
+
     def fixture(self, root):
         manifest = root / "manifest.json"
         manifest.write_text(json.dumps({

@@ -558,10 +558,11 @@ fn reverse(direction: RelationshipDirection) -> RelationshipDirection {
 
 fn charge(tracker: &mut OperatorMemoryTracker, bytes: usize) -> Result<()> {
     if tracker.would_exceed(bytes) {
-        return Err(HawDBError::Execution(format!(
+        let message = format!(
             "shortestPath search state exceeds blocking_operator_bytes {}",
             tracker.budget_bytes
-        )));
+        );
+        return Err(tracker.blocking_limit_error(bytes, message));
     }
     tracker.try_charge(bytes)
 }

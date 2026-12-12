@@ -66,6 +66,58 @@ impl Default for Search {
 type Paths = Vec<(Vec<u64>, Vec<u64>)>;
 
 #[test]
+fn blocking_limit_preserves_fixed_error_and_types_elastic_refusal() {
+    use hawdb_core::{ResourceBudgetKind, ResourceBudgetScope, RuntimeTaskContext};
+    use hawdb_qos::unstable::{ElasticMemoryPolicy, ElasticMemoryPool};
+    use std::num::NonZeroU64;
+
+    let n = |value| NonZeroU64::new(value).unwrap();
+    let bound = NonZeroUsize::new(64).unwrap();
+    let mut fixed = OperatorMemoryTracker::new(bound);
+    charge(&mut fixed, 48).unwrap();
+    assert!(matches!(
+        charge(&mut fixed, 32),
+        Err(HawDBError::Execution(_))
+    ));
+    assert_eq!(fixed.used_bytes, 48);
+
+    let pool = ElasticMemoryPool::new(n(1024), n(16), NonZeroUsize::MIN).unwrap();
+    let owner = pool
+        .request(ElasticMemoryPolicy::new(n(16), n(16), n(1024)).unwrap())
+        .unwrap()
+        .try_admit()
+        .unwrap()
+        .unwrap();
+    let task = owner
+        .bind_task_context(RuntimeTaskContext::default())
+        .unwrap();
+    let ledger =
+        crate::QueryMemoryLedger::for_query(&crate::ExecutionMemoryConfig::default(), Some(&task))
+            .unwrap();
+    let account = ledger.account(
+        crate::QueryMemoryClass::BlockingState,
+        "shortestPath",
+        bound,
+    );
+    let mut elastic = OperatorMemoryTracker::with_account(bound, account);
+    charge(&mut elastic, 48).unwrap();
+    let Err(HawDBError::ResourceBudgetExceeded(error)) = charge(&mut elastic, 32) else {
+        panic!("expected typed shortest-path refusal");
+    };
+    assert_eq!(error.scope, ResourceBudgetScope::Operator);
+    assert_eq!(error.resource, ResourceBudgetKind::MemoryBytes);
+    assert_eq!(
+        error.budget_option,
+        "ExecutionMemoryConfig.blocking_operator_bytes"
+    );
+    assert_eq!((error.requested, error.used, error.budget), (32, 48, 64));
+    assert!(!error.retryable);
+    assert_eq!(ledger.snapshot().used_bytes, 48);
+    drop((elastic, owner));
+    assert_eq!(pool.snapshot().granted_bytes, 0);
+}
+
+#[test]
 fn external_visited_preserves_first_path_cycles_and_duplicate_relationships() {
     let fixture = external_index::tests::Fixture::new(1 << 24);
     let mut edges = Vec::new();
