@@ -815,7 +815,12 @@ covers the fresh-root unordered writer. The fixtures are small temporary
 persistent graphs; no lane, profile or timeout is added. Local replay:
 `cargo test --locked -p hawdb --lib search_projection_rebuild_tests -- --test-threads=4`
 and `cargo test --locked -p hawdb-search --lib fresh_replacement`. See
-[the contract](SEARCH_PROJECTION_REBUILD.md).
+[the contract](SEARCH_PROJECTION_REBUILD.md). Regression
+`rebuild_host_rows_may_run_read_queries` (`SearchProjectionRebuildOptions::host_query_result_bytes`):
+a host source that runs a Cypher streaming read inside `visit_host_rows` (the
+read Mem's Thread metadata hydration uses) must succeed; with the reservation
+forced to zero (mutation check) the rebuild fails with `runtime-admitted query
+result reservation must be non-zero`. Replay: `cargo test --locked -p hawdb --lib rebuild_host_rows_may_run`.
 
 `embedded_store::tests::search_epoch_advance_tests` (`nowledge-co/hawdb#1756`)
 belongs to the existing root `//:hawdb_unit_general_tests` owner. It covers

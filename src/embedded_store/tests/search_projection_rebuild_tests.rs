@@ -477,6 +477,52 @@ fn rebuild_recovers_a_trimmed_change_log_and_matches_a_fresh_build() {
     std::fs::remove_dir_all(root).unwrap();
 }
 
+/// A host source may run its own read queries while it emits host rows (Mem
+/// pages relational rows into documents): the rebuild's task reservation has
+/// to fund query results (`host_query_result_bytes`), not only working memory.
+#[test]
+#[cfg(all(feature = "full-text-search", feature = "vector-search"))]
+fn rebuild_host_rows_may_run_read_queries() {
+    struct QuerySource {
+        queried: bool,
+    }
+    impl SearchProjectionRebuildSource for QuerySource {
+        fn visit_host_rows(
+            &mut self,
+            snapshot: &mut DatabaseReadTransaction,
+            emit: &mut dyn FnMut(SearchProjectionRow) -> Result<()>,
+        ) -> Result<()> {
+            // The Cypher streaming read Mem's Thread metadata hydration uses.
+            let mut rows = 0usize;
+            snapshot.query_with_params_streaming(
+                "MATCH (m:Memory) RETURN m.id LIMIT 3",
+                &std::collections::BTreeMap::new(),
+                crate::QueryStreamOptions {
+                    max_rows: Some(3),
+                    max_payload_bytes: Some(64 << 10),
+                },
+                |_| {
+                    rows += 1;
+                    Ok(())
+                },
+            )?;
+            self.queried = rows > 0;
+            emit(host_row())
+        }
+    }
+    let (root, handle, _config) = old_library("projection_rebuild_host_query", 12);
+    let target = root.join("rebuilt-host-query");
+    let mut source = QuerySource { queried: false };
+    let report = rebuild(&handle, &target, &mut source, RuntimeTaskContext::default()).unwrap();
+    assert!(source.queried, "the host query ran inside the rebuild");
+    assert_eq!(report.host_documents, 1);
+    // The reservation is reported: min(16 MiB default, working memory).
+    assert_eq!(
+        report.host_query_result_bytes,
+        (16u64 << 20).min(report.working_memory_bytes)
+    );
+}
+
 #[test]
 fn rebuild_cancellation_and_interruption_keep_the_old_projection_and_publish_nothing() {
     let (root, handle, config) = old_library("projection_rebuild_interrupted", 40);
