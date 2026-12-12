@@ -175,9 +175,10 @@ fn defect(file: &str, reason: &str) -> ProjectionDefect {
     }
 }
 
-/// Reads and decodes a selector. `Ok(Err(defect))` is a damaged selector;
-/// `Err` is a refusal that is not damage (newer format) or an I/O failure on
-/// an existing file that is not evidence of damage.
+/// Reads and decodes a selector. `Ok(Err(defect))` is a damaged selector (too
+/// large or undecodable); `Err` is a refusal that is not damage (newer format)
+/// or any I/O failure on an existing file: an unreadable file is not evidence
+/// of damage, so nothing may be changed because of it.
 type DecodedSelector =
     std::result::Result<(Vec<u8>, SearchOutOfCoreManifestBody), ProjectionDefect>;
 
@@ -190,11 +191,8 @@ fn read_selector(root: &Path, name: &str) -> Result<Option<DecodedSelector>> {
         Err(error) => return Err(error.into()),
     };
     let mut bytes = Vec::new();
-    if Read::take(&mut file, MAX_OUT_OF_CORE_MANIFEST_BYTES + 1)
-        .read_to_end(&mut bytes)
-        .is_err()
-        || bytes.len() as u64 > MAX_OUT_OF_CORE_MANIFEST_BYTES
-    {
+    Read::take(&mut file, MAX_OUT_OF_CORE_MANIFEST_BYTES + 1).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > MAX_OUT_OF_CORE_MANIFEST_BYTES {
         return Ok(Some(Err(defect(name, "selector"))));
     }
     match SearchOutOfCoreManifestBody::decode(&bytes) {
@@ -229,10 +227,14 @@ fn verify_closure(
     let hash_payloads = options.force_full_verify || payload_bytes <= options.verify_budget_bytes;
     let mut hashed = 0u64;
     for file in files.iter().filter(|file| file.control || hash_payloads) {
-        match file_matches_object(&root.join(&file.name), file.object) {
-            Ok(true) => hashed = hashed.saturating_add(file.object.byte_length),
-            Ok(false) => return Ok(Err(defect(&file.name, "sha256"))),
-            Err(_) => return Ok(Err(defect(&file.name, "unreadable"))),
+        // Only a vanished file, a wrong length or a wrong digest is damage.
+        // Failing to open or read the file (fd exhaustion, permissions,
+        // transient EIO) says nothing about its content: it is an error.
+        match hash_file(&root.join(&file.name), file.object)? {
+            FileHash::Matches => hashed = hashed.saturating_add(file.object.byte_length),
+            FileHash::Missing => return Ok(Err(defect(&file.name, "missing"))),
+            FileHash::Length => return Ok(Err(defect(&file.name, "length"))),
+            FileHash::Sha256 => return Ok(Err(defect(&file.name, "sha256"))),
         }
     }
     Ok(Ok(if hash_payloads {
@@ -243,6 +245,49 @@ fn verify_closure(
             deferred_bytes: payload_bytes,
         }
     }))
+}
+
+enum FileHash {
+    Matches,
+    Missing,
+    Length,
+    Sha256,
+}
+
+/// Streams the file through the artifact digest. Any I/O error other than the
+/// file being absent is returned, never classified.
+fn hash_file(path: &Path, object: ArtifactObject) -> Result<FileHash> {
+    use hawdb_storage::immutable_object::ObjectReferenceWriter;
+    use std::io::Read;
+    let expected = object.reference();
+    let mut file = match std::fs::File::open(path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(FileHash::Missing),
+        Err(error) => return Err(error.into()),
+    };
+    if file.metadata()?.len() != expected.byte_length {
+        return Ok(FileHash::Length);
+    }
+    let mut writer =
+        ObjectReferenceWriter::new(expected.kind, expected.format_version, expected.byte_length)
+            .map_err(|error| HawDBError::StorageIntegrity(error.to_string()))?;
+    let mut buffer = vec![0u8; 64 * 1024];
+    loop {
+        let read = match file.read(&mut buffer) {
+            Ok(read) => read,
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(error.into()),
+        };
+        if read == 0 {
+            break;
+        }
+        writer.write_all(&buffer[..read])?;
+    }
+    Ok(if writer.finish().ok() == Some(expected) {
+        FileHash::Matches
+    } else {
+        FileHash::Sha256
+    })
 }
 
 pub(super) fn closure_names(manifest: &SearchOutOfCoreManifestBody) -> BTreeSet<String> {
@@ -368,6 +413,16 @@ pub fn recover_out_of_core_projection(
         Some(Ok((bytes, previous, _))) => {
             // Keep the damaged selector as evidence, then reinstate the
             // previous one durably.
+            // The externally owned rows cannot be replayed from the graph
+            // change log. Decide and fence BEFORE any selector is switched: an
+            // unreadable record or a fence that cannot be raised refuses the
+            // recovery with nothing changed, never serves the older generation
+            // unfenced.
+            let owned_kinds = crate::projection_ownership::read_recorded_kinds(root)?
+                .is_some_and(|kinds| !kinds.is_empty());
+            if owned_kinds {
+                crate::projection_ownership::raise_rows_required(root)?;
+            }
             let selector = root.join(OUT_OF_CORE_MANIFEST_FILE);
             if selector.exists() {
                 let evidence = root.join(format!(
@@ -390,18 +445,12 @@ pub fn recover_out_of_core_projection(
             durable_replace_file(&temporary, &selector)?;
             let quarantined =
                 quarantine_unselected_newer_artifacts(root, &previous, active_manifest.as_ref())?;
-            let owned_kinds = crate::projection_ownership::read_recorded_kinds(root)
-                .ok()
-                .flatten()
-                .is_some_and(|kinds| !kinds.is_empty());
-            let rows_required_raised =
-                owned_kinds && crate::projection_ownership::raise_rows_required(root).is_ok();
             Ok(ProjectionRecovery::FellBackToPrevious {
                 failed: active_defect,
                 failed_generation: active_manifest.map(|manifest| manifest.generation),
                 restored_generation: previous.generation,
                 quarantined_files: quarantined,
-                rows_required_raised,
+                rows_required_raised: owned_kinds,
             })
         }
         Some(Err((previous_defect, _))) => Ok(ProjectionRecovery::Unrecoverable {

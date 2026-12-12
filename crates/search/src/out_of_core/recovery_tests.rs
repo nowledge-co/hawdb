@@ -464,3 +464,139 @@ fn a_previous_selector_from_a_newer_writer_is_rejected_not_read_as_data() {
     );
     fs::remove_dir_all(path).unwrap();
 }
+
+/// Every file name with its bytes, to prove a refused recovery changed nothing.
+fn snapshot_dir(path: &Path) -> std::collections::BTreeMap<String, Vec<u8>> {
+    std::fs::read_dir(path)
+        .unwrap()
+        .map(|entry| entry.unwrap())
+        .filter(|entry| entry.file_type().unwrap().is_file())
+        .map(|entry| {
+            (
+                entry.file_name().to_string_lossy().into_owned(),
+                std::fs::read(entry.path()).unwrap_or_default(),
+            )
+        })
+        .collect()
+}
+
+fn set_mode(path: &Path, mode: u32) {
+    use std::os::unix::fs::PermissionsExt;
+    // The target may have been renamed away by a recovery that wrongly acted.
+    let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode));
+}
+
+/// A file that cannot be opened is an I/O failure, not damage: recovery returns
+/// the error and changes nothing, so a good newer generation is never lost to
+/// fd exhaustion, a permission slip or a transient EIO.
+#[cfg(unix)]
+#[test]
+fn unreadable_artifact_or_selector_is_an_error_and_changes_nothing() {
+    let path = build("recovery-unreadable", 2);
+    if std::fs::File::open("/proc/1/mem").is_ok() {
+        // Running with privileges that ignore file modes.
+        return;
+    }
+    let active = selector(&path, OUT_OF_CORE_MANIFEST_FILE);
+    let previous = selector(&path, PREVIOUS_MANIFEST_FILE);
+    let newest = files_of(&active)
+        .difference(&files_of(&previous))
+        .find(|name| name.contains("payload") || name.ends_with(".hawdb"))
+        .cloned()
+        .unwrap();
+    let before = snapshot_dir(&path);
+    for target in [newest.as_str(), OUT_OF_CORE_MANIFEST_FILE] {
+        set_mode(&path.join(target), 0o000);
+        if std::fs::File::open(path.join(target)).is_ok() {
+            set_mode(&path.join(target), 0o644);
+            return;
+        }
+        let outcome = recover_out_of_core_projection(&path, Default::default());
+        set_mode(&path.join(target), 0o644);
+        assert!(outcome.is_err(), "{target}: {outcome:?}");
+        assert_eq!(snapshot_dir(&path), before, "{target}: nothing changes");
+    }
+    assert!(matches!(
+        recover_out_of_core_projection(&path, Default::default()).unwrap(),
+        ProjectionRecovery::Healthy { .. }
+    ));
+    fs::remove_dir_all(path).unwrap();
+}
+
+fn record_external_kind(path: &Path) {
+    crate::projection_ownership::write_record(
+        path,
+        &BTreeSet::from([crate::SearchProjectionKind::Memory]),
+    )
+    .unwrap();
+}
+
+/// Mem's host rows are pushed from outside: a fallback must raise the
+/// rows-required fence before the older generation is served.
+#[test]
+fn fallback_with_externally_owned_kinds_raises_the_rows_fence() {
+    let path = build("recovery-fence", 2);
+    record_external_kind(&path);
+    let active = selector(&path, OUT_OF_CORE_MANIFEST_FILE);
+    let previous = selector(&path, PREVIOUS_MANIFEST_FILE);
+    let newest = files_of(&active)
+        .difference(&files_of(&previous))
+        .next()
+        .cloned()
+        .unwrap();
+    corrupt(&path.join(newest), Corruption::FlipMiddle);
+    let ProjectionRecovery::FellBackToPrevious {
+        rows_required_raised,
+        ..
+    } = recover_out_of_core_projection(&path, Default::default()).unwrap()
+    else {
+        panic!("expected fallback");
+    };
+    assert!(rows_required_raised);
+    let state = crate::projection_ownership::read_rows_state(&path)
+        .unwrap()
+        .expect("fence recorded");
+    assert!(state.required);
+    fs::remove_dir_all(path).unwrap();
+}
+
+/// Unreadable ownership records cannot prove the host's rows are intact: the
+/// recovery is refused before anything is switched, never served unfenced.
+#[test]
+fn unreadable_ownership_records_refuse_the_fallback_and_change_nothing() {
+    let corrupt_record = |path: &Path| {
+        std::fs::write(
+            path.join(crate::projection_ownership::MARKER),
+            b"not the header\n",
+        )
+        .unwrap()
+    };
+    let fence_conflict = |path: &Path| {
+        record_external_kind(path);
+        // The fence state cannot be raised: it is malformed.
+        std::fs::write(
+            path.join(crate::projection_ownership::ROWS_MARKER),
+            b"not the header\n",
+        )
+        .unwrap()
+    };
+    type Arrange<'a> = &'a dyn Fn(&Path);
+    let cases: [(&str, Arrange<'_>); 2] = [("record", &corrupt_record), ("fence", &fence_conflict)];
+    for (label, arrange) in cases {
+        let path = build("recovery-fence-refused", 2);
+        let active = selector(&path, OUT_OF_CORE_MANIFEST_FILE);
+        let previous = selector(&path, PREVIOUS_MANIFEST_FILE);
+        let newest = files_of(&active)
+            .difference(&files_of(&previous))
+            .next()
+            .cloned()
+            .unwrap();
+        corrupt(&path.join(newest), Corruption::FlipMiddle);
+        arrange(&path);
+        let before = snapshot_dir(&path);
+        let outcome = recover_out_of_core_projection(&path, Default::default());
+        assert!(outcome.is_err(), "{label}: {outcome:?}");
+        assert_eq!(snapshot_dir(&path), before, "{label}: nothing changes");
+        fs::remove_dir_all(path).unwrap();
+    }
+}
