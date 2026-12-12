@@ -13,12 +13,20 @@ use crate::{HawDBError, Result};
 use hawdb_core::{RuntimeTaskContext, VectorDistance};
 use hawdb_executor::QueryMemoryLease;
 use hawdb_integrity::IntegrityHasher;
-use hawdb_storage::file_io::OpenOptions;
-use hawdb_vector_projection::diskann::{DiskAnnArtifactIdentity, DiskAnnBuildConfig, DiskAnnIndex};
+use hawdb_storage::file_io::{File, OpenOptions};
+use hawdb_vector_projection::diskann::{
+    DiskAnnArtifactIdentity, DiskAnnBuildConfig, DiskAnnIndex, MappedVectors,
+};
 use std::io::{BufWriter, Write};
 
 pub(super) struct DiskAnnArtifactBuilder {
-    entries: Vec<(u64, Vec<f32>)>,
+    /// Raw little-endian `f32` source spilled to the stage directory; the
+    /// graph is built over a read-only mapping of it, so the corpus is never
+    /// copied onto the heap (the bound below excludes the per-vector copy).
+    spill: BufWriter<File>,
+    spill_path: OwnedPath,
+    pushed: usize,
+    _spill_buffer: QueryMemoryLease,
     digest: IntegrityHasher,
     file_name: Name,
     path: OwnedPath,
@@ -61,7 +69,7 @@ impl DiskAnnArtifactBuilder {
         })?;
         let metric = input.options.vector_scoring.metric(definition);
         let peak_bytes =
-            DiskAnnIndex::build_memory_bound(input.vector_document_count, dimension, config)
+            DiskAnnIndex::build_memory_bound_mapped(input.vector_document_count, dimension, config)
                 .map_err(error)?;
         let lease = input.memory.retained.reserve(peak_bytes)?;
         let file_name = Name::rabitq(generation, &input.memory, &input.task_context)?;
@@ -71,6 +79,26 @@ impl DiskAnnArtifactBuilder {
             &input.memory,
             &input.task_context,
         )?;
+        let spill_name = Name::generated(
+            "search_diskann_source.",
+            generation,
+            &input.memory,
+            &input.task_context,
+        )?;
+        let spill_path = OwnedPath::join(
+            &input.stage.path,
+            spill_name.as_ref(),
+            &input.memory,
+            &input.task_context,
+        )?;
+        let spill_buffer = input.memory.spool.reserve(SPOOL_BUFFER_BYTES)?;
+        let io = GenerationIo::new(&input.memory, &input.task_context);
+        let spill_file = io.native(&[spill_path.as_ref()], || {
+            OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(spill_path.as_ref())
+        })??;
         let _definition_memory = input
             .memory
             .spool
@@ -84,7 +112,10 @@ impl DiskAnnArtifactBuilder {
             Some(&input.task_context),
         )?;
         Ok(Self {
-            entries: Vec::with_capacity(input.vector_document_count),
+            spill: BufWriter::with_capacity(SPOOL_BUFFER_BYTES, spill_file),
+            spill_path,
+            pushed: 0,
+            _spill_buffer: spill_buffer,
             digest,
             file_name,
             path,
@@ -107,20 +138,26 @@ impl DiskAnnArtifactBuilder {
         let Some(embedding) = embedding else {
             return Ok(());
         };
-        if self.entries.len() == self.expected_documents || embedding.len() != self.dimension {
+        if self.pushed == self.expected_documents || embedding.len() != self.dimension {
             return Err(HawDBError::StorageIntegrity(
                 "DiskANN source count or dimension differs from preflight".into(),
             ));
         }
-        let ordinal = self.entries.len() as u64;
+        let ordinal = self.pushed as u64;
         crate::diskann_identity::push(&mut self.digest, ordinal, embedding, Some(&self.task))?;
-        self.entries.push((ordinal, embedding.to_vec()));
+        for chunk in embedding.chunks(1024) {
+            checkpoint(&self.task)?;
+            for coordinate in chunk {
+                self.spill.write_all(&coordinate.to_le_bytes())?;
+            }
+        }
+        self.pushed += 1;
         Ok(())
     }
 
-    pub(super) fn finish(self) -> Result<Option<VectorGenerationArtifact>> {
+    pub(super) fn finish(mut self) -> Result<Option<VectorGenerationArtifact>> {
         checkpoint(&self.task)?;
-        if self.entries.len() != self.expected_documents {
+        if self.pushed != self.expected_documents {
             return Err(HawDBError::StorageIntegrity(
                 "DiskANN source ended before its admitted count".into(),
             ));
@@ -129,10 +166,28 @@ impl DiskAnnArtifactBuilder {
             return Ok(None);
         }
         let source_digest = *self.digest.finish().sha256.as_bytes();
-        let index = DiskAnnIndex::build(
+        self.spill.flush()?;
+        let spill_file = self
+            .spill
+            .into_inner()
+            .map_err(|error| error.into_error())?;
+        drop(spill_file);
+        let io = GenerationIo::new(&self.memory, &self.task);
+        let source = io.native(&[self.spill_path.as_ref()], || {
+            OpenOptions::new().read(true).open(self.spill_path.as_ref())
+        })??;
+        // SAFETY: the spill file is private to this stage, fully written and
+        // flushed above, and removed only after the mapping is dropped.
+        let mapping = unsafe { source.map_read_only()? };
+        // SAFETY: same private-immutable-file contract as the mapping above.
+        let vectors =
+            unsafe { MappedVectors::new(mapping, 0, self.dimension, self.expected_documents) }
+                .map_err(error)?;
+        drop(source);
+        let index = DiskAnnIndex::build_mapped(
             self.dimension,
             self.metric,
-            self.entries,
+            vectors,
             self.config,
             Some(&self.task),
         )
@@ -164,6 +219,9 @@ impl DiskAnnArtifactBuilder {
         checkpoint(&self.task)?;
         file.sync_all()?;
         drop(file);
+        // The graph no longer references the mapping: drop it, then the spill.
+        drop(index);
+        hawdb_storage::file_io::remove_file(self.spill_path.as_ref())?;
         let (artifact_bytes, artifact_checksum) =
             super::publication::file_len_checksum_with_context(
                 &self.path,

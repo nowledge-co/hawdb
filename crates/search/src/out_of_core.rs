@@ -7480,6 +7480,38 @@ mod tests {
 
     #[test]
     #[cfg(feature = "vector-search")]
+    fn default_vector_scan_without_a_graph_reports_diskann_graph_unavailable() {
+        for diskann in [false, true] {
+            let path = test_dir("diskann-graph-unavailable");
+            let mut index = SearchIndex::open(&path).unwrap();
+            if !diskann {
+                index.set_rabitq_projection_build_options(Default::default());
+            }
+            index.upsert(document(0, "team")).unwrap();
+            index.checkpoint().unwrap();
+            let reader = SearchOutOfCoreReader::open(&path).unwrap();
+            let result = reader
+                .search_with_options_compressed_vector_projection_mode(
+                    "",
+                    Some(&[1.0, 0.5]),
+                    SearchMode::Vector,
+                    options(1, None),
+                    CompressedVectorSearchMode::Disabled,
+                )
+                .unwrap();
+            let reported = result
+                .result
+                .fallback_reason_codes
+                .contains(&SearchFallbackReasonCode::DiskAnnGraphUnavailable);
+            // A RaBitQ-only generation scans exactly and must say so; a
+            // DiskANN generation navigates its graph and must not.
+            assert_eq!(reported, !diskann);
+            assert_eq!(result.result.hits.len(), 1);
+        }
+    }
+
+    #[test]
+    #[cfg(feature = "vector-search")]
     fn out_of_core_vector_execution_options_enforce_memory_and_cancellation() {
         for diskann in [false, true] {
             check_vector_execution_options(diskann);

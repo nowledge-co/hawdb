@@ -619,6 +619,9 @@ pub enum SearchFallbackReasonCode {
     CompressedVectorProjectionUnavailable,
     CompressedVectorBudgetExceeded,
     DiskAnnCacheBudgetExceeded,
+    /// The persisted vector generation has no DiskANN graph, so the default
+    /// vector search used the exact scalar scan instead of graph navigation.
+    DiskAnnGraphUnavailable,
     QueryEmbeddingMissing,
     TextQueryEmpty,
     /// The analyzed text query exceeded the scored-term cap; only its most
@@ -638,6 +641,7 @@ impl SearchFallbackReasonCode {
                 "compressed_vector_budget_exceeded"
             }
             SearchFallbackReasonCode::DiskAnnCacheBudgetExceeded => "diskann_cache_budget_exceeded",
+            SearchFallbackReasonCode::DiskAnnGraphUnavailable => "diskann_graph_unavailable",
             SearchFallbackReasonCode::QueryEmbeddingMissing => "query_embedding_missing",
             SearchFallbackReasonCode::TextQueryEmpty => "text_query_empty",
             SearchFallbackReasonCode::TextQueryTermsReduced => "text_query_terms_reduced",
@@ -661,6 +665,7 @@ impl FromStr for SearchFallbackReasonCode {
             "diskann_cache_budget_exceeded" => {
                 Ok(SearchFallbackReasonCode::DiskAnnCacheBudgetExceeded)
             }
+            "diskann_graph_unavailable" => Ok(SearchFallbackReasonCode::DiskAnnGraphUnavailable),
             "query_embedding_missing" => Ok(SearchFallbackReasonCode::QueryEmbeddingMissing),
             "text_query_empty" => Ok(SearchFallbackReasonCode::TextQueryEmpty),
             "text_query_terms_reduced" => Ok(SearchFallbackReasonCode::TextQueryTermsReduced),

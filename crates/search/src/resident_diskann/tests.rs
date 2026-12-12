@@ -164,9 +164,25 @@ fn oversized_default_resident_graph_falls_back_and_checkpoints_complete_source()
         .is_err());
     index.checkpoint().unwrap();
     drop(index);
+    // The over-cap source is no longer skipped at checkpoint: the persisted
+    // graph artifact is built under the task memory reservation, so the
+    // reopened index navigates it with no fallback code.
+    let assert_persisted_graph = |result: SearchResultSet| {
+        let report = &result.retrievers[0];
+        assert!(
+            report.backend.contains("diskann"),
+            "unexpected backend {}",
+            report.backend
+        );
+        assert!(report.fallback_reason_codes.is_empty());
+        assert_eq!(result.hits.len(), 8);
+        assert!(result.hits.iter().all(|hit| {
+            hit.id.parse::<usize>().unwrap().is_multiple_of(2) && hit.vector_score == 1.0
+        }));
+    };
     let mut index = SearchIndex::open(&root).unwrap();
     assert_eq!(index.document_count(), 1024);
-    assert_fallback(
+    assert_persisted_graph(
         index
             .try_search_with_options("", Some(&vector), SearchMode::Vector, options())
             .unwrap(),
@@ -184,7 +200,7 @@ fn oversized_default_resident_graph_falls_back_and_checkpoints_complete_source()
         .hits
         .iter()
         .all(|hit| hit.id != "0000" && hit.id != "0002"));
-    assert_fallback(actual);
+    assert_persisted_graph(actual);
     drop(index);
     std::fs::remove_dir_all(root).unwrap();
 }
@@ -1277,4 +1293,78 @@ fn resident_diskann_fast_paths_preserve_exact_parity_across_unfiltered_filtered_
     check_parity(&index, None);
     check_parity(&index, Some(("bucket", "b3")));
     check_parity(&index, Some(("group", "even")));
+}
+
+/// 20,000 x 1024-d vectors exceed the former 64 MiB resident cap (about
+/// 15,000 vectors at this dimension). The checkpoint must still publish a graph
+/// built over a mapped spill, the reopened index must navigate it with no
+/// fallback code, and its top-10 must keep recall against brute force.
+/// Single-threaded DiskANN construction takes minutes here, so this runs on
+/// demand: `cargo test -p hawdb-search --features vector-search --release --lib
+/// twenty_thousand_vectors -- --ignored`.
+#[test]
+#[ignore = "minutes: single-threaded 20,000 x 1024-d DiskANN construction"]
+fn twenty_thousand_vectors_checkpoint_builds_a_graph_and_keeps_recall() {
+    const COUNT: usize = 20_000;
+    const DIMENSION: usize = 1024;
+    const QUERIES: usize = 40;
+    let mut random = 0x9e37_79b9_7f4a_7c15u64;
+    let mut next = move || {
+        random ^= random << 13;
+        random ^= random >> 7;
+        random ^= random << 17;
+        ((random >> 40) as f32 / (1u64 << 24) as f32) - 0.5
+    };
+    let vectors: Vec<Vec<f32>> = (0..COUNT)
+        .map(|_| (0..DIMENSION).map(|_| next()).collect())
+        .collect();
+    let root = std::env::temp_dir().join(format!(
+        "hawdb-resident-graph-20k-{}",
+        hawdb_core::generate_uuidv7().unwrap()
+    ));
+    let mut index = SearchIndex::open(&root).unwrap();
+    for (id, vector) in vectors.iter().enumerate() {
+        index.upsert(document(id, Some(vector.clone()))).unwrap();
+    }
+    index.checkpoint().unwrap();
+    drop(index);
+    let index = SearchIndex::open(&root).unwrap();
+    let all_documents = SearchQueryOptions {
+        limit: 10,
+        metadata_filters: BTreeMap::new(),
+        ..options()
+    };
+    let mut hits = 0usize;
+    for query in vectors.iter().take(QUERIES) {
+        let result = index
+            .try_search_with_options("", Some(query), SearchMode::Vector, all_documents.clone())
+            .unwrap();
+        let report = &result.retrievers[0];
+        assert!(report.backend.contains("diskann"), "{}", report.backend);
+        assert!(report.fallback_reason_codes.is_empty());
+        let mut exact: Vec<(f64, usize)> = vectors
+            .iter()
+            .enumerate()
+            .map(|(id, vector)| {
+                let dot: f32 = vector.iter().zip(query).map(|(a, b)| a * b).sum();
+                let norm: f32 = vector.iter().map(|a| a * a).sum::<f32>().sqrt();
+                (f64::from(dot / norm), id)
+            })
+            .collect();
+        exact.sort_by(|left, right| right.0.total_cmp(&left.0));
+        let truth: std::collections::BTreeSet<String> = exact
+            .iter()
+            .take(10)
+            .map(|(_, id)| format!("{id:04}"))
+            .collect();
+        hits += result
+            .hits
+            .iter()
+            .filter(|hit| truth.contains(&hit.id))
+            .count();
+    }
+    let recall = hits as f64 / (QUERIES * 10) as f64;
+    assert!(recall >= 0.9, "recall@10 {recall}");
+    drop(index);
+    std::fs::remove_dir_all(root).unwrap();
 }

@@ -1021,7 +1021,10 @@ impl VectorBuildLimit {
         if vectors > u32::MAX as usize {
             return Ok(false);
         }
-        match hawdb_vector_projection::diskann::DiskAnnIndex::build_memory_bound(
+        // The output builder spills its source and builds over a read-only
+        // mapping, so selection charges the mapped bound: graph, scratch and
+        // build state, without a per-vector heap copy.
+        match hawdb_vector_projection::diskann::DiskAnnIndex::build_memory_bound_mapped(
             vectors,
             self.dimension,
             self.config,

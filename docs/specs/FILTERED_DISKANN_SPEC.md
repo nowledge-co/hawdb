@@ -305,6 +305,11 @@ Before choosing the default resident graph, the facade preflights that cache
 and its query workspace. If it cannot fit the ordinary cache envelope, default
 resident search uses the existing scalar path and reports
 `diskann_cache_budget_exceeded` with `scalar_vector_scan` as the actual backend.
+Persisted vector layers whose checkpoint or compaction could not build a graph
+(for example a refused working-memory reservation or an unreadable spill file;
+size alone never skips the graph, because construction navigates a read-only
+mapped spill of the vectors rather than a heap copy) are served by the exact
+scalar scan and report `diskann_graph_unavailable`, never silently.
 Exact and explicit compressed requests retain their own backend contracts.
 Smaller caller-selected query budgets remain binding, and work refusal,
 cancellation, invalid data and corruption are not converted into cache fallback.

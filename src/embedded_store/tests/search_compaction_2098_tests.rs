@@ -609,7 +609,7 @@ mod diskann_budget {
     }
 
     fn fits(count: usize, dimension: usize, budget: usize) -> bool {
-        hawdb_vector_projection::diskann::DiskAnnIndex::build_memory_bound(
+        hawdb_vector_projection::diskann::DiskAnnIndex::build_memory_bound_mapped(
             count,
             dimension,
             diskann_default_config(budget),
@@ -646,12 +646,12 @@ mod diskann_budget {
         let maximum = max_fitting(DIMENSION, budget);
         let config = diskann_default_config(budget);
         let bound = |count| {
-            hawdb_vector_projection::diskann::DiskAnnIndex::build_memory_bound(
+            hawdb_vector_projection::diskann::DiskAnnIndex::build_memory_bound_mapped(
                 count, DIMENSION, config,
             )
         };
         let unbounded = |count| {
-            hawdb_vector_projection::diskann::DiskAnnIndex::build_memory_bound(
+            hawdb_vector_projection::diskann::DiskAnnIndex::build_memory_bound_mapped(
                 count,
                 DIMENSION,
                 diskann_default_config(usize::MAX),
@@ -670,10 +670,15 @@ mod diskann_budget {
             bound(2 * segment),
             unbounded(10_001) - unbounded(10_000),
         );
-        // 128 MiB (#2098): two full 8,192-document segments merge; four do not.
+        // 128 MiB (#2098): the build is memory-mapped, so the selector charges
+        // only graph, scratch and build state; many full 8,192-document
+        // segments merge (556,902 vectors at d = 1024; 30,775 when the build
+        // copied every vector onto the heap), and 69 do not.
         assert_eq!(budget, 128 * 1024 * 1024);
+        assert_eq!(maximum, 556_902);
+        assert!(fits(4 * segment, DIMENSION, budget));
         assert!(fits(2 * segment, DIMENSION, budget));
-        assert!(!fits(4 * segment, DIMENSION, budget));
+        assert!(!fits(69 * segment, DIMENSION, budget));
         assert!(fits(maximum, DIMENSION, budget));
         assert!(!fits(maximum + 1, DIMENSION, budget));
         // The default maintenance reservation leaves the full budget beside the
@@ -875,7 +880,7 @@ mod diskann_budget {
     #[cfg(feature = "background-maintenance")]
     fn issue_2098_scaled_compaction_of_full_segments_fits_diskann_budget() {
         const PER_DELTA: usize = 512;
-        let budget = hawdb_vector_projection::diskann::DiskAnnIndex::build_memory_bound(
+        let budget = hawdb_vector_projection::diskann::DiskAnnIndex::build_memory_bound_mapped(
             PER_DELTA + PER_DELTA / 2,
             DIMENSION,
             diskann_default_config(usize::MAX),

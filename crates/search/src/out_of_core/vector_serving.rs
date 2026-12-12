@@ -596,14 +596,31 @@ impl SearchOutOfCoreReader {
                 .map_err(RabitqScanError::into_error);
         }
         match options.compressed {
-            CompressedVectorSearchMode::Disabled => self.scan_scalar_vector_scores(
-                query_embedding,
-                candidate_set,
-                retained_limit,
-                vector_execution_options,
-                metrics,
-                options.query,
-            ),
+            CompressedVectorSearchMode::Disabled => {
+                let mut scan = self.scan_scalar_vector_scores(
+                    query_embedding,
+                    candidate_set,
+                    retained_limit,
+                    vector_execution_options,
+                    metrics,
+                    options.query,
+                )?;
+                // A default (non-exact) query over vector layers without a
+                // DiskANN graph is an exact scan; never leave that silent.
+                #[cfg(feature = "vector-search")]
+                if !vector_execution_options.exact
+                    && self.segments.iter().any(Self::layer_has_vectors)
+                    && !self.vector_layers_use_diskann()
+                {
+                    scan.fallback_reason_codes
+                        .push(SearchFallbackReasonCode::DiskAnnGraphUnavailable);
+                    scan.fallback_reasons.push(
+                        "one or more out-of-core vector layers have no DiskANN graph; used exact scalar vector segments"
+                            .to_string(),
+                    );
+                }
+                Ok(scan)
+            }
             CompressedVectorSearchMode::Preferred => {
                 #[cfg(feature = "vector-search")]
                 if self.segments.iter().all(|artifact| {

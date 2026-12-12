@@ -96,6 +96,47 @@ fn identity(
     })
 }
 
+/// Writes every embedding as raw little-endian `f32` into a private spill file
+/// next to the artifact and returns a read-only mapping of it. The caller
+/// removes the spill after the graph (which owns the mapping) is dropped.
+fn spill_vectors(
+    index: &SearchIndex,
+    dimension: usize,
+    count: usize,
+    name: &str,
+    publication: &crate::out_of_core::SearchProjectionPublishLease,
+    task: &hawdb_core::RuntimeTaskContext,
+) -> Result<hawdb_vector_projection::diskann::MappedVectors> {
+    let mut spill = publication.with_captured_directory(|directory| {
+        directory.create_child_new(&directory.operation_context(), name)
+    })?;
+    let mut buffer = std::io::BufWriter::with_capacity(1 << 20, &mut spill);
+    let _buffer_memory = reserve(Some(task), 1 << 20)?;
+    for row in index.documents.values() {
+        checkpoint(Some(task))?;
+        if let Some(vector) = &row.embedding {
+            for chunk in vector.chunks(1024) {
+                checkpoint(Some(task))?;
+                for coordinate in chunk {
+                    buffer.write_all(&coordinate.to_le_bytes())?;
+                }
+            }
+        }
+    }
+    buffer.flush()?;
+    drop(buffer);
+    drop(spill);
+    let source = publication.with_captured_directory(|directory| {
+        directory.open_child(&directory.operation_context(), name)
+    })?;
+    // SAFETY: the spill file is private to this checkpoint, fully written and
+    // flushed above, and removed only after the mapping is dropped.
+    let mapping = unsafe { source.map_read_only()? };
+    // SAFETY: same private-immutable-file contract as the mapping above.
+    unsafe { hawdb_vector_projection::diskann::MappedVectors::new(mapping, 0, dimension, count) }
+        .map_err(projection_error)
+}
+
 pub(crate) fn write(
     index: &SearchIndex,
     path: &Path,
@@ -109,15 +150,43 @@ pub(crate) fn write(
     let Some((dimension, count)) = shape(index, metric, Some(task))? else {
         return Ok(None);
     };
-    // An unbound cache is optional. Decide before creating the candidate file:
-    // the existing streaming codec must own that same slot on cache refusal.
-    // Bound descriptors still require their declared graph and typed admission.
-    if index.vector_index_descriptor.is_none()
-        && !index
+    // An unbound resident cache is optional, but the persisted graph artifact
+    // is not: a source that exceeds the cache envelope (or a bound descriptor
+    // whose owned build would exceed its budget) is built over a spilled,
+    // read-only mapped copy of the vectors. The bound then excludes the
+    // per-vector heap copy, so any corpus size builds under the task's own
+    // working-memory reservation. Only a refused reservation of an unbound
+    // source skips the graph, and then queries report
+    // `diskann_graph_unavailable`.
+    let unbound = index.vector_index_descriptor.is_none();
+    let mapped = if unbound {
+        !index
             .resident_diskann
             .admits_complete_cache(index, dimension, Some(task))?
-    {
-        return Ok(None);
+    } else {
+        DiskAnnIndex::build_memory_bound(count, dimension, config).is_err()
+    };
+    let mapped_config = DiskAnnBuildConfig {
+        max_working_bytes: if unbound {
+            usize::MAX
+        } else {
+            config.max_working_bytes
+        },
+        ..config
+    };
+    let mapped_peak;
+    let _mapped_memory;
+    if mapped {
+        mapped_peak = DiskAnnIndex::build_memory_bound_mapped(count, dimension, mapped_config)
+            .map_err(projection_error)?;
+        match reserve(Some(task), mapped_peak) {
+            Ok(permit) => _mapped_memory = permit,
+            Err(HawDBError::ResourceBudgetExceeded(_)) if unbound => return Ok(None),
+            Err(error) => return Err(error),
+        }
+    } else {
+        mapped_peak = 0;
+        _mapped_memory = None;
     }
     let identity = identity(index, config, dimension, generation, Some(task))?;
     let options = crate::VectorSearchExecutionOptions::admitted(CACHE_BYTES, task);
@@ -131,7 +200,7 @@ pub(crate) fn write(
         directory.create_child_new(&directory.operation_context(), name)
     })?;
     let peak;
-    if index.vector_index_descriptor.is_none() {
+    if unbound && !mapped {
         let projection = index
             .resident_diskann
             .complete_snapshot(index, dimension, options)?;
@@ -140,6 +209,25 @@ pub(crate) fn write(
             .write_artifact(&mut output, identity, Some(task))
             .map_err(projection_error)?;
         peak = projection.memory_bytes;
+    } else if mapped {
+        peak = mapped_peak;
+        let spill_name = format!("{name}.source");
+        let built = spill_vectors(index, dimension, count, &spill_name, publication, task)
+            .and_then(|vectors| {
+                DiskAnnIndex::build_mapped(dimension, metric, vectors, mapped_config, Some(task))
+                    .map_err(projection_error)
+            });
+        // The graph owns the mapping; it must drop before the spill is removed.
+        let written = built.and_then(|graph| {
+            graph
+                .write_artifact(&mut output, identity, Some(task))
+                .map_err(projection_error)
+        });
+        let removed = publication.with_captured_directory(|directory| {
+            directory.remove_child(&directory.operation_context(), &spill_name)
+        });
+        written?;
+        removed?;
     } else {
         peak =
             DiskAnnIndex::build_memory_bound(count, dimension, config).map_err(projection_error)?;

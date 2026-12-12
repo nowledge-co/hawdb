@@ -1799,3 +1799,81 @@ fn diskann_sparse_growth_bounds_collision_probe_work_for_cancellation() {
     }
     assert_eq!(sparse.state(trigger), 0);
 }
+
+#[test]
+fn mapped_vector_build_is_byte_identical_to_the_owned_build() {
+    use std::io::Write;
+    const COUNT: usize = 700;
+    const DIMENSION: usize = 24;
+    let mut random = 0x1234_5678_9abc_def0u64;
+    let mut next = || {
+        random ^= random << 13;
+        random ^= random >> 7;
+        random ^= random << 17;
+        (random >> 40) as f32 / (1u64 << 24) as f32 - 0.5
+    };
+    let vectors: Vec<Vec<f32>> = (0..COUNT)
+        .map(|_| (0..DIMENSION).map(|_| next()).collect())
+        .collect();
+    let path = std::env::temp_dir().join(format!(
+        "hawdb-mapped-diskann-{}",
+        hawdb_core::generate_uuidv7().unwrap()
+    ));
+    {
+        let mut file = std::fs::File::create(&path).unwrap();
+        for vector in &vectors {
+            for coordinate in vector {
+                file.write_all(&coordinate.to_le_bytes()).unwrap();
+            }
+        }
+    }
+    let config = DiskAnnBuildConfig {
+        max_degree: 8,
+        build_beam: 24,
+        max_working_bytes: usize::MAX,
+        ..Default::default()
+    };
+    let entries: Vec<(u64, Vec<f32>)> = vectors
+        .iter()
+        .enumerate()
+        .map(|(ordinal, vector)| (ordinal as u64, vector.clone()))
+        .collect();
+    let owned =
+        DiskAnnIndex::build(DIMENSION, VectorDistance::Cosine, entries, config, None).unwrap();
+    let file = std::fs::File::open(&path).unwrap();
+    // SAFETY: the private temp file is complete and never modified.
+    let map = unsafe { memmap2::Mmap::map(&file).unwrap() };
+    // SAFETY: same private immutable file.
+    let mapped_vectors = unsafe { MappedVectors::new(map, 0, DIMENSION, COUNT) }.unwrap();
+    let mapped = DiskAnnIndex::build_mapped(
+        DIMENSION,
+        VectorDistance::Cosine,
+        mapped_vectors,
+        config,
+        None,
+    )
+    .unwrap();
+    let identity = DiskAnnArtifactIdentity {
+        source_digest: [7; 32],
+        binding_digest: [9; 32],
+        source_epoch: 3,
+        generation: 5,
+    };
+    let (mut left, mut right) = (Vec::new(), Vec::new());
+    owned.write_artifact(&mut left, identity, None).unwrap();
+    mapped.write_artifact(&mut right, identity, None).unwrap();
+    assert_eq!(
+        left, right,
+        "mapped and owned graphs must serialize identically"
+    );
+    // The mapped bound excludes only the per-vector heap copy.
+    let owned_bound = DiskAnnIndex::build_memory_bound(COUNT, DIMENSION, config).unwrap();
+    let mapped_bound = DiskAnnIndex::build_memory_bound_mapped(COUNT, DIMENSION, config).unwrap();
+    assert_eq!(
+        owned_bound - mapped_bound,
+        COUNT * DIMENSION * size_of::<f32>()
+    );
+    assert!(mapped.retained_bytes() < owned.retained_bytes());
+    drop(mapped);
+    std::fs::remove_file(path).unwrap();
+}
