@@ -334,11 +334,18 @@ fn read_bounded(projection: &Path, name: &str) -> Result<Option<String>> {
 }
 
 fn write_durably(projection: &Path, name: &str, text: &str) -> Result<()> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static TEMP_SEQUENCE: AtomicU64 = AtomicU64::new(0);
+
     let target = projection.join(name);
-    let temporary = projection.join(format!("{name}.tmp.{}", std::process::id()));
+    let sequence = TEMP_SEQUENCE.fetch_add(1, Ordering::Relaxed);
+    let temporary = projection.join(format!("{name}.tmp.{}.{sequence}", std::process::id()));
     let written = (|| -> std::io::Result<()> {
         {
-            let mut file = File::create(&temporary)?;
+            let mut file = fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&temporary)?;
             file.write_all(text.as_bytes())?;
             file.sync_all()?;
         }

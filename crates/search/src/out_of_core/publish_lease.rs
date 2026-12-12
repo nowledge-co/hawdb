@@ -21,7 +21,7 @@ use hawdb_storage::file_io::{File, SourceDirectory, SourceDirectoryLockMode};
 use std::fs::TryLockError;
 use std::path::Path;
 
-const SEARCH_PROJECTION_PUBLISH_LOCK_FILE: &str = ".search_projection.publish.lock";
+pub(super) const SEARCH_PROJECTION_PUBLISH_LOCK_FILE: &str = ".search_projection.publish.lock";
 
 #[derive(Debug)]
 pub(crate) struct SearchProjectionPublishLease {

@@ -703,6 +703,17 @@ impl EmbeddedStoreHandle {
             .storage_handle_poisoned()
     }
 
+    /// Outcome of an opt-in pre-ready startup search storage format migration
+    /// executed during open, if requested on [`EmbeddedStoreOpenOptions`].
+    pub fn startup_search_storage_migration_report(
+        &self,
+    ) -> Result<Option<crate::SearchStorageMigrationReport>> {
+        Ok(self
+            .read_store()?
+            .startup_search_storage_migration_report()
+            .cloned())
+    }
+
     /// Effective read ceilings this handle enforces after configuration
     /// defaults are applied.
     ///

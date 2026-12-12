@@ -18,6 +18,11 @@ pub(super) fn open_root(path: &Path) -> io::Result<std::fs::File> {
         .open(path)
 }
 
+pub(super) fn open_directory_lock(root: &std::fs::File) -> io::Result<std::fs::File> {
+    // Opening "." creates a separate lock owner on the same captured inode.
+    open_directory_encoded(root, c".")
+}
+
 fn name_bytes(name: ChildName<'_>) -> [u8; 256] {
     let mut bytes = [0; 256];
     bytes[..name.0.len()].copy_from_slice(name.0.as_bytes());

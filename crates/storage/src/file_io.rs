@@ -341,6 +341,11 @@ impl File {
             .map_err(TryLockError::Error)?
             .try_lock()
     }
+    pub fn try_lock_shared(&self) -> Result<(), TryLockError> {
+        self.writable_native()
+            .map_err(TryLockError::Error)?
+            .try_lock_shared()
+    }
     /// Own successful acquisition and explicit unlock independently of native
     /// descriptions inherited by a fork before close-on-exec. A failed acquire
     /// closes the input handle without constructing an unlock owner.

@@ -46,6 +46,10 @@ pub(super) struct OpenContext<'a, 'execution> {
     /// target independently of its diagnostic pathname.
     pub(super) stationary: Option<StationaryRoot<'a>>,
     pub(super) expected_stationary_manifest: Option<ObjectReference>,
+    /// Internal startup-migration open running under an already-held
+    /// [`super::root_registry::ExclusiveMigrationGuard`]. Ordinary callers
+    /// always pass `false`.
+    pub(super) allow_under_exclusive_migration: bool,
 }
 
 // Deliberately no Deref or public serving/refresh conversion for admitted roots.
@@ -292,6 +296,7 @@ pub(super) fn open(context: OpenContext<'_, '_>) -> Result<OpenedRoot> {
         publication,
         stationary,
         expected_stationary_manifest,
+        allow_under_exclusive_migration,
     } = context;
     if stationary.is_some() != expected_stationary_manifest.is_some()
         || stationary.is_some() && (admission.is_none() || publication.is_none())
@@ -404,6 +409,25 @@ pub(super) fn open(context: OpenContext<'_, '_>) -> Result<OpenedRoot> {
     // Pending capture is installed and the exact head inode is open. Decode,
     // validation and artifact hydration need not retain our publication lease.
     drop(owned_publication);
+    let directory = if admission.is_none() {
+        Some(hawdb_storage::file_io::SourceDirectory::capture(
+            &root,
+            &project_files.io_context(),
+        )?)
+    } else {
+        None
+    };
+    let root_identity = directory.as_ref().map(|directory| directory.identity());
+    let serving_access = if allow_under_exclusive_migration {
+        None
+    } else {
+        directory
+            .as_ref()
+            .map(super::root_registry::ServingReaderGuard::acquire)
+            .transpose()?
+            .map(Arc::new)
+    };
+    drop(directory);
     let bytes = match admission {
         Some(admission) => {
             let head = head.as_ref().expect("admitted capture opened its head");
@@ -441,11 +465,6 @@ pub(super) fn open(context: OpenContext<'_, '_>) -> Result<OpenedRoot> {
     drop(bytes);
     let fd_pool =
         hawdb_storage::file_io::ReadOnlyFilePool::new(super::DEFAULT_ARTIFACT_FD_POOL_CAPACITY);
-    let root_identity = if admission.is_none() {
-        super::capture_ordinary_root_identity(&root, &project_files.io_context())?
-    } else {
-        None
-    };
     let closure = load_artifact_closure_with_context(
         ClosureLoadContext {
             cleanup_source: None,
@@ -483,6 +502,7 @@ pub(super) fn open(context: OpenContext<'_, '_>) -> Result<OpenedRoot> {
             content_cache: super::content_blocks::ContentCache::new(content_cache_bytes),
             fd_pool,
             root_identity,
+            _serving_access: serving_access,
         },
         _root_memory: root_memory,
         _manifest_memory: manifest_memory,

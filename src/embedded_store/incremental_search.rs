@@ -150,7 +150,68 @@ impl EmbeddedStoreOpenOptions {
     }
 }
 
+pub(super) struct PreflightedIncrementalSearchMigration {
+    path: PathBuf,
+    options: IncrementalSearchMaintenanceOptions,
+    migration: crate::search::StartupSearchStorageMigration,
+}
+
+impl PreflightedIncrementalSearchMigration {
+    pub(super) fn execute(
+        self,
+    ) -> Result<(
+        OutOfCoreSearchProjection,
+        crate::SearchStorageMigrationReport,
+    )> {
+        let (reader, report) = self.migration.execute()?;
+        Ok((
+            OutOfCoreSearchProjection {
+                reader: Arc::new(reader),
+                maintenance: Some((self.path, self.options)),
+            },
+            report,
+        ))
+    }
+}
+
 impl OutOfCoreSearchProjection {
+    /// Preflights an opt-in pre-ready startup storage format migration without
+    /// mutating disk, tying exclusive cross-process reader and publication
+    /// ownership to the opening database's writable directory lease before any
+    /// schema or format mutation commits.
+    ///
+    /// Startup migration runs before readiness and does not impose a host
+    /// governor memory reservation or `working_memory_bytes` ceiling; streaming,
+    /// batching, and lexical spilling keep peak working memory low while
+    /// allowing larger allocations when needed to complete the upgrade.
+    pub(super) fn preflight_incremental_with_storage_migration(
+        path: &Path,
+        options: IncrementalSearchMaintenanceOptions,
+        migration: &crate::SearchStorageMigrationOptions,
+        graph: &EmbeddedGraph,
+    ) -> Result<PreflightedIncrementalSearchMigration> {
+        options.validate()?;
+        let graph_lease = graph.database().exclusive_directory_lease()?;
+        let ownership =
+            crate::search::StartupMigrationOwnership::from_database_lease(&graph_lease)?;
+        let preflighted = SearchOutOfCoreReader::preflight_startup_storage_migration_internal(
+            path,
+            options.reader_config.clone(),
+            options.build_options.analyzer_lexicon.clone(),
+            SearchLexicalSourcePolicy::new(
+                options.build_options.lexical_max_document_source_bytes,
+            )?
+            .with_max_document_tokens(options.build_options.lexical_max_document_tokens),
+            migration,
+            ownership,
+        )?;
+        Ok(PreflightedIncrementalSearchMigration {
+            path: path.to_path_buf(),
+            options,
+            migration: preflighted,
+        })
+    }
+
     pub(super) fn open_incremental(
         path: &Path,
         options: IncrementalSearchMaintenanceOptions,

@@ -89,7 +89,7 @@ pub(super) struct DurableStore {
     pub(super) graph_artifact_source_commit_epoch: u64,
     pub(super) checkpoint_graph_catalog: Option<super::Catalog>,
     project_files: crate::file_descriptors::ProjectFileDescriptors,
-    _directory_lease: Arc<DatabaseDirectoryLease>,
+    pub(super) _directory_lease: Arc<DatabaseDirectoryLease>,
     pub(super) branch_runtime: Option<super::immutable_root::BranchRuntimeBinding>,
     pub(super) allocation_project: Option<crate::branch_project::CapturedProject>,
     // UUID-leased branch admission may reconstruct derived row/index deltas

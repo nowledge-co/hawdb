@@ -20,19 +20,63 @@
 use super::*;
 use crate::background::{CheckpointAllocationOwner, CheckpointWorkContext, CheckpointWorkError};
 use std::mem::{align_of, size_of};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 type Result<T> = std::result::Result<T, CheckpointWorkError>;
 
 /// Split descendants consume one shared preflight allowance. Copying the
 /// actual B-tree creates a new allowance instead of duplicating these credits.
+///
+/// While a page remains uniquely owned and unsplit under a compatible ceiling,
+/// the steady-state B-tree capacity, transient rebalance pillar, and single-
+/// split reserve already held in `page._memory` are reused across sequential
+/// insertions so single-record catch-up commits do not repeatedly re-charge the
+/// full height pillar.
 #[derive(Debug)]
 pub(super) struct CheckpointGrowthBudget {
     remaining: AtomicUsize,
     ceiling: u64,
+    split_occurred: AtomicBool,
+    steady_bytes: usize,
+    transient_bytes: usize,
+    split_reserve_bytes: usize,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct GrowthBreakdown {
+    total: usize,
+    steady_bytes: usize,
+    transient_bytes: usize,
+    split_reserve_bytes: usize,
+}
+
+enum PendingGrowth {
+    Keep,
+    Replace(Option<Arc<CheckpointGrowthBudget>>),
+    ReplenishUnique {
+        remaining: usize,
+        steady_bytes: usize,
+        transient_bytes: usize,
+        split_reserve_bytes: usize,
+    },
 }
 
 impl CheckpointGrowthBudget {
+    fn new(remaining: usize, ceiling: u64, breakdown: GrowthBreakdown) -> Self {
+        Self {
+            remaining: AtomicUsize::new(remaining),
+            ceiling,
+            split_occurred: AtomicBool::new(false),
+            steady_bytes: breakdown.steady_bytes,
+            transient_bytes: breakdown.transient_bytes,
+            split_reserve_bytes: breakdown.split_reserve_bytes,
+        }
+    }
+
+    pub(super) fn mark_split(&self) {
+        self.split_occurred.store(true, Ordering::Release);
+    }
+
     pub(super) fn consume_insertion(&self) {
         // Frontend writes may outlive a controlled replay. Exhausted credits
         // stay exhausted; the next controlled preflight must admit more.
@@ -45,6 +89,12 @@ impl CheckpointGrowthBudget {
 
     fn covers(&self, count: usize, work: &CheckpointWorkContext) -> bool {
         self.ceiling <= work.memory_ceiling() && self.remaining.load(Ordering::Relaxed) >= count
+    }
+
+    fn can_reuse_unique(this: &Arc<Self>, work: &CheckpointWorkContext) -> bool {
+        this.ceiling <= work.memory_ceiling()
+            && !this.split_occurred.load(Ordering::Acquire)
+            && Arc::strong_count(this) == 1
     }
 }
 
@@ -227,29 +277,112 @@ where
             // unique page. No record payload is copied in this case.
             page_memory = source.0._memory.clone();
         }
-        let mut growth = if copy_page {
-            None
+        let mut pending_growth = if copy_page {
+            PendingGrowth::Replace(None)
         } else {
-            source.0.growth.clone()
+            PendingGrowth::Keep
         };
-        if inserting
-            && !growth
+        let covered = !copy_page
+            && source
+                .0
+                .growth
                 .as_ref()
-                .is_some_and(|growth| growth.covers(planned_insertions, work))
-        {
-            let bytes = Self::checkpoint_growth_bytes(
+                .is_some_and(|growth| growth.covers(planned_insertions, work));
+        if inserting && !covered {
+            let reusable = if !copy_page {
+                source
+                    .0
+                    .growth
+                    .as_ref()
+                    .filter(|prev| CheckpointGrowthBudget::can_reuse_unique(prev, work))
+                    .map(|prev| {
+                        (
+                            prev.steady_bytes,
+                            prev.transient_bytes,
+                            prev.split_reserve_bytes,
+                        )
+                    })
+            } else {
+                None
+            };
+            let breakdown = Self::checkpoint_growth_breakdown(
                 source.len(),
                 planned_insertions,
                 key.checkpoint_copy_bytes(),
                 work,
             )?;
-            let unit = work.start_unit()?;
-            page_memory.reserve(bytes, work)?;
-            growth = Some(Arc::new(CheckpointGrowthBudget {
-                remaining: AtomicUsize::new(planned_insertions),
-                ceiling: work.memory_ceiling(),
-            }));
-            unit.finish();
+            let budget_bytes = size_of::<CheckpointGrowthBudget>() + 2 * size_of::<AtomicUsize>();
+            if let Some((prev_steady, prev_transient, prev_split)) = reusable {
+                // The unique unsplit page already holds `prev_steady`,
+                // `prev_transient`, and `prev_split` in `page_memory`. Reserve
+                // only the incremental delta and replenish the unique budget in
+                // place after all fallible checks complete.
+                let steady_delta = breakdown.steady_bytes.saturating_sub(prev_steady);
+                let transient_delta = breakdown.transient_bytes.saturating_sub(prev_transient);
+                let split_delta = breakdown.split_reserve_bytes.saturating_sub(prev_split);
+                let incremental = steady_delta
+                    .checked_add(transient_delta)
+                    .and_then(|bytes| bytes.checked_add(split_delta))
+                    .ok_or_else(|| overflow(work))?;
+                let unit = work.start_unit()?;
+                if incremental > 0 {
+                    page_memory.reserve(incremental, work)?;
+                }
+                pending_growth = PendingGrowth::ReplenishUnique {
+                    remaining: planned_insertions,
+                    steady_bytes: prev_steady.max(breakdown.steady_bytes),
+                    transient_bytes: prev_transient.max(breakdown.transient_bytes),
+                    split_reserve_bytes: prev_split.max(breakdown.split_reserve_bytes),
+                };
+                unit.finish();
+            } else {
+                let (reserve_bytes, updated_breakdown) = if copy_page {
+                    // `copy_page` below reserves `tree_bytes(source.len())` into
+                    // `page_memory`, so only the delta above `source.len()` plus
+                    // one transient/split allowance is needed here.
+                    let base_steady = tree_bytes::<K, V>(source.len(), work)?;
+                    let steady_delta = breakdown.steady_bytes.saturating_sub(base_steady);
+                    let incremental = steady_delta
+                        .checked_add(breakdown.transient_bytes)
+                        .and_then(|bytes| bytes.checked_add(breakdown.split_reserve_bytes))
+                        .and_then(|bytes| bytes.checked_add(budget_bytes))
+                        .ok_or_else(|| overflow(work))?;
+                    if incremental <= breakdown.total {
+                        (
+                            incremental,
+                            GrowthBreakdown {
+                                total: incremental,
+                                steady_bytes: breakdown.steady_bytes.max(base_steady),
+                                transient_bytes: breakdown.transient_bytes,
+                                split_reserve_bytes: breakdown.split_reserve_bytes,
+                            },
+                        )
+                    } else {
+                        (
+                            breakdown.total,
+                            GrowthBreakdown {
+                                total: breakdown.total,
+                                steady_bytes: base_steady,
+                                transient_bytes: breakdown.transient_bytes,
+                                split_reserve_bytes: 0,
+                            },
+                        )
+                    }
+                } else {
+                    (breakdown.total, breakdown)
+                };
+                let unit = work.start_unit()?;
+                if reserve_bytes > 0 {
+                    page_memory.reserve(reserve_bytes, work)?;
+                }
+                pending_growth =
+                    PendingGrowth::Replace(Some(Arc::new(CheckpointGrowthBudget::new(
+                        planned_insertions,
+                        work.memory_ceiling(),
+                        updated_breakdown,
+                    ))));
+                unit.finish();
+            }
         }
         let mut values = None;
         if copy_page {
@@ -277,7 +410,9 @@ where
         }
         let unit = work.start_unit()?;
         let mut page = values.map(|values| owned(values, std::mem::take(&mut page_memory)));
-        if let Some(page) = &mut page {
+        if let Some(page) = &mut page
+            && let PendingGrowth::Replace(growth) = &pending_growth
+        {
             Arc::get_mut(&mut page.0)
                 .expect("new page is unique")
                 .growth = growth.clone();
@@ -303,7 +438,26 @@ where
                 Arc::get_mut(&mut self.segments.0).expect("prepared directory is unique");
             let page =
                 Arc::get_mut(&mut directory.value[index].0).expect("prepared page is unique");
-            page.growth = growth;
+            match pending_growth {
+                PendingGrowth::Keep => {}
+                PendingGrowth::Replace(growth) => page.growth = growth,
+                PendingGrowth::ReplenishUnique {
+                    remaining,
+                    steady_bytes,
+                    transient_bytes,
+                    split_reserve_bytes,
+                } => {
+                    let budget = page
+                        .growth
+                        .as_mut()
+                        .and_then(Arc::get_mut)
+                        .expect("reusable growth budget is unique");
+                    budget.remaining.store(remaining, Ordering::Relaxed);
+                    budget.steady_bytes = steady_bytes;
+                    budget.transient_bytes = transient_bytes;
+                    budget.split_reserve_bytes = split_reserve_bytes;
+                }
+            }
             page._memory = page_memory;
             // Capacity records are opaque and no longer need buffer lookup.
             // A single cleanup step keeps sequential insertion metadata small
@@ -313,12 +467,22 @@ where
         Ok(())
     }
 
+    #[cfg(test)]
     fn checkpoint_growth_bytes(
         source_len: usize,
         count: usize,
         key_bytes: usize,
         work: &CheckpointWorkContext,
     ) -> Result<usize> {
+        Ok(Self::checkpoint_growth_breakdown(source_len, count, key_bytes, work)?.total)
+    }
+
+    fn checkpoint_growth_breakdown(
+        source_len: usize,
+        count: usize,
+        key_bytes: usize,
+        work: &CheckpointWorkContext,
+    ) -> Result<GrowthBreakdown> {
         let future_len = source_len
             .checked_add(count)
             .ok_or_else(|| overflow(work))?;
@@ -326,9 +490,16 @@ where
         // A one-record page cannot split. Its first leaf and allowance are
         // sufficient, including when an empty snapshot forces a fresh copy.
         if future_len == 1 {
-            return tree_bytes::<K, V>(1, work)?
+            let steady_bytes = tree_bytes::<K, V>(1, work)?;
+            let total = steady_bytes
                 .checked_add(budget_bytes)
-                .ok_or_else(|| overflow(work));
+                .ok_or_else(|| overflow(work))?;
+            return Ok(GrowthBreakdown {
+                total,
+                steady_bytes,
+                transient_bytes: 0,
+                split_reserve_bytes: 0,
+            });
         }
         let mut min_subtree = future_len.checked_add(1).ok_or_else(|| overflow(work))? / 2;
         let mut height = 0usize;
@@ -347,8 +518,10 @@ where
             .and_then(|bytes| bytes.checked_add(ownership_bytes::<CowMapPage<K, V>>()))
             .and_then(|bytes| bytes.checked_add(key_bytes))
             .ok_or_else(|| overflow(work))?;
-        let amortized = tree_bytes::<K, V>(future_len, work)?
-            .checked_add(count.checked_mul(per_split).ok_or_else(|| overflow(work))?)
+        let steady_bytes = tree_bytes::<K, V>(future_len, work)?;
+        let split_reserve_bytes = count.checked_mul(per_split).ok_or_else(|| overflow(work))?;
+        let amortized = steady_bytes
+            .checked_add(split_reserve_bytes)
             .and_then(|bytes| bytes.checked_add(transient))
             .ok_or_else(|| overflow(work))?;
         // The independent per-insertion bound is tighter for small batches.
@@ -357,10 +530,16 @@ where
             .and_then(|bytes| bytes.checked_add(key_bytes))
             .and_then(|bytes| bytes.checked_mul(count))
             .ok_or_else(|| overflow(work))?;
-        amortized
-            .min(sequential)
+        let chosen = amortized.min(sequential);
+        let total = chosen
             .checked_add(budget_bytes)
-            .ok_or_else(|| overflow(work))
+            .ok_or_else(|| overflow(work))?;
+        Ok(GrowthBreakdown {
+            total,
+            steady_bytes,
+            transient_bytes: transient,
+            split_reserve_bytes,
+        })
     }
 
     fn prepare_checkpoint_initial_page(
@@ -380,13 +559,10 @@ where
             .checked_mul(size_of::<CowSegment<CowMapPage<K, V>>>())
             .and_then(|bytes| bytes.checked_add(ownership_bytes::<CowPageDirectory<K, V>>()))
             .ok_or_else(|| overflow(work))?;
+        let breakdown =
+            Self::checkpoint_growth_breakdown(0, planned_insertions, size_of::<K>(), work)?;
         let page_bytes = ownership_bytes::<CowMapPage<K, V>>()
-            .checked_add(Self::checkpoint_growth_bytes(
-                0,
-                planned_insertions,
-                size_of::<K>(),
-                work,
-            )?)
+            .checked_add(breakdown.total)
             .ok_or_else(|| overflow(work))?;
         let unit = work.start_unit()?;
         directory_memory.reserve(directory_bytes, work)?;
@@ -413,10 +589,11 @@ where
         let mut page = owned(CowMapPage::from(BTreeMap::new()), page_memory);
         Arc::get_mut(&mut page.0)
             .expect("new page is unique")
-            .growth = Some(Arc::new(CheckpointGrowthBudget {
-            remaining: AtomicUsize::new(planned_insertions),
-            ceiling: work.memory_ceiling(),
-        }));
+            .growth = Some(Arc::new(CheckpointGrowthBudget::new(
+            planned_insertions,
+            work.memory_ceiling(),
+            breakdown,
+        )));
         values.push(page);
         let directory = owned(CowPageDirectory::new(values), directory_memory);
         unit.finish();

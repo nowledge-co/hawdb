@@ -227,8 +227,9 @@ pub(super) fn prepare(
         })
         .transpose()?;
     // The joined closure can reference descriptors that need a newer reader
-    // than the new content alone (#1746).
-    manifest.stamp_reader_version();
+    // than the new content alone (#1746), and migrations preserve a reader
+    // version floor so rewrites never downgrade required reader versions.
+    manifest.stamp_reader_version_with_floor(writer.options.min_reader_version_floor());
     prepared.old_segments = old_segments;
     prepared.mutation = mutation;
     Ok(prepared)

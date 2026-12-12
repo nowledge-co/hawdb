@@ -74,20 +74,24 @@ impl SearchOutOfCoreReader {
         visit: impl FnMut(&SearchVectorDocument) -> Result<()>,
     ) -> Result<()> {
         let (range, expected) = self.vector_expectation(artifact, segment)?;
+        let task = context.map(|context| context.task);
+        let external = |ordinal| artifact.read_external_embedding_by_ordinal(ordinal, task);
         let stats = match context {
-            Some(context) => vector_segment::visit_selected_by_id(
+            Some(context) => vector_segment::visit_selected_by_id_with_external(
                 &mut AdmittedSource::new(admitted_read(artifact, range, context), context)?,
                 expected,
                 selected,
+                external,
                 visit,
             )?,
-            None => vector_segment::visit_selected_by_id(
+            None => vector_segment::visit_selected_by_id_with_external(
                 &mut PlainVectorSource {
                     file: &artifact.vector_payload,
                     offset: range.offset,
                 },
                 expected,
                 selected,
+                external,
                 visit,
             )?,
         };
@@ -102,29 +106,17 @@ impl SearchOutOfCoreReader {
         segment: &SearchSegmentDescriptorEntry,
         metrics: &mut SearchOutOfCoreMetrics,
         context: Option<QueryContext<'_>>,
-        selected: impl FnMut(u64) -> bool,
+        mut selected: impl FnMut(u64) -> bool,
         visit: impl FnMut(&SearchVectorDocument) -> Result<()>,
     ) -> Result<()> {
-        let (range, expected) = self.vector_expectation(artifact, segment)?;
-        let stats = match context {
-            Some(context) => vector_segment::visit_selected(
-                &mut AdmittedSource::new(admitted_read(artifact, range, context), context)?,
-                expected,
-                selected,
-                visit,
-            )?,
-            None => vector_segment::visit_selected(
-                &mut PlainVectorSource {
-                    file: &artifact.vector_payload,
-                    offset: range.offset,
-                },
-                expected,
-                selected,
-                visit,
-            )?,
-        };
-        record_vector_reads(metrics, stats);
-        Ok(())
+        self.visit_vector_segment_by_id(
+            artifact,
+            segment,
+            metrics,
+            context,
+            |ordinal, _| Ok(selected(ordinal)),
+            visit,
+        )
     }
 
     fn vector_expectation<'a>(

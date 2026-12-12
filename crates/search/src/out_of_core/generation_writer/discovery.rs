@@ -32,6 +32,7 @@ pub(super) struct ActiveIdentity {
     pub(super) source_graph_commit_epoch: Option<u64>,
     pub(super) resident_snapshot: Option<super::super::ResidentSnapshot>,
     pub(super) resident_snapshot_absent: bool,
+    pub(super) storage_format: super::super::SearchOutOfCoreStorageFormat,
 }
 
 pub(super) struct ActiveManifest {
@@ -93,6 +94,7 @@ pub(super) fn active_manifest(
         source_graph_commit_epoch: envelope.body.source_graph_commit_epoch,
         resident_snapshot: envelope.body.resident_snapshot,
         resident_snapshot_absent: envelope.body.resident_snapshot_absent,
+        storage_format: crate::out_of_core::migration::source_storage_format(&envelope.body),
     };
     Ok(Some(ActiveManifest {
         identity,

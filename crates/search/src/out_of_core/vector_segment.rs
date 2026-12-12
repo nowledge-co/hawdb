@@ -29,6 +29,9 @@ use crate::error::{HawDBError, Result};
 use hawdb_integrity::Crc32cHasher;
 
 pub(super) const MAGIC: &[u8; 8] = b"HDVSEG02";
+/// ID-only vector sidecar (Wave C3): stores only the checksummed ordinal-to-ID
+/// head when `HDANN002` already stores the canonical raw `f32` vectors.
+pub(super) const ID_ONLY_MAGIC: &[u8; 8] = b"HDVSEG03";
 const FIXED_BYTES: usize = 24;
 /// One read normally covers the complete head and nearby leading rows.
 const PREFIX_BYTES: usize = 8 << 10;
@@ -73,11 +76,83 @@ fn head_len(count: usize, id_bytes: usize) -> Option<usize> {
         .checked_add(4)
 }
 
+fn head_len_id_only(count: usize, id_bytes: usize) -> Option<usize> {
+    let ids_end = FIXED_BYTES
+        .checked_add(count.checked_mul(4)?)?
+        .checked_add(id_bytes)?;
+    align4(ids_end)?.checked_add(4)
+}
+
 /// Exact encoded size for `count` rows whose IDs total `id_bytes` bytes.
 pub(super) fn encoded_len(count: usize, id_bytes: usize, dimension: usize) -> Result<usize> {
     head_len(count, id_bytes)
         .and_then(|head| head.checked_add(count.checked_mul(dimension)?.checked_mul(4)?))
         .ok_or_else(|| HawDBError::Storage("search vector segment size overflows".into()))
+}
+
+/// Exact encoded size for an ID-only `HDVSEG03` segment (no duplicate `f32` rows).
+pub(super) fn encoded_len_id_only(count: usize, id_bytes: usize) -> Result<usize> {
+    head_len_id_only(count, id_bytes)
+        .ok_or_else(|| HawDBError::Storage("search vector segment head overflows".into()))
+}
+
+/// Encodes ordered `(id, embedding)` rows into an ID-only `HDVSEG03` head
+/// (validating strictly increasing IDs, consistent dimension, and finite
+/// coordinates while omitting the duplicate raw `f32` rows stored in `HDANN002`).
+pub(super) fn encode_id_only_into(
+    rows: &[(&str, &[f32])],
+    output: &mut Vec<u8>,
+    mut checkpoint: impl FnMut() -> Result<()>,
+) -> Result<()> {
+    let dimension = rows.first().map_or(0, |(_, embedding)| embedding.len());
+    let id_bytes = rows
+        .iter()
+        .try_fold(0usize, |total, (id, _)| total.checked_add(id.len()))
+        .ok_or_else(|| HawDBError::Storage("search vector segment IDs overflow".into()))?;
+    let head = head_len_id_only(rows.len(), id_bytes)
+        .ok_or_else(|| HawDBError::Storage("search vector segment head overflows".into()))?;
+    let start = output.len();
+    output.reserve_exact(head);
+    output.extend_from_slice(ID_ONLY_MAGIC);
+    output.extend_from_slice(&checked_u32(rows.len(), "row count")?.to_le_bytes());
+    output.extend_from_slice(&checked_u32(dimension, "dimension")?.to_le_bytes());
+    output.extend_from_slice(&checked_u32(head, "head")?.to_le_bytes());
+    output.extend_from_slice(&checked_u32(id_bytes, "ID blob")?.to_le_bytes());
+    let mut end = 0usize;
+    for (id, _) in rows {
+        end += id.len();
+        output.extend_from_slice(&checked_u32(end, "ID offset")?.to_le_bytes());
+    }
+    for (index, (id, embedding)) in rows.iter().enumerate() {
+        if index.is_multiple_of(64) {
+            checkpoint()?;
+        }
+        if index != 0 && rows[index - 1].0 >= *id {
+            return Err(HawDBError::Storage(
+                "search vector segment IDs are not strictly increasing".into(),
+            ));
+        }
+        if embedding.is_empty() || embedding.len() != dimension {
+            return Err(HawDBError::Storage(format!(
+                "search document {id} has an invalid embedding dimension"
+            )));
+        }
+        if embedding.iter().any(|value| !value.is_finite()) {
+            return Err(HawDBError::Storage(format!(
+                "search document {id} has a non-finite embedding value"
+            )));
+        }
+        output.extend_from_slice(id.as_bytes());
+    }
+    output.resize(
+        start + align4(output.len() - start).expect("bounded by the admitted head"),
+        0,
+    );
+    output.extend_from_slice(&[0; 4]);
+    debug_assert_eq!(output.len() - start, head);
+    let head_checksum = crc32c(&output[start..start + head - 4]).to_le_bytes();
+    output[start + head - 4..start + head].copy_from_slice(&head_checksum);
+    Ok(())
 }
 
 /// Encodes ordered `(id, embedding)` rows. The caller supplies the rows in
@@ -185,6 +260,7 @@ struct Head {
     head_len: usize,
     ids_start: usize,
     crcs_start: usize,
+    id_only: bool,
 }
 
 impl Head {
@@ -229,7 +305,11 @@ fn read_head(
     source.read_exact_at(0, &mut bytes)?;
     stats.reads += 1;
     stats.bytes += prefix as u64;
-    if &bytes[..8] != MAGIC {
+    let id_only = if &bytes[..8] == MAGIC {
+        false
+    } else if &bytes[..8] == ID_ONLY_MAGIC {
+        true
+    } else {
         // V1 stored zstd-compressed text behind the shared compressed envelope.
         return Err(invalid(
             segment_id,
@@ -239,13 +319,22 @@ fn read_head(
                 "has an invalid header"
             },
         ));
-    }
+    };
     let count = u32_at(&bytes, 8) as usize;
     let dimension = u32_at(&bytes, 12) as usize;
     let stored_head = u32_at(&bytes, 16) as usize;
     let id_bytes = u32_at(&bytes, 20) as usize;
-    let head = head_len(count, id_bytes);
-    let total = encoded_len(count, id_bytes, dimension).ok();
+    let (head, total) = if id_only {
+        (
+            head_len_id_only(count, id_bytes),
+            encoded_len_id_only(count, id_bytes).ok(),
+        )
+    } else {
+        (
+            head_len(count, id_bytes),
+            encoded_len(count, id_bytes, dimension).ok(),
+        )
+    };
     if count != expected.count
         || (count == 0) != (dimension == 0)
         || (count != 0 && expected.dimension != Some(dimension))
@@ -306,6 +395,7 @@ fn read_head(
         head_len: stored_head,
         ids_start,
         crcs_start,
+        id_only,
     })
 }
 
@@ -339,6 +429,7 @@ fn decode_row(
 /// The head (IDs and row checksums) is always verified. Each selected row is
 /// verified against its own checksum before it is decoded. The visitor's
 /// document is reused between rows.
+#[cfg(test)]
 pub(super) fn visit_selected(
     source: &mut impl Source,
     expected: Expected<'_>,
@@ -352,16 +443,63 @@ pub(super) fn visit_selected(
 ///
 /// Unselected rows are filtered at the validated segment head before any vector
 /// payload bytes are read, checksum-verified, or decoded into `f32` lanes.
+#[cfg(test)]
 pub(super) fn visit_selected_by_id(
     source: &mut impl Source,
     expected: Expected<'_>,
+    selected: impl FnMut(u64, &str) -> Result<bool>,
+    visit: impl FnMut(&SearchVectorDocument) -> Result<()>,
+) -> Result<ReadStats> {
+    visit_selected_by_id_with_external(source, expected, selected, |_| Ok(None), visit)
+}
+
+/// Like [`visit_selected_by_id`], resolving embeddings via `external_embedding`
+/// when the sidecar uses the ID-only `HDVSEG03` layout backed by `HDANN002`.
+pub(super) fn visit_selected_by_id_with_external(
+    source: &mut impl Source,
+    expected: Expected<'_>,
     mut selected: impl FnMut(u64, &str) -> Result<bool>,
+    mut external_embedding: impl FnMut(u64) -> Result<Option<Vec<f32>>>,
     mut visit: impl FnMut(&SearchVectorDocument) -> Result<()>,
 ) -> Result<ReadStats> {
     let segment_id = expected.segment.segment_id;
     let mut stats = ReadStats::default();
     let head = read_head(source, expected, &mut stats)?;
     if head.count == 0 {
+        return Ok(stats);
+    }
+    if head.id_only {
+        let mut document = SearchVectorDocument {
+            id: String::new(),
+            embedding: Vec::with_capacity(head.dimension),
+        };
+        for index in 0..head.count {
+            source.checkpoint()?;
+            let ordinal = expected
+                .vector_ordinal_base
+                .checked_add(index as u64)
+                .ok_or_else(|| invalid(segment_id, "ordinal overflows"))?;
+            let id = head.id(index);
+            if !selected(ordinal, id)? {
+                continue;
+            }
+            let embedding = external_embedding(ordinal)?.ok_or_else(|| {
+                invalid(
+                    segment_id,
+                    "ID-only vector sidecar requires a backing vector index",
+                )
+            })?;
+            if embedding.len() != head.dimension || embedding.iter().any(|v| !v.is_finite()) {
+                return Err(invalid(
+                    segment_id,
+                    "backing vector index embedding is invalid",
+                ));
+            }
+            document.id.clear();
+            document.id.push_str(id);
+            document.embedding = embedding;
+            visit(&document)?;
+        }
         return Ok(stats);
     }
     let row_bytes = head.row_bytes();
@@ -485,6 +623,134 @@ pub(super) fn visit_selected_ids(
         }
     }
     Ok(stats)
+}
+
+/// Validated vector-segment ID index held in bounded build memory for
+/// one-vector-at-a-time streaming compaction and format migration.
+pub(super) struct SegmentVectorIndex {
+    segment_id: u64,
+    vector_ordinal_base: u64,
+    head: Head,
+    _memory: hawdb_executor::QueryMemoryLease,
+}
+
+impl SegmentVectorIndex {
+    pub(super) fn open(
+        file: &hawdb_storage::file_io::File,
+        payload_offset: u64,
+        expected: Expected<'_>,
+        memory: &crate::build_memory::BuildMemory,
+        task: &hawdb_core::RuntimeTaskContext,
+    ) -> Result<Self> {
+        struct BuildVectorSource<'a> {
+            file: &'a hawdb_storage::file_io::File,
+            offset: u64,
+            lease: hawdb_executor::QueryMemoryLease,
+            task: &'a hawdb_core::RuntimeTaskContext,
+        }
+        impl Source for BuildVectorSource<'_> {
+            fn read_exact_at(&mut self, offset: u64, output: &mut [u8]) -> Result<()> {
+                let offset = self
+                    .offset
+                    .checked_add(offset)
+                    .ok_or_else(|| HawDBError::Storage("search vector read overflow".into()))?;
+                super::read_search_range(self.file, offset, output)
+            }
+            fn reserve(&mut self, bytes: usize) -> Result<()> {
+                self.lease.grow(bytes)
+            }
+            fn checkpoint(&mut self) -> Result<()> {
+                crate::build_control::checkpoint(self.task)
+            }
+        }
+        let mut source = BuildVectorSource {
+            file,
+            offset: payload_offset,
+            lease: memory.spool.reserve(0)?,
+            task,
+        };
+        let mut stats = ReadStats::default();
+        let head = read_head(&mut source, expected, &mut stats)?;
+        Ok(Self {
+            segment_id: expected.segment.segment_id,
+            vector_ordinal_base: expected.vector_ordinal_base,
+            head,
+            _memory: source.lease,
+        })
+    }
+
+    /// Resolves a single document's embedding on demand with bounded, admitted
+    /// scratch memory (`dimension * 4` bytes).
+    pub(super) fn lookup_embedding(
+        &self,
+        id: &str,
+        file: &hawdb_storage::file_io::File,
+        payload_offset: u64,
+        mut read_external: impl FnMut(u64) -> Result<Vec<f32>>,
+        memory: &crate::build_memory::BuildMemory,
+    ) -> Result<Option<(Vec<f32>, hawdb_executor::QueryMemoryLease)>> {
+        if self.head.count == 0 {
+            return Ok(None);
+        }
+        let mut low = 0usize;
+        let mut high = self.head.count;
+        let mut found = None;
+        while low < high {
+            let mid = low + (high - low) / 2;
+            match self.head.id(mid).cmp(id) {
+                std::cmp::Ordering::Less => low = mid + 1,
+                std::cmp::Ordering::Greater => high = mid,
+                std::cmp::Ordering::Equal => {
+                    found = Some(mid);
+                    break;
+                }
+            }
+        }
+        let Some(row) = found else {
+            return Ok(None);
+        };
+        let row_bytes = self.head.row_bytes();
+        let lease = memory.spool.reserve(row_bytes)?;
+        if self.head.id_only {
+            let ordinal = self
+                .vector_ordinal_base
+                .checked_add(row as u64)
+                .ok_or_else(|| invalid(self.segment_id, "ordinal overflow"))?;
+            let embedding = read_external(ordinal)?;
+            if embedding.len() != self.head.dimension
+                || embedding.iter().any(|value| !value.is_finite())
+            {
+                return Err(invalid(
+                    self.segment_id,
+                    "external vector has invalid dimension or non-finite value",
+                ));
+            }
+            return Ok(Some((embedding, lease)));
+        }
+        let row_offset = self.head.row_offset(row);
+        let mut document = SearchVectorDocument {
+            id: String::new(),
+            embedding: Vec::new(),
+        };
+        if row_offset + row_bytes <= self.head.bytes.len() {
+            decode_row(
+                self.segment_id,
+                &self.head,
+                row,
+                &self.head.bytes[row_offset..row_offset + row_bytes],
+                &mut document,
+            )?;
+        } else {
+            let _raw_lease = memory.spool.reserve(row_bytes)?;
+            let mut raw = vec![0u8; row_bytes];
+            let file_offset = payload_offset
+                .checked_add(row_offset as u64)
+                .ok_or_else(|| invalid(self.segment_id, "row offset overflow"))?;
+            super::read_search_range(file, file_offset, &mut raw)?;
+            decode_row(self.segment_id, &self.head, row, &raw, &mut document)?;
+        }
+        Ok(Some((document.embedding, lease)))
+    }
 }
 
 #[cfg(test)]

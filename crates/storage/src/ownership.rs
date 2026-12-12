@@ -76,12 +76,18 @@ impl Error for DatabaseDirectoryLeaseError {
 #[derive(Debug)]
 pub struct DatabaseDirectoryLease {
     lock_file: Option<File>,
+    writable: bool,
     // Registration drops after the lock closes and before its identity pin.
     _registration: ProcessRegistration,
     directory: SourceDirectory,
 }
 
 impl DatabaseDirectoryLease {
+    /// Returns `true` when this lease owns a writable exclusive directory lock
+    /// (acquired via [`Self::acquire`], rather than [`Self::acquire_read_only`]).
+    pub fn is_writable(&self) -> bool {
+        self.writable
+    }
     pub(crate) fn owns_directory(&self, path: &Path) -> io::Result<bool> {
         self.captured_directory().matches_namespace(path)
     }
@@ -151,6 +157,7 @@ impl DatabaseDirectoryLease {
 
         Ok(Self {
             lock_file,
+            writable: !read_only_no_create,
             _registration: registration,
             directory,
         })

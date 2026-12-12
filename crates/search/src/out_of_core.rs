@@ -333,6 +333,7 @@ pub(crate) fn open_stationary_candidate(
         admission: Some(&admission),
         project: Some(&project),
         max_artifact_read_bytes: max_artifact_read_bytes.get(),
+        allow_under_exclusive_migration: false,
     })?;
     let shared_bytes = std::mem::size_of::<SharedCandidateView>()
         .checked_add(2 * std::mem::size_of::<usize>())
@@ -353,7 +354,19 @@ mod content_blocks;
 pub use content_blocks::SearchContentVerificationReport;
 mod generation_writer;
 mod hydration;
+mod metadata_blocks;
 mod metadata_query;
+mod migration;
+use migration::VectorStorageMode;
+#[cfg(feature = "test-support")]
+pub use migration::{
+    inject_migration_fail_before_publish_for_tests, set_migration_before_publish_hook_for_tests,
+};
+pub use migration::{
+    SearchOutOfCoreStorageFormat, SearchStorageMigrationOptions, SearchStorageMigrationReport,
+};
+#[doc(hidden)]
+pub use migration::{StartupMigrationOwnership, StartupSearchStorageMigration};
 mod postings;
 mod projection_scan;
 mod verified_body;
@@ -644,6 +657,9 @@ pub struct SearchOutOfCoreReader {
     /// Directory identity captured at open (0 persistent FDs), used to acquire
     /// per-artifact RAII cleanup pins on demand when the LRU pool evicts a file.
     root_identity: Option<hawdb_storage::file_io::SourceDirectoryIdentity>,
+    /// Process-local serving reader guard preventing exclusive startup format
+    /// migration from running while any serving reader is open on this root.
+    _serving_access: Option<Arc<root_registry::ServingReaderGuard>>,
 }
 
 /// One immutable group of search artifacts selected by an out-of-core manifest.
@@ -667,6 +683,13 @@ pub(super) struct SegmentReaderContents {
     payload_length: u64,
     /// Selector-declared framing of `payload` (#1917).
     content_encoding: content_blocks::ContentEncoding,
+    /// Selector-declared framing of `metadata_payload` and postings (Wave C2).
+    metadata_encoding: metadata_blocks::MetadataEncoding,
+    /// Selector-declared vector deduplication mode (Wave C3).
+    vector_storage: VectorStorageMode,
+    /// Embedding dimension recorded on the selector manifest (used when
+    /// hydrating deduplicated external vectors from `HDVSEG02` / `HDVSEG03`).
+    embedding_dimension: Option<usize>,
     /// The payload's SHA-256 and generation: its content-cache identity.
     payload_sha256: [u8; 32],
     payload_generation: u64,
@@ -833,6 +856,18 @@ struct SearchOutOfCoreSegmentManifest<S = String> {
         skip_serializing_if = "content_blocks::ContentEncoding::is_stream1"
     )]
     content_encoding: content_blocks::ContentEncoding,
+    /// How `metadata_payload_file` frames metadata sidecars and postings.
+    /// Absent means `stream1`; `blocks1` requires selector version 5.
+    #[serde(
+        default,
+        skip_serializing_if = "metadata_blocks::MetadataEncoding::is_stream1"
+    )]
+    metadata_encoding: metadata_blocks::MetadataEncoding,
+    /// How raw embeddings are stored across content blocks, vector sidecars,
+    /// and vector index artifacts. Absent means `replicated`; `deduplicated`
+    /// requires selector version 6.
+    #[serde(default, skip_serializing_if = "VectorStorageMode::is_replicated")]
+    vector_storage: VectorStorageMode,
 }
 
 /// The descriptor grammar that can omit a value set (#1746).
@@ -956,8 +991,12 @@ impl SearchOutOfCoreManifestBody {
     }
 
     fn encode(&self) -> Result<Vec<u8>> {
+        self.encode_with_min_reader_version_floor(None)
+    }
+
+    fn encode_with_min_reader_version_floor(&self, floor: Option<u16>) -> Result<Vec<u8>> {
         let mut manifest = self.clone();
-        manifest.stamp_reader_version();
+        manifest.stamp_reader_version_with_floor(floor);
         manifest.validate_names()?;
         let body = serde_json::to_vec(&manifest).map_err(|error| {
             HawDBError::or_stop(&error, || {
@@ -1024,6 +1063,18 @@ impl SearchOutOfCoreManifestBody {
         if self
             .segments
             .iter()
+            .any(|segment| segment.vector_storage.is_deduplicated())
+        {
+            manifest_version::COMPACT_VECTOR_STORAGE_VERSION
+        } else if self
+            .segments
+            .iter()
+            .any(|segment| !segment.metadata_encoding.is_stream1())
+        {
+            manifest_version::METADATA_BLOCKS_VERSION
+        } else if self
+            .segments
+            .iter()
             .any(|segment| segment.descriptor_version.is_some())
         {
             manifest_version::VALUE_SUMMARY_VERSION
@@ -1040,10 +1091,14 @@ impl SearchOutOfCoreManifestBody {
         }
     }
 
-    /// Set the version fields from the fields present. Every writer stamps
-    /// the selector before it is serialized.
-    fn stamp_reader_version(&mut self) {
-        self.min_reader_version = self.required_reader_version();
+    /// Set the version fields from the fields present, optionally preserving a
+    /// caller-provided minimum reader version floor so format migrations and
+    /// upgraded-profile maintenance never lower the published selector's
+    /// required reader version.
+    fn stamp_reader_version_with_floor(&mut self, floor: Option<u16>) {
+        self.min_reader_version = self
+            .required_reader_version()
+            .max(floor.unwrap_or(manifest_version::BASE_VERSION));
         self.format_version = if self.min_reader_version == manifest_version::BASE_VERSION {
             manifest_version::BASE_VERSION
         } else {
@@ -2279,6 +2334,18 @@ impl SearchOutOfCoreSegmentReader {
             verify_rabitq_artifact(root, manifest)?;
         }
 
+        #[cfg(not(feature = "vector-search"))]
+        if manifest.vector_storage.is_deduplicated() && manifest.diskann_source_digest.is_some() {
+            return Err(HawDBError::UnsupportedStorageFormat(
+                hawdb_core::StorageFormatError::UnsupportedFeature {
+                    format: hawdb_core::SEARCH_PROJECTION_MANIFEST_FORMAT,
+                    feature:
+                        "deduplicated DiskANN vector storage requires the vector-search feature",
+                    tag: u64::from(manifest_version::COMPACT_VECTOR_STORAGE_VERSION),
+                },
+            ));
+        }
+
         Ok(Self(crate::build_memory::shared::Shared::new(
             SegmentReaderContents {
                 _source_pins: source_pins,
@@ -2287,6 +2354,9 @@ impl SearchOutOfCoreSegmentReader {
                 payload,
                 payload_length: manifest.payload_len,
                 content_encoding: manifest.content_encoding,
+                metadata_encoding: manifest.metadata_encoding,
+                vector_storage: manifest.vector_storage,
+                embedding_dimension: active_manifest.embedding_dimension,
                 payload_sha256: manifest.objects.payload.sha256(),
                 payload_generation: manifest.generation,
                 metadata_payload,
@@ -2301,6 +2371,143 @@ impl SearchOutOfCoreSegmentReader {
                 _reader_memory: reader_memory,
             },
         )))
+    }
+
+    /// Reads one raw `f32` embedding from the backing `HDANN002` DiskANN mmap
+    /// when `HDVSEG03` omits duplicate vector rows.
+    pub(super) fn read_external_embedding_by_ordinal(
+        &self,
+        ordinal: u64,
+        task: Option<&crate::RuntimeTaskContext>,
+    ) -> Result<Option<Vec<f32>>> {
+        #[cfg(feature = "vector-search")]
+        {
+            if let Some(vector_reader::Projection::DiskAnn(graph)) = &self.rabitq_projection {
+                let mut out = Vec::new();
+                let found = graph
+                    .read_embedding_by_id(ordinal, &mut out, task)
+                    .map_err(|error| {
+                        HawDBError::or_stop(&error, || {
+                            HawDBError::Storage(format!(
+                                "search DiskANN external vector read failed: {error}"
+                            ))
+                        })
+                    })?;
+                return Ok(found.then_some(out));
+            }
+        }
+        let _ = (ordinal, task);
+        Ok(None)
+    }
+
+    /// Resolves raw `f32` embeddings for the requested `ids` (or all rows when
+    /// `ids` is `None`) in `segment` from the canonical vector store
+    /// (`HDANN002` mmap when `HDVSEG03` is ID-only, or `HDVSEG02` raw rows).
+    pub(super) fn read_external_embeddings_by_ids(
+        &self,
+        segment: &SearchSegmentDescriptorEntry,
+        dimension: Option<usize>,
+        ids: Option<&BTreeSet<&str>>,
+        task: Option<&crate::RuntimeTaskContext>,
+    ) -> Result<BTreeMap<String, Vec<f32>>> {
+        let layout = self
+            .layout
+            .segments
+            .iter()
+            .find(|entry| entry.segment_id == segment.segment_id)
+            .ok_or_else(|| {
+                HawDBError::Storage(format!(
+                    "search segment {} layout entry is missing",
+                    segment.segment_id
+                ))
+            })?;
+        let range = layout.vectors;
+        let expected = vector_segment::Expected {
+            segment,
+            payload_len: range.length,
+            count: range.entry_count,
+            vector_ordinal_base: layout.vector_ordinal_base,
+            dimension: dimension.or(self.embedding_dimension),
+        };
+        let mut resolved = BTreeMap::new();
+        let mut source = PlainVectorSource {
+            file: &self.vector_payload,
+            offset: range.offset,
+        };
+        vector_segment::visit_selected_by_id_with_external(
+            &mut source,
+            expected,
+            |_, id| Ok(ids.is_none_or(|wanted| wanted.contains(id))),
+            |ordinal| self.read_external_embedding_by_ordinal(ordinal, task),
+            |document| {
+                resolved.insert(document.id.clone(), document.embedding.clone());
+                Ok(())
+            },
+        )?;
+        Ok(resolved)
+    }
+
+    /// Opens the validated vector-segment ID index for `segment` under
+    /// `memory`, allowing one-vector-at-a-time streaming lookup without
+    /// buffering a segment-wide embedding map.
+    pub(in crate::out_of_core) fn open_external_vector_index(
+        &self,
+        segment: &SearchSegmentDescriptorEntry,
+        dimension: Option<usize>,
+        memory: &crate::build_memory::BuildMemory,
+        task: &crate::RuntimeTaskContext,
+    ) -> Result<(vector_segment::SegmentVectorIndex, u64)> {
+        let layout = self
+            .layout
+            .segments
+            .iter()
+            .find(|entry| entry.segment_id == segment.segment_id)
+            .ok_or_else(|| {
+                HawDBError::Storage(format!(
+                    "search segment {} layout entry is missing",
+                    segment.segment_id
+                ))
+            })?;
+        let range = layout.vectors;
+        let expected = vector_segment::Expected {
+            segment,
+            payload_len: range.length,
+            count: range.entry_count,
+            vector_ordinal_base: layout.vector_ordinal_base,
+            dimension: dimension.or(self.embedding_dimension),
+        };
+        let index = vector_segment::SegmentVectorIndex::open(
+            &self.vector_payload,
+            range.offset,
+            expected,
+            memory,
+            task,
+        )?;
+        Ok((index, range.offset))
+    }
+
+    pub(in crate::out_of_core) fn lookup_external_embedding(
+        &self,
+        index: &vector_segment::SegmentVectorIndex,
+        payload_offset: u64,
+        id: &str,
+        memory: &crate::build_memory::BuildMemory,
+        task: &crate::RuntimeTaskContext,
+    ) -> Result<Option<(Vec<f32>, hawdb_executor::QueryMemoryLease)>> {
+        index.lookup_embedding(
+            id,
+            &self.vector_payload,
+            payload_offset,
+            |ordinal| {
+                self.read_external_embedding_by_ordinal(ordinal, Some(task))?
+                    .ok_or_else(|| {
+                        HawDBError::Storage(format!(
+                            "missing external embedding at ordinal {ordinal}"
+                        ))
+                    })
+            },
+            memory,
+        )
     }
 }
 
@@ -2388,6 +2595,30 @@ impl SearchOutOfCoreReader {
             admission: None,
             project: None,
             max_artifact_read_bytes: u64::MAX,
+            allow_under_exclusive_migration: false,
+        })?
+        .into_ordinary()
+    }
+
+    pub(super) fn open_for_exclusive_migration(
+        path: impl AsRef<Path>,
+        config: SearchOutOfCoreConfig,
+        analyzer_lexicon: SearchAnalyzerLexicon,
+        lexical_source_policy: SearchLexicalSourcePolicy,
+    ) -> Result<Self> {
+        admitted_root::open(admitted_root::OpenContext {
+            root: path.as_ref(),
+            publication: None,
+            stationary: None,
+            expected_stationary_manifest: None,
+            config,
+            analyzer_lexicon,
+            lexical_term_policy: SearchLexicalTermPolicy::default(),
+            lexical_source_policy,
+            admission: None,
+            project: None,
+            max_artifact_read_bytes: u64::MAX,
+            allow_under_exclusive_migration: true,
         })?
         .into_ordinary()
     }
@@ -2608,6 +2839,7 @@ impl SearchOutOfCoreReader {
                 content_cache: reader.content_cache.clone(),
                 fd_pool: reader.fd_pool.clone(),
                 root_identity: reader.root_identity,
+                _serving_access: reader._serving_access.clone(),
             };
             *reader = Arc::new(next);
         }
@@ -4608,7 +4840,22 @@ impl SearchOutOfCoreReader {
         decode: impl FnOnce(&[u8], u64) -> Result<String>,
         keys: Option<&crate::MetadataKeys>,
     ) -> Result<Vec<SearchMetadataDocument>> {
-        let range = Self::artifact_layout_range(artifact, segment.segment_id)?.metadata;
+        let layout = Self::artifact_layout_range(artifact, segment.segment_id)?;
+        if artifact.metadata_encoding == metadata_blocks::MetadataEncoding::Blocks1 {
+            return metadata_blocks::read_all_documents(
+                metadata_blocks::SegmentRef {
+                    artifact,
+                    segment,
+                    layout,
+                    max_uncompressed_bytes: self.config.max_uncompressed_segment_bytes.get(),
+                },
+                keys,
+                metrics,
+                None,
+                None,
+            );
+        }
+        let range = layout.metadata;
         let payload = read_out_of_core_payload_range(
             &artifact.metadata_payload,
             range,
@@ -5690,21 +5937,6 @@ fn artifact_generations_from_manifest(
     }
 }
 
-fn capture_ordinary_root_identity(
-    root: &Path,
-    context: &hawdb_storage::file_descriptors::FileOpenContext,
-) -> Result<Option<hawdb_storage::file_io::SourceDirectoryIdentity>> {
-    let directory = match hawdb_storage::file_io::SourceDirectory::capture(root, context) {
-        Ok(directory) => directory,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(error) => return Err(error.into()),
-    };
-    let identity = directory.identity();
-    // Release the directory handle immediately: 0 persistent FDs retained.
-    drop(directory);
-    Ok(Some(identity))
-}
-
 struct ResidentProducerReferences {
     descriptor: ArtifactObject,
     payload: ArtifactObject,
@@ -6034,6 +6266,8 @@ fn publish_out_of_core_projection(
             descriptor_version: None,
             // The resident snapshot writer frames segments as envelopes.
             content_encoding: content_blocks::ContentEncoding::Stream1,
+            metadata_encoding: metadata_blocks::MetadataEncoding::Stream1,
+            vector_storage: VectorStorageMode::Replicated,
         }],
         mutation_runs: Vec::new(),
         document_count: index.documents.len(),
@@ -7891,6 +8125,7 @@ mod tests {
                 publication: None,
                 stationary: None,
                 expected_stationary_manifest: None,
+                allow_under_exclusive_migration: false,
             })
             .unwrap()
         };

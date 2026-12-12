@@ -39,6 +39,14 @@ impl<'a> MetadataVisit<'a> {
             selected: Some(selected),
         }
     }
+
+    pub(super) fn keys(self) -> Option<&'a crate::MetadataKeys> {
+        self.keys
+    }
+
+    pub(super) fn selected_indexes(self) -> Option<&'a [usize]> {
+        self.selected
+    }
 }
 
 impl SearchOutOfCoreReader {
@@ -52,6 +60,20 @@ impl SearchOutOfCoreReader {
         visit: impl FnMut(&SearchMetadataDocument) -> Result<()>,
     ) -> Result<()> {
         let layout = Self::artifact_layout_range(artifact, segment.segment_id)?;
+        if artifact.metadata_encoding == super::metadata_blocks::MetadataEncoding::Blocks1 {
+            return super::metadata_blocks::visit_segment(
+                super::metadata_blocks::SegmentRef {
+                    artifact,
+                    segment,
+                    layout,
+                    max_uncompressed_bytes: self.config.max_uncompressed_segment_bytes.get(),
+                },
+                metrics,
+                context,
+                plan,
+                visit,
+            );
+        }
         let range = layout.metadata;
         let input = crate::build_memory::read::QueryFileRange {
             file: &artifact.metadata_payload,
