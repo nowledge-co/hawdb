@@ -476,6 +476,29 @@ impl EmbeddedStoreOpenOptions {
     /// Requires a writable `IncrementalMaintenance` search projection. Leaving
     /// this unset (the default) preserves existing `Compatible` behavior
     /// without rewriting the search projection at startup.
+    ///
+    /// # Startup preflight and failure recovery
+    /// - Deterministic refusals (invalid open mode, unsupported/newer selector,
+    ///   format downgrade, missing `authorize_one_way_upgrade`, incompatible or
+    ///   corrupt `externally_owned_search_kinds` marker, busy database/reader/
+    ///   publisher locks) fail during read-only preflight before either
+    ///   `system_schema_registries` or the search format commits.
+    /// - Because migration runs before readiness, it streams and spills to keep
+    ///   peak memory low (reported via
+    ///   [`crate::SearchStorageMigrationReport::peak_working_memory_bytes`])
+    ///   without refusing the upgrade when `working_memory_bytes` or the host
+    ///   `RuntimeGovernor` memory budget is smaller than the working set.
+    /// - When both pending `system_schema_registries` and a search format
+    ///   upgrade are requested, schema migrations commit first (atomically
+    ///   rolling back on schema error before any one-way search upgrade runs),
+    ///   followed by the search rewrite and atomic selector swap. If the search
+    ///   rewrite fails or is interrupted after schema commit (e.g., I/O error
+    ///   or crash before selector swap), startup fails closed with the upgraded
+    ///   graph schema durably committed and the original search generation
+    ///   intact and readable. That partially advanced state remains compatible
+    ///   with reopening either without migration or with the same startup
+    ///   options (already-applied schema migrations are idempotent no-ops and
+    ///   the search format upgrade retries cleanly).
     pub fn with_search_storage_format_migration(
         mut self,
         options: crate::SearchStorageMigrationOptions,
@@ -2784,8 +2807,17 @@ impl EmbeddedStore {
         };
 
         // Acquire the sibling search projection descriptor domain and preflight
-        // all deterministic search / ownership / governor checks BEFORE
-        // committing any durable schema migration or one-way format rewrite.
+        // all deterministic search / ownership checks BEFORE committing any
+        // durable schema migration or one-way format rewrite.
+        //
+        // Commit order below: pending `system_schema_registries` commit first
+        // (atomic rollback on SQL/schema failure, leaving the search format
+        // untouched), followed by `preflighted.execute()` (atomic selector swap).
+        // If `preflighted.execute()` fails after schema commit due to I/O or
+        // interruption before swap, the upgraded graph schema remains durable
+        // and compatible with the untouched original search generation, and
+        // retrying startup idempotently skips applied schemas and completes the
+        // search upgrade.
         let create_search = matches!(
             &options.search_projection_open_mode,
             SearchProjectionOpenMode::FullResidencyMaintenance

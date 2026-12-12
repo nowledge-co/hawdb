@@ -154,7 +154,6 @@ pub(super) struct PreflightedIncrementalSearchMigration {
     path: PathBuf,
     options: IncrementalSearchMaintenanceOptions,
     migration: crate::search::StartupSearchStorageMigration,
-    permit: Option<Arc<RuntimePermit>>,
 }
 
 impl PreflightedIncrementalSearchMigration {
@@ -164,7 +163,7 @@ impl PreflightedIncrementalSearchMigration {
         OutOfCoreSearchProjection,
         crate::SearchStorageMigrationReport,
     )> {
-        let (reader, report) = self.migration.execute(self.permit)?;
+        let (reader, report) = self.migration.execute()?;
         Ok((
             OutOfCoreSearchProjection {
                 reader: Arc::new(reader),
@@ -177,9 +176,14 @@ impl PreflightedIncrementalSearchMigration {
 
 impl OutOfCoreSearchProjection {
     /// Preflights an opt-in pre-ready startup storage format migration without
-    /// mutating disk, acquiring exclusive reader/publication ownership and (when
-    /// a rewrite is required) a real host `RuntimeGovernor` permit before any
+    /// mutating disk, tying exclusive cross-process reader and publication
+    /// ownership to the opening database's writable directory lease before any
     /// schema or format mutation commits.
+    ///
+    /// Startup migration runs before readiness and does not impose a host
+    /// governor memory reservation or `working_memory_bytes` ceiling; streaming,
+    /// batching, and lexical spilling keep peak working memory low while
+    /// allowing larger allocations when needed to complete the upgrade.
     pub(super) fn preflight_incremental_with_storage_migration(
         path: &Path,
         options: IncrementalSearchMaintenanceOptions,
@@ -187,6 +191,9 @@ impl OutOfCoreSearchProjection {
         graph: &EmbeddedGraph,
     ) -> Result<PreflightedIncrementalSearchMigration> {
         options.validate()?;
+        let graph_lease = graph.database().exclusive_directory_lease()?;
+        let ownership =
+            crate::search::StartupMigrationOwnership::from_database_lease(&graph_lease)?;
         let preflighted = SearchOutOfCoreReader::preflight_startup_storage_migration_internal(
             path,
             options.reader_config.clone(),
@@ -196,24 +203,12 @@ impl OutOfCoreSearchProjection {
             )?
             .with_max_document_tokens(options.build_options.lexical_max_document_tokens),
             migration,
+            ownership,
         )?;
-        let permit = if preflighted.needs_rewrite() {
-            Some(Arc::new(
-                graph.try_admit_runtime(
-                    RuntimeWorkRequest::background_maintenance(options.working_memory_bytes.get())
-                        .with_io_slots(1)
-                        .with_blocking(true)
-                        .with_label("startup_search_storage_migration"),
-                )?,
-            ))
-        } else {
-            None
-        };
         Ok(PreflightedIncrementalSearchMigration {
             path: path.to_path_buf(),
             options,
             migration: preflighted,
-            permit,
         })
     }
 

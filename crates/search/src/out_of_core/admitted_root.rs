@@ -416,7 +416,7 @@ pub(super) fn open(context: OpenContext<'_, '_>) -> Result<OpenedRoot> {
     };
     let serving_access = if admission.is_none() && !allow_under_exclusive_migration {
         root_identity
-            .map(super::root_registry::ServingReaderGuard::acquire)
+            .map(|identity| super::root_registry::ServingReaderGuard::acquire(&root, identity))
             .transpose()?
             .map(Arc::new)
     } else {

@@ -357,8 +357,6 @@ mod hydration;
 mod metadata_blocks;
 mod metadata_query;
 mod migration;
-#[doc(hidden)]
-pub use migration::StartupSearchStorageMigration;
 use migration::VectorStorageMode;
 #[cfg(feature = "test-support")]
 pub use migration::{
@@ -367,6 +365,8 @@ pub use migration::{
 pub use migration::{
     SearchOutOfCoreStorageFormat, SearchStorageMigrationOptions, SearchStorageMigrationReport,
 };
+#[doc(hidden)]
+pub use migration::{StartupMigrationOwnership, StartupSearchStorageMigration};
 mod postings;
 mod projection_scan;
 mod verified_body;

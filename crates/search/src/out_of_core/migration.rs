@@ -114,7 +114,7 @@ impl VectorStorageMode {
     }
 }
 
-/// Configuration for [`SearchOutOfCoreReader::migrate_storage_format`].
+/// Configuration for pre-ready startup search storage format migration.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SearchStorageMigrationOptions {
     /// Desired on-disk format profile for the rewritten generation.
@@ -151,6 +151,10 @@ pub struct SearchStorageMigrationReport {
     pub previous_disk_bytes: u64,
     pub new_disk_bytes: u64,
     pub document_count: usize,
+    /// Peak working memory (bytes) tracked across the streaming rewrite ledger
+    /// and vector index builder (`0` when the startup migration was an
+    /// idempotent no-op).
+    pub peak_working_memory_bytes: u64,
     pub migrated: bool,
 }
 
@@ -236,9 +240,41 @@ fn manifest_artifact_bytes(manifest: &SearchOutOfCoreManifestBody) -> u64 {
     segments.saturating_add(mutations)
 }
 
+/// Proof of writable exclusive database startup ownership required before
+/// preflighting a pre-ready search storage format migration.
+///
+/// Ties the internal `hawdb-search` migration entry point to an active writable
+/// [`hawdb_storage::ownership::DatabaseDirectoryLease`] held by the opening
+/// database alongside process-local and cross-process search reader/publisher
+/// locks.
+#[doc(hidden)]
+pub struct StartupMigrationOwnership<'a> {
+    _graph_lease: &'a hawdb_storage::ownership::DatabaseDirectoryLease,
+}
+
+impl<'a> StartupMigrationOwnership<'a> {
+    /// Constructs a startup migration ownership proof from a live, writable
+    /// [`hawdb_storage::ownership::DatabaseDirectoryLease`]. Read-only leases
+    /// are rejected.
+    #[doc(hidden)]
+    pub fn from_database_lease(
+        graph_lease: &'a hawdb_storage::ownership::DatabaseDirectoryLease,
+    ) -> Result<Self> {
+        if !graph_lease.is_writable() {
+            return Err(HawDBError::Semantic(
+                "startup search storage migration requires a writable exclusive database directory lease"
+                    .to_string(),
+            ));
+        }
+        Ok(Self {
+            _graph_lease: graph_lease,
+        })
+    }
+}
+
 /// Opaque preflighted pre-ready startup search storage migration holding
-/// exclusive reader and publication ownership until [`Self::execute`] commits
-/// and verifies or `Drop` releases ownership cleanly.
+/// exclusive cross-process reader and publication ownership until
+/// [`Self::execute`] commits and verifies or `Drop` releases ownership cleanly.
 ///
 /// Internal to the `hawdb` embedded startup facade; not a public live-service
 /// migration handle.
@@ -250,8 +286,10 @@ pub struct StartupSearchStorageMigration {
     lexical_source_policy: crate::SearchLexicalSourcePolicy,
     options: SearchStorageMigrationOptions,
     reader: SearchOutOfCoreReader,
-    lease: SearchProjectionPublishLease,
+    // Drop order: release ExclusiveMigrationGuard before SearchProjectionPublishLease
+    // so no other migration can race exclusive-to-shared lock handoff.
     exclusive_guard: super::root_registry::ExclusiveMigrationGuard,
+    lease: SearchProjectionPublishLease,
     needs_rewrite: bool,
     previous_min_reader_version: u16,
     previous_generation: u64,
@@ -260,27 +298,23 @@ pub struct StartupSearchStorageMigration {
 
 impl StartupSearchStorageMigration {
     /// Whether executing this preflighted startup migration will rewrite the
-    /// search projection (requiring a host `RuntimeGovernor` permit) or finish
-    /// as an idempotent no-op.
+    /// search projection or finish as an idempotent no-op.
     #[doc(hidden)]
     pub fn needs_rewrite(&self) -> bool {
         self.needs_rewrite
     }
 
     /// Executes the preflighted startup migration under the already-held
-    /// exclusive reader and publication ownership, verifies the reopened
-    /// projection before releasing exclusive ownership, and atomically
-    /// transitions into the returned serving [`SearchOutOfCoreReader`].
+    /// exclusive cross-process reader and publication ownership, verifies the
+    /// reopened projection before releasing exclusive ownership, and transitions
+    /// into the returned serving [`SearchOutOfCoreReader`].
     ///
-    /// When [`Self::needs_rewrite`] is `true`, `host_permit` MUST be `Some` —
-    /// admitted from the host `RuntimeGovernor` — so every working buffer,
-    /// streaming scan, and post-publish cleanup is accounted against host
-    /// capacity.
+    /// Startup migration runs before readiness: it optimizes memory through
+    /// streaming, batching, and lexical spilling without imposing a hard
+    /// working-memory or host-governor memory cap that would reject the upgrade,
+    /// and reports representative [`SearchStorageMigrationReport::peak_working_memory_bytes`].
     #[doc(hidden)]
-    pub fn execute(
-        mut self,
-        host_permit: Option<std::sync::Arc<hawdb_qos::RuntimePermit>>,
-    ) -> Result<(SearchOutOfCoreReader, SearchStorageMigrationReport)> {
+    pub fn execute(mut self) -> Result<(SearchOutOfCoreReader, SearchStorageMigrationReport)> {
         if !self.needs_rewrite {
             let report = SearchStorageMigrationReport {
                 previous_min_reader_version: self.previous_min_reader_version,
@@ -290,27 +324,21 @@ impl StartupSearchStorageMigration {
                 previous_disk_bytes: self.previous_disk_bytes,
                 new_disk_bytes: self.previous_disk_bytes,
                 document_count: self.reader.manifest.document_count,
+                peak_working_memory_bytes: 0,
                 migrated: false,
             };
             self.reader._serving_access = Some(std::sync::Arc::new(
-                self.exclusive_guard.transition_to_serving_reader(),
+                self.exclusive_guard.transition_to_serving_reader()?,
             ));
             drop(self.lease);
             return Ok((self.reader, report));
         }
 
-        let permit = host_permit.ok_or_else(|| {
-            HawDBError::Execution(
-                "startup search storage migration rewrite requires an admitted RuntimePermit"
-                    .to_string(),
-            )
-        })?;
-        let task_context = permit.bind_task_context(RuntimeTaskContext::default());
+        let task_context = RuntimeTaskContext::default();
         let report = self.reader.rewrite_storage_format_under_lease(
             &self.options,
             &mut self.lease,
             task_context,
-            Some(std::sync::Arc::clone(&permit)),
         )?;
         let expected_docs = self.reader.manifest.document_count;
         drop(self.reader);
@@ -336,10 +364,9 @@ impl StartupSearchStorageMigration {
             )));
         }
         verified._serving_access = Some(std::sync::Arc::new(
-            self.exclusive_guard.transition_to_serving_reader(),
+            self.exclusive_guard.transition_to_serving_reader()?,
         ));
         drop(self.lease);
-        drop(permit);
         #[cfg(test)]
         if let Some(hook) = AFTER_PUBLISH_HOOK.with(|slot| slot.borrow_mut().take()) {
             hook()?;
@@ -352,13 +379,15 @@ impl SearchOutOfCoreReader {
     /// Preflights an opt-in, explicitly authorized pre-ready startup storage
     /// format migration without mutating disk.
     ///
-    /// Acquires and retains both process-local reader exclusion
-    /// (`ExclusiveMigrationGuard`, failing with `ProjectionBusy` if any
-    /// serving reader is already open and blocking new serving opens) and
-    /// cross-process publication exclusion (`SearchProjectionPublishLease`),
-    /// then validates selector version compatibility, downgrade refusal, and
-    /// one-way upgrade authorization before returning an opaque
-    /// [`StartupSearchStorageMigration`] handle.
+    /// Requires a live writable [`StartupMigrationOwnership`] proof tied to the
+    /// opening database's exclusive directory lease, then acquires and retains
+    /// both cross-process publication exclusion (`SearchProjectionPublishLease`)
+    /// and process-local + cross-process exclusive reader exclusion
+    /// (`ExclusiveMigrationGuard`, failing with `ProjectionBusy` if any serving
+    /// reader is open in this or any other process and blocking new serving
+    /// opens across processes). Validates selector version compatibility,
+    /// downgrade refusal, and one-way upgrade authorization before returning an
+    /// opaque [`StartupSearchStorageMigration`] handle.
     #[doc(hidden)]
     pub fn preflight_startup_storage_migration_internal(
         path: impl AsRef<Path>,
@@ -366,15 +395,19 @@ impl SearchOutOfCoreReader {
         analyzer_lexicon: crate::SearchAnalyzerLexicon,
         lexical_source_policy: crate::SearchLexicalSourcePolicy,
         options: &SearchStorageMigrationOptions,
+        _ownership: StartupMigrationOwnership<'_>,
     ) -> Result<StartupSearchStorageMigration> {
         let root = path.as_ref().to_path_buf();
-        let directory = hawdb_storage::file_io::SourceDirectory::capture_for_path(&root)?;
-        let exclusive_guard =
-            super::root_registry::ExclusiveMigrationGuard::acquire(directory.identity())?;
         let preflight_task = RuntimeTaskContext::default();
         let memory = crate::build_memory::BuildMemory::new(&preflight_task)?;
+        // Acquire SearchProjectionPublishLease BEFORE ExclusiveMigrationGuard
+        // so that releasing the exclusive access lock and re-acquiring the
+        // shared reader lock during `transition_to_serving_reader` stays
+        // serialized against any competing migration across processes.
         let lease =
             SearchProjectionPublishLease::acquire_with_context(&root, &memory, &preflight_task)?;
+        let directory = hawdb_storage::file_io::SourceDirectory::capture_for_path(&root)?;
+        let exclusive_guard = super::root_registry::ExclusiveMigrationGuard::acquire(directory)?;
         let reader = Self::open_for_exclusive_migration(
             &root,
             config.clone(),
@@ -420,8 +453,8 @@ impl SearchOutOfCoreReader {
             lexical_source_policy,
             options: options.clone(),
             reader,
-            lease,
             exclusive_guard,
+            lease,
             needs_rewrite: !already_migrated,
             previous_min_reader_version,
             previous_generation,
@@ -434,7 +467,6 @@ impl SearchOutOfCoreReader {
         options: &SearchStorageMigrationOptions,
         lease: &mut SearchProjectionPublishLease,
         task_context: RuntimeTaskContext,
-        host_admission: Option<std::sync::Arc<hawdb_qos::RuntimePermit>>,
     ) -> Result<SearchStorageMigrationReport> {
         crate::build_control::checkpoint(&task_context)?;
         let previous_min_reader_version = self.manifest.min_reader_version;
@@ -466,13 +498,13 @@ impl SearchOutOfCoreReader {
             build_options.vector_index_descriptor = Some(crate::vector_index::decode(binding)?);
         }
 
-        let mut writer = SearchOutOfCoreGenerationWriter::create_with_host_admission(
+        let mut writer = SearchOutOfCoreGenerationWriter::create_with_context(
             &self.root,
             build_options,
             task_context,
-            host_admission,
         )?
         .with_storage_format(target);
+        let memory_ledger = writer.memory_ledger();
         // Fence both preparation and final selector publication to this
         // reader's pinned generation under the caller-held exclusive lease.
         writer.expect_active_generation(previous_generation);
@@ -491,8 +523,8 @@ impl SearchOutOfCoreReader {
         writer.check_expected_active_generation()?;
 
         // Stream all visible documents in deterministic ID order through the
-        // writer's admitted BuildMemory budget without materializing a corpus-
-        // wide ID inventory or uncharged hydration batch.
+        // writer's streaming BuildMemory pipeline without materializing a
+        // corpus-wide ID inventory or imposing a migration memory cap.
         crate::out_of_core::generation_writer::stream_all_visible_documents(self, &mut writer)?;
         if writer.document_count() != self.manifest.document_count {
             return Err(HawDBError::Storage(format!(
@@ -532,6 +564,13 @@ impl SearchOutOfCoreReader {
             )));
         }
         let new_disk_bytes = manifest_artifact_bytes(&published_manifest);
+        let peak_working_memory_bytes = u64::try_from(
+            memory_ledger
+                .snapshot()
+                .peak_bytes
+                .max(report.rabitq_peak_build_working_bytes),
+        )
+        .unwrap_or(u64::MAX);
         Ok(SearchStorageMigrationReport {
             previous_min_reader_version,
             new_min_reader_version: published_manifest.min_reader_version,
@@ -540,6 +579,7 @@ impl SearchOutOfCoreReader {
             previous_disk_bytes,
             new_disk_bytes,
             document_count: published_manifest.document_count,
+            peak_working_memory_bytes,
             migrated: true,
         })
     }

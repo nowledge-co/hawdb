@@ -144,7 +144,9 @@ fn non_lock_entries(dir: &Path) -> Vec<String> {
     let mut entries: Vec<String> = std::fs::read_dir(dir)
         .unwrap()
         .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
-        .filter(|name| name != ".search_projection.publish.lock")
+        .filter(|name| {
+            name != ".search_projection.publish.lock" && name != ".search_projection.access.lock"
+        })
         .collect();
     entries.sort();
     entries
@@ -449,53 +451,57 @@ fn startup_migration_refuses_newer_unsupported_selector_before_mutation() {
 }
 
 #[test]
-fn startup_migration_low_memory_failure_fails_closed_and_retries_cleanly() {
-    let fixture = StartupFixture::new("startup_search_mig_low_memory_retry");
-    let docs = sample_docs(16);
+fn startup_migration_succeeds_under_tiny_host_governor_and_working_memory_budget_and_reports_peak_memory(
+) {
+    let fixture = StartupFixture::new("startup_search_mig_uncapped_tiny_budget");
+    let docs = sample_docs(24);
     seed_graph_with_uncheckpointed_writes(&fixture.graph);
     seed_compatible_projection(&fixture.search, &docs);
 
-    let selector_path = fixture.search.join(SELECTOR_FILE);
-    let before_selector = std::fs::read(&selector_path).unwrap();
-    let before_entries = non_lock_entries(&fixture.search);
+    // Configure a shared host governor whose total memory budget (4 MiB) is
+    // far smaller than the default 256 MiB maintenance setting, occupy its sole
+    // background slot with another database's task, AND configure a tiny
+    // `working_memory_bytes` (64 KiB) that is smaller than the rewrite's
+    // working set. Pre-ready startup migration must still succeed without
+    // imposing a migration memory cap, while reporting representative peak
+    // working memory so streaming/spilling optimization remains observable.
+    let shared_governor = constrained_governor(4 * 1024 * 1024, 1);
+    let _other_db_permit = shared_governor
+        .try_admit(
+            RuntimeWorkRequest::background_maintenance(1024 * 1024)
+                .with_io_slots(1)
+                .with_label("other_database_maintenance"),
+        )
+        .unwrap();
 
-    let tight_maintenance = IncrementalSearchMaintenanceOptions {
+    let tiny_maintenance = IncrementalSearchMaintenanceOptions {
         working_memory_bytes: NonZeroU64::new(64 * 1024).unwrap(),
         ..IncrementalSearchMaintenanceOptions::default()
     };
-    let tight_options = incremental_options(&fixture, tight_maintenance, None)
+    let options = incremental_options(&fixture, tiny_maintenance, None)
         .with_search_storage_format_migration(SearchStorageMigrationOptions::new(
             SearchOutOfCoreStorageFormat::CompactDeduplicated,
             true,
         ));
-    let err = EmbeddedStoreHandle::open_with_options(tight_options).unwrap_err();
-    assert!(
-        matches!(
-            err,
-            HawDBError::ResourceBudgetExceeded(_) | HawDBError::Execution(_)
-        ),
-        "tight memory budget must fail startup cleanly, got: {err:?}"
-    );
-    assert_eq!(std::fs::read(&selector_path).unwrap(), before_selector);
-    assert_eq!(non_lock_entries(&fixture.search), before_entries);
-
-    // Retrying with normal working memory succeeds and serves all documents.
-    let retry_options = incremental_options(
-        &fixture,
-        IncrementalSearchMaintenanceOptions::default(),
-        None,
+    let (handle, _) = EmbeddedStoreHandle::open_with_options_and_runtime_governor(
+        options,
+        shared_governor.clone(),
     )
-    .with_search_storage_format_migration(SearchStorageMigrationOptions::new(
-        SearchOutOfCoreStorageFormat::CompactDeduplicated,
-        true,
-    ));
-    let (handle, _) = EmbeddedStoreHandle::open_with_options(retry_options).unwrap();
+    .expect("startup migration must not be rejected for a small host governor or working_memory_bytes budget");
+
     let report = handle
         .startup_search_storage_migration_report()
         .unwrap()
         .unwrap();
     assert!(report.migrated);
     assert_eq!(report.new_min_reader_version, 6);
+    assert_eq!(report.document_count, docs.len());
+    assert!(
+        report.peak_working_memory_bytes > 64 * 1024,
+        "peak_working_memory_bytes ({}) must reflect the actual working set exceeding the 64 KiB configured maintenance hint",
+        report.peak_working_memory_bytes
+    );
+
     let ids: Vec<String> = docs.iter().map(|doc| doc.id.clone()).collect();
     let hydrated = handle
         .read_store()
@@ -546,6 +552,7 @@ fn startup_migration_interruption_before_swap_fails_closed_and_retries() {
     assert!(report.migrated);
     assert_eq!(report.new_min_reader_version, 6);
     assert_eq!(report.document_count, docs.len());
+    assert!(report.peak_working_memory_bytes > 0);
     let ids: Vec<String> = docs.iter().map(|doc| doc.id.clone()).collect();
     let hydrated = handle
         .read_store()
@@ -583,9 +590,288 @@ fn constrained_governor(memory_budget_bytes: u64, background_slots: usize) -> Ru
     )
 }
 
+#[cfg(feature = "test-support")]
 #[test]
-fn startup_migration_admits_through_shared_host_governor_and_releases_on_failure_and_success() {
-    let fixture = StartupFixture::new("startup_search_mig_governor_admission");
+fn startup_schema_commit_then_post_preflight_search_failure_recovers_on_retry() {
+    let fixture = StartupFixture::new("startup_search_mig_schema_then_search_fail");
+    let docs = sample_docs(14);
+    seed_graph_with_uncheckpointed_writes(&fixture.graph);
+    seed_compatible_projection(&fixture.search, &docs);
+
+    let selector_path = fixture.search.join(SELECTOR_FILE);
+    let before_selector = std::fs::read(&selector_path).unwrap();
+    let before_entries = non_lock_entries(&fixture.search);
+
+    let schema_registry = || {
+        SchemaMigrationRegistry::new(
+            "nowledge.post_preflight_recovery",
+            [SchemaMigration::new(
+                1,
+                "create_post_preflight_guard",
+                ["CREATE TABLE post_preflight_guard (id TEXT PRIMARY KEY)"],
+            )],
+        )
+    };
+    let table_exists = |graph: &Path| -> bool {
+        let mut cfg = DatabaseConfig::default();
+        cfg.runtime_capabilities.background_maintenance = false;
+        let mut db = crate::Database::open_with_config(graph, cfg).unwrap();
+        db.query_sql("SELECT COUNT(*) FROM post_preflight_guard")
+            .is_ok()
+    };
+
+    // 1. Both pending schema migration and authorized v3 -> v6 search upgrade
+    //    pass read-only preflight; schema commits, then search rewrite fails
+    //    before selector swap. Startup must fail closed without returning a
+    //    handle, leaving the upgraded schema durable and the v3 search
+    //    generation untouched with no stray staging directories.
+    let mig_options = incremental_options(
+        &fixture,
+        IncrementalSearchMaintenanceOptions::default(),
+        None,
+    )
+    .with_schema_migration_registry(schema_registry())
+    .with_search_storage_format_migration(SearchStorageMigrationOptions::new(
+        SearchOutOfCoreStorageFormat::CompactDeduplicated,
+        true,
+    ));
+    crate::search::inject_migration_fail_before_publish_for_tests(true);
+    let err = EmbeddedStoreHandle::open_with_options(mig_options.clone()).unwrap_err();
+    assert!(
+        err.to_string().contains("injected migration"),
+        "expected injected post-preflight failure, got: {err:?}"
+    );
+    assert!(
+        table_exists(&fixture.graph),
+        "durable graph schema commit from phase 2 remains committed after post-preflight search failure"
+    );
+    assert_eq!(
+        std::fs::read(&selector_path).unwrap(),
+        before_selector,
+        "failed search rewrite must leave the original v3 selector untouched"
+    );
+    assert_eq!(non_lock_entries(&fixture.search), before_entries);
+
+    // 2. The partially advanced durable state (schema v1 + search v3) remains
+    //    fully compatible: reopening WITHOUT search format migration succeeds
+    //    and serves both the new graph schema and the original v3 search index.
+    {
+        let plain_options = incremental_options(
+            &fixture,
+            IncrementalSearchMaintenanceOptions::default(),
+            None,
+        )
+        .with_schema_migration_registry(schema_registry());
+        let (handle, open_report) = EmbeddedStoreHandle::open_with_options(plain_options).unwrap();
+        assert_eq!(open_report.system_schema_upgrades.len(), 1);
+        assert!(
+            open_report.system_schema_upgrades[0]
+                .applied_versions
+                .is_empty(),
+            "already-committed schema must be an idempotent no-op on reopen"
+        );
+        assert!(handle
+            .startup_search_storage_migration_report()
+            .unwrap()
+            .is_none());
+        let ids: Vec<String> = docs.iter().map(|doc| doc.id.clone()).collect();
+        let hydrated = handle
+            .read_store()
+            .unwrap()
+            .out_of_core_search_projection()
+            .unwrap()
+            .hydrate_documents(&ids)
+            .unwrap();
+        assert_eq!(hydrated.documents, docs);
+    }
+
+    // 3. Retrying startup WITH the same options skips already-applied schema
+    //    migrations idempotently and completes the v3 -> v6 search upgrade.
+    let (handle, open_report) = EmbeddedStoreHandle::open_with_options(mig_options).unwrap();
+    assert_eq!(open_report.system_schema_upgrades.len(), 1);
+    assert!(
+        open_report.system_schema_upgrades[0]
+            .applied_versions
+            .is_empty(),
+        "already-committed schema must remain an idempotent no-op on migration retry"
+    );
+    let report = handle
+        .startup_search_storage_migration_report()
+        .unwrap()
+        .unwrap();
+    assert!(report.migrated);
+    assert_eq!(report.previous_min_reader_version, 3);
+    assert_eq!(report.new_min_reader_version, 6);
+    assert!(report.peak_working_memory_bytes > 0);
+    let ids: Vec<String> = docs.iter().map(|doc| doc.id.clone()).collect();
+    let hydrated = handle
+        .read_store()
+        .unwrap()
+        .out_of_core_search_projection()
+        .unwrap()
+        .hydrate_documents(&ids)
+        .unwrap();
+    assert_eq!(hydrated.documents, docs);
+    drop(handle);
+    assert!(table_exists(&fixture.graph));
+}
+
+const CHILD_MODE_ENV: &str = "HAWDB_TEST_STARTUP_MIG_CHILD_MODE";
+const CHILD_GRAPH_ENV: &str = "HAWDB_TEST_STARTUP_MIG_CHILD_GRAPH";
+const CHILD_SEARCH_ENV: &str = "HAWDB_TEST_STARTUP_MIG_CHILD_SEARCH";
+
+fn run_cross_process_child(mode: &str, graph_path: &Path, search_path: &Path) {
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .arg("--exact")
+        .arg("embedded_store::tests::startup_search_migration_tests::startup_migration_cross_process_child_helper")
+        .arg("--nocapture")
+        .env(CHILD_MODE_ENV, mode)
+        .env(CHILD_GRAPH_ENV, graph_path)
+        .env(CHILD_SEARCH_ENV, search_path)
+        .output()
+        .expect("spawn cross-process migration test child");
+    assert!(
+        output.status.success(),
+        "cross-process child mode={mode} failed (status={}):\nstdout:\n{}\nstderr:\n{}",
+        output.status,
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr),
+    );
+}
+
+#[test]
+fn startup_migration_cross_process_child_helper() {
+    let Some(mode) = std::env::var_os(CHILD_MODE_ENV) else {
+        return;
+    };
+    let mode = mode.to_string_lossy();
+    let graph_path = PathBuf::from(std::env::var_os(CHILD_GRAPH_ENV).unwrap());
+    let search_path = PathBuf::from(std::env::var_os(CHILD_SEARCH_ENV).unwrap());
+    let mig_options =
+        SearchStorageMigrationOptions::new(SearchOutOfCoreStorageFormat::CompactDeduplicated, true);
+
+    match mode.as_ref() {
+        "assert_live_db_blocks_low_level_and_startup" => {
+            // 1. Acquiring the live database's active branch directory lease
+            //    from a second process fails with AlreadyOpen.
+            let branch_dir = std::fs::read_dir(graph_path.join("branches"))
+                .expect("project branches directory must exist")
+                .filter_map(|entry| entry.ok().map(|e| e.path()))
+                .find(|path| {
+                    path.join(hawdb_storage::ownership::DATABASE_DIRECTORY_LOCK_FILE)
+                        .exists()
+                })
+                .expect("active branch directory with owner.hawdb.lock must exist");
+            let lease_err =
+                hawdb_storage::ownership::DatabaseDirectoryLease::acquire(&branch_dir).unwrap_err();
+            assert!(
+                matches!(
+                    lease_err,
+                    hawdb_storage::ownership::DatabaseDirectoryLeaseError::AlreadyOpen
+                ),
+                "second process must not acquire live database branch lease, got: {lease_err:?}"
+            );
+
+            // 2. Even if a second process acquires an unrelated dummy database
+            //    lease and invokes the low-level search migration entry point
+            //    directly against the live search directory, cross-process OS
+            //    locking on `.search_projection.access.lock` refuses it with
+            //    `ProjectionBusy`.
+            let dummy = StartupFixture::new("startup_mig_child_dummy_lease");
+            let dummy_lease =
+                hawdb_storage::ownership::DatabaseDirectoryLease::acquire(&dummy.graph).unwrap();
+            let ownership =
+                crate::search::StartupMigrationOwnership::from_database_lease(&dummy_lease)
+                    .unwrap();
+            let low_level_err =
+                SearchOutOfCoreReader::preflight_startup_storage_migration_internal(
+                    &search_path,
+                    crate::search::SearchOutOfCoreConfig::default(),
+                    crate::search::SearchAnalyzerLexicon::default(),
+                    crate::search::SearchLexicalSourcePolicy::default(),
+                    &mig_options,
+                    ownership,
+                )
+                .err()
+                .expect("second-process low-level migration against live database must fail");
+            assert!(
+                matches!(low_level_err, HawDBError::ProjectionBusy),
+                "expected ProjectionBusy for second-process low-level migration, got: {low_level_err:?}"
+            );
+
+            // 3. Full EmbeddedStoreHandle startup migration from a second
+            //    process also fails closed.
+            let store_options = EmbeddedStoreOpenOptions::with_search_projection(
+                &graph_path,
+                &search_path,
+                GraphMode::WritableCutover,
+            )
+            .with_incremental_search_maintenance(IncrementalSearchMaintenanceOptions::default())
+            .with_search_storage_format_migration(mig_options);
+            let store_err = EmbeddedStoreHandle::open_with_options(store_options)
+                .expect_err("second-process startup migration against live database must fail");
+            assert!(!store_err.to_string().is_empty());
+        }
+        "assert_paused_migration_blocks_cross_process_reader_and_publisher" => {
+            let reader_err = SearchOutOfCoreReader::open(&search_path).unwrap_err();
+            assert!(
+                matches!(reader_err, HawDBError::ProjectionBusy),
+                "second-process serving reader during active startup migration must fail with ProjectionBusy, got: {reader_err:?}"
+            );
+            let mut writer = SearchOutOfCoreGenerationWriter::create(
+                &search_path,
+                SearchOutOfCoreGenerationBuildOptions {
+                    vector_backend: None,
+                    source_graph_commit_epoch: Some(9),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            writer
+                .push(SearchDocument {
+                    id: "memory:cross-proc".to_string(),
+                    title: "Cross Proc Blocked".to_string(),
+                    content: "must not publish during startup migration".to_string(),
+                    embedding: Some(vec![0.5; 16]),
+                    metadata: BTreeMap::from([("kind".to_string(), "memory".to_string())]),
+                })
+                .unwrap();
+            let publish_err = writer.finish().unwrap_err();
+            assert!(
+                matches!(publish_err, HawDBError::ProjectionBusy),
+                "second-process publisher during active startup migration must fail with ProjectionBusy, got: {publish_err:?}"
+            );
+        }
+        "run_startup_migration" => {
+            let mut cfg = DatabaseConfig::default();
+            cfg.runtime_capabilities.background_maintenance = false;
+            let store_options = EmbeddedStoreOpenOptions::with_search_projection(
+                &graph_path,
+                &search_path,
+                GraphMode::WritableCutover,
+            )
+            .with_incremental_search_maintenance(IncrementalSearchMaintenanceOptions::default())
+            .with_database_config(cfg)
+            .with_search_storage_format_migration(mig_options);
+            let (handle, _) = EmbeddedStoreHandle::open_with_options(store_options)
+                .expect("second-process startup migration must succeed after owner closes");
+            let report = handle
+                .startup_search_storage_migration_report()
+                .unwrap()
+                .unwrap();
+            assert!(report.migrated);
+            assert_eq!(report.new_min_reader_version, 6);
+            assert!(report.peak_working_memory_bytes > 0);
+        }
+        other => panic!("unexpected child test mode: {other}"),
+    }
+}
+
+#[test]
+fn startup_migration_and_low_level_entry_reject_cross_process_live_database() {
+    use std::time::Duration;
+
+    let fixture = StartupFixture::new("startup_search_mig_cross_process");
     let docs = sample_docs(12);
     seed_graph_with_uncheckpointed_writes(&fixture.graph);
     seed_compatible_projection(&fixture.search, &docs);
@@ -594,108 +880,55 @@ fn startup_migration_admits_through_shared_host_governor_and_releases_on_failure
     let before_selector = std::fs::read(&selector_path).unwrap();
     let before_entries = non_lock_entries(&fixture.search);
 
-    // 1. Constrained 32 MiB shared host governor refuses the default 256 MiB
-    //    startup migration BEFORE mutating disk, and leaks zero accounting.
-    let shared_governor = constrained_governor(32 * 1024 * 1024, 1);
-    let oversized_options = incremental_options(
-        &fixture,
-        IncrementalSearchMaintenanceOptions::default(),
-        None,
-    )
-    .with_search_storage_format_migration(SearchStorageMigrationOptions::new(
-        SearchOutOfCoreStorageFormat::CompactDeduplicated,
-        true,
-    ));
-    let err = EmbeddedStoreHandle::open_with_options_and_runtime_governor(
-        oversized_options,
-        shared_governor.clone(),
-    )
-    .unwrap_err();
-    assert!(
-        matches!(err, HawDBError::RuntimeAdmissionRefused(_)),
-        "constrained 32 MiB governor must refuse 256 MiB startup migration with RuntimeAdmissionRefused, got: {err:?}"
-    );
-    assert_eq!(std::fs::read(&selector_path).unwrap(), before_selector);
-    assert_eq!(non_lock_entries(&fixture.search), before_entries);
-    assert_eq!(shared_governor.snapshot().admitted_memory_bytes, 0);
-    assert!(shared_governor.active_background_tasks().is_empty());
-
-    // 2. When another database sharing the same host governor occupies its sole
-    //    background slot, even a 16 MiB startup migration is refused without
-    //    mutating disk.
-    let fitting_maintenance = IncrementalSearchMaintenanceOptions {
-        working_memory_bytes: NonZeroU64::new(16 * 1024 * 1024).unwrap(),
-        ..IncrementalSearchMaintenanceOptions::default()
-    };
-    let fitting_options = incremental_options(&fixture, fitting_maintenance, None)
-        .with_search_storage_format_migration(SearchStorageMigrationOptions::new(
-            SearchOutOfCoreStorageFormat::CompactDeduplicated,
-            true,
-        ));
+    // 1. Open a live database with active serving readers AND enabled
+    //    background automatic checkpointing, then spawn a second OS process
+    //    attempting both low-level and full startup migration against it.
     {
-        let _other_db_permit = shared_governor
-            .try_admit(
-                RuntimeWorkRequest::background_maintenance(1024 * 1024)
-                    .with_io_slots(1)
-                    .with_label("other_database_maintenance"),
-            )
+        let mut bg_config = DatabaseConfig::default();
+        bg_config.runtime_capabilities.background_maintenance = true;
+        bg_config.automatic_checkpoint_max_age = Duration::ZERO;
+
+        let live_options = incremental_options(
+            &fixture,
+            IncrementalSearchMaintenanceOptions::default(),
+            Some(bg_config),
+        );
+        let (handle, _) = EmbeddedStoreHandle::open_with_options(live_options).unwrap();
+        let extra_reader = SearchOutOfCoreReader::open(&fixture.search).unwrap();
+
+        // Trigger a live write so background checkpointing has work to run
+        // concurrently with the second process's rejected migration attempt.
+        handle
+            .query_with_report("CREATE (:Memory {id: 'mem-live-cross-proc', text: 'live write'})")
             .unwrap();
-        let busy_err = EmbeddedStoreHandle::open_with_options_and_runtime_governor(
-            fitting_options.clone(),
-            shared_governor.clone(),
-        )
-        .unwrap_err();
-        assert!(
-            matches!(busy_err, HawDBError::RuntimeAdmissionRefused(_)),
-            "occupied shared governor slot must refuse startup migration, got: {busy_err:?}"
-        );
-        assert_eq!(std::fs::read(&selector_path).unwrap(), before_selector);
-    }
 
-    // 3. On mid-migration failure (injected interruption under test-support),
-    //    the admitted governor permit is released cleanly so retry succeeds.
-    #[cfg(feature = "test-support")]
-    {
-        crate::search::inject_migration_fail_before_publish_for_tests(true);
-        let interrupted_err = EmbeddedStoreHandle::open_with_options_and_runtime_governor(
-            fitting_options.clone(),
-            shared_governor.clone(),
-        )
-        .unwrap_err();
-        assert!(
-            interrupted_err.to_string().contains("injected migration"),
-            "expected injected migration failure, got: {interrupted_err:?}"
+        run_cross_process_child(
+            "assert_live_db_blocks_low_level_and_startup",
+            &fixture.graph,
+            &fixture.search,
         );
+
+        // Live database, serving readers, and search directory remain intact.
         assert_eq!(std::fs::read(&selector_path).unwrap(), before_selector);
         assert_eq!(non_lock_entries(&fixture.search), before_entries);
-        assert_eq!(shared_governor.snapshot().admitted_memory_bytes, 0);
-        assert!(shared_governor.active_background_tasks().is_empty());
+        let ids: Vec<String> = docs.iter().map(|doc| doc.id.clone()).collect();
+        assert_eq!(
+            extra_reader.hydrate_documents(&ids).unwrap().documents,
+            docs
+        );
+        let rows = handle
+            .query_with_report("MATCH (m:Memory) RETURN count(m) AS n")
+            .unwrap();
+        assert_eq!(rows.output.rows[0].get("n"), Some(&Value::Int(9)));
     }
 
-    // 4. Retrying with available shared-governor capacity succeeds, commits v6,
-    //    and releases the migration permit cleanly upon return.
-    let (handle, _) = EmbeddedStoreHandle::open_with_options_and_runtime_governor(
-        fitting_options,
-        shared_governor.clone(),
-    )
-    .unwrap();
-    let report = handle
-        .startup_search_storage_migration_report()
-        .unwrap()
-        .unwrap();
-    assert!(report.migrated);
-    assert_eq!(report.new_min_reader_version, 6);
+    // 2. Once the live database and serving readers close, the second OS
+    //    process can execute startup migration cleanly to v6.
+    run_cross_process_child("run_startup_migration", &fixture.graph, &fixture.search);
+    let migrated_selector = std::fs::read(&selector_path).unwrap();
     assert!(
-        shared_governor.snapshot().admitted_memory_bytes < 16 * 1024 * 1024,
-        "startup migration permit (16 MiB) must be released after open succeeds, got {} bytes",
-        shared_governor.snapshot().admitted_memory_bytes
-    );
-    assert!(shared_governor.active_background_tasks().is_empty());
-    drop(handle);
-    assert_eq!(
-        shared_governor.snapshot().admitted_memory_bytes,
-        0,
-        "all shared governor memory must be released after handle closes"
+        String::from_utf8_lossy(&migrated_selector).contains("\"min_reader_version\":6"),
+        "expected v6 selector after cross-process startup migration"
     );
 }
 
@@ -992,24 +1225,18 @@ fn startup_migration_blocks_concurrent_openers_publishers_and_background_checkpo
     });
 
     // Wait until startup migration is actively inside the exclusive pre-ready
-    // boundary (holding graph lock, suspended automatic checkpoint, host
-    // governor permit, exclusive reader guard, and search publish lease).
+    // boundary (holding graph lock, suspended automatic checkpoint, exclusive
+    // cross-process reader guard, and search publish lease).
     entered_rx
         .recv_timeout(Duration::from_secs(20))
         .expect("startup migration must reach before-publish hook");
 
-    // 0. Host governor visibly accounts the in-flight startup migration task
-    //    and its admitted memory budget.
-    assert!(
-        shared_governor.snapshot().admitted_memory_bytes >= 16 * 1024 * 1024,
-        "host governor must account startup migration memory while running"
-    );
-    assert!(
-        shared_governor
-            .active_background_tasks()
-            .iter()
-            .any(|task| task.label == "startup_search_storage_migration"),
-        "host governor must list startup_search_storage_migration while running"
+    // 0. Cross-process serving reader opens and external publishers are also
+    //    blocked with `ProjectionBusy` while startup migration is paused.
+    run_cross_process_child(
+        "assert_paused_migration_blocks_cross_process_reader_and_publisher",
+        &graph_path,
+        &search_path,
     );
 
     // 1. A concurrent second writable open on the same store cannot obtain
@@ -1101,13 +1328,7 @@ fn startup_migration_blocks_concurrent_openers_publishers_and_background_checkpo
         .unwrap();
     assert!(report.migrated);
     assert_eq!(report.new_min_reader_version, 6);
-    assert!(
-        !shared_governor
-            .active_background_tasks()
-            .iter()
-            .any(|task| task.label == "startup_search_storage_migration"),
-        "host governor must release startup_search_storage_migration after startup completes"
-    );
+    assert!(report.peak_working_memory_bytes > 0);
 
     // After startup returns the ready handle, foreground requests and new
     // readers work cleanly.

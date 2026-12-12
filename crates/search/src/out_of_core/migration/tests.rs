@@ -81,72 +81,23 @@ fn sample_documents(count: usize, dim: usize) -> Vec<SearchDocument> {
         .collect()
 }
 
-fn test_migration_governor(memory_budget_bytes: u64) -> hawdb_qos::RuntimeGovernor {
-    let host_memory_bytes = memory_budget_bytes.saturating_mul(8).max(4 << 30);
-    hawdb_qos::RuntimeGovernor::new(
-        hawdb_qos::RuntimeGovernorConfig {
-            memory_budget_bytes: Some(memory_budget_bytes),
-            background_task_limit: Some(std::num::NonZeroUsize::new(4).unwrap()),
-            ..hawdb_qos::RuntimeGovernorConfig::shared_host()
-        },
-        hawdb_qos::RuntimeResourceSnapshot::from_parts(
-            hawdb_qos::RuntimeResourceBudget::from_limits(
-                std::num::NonZeroUsize::new(4).unwrap(),
-                None,
-                None,
-            ),
-            hawdb_qos::RuntimeMemorySnapshot::from_limits(
-                Some(host_memory_bytes),
-                Some(host_memory_bytes),
-                None,
-                None,
-                None,
-            ),
-        ),
-        hawdb_qos::IoConcurrencyBudget::new(2, 1),
-    )
-}
-
 fn open_migrated(
     root: &Path,
     options: &SearchStorageMigrationOptions,
 ) -> Result<(SearchOutOfCoreReader, SearchStorageMigrationReport)> {
-    open_migrated_with_memory_budget(root, options, 256 * 1024 * 1024)
-}
-
-fn open_migrated_with_memory_budget(
-    root: &Path,
-    options: &SearchStorageMigrationOptions,
-    working_memory_bytes: u64,
-) -> Result<(SearchOutOfCoreReader, SearchStorageMigrationReport)> {
+    let graph_dir = TempDir::new("mig-owner-lease");
+    let graph_lease = hawdb_storage::ownership::DatabaseDirectoryLease::acquire(&graph_dir.0)
+        .map_err(|error| HawDBError::Execution(format!("test graph lease failed: {error}")))?;
+    let ownership = StartupMigrationOwnership::from_database_lease(&graph_lease)?;
     let preflighted = SearchOutOfCoreReader::preflight_startup_storage_migration_internal(
         root,
         SearchOutOfCoreConfig::default(),
         crate::SearchAnalyzerLexicon::default(),
         crate::SearchLexicalSourcePolicy::default(),
         options,
+        ownership,
     )?;
-    let permit = if preflighted.needs_rewrite() {
-        // Real host governors keep headroom above a single task's working memory
-        // so retained root/cleanup metadata (`permit.reserve_retained_memory`)
-        // can be funded alongside the admitted build budget.
-        let governor_budget = working_memory_bytes
-            .max(256 * 1024 * 1024)
-            .saturating_add(64 * 1024 * 1024);
-        let governor = test_migration_governor(governor_budget);
-        let permit = governor
-            .try_admit(
-                hawdb_qos::RuntimeWorkRequest::background_maintenance(working_memory_bytes)
-                    .with_io_slots(1)
-                    .with_blocking(true)
-                    .with_label("startup_search_storage_migration"),
-            )
-            .map_err(|error| HawDBError::Execution(format!("test governor refused: {error:?}")))?;
-        Some(std::sync::Arc::new(permit))
-    } else {
-        None
-    };
-    preflighted.execute(permit)
+    preflighted.execute()
 }
 
 fn build_projection(
@@ -194,6 +145,9 @@ fn root_entry_names(root: &Path) -> Vec<String> {
     let mut names: Vec<String> = std::fs::read_dir(root)
         .unwrap()
         .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+        .filter(|name| {
+            name != ".search_projection.publish.lock" && name != ".search_projection.access.lock"
+        })
         .collect();
     names.sort();
     names
@@ -1194,6 +1148,21 @@ fn startup_migration_enforces_exclusive_publish_lease_and_rejects_future_selecto
     );
     assert_eq!(root_entry_names(&dir.0), before_entries);
 
+    // 0b. Read-only database directory leases cannot construct a startup
+    //     migration ownership proof.
+    {
+        let ro_dir = TempDir::new("mig-ro-lease");
+        let ro_lease =
+            hawdb_storage::ownership::DatabaseDirectoryLease::acquire_read_only(&ro_dir.0).unwrap();
+        let ro_err = StartupMigrationOwnership::from_database_lease(&ro_lease)
+            .err()
+            .expect("read-only database lease must be rejected");
+        assert!(
+            matches!(ro_err, HawDBError::Semantic(_)),
+            "expected Semantic refusal for read-only lease, got {ro_err:?}"
+        );
+    }
+
     // 2. While startup migration is actively running (paused right before
     //    atomic selector swap), new serving reader opens, concurrent publish
     //    leases, and a second startup migration must all be rejected with
@@ -1571,8 +1540,10 @@ fn compact_build_and_migration_enforce_admitted_memory_and_clean_up_for_retry() 
     let built = SearchOutOfCoreReader::open(&build_dir.0).unwrap();
     assert_eq!(built.manifest.document_count, docs.len());
 
-    // 2. Migration under a tight task memory reservation must refuse cleanly,
-    //    leave source generation and directory intact, and succeed on retry.
+    // 2. Startup migration runs before readiness with uncapped streaming
+    //    memory: it succeeds without a caller memory reservation, reports
+    //    observable `peak_working_memory_bytes`, preserves all documents
+    //    bit-for-bit, and still cleans up staging cleanly on failure.
     let mig_dir = TempDir::new("mig-mem-budget");
     build_projection(
         &mig_dir.0,
@@ -1583,21 +1554,18 @@ fn compact_build_and_migration_enforce_admitted_memory_and_clean_up_for_retry() 
     let before_entries = root_entry_names(&mig_dir.0);
     let before_selector = std::fs::read(mig_dir.0.join(OUT_OF_CORE_MANIFEST_FILE)).unwrap();
 
-    let mig_err = open_migrated_with_memory_budget(
+    inject_fail_before_publish(true);
+    let mig_err = open_migrated(
         &mig_dir.0,
         &SearchStorageMigrationOptions::new(
             SearchOutOfCoreStorageFormat::CompactDeduplicated,
             true,
         ),
-        64 * 1024,
     )
     .unwrap_err();
     assert!(
-        matches!(
-            mig_err,
-            HawDBError::ResourceBudgetExceeded(_) | HawDBError::Execution(_)
-        ),
-        "tight budget migration must refuse cleanly, got: {mig_err:?}"
+        mig_err.to_string().contains("injected migration"),
+        "expected injected migration interruption, got: {mig_err:?}"
     );
     assert_eq!(
         std::fs::read(mig_dir.0.join(OUT_OF_CORE_MANIFEST_FILE)).unwrap(),
@@ -1609,22 +1577,38 @@ fn compact_build_and_migration_enforce_admitted_memory_and_clean_up_for_retry() 
         "failed migration must remove its private stage directory"
     );
 
-    // Retry with an adequate budget succeeds and preserves all documents bit-for-bit.
-    let (migrated, report) = open_migrated_with_memory_budget(
+    // Retry succeeds, records peak working memory, and preserves all documents bit-for-bit.
+    let (migrated, report) = open_migrated(
         &mig_dir.0,
         &SearchStorageMigrationOptions::new(
             SearchOutOfCoreStorageFormat::CompactDeduplicated,
             true,
         ),
-        32 * 1024 * 1024,
     )
     .unwrap();
     assert!(report.migrated);
+    assert!(
+        report.peak_working_memory_bytes > 0,
+        "startup migration must report observable peak_working_memory_bytes"
+    );
     let all_ids: Vec<String> = docs.iter().map(|d| d.id.clone()).collect();
     assert_documents_bit_exact(
         &migrated.hydrate_documents(&all_ids).unwrap().documents,
         &docs,
     );
+    drop(migrated);
+
+    // Idempotent second run performs no rewrite and reports 0 peak working bytes.
+    let (_noop_reader, noop_report) = open_migrated(
+        &mig_dir.0,
+        &SearchStorageMigrationOptions::new(
+            SearchOutOfCoreStorageFormat::CompactDeduplicated,
+            true,
+        ),
+    )
+    .unwrap();
+    assert!(!noop_report.migrated);
+    assert_eq!(noop_report.peak_working_memory_bytes, 0);
 }
 
 fn sample_memory_documents(count: usize, dim: usize) -> Vec<SearchDocument> {
@@ -2209,8 +2193,10 @@ fn realistic_paired_format_measurement() {
             let mig_ms = mig_start.elapsed().as_secs_f64() * 1000.0;
             eprintln!(
                 "PHASE_C_MIGRATION docs={doc_count} dim={dim} \
-                 before_bytes={} after_bytes={} mig_ms={mig_ms:.2}",
-                mig_report.previous_disk_bytes, mig_report.new_disk_bytes
+                 before_bytes={} after_bytes={} peak_working_memory_bytes={} mig_ms={mig_ms:.2}",
+                mig_report.previous_disk_bytes,
+                mig_report.new_disk_bytes,
+                mig_report.peak_working_memory_bytes
             );
         }
     }

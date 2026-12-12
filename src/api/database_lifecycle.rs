@@ -81,6 +81,23 @@ impl Database {
         Ok(self.runtime.get()?.store.commit_epoch())
     }
 
+    /// Returns the writable exclusive directory lease held by this database's
+    /// active branch runtime, or an error for read-only or in-memory handles.
+    pub(crate) fn exclusive_directory_lease(
+        &self,
+    ) -> Result<Arc<hawdb_storage::ownership::DatabaseDirectoryLease>> {
+        self.runtime
+            .get()?
+            .store
+            .exclusive_branch_lease()
+            .ok_or_else(|| {
+                HawDBError::Semantic(
+                    "startup search storage migration requires writable exclusive database directory ownership"
+                        .to_string(),
+                )
+            })
+    }
+
     /// Returns the commit epoch of the newest commit that changed graph data
     /// or graph schema on the selected branch.
     ///
