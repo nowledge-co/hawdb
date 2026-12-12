@@ -149,8 +149,9 @@ async fn query_elastic_tokio_inner(
     observation.attach(pending.observation());
     observation.phase(ElasticQueryPhase::Queued);
     let mut prepared = Some(prepared);
-    let owner = match pending.try_admit() {
-        Ok(Some(owner)) => owner,
+    let planning_bytes = input.planning_request(request.priority).memory_bytes;
+    let (owner, prepaid_rebuild) = match pending.try_admit() {
+        Ok(Some(owner)) => (owner, false),
         outcome => {
             match outcome {
                 Ok(None) => {}
@@ -161,8 +162,15 @@ async fn query_elastic_tokio_inner(
             // Waiting plans must not consume all governor memory while the
             // queries capable of freeing capacity wait behind them.
             drop(prepared.take());
-            hawdb_runtime_tokio::admit_elastic_memory(pending, &context, options.admission_timeout)
-                .await?
+            let prepaid = pending
+                .set_pending_workspace(std::num::NonZeroU64::new(planning_bytes).unwrap())?;
+            let owner = hawdb_runtime_tokio::admit_elastic_memory(
+                pending,
+                &context,
+                options.admission_timeout,
+            )
+            .await?;
+            (owner, prepaid)
         }
     };
     let owner = Arc::new(owner);
@@ -228,9 +236,11 @@ async fn query_elastic_tokio_inner(
                     .map_err(ElasticQueryError::Query)?;
                     (prepared, None)
                 } else {
-                    let planning_bytes = input.planning_request(request.priority).memory_bytes;
-                    let phase = owner
-                        .enter_phase(std::num::NonZeroU64::new(planning_bytes).unwrap())
+                    let phase = (!prepaid_rebuild)
+                        .then(|| {
+                            owner.enter_phase(std::num::NonZeroU64::new(planning_bytes).unwrap())
+                        })
+                        .transpose()
                         .map_err(ElasticQueryError::Memory)?;
                     let memory = owner
                         .reserve(planning_bytes)

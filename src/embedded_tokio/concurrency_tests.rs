@@ -207,12 +207,25 @@ fn elastic_prepared_wait_releases_plans_and_rebuilds_after_capacity_returns() {
     )
     .unwrap();
     let options = ElasticQueryOptions::new(n(4096), n(4 << 20), Duration::from_secs(5)).unwrap();
+    let cypher = "MATCH (n:Counter) RETURN n.id AS id ORDER BY id";
+    let planning_bytes =
+        crate::api::runtime_planning_request(cypher.len(), RuntimeWorkPriority::Foreground)
+            .memory_bytes;
     engine
         .runtime()
         .block_on(async {
             for action in ["drop", "cancel", "release", "refuse", "advance"] {
+                let full_pool = 8 << 20;
+                let competing_floor = if action == "release" {
+                    full_pool - 4096
+                } else {
+                    full_pool
+                };
                 let other = pool
-                    .request(ElasticMemoryPolicy::new(n(8 << 20), n(8 << 20), n(8 << 20)).unwrap())
+                    .request(
+                        ElasticMemoryPolicy::new(n(competing_floor), n(full_pool), n(full_pool))
+                            .unwrap(),
+                    )
                     .unwrap()
                     .try_admit()
                     .unwrap()
@@ -226,8 +239,7 @@ fn elastic_prepared_wait_releases_plans_and_rebuilds_after_capacity_returns() {
                 let observation = ElasticQueryObservation::default();
                 let mut pending = Box::pin(query_elastic_tokio_observed(
                     engine,
-                    OwnedQueryRequest::new("MATCH (n:Counter) RETURN n.id AS id ORDER BY id")
-                        .with_task_context(context.clone()),
+                    OwnedQueryRequest::new(cypher).with_task_context(context.clone()),
                     &pool,
                     options,
                     &observation,
@@ -245,7 +257,9 @@ fn elastic_prepared_wait_releases_plans_and_rebuilds_after_capacity_returns() {
                 // a CPU permit belongs to the queued query.
                 assert_eq!(engine.runtime_snapshot().admitted_memory_bytes, 8 << 20);
                 assert_eq!(engine.runtime_snapshot().active_cpu_slots, 0);
-                assert_eq!(observation.report().phase, ElasticQueryPhase::Queued);
+                let queued = observation.report();
+                assert_eq!(queued.phase, ElasticQueryPhase::Queued);
+                let queued_floor = queued.memory.unwrap().protected_floor_bytes;
                 match action {
                     "drop" => {
                         drop(pending);
@@ -275,6 +289,18 @@ fn elastic_prepared_wait_releases_plans_and_rebuilds_after_capacity_returns() {
                         assert!(!report.caller_abandoned);
                     }
                     "release" | "refuse" | "advance" => {
+                        if action == "release" {
+                            // The execution floor alone fits after the refund.
+                            // Preparation must remain queued with no CPU slot.
+                            assert_eq!(other.reclaim_to_floor(), 4096);
+                            std::future::poll_fn(|cx| {
+                                assert!(pending.as_mut().poll(cx).is_pending());
+                                Poll::Ready(())
+                            })
+                            .await;
+                            assert_eq!(pool.snapshot().pending_queries, 1);
+                            assert_eq!(engine.runtime_snapshot().active_cpu_slots, 0);
+                        }
                         if action == "advance" {
                             for statement in [
                                 "CREATE (:Counter {id: 3, counter: 30})",
@@ -310,6 +336,13 @@ fn elastic_prepared_wait_releases_plans_and_rebuilds_after_capacity_returns() {
                             continue;
                         }
                         let output = outcome.unwrap();
+                        assert_eq!(
+                            queued_floor,
+                            output.requirements.startup_bytes().max(1) + planning_bytes
+                        );
+                        if action == "release" {
+                            assert!(output.requirements.startup_bytes() <= 4096);
+                        }
                         assert_eq!(
                             output
                                 .output

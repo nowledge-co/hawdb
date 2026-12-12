@@ -693,6 +693,31 @@ impl ElasticMemoryRequest {
         }
     }
 
+    /// Protect additional workspace until the admitted owner closes. The
+    /// request keeps its queue age and holds no allocation while pending.
+    /// Returns false without changing the request if the hard ceiling cannot
+    /// cover the workspace and the existing execution floor simultaneously.
+    #[doc(hidden)]
+    pub fn set_pending_workspace(&mut self, bytes: NonZeroU64) -> Result<bool, ElasticMemoryError> {
+        let query = self.query.as_ref().ok_or(ElasticMemoryError::Closed)?;
+        let Some(floor) = query
+            .policy
+            .floor
+            .checked_add(bytes.get())
+            .filter(|floor| *floor <= query.policy.hard)
+        else {
+            return Ok(false);
+        };
+        let mut local = lock(&query.state);
+        let mut pool = lock(&query.pool.state);
+        let entry = pool.entry_mut(query.slot, query.id)?;
+        debug_assert_eq!(entry.phase, Phase::Pending);
+        entry.policy.floor = floor;
+        local.phase_floor_bytes = bytes.get();
+        pool.retarget(query.pool.limit);
+        Ok(true)
+    }
+
     /// Nonblocking. `None` retains age-ordered queue position; cancellation is Drop.
     /// Runtime integration must supply deadline-aware waiting, not busy polling.
     pub fn try_admit(&mut self) -> Result<Option<ElasticQueryMemory>, ElasticMemoryError> {
@@ -701,7 +726,8 @@ impl ElasticMemoryRequest {
             || matches!(result, Err(ElasticMemoryError::Governor(error)) if error.retryable)
         {
             let query = self.query.as_ref().ok_or(ElasticMemoryError::Closed)?;
-            if query.reclaim_donors(query.policy.floor) {
+            let floor = query.policy.floor + lock(&query.state).phase_floor_bytes;
+            if query.reclaim_donors(floor) {
                 let retried = self.try_admit_once();
                 if let Ok(Some(owner)) = &retried {
                     owner.inner.record_recovered_retry();
@@ -720,7 +746,8 @@ impl ElasticMemoryRequest {
             return Ok(None);
         }
         let available = query.pool.limit - pool.granted;
-        if available < query.policy.floor {
+        let floor = query.policy.floor + local.phase_floor_bytes;
+        if available < floor {
             return Ok(None);
         }
         let head = pool
@@ -728,9 +755,9 @@ impl ElasticMemoryRequest {
             .expect("selected pending owner exists");
         let bypass = head != query.id;
         let grant = if bypass {
-            query.policy.floor
+            floor
         } else {
-            query.policy.initial.min(available)
+            query.policy.initial.max(floor).min(available)
         };
         pool.change_grant(query.slot, query.id, grant)?;
         // Claim the bypass before dropping the coordinator lock for governor
@@ -745,7 +772,7 @@ impl ElasticMemoryRequest {
         }
         pool.retarget(query.pool.limit);
         drop(pool);
-        let grant = match query.back_grant(&mut local, grant, query.policy.floor) {
+        let grant = match query.back_grant(&mut local, grant, floor) {
             Ok(grant) => grant,
             Err(error) => {
                 let mut pool = lock(&query.pool.state);

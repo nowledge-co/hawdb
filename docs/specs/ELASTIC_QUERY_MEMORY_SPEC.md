@@ -55,8 +55,12 @@ uses the embedded runtime's existing scheduler, priority classification, source
 identity checks and restrictive result limits. On a memory wait it drops the
 prepared plan before yielding; CPU admission may also discard reusable plans.
 Discarded or stale plans are rebuilt only after admitting a scoped planning
-lease. That lease counts against the query hard limit, so insufficient rebuilding
-headroom refuses execution rather than allocating outside the grant. Memory waits
+lease. That lease counts against the query hard limit. If a queued query drops
+its plan, it adds the known rebuild workspace to its admission floor when the
+hard limit accommodates both phases' overlapping state. It holds no memory or
+CPU while waiting, retains its queue age, and draws the rebuild lease from the
+same grant after dispatch. If the hard limit cannot accommodate the rebuild,
+the existing bounded hard-limit refusal still applies. Memory waits
 use the explicit timeout; CPU admission retains the runtime policy and caller
 deadline. Browser hosts retain the explicit request/context API. Full async
 contention, stale-plan and failure qualification remains required.

@@ -40,7 +40,10 @@ lane owns `elastic_query::observation::tests`, which checks unwind classificatio
 without swallowing the panic or relabeling it as memory exhaustion. With
 `tokio-runtime`, it also protects caller abandonment while execution is running,
 worker panic classification, pre-dispatch cancellation, typed refusal refinement
-and frozen completion elapsed time.
+and frozen completion elapsed time. The prepared-query replay releases just
+enough capacity for execution's floor, but less than the plan rebuild workspace,
+and verifies the query stays queued without CPU until both fit. The coordinator
+test independently checks queue age, complete floor admission and grant release.
 Replay: `cargo test --locked -p hawdb --lib elastic_query::observation::tests -- --test-threads=1`.
 
 - `cargo test --locked -p hawdb-runtime-tokio elastic_memory::tests -- --test-threads=1`

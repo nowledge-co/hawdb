@@ -17,6 +17,31 @@ fn admit(pool: &ElasticMemoryPool, policy: ElasticMemoryPolicy) -> ElasticQueryM
 }
 
 #[test]
+fn pending_workspace_waits_for_full_capacity_and_retains_original_queue_age() {
+    let pool = pool(128, 8);
+    let other = admit(&pool, policy(96, 120, 128));
+    let mut first = pool.request(policy(8, 12, 80)).unwrap();
+    let mut second = pool.request(policy(48, 48, 48)).unwrap();
+    assert!(first.set_pending_workspace(nz(40)).unwrap());
+    assert!(!first.set_pending_workspace(nz(73)).unwrap());
+    assert_eq!(first.observation().unwrap().report().memory.used_bytes, 0);
+    assert_eq!(pool.snapshot().granted_bytes, 120);
+    assert!(first.try_admit().unwrap().is_none());
+    assert_eq!(other.reclaim_to_floor(), 24);
+    assert!(first.try_admit().unwrap().is_none());
+    drop(other);
+    assert!(second.try_admit().unwrap().is_none());
+    let owner = first.try_admit().unwrap().unwrap();
+    assert_eq!(owner.snapshot().granted_bytes, 48);
+    assert_eq!(owner.observation().report().protected_floor_bytes, 48);
+    let lease = owner.reserve(40).unwrap();
+    assert_eq!(owner.release_unused(), 0);
+    assert_eq!(owner.reserve(8).unwrap().bytes(), 8);
+    drop((lease, owner, second));
+    assert_eq!(pool.snapshot().granted_bytes, 0);
+}
+
+#[test]
 fn idle_capacity_grows_beyond_initial_target_but_not_hard_limit() {
     let pool = pool(100, 8);
     let query = admit(&pool, policy(8, 16, 80));
