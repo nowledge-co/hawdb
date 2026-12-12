@@ -91,19 +91,33 @@ pub fn stream_host_scoring_batches(
                 options.max_candidate_rows
             )));
         }
-        if !batch.is_empty() && cohort.rows.capacity() == 0 {
-            let slots = options
-                .max_candidate_rows
-                .get()
+        if batch.is_empty() {
+            return Ok(BatchControl::Continue);
+        }
+        let target_len = cohort.rows.len().saturating_add(batch.len());
+        if target_len > cohort.rows.capacity() {
+            let current_cap = cohort.rows.capacity();
+            let desired_cap = if current_cap == 0 {
+                target_len.min(options.max_candidate_rows.get())
+            } else {
+                current_cap
+                    .saturating_mul(2)
+                    .max(target_len)
+                    .min(options.max_candidate_rows.get())
+            };
+            let additional_slots = desired_cap.saturating_sub(current_cap);
+            let slot_bytes = additional_slots
                 .checked_mul(std::mem::size_of::<Binding>())
                 .ok_or_else(|| HawDBError::Execution("host scoring cohort size overflow".into()))?;
-            cohort.reservation.grow(slots)?;
-            cohort.rows.reserve_exact(options.max_candidate_rows.get());
+            cohort.reservation.grow(slot_bytes)?;
+            cohort
+                .rows
+                .reserve_exact(desired_cap.saturating_sub(cohort.rows.len()));
         }
         for row in batch {
             runtime_checkpoint(context.task_context)?;
-            // The complete fixed-capacity row array is already reserved. Charge
-            // the incoming row's separately owned payload before retaining it.
+            // Slot storage is reserved above; charge only the separately owned
+            // payload before retaining the row.
             let payload = binding_memory_bytes(&row).saturating_sub(std::mem::size_of::<Binding>());
             cohort.reservation.grow(payload)?;
             cohort.rows.push(row);

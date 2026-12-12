@@ -306,6 +306,16 @@ impl TransformBatchBuilder {
             format!("{operator} output batch"),
             memory_budget,
         );
+        Self::with_account(batch_rows, memory_budget, &account)
+    }
+
+    /// Reuses an operator-scoped `PipelineBatch` account across batches so
+    /// long streaming pipelines keep `QueryMemoryLedgerState.accounts` O(operators).
+    pub fn with_account(
+        batch_rows: usize,
+        memory_budget: NonZeroUsize,
+        account: &QueryMemoryAccount,
+    ) -> Result<Self> {
         let reservation = account.reserve(memory_budget.get())?;
         Ok(Self {
             bindings: Vec::new(),

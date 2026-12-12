@@ -7,8 +7,14 @@
 
 mod coddtest;
 mod cypher;
+#[cfg(test)]
+mod cypher_fuzz;
+#[cfg(test)]
+mod cypher_paths_and_optional;
 mod functions;
 mod relational;
+#[cfg(test)]
+mod simd_and_plan_cache;
 
 mod dqe;
 

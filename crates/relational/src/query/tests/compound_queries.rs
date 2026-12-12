@@ -935,6 +935,70 @@ fn set_operations_preserve_duplicates_nulls_precedence_and_branch_tails() {
             vec![Value::Int(10), Value::String("b".into())],
         ]
     );
+    let explained_branch_tail = query(
+        &state,
+        "EXPLAIN (SELECT num.n AS n FROM numbers AS num ORDER BY num.id DESC LIMIT 1) \
+         UNION ALL SELECT 5 AS n ORDER BY n",
+    );
+    assert_eq!(
+        explained_branch_tail.rows.row(0).unwrap().get("id"),
+        Some(&Value::String("SetOperationExec".into()))
+    );
+    assert_eq!(
+        explained_branch_tail.row_execution_evidence.runtime_path,
+        "not_executed"
+    );
+    // FROM-less nested branch tails must validate ORDER BY against the output schema in both EXPLAIN and execution.
+    let valid_fromless_tail =
+        "SELECT 0 AS x UNION ALL (SELECT 1 AS x ORDER BY x LIMIT 1) ORDER BY x";
+    let explained_fromless = query(&state, &format!("EXPLAIN {valid_fromless_tail}"));
+    assert_eq!(
+        explained_fromless.row_execution_evidence.runtime_path,
+        "not_executed"
+    );
+    assert_eq!(
+        values(&query(&state, valid_fromless_tail)),
+        vec![vec![Value::Int(0)], vec![Value::Int(1)]]
+    );
+    let invalid_fromless_tail = "SELECT 0 AS x UNION ALL (SELECT 1 AS x ORDER BY missing)";
+    for sql in [
+        format!("EXPLAIN {invalid_fromless_tail}"),
+        invalid_fromless_tail.to_string(),
+    ] {
+        let err = query_with_limits(&state, &sql, &[], batched_index_join_limits()).unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("unknown set-operation ORDER BY column missing"),
+            "unexpected error for `{sql}`: {err}"
+        );
+    }
+    for locking_sql in [
+        "(SELECT n FROM numbers FOR UPDATE) UNION ALL SELECT 5 AS n",
+        "SELECT u.n FROM (SELECT n FROM numbers) AS u FOR UPDATE",
+        "WITH c AS (SELECT n FROM numbers FOR SHARE) SELECT n FROM c",
+    ] {
+        let explain_err = query_with_limits(
+            &state,
+            &format!("EXPLAIN {locking_sql}"),
+            &[],
+            batched_index_join_limits(),
+        )
+        .unwrap_err();
+        let exec_err =
+            query_with_limits(&state, locking_sql, &[], batched_index_join_limits()).unwrap_err();
+        assert!(
+            explain_err
+                .to_string()
+                .contains("locking clauses are not supported on CTE or set-operation queries"),
+            "unexpected EXPLAIN error for {locking_sql}: {explain_err}"
+        );
+        assert!(
+            exec_err
+                .to_string()
+                .contains("locking clauses are not supported on CTE or set-operation queries"),
+            "unexpected EXECUTE error for {locking_sql}: {exec_err}"
+        );
+    }
 }
 
 #[test]
@@ -1225,6 +1289,25 @@ fn set_operations_resolve_numeric_common_types_and_fail_closed_on_shape_or_work(
             "SELECT 1.5 AS v UNION ALL SELECT CAST(2.5 AS DOUBLE PRECISION) AS v ORDER BY v"
         )),
         vec![vec![Value::Float(1.5)], vec![Value::Float(2.5)]]
+    );
+    assert_eq!(
+        values(&query(
+            &state,
+            "SELECT n FROM numbers WHERE id = 1 \
+             UNION ALL \
+             SELECT CAST(n AS DOUBLE PRECISION) + 0.5 FROM numbers WHERE id < 0"
+        )),
+        vec![vec![Value::Float(10.0)]]
+    );
+    assert_eq!(
+        values(&query(
+            &state,
+            "SELECT n FROM numbers WHERE id = 1 \
+             UNION ALL \
+             VALUES (CAST(1 AS DOUBLE PRECISION) + 0.5) \
+             ORDER BY n"
+        )),
+        vec![vec![Value::Float(1.5)], vec![Value::Float(10.0)]]
     );
     let error = query_with_limits(
         &state,

@@ -798,6 +798,32 @@ fn explain_expression(expression: &SqlExpression) -> String {
     match &expression.kind {
         ExprKind::Column(column) => explain_column(column),
         ExprKind::Value(value) => explain_sql_value(value),
+        ExprKind::Arithmetic { left, op, right } => format!(
+            "({} {} {})",
+            explain_expression(left),
+            explain_numeric_operator(*op),
+            explain_expression(right)
+        ),
+        ExprKind::Negate(expression) => format!("-({})", explain_expression(expression)),
+        ExprKind::Cast { expression, target } => format!(
+            "CAST({} AS {})",
+            explain_expression(expression),
+            explain_numeric_type(*target)
+        ),
+        ExprKind::CurrentTimestamp(kind) => format!(
+            "{}({})",
+            if kind.zoned {
+                "CURRENT_TIMESTAMP"
+            } else {
+                "LOCALTIMESTAMP"
+            },
+            kind.precision.get()
+        ),
+        ExprKind::TimestampCast { expression, target } => format!(
+            "CAST({} AS {})",
+            explain_expression(expression),
+            explain_timestamp_cast(*target)
+        ),
         ExprKind::Function {
             name,
             arguments,
@@ -821,26 +847,16 @@ fn explain_expression(expression: &SqlExpression) -> String {
             }
             explanation
         }
-        _ => explain_predicate(expression),
-    }
-}
-
-pub(crate) fn explain_predicate(predicate: &SqlPredicate) -> String {
-    match &predicate.kind {
-        ExprKind::And(left, right) => {
-            format!(
-                "({} AND {})",
-                explain_predicate(left),
-                explain_predicate(right)
-            )
-        }
-        ExprKind::Or(left, right) => {
-            format!(
-                "({} OR {})",
-                explain_predicate(left),
-                explain_predicate(right)
-            )
-        }
+        ExprKind::And(left, right) => format!(
+            "({} AND {})",
+            explain_predicate(left),
+            explain_predicate(right)
+        ),
+        ExprKind::Or(left, right) => format!(
+            "({} OR {})",
+            explain_predicate(left),
+            explain_predicate(right)
+        ),
         ExprKind::Not(predicate) => format!("NOT ({})", explain_predicate(predicate)),
         ExprKind::Compare { left, op, right } => format!(
             "{} {} {}",
@@ -906,7 +922,39 @@ pub(crate) fn explain_predicate(predicate: &SqlPredicate) -> String {
             explain_expression(column),
             if *negated { "NOT " } else { "" }
         ),
-        _ => explain_expression(predicate),
+    }
+}
+
+pub(crate) fn explain_predicate(predicate: &SqlPredicate) -> String {
+    explain_expression(predicate)
+}
+
+fn explain_numeric_operator(operator: hawdb_core::numeric::NumericBinaryOp) -> &'static str {
+    match operator {
+        hawdb_core::numeric::NumericBinaryOp::Add => "+",
+        hawdb_core::numeric::NumericBinaryOp::Subtract => "-",
+        hawdb_core::numeric::NumericBinaryOp::Multiply => "*",
+        hawdb_core::numeric::NumericBinaryOp::Divide => "/",
+        hawdb_core::numeric::NumericBinaryOp::Remainder => "%",
+    }
+}
+
+fn explain_numeric_type(target: hawdb_core::numeric::NumericType) -> String {
+    match target {
+        hawdb_core::numeric::NumericType::BigInt => "BIGINT".to_string(),
+        hawdb_core::numeric::NumericType::DoublePrecision => "DOUBLE PRECISION".to_string(),
+        hawdb_core::numeric::NumericType::Decimal(decimal) => {
+            format!("DECIMAL({}, {})", decimal.precision(), decimal.scale())
+        }
+    }
+}
+
+fn explain_timestamp_cast(target: hawdb_core::sql_timestamp::TimestampCast) -> String {
+    match target {
+        hawdb_core::sql_timestamp::TimestampCast::Text => "TEXT".to_string(),
+        hawdb_core::sql_timestamp::TimestampCast::Timestamp(kind) => {
+            format!("{}({})", kind.name(), kind.precision.get())
+        }
     }
 }
 
