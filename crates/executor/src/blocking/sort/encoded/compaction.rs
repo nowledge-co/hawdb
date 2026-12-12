@@ -18,9 +18,17 @@ pub(super) fn compact(
     mut runs: Vec<spill::SpillRun>,
     budget: NonZeroUsize,
     account: &QueryMemoryAccount,
-) -> Result<Vec<spill::SpillRun>> {
+    direct_output: bool,
+) -> Result<(Vec<spill::SpillRun>, Option<Replay>)> {
     let workers = spill::default_compaction_worker_limit();
+    let elastic = account.is_elastic();
     while runs.len() > 2 {
+        if direct_output && elastic && runs.len() <= 8 {
+            runtime_checkpoint(merge.task)?;
+            if let Some(replay) = merge.try_replay(&runs, budget.get())? {
+                return Ok((runs, Some(replay)));
+            }
+        }
         let pass = merge.spill.begin_compaction_pass();
         let _benefit = merge.task.and_then(|task| {
             if !task.memory_benefit_enabled() {
@@ -53,8 +61,18 @@ pub(super) fn compact(
             let mut wave_bytes = 0usize;
             'wave: while pending.len() - offset > 1 && wave.len() < workers.get() {
                 let mut admitted = None;
-                for count in [8, 4, 2] {
-                    if pending.len() - offset < count {
+                // A seven-run tail split as 4 + 2 + 1 forces another full
+                // pass. Try the exact tail first under the same reservations.
+                let remaining = pending.len() - offset;
+                let tail = match remaining {
+                    6 | 7 if elastic => remaining,
+                    // Keep a lone run for final replay if 2+1 or 4+1
+                    // already finishes this level with two outputs.
+                    3 | 5 if elastic && (offset != 0 || !merged.is_empty()) => remaining,
+                    _ => 0,
+                };
+                for count in [8, tail, 4, 2] {
+                    if count == 0 || remaining < count {
                         continue;
                     }
                     let inputs = &pending.as_slice()[offset..offset + count];
@@ -176,7 +194,7 @@ pub(super) fn compact(
         runs = merged;
         pass.complete();
     }
-    Ok(runs)
+    Ok((runs, None))
 }
 
 fn merge_benefit(

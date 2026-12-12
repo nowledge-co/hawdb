@@ -82,6 +82,20 @@ parallel compaction groups reuse their prepaid head accounts. Throughput I/O
 buffers halve on elastic refusal down to one byte per stream, while mandatory
 metadata and headroom remain unchanged. Phase guards survive through workspace
 lifetime and leave live allocations charged on every failure/cleanup path.
+
+Elastic Sort and TopN estimate the last resident allocation from observed
+row width once a full buffer consumes at least a third of the operator
+limit. The estimate never replaces admission for the incoming payload or
+overlapping old and new buffers. TopN remains capped by its cutoff.
+
+For encoded keys, an elastic final merge of up to eight known runs may
+stream directly to output. The decision reserves reader descriptors and
+workspace with head and output headroom before skipping a pass. Reservations
+survive into replay. Missing bounds or a capacity refusal keep the normal
+compaction path. Partial final groups can use their exact width under the
+same checks, avoiding an extra level for a seven-run remainder. Expression
+keys and the fixed path retain their existing merge strategy.
+
 Generic aggregate (including partial states), DISTINCT and external-order
 merges now share the same adaptive buffer admission. Their parallel compaction
 scheduler admits the complete workspace before dispatch, keeps descriptor

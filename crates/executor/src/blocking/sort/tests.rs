@@ -762,6 +762,33 @@ fn elastic_resident_sort_and_top_n_charge_slots_until_output_finishes() {
 }
 
 #[test]
+fn elastic_uniform_run_uses_the_last_slot_without_spilling() {
+    let rows = &tied_rows(43)[..17];
+    let payload = binding_memory_bytes(&rows[0]) - std::mem::size_of::<Binding>()
+        + std::mem::size_of::<(Value, SortDirection)>();
+    for top_n in [None, Some((0, 24))] {
+        let slot = if top_n.is_some() {
+            std::mem::size_of::<TopNBinding>()
+        } else {
+            std::mem::size_of::<SortRunRow>()
+        };
+        let case = Case {
+            top_n,
+            output_bytes: 2048,
+            blocking_bytes: Some(rows.len() * (slot + payload)),
+            root_bytes: 128 * 1024,
+            ..Case::default()
+        };
+        let (result, output, snapshot) = run_case_with_memory(rows, case, true);
+        result.unwrap();
+        assert_eq!(output, expected_rows(rows, case));
+        assert!(!snapshot.classes.iter().any(|class| {
+            class.class == QueryMemoryClass::SpillStaging && class.peak_bytes > 0
+        }));
+    }
+}
+
+#[test]
 fn elastic_sort_and_top_n_spill_when_slot_growth_exceeds_blocking_budget() {
     let rows = tied_rows(43);
     for top_n in [None, Some((2, 12))] {
@@ -1232,6 +1259,7 @@ fn spilled_json_sort_keys_use_query_working_memory_during_merge_and_compaction()
                     assert_eq!(runs.len(), 2);
                 }
                 merge_sort_runs_with_output(
+                    None,
                     &runs,
                     &items,
                     &catalog,
@@ -1659,6 +1687,7 @@ fn elastic_encoded_merge_preserves_wide_rows_under_competing_grants() {
     use hawdb_qos::unstable::{ElasticBenefitPolicy, ElasticMemoryPolicy, ElasticMemoryPool};
     for (run_count, pool_kib, blocking_kib, benefit_aware) in [
         (2, 128, 32, false),
+        (7, 256, 128, true),
         (32, 128, 32, false),
         (32, 256, 128, false),
         (32, 128, 32, true),
@@ -1765,6 +1794,9 @@ fn elastic_encoded_merge_preserves_wide_rows_under_competing_grants() {
         if run_count == 2 {
             // A direct pair merge is not an intermediate compaction level.
             assert_eq!(passes.completed_compaction_passes, 0);
+        } else if run_count == 7 {
+            assert_eq!(passes.completed_compaction_passes, 1);
+            assert_eq!(merged.len(), 1);
         } else {
             // Fan-in is bounded to 2..=8. Even initially opaque runs gain key
             // bounds after their first merge, so later levels may widen.
@@ -1822,5 +1854,104 @@ fn elastic_encoded_merge_preserves_wide_rows_under_competing_grants() {
         drop((merged, owner, competing_lease, other));
         assert_eq!(ledger.snapshot().used_bytes, 0);
         assert_eq!(pool.snapshot().granted_bytes, 0);
+    }
+}
+
+#[test]
+fn elastic_final_replay_holds_descriptors_or_compacts_before_output() {
+    use hawdb_qos::unstable::{ElasticMemoryPolicy, ElasticMemoryPool};
+
+    for descriptors in [3, 8] {
+        let directory = Directory::new();
+        let files = crate::spill::pool::test_descriptors::TestSpillDescriptors::new(
+            &directory.0,
+            descriptors,
+        )
+        .unwrap();
+        let memory = ExecutionMemoryConfig {
+            query_memory_bytes: NonZeroUsize::new(512 * 1024).unwrap(),
+            blocking_operator_bytes: NonZeroUsize::new(64 * 1024).unwrap(),
+            min_spill_free_bytes: NonZeroU64::MIN,
+            spill_directory: directory.0.join("spill"),
+            ..ExecutionMemoryConfig::default()
+        };
+        let budget = NonZeroU64::new(memory.query_memory_bytes.get() as u64).unwrap();
+        let pool = ElasticMemoryPool::new(budget, NonZeroU64::MIN, NonZeroUsize::MIN).unwrap();
+        let policy = ElasticMemoryPolicy::new(NonZeroU64::MIN, NonZeroU64::MIN, budget).unwrap();
+        let owner = pool.request(policy).unwrap().try_admit().unwrap().unwrap();
+        let task = owner
+            .bind_task_context(RuntimeTaskContext::default())
+            .unwrap();
+        let ledger = QueryMemoryLedger::for_query(&memory, Some(&task))
+            .unwrap()
+            .with_file_descriptors(Some(files.io_context()));
+        let account = ledger.account(
+            QueryMemoryClass::BlockingState,
+            "replay",
+            memory.blocking_operator_bytes,
+        );
+        let mut spill = SpillBudgetTracker::with_ledger("replay", &memory, &ledger);
+        let items = [SortItem {
+            key: SortKey::Column("key".into()),
+            direction: SortDirection::Asc,
+        }];
+        let row = |key| Binding::scalar("key", Value::Int(key));
+        let mut runs = Vec::new();
+        for key in (0..8).rev() {
+            runs.push(
+                spill_sort_run(
+                    &mut vec![SortRunRow {
+                        ordinal: key as u64,
+                        sort_values: vec![(Value::Int(key), SortDirection::Asc)],
+                        binding: row(key),
+                    }],
+                    &mut spill,
+                    Some(&task),
+                )
+                .unwrap(),
+            );
+        }
+        let before = spill.used_bytes();
+        let merge = encoded::Merge::new(&items, &spill, Some(&task));
+        let (runs, replay) = merge
+            .prepare_output(runs, memory.blocking_operator_bytes, &account)
+            .unwrap();
+        if descriptors == 8 {
+            assert!(replay.is_some());
+            assert_eq!(runs.len(), 8);
+            assert_eq!(spill.used_bytes(), before);
+            assert_eq!(owner.memory_events().completed_compaction_passes, 0);
+        } else {
+            assert!(runs.len() <= 3);
+            assert!(spill.used_bytes() > before);
+            assert!(owner.memory_events().completed_compaction_passes > 0);
+        }
+        let mut rows = Vec::new();
+        merge
+            .emit(
+                &runs,
+                OperatorMemoryTracker::with_blocking_account(
+                    memory.blocking_operator_bytes,
+                    account,
+                ),
+                AccountedBindingBatch::with_ledger(
+                    "replay",
+                    2,
+                    memory.batch_payload_bytes,
+                    &ledger,
+                ),
+                (1, 5),
+                replay,
+                &mut |batch| {
+                    rows.extend(batch);
+                    Ok(BatchControl::Continue)
+                },
+            )
+            .unwrap();
+        assert_eq!(rows, (1..6).map(row).collect::<Vec<_>>());
+        assert!(files.metrics().high_water <= descriptors);
+        drop(runs);
+        assert_eq!(ledger.snapshot().used_bytes, 0);
+        assert_eq!(memory.spill_pool_snapshot().unwrap().active_runs, 0);
     }
 }

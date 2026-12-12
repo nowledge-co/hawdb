@@ -109,6 +109,12 @@ preserved headroom, retained ledger ownership and
 hard-limit/governor refusal. Executor sort tests also cover occupied and spare
 slot accounting for Sort and TopN, old/new backing overlap, custody during output
 callbacks, and exact spill results when slot growth reaches the blocking cap.
+A uniform 17-row Sort and TopN case fits the exact resident budget and must
+preserve tie order with zero spill staging, including replacement overlap.
+The elastic encoded merge fixture checks a seven-run tail with enough
+workspace for a single compaction pass, exact rows and cleanup on cancellation.
+Final replay tests require zero rewrite with eight admitted readers, bounded
+compaction with only three descriptors, exact SKIP/LIMIT and full release.
 The spill codec control copies an interned fixed-mode record to an elastic
 run, verifies exact re-encoding and cleanup, and checks the elastic writer's
 inline-key representation.

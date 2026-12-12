@@ -219,7 +219,7 @@ impl<'plan, 'runtime> SortOperator<'plan, 'runtime> {
             self.resident_slot_bytes,
             self.rows.len(),
             capacity,
-            capacity.saturating_mul(2).max(1),
+            usize::MAX,
             row_bytes,
             |additional| {
                 self.rows.try_reserve_exact(additional)?;
@@ -283,11 +283,11 @@ impl<'plan, 'runtime> SortOperator<'plan, 'runtime> {
                 &mut self.spill_budget,
                 self.task_context,
             )?);
-            self.tracker.reset();
         }
-        // Run generation reuses this allocation; merging no longer needs it.
+        // Release backing before surrendering its slot charge.
         self.rows = Vec::new();
-        self.runs = compact_sort_runs(
+        self.tracker.reset();
+        let (runs, replay) = prepare_sort_output(
             self.runs,
             self.items,
             self.catalog,
@@ -296,8 +296,10 @@ impl<'plan, 'runtime> SortOperator<'plan, 'runtime> {
             &self.blocking_account,
             self.task_context,
         )?;
+        self.runs = runs;
         self.record_memory_report(self.input_rows as usize);
         merge_sort_runs_with_output(
+            replay,
             &self.runs,
             self.items,
             self.catalog,
@@ -489,7 +491,7 @@ impl<'plan, 'runtime> TopNOperator<'plan, 'runtime> {
             self.resident_slot_bytes,
             self.heap.len(),
             capacity,
-            capacity.saturating_mul(2).max(1).min(self.retained),
+            self.retained,
             row_bytes,
             |additional| {
                 self.heap.try_reserve_exact(additional)?;
@@ -518,7 +520,7 @@ impl<'plan, 'runtime> TopNOperator<'plan, 'runtime> {
             if !self.heap.is_empty() {
                 self.spill_heap()?;
             }
-            self.runs = compact_sort_runs(
+            let (runs, replay) = prepare_sort_output(
                 self.runs,
                 self.items,
                 self.catalog,
@@ -527,8 +529,10 @@ impl<'plan, 'runtime> TopNOperator<'plan, 'runtime> {
                 &self.blocking_account,
                 self.task_context,
             )?;
+            self.runs = runs;
             self.record_memory_report();
             return merge_sort_runs_with_output(
+                replay,
                 &self.runs,
                 self.items,
                 self.catalog,
@@ -599,14 +603,32 @@ fn reserve_resident_slots(
     slot_bytes: usize,
     len: usize,
     capacity: usize,
-    target: usize,
+    limit: usize,
     row_bytes: usize,
     reserve: impl FnOnce(usize) -> std::result::Result<usize, std::collections::TryReserveError>,
 ) -> Result<()> {
     if slot_bytes == 0 || len < capacity {
         return Ok(());
     }
-    debug_assert!(target > len);
+    debug_assert!(limit > len);
+    let doubled = capacity.saturating_mul(2).max(1).min(limit);
+    // Near the end of a run, another doubling can force a spill even if
+    // the final rows fit. Estimate their width while the old buffer is
+    // still small enough to admit the replacement alongside it.
+    let target = if len > 0 && tracker.used_bytes >= tracker.budget_bytes / 3 {
+        let row_width = tracker.used_bytes.div_ceil(len);
+        let projected = tracker.budget_bytes / row_width;
+        let available = tracker
+            .budget_bytes
+            .saturating_sub(tracker.used_bytes)
+            .saturating_sub(row_bytes);
+        projected
+            .min(limit)
+            .min(available / slot_bytes)
+            .max(len + 1)
+    } else {
+        doubled
+    };
     let old_bytes = capacity.saturating_mul(slot_bytes);
     let requested = target.saturating_mul(slot_bytes);
     if tracker.would_exceed(requested.saturating_add(row_bytes)) {
@@ -617,7 +639,15 @@ fn reserve_resident_slots(
     }
     // Charge the full replacement before reallocating while the old backing
     // is live. Occupied slots are accounted here, separately from row payloads.
-    tracker.try_charge(requested)?;
+    let target = match tracker.try_charge(requested) {
+        Ok(()) => target,
+        Err(HawDBError::ResourceBudgetExceeded(_)) if target > doubled => {
+            tracker.try_charge(doubled * slot_bytes)?;
+            doubled
+        }
+        Err(error) => return Err(error),
+    };
+    let requested = target * slot_bytes;
     let actual_capacity = match reserve(target - len) {
         Ok(actual_capacity) => actual_capacity,
         Err(error) => {
@@ -725,6 +755,34 @@ pub fn spill_top_n_run(
     runtime_checkpoint(task_context)?;
     writer.finish()?;
     Ok(run)
+}
+
+fn prepare_sort_output(
+    runs: Vec<spill::SpillRun>,
+    items: &[SortItem],
+    catalog: &Catalog,
+    memory: &ExecutionMemoryConfig,
+    spill_budget: &SpillBudgetTracker,
+    blocking_account: &QueryMemoryAccount,
+    task_context: Option<&RuntimeTaskContext>,
+) -> Result<(Vec<spill::SpillRun>, Option<encoded::Replay>)> {
+    if !has_expression_key(items) {
+        return encoded::Merge::new(items, spill_budget, task_context).prepare_output(
+            runs,
+            memory.blocking_operator_bytes,
+            blocking_account,
+        );
+    }
+    compact_sort_runs(
+        runs,
+        items,
+        catalog,
+        memory,
+        spill_budget,
+        blocking_account,
+        task_context,
+    )
+    .map(|runs| (runs, None))
 }
 
 pub fn compact_sort_runs(
@@ -879,6 +937,7 @@ pub fn merge_sort_runs(
         "SortExec merge keys",
     );
     merge_sort_runs_with_output(
+        None,
         runs,
         items,
         catalog,
@@ -895,6 +954,7 @@ pub fn merge_sort_runs(
 
 #[allow(clippy::too_many_arguments)]
 fn merge_sort_runs_with_output(
+    replay: Option<encoded::Replay>,
     runs: &[spill::SpillRun],
     items: &[SortItem],
     catalog: &Catalog,
@@ -913,8 +973,8 @@ fn merge_sort_runs_with_output(
             runs,
             tracker,
             output,
-            skip_rows,
-            output_rows,
+            (skip_rows, output_rows),
+            replay,
             emit,
         );
     }
