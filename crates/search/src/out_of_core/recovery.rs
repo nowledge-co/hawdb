@@ -268,6 +268,9 @@ fn hash_file(path: &Path, object: ArtifactObject) -> Result<FileHash> {
     if file.metadata()?.len() != expected.byte_length {
         return Ok(FileHash::Length);
     }
+    // `ArtifactObject::reference` always yields format version 1 (checked when
+    // the selector is decoded), and `new` only fails for version 0, so this
+    // cannot fail for a decoded selector; it is not a damage signal either way.
     let mut writer =
         ObjectReferenceWriter::new(expected.kind, expected.format_version, expected.byte_length)
             .map_err(|error| HawDBError::StorageIntegrity(error.to_string()))?;

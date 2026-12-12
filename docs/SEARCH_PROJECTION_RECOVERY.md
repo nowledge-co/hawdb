@@ -47,6 +47,10 @@ runs before a host opens the projection, under the root's publication lease:
    raised returns `Err` with nothing changed, so the older generation is never
    served unfenced. (Tests: `fallback_with_externally_owned_kinds_raises_the_rows_fence`,
    `unreadable_ownership_records_refuse_the_fallback_and_change_nothing`.)
+   If switching the selector fails after the fence was raised, recovery
+   returns `Err` but the fence stays raised (the safe direction: the host
+   re-pushes rows it may not have needed to). Test:
+   `a_failing_fence_raise_refuses_the_fallback_before_switching_the_selector`.
 4. If the previous selector is absent, damaged or its closure was reclaimed,
    the result is `Unrecoverable` and nothing is changed. The host rebuilds
    from the graph (`rebuild_out_of_core_search_projection`).

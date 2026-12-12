@@ -600,3 +600,56 @@ fn unreadable_ownership_records_refuse_the_fallback_and_change_nothing() {
         fs::remove_dir_all(path).unwrap();
     }
 }
+
+/// The fence-raise step itself fails (its durable write cannot create its
+/// temporary): the recovery returns `Err` and the selector is not switched,
+/// nothing is quarantined, no evidence copy is made.
+#[test]
+fn a_failing_fence_raise_refuses_the_fallback_before_switching_the_selector() {
+    let path = build("recovery-fence-write-fails", 2);
+    record_external_kind(&path);
+    let active = selector(&path, OUT_OF_CORE_MANIFEST_FILE);
+    let previous = selector(&path, PREVIOUS_MANIFEST_FILE);
+    let newest = files_of(&active)
+        .difference(&files_of(&previous))
+        .next()
+        .cloned()
+        .unwrap();
+    corrupt(&path.join(newest), Corruption::FlipMiddle);
+    // The fence's temporary name is taken by a directory: only that write fails.
+    std::fs::create_dir(path.join(format!(
+        "{}.tmp.{}",
+        crate::projection_ownership::ROWS_MARKER,
+        std::process::id()
+    )))
+    .unwrap();
+    let names = |path: &Path| -> BTreeSet<String> {
+        std::fs::read_dir(path)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect()
+    };
+    let before = snapshot_dir(&path);
+    let before_names = names(&path);
+    // The ownership records are intact and readable: the failure comes from
+    // the fence write itself, not from reading or parsing a record.
+    assert!(crate::projection_ownership::read_recorded_kinds(&path)
+        .unwrap()
+        .is_some());
+    let outcome = recover_out_of_core_projection(&path, Default::default());
+    let error = outcome.clone().unwrap_err();
+    assert!(
+        !matches!(
+            error,
+            HawDBError::SearchProjectionOwnershipMarkerCorrupt { .. }
+        ),
+        "the record-read step must not be the failing one: {error:?}"
+    );
+    assert!(
+        error.to_string().to_lowercase().contains("directory"),
+        "the write of the fence temporary failed: {error}"
+    );
+    assert_eq!(snapshot_dir(&path), before, "selector and files unchanged");
+    assert_eq!(names(&path), before_names, "nothing quarantined or added");
+    fs::remove_dir_all(path).unwrap();
+}
