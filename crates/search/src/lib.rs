@@ -3108,8 +3108,12 @@ impl SearchIndex {
         };
         let mut magic = [0u8; 8];
         let mut file = fs::File::open(artifact)?;
-        std::io::Read::read_exact(&mut file, &mut magic).ok();
-        Ok(&magic != b"HDANN002")
+        match std::io::Read::read_exact(&mut file, &mut magic) {
+            Ok(()) => Ok(&magic != b"HDANN002"),
+            // A file shorter than the magic cannot be a graph artifact.
+            Err(error) if error.kind() == std::io::ErrorKind::UnexpectedEof => Ok(true),
+            Err(error) => Err(error.into()),
+        }
     }
 
     /// Governed repair of [`Self::vector_graph_repair_needed`]: publishes one
@@ -3204,6 +3208,11 @@ impl SearchIndex {
             };
             let generation =
                 out_of_core::next_generation(path, self.lexical_config.max_manifest_bytes.get())?;
+            // The exclusive publication lease is held: a spill left by a killed
+            // checkpoint is stale whatever this checkpoint builds. A failed
+            // sweep is only a disk leak: it is reported, never fatal.
+            #[cfg(feature = "vector-search")]
+            let spill_sweep = resident_diskann::artifact::sweep_stale_spills(publication_lease);
             #[cfg(feature = "vector-search")]
             let (generation, rabitq_bytes_written, rabitq) =
                 self.write_rabitq_projection(path, generation, task, publication_lease)?;
@@ -3261,11 +3270,18 @@ impl SearchIndex {
                         sha256: snapshot.encoded_sha256.to_string(),
                     });
             }
-            Ok(snapshot.finish(
+            #[cfg_attr(not(feature = "vector-search"), allow(unused_mut))]
+            let mut report = snapshot.finish(
                 publication.generation,
                 projection_bytes_written,
                 Some(SearchProjectionCleanupOutcome::from(&cleanup)),
-            ))
+            );
+            #[cfg(feature = "vector-search")]
+            {
+                report.stale_spills_removed = spill_sweep.removed;
+                report.stale_spill_sweep_failures = spill_sweep.failures;
+            }
+            Ok(report)
         })();
         if let Some(telemetry) = &self.telemetry {
             let (byte_count, generation) = result
@@ -3300,9 +3316,6 @@ impl SearchIndex {
         task: &RuntimeTaskContext,
         publication: &out_of_core::SearchProjectionPublishLease,
     ) -> Result<(u64, u64, Option<out_of_core::ResidentRaBitQArtifact>)> {
-        // The exclusive publication lease is held: a spill left by a killed
-        // checkpoint is stale whatever this checkpoint builds.
-        resident_diskann::artifact::sweep_stale_spills(path)?;
         if self
             .documents
             .values()

@@ -1492,3 +1492,20 @@ fn a_spill_left_by_a_killed_checkpoint_is_swept_and_the_graph_is_correct() {
     drop(index);
     std::fs::remove_dir_all(root).unwrap();
 }
+
+#[test]
+fn a_truncated_vector_artifact_counts_as_graphless_not_as_an_error() {
+    let root = std::env::temp_dir().join(format!(
+        "hawdb-truncated-artifact-{}",
+        hawdb_core::generate_uuidv7().unwrap()
+    ));
+    let mut index = SearchIndex::open(&root).unwrap();
+    index.upsert(document(0, Some(vec![1.0, 0.0]))).unwrap();
+    index.checkpoint().unwrap();
+    assert!(!index.vector_graph_repair_needed().unwrap());
+    let (_, artifact) = crate::latest_rabitq_artifact(&root).unwrap().unwrap();
+    std::fs::write(artifact, b"HD").unwrap();
+    assert!(index.vector_graph_repair_needed().unwrap());
+    drop(index);
+    std::fs::remove_dir_all(root).unwrap();
+}
