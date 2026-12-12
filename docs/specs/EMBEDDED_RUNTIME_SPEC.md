@@ -391,9 +391,19 @@ append coverage is defined by the
 [MVCC commit validation protocol](../MVCC_COMMIT_VALIDATION_PROTOCOL.md).
 
 A pessimistic concurrent transaction obtains locks before statement execution.
-Supported relational primary-key lookups and inserts may use shared or
-exclusive point/range spans. Statements whose complete access span cannot be
-derived conservatively use a database-wide lock. Graph mutations are first
+Ordinary relational `SELECT` queries without `FOR SHARE` / `FOR UPDATE` remain
+pinned snapshot reads and acquire no logical lock. Locking `SELECT ... FOR SHARE`
+/ `FOR UPDATE`, `INSERT` (including `ON CONFLICT DO NOTHING` and resident-absent
+`ON CONFLICT DO UPDATE`), `UPDATE`, and `DELETE` over public keyed tables may use
+shared or exclusive point/range spans on the primary key, unique constraints, or
+non-partial secondary indexes (with bounded key discovery across key/index
+namespaces), escalating to relational table locks for joins, keyless tables,
+unindexed/non-key predicates, missing `WHERE` on mutations,
+non-literal/non-parameter secondary-index updates, or discovery-budget overflow.
+Strict Append statements, DDL, constraint-key updates, deletes on
+foreign-key-referenced parent tables, unknown/non-public tables, and statements
+whose complete access span cannot be derived conservatively use a database-wide
+lock. Graph mutations are first
 staged in a COW statement workspace to derive concrete node, relationship,
 allocation, node-delete-guard, and typed adjacency identities. The workspace is
 then restored, the normalized lock set is acquired, and the statement is

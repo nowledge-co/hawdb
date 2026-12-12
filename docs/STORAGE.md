@@ -977,10 +977,10 @@ Strict Append mutation: the commit sequencer may safely restage it so
 concurrent idempotent writers converge to one inserted result and deterministic
 conflict no-ops. Pessimistic
 transactions acquire locks on first use rather than at `BEGIN`. The lock table
-supports compatible shared
-locks, conflicting exclusive locks, inclusive point locks, bounded ranges with
-inclusive or exclusive endpoints, and an unbounded database target that
-overlaps every finer-grained resource.
+supports compatible shared locks, conflicting exclusive locks, inclusive point
+locks, bounded ranges with inclusive or exclusive endpoints, relational table
+locks, graph entity and constraint targets, and an unbounded database target
+that overlaps every finer-grained resource.
 
 Hosts that govern writer concurrency can acquire a mutation `RuntimePermit`
 from their existing governor and call
@@ -994,14 +994,47 @@ mutation staging still uses `MutationLimits`; this is not complete allocation
 accounting. Plain transactions remain caller-managed. See the
 [ownership proof](tla/TRANSACTION_ADMISSION_LEASE_PROOF.md).
 
-Simple PostgreSQL reads over a primary key acquire shared point or range locks.
-Full-table reads acquire the full primary-key range. `INSERT` and `ON CONFLICT
-DO NOTHING` acquire exclusive points for the primary key and every declared
-unique key, plus shared points for referenced foreign keys. This permits
-disjoint primary-key inserts prepared from the same COW epoch to publish in
-separate WAL epochs. SQL updates, deletes, schema changes, joins, non-primary-key
-predicates, graph mutations, and query shapes whose complete access set cannot
-be proven acquire the database target conservatively. The fallback is part of
+Plain PostgreSQL `SELECT`, CTE/set-operation queries, and non-`ANALYZE`
+`EXPLAIN` over ordinary relational tables execute as pinned snapshot reads and
+acquire no logical lock (`EXPLAIN ANALYZE` delegates to its inner `SELECT`, and
+locking clauses on system/virtual catalog reads or CTE/set-operation queries are
+rejected). `SELECT ... FOR SHARE` (shared) and `SELECT ... FOR UPDATE`
+(exclusive) over a single public keyed table acquire point or range lock(s) on
+the primary key, a unique constraint, or a non-partial secondary index (no lock
+when the derived range is empty), or the unbounded primary-key range when
+`WHERE` is omitted; when a secondary-index guard is chosen, a bounded
+key-discovery probe locks the matching primary keys and escalates to a
+relational table lock if its bounds are exceeded. Locking reads with
+unindexed/non-key predicates, on keyless tables, or with joins acquire
+relational table lock(s) on the referenced table(s); non-public or unknown
+tables acquire the database target.
+
+`INSERT`, `ON CONFLICT DO NOTHING`, and `ON CONFLICT DO UPDATE` (when every
+conflict key is proved absent in an authoritative resident map with no
+intra-batch duplicate) acquire exclusive point locks for the primary key (or an
+exclusive relational table lock on keyless tables) and every declared unique
+constraint and secondary index, plus shared point locks for non-NULL referenced
+foreign keys; other `ON CONFLICT DO UPDATE` shapes fall back to the exclusive
+database target. This permits disjoint primary-key inserts prepared from the
+same COW epoch to publish in separate WAL epochs. Single-table `UPDATE` and
+`DELETE` over a public keyed table acquire exclusive point or range lock(s) on
+the primary key, a unique constraint, or a non-partial secondary index (plus
+bounded key-discovery point locks across all key/index namespaces when secondary
+keys exist or a secondary-index guard is used, including both old and new keys
+for literal/parameter updates to non-unique indexed columns); non-key/unindexed
+predicates, missing `WHERE`, keyless tables, non-literal/non-parameter
+assignments to non-unique indexed columns, and discovery-budget escalations
+acquire an exclusive relational table lock. `UPDATE` assignments modifying a
+primary-key, unique, or foreign-key column, `DELETE` on tables referenced by
+another table's foreign key, and unknown or non-public tables acquire the
+exclusive database target. Strict Append reads acquire a shared database lock
+and Strict Append writes or DDL acquire an exclusive database lock; schema
+changes and context/catalog-changing `BRANCH` statements acquire the exclusive
+database target, while read-only `BRANCH` inspection acquires a shared database
+lock. Graph mutations acquire fine-grained staged graph locks and fall back to
+the database target for schema changes or unsupported access shapes. Any
+remaining query shape whose complete access set cannot be proven falls back
+conservatively to the table or database target; the fallback is part of
 correctness, not a silent unlocked path.
 
 A pessimistic transaction that waits before its first successful statement
