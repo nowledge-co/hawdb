@@ -58,7 +58,7 @@ pub struct SearchProjectionCheckpoint {
 #[derive(Debug)]
 pub(super) struct DeferredProjectionSync {
     root: PathBuf,
-    scope: hawdb_storage::durability::DeferredSyncScope,
+    pub(super) scope: hawdb_storage::durability::DeferredSyncScope,
     max_publications: u64,
     max_bytes: u64,
     /// The graph commit epoch the last durable generation covers (read before
@@ -155,6 +155,10 @@ impl Drop for DeferredProjectionSync {
 
 /// Explicit development maintenance for an already bootstrapped projection.
 /// This mode does not certify production serving or authorize storage cutover.
+///
+/// `#[non_exhaustive]`: build it with [`Default`] and the `with_*` methods (or
+/// assign fields of a default value); a later field no longer breaks hosts.
+#[non_exhaustive]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct IncrementalSearchMaintenanceOptions {
     pub reader_config: SearchOutOfCoreConfig,
@@ -185,6 +189,43 @@ impl Default for IncrementalSearchMaintenanceOptions {
 }
 
 impl IncrementalSearchMaintenanceOptions {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn with_reader_config(mut self, reader_config: SearchOutOfCoreConfig) -> Self {
+        self.reader_config = reader_config;
+        self
+    }
+
+    pub fn with_build_options(
+        mut self,
+        build_options: SearchOutOfCoreGenerationBuildOptions,
+    ) -> Self {
+        self.build_options = build_options;
+        self
+    }
+
+    pub fn with_working_memory_bytes(mut self, working_memory_bytes: NonZeroU64) -> Self {
+        self.working_memory_bytes = working_memory_bytes;
+        self
+    }
+
+    /// When the projection's files are made durable (default
+    /// [`SearchProjectionDurability::PerPublish`]).
+    pub fn with_projection_durability(mut self, durability: SearchProjectionDurability) -> Self {
+        self.projection_durability = durability;
+        self
+    }
+
+    /// With `AtCheckpoint`: the unsynced publication count and byte total at
+    /// which the next publication runs a checkpoint inline.
+    pub fn with_unsynced_limits(mut self, publications: NonZeroU64, bytes: NonZeroU64) -> Self {
+        self.max_unsynced_publications = publications;
+        self.max_unsynced_bytes = bytes;
+        self
+    }
+
     pub(super) fn validate(&self) -> Result<()> {
         if self.build_options.source_graph_commit_epoch.is_some()
             || self

@@ -403,12 +403,25 @@ pub(crate) struct DeferredSyncCounters {
     file_bytes: std::sync::atomic::AtomicU64,
 }
 
+/// A synchronous failure injected into [`DeferredSyncScope::sync_tree`] by
+/// tests: the `after`-th file (or directory) sync fails with an I/O error.
+#[cfg(any(test, feature = "test-support"))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DeferredSyncFault {
+    /// Fail the file sync with this zero-based index in the walk.
+    File { after: u64 },
+    /// Fail the directory sync with this zero-based index (deepest first).
+    Directory { after: u64 },
+}
+
 /// Registration of one root whose file and directory syncs are deferred.
 #[derive(Debug)]
 pub struct DeferredSyncScope {
     root: PathBuf,
     id: u64,
     counters: Arc<DeferredSyncCounters>,
+    #[cfg(any(test, feature = "test-support"))]
+    fault: std::sync::Mutex<Option<DeferredSyncFault>>,
 }
 
 impl DeferredSyncScope {
@@ -433,7 +446,13 @@ impl DeferredSyncScope {
         let counters = Arc::new(DeferredSyncCounters::default());
         scopes.push((root.clone(), id, Arc::clone(&counters)));
         DEFERRED_SYNC_ACTIVE.store(true, std::sync::atomic::Ordering::SeqCst);
-        Ok(Self { root, id, counters })
+        Ok(Self {
+            root,
+            id,
+            counters,
+            #[cfg(any(test, feature = "test-support"))]
+            fault: std::sync::Mutex::new(None),
+        })
     }
 
     pub fn root(&self) -> &Path {
@@ -455,7 +474,11 @@ impl DeferredSyncScope {
             .counters
             .file_bytes
             .swap(0, std::sync::atomic::Ordering::AcqRel);
-        match sync_tree_now(&self.root) {
+        #[cfg(any(test, feature = "test-support"))]
+        let fault = *self.fault.lock().unwrap_or_else(|error| error.into_inner());
+        #[cfg(not(any(test, feature = "test-support")))]
+        let fault = None;
+        match sync_tree_now(&self.root, fault) {
             Ok(counts) => Ok(counts),
             Err(error) => {
                 // The tree is not durable: keep counting what was pending.
@@ -468,6 +491,13 @@ impl DeferredSyncScope {
                 Err(error)
             }
         }
+    }
+
+    /// Test hook: make the next [`Self::sync_tree`] calls fail at `fault`
+    /// (`None` clears it).
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn inject_sync_fault(&self, fault: Option<DeferredSyncFault>) {
+        *self.fault.lock().unwrap_or_else(|error| error.into_inner()) = fault;
     }
 
     /// Publications (root directory syncs) and file bytes deferred since the
@@ -552,8 +582,18 @@ impl DeferredSyncCounters {
     }
 }
 
-fn sync_tree_now(root: &Path) -> io::Result<(u64, u64)> {
-    fn walk(dir: &Path, files: &mut u64, dirs: &mut Vec<PathBuf>) -> io::Result<()> {
+#[cfg(any(test, feature = "test-support"))]
+type InjectedFault = Option<DeferredSyncFault>;
+#[cfg(not(any(test, feature = "test-support")))]
+type InjectedFault = Option<std::convert::Infallible>;
+
+fn sync_tree_now(root: &Path, fault: InjectedFault) -> io::Result<(u64, u64)> {
+    fn walk(
+        dir: &Path,
+        files: &mut u64,
+        dirs: &mut Vec<PathBuf>,
+        fault: &InjectedFault,
+    ) -> io::Result<()> {
         dirs.push(dir.to_path_buf());
         let entries = match std::fs::read_dir(dir) {
             Ok(entries) => entries,
@@ -572,10 +612,16 @@ fn sync_tree_now(root: &Path) -> io::Result<(u64, u64)> {
                 Err(error) => return Err(error),
             };
             if file_type.is_dir() {
-                walk(&entry.path(), files, dirs)?;
+                walk(&entry.path(), files, dirs, fault)?;
             } else if file_type.is_file() {
                 match std::fs::File::open(entry.path()) {
                     Ok(file) => {
+                        #[cfg(any(test, feature = "test-support"))]
+                        if matches!(fault, Some(DeferredSyncFault::File { after }) if *after == *files)
+                        {
+                            return Err(io::Error::other("injected file fsync failure"));
+                        }
+                        let _ = fault;
                         file.sync_all()?;
                         *files += 1;
                     }
@@ -588,11 +634,16 @@ fn sync_tree_now(root: &Path) -> io::Result<(u64, u64)> {
     }
     let mut files = 0;
     let mut dirs = Vec::new();
-    walk(root, &mut files, &mut dirs)?;
+    walk(root, &mut files, &mut dirs, &fault)?;
     let mut synced_dirs = 0;
     for dir in dirs.iter().rev() {
         match std::fs::File::open(dir) {
             Ok(handle) => {
+                #[cfg(any(test, feature = "test-support"))]
+                if matches!(fault, Some(DeferredSyncFault::Directory { after }) if after == synced_dirs)
+                {
+                    return Err(io::Error::other("injected directory fsync failure"));
+                }
                 handle.sync_all()?;
                 synced_dirs += 1;
             }

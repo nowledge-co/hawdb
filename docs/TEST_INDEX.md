@@ -5721,7 +5721,10 @@ recovers to the synced generation, reopens and holds exactly the documents the c
 and the same image without the synced selector is `Unrecoverable` (the pre-change outcome that sent
 the host to a full rebuild); cleanup and reclaim keep every file of the synced generation across
 compactions; the unsynced limits run a checkpoint inline; the change-log window never starts after
-the last durable epoch under graph writes with a small window. Replay with
+the last durable epoch under graph writes with a small window; a file or directory sync that fails during a
+checkpoint (injected through `DeferredSyncScope::inject_sync_fault`) leaves the synced selector, the pending
+counters and the covered epoch untouched, reports the error and leaves no temporary link, and the next
+successful checkpoint advances the synced selector. Replay with
 `cargo test --locked -p hawdb-storage --lib deferred_scope_tests`,
 `cargo test --locked -p hawdb-search --lib synced_selector_protects` and
 `cargo test --locked -p hawdb --all-features --lib search_projection_checkpoint_sync_tests`.

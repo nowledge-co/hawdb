@@ -404,3 +404,93 @@ fn the_change_log_window_never_slides_past_the_last_durable_epoch() {
         "the change-log guard never forced a checkpoint ({forced})"
     );
 }
+
+fn inject(
+    handle: &EmbeddedStoreHandle,
+    fault: Option<hawdb_storage::durability::DeferredSyncFault>,
+) {
+    let store = handle.read_store().unwrap();
+    store
+        .out_of_core_search_projection()
+        .unwrap()
+        .deferred_sync
+        .as_ref()
+        .unwrap()
+        .scope
+        .inject_sync_fault(fault);
+}
+
+/// A file or directory sync that fails during a checkpoint must not move the
+/// synced selector, must be reported (not reported as success), must keep the
+/// deferred work pending, and a later successful checkpoint advances normally.
+#[test]
+#[cfg(feature = "background-maintenance")]
+fn a_failed_sync_during_a_checkpoint_records_nothing_and_a_later_one_advances() {
+    use hawdb_storage::durability::DeferredSyncFault;
+    for (name, fault) in [
+        ("file", DeferredSyncFault::File { after: 0 }),
+        ("late_file", DeferredSyncFault::File { after: 5 }),
+        ("directory", DeferredSyncFault::Directory { after: 0 }),
+    ] {
+        let (root, handle) = fresh_store(
+            &format!("ckpt_sync_fault_{name}"),
+            SearchProjectionDurability::AtCheckpoint,
+            None,
+        );
+        let search = root.join("search");
+        publish(&handle, BOOTSTRAP_DOCUMENTS + 1);
+        handle.checkpoint_search_projection().unwrap();
+        let synced_before = std::fs::read(search.join(SYNCED_SELECTOR_FILE)).unwrap();
+        publish(&handle, BOOTSTRAP_DOCUMENTS + 2);
+        publish(&handle, BOOTSTRAP_DOCUMENTS + 3);
+        let (pending_publications, pending_bytes, _) =
+            handle.search_projection_unsynced().unwrap().unwrap();
+        let synced_epoch = handle.search_projection_synced_epoch().unwrap();
+
+        inject(&handle, Some(fault));
+        let error = handle.checkpoint_search_projection().unwrap_err();
+        assert!(error.to_string().contains("injected"), "{name}: {error}");
+        // Nothing was recorded: the durable generation is the old one.
+        assert_eq!(
+            std::fs::read(search.join(SYNCED_SELECTOR_FILE)).unwrap(),
+            synced_before,
+            "{name}: the synced selector moved after a failed sync"
+        );
+        assert!(
+            files(&search).iter().all(|file| !file.contains(".link.")),
+            "{name}: a temporary link was left behind"
+        );
+        // The deferred work is still pending, the error is reported, the
+        // covered epoch did not advance.
+        let (publications, bytes, last_error) =
+            handle.search_projection_unsynced().unwrap().unwrap();
+        assert!(
+            publications >= pending_publications && bytes >= pending_bytes,
+            "{name}"
+        );
+        assert!(
+            last_error.is_some_and(|error| error.contains("injected")),
+            "{name}"
+        );
+        assert_eq!(
+            handle.search_projection_synced_epoch().unwrap(),
+            synced_epoch
+        );
+
+        // Once the failure is gone the next checkpoint succeeds and moves the
+        // synced selector to the active one.
+        inject(&handle, None);
+        handle.checkpoint_search_projection().unwrap();
+        let active =
+            std::fs::read(search.join("search_projection.out_of_core.manifest.hawdb")).unwrap();
+        assert_eq!(
+            std::fs::read(search.join(SYNCED_SELECTOR_FILE)).unwrap(),
+            active
+        );
+        assert_ne!(active, synced_before, "{name}");
+        assert_eq!(
+            handle.search_projection_unsynced().unwrap(),
+            Some((0, 0, None))
+        );
+    }
+}
