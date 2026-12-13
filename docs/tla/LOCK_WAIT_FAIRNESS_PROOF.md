@@ -133,13 +133,22 @@ entry does not consume another credit; changing a still-pending request fails.
 Removal refunds its exact recorded estimate. Granted locks retain their own
 separate admission limits.
 
-The auxiliary index stops retaining edges once the combined hard and FIFO
-edge count exceeds the queue entry limit (65,536 by default). It then uses
-the original scan path and conservative notifications until the queue drains.
-This bounds retained graph growth without rejecting a legal wait. Index
-nodes, reverse sets and one signal per pending transaction are additional
-memory outside the queue's byte estimate. A dense admission can transiently
-construct one additional row before falling back.
+The auxiliary index checks the combined hard and FIFO edge budget before
+insertion, including the pending row and edges added by a grant. The budget
+equals the queue entry limit (65,536 by default). If a blocked row would
+overflow it, successful enqueue switches to scans and conservative notifications
+until the queue drains. A rejected enqueue leaves the index intact.
+
+In scan mode a queue of at most 64 entries can use one word per waiter
+plus one mask for an external requester. Larger queues test direct conflicts
+only. The grant gate references only the requester's locks. Cycle detection
+groups granted lock references by queued owner and retains a sorted list
+of undiscovered candidates plus the root. Once BFS discovers a blocker its
+shortest parent is fixed, so only an edge back to the root can still matter
+for a discovered vertex. This keeps auxiliary space linear in admitted
+requests and grants even when every pair conflicts. Sparse searches can
+still revisit undiscovered candidates. Index nodes, temporary storage and
+one signal per pending transaction are outside the queue's byte estimate.
 
 These are metadata admission bounds, not process RSS bounds. Allocator capacity,
 caller-owned request arrays, transaction state and temporary graph traversal

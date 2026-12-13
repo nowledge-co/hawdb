@@ -357,3 +357,109 @@ fn wakes_cover_every_waiter_that_becomes_grantable_in_fallback_mode() {
     let (_, dropped) = wake_is_complete(10, true, Some(3), 4096);
     assert!(dropped, "the wait index was never dropped");
 }
+
+#[test]
+#[ignore = "manual dense fallback comparison"]
+fn measure_wait_queue_dense_fallback() {
+    for n in [65_u64, 128, 256, 512] {
+        let mut s = LockScheduler::default();
+        let db = LockRequest::database(Exclusive);
+        for id in 1..=n {
+            s.locks.grant(id, node(id)).unwrap();
+            s.queue.enqueue(n + id, &db).unwrap();
+        }
+        s.index = None;
+        for cycle in [false, true] {
+            let mut samples = Vec::new();
+            for _ in 0..11 {
+                let start = std::time::Instant::now();
+                if cycle {
+                    s.queue.check_deadlock(2 * n, &s.locks).unwrap();
+                } else {
+                    assert_eq!(
+                        s.queue.blockers_for_holder(1, &node(n + 1), &s.locks).len(),
+                        0
+                    );
+                }
+                samples.push(start.elapsed().as_micros());
+            }
+            samples.sort_unstable();
+            println!(
+                "dense waiters={n} owners={n} cycle={cycle} p50_us={}",
+                samples[5]
+            );
+        }
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn wait_queue_dense_fallback_bounds_allocation_traffic() {
+    use crate::test_allocator::AllocationObservation;
+
+    let mut s = LockScheduler::default();
+    let n = 512;
+    let db = LockRequest::database(Exclusive);
+    for id in 1..=n {
+        s.locks.grant(id, node(id)).unwrap();
+    }
+    // One row uses all the edge credits. The next must not materialize
+    // another full row before falling back.
+    s.queue.limits.max_entries = n as usize;
+    assert!(!s.try_acquire(n + 1, &db, |_| {}).unwrap());
+    assert_eq!(s.index.as_ref().unwrap().edges, n as usize);
+    let observation = AllocationObservation::start_all();
+    assert!(!s.try_acquire(n + 2, &db, |_| {}).unwrap());
+    let admission = observation.finish_bytes();
+    assert!(s.index.is_none());
+    assert!(
+        admission < 4096,
+        "fallback admission allocated {admission} bytes"
+    );
+    for id in 3..=n {
+        s.queue.enqueue(n + id, &db).unwrap();
+    }
+    // Every pending request conflicts with all owners and all older rows.
+    // Bound cumulative allocation including freed rows, not just live bytes.
+    let observation = AllocationObservation::start_all();
+    assert!(s
+        .queue
+        .blockers_for_holder(1, &node(n + 1), &s.locks)
+        .is_empty());
+    assert!(!s.try_acquire(2 * n, &db, |_| {}).unwrap());
+    let bytes = observation.finish_bytes();
+    assert!(
+        bytes <= 512 * n as usize,
+        "dense fallback allocated {bytes} bytes"
+    );
+    assert!(s.index.is_none());
+}
+
+#[test]
+fn wait_queue_direct_scan_preserves_shortest_cycle_and_fifo() {
+    let mut s = LockScheduler::default();
+    s.locks.grant(1, node(1)).unwrap();
+    s.locks.grant(2, node(2)).unwrap();
+    s.queue.enqueue(2, &node(1)).unwrap();
+    for id in 3..=66 {
+        s.queue.enqueue(id, &node(id)).unwrap();
+    }
+    s.queue.enqueue(1, &node(2)).unwrap();
+    let cycle = s.queue.check_deadlock(1, &s.locks).unwrap_err();
+    assert_eq!(
+        cycle.to_string(),
+        super::super::deadlock_error(1, &[1, 2, 1]).to_string()
+    );
+    s.queue.remove(1);
+    s.queue.remove(2);
+    s.queue
+        .enqueue(70, &LockRequest::database(Exclusive))
+        .unwrap();
+    s.queue.enqueue(71, &node(80)).unwrap();
+    s.queue.enqueue(1, &node(80)).unwrap();
+    let cycle = s.queue.check_deadlock(1, &s.locks).unwrap_err();
+    assert_eq!(
+        cycle.to_string(),
+        super::super::deadlock_error(1, &[1, 71, 70, 1]).to_string()
+    );
+}

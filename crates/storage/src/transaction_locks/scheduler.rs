@@ -196,13 +196,52 @@ impl LockScheduler {
         )
     }
 
-    fn bound_index(&mut self) {
+    // Restrict the temporary row as well as the published graph. A single
+    // broad request may conflict with every owner and every older waiter.
+    fn dependencies(
+        &self,
+        id: u64,
+        request: &LockRequest,
+        mut remaining: usize,
+    ) -> Option<Dependencies> {
+        let mut deps = Dependencies::default();
+        for held in &self.locks.locks {
+            if held.transaction_id != id
+                && requests_conflict(&held.request, request)
+                && !deps.hard.contains(&held.transaction_id)
+            {
+                remaining = remaining.checked_sub(1)?;
+                deps.hard.insert(held.transaction_id);
+            }
+        }
+        for older in &self.queue.requests {
+            if requests_conflict(&older.request, request) {
+                remaining = remaining.checked_sub(1)?;
+                deps.fifo.insert(older.transaction_id);
+            }
+        }
+        Some(deps)
+    }
+
+    fn blocked_by_scan(&self, id: u64, request: &LockRequest) -> bool {
         if self
-            .index
-            .as_ref()
-            .is_some_and(|g| g.edges > self.queue.limits.max_entries)
+            .locks
+            .locks
+            .iter()
+            .any(|h| h.transaction_id != id && requests_conflict(&h.request, request))
         {
-            self.index = None;
+            return true;
+        }
+        if self.queue.requests.len() > MAX_INDIRECT_WAITERS {
+            self.queue
+                .direct_blockers(id, request, &self.locks)
+                .next()
+                .is_some()
+        } else {
+            !self
+                .queue
+                .blockers_for_holder(id, request, &self.locks)
+                .is_empty()
         }
     }
 
@@ -250,18 +289,24 @@ impl LockScheduler {
     fn granted(&mut self, id: u64, request: &LockRequest) {
         if let Some(g) = &mut self.index {
             for r in &self.queue.requests {
-                if requests_conflict(&r.request, request)
-                    && g.outgoing
-                        .get_mut(&r.transaction_id)
-                        .expect("indexed waiter")
-                        .hard
-                        .insert(id)
-                {
-                    g.incoming.entry(id).or_default().insert(r.transaction_id);
-                    g.edges += 1;
+                if !requests_conflict(&r.request, request) {
+                    continue;
                 }
+                let deps = g
+                    .outgoing
+                    .get_mut(&r.transaction_id)
+                    .expect("indexed waiter");
+                if deps.hard.contains(&id) {
+                    continue;
+                }
+                if g.edges == self.queue.limits.max_entries {
+                    self.index = None;
+                    return;
+                }
+                deps.hard.insert(id);
+                g.incoming.entry(id).or_default().insert(r.transaction_id);
+                g.edges += 1;
             }
-            self.bound_index();
         }
     }
 
@@ -305,21 +350,15 @@ impl LockScheduler {
         }
         let mut fresh = None;
         let blocked = if let Some(g) = &self.index {
-            let deps = if waiting {
-                &g.outgoing[&id]
-            } else {
-                fresh.insert(Dependencies {
-                    hard: self.locks.blockers(id, request),
-                    fifo: self.queue.blockers(id, request),
-                })
-            };
-            !deps.hard.is_empty() || !g.blockers(id, deps).is_empty()
+            if !waiting {
+                fresh = self.dependencies(id, request, self.queue.limits.max_entries - g.edges);
+            }
+            match g.outgoing.get(&id).or(fresh.as_ref()) {
+                Some(deps) => !deps.hard.is_empty() || !g.blockers(id, deps).is_empty(),
+                None => self.blocked_by_scan(id, request),
+            }
         } else {
-            !self.locks.blockers(id, request).is_empty()
-                || !self
-                    .queue
-                    .blockers_for_holder(id, request, &self.locks)
-                    .is_empty()
+            self.blocked_by_scan(id, request)
         };
         if !blocked {
             if waiting {
@@ -336,7 +375,9 @@ impl LockScheduler {
                     .as_mut()
                     .expect("active wait index")
                     .insert(id, deps);
-                self.bound_index();
+            } else {
+                // Publish fallback only after successful queue admission.
+                self.index = None;
             }
         }
         let check = self.index.as_ref().map_or_else(

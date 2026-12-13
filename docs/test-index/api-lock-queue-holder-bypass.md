@@ -2,7 +2,7 @@
 
 Owner: `transaction_locks::scheduler::tests`; `api::concurrent::coordinator::lock_wait_tests::lock_wait_queue_new_edge_wakes_indirectly_blocked_holder`; `api::concurrent::coordinator::lock_wait_tests::lock_wait_queue_lets_a_lock_holder_pass_a_queued_database_exclusive`; `api::concurrent::coordinator::lock_wait_tests::lock_wait_queue_still_detects_a_real_two_transaction_cycle`; `transaction_locks::tests::wait_queue_lets_a_holder_pass_a_waiter_that_waits_for_it`; `transaction_locks::tests::wait_queue_detects_real_lock_cycles_and_forgets_stale_dependencies`; `api::concurrent::coordinator::lock_wait_tests::lock_wait_queue_holder_passes_repeatedly_and_new_arrivals_stay_behind`; `api::concurrent::coordinator::lock_wait_tests::lock_wait_queue_holder_passes_a_waiter_that_only_indirectly_waits_for_it`; `transaction_locks::tests::wait_queue_lets_a_holder_pass_indirect_waiters_but_not_past_the_cap`; `transaction_locks::tests::wait_queue_matches_independent_dependency_graph`; `embedded_store::tests::search_compaction_2098_tests::measure_compaction_with_lock_holding_writers` (manual, ignored)
 Lane: `//:hawdb_unit_general_tests` (existing root lane of `api::concurrent::*`); `//crates/storage:hawdb_storage_tests` (existing storage unit lane of `transaction_locks::tests`)
-Replay: `cargo test --locked -p hawdb-storage --lib measure_wait_queue_index -- --ignored --nocapture`; `cargo test --locked -p hawdb --lib measure_wait_queue_handoff -- --ignored --nocapture`; `cargo test --locked -p hawdb --lib lock_wait_queue`; `cargo test --locked -p hawdb-storage --lib wait_queue`; `cargo test --locked -p hawdb --lib measure_compaction_with_lock_holding_writers -- --ignored --nocapture`
+Replay: `cargo test --locked -p hawdb-storage --lib measure_wait_queue_dense_fallback -- --ignored --nocapture`; `cargo test --locked -p hawdb-storage --lib measure_wait_queue_index -- --ignored --nocapture`; `cargo test --locked -p hawdb --lib measure_wait_queue_handoff -- --ignored --nocapture`; `cargo test --locked -p hawdb --lib lock_wait_queue`; `cargo test --locked -p hawdb-storage --lib wait_queue`; `cargo test --locked -p hawdb --lib measure_compaction_with_lock_holding_writers -- --ignored --nocapture`
 
 A queued request no longer blocks a requester that it (or a waiter behind it) waits for,
 directly (a lock the requester holds) or indirectly through other waiters (bounded to 64 queued entries; longer queues retain only direct exceptions) (`LockWaitQueue::blockers_for_holder`); queueing
@@ -25,9 +25,16 @@ The incremental index tests compare hard edges, queue priority, reverse
 dependencies and cycle paths to full scans after 4,096 state transitions.
 They cover savepoint restoration, dense fallback, queue limit crossings and
 an arrival that enables a sleeping holder before anyone releases a lock.
-Both manual measurements are ignored in CI. The chain probe compares indexed
+All three manual measurements are ignored in CI. The chain probe compares indexed
 and scanned checks with 513 held locks. The independent handoff probe wakes
 8/32/64/128/512 parked workers one at a time and measures release to acquisition
 receipt, including scheduling and channel overhead. Run it serially on a host
 with sufficient thread capacity. These are lock microbenchmarks, not database
 transaction throughput or a wall-clock service guarantee.
+
+The dense fallback probe pairs 65/128/256/512 distinct owners with as many
+database-exclusive waiters and reports median grant-filter and deadlock-check
+times separately. The native regression uses the thread-local test allocator
+to bound total allocation traffic at the index limit and during a 512-waiter
+recheck. The cycle tests pin ownership and FIFO paths above the indirect
+limit. Wall-clock measurements are manual diagnostics only.

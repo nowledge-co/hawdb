@@ -697,93 +697,141 @@ impl LockWaitQueue {
         request: &LockRequest,
         locks: &LockTable,
     ) -> BTreeSet<u64> {
-        let older = self
-            .requests
+        if self.requests.len() > MAX_INDIRECT_WAITERS {
+            return self
+                .direct_blockers(transaction_id, request, locks)
+                .collect();
+        }
+        let mut reaching = None;
+        self.requests
             .iter()
             .take_while(|r| r.transaction_id != transaction_id)
             .filter(|r| requests_conflict(&r.request, request))
+            .filter(|r| {
+                !reaching
+                    .get_or_insert_with(|| {
+                        self.plain_edges(locks, transaction_id)
+                            .reaching(transaction_id)
+                    })
+                    .contains(&r.transaction_id)
+            })
             .map(|r| r.transaction_id)
-            .collect::<Vec<_>>();
-        if older.is_empty() {
-            return BTreeSet::new(); // the common case: nothing queued conflicts
-        }
-        let waits_for_requester = self.plain_edges(locks).reaching(transaction_id);
-        older
-            .into_iter()
-            .filter(|id| !waits_for_requester.contains(id))
             .collect()
     }
 
-    /// Plain wait-for edges of every queued request (granted conflicting
-    /// owners and older conflicting queue entries), computed once per grant
-    /// check or deadlock check. Past `MAX_INDIRECT_WAITERS` queued entries only
-    /// the granted-lock edges are kept, so just direct waiters are reported as
-    /// waiting for a requester: the rest queue by the ordinary rule and are left
-    /// to deadlock detection, never passed on a guess.
-    fn plain_edges(&self, locks: &LockTable) -> PlainEdges {
-        let indirect = self.requests.len() <= MAX_INDIRECT_WAITERS;
-        let ids = self
-            .requests
+    // A large queue only needs the requester's grants. Build this list once,
+    // and only if a conflicting older request actually exists.
+    fn direct_blockers<'a>(
+        &'a self,
+        id: u64,
+        request: &'a LockRequest,
+        locks: &'a LockTable,
+    ) -> impl Iterator<Item = u64> + 'a {
+        let mut owned = None;
+        self.requests
             .iter()
+            .take_while(move |r| r.transaction_id != id)
+            .filter(move |r| requests_conflict(&r.request, request))
+            .filter(move |r| {
+                let held = owned.get_or_insert_with(|| {
+                    locks
+                        .locks
+                        .iter()
+                        .filter(|h| h.transaction_id == id)
+                        .map(|h| &h.request)
+                        .collect::<Vec<_>>()
+                });
+                !held.iter().any(|h| requests_conflict(h, &r.request))
+            })
             .map(|r| r.transaction_id)
-            .collect::<Vec<_>>();
-        let by_lock = self
-            .requests
-            .iter()
-            .map(|r| locks.blockers(r.transaction_id, &r.request))
-            .collect::<Vec<_>>();
-        // With at most 64 queued entries every edge is one bit of a `u64`.
-        let mut out = vec![0_u64; if indirect { ids.len() } else { 0 }];
-        if indirect {
-            for (index, waiter) in self.requests.iter().enumerate() {
-                for (older_index, older) in self.requests.iter().take(index).enumerate() {
-                    if requests_conflict(&older.request, &waiter.request) {
-                        out[index] |= 1 << older_index;
-                    }
+    }
+
+    /// Only queued owners can extend a path. For a requester outside the
+    /// queue, one extra mask records waiters blocked by its grants.
+    fn plain_edges(&self, locks: &LockTable, target: u64) -> PlainEdges {
+        assert!(self.requests.len() <= MAX_INDIRECT_WAITERS);
+        let ids: Vec<_> = self.requests.iter().map(|r| r.transaction_id).collect();
+        let mut out = vec![0_u64; ids.len()];
+        let mut external = 0;
+        for (index, waiter) in self.requests.iter().enumerate() {
+            for (older_index, older) in self.requests.iter().take(index).enumerate() {
+                if requests_conflict(&older.request, &waiter.request) {
+                    out[index] |= 1 << older_index;
                 }
-                for (holder_index, id) in ids.iter().enumerate() {
-                    if by_lock[index].contains(id) {
-                        out[index] |= 1 << holder_index;
+            }
+        }
+        for held in &locks.locks {
+            let owner = ids.iter().position(|&id| id == held.transaction_id);
+            if owner.is_none() && held.transaction_id != target {
+                continue;
+            }
+            for (i, waiter) in self.requests.iter().enumerate() {
+                if owner != Some(i) && requests_conflict(&held.request, &waiter.request) {
+                    if let Some(j) = owner {
+                        out[i] |= 1 << j;
+                    } else {
+                        external |= 1 << i;
                     }
                 }
             }
         }
-        PlainEdges { ids, by_lock, out }
+        PlainEdges { ids, out, external }
     }
 
-    /// Derive dependencies from current ownership and queue order, rather than
-    /// retaining stale edges after grant, timeout, rollback or cancellation.
-    /// The BFS stores only visited waiters and parents, not a quadratic graph.
-    pub fn check_deadlock(&self, transaction_id: u64, locks: &LockTable) -> Result<()> {
-        let requests = self
+    /// Reference each grant at most once, irrespective of fan-out. Owners
+    /// outside the queue cannot extend a path back to the requester.
+    pub fn check_deadlock(&self, root: u64, locks: &LockTable) -> Result<()> {
+        let mut waiting: BTreeMap<_, _> = self
             .requests
             .iter()
-            .map(|pending| (pending.transaction_id, &pending.request))
-            .collect::<BTreeMap<_, _>>();
-        let mut edges: Option<PlainEdges> = None;
+            .enumerate()
+            .map(|(i, r)| (r.transaction_id, (i, Vec::new())))
+            .collect();
+        for held in &locks.locks {
+            if let Some((_, grants)) = waiting.get_mut(&held.transaction_id) {
+                grants.push(&held.request);
+            }
+        }
+        // BFS only needs undiscovered vertices and the edge back to root.
+        // Removing a discovered blocker also avoids repeatedly allocating
+        // the same dense FIFO rows. Keep the usual sorted tie breaking.
+        let mut candidates: Vec<_> = waiting.iter().collect();
+        let mut edges = None;
         check_cycle(
-            transaction_id,
-            |id| requests.contains_key(&id),
-            |waiter| {
-                let request = requests[&waiter];
-                let mut blockers = locks.blockers(waiter, request);
-                let older = self
-                    .requests
-                    .iter()
-                    .take_while(|r| r.transaction_id != waiter)
-                    .filter(|r| requests_conflict(&r.request, request))
-                    .map(|r| r.transaction_id)
-                    .collect::<Vec<_>>();
-                if !older.is_empty() {
-                    let waits_for_waiter = edges
-                        .get_or_insert_with(|| self.plain_edges(locks))
-                        .reaching(waiter);
-                    blockers.extend(
-                        older
-                            .into_iter()
-                            .filter(|id| !waits_for_waiter.contains(id)),
-                    );
-                }
+            root,
+            |id| waiting.contains_key(&id),
+            |id| {
+                let (pos, held) = &waiting[&id];
+                let request = &self.requests[*pos].request;
+                let mut blockers = BTreeSet::new();
+                let mut reaching = None;
+                let mut bypass = |other: u64, older: &LockRequest| {
+                    if self.requests.len() > MAX_INDIRECT_WAITERS {
+                        return held.iter().any(|grant| requests_conflict(grant, older));
+                    }
+                    reaching
+                        .get_or_insert_with(|| {
+                            edges
+                                .get_or_insert_with(|| self.plain_edges(locks, root))
+                                .reaching(id)
+                        })
+                        .contains(&other)
+                };
+                candidates.retain(|&(&other, (prior, grants))| {
+                    if other == id {
+                        return other == root;
+                    }
+                    let older = &self.requests[*prior].request;
+                    if grants.iter().any(|grant| requests_conflict(grant, request))
+                        || (prior < pos
+                            && requests_conflict(older, request)
+                            && !bypass(other, older))
+                    {
+                        blockers.insert(other);
+                        return other == root;
+                    }
+                    true
+                });
                 blockers
             },
         )
@@ -829,36 +877,15 @@ fn check_cycle(
 /// Plain wait-for edges between queued requests, by index into the queue.
 struct PlainEdges {
     ids: Vec<u64>,
-    /// Transactions holding a lock that conflicts with request `i`.
-    by_lock: Vec<BTreeSet<u64>>,
-    /// Bit `j` of `out[i]`: queued request `i` waits for queued `j` (an older
-    /// conflicting entry or a conflicting granted-lock holder). Empty when the
-    /// queue exceeds `MAX_INDIRECT_WAITERS`.
+    /// Bit j of row i represents a dependency on queued transaction j.
     out: Vec<u64>,
+    external: u64,
 }
 
 impl PlainEdges {
-    /// Queued transactions that wait for `target`: directly through a granted
-    /// lock it holds (or an older queue entry it owns), and, while the queue is
-    /// within `MAX_INDIRECT_WAITERS`, through other waiters (a reverse
-    /// closure over bitmasks, at most one pass per waiter).
     fn reaching(&self, target: u64) -> BTreeSet<u64> {
         let target_index = self.ids.iter().position(|id| *id == target);
-        let direct = |index: usize| {
-            self.ids[index] != target
-                && (self.by_lock[index].contains(&target)
-                    || target_index
-                        .is_some_and(|t| self.out.get(index).is_some_and(|m| m >> t & 1 == 1)))
-        };
-        if self.out.is_empty() {
-            return (0..self.ids.len())
-                .filter(|&index| direct(index))
-                .map(|index| self.ids[index])
-                .collect();
-        }
-        let mut reaching = (0..self.ids.len())
-            .filter(|&index| direct(index))
-            .fold(0_u64, |mask, index| mask | 1 << index);
+        let mut reaching = target_index.map_or(self.external, |t| 1 << t);
         loop {
             let mut next = reaching;
             for (index, edges) in self.out.iter().enumerate() {
@@ -872,7 +899,7 @@ impl PlainEdges {
             reaching = next;
         }
         (0..self.ids.len())
-            .filter(|&index| reaching >> index & 1 == 1)
+            .filter(|&index| Some(index) != target_index && reaching >> index & 1 == 1)
             .map(|index| self.ids[index])
             .collect()
     }
