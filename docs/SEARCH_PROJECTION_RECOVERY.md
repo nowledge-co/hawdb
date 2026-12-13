@@ -172,3 +172,32 @@ Tests: `previous_generation_is_retained_until_the_current_one_is_verified_then_r
 `files_deleted_by_a_racing_publication_are_not_reported_as_damage`,
 `a_cancelled_verification_reclaims_nothing`,
 `issue_2369_handle_verification_releases_the_retained_previous_generation`.
+
+## Reclaiming the previous generation and live readers (hawdb#2380)
+
+`verify_current_and_reclaim_previous` removes the files only the previous
+selector names, one at a time, under the root's eviction-unlink lock and only
+when no reader pins them (the check ordinary cleanup applies). A reader opened
+before a compaction still serves the previous generation, and its bounded
+descriptor pool reopens an evicted artifact by name, held on disk by a
+per-artifact pin; a pinned file is skipped. It is then named by no selector, so
+it is not lost track of: once the reader is gone (a crash and reopen look the
+same), the next ordinary cleanup, run by a publication, deletes it. Every file
+of a closure parses to an artifact key; a name that does not is left alone.
+
+Scope: pins live in this process. A reader in another process on the same
+root has no pin here, exactly as for ordinary cleanup, so hosts that open one
+store from two processes (a CLI beside a server) must not rely on the reclaim
+being invisible to the second process.
+
+## After `SearchProjectionIntegrity`
+
+The error is not retryable and does not poison the handle: the graph is intact.
+A derived artifact the selector names that is unreadable or missing is this
+error on the read path. Recovery is the host's, in this order: reopen with
+`recover_out_of_core_projection`, which falls back to the previous generation
+while its closure is still on disk (not after the reclaim above); otherwise
+rebuild from the graph with `rebuild_out_of_core_search_projection`. HawDB does
+not rebuild by itself; a host that maps this error to "degrade Search and
+rebuild" (Mem) must schedule that rebuild, or Search stays unavailable until
+the next successful rebuild.

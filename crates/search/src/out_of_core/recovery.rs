@@ -792,7 +792,11 @@ pub fn verify_current_and_reclaim_previous_with_task(
                     Some(fs::remove_file(root.join(&name)))
                 }
             }),
-            None => Some(fs::remove_file(root.join(&name))),
+            // Every closure file name (descriptor, layout, payloads, lexical
+            // manifest and artifacts, mutation runs, RaBitQ) parses to an
+            // `ArtifactKey` (pinned by a test). A name that does not is left
+            // alone: it cannot be shown to be unpinned.
+            None => None,
         };
         match removed {
             None => {}

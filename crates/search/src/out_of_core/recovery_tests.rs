@@ -982,7 +982,20 @@ fn reclaiming_the_previous_generation_keeps_files_a_live_reader_pins() {
     // The reader still serves its generation; any artifact its bounded pool
     // evicted is reopened by name.
     query("after the reclaim");
+    // Pinned files were skipped, are named by no selector, and must not leak:
+    // once the reader is gone (also what a crash and reopen look like), the
+    // next ordinary cleanup, run by a publication, deletes them.
+    let skipped = existing(&path, &exclusive);
+    assert!(skipped > 0, "the live reader's pins kept some files");
+    assert!(!path.join(PREVIOUS_MANIFEST_FILE).exists());
     drop(reader);
+    publish_delta(&path, 100);
+    assert_eq!(
+        existing(&path, &exclusive),
+        0,
+        "orphans reclaimed by cleanup"
+    );
+    assert_eq!(document_count(&path), 41);
     fs::remove_dir_all(path).unwrap();
 }
 
@@ -1029,5 +1042,22 @@ fn a_missing_derived_artifact_is_projection_integrity_not_a_storage_failure() {
     );
     assert!(!error.to_string().contains("No such file"), "{error}");
     drop(reader);
+    fs::remove_dir_all(path).unwrap();
+}
+
+/// Every file of a closure with all artifact families (mutation runs, RaBitQ,
+/// lexical, payloads) has an `ArtifactKey`, so the reclaim's pin check covers
+/// all of them; a name without one would be left in place, never raw-removed.
+#[test]
+fn every_closure_file_has_an_artifact_key() {
+    let path = build_compacted("recovery-closure-keys");
+    for selector_file in [OUT_OF_CORE_MANIFEST_FILE, PREVIOUS_MANIFEST_FILE] {
+        for name in files_of(&selector(&path, selector_file)) {
+            assert!(
+                super::artifact_key::ArtifactKey::from_file_name(&name).is_some(),
+                "{name} has no artifact key"
+            );
+        }
+    }
     fs::remove_dir_all(path).unwrap();
 }
