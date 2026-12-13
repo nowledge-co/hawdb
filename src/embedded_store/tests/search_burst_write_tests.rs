@@ -54,9 +54,17 @@ fn count_dir_files(dir: &Path) -> usize {
         .count()
 }
 
+/// Open descriptors of this process that point under `root`. Counting every
+/// entry of `/proc/self/fd` would include descriptors of other tests running
+/// concurrently in the same lib-test process (hawdb#2370).
 #[cfg(target_os = "linux")]
-fn open_fd_count() -> usize {
-    std::fs::read_dir("/proc/self/fd").unwrap().count()
+fn open_fd_count(root: &Path) -> usize {
+    let root = std::fs::canonicalize(root).unwrap();
+    std::fs::read_dir("/proc/self/fd")
+        .unwrap()
+        .filter_map(|entry| std::fs::read_link(entry.ok()?.path()).ok())
+        .filter(|target| target.starts_with(&root))
+        .count()
 }
 
 #[test]
@@ -86,7 +94,7 @@ fn burst_125_mixed_writes_with_autotick_off_bounds_fds_files_segments_and_preser
     let (handle, _) = EmbeddedStoreHandle::open_with_options(options).unwrap();
 
     #[cfg(target_os = "linux")]
-    let fds_before = open_fd_count();
+    let fds_before = open_fd_count(&root);
 
     let mut expected_revisions = BTreeMap::<usize, usize>::new();
     for id in 0..BASE_DOCS {
@@ -150,7 +158,7 @@ fn burst_125_mixed_writes_with_autotick_off_bounds_fds_files_segments_and_preser
     }
     #[cfg(target_os = "linux")]
     {
-        let fds_after = open_fd_count();
+        let fds_after = open_fd_count(&root);
         let fd_growth = fds_after.saturating_sub(fds_before);
         assert!(
             fd_growth < 60,
