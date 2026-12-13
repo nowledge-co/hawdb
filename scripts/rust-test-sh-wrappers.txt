@@ -12,6 +12,8 @@
 //:hawdb_unit_checkpoint_headroom_growing_table_tests
 //:hawdb_unit_checkpoint_large_commit_interrupted_tests
 //:hawdb_unit_checkpoint_large_commit_tests
+//:hawdb_unit_checkpoint_lifecycle_floor_tests
+//:hawdb_unit_checkpoint_lifecycle_sustained_tests
 //:hawdb_unit_checkpoint_lifecycle_tests
 //:hawdb_unit_concurrent_tests
 //:hawdb_unit_general_tests
