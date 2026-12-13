@@ -1619,6 +1619,11 @@ queue order, compatible bypass and eventual service under explicit weak-fairness
 and owner-release assumptions. The [queue/graph proof](LOCK_WAIT_FAIRNESS_PROOF.md)
 separates that one-request temporal result from source-level dynamic deadlock
 checks, bounded metadata admission and remaining whole-transaction fairness.
+[HawDBLockWaitGraph](HawDBLockWaitGraph.tla) separately checks holders that
+request again, hard versus FIFO dependencies, requester cycle decisions,
+index consistency, notification completeness and eventual grant or withdrawal.
+The [five scenarios and bounds](LOCK_WAIT_FAIRNESS_PROOF.md#bounded-holder-and-wait-graph-model)
+include the four-transaction non-holder bypass regression.
 
 [`HawDBVersionHistoryBudget.tla`](HawDBVersionHistoryBudget.tla) checks weighted
 current-index admission, safe pressure reclamation, refusal and the prepaid

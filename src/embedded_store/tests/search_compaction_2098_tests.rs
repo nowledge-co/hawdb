@@ -1031,3 +1031,79 @@ fn issue_2155_handle_reports_unfinished_compaction_rounds() {
     drop(handle);
     std::fs::remove_dir_all(&root).unwrap();
 }
+
+/// Manual measurement (hawdb#2376): handle compaction wall time while writer
+/// threads run multi-statement transactions that hold locks and keep asking
+/// for new ones. The compaction's final `Database` X queues behind their locks;
+/// with the holder exception the writers pass it, without it they deadlock
+/// with it. Prints per-compaction milliseconds and the writer outcomes.
+#[test]
+#[ignore = "manual measurement; run with --ignored --nocapture"]
+fn measure_compaction_with_lock_holding_writers() {
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+    let writers = 4;
+    let stores = 3;
+    let stop = AtomicBool::new(false);
+    let (committed, deadlocked, other) = (AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0));
+    let first_other = std::sync::Mutex::new(None::<String>);
+    let mut times = Vec::new();
+    for round in 0..stores {
+        let (root, handle, _options) =
+            four_segment_store(&format!("measure_lock_compaction_{round}"));
+        stop.store(false, Ordering::SeqCst);
+        std::thread::scope(|scope| {
+            for _ in 0..writers {
+                scope.spawn(|| {
+                    while !stop.load(Ordering::SeqCst) {
+                        let result = handle.with_transaction(|tx| {
+                            for _ in 0..5 {
+                                tx.query("CREATE (:Note {n: 1})")?;
+                                std::thread::sleep(std::time::Duration::from_millis(2));
+                            }
+                            Ok(())
+                        });
+                        match result {
+                            Ok(()) => committed.fetch_add(1, Ordering::Relaxed),
+                            Err(error) if error.to_string().contains("deadlock") => {
+                                deadlocked.fetch_add(1, Ordering::Relaxed)
+                            }
+                            Err(error) => {
+                                first_other
+                                    .lock()
+                                    .unwrap()
+                                    .get_or_insert_with(|| error.to_string());
+                                other.fetch_add(1, Ordering::Relaxed)
+                            }
+                        };
+                    }
+                });
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            for _ in 0..2 {
+                let started = std::time::Instant::now();
+                let report = handle
+                    .compact_search_projection_segments_with_context(
+                        pairwise(),
+                        Default::default(),
+                        Default::default(),
+                    )
+                    .unwrap();
+                times.push((
+                    started.elapsed().as_secs_f64() * 1000.0,
+                    report.stop_reason(),
+                ));
+            }
+            stop.store(true, Ordering::SeqCst);
+        });
+        drop(handle);
+        let _ = std::fs::remove_dir_all(root);
+    }
+    eprintln!(
+        "MEASURE compaction_ms={:?} committed={} deadlocked={} other_errors={} first_other={:?}",
+        times,
+        committed.load(Ordering::Relaxed),
+        deadlocked.load(Ordering::Relaxed),
+        other.load(Ordering::Relaxed),
+        first_other.lock().unwrap()
+    );
+}

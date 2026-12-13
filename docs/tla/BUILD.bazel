@@ -388,3 +388,25 @@ tla_test_suite(
     )
     for control in ["TornPair", "UnchargedRead", "PinnedWait", "EarlyRefund"]
 ]
+
+[
+    tla_check(
+        name = "HawDBLockWaitGraph" + control + "_check",
+        module = "HawDBLockWaitGraph.tla",
+        config = "mutants/HawDBLockWaitGraph" + control + ".cfg",
+        expect = "invariant_violation",
+        tags = ["manual"],
+        timeout_seconds = 1800,
+        tlc_args = ["-cleanup", "-workers", "auto"],
+    )
+    for control in [
+        "DirectOnly",
+        "IgnoreHard",
+        "MissWake",
+        "OverLimit",
+        "QueueOnly",
+        "SkipCycle",
+        "StaleCancel",
+        "StaleRestore",
+    ]
+]

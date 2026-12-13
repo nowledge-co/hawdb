@@ -26,6 +26,8 @@ use std::ops::Bound;
 
 #[cfg(test)]
 mod differential;
+mod scheduler;
+pub use scheduler::LockScheduler;
 
 pub const DEFAULT_LOCK_ESCALATION_ENTRIES_PER_TABLE: usize = 64;
 pub(crate) const DEFAULT_MAX_LOCK_TABLE_ENTRIES: usize = 65_536;
@@ -608,6 +610,10 @@ fn bound_estimated_bytes(bound: &Bound<RelationalKey>) -> usize {
     )
 }
 
+/// Largest queue for which waiters that only indirectly wait for a requester
+/// are passed as well (see `LockWaitQueue::blockers_for_holder`).
+pub const MAX_INDIRECT_WAITERS: usize = 64;
+
 /// Bounded FIFO metadata for requests waiting on logical locks. One request
 /// per transaction may wait at a time; callers serialize all operations with
 /// the granted lock table. Compatible requests may pass older waiters.
@@ -674,45 +680,239 @@ impl LockWaitQueue {
             .collect()
     }
 
-    /// Derive dependencies from current ownership and queue order, rather than
-    /// retaining stale edges after grant, timeout, rollback or cancellation.
-    /// The BFS stores only visited waiters and parents, not a quadratic graph.
-    pub fn check_deadlock(&self, transaction_id: u64, locks: &LockTable) -> Result<()> {
-        let requests = self
-            .requests
+    /// Queue-order blockers of `request`, except older waiters that wait for
+    /// `transaction_id`, directly (a lock it already holds) or indirectly.
+    ///
+    /// FIFO priority exists so that arrivals cannot starve an older waiter.
+    /// A requester that holds what the older waiter is waiting for is not an
+    /// arrival that starves it: queueing the requester behind that waiter
+    /// would make a certain cycle (requester -> waiter -> requester), for
+    /// example a maintenance `Database` exclusive request queued behind a user
+    /// transaction's row lock, which then asks for another lock. Letting the
+    /// holder proceed cannot starve the waiter: the set of holders it waits for
+    /// only shrinks, because new conflicting requests queue behind it.
+    pub fn blockers_for_holder(
+        &self,
+        transaction_id: u64,
+        request: &LockRequest,
+        locks: &LockTable,
+    ) -> BTreeSet<u64> {
+        if self.requests.len() > MAX_INDIRECT_WAITERS {
+            return self
+                .direct_blockers(transaction_id, request, locks)
+                .collect();
+        }
+        let mut reaching = None;
+        self.requests
             .iter()
-            .map(|pending| (pending.transaction_id, &pending.request))
-            .collect::<BTreeMap<_, _>>();
-        let mut parents = BTreeMap::from([(transaction_id, None)]);
-        let mut pending = VecDeque::from([transaction_id]);
-        while let Some(waiter) = pending.pop_front() {
-            let Some(request) = requests.get(&waiter) else {
-                continue; // An active owner that is not waiting cannot close a cycle.
-            };
-            let mut blockers = locks.blockers(waiter, request);
-            blockers.extend(self.blockers(waiter, request));
-            for blocker in blockers {
-                if blocker == transaction_id {
-                    let mut path = vec![waiter];
-                    let mut cursor = waiter;
-                    while let Some(parent) = parents[&cursor] {
-                        path.push(parent);
-                        cursor = parent;
-                    }
-                    path.reverse();
-                    path.push(transaction_id);
-                    return Err(deadlock_error(transaction_id, &path));
-                }
-                if requests.contains_key(&blocker)
-                    && let std::collections::btree_map::Entry::Vacant(entry) =
-                        parents.entry(blocker)
-                {
-                    entry.insert(Some(waiter));
-                    pending.push_back(blocker);
+            .take_while(|r| r.transaction_id != transaction_id)
+            .filter(|r| requests_conflict(&r.request, request))
+            .filter(|r| {
+                !reaching
+                    .get_or_insert_with(|| {
+                        self.plain_edges(locks, transaction_id)
+                            .reaching(transaction_id)
+                    })
+                    .contains(&r.transaction_id)
+            })
+            .map(|r| r.transaction_id)
+            .collect()
+    }
+
+    // A large queue only needs the requester's grants. Build this list once,
+    // and only if a conflicting older request actually exists.
+    fn direct_blockers<'a>(
+        &'a self,
+        id: u64,
+        request: &'a LockRequest,
+        locks: &'a LockTable,
+    ) -> impl Iterator<Item = u64> + 'a {
+        let mut owned = None;
+        self.requests
+            .iter()
+            .take_while(move |r| r.transaction_id != id)
+            .filter(move |r| requests_conflict(&r.request, request))
+            .filter(move |r| {
+                let held = owned.get_or_insert_with(|| {
+                    locks
+                        .locks
+                        .iter()
+                        .filter(|h| h.transaction_id == id)
+                        .map(|h| &h.request)
+                        .collect::<Vec<_>>()
+                });
+                !held.iter().any(|h| requests_conflict(h, &r.request))
+            })
+            .map(|r| r.transaction_id)
+    }
+
+    /// Only queued owners can extend a path. For a requester outside the
+    /// queue, one extra mask records waiters blocked by its grants.
+    fn plain_edges(&self, locks: &LockTable, target: u64) -> PlainEdges {
+        assert!(self.requests.len() <= MAX_INDIRECT_WAITERS);
+        let ids: Vec<_> = self.requests.iter().map(|r| r.transaction_id).collect();
+        let mut out = vec![0_u64; ids.len()];
+        let mut hard = vec![0_u64; ids.len()];
+        let mut external = 0;
+        for (index, waiter) in self.requests.iter().enumerate() {
+            for (older_index, older) in self.requests.iter().take(index).enumerate() {
+                if requests_conflict(&older.request, &waiter.request) {
+                    out[index] |= 1 << older_index;
                 }
             }
         }
-        Ok(())
+        for held in &locks.locks {
+            let owner = ids.iter().position(|&id| id == held.transaction_id);
+            if owner.is_none() && held.transaction_id != target {
+                continue;
+            }
+            for (i, waiter) in self.requests.iter().enumerate() {
+                if owner != Some(i) && requests_conflict(&held.request, &waiter.request) {
+                    if let Some(j) = owner {
+                        out[i] |= 1 << j;
+                        hard[j] |= 1 << i;
+                    } else {
+                        external |= 1 << i;
+                    }
+                }
+            }
+        }
+        PlainEdges {
+            ids,
+            out,
+            hard,
+            external,
+        }
+    }
+
+    /// Reference each grant at most once, irrespective of fan-out. Owners
+    /// outside the queue cannot extend a path back to the requester.
+    pub fn check_deadlock(&self, root: u64, locks: &LockTable) -> Result<()> {
+        let mut waiting: BTreeMap<_, _> = self
+            .requests
+            .iter()
+            .enumerate()
+            .map(|(i, r)| (r.transaction_id, (i, Vec::new())))
+            .collect();
+        for held in &locks.locks {
+            if let Some((_, grants)) = waiting.get_mut(&held.transaction_id) {
+                grants.push(&held.request);
+            }
+        }
+        // BFS only needs undiscovered vertices and the edge back to root.
+        // Removing a discovered blocker also avoids repeatedly allocating
+        // the same dense FIFO rows. Keep the usual sorted tie breaking.
+        let mut candidates: Vec<_> = waiting.iter().collect();
+        let mut edges = None;
+        check_cycle(
+            root,
+            |id| waiting.contains_key(&id),
+            |id| {
+                let (pos, held) = &waiting[&id];
+                let request = &self.requests[*pos].request;
+                let mut blockers = BTreeSet::new();
+                let mut reaching = None;
+                let mut bypass = |other: u64, older: &LockRequest| {
+                    if self.requests.len() > MAX_INDIRECT_WAITERS {
+                        return held.iter().any(|grant| requests_conflict(grant, older));
+                    }
+                    reaching
+                        .get_or_insert_with(|| {
+                            edges
+                                .get_or_insert_with(|| self.plain_edges(locks, root))
+                                .reaching(id)
+                        })
+                        .contains(&other)
+                };
+                candidates.retain(|&(&other, (prior, grants))| {
+                    if other == id {
+                        return other == root;
+                    }
+                    let older = &self.requests[*prior].request;
+                    if grants.iter().any(|grant| requests_conflict(grant, request))
+                        || (prior < pos
+                            && requests_conflict(older, request)
+                            && !bypass(other, older))
+                    {
+                        blockers.insert(other);
+                        return other == root;
+                    }
+                    true
+                });
+                blockers
+            },
+        )
+    }
+}
+
+// Both the incremental scheduler and the full-scan fallback must report the
+// same deterministic shortest cycle. Each queued vertex is visited once.
+fn check_cycle(
+    transaction_id: u64,
+    waiting: impl Fn(u64) -> bool,
+    mut blockers_for: impl FnMut(u64) -> BTreeSet<u64>,
+) -> Result<()> {
+    if !waiting(transaction_id) {
+        return Ok(());
+    }
+    let mut parents = BTreeMap::from([(transaction_id, None)]);
+    let mut pending = VecDeque::from([transaction_id]);
+    while let Some(waiter) = pending.pop_front() {
+        for blocker in blockers_for(waiter) {
+            if blocker == transaction_id {
+                let mut path = vec![waiter];
+                let mut cursor = waiter;
+                while let Some(parent) = parents[&cursor] {
+                    path.push(parent);
+                    cursor = parent;
+                }
+                path.reverse();
+                path.push(transaction_id);
+                return Err(deadlock_error(transaction_id, &path));
+            }
+            if waiting(blocker)
+                && let std::collections::btree_map::Entry::Vacant(entry) = parents.entry(blocker)
+            {
+                entry.insert(Some(waiter));
+                pending.push_back(blocker);
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Plain wait-for edges between queued requests, by index into the queue.
+struct PlainEdges {
+    ids: Vec<u64>,
+    /// Bit j of row i represents a dependency on queued transaction j.
+    out: Vec<u64>,
+    /// Waiters blocked by each queued owner, excluding FIFO-only edges.
+    hard: Vec<u64>,
+    external: u64,
+}
+
+impl PlainEdges {
+    fn reaching(&self, target: u64) -> BTreeSet<u64> {
+        let target_index = self.ids.iter().position(|id| *id == target);
+        // The last hop must be an ownership conflict. Do not pass through
+        // the target itself to justify a bypass with its own FIFO edge.
+        let mut reaching = target_index.map_or(self.external, |t| self.hard[t]);
+        loop {
+            let mut next = reaching;
+            for (index, edges) in self.out.iter().enumerate() {
+                if Some(index) != target_index && edges & reaching != 0 {
+                    next |= 1 << index;
+                }
+            }
+            if next == reaching {
+                break;
+            }
+            reaching = next;
+        }
+        (0..self.ids.len())
+            .filter(|&index| Some(index) != target_index && reaching >> index & 1 == 1)
+            .map(|index| self.ids[index])
+            .collect()
     }
 }
 
@@ -1220,7 +1420,38 @@ mod tests {
     }
 
     #[test]
-    fn wait_queue_detects_queue_owner_cycles_without_stale_dependencies() {
+    fn wait_queue_lets_a_holder_pass_a_waiter_that_waits_for_it() {
+        let mut locks = LockTable::default();
+        locks
+            .grant(1, LockRequest::graph_node(LockMode::Exclusive, 1))
+            .unwrap();
+        let mut queue = LockWaitQueue::default();
+        // A maintenance Database X waits behind transaction 1's row lock.
+        queue
+            .enqueue(2, &LockRequest::database(LockMode::Exclusive))
+            .unwrap();
+        queue.check_deadlock(2, &locks).unwrap();
+        // Transaction 1 asks for another lock: queueing it behind the X that
+        // waits for it would be a certain deadlock, so it passes.
+        let wanted = LockRequest::graph_node(LockMode::Exclusive, 2);
+        assert_eq!(queue.blockers(1, &wanted), BTreeSet::from([2]));
+        assert!(queue.blockers_for_holder(1, &wanted, &locks).is_empty());
+        queue.enqueue(1, &wanted).unwrap();
+        queue.check_deadlock(1, &locks).unwrap();
+        queue.remove(1);
+        // A transaction that holds nothing the waiter needs still queues
+        // behind it (no starvation of the waiter by new arrivals).
+        assert_eq!(
+            queue.blockers_for_holder(3, &wanted, &locks),
+            BTreeSet::from([2])
+        );
+    }
+
+    #[test]
+    fn wait_queue_lets_a_holder_pass_indirect_waiters_but_not_past_the_cap() {
+        // A holds R1; W (Database X) waits for A; V holds nothing A needs and
+        // queues behind W for R2. A asks for R2: V indirectly waits for A (via
+        // W), so passing both is safe and queueing A behind V is a certain cycle.
         let mut locks = LockTable::default();
         locks
             .grant(1, LockRequest::graph_node(LockMode::Exclusive, 1))
@@ -1228,6 +1459,46 @@ mod tests {
         let mut queue = LockWaitQueue::default();
         queue
             .enqueue(2, &LockRequest::database(LockMode::Exclusive))
+            .unwrap();
+        queue
+            .enqueue(3, &LockRequest::graph_node(LockMode::Exclusive, 2))
+            .unwrap();
+        let wanted = LockRequest::graph_node(LockMode::Exclusive, 2);
+        assert_eq!(queue.blockers(1, &wanted), BTreeSet::from([2, 3]));
+        assert!(queue.blockers_for_holder(1, &wanted, &locks).is_empty());
+        queue.enqueue(1, &wanted).unwrap();
+        queue.check_deadlock(1, &locks).unwrap();
+        queue.remove(1);
+        // A fourth transaction that holds nothing the waiters need still queues
+        // behind both.
+        assert_eq!(
+            queue.blockers_for_holder(4, &wanted, &locks),
+            BTreeSet::from([2, 3])
+        );
+        // Past the cap only direct waiters are passed: V (indirect) is not.
+        for id in 10..(10 + MAX_INDIRECT_WAITERS as u64) {
+            queue
+                .enqueue(id, &LockRequest::graph_node(LockMode::Exclusive, id))
+                .unwrap();
+        }
+        assert_eq!(
+            queue.blockers_for_holder(1, &wanted, &locks),
+            BTreeSet::from([3])
+        );
+    }
+
+    #[test]
+    fn wait_queue_detects_real_lock_cycles_and_forgets_stale_dependencies() {
+        let mut locks = LockTable::default();
+        locks
+            .grant(1, LockRequest::graph_node(LockMode::Exclusive, 1))
+            .unwrap();
+        locks
+            .grant(2, LockRequest::graph_node(LockMode::Exclusive, 2))
+            .unwrap();
+        let mut queue = LockWaitQueue::default();
+        queue
+            .enqueue(2, &LockRequest::graph_node(LockMode::Exclusive, 1))
             .unwrap();
         queue.check_deadlock(2, &locks).unwrap();
         queue
@@ -1240,9 +1511,44 @@ mod tests {
         assert!(error.to_string().contains("1 -> 2 -> 1"));
         queue.remove(2);
         queue.check_deadlock(1, &locks).unwrap();
-        assert!(queue
-            .blockers(1, &LockRequest::graph_node(LockMode::Exclusive, 2))
-            .is_empty());
+    }
+
+    #[test]
+    #[ignore = "manual measurement; run with --ignored --nocapture"]
+    fn measure_check_deadlock_with_a_full_queue() {
+        // 64 queued waiters: waiter i holds node i and wants node i-1 (a chain),
+        // plus a Database X at the head; the last one closes no cycle.
+        let mut locks = LockTable::default();
+        let mut queue = LockWaitQueue::default();
+        for id in 1..=64u64 {
+            locks
+                .grant(id, LockRequest::graph_node(LockMode::Exclusive, id))
+                .unwrap();
+        }
+        for id in 1..=64u64 {
+            let wanted = if id == 1 {
+                LockRequest::database(LockMode::Exclusive)
+            } else {
+                LockRequest::graph_node(LockMode::Exclusive, id - 1)
+            };
+            queue.enqueue(id, &wanted).unwrap();
+        }
+        let started = std::time::Instant::now();
+        let rounds = 200;
+        for _ in 0..rounds {
+            let _ = queue.check_deadlock(64, &locks);
+        }
+        let per = started.elapsed().as_secs_f64() * 1e6 / rounds as f64;
+        let started = std::time::Instant::now();
+        for _ in 0..rounds {
+            let _ = queue.blockers_for_holder(
+                64,
+                &LockRequest::graph_node(LockMode::Exclusive, 63),
+                &locks,
+            );
+        }
+        let gate = started.elapsed().as_secs_f64() * 1e6 / rounds as f64;
+        eprintln!("MEASURE check_deadlock(64 waiters)={per:.1}us grant_gate={gate:.1}us");
     }
 
     #[test]
@@ -1285,30 +1591,65 @@ mod tests {
                     .enqueue(id as u64, &request(wanted[id].0, wanted[id].1))
                     .unwrap();
             }
-            let mut edges = [[false; 3]; 3];
+            // Plain wait-for edges: granted conflicting owners and older
+            // conflicting queue entries, without the holder exception.
+            let mut plain = [[false; 3]; 3];
+            let mut hard = [[false; 3]; 3];
             for id in 0..3 {
+                let (mode, mask) = wanted[id];
+                for other in order.into_iter().take_while(|&other| other != id) {
+                    if conflict[mode][wanted[other].0] && mask & wanted[other].1 != 0 {
+                        plain[id][other] = true;
+                    }
+                }
+                for other in 0..3 {
+                    hard[id][other] =
+                        other != id && conflict[mode][held[other].0] && mask & held[other].1 != 0;
+                    plain[id][other] |= hard[id][other];
+                }
+            }
+            let closure = |edges: [[bool; 3]; 3]| {
+                let mut reach = edges;
+                for middle in 0..3 {
+                    for from in 0..3 {
+                        for to in 0..3 {
+                            reach[from][to] |= reach[from][middle] && reach[middle][to];
+                        }
+                    }
+                }
+                reach
+            };
+            // Only a hard edge may enter the target. Compute a separate
+            // forward closure for each possible requester.
+            let mut edges = plain;
+            for id in 0..3 {
+                let mut paths = plain;
+                for from in 0..3 {
+                    paths[from][id] = hard[from][id];
+                }
+                let plain_reach = closure(paths);
                 let (mode, mask) = wanted[id];
                 let mut older = BTreeSet::new();
                 for other in order.into_iter().take_while(|&other| other != id) {
                     if conflict[mode][wanted[other].0] && mask & wanted[other].1 != 0 {
-                        older.insert(other as u64);
-                        edges[id][other] = true;
+                        if plain_reach[other][id] {
+                            // Only the queue edge is dropped; a granted lock
+                            // `other` holds against `id` still blocks it.
+                            edges[id][other] = other != id
+                                && conflict[mode][held[other].0]
+                                && mask & held[other].1 != 0;
+                        } else {
+                            older.insert(other as u64);
+                        }
                     }
                 }
-                assert_eq!(queue.blockers(id as u64, &request(mode, mask)), older);
-                for other in 0..3 {
-                    edges[id][other] |=
-                        other != id && conflict[mode][held[other].0] && mask & held[other].1 != 0;
-                }
+                assert_eq!(
+                    queue.blockers_for_holder(id as u64, &request(mode, mask), &locks),
+                    older
+                );
             }
-            for middle in 0..3 {
-                for from in 0..3 {
-                    for to in 0..3 {
-                        edges[from][to] |= edges[from][middle] && edges[middle][to];
-                    }
-                }
-            }
-            for (id, reachable) in edges.iter().enumerate() {
+            let reach = closure(edges);
+            for (id, reachable) in reach.iter().enumerate() {
                 assert_eq!(
                     queue.check_deadlock(id as u64, &locks).is_err(),
                     reachable[id]

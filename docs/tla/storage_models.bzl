@@ -49,6 +49,7 @@ STORAGE_MODELS = [
     "HawDBKnowledgeRetrievalPipeline",
     "HawDBLargeDocumentLifecycle",
     "HawDBLockWaitFairness",
+    "HawDBLockWaitGraph",
     "HawDBMemoryTierRelease",
     "HawDBMvccValidation",
     "HawDBOptimisticCommitAdmission",
