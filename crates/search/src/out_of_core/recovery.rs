@@ -724,7 +724,7 @@ pub fn verify_current_and_reclaim_previous_with_task(
     #[cfg(test)]
     run_hook(Stage::Verified);
     crate::build_control::checkpoint(task)?;
-    let _lease = SearchProjectionPublishLease::acquire(root)?;
+    let lease = SearchProjectionPublishLease::acquire(root)?;
     #[cfg(test)]
     run_hook(Stage::Leased);
     let (verified_bytes, current) = match verified {
@@ -780,13 +780,32 @@ pub fn verify_current_and_reclaim_previous_with_task(
         if keep.contains(&name) {
             continue;
         }
-        match fs::remove_file(root.join(&name)) {
-            Ok(()) => {
+        // The same protection ordinary cleanup applies: a file a live reader
+        // pins (its bounded descriptor pool reopens an evicted artifact by
+        // name) is left in place. It is no longer named by any selector, so
+        // the next cleanup reclaims it once the reader is gone.
+        let removed = match super::artifact_key::ArtifactKey::from_file_name(&name) {
+            Some(key) => lease.with_eviction_unlink_lock(|| {
+                if lease.protects(key) {
+                    None
+                } else {
+                    Some(fs::remove_file(root.join(&name)))
+                }
+            }),
+            // Every closure file name (descriptor, layout, payloads, lexical
+            // manifest and artifacts, mutation runs, RaBitQ) parses to an
+            // `ArtifactKey` (pinned by a test). A name that does not is left
+            // alone: it cannot be shown to be unpinned.
+            None => None,
+        };
+        match removed {
+            None => {}
+            Some(Ok(())) => {
                 deleted_files += 1;
                 reclaimed_bytes = reclaimed_bytes.saturating_add(bytes);
             }
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(error) => return Err(error.into()),
+            Some(Err(error)) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Some(Err(error)) => return Err(error.into()),
         }
     }
     Ok(PreviousReclaim::Reclaimed {
