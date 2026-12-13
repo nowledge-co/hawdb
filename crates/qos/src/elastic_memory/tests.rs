@@ -1286,3 +1286,40 @@ fn uncontended_fast_paths_maintain_exact_slot_bounds_and_projections() {
     assert_eq!(lock(&pool.inner.state).occupied_end, 0);
     assert_eq!(pool.snapshot().granted_bytes, 0);
 }
+
+#[test]
+fn adaptive_geometric_growth_reduces_grant_changes_and_stays_quantum_aligned() {
+    for quantum in [3000u64, 4096] {
+        let pool = ElasticMemoryPool::new(nz(16 << 20), nz(quantum), NonZeroUsize::new(8).unwrap())
+            .unwrap();
+        let owner = pool
+            .try_admit_or_request(policy(quantum, quantum, 1 << 20))
+            .unwrap()
+            .unwrap();
+        let mut leases = Vec::new();
+        // Grow ~512 KiB in small steps; adaptive geometric grant steps keep
+        // grant_changes logarithmic and every grant an exact multiple of quantum.
+        for _ in 0..128 {
+            leases.push(owner.reserve(4096).unwrap());
+            let snap = owner.snapshot();
+            assert_eq!(snap.granted_bytes % quantum, 0);
+            assert!(snap.granted_bytes <= 1 << 20);
+        }
+        let changes = pool.snapshot().grant_changes;
+        assert!(
+            changes <= 20,
+            "expected adaptive growth to avoid linear grant_changes (quantum={quantum}, changes={changes})"
+        );
+        // Contention (pending waiter) reverts immediately to single-quantum steps.
+        let _pending = pool.request(policy(16 << 20, 16 << 20, 16 << 20)).unwrap();
+        let before = owner.snapshot().granted_bytes;
+        leases.push(
+            owner
+                .reserve(before - owner.snapshot().used_bytes + 1)
+                .unwrap(),
+        );
+        assert_eq!(owner.snapshot().granted_bytes, before + quantum);
+        drop((leases, _pending, owner));
+        assert_eq!(pool.snapshot().granted_bytes, 0);
+    }
+}

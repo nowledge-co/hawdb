@@ -48,7 +48,73 @@ fn clock_bytes(shard: &SegmentCacheShard) -> Option<usize> {
         .checked_mul(std::mem::size_of::<SegmentCacheIdentity>())
 }
 
+const INLINE_RETIREMENT_CAPACITY: usize = 64;
+
+pub(super) trait RetirementSink {
+    fn capacity(&self) -> usize;
+    fn push(&mut self, payload: Arc<SegmentPayload>);
+}
+
+impl RetirementSink for Vec<Arc<SegmentPayload>> {
+    #[inline]
+    fn capacity(&self) -> usize {
+        self.capacity()
+    }
+
+    #[inline]
+    fn push(&mut self, payload: Arc<SegmentPayload>) {
+        self.push(payload);
+    }
+}
+
+/// Stack-backed retirement buffer for evicted payloads dropped outside cache
+/// locks. Common caches with up to `INLINE_RETIREMENT_CAPACITY` entries retire
+/// without heap allocation, elastic control admission, or extra admission locks.
+pub(super) struct RetirementBuffer {
+    inline: [Option<Arc<SegmentPayload>>; INLINE_RETIREMENT_CAPACITY],
+    inline_len: usize,
+    overflow: Vec<Arc<SegmentPayload>>,
+}
+
+impl RetirementBuffer {
+    #[inline]
+    pub(super) fn inline_only() -> Self {
+        Self {
+            inline: [const { None }; INLINE_RETIREMENT_CAPACITY],
+            inline_len: 0,
+            overflow: Vec::new(),
+        }
+    }
+
+    #[inline]
+    fn with_overflow(overflow: Vec<Arc<SegmentPayload>>) -> Self {
+        Self {
+            inline: [const { None }; INLINE_RETIREMENT_CAPACITY],
+            inline_len: 0,
+            overflow,
+        }
+    }
+}
+
+impl RetirementSink for RetirementBuffer {
+    #[inline]
+    fn capacity(&self) -> usize {
+        INLINE_RETIREMENT_CAPACITY.saturating_add(self.overflow.capacity())
+    }
+
+    #[inline]
+    fn push(&mut self, payload: Arc<SegmentPayload>) {
+        if self.inline_len < INLINE_RETIREMENT_CAPACITY {
+            self.inline[self.inline_len] = Some(payload);
+            self.inline_len += 1;
+        } else {
+            self.overflow.push(payload);
+        }
+    }
+}
+
 impl SegmentCache {
+    #[cfg(test)]
     pub(super) fn prepare_retirement(
         &self,
         requested_bytes: usize,
@@ -74,6 +140,38 @@ impl SegmentCache {
         let mut retired = Vec::new();
         retired.try_reserve_exact(count).map_err(|_| ())?;
         Ok((memory, retired))
+    }
+
+    pub(super) fn prepare_retirement_buffer(
+        &self,
+        requested_bytes: usize,
+        exact_snapshot: bool,
+    ) -> Result<(Option<ElasticMemoryLease>, RetirementBuffer), ()> {
+        if self.elastic.get().is_none() || requested_bytes as u64 > self.capacity_bytes {
+            return Ok((None, RetirementBuffer::inline_only()));
+        }
+        let (resident_bytes, entry_count) = if exact_snapshot {
+            let admission = self.lock_admission();
+            (admission.resident_bytes, admission.entry_count)
+        } else {
+            (
+                self.resident_bytes_hint.load(Ordering::Acquire),
+                self.entry_count_hint.load(Ordering::Acquire),
+            )
+        };
+        if resident_bytes.saturating_add(requested_bytes as u64) <= self.capacity_bytes
+            || entry_count <= INLINE_RETIREMENT_CAPACITY
+        {
+            return Ok((None, RetirementBuffer::inline_only()));
+        }
+        let overflow_count = entry_count - INLINE_RETIREMENT_CAPACITY;
+        let bytes = overflow_count
+            .checked_mul(std::mem::size_of::<Arc<SegmentPayload>>())
+            .ok_or(())?;
+        let memory = self.reserve_control(bytes)?;
+        let mut overflow = Vec::new();
+        overflow.try_reserve_exact(overflow_count).map_err(|_| ())?;
+        Ok((memory, RetirementBuffer::with_overflow(overflow)))
     }
 
     pub(super) fn prepare_control(
@@ -196,6 +294,58 @@ mod tests {
         assert_eq!(cache.snapshot().resident_bytes, 64);
         assert_eq!(cache.snapshot().eviction_count, 1);
         drop((replacement, cache));
+        assert_eq!(pool.snapshot().granted_bytes, 0);
+    }
+
+    #[test]
+    fn inline_retirement_avoids_heap_allocation_for_small_caches_and_admits_overflow() {
+        let n = |bytes| NonZeroU64::new(bytes).unwrap();
+        let pool = ElasticMemoryPool::new(n(1 << 20), n(1), NonZeroUsize::new(2).unwrap()).unwrap();
+        let capacity = (INLINE_RETIREMENT_CAPACITY as u64 + 16) * 8;
+        let cache = SegmentCache::new_elastic(&pool, n(1), n(capacity), n(1)).unwrap();
+        let key = |id: u64, bytes: &[u8]| SegmentCacheKey {
+            store_id: StoreId(2),
+            manifest_generation: ManifestGeneration(1),
+            segment_id: id,
+            content_digest: content_digest(bytes),
+            representation: RepresentationKind::RawBytes,
+        };
+        // Populate <= INLINE_RETIREMENT_CAPACITY entries and verify inline buffer
+        // needs no heap Vec or elastic control reservation.
+        for id in 0..INLINE_RETIREMENT_CAPACITY as u64 {
+            let data = id.to_le_bytes().to_vec();
+            drop(cache.insert(key(id, &data), data).unwrap());
+        }
+        let (small_mem, small_buf) = cache.prepare_retirement_buffer(8, false).unwrap();
+        assert!(small_mem.is_none());
+        assert_eq!(small_buf.overflow.capacity(), 0);
+        assert_eq!(small_buf.capacity(), INLINE_RETIREMENT_CAPACITY);
+
+        // Fill cache above INLINE_RETIREMENT_CAPACITY so next insert must evict.
+        for id in INLINE_RETIREMENT_CAPACITY as u64..(INLINE_RETIREMENT_CAPACITY as u64 + 16) {
+            let data = id.to_le_bytes().to_vec();
+            drop(cache.insert(key(id, &data), data).unwrap());
+        }
+        let (overflow_mem, overflow_buf) = cache.prepare_retirement_buffer(8, false).unwrap();
+        assert!(
+            overflow_mem.as_ref().unwrap().bytes()
+                >= (16 * std::mem::size_of::<Arc<SegmentPayload>>()) as u64
+        );
+        assert_eq!(overflow_buf.overflow.capacity(), 16);
+        assert_eq!(overflow_buf.capacity(), INLINE_RETIREMENT_CAPACITY + 16);
+        drop((overflow_buf, overflow_mem));
+
+        // Trigger real eviction across the overflow threshold and verify clean
+        // accounting and zero grant leak.
+        let extra = (INLINE_RETIREMENT_CAPACITY as u64 + 100)
+            .to_le_bytes()
+            .to_vec();
+        let lease = cache
+            .insert(key(INLINE_RETIREMENT_CAPACITY as u64 + 100, &extra), extra)
+            .unwrap();
+        assert_eq!(cache.snapshot().resident_bytes, capacity);
+        assert_eq!(cache.snapshot().eviction_count, 1);
+        drop((lease, cache));
         assert_eq!(pool.snapshot().granted_bytes, 0);
     }
 

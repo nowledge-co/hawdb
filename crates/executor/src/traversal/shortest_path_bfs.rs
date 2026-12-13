@@ -228,7 +228,7 @@ impl Side {
             .saturating_add(
                 self.external_index
                     .as_ref()
-                    .map_or(0, |_| external_index::Index::memory_bytes()),
+                    .map_or(0, |index| index.memory_bytes()),
             )
             .saturating_add(self.entries.memory_bytes())
             .saturating_add(self.links.memory_bytes())
@@ -331,7 +331,7 @@ impl ShortestPathBfs {
     /// Protect both discovery sides before allocating either one. Later spill
     /// files and enumeration scratch still require their own admission.
     pub(crate) fn external_startup_bytes() -> usize {
-        2 * (external_index::Index::memory_bytes()
+        2 * (external_index::Index::min_memory_bytes()
             + StateArray::<Entry>::external_memory_bytes()
             + StateArray::<Link>::external_memory_bytes())
     }
