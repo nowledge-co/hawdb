@@ -518,6 +518,30 @@ fn graph_delta_refusal_keeps_the_old_complete_generation() {
 }
 
 #[test]
+fn a_replaced_source_spill_is_preserved_and_refuses_publication() {
+    let root = Directory(test_dir("default_diskann_spill_replaced"));
+    let mut writer = SearchOutOfCoreGenerationWriter::create(&root.0, Default::default()).unwrap();
+    for number in 0..4 {
+        writer
+            .push(row(number, Some(vec![1.0, number as f32])).into_document())
+            .unwrap();
+    }
+    // A same-named, same-sized replacement appears after the spill was
+    // written and before the writer maps it.
+    super::super::diskann::tests::set_before_map(|path| {
+        let size = std::fs::metadata(path).unwrap().len() as usize;
+        std::fs::remove_file(path).unwrap();
+        std::fs::write(path, vec![0x7f_u8; size]).unwrap();
+    });
+    let error = writer.finish().unwrap_err();
+    assert!(error.to_string().contains("replaced"), "{error}");
+    assert!(
+        SearchOutOfCoreReader::open(&root.0).is_err(),
+        "nothing may be published"
+    );
+}
+
+#[test]
 fn explicit_rabitq_backend_and_nondefault_parameters_survive_default_delta() {
     let root = Directory(test_dir("explicit_rabitq_delta"));
     let backend = VectorIndexBackend::RaBitQ {

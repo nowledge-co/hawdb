@@ -95,6 +95,7 @@ impl DiskAnnArtifactBuilder {
         let io = GenerationIo::new(&input.memory, &input.task_context);
         let spill_file = io.native(&[spill_path.as_ref()], || {
             OpenOptions::new()
+                .read(true)
                 .write(true)
                 .create_new(true)
                 .open(spill_path.as_ref())
@@ -171,19 +172,19 @@ impl DiskAnnArtifactBuilder {
             .spill
             .into_inner()
             .map_err(|error| error.into_error())?;
-        drop(spill_file);
-        let io = GenerationIo::new(&self.memory, &self.task);
-        let source = io.native(&[self.spill_path.as_ref()], || {
-            OpenOptions::new().read(true).open(self.spill_path.as_ref())
-        })??;
-        // SAFETY: the spill file is private to this stage, fully written and
-        // flushed above, and removed only after the mapping is dropped.
-        let mapping = unsafe { source.map_read_only()? };
+        #[cfg(test)]
+        tests::before_map(self.spill_path.as_ref());
+        // Map the handle that created and wrote the spill, never a reopened
+        // name: a same-sized replacement between close and reopen could
+        // otherwise supply other vectors under the finalized source digest.
+        // SAFETY: the spill file is private to this stage, created exclusively
+        // above, fully written and flushed, and removed only after the mapping
+        // is dropped.
+        let mapping = unsafe { spill_file.map_read_only()? };
         // SAFETY: same private-immutable-file contract as the mapping above.
         let vectors =
             unsafe { MappedVectors::new(mapping, 0, self.dimension, self.expected_documents) }
                 .map_err(error)?;
-        drop(source);
         let index = DiskAnnIndex::build_mapped(
             self.dimension,
             self.metric,
@@ -221,6 +222,15 @@ impl DiskAnnArtifactBuilder {
         drop(file);
         // The graph no longer references the mapping: drop it, then the spill.
         drop(index);
+        // Unlink only the file this stage created: a name that now resolves to
+        // another native file is a replacement, which is preserved, and the
+        // generation is not published.
+        if !spill_file.matches_native_path(self.spill_path.as_ref())? {
+            return Err(HawDBError::StorageIntegrity(
+                "DiskANN source spill was replaced during the build; replacement preserved".into(),
+            ));
+        }
+        drop(spill_file);
         hawdb_storage::file_io::remove_file(self.spill_path.as_ref())?;
         let (artifact_bytes, artifact_checksum) =
             super::publication::file_len_checksum_with_context(
@@ -262,5 +272,27 @@ pub(super) fn error(error: hawdb_vector_projection::ProjectionError) -> HawDBErr
         }
         .into(),
         error => crate::rabitq_projection::map_projection_error(error, "search DiskANN graph"),
+    }
+}
+
+#[cfg(test)]
+pub(super) mod tests {
+    use std::cell::RefCell;
+    use std::path::Path;
+
+    type Hook = Box<dyn FnOnce(&Path)>;
+    thread_local! {
+        static BEFORE_MAP: RefCell<Option<Hook>> = const { RefCell::new(None) };
+    }
+
+    /// Run `hook` once with the spill path just before the writer maps it.
+    pub(in crate::out_of_core) fn set_before_map(hook: impl FnOnce(&Path) + 'static) {
+        BEFORE_MAP.with(|slot| *slot.borrow_mut() = Some(Box::new(hook)));
+    }
+
+    pub(super) fn before_map(path: &Path) {
+        if let Some(hook) = BEFORE_MAP.with(|slot| slot.borrow_mut().take()) {
+            hook(path);
+        }
     }
 }
