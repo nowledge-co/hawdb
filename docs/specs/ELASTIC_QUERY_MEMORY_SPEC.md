@@ -685,6 +685,14 @@ and a later refusal never restarts discovery or publishes a partial path.
 When selected, the external bidirectional BFS uses an exact insert-only visited index and external entry/parent arrays. Fixed
 256-record tails and 32 merge levels bound their resident state. Immutable sorted
 visited runs use binary search; ordered array runs preserve discovery indexes.
+Each full array tail creates one file. Its occupied lower levels hold
+contiguous ranges, so one writer copies them oldest first with one reader
+at a time and appends the resident tail. This avoids intermediate files on
+a multi-level merge. The visited index still needs sorted pairwise merges.
+Both structures retain every published input until the whole replacement
+has flushed and passed its cancellation checkpoint. This can increase live
+temporary usage during an index merge. Existing spill limits still apply.
+
 Frontiers remain ranges over those indexes. The algorithm's first meeting,
 adjacency order, relationship exclusions and path enumeration are unchanged.
 All-shortest-path plans, expression-only contexts without spill configuration,

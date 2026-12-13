@@ -25,6 +25,22 @@ class QueryReceiptTests(unittest.TestCase):
         self.assertTrue(graph["setup"][-2].startswith("MATCH (a:Probe {id: 255}), (b:Probe {id: 1023})"))
         self.assertTrue(graph["setup"][-1].startswith("MATCH (a:Probe {id: 1023}), (b:Probe {id: 0})"))
 
+    def test_batched_fanout_preserves_order_tail_cycle_and_duplicate(self):
+        generate = generate_query_probe.generate
+        graph = generate(67, 0, 4, 1, graph_topology="batched-fanout")["graph"]
+        ordinary = generate(67, 0, 4, 1, graph_topology="fanout")["graph"]
+        self.assertEqual(graph["queries"], ordinary["queries"])
+        self.assertEqual(graph["expected_sha256"], ordinary["expected_sha256"])
+        self.assertEqual(graph["setup"][-2:], ordinary["setup"][-2:])
+        batches = [s for s in graph["setup"] if s.startswith("UNWIND ")]
+        self.assertEqual(len(batches), 4)
+        for side in (0, 1):
+            ids = []
+            for statement in batches[side::2]:
+                ids.extend(json.loads(statement.split(" AS bridge")[0][7:]))
+                self.assertIn("id: 0}" if side == 0 else "id: 66}", statement)
+            self.assertEqual(ids, list(range(1, 66)))
+
     def fixture(self, root):
         manifest = root / "manifest.json"
         manifest.write_text(json.dumps({

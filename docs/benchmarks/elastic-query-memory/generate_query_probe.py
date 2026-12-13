@@ -33,6 +33,16 @@ def digest(columns, rows):
     return hashlib.sha256(encoded).hexdigest()
 
 
+def batched_bridges(target):
+    # Preserve ascending discovery order on both sides of the shortest path.
+    for start in range(1, target, 64):
+        bridges = list(range(start, min(start + 64, target)))
+        yield (f"UNWIND {bridges} AS bridge MATCH (a:Probe {{id: 0}}), "
+               "(b:Probe {id: bridge}) CREATE (a)-[:LINK]->(b)")
+        yield (f"UNWIND {bridges} AS bridge MATCH (b:Probe {{id: bridge}}), "
+               f"(c:Probe {{id: {target}}}) CREATE (b)-[:LINK]->(c)")
+
+
 def generate(rows, width, concurrency, iterations, shape="plain", graph_topology="cycle"):
     body = "x" * width
     payload = [body, [1, None, 2]] if shape == "nested" else body
@@ -81,9 +91,14 @@ def generate(rows, width, concurrency, iterations, shape="plain", graph_topology
     manifests["mixed"] = mixed
     if rows > 1:
         graph = dict(manifests["scan"])
-        if graph_topology == "fanout" and rows >= 3:
-            edges = [(0, index) for index in range(1, rows - 1)]
-            edges += [(index, rows - 1) for index in range(1, rows - 1)]
+        graph["setup"] = setup + ["CREATE INDEX ON :Probe(id)"]
+        if graph_topology in ("fanout", "batched-fanout") and rows >= 3:
+            edges = []
+            if graph_topology == "batched-fanout":
+                graph["setup"].extend(batched_bridges(rows - 1))
+            else:
+                edges = [(0, index) for index in range(1, rows - 1)]
+                edges += [(index, rows - 1) for index in range(1, rows - 1)]
             edges += [(rows - 1, 0), (0, 1)]
             expected_path = [0, 1, rows - 1]
         else:
@@ -91,7 +106,7 @@ def generate(rows, width, concurrency, iterations, shape="plain", graph_topology
             # bounded shortest-path contract even for larger data fixtures.
             expected_path = list(range(min(rows - 1, MAX_SHORTEST_PATH_HOPS))) + [rows - 1]
             edges = list(zip(expected_path, expected_path[1:])) + [(rows - 1, 0)]
-        graph["setup"] = setup + ["CREATE INDEX ON :Probe(id)"] + [
+        graph["setup"] += [
             f"MATCH (a:Probe {{id: {left}}}), (b:Probe {{id: {right}}}) CREATE (a)-[:LINK]->(b)"
             for left, right in edges
         ]
@@ -110,7 +125,7 @@ def main():
     parser.add_argument("--concurrency", type=int, default=1)
     parser.add_argument("--iterations", type=int, default=100)
     parser.add_argument("--shape", choices=("plain", "nested", "skew"), default="plain")
-    parser.add_argument("--graph-topology", choices=("cycle", "fanout"), default="cycle")
+    parser.add_argument("--graph-topology", choices=("cycle", "fanout", "batched-fanout"), default="cycle")
     parser.add_argument("--blocking-bytes", type=int, default=1048576)
     parser.add_argument("--pool-bytes", type=int, default=1073741824)
     parser.add_argument("--hard-bytes", type=int, default=67108864)

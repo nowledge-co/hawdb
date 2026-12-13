@@ -85,6 +85,9 @@ impl Index {
 
     fn flush(&mut self, checkpoint: &mut dyn FnMut() -> Result<()>) -> Result<()> {
         checkpoint()?;
+        let level = self.runs.iter().position(Option::is_none).ok_or_else(|| {
+            HawDBError::Execution("external visited index exceeds its level limit".into())
+        })?;
         self.buffer.sort_unstable_by_key(|&(node, _)| node);
         let (run, mut writer) = self.spill.create_run("graph-visited")?;
         for &(node, value) in &self.buffer {
@@ -99,20 +102,15 @@ impl Index {
             first: self.buffer[0].0,
             last: self.buffer[self.buffer.len() - 1].0,
         };
-        for slot in &mut self.runs {
-            let Some(previous) = slot.as_ref() else {
-                *slot = Some(candidate);
-                self.buffer.clear();
-                return Ok(());
-            };
-            // Publish only a fully flushed merge. Failure retains both inputs
-            // until the query aborts and their ordinary spill custody drops.
+        // A later merge can fail after an earlier one finishes. Keep all
+        // published runs until the entire replacement has been flushed.
+        for previous in self.runs[..level].iter().flatten() {
             candidate = merge(previous, &candidate, &self.spill, checkpoint)?;
-            *slot = None;
         }
-        Err(HawDBError::Execution(
-            "external visited index exceeds its level limit".into(),
-        ))
+        self.runs[level] = Some(candidate);
+        self.runs[..level].fill_with(|| None);
+        self.buffer.clear();
+        Ok(())
     }
 }
 
@@ -429,6 +427,53 @@ pub(super) mod tests {
         assert_eq!(after.pending_write_bytes, 0);
         assert_eq!(after.run_delete_failures, before.run_delete_failures + 1);
         assert_eq!(std::fs::read_dir(&fixture.path).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn cancelled_second_merge_retains_every_published_key() {
+        let fixture = Fixture::new(1 << 24);
+        let mut tracker = OperatorMemoryTracker::new(NonZeroUsize::new(1 << 20).unwrap());
+        let mut index = Index::new(fixture.spill.clone(), &mut tracker).unwrap();
+        let count = 4 * BUFFER_ENTRIES;
+        let key = |i: usize| NodeId((i * 137 % count) as u64);
+        for i in 0..count {
+            index.insert(key(i), i as u32, &mut || Ok(())).unwrap();
+        }
+        let before = fixture.memory.spill_pool_snapshot().unwrap();
+        assert_eq!(before.active_runs, 2);
+        let runs = fixture.spill.run_count();
+        let next = NodeId(count as u64);
+        let error = index
+            .insert(next, count as u32, &mut || {
+                // The initial buffer and first merge have both finished.
+                if fixture.spill.run_count() == runs + 3 {
+                    return Err(HawDBError::RuntimeTaskStopped(
+                        hawdb_core::RuntimeCancellationReason::Cancelled,
+                    ));
+                }
+                Ok(())
+            })
+            .unwrap_err();
+        assert!(matches!(
+            error,
+            HawDBError::RuntimeTaskStopped(hawdb_core::RuntimeCancellationReason::Cancelled)
+        ));
+        let after = fixture.memory.spill_pool_snapshot().unwrap();
+        assert_eq!(after.active_runs, before.active_runs);
+        assert_eq!(after.active_bytes, before.active_bytes);
+        assert_eq!(after.pending_write_bytes, 0);
+        assert_eq!(index.get(next, &mut || Ok(())).unwrap(), None);
+        for i in 0..count {
+            assert_eq!(index.get(key(i), &mut || Ok(())).unwrap(), Some(i as u32));
+        }
+        index.insert(next, count as u32, &mut || Ok(())).unwrap();
+        assert_eq!(index.get(next, &mut || Ok(())).unwrap(), Some(count as u32));
+        for i in 0..count {
+            assert_eq!(index.get(key(i), &mut || Ok(())).unwrap(), Some(i as u32));
+        }
+        drop(index);
+        tracker.release(Index::memory_bytes());
+        fixture.assert_empty();
     }
 
     #[test]

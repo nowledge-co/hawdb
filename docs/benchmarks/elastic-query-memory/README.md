@@ -331,3 +331,42 @@ a later edited checkout cannot requalify an older sealed binary. The Cargo build
 script reads its runtime manifest directory so shared-target build-script reuse
 does not stamp a different worktree into a binary. Binaries predating this control
 require separate source verification and cannot pass this new check.
+
+### External graph fanout
+
+Use the release probe built with the elastic-memory feature. Start in this
+directory with an absolute path to the probe in `bin`. The setup batches 64
+bridges per statement while preserving ascending edge order, a back edge and
+a parallel edge. It creates 8,192 nodes and 16,382 relationships. The expected
+two-hop path visits IDs 0, 1 and 8191. Four workers issue three requests each
+with no warmup. This is a resource and correctness control only.
+
+```sh
+dest=$(mktemp -d)
+python3 -B - "$dest" <<'PY'
+import json
+from pathlib import Path
+import sys
+from generate_query_probe import generate
+
+dest = Path(sys.argv[1])
+graph = generate(8192, 16, 4, 3, graph_topology="batched-fanout")["graph"]
+graph.update(warmup_iterations=0, blocking_bytes=128 << 10,
+             pool_bytes=128 << 20, hard_bytes=32 << 20, initial_bytes=4096,
+             fixture_setup_pool_bytes=256 << 20, batch_payload_bytes=256 << 10,
+             max_read_result_payload_bytes=1 << 20, elastic_quantum_bytes=16384,
+             diagnostics=True)
+for name in ("default", "tuned"):
+    if name == "tuned":
+        graph["max_spill_runs"] = 512
+    (dest / f"{name}.json").write_text(json.dumps(graph) + "\n")
+PY
+for name in default tuned; do
+    "$bin" "$dest/$name.json" "$dest/$name-db" v2-graph > "$dest/$name.stdout"
+done
+```
+
+Check the digest of every completed sample, typed refusals, the recorded
+run limit, logical spill bytes, operator peak and retained charges. Keep
+default and tuned results separate. A run-quota refusal is not a latency
+sample. A larger result or graph can still exhaust the configured limits.

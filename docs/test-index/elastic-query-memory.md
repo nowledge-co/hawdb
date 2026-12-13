@@ -413,6 +413,13 @@ The external parent-array companion applies the same write/flush/open/read/seek
 faults. Failed append preserves published length and existing records; failed
 reads expose an error and remain retryable after fault removal. Every parent,
 relationship and next-link field is checked after recovery before final cleanup.
+Multi-level cancellation tests stop the second visited merge and the array
+publication checkpoint. Both verify every old record, pending writes, active
+file and byte counts, successful retry and final release. Eight full array
+tails require eight writes of whole runs and twenty tails of logical bytes.
+The manual [batched fanout control](../benchmarks/elastic-query-memory/README.md#external-graph-fanout)
+keeps large setups out of CI. The Python generator test checks both edge
+directions, the last partial batch, a cycle and a duplicate edge.
 
 Public native qualification additionally covers slow consumers and snapshot
 isolation. The governed rollback control switches new admissions to the fixed

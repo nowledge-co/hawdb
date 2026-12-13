@@ -149,51 +149,55 @@ impl<T: Record> External<T> {
     }
 
     fn flush(&mut self, checkpoint: &mut dyn FnMut() -> Result<()>) -> Result<()> {
+        let level = self.runs.iter().position(Option::is_none).ok_or_else(|| {
+            HawDBError::Execution("external graph array exceeds its level limit".into())
+        })?;
+        // The occupied prefix stores contiguous ranges, oldest at the highest
+        // level. Append them directly to the final run, one reader at a time.
+        let inputs = &self.runs[..level];
+        let start = inputs
+            .last()
+            .and_then(Option::as_ref)
+            .map_or(self.tail_start, |chunk| chunk.start);
+        let mut next = start;
         let (run, mut writer) = self.spill.create_run("graph-state")?;
         let mut bytes = [0u8; 32];
+        let record = &mut bytes[..T::WIDTH];
+        for chunk in inputs.iter().rev().flatten() {
+            if chunk.start != next {
+                return Err(invalid_index());
+            }
+            let mut reader = chunk.run.random_reader()?;
+            for _ in 0..chunk.len {
+                checkpoint()?;
+                reader.read_exact(record)?;
+                writer.write_fixed(record, &self.spill)?;
+            }
+            next += chunk.len;
+        }
+        if next != self.tail_start {
+            return Err(invalid_index());
+        }
         for value in &self.tail {
             checkpoint()?;
-            value.encode(&mut bytes[..T::WIDTH]);
-            writer.write_fixed(&bytes[..T::WIDTH], &self.spill)?;
+            value.encode(record);
+            writer.write_fixed(record, &self.spill)?;
         }
         writer.finish()?;
         checkpoint()?;
-        let mut candidate = Chunk {
+
+        // No fallible work after publication. A failed copy or cancellation
+        // leaves the whole prefix and mutable tail available to the caller.
+        let end = self.tail_start + self.tail.len();
+        self.runs[level] = Some(Chunk {
             run,
-            start: self.tail_start,
-            len: self.tail.len(),
-        };
-        for slot in &mut self.runs {
-            let Some(previous) = slot.as_ref() else {
-                *slot = Some(candidate);
-                self.tail_start += self.tail.len();
-                self.tail.clear();
-                return Ok(());
-            };
-            if previous.start + previous.len != candidate.start {
-                return Err(invalid_index());
-            }
-            let (run, mut writer) = self.spill.create_run("graph-state-merge")?;
-            for input in [previous, &candidate] {
-                let mut reader = input.run.random_reader()?;
-                for _ in 0..input.len {
-                    checkpoint()?;
-                    reader.read_exact(&mut bytes[..T::WIDTH])?;
-                    writer.write_fixed(&bytes[..T::WIDTH], &self.spill)?;
-                }
-            }
-            writer.finish()?;
-            checkpoint()?;
-            candidate = Chunk {
-                run,
-                start: previous.start,
-                len: previous.len + candidate.len,
-            };
-            *slot = None;
-        }
-        Err(HawDBError::Execution(
-            "external graph array exceeds its level limit".into(),
-        ))
+            start,
+            len: end - start,
+        });
+        self.runs[..level].fill_with(|| None);
+        self.tail_start = end;
+        self.tail.clear();
+        Ok(())
     }
 }
 
@@ -309,6 +313,64 @@ mod tests {
     }
 
     #[test]
+    fn cancelled_multi_level_flush_keeps_all_chunks_and_retries() {
+        use hawdb_core::RuntimeCancellationReason::Cancelled;
+
+        let fixture = external_index::tests::Fixture::new(1 << 24);
+        let mut tracker = OperatorMemoryTracker::new(NonZeroUsize::new(64 * 1024).unwrap());
+        let mut array = StateArray::<Link>::external(fixture.spill.clone(), &mut tracker).unwrap();
+        let record = |i: usize| Link {
+            parent: i as u32,
+            relationship: RelId(i as u64 * 17),
+            next: i as u32 + 1,
+        };
+        // Two immutable chunks of size 2T and T precede a full mutable tail.
+        let count = 4 * TAIL;
+        for i in 0..count {
+            array.push(record(i), &mut tracker, &mut || Ok(())).unwrap();
+        }
+        let before = fixture.memory.spill_pool_snapshot().unwrap();
+        assert_eq!(before.active_runs, 2);
+        let mut copied = 0;
+        let error = array
+            .push(record(count), &mut tracker, &mut || {
+                // Cancel at the publication checkpoint after copying all records.
+                if copied == count {
+                    return Err(HawDBError::RuntimeTaskStopped(Cancelled));
+                }
+                copied += 1;
+                Ok(())
+            })
+            .unwrap_err();
+        assert!(matches!(error, HawDBError::RuntimeTaskStopped(Cancelled)));
+        assert_eq!(array.len(), count);
+        let after = fixture.memory.spill_pool_snapshot().unwrap();
+        assert_eq!(after.active_runs, before.active_runs);
+        assert_eq!(after.active_bytes, before.active_bytes);
+        assert_eq!(after.pending_write_bytes, 0);
+        for i in 0..count {
+            let link = array.get(i).unwrap();
+            assert_eq!(link.parent, record(i).parent);
+            assert_eq!(link.relationship, record(i).relationship);
+            assert_eq!(link.next, record(i).next);
+        }
+        let runs = fixture.spill.run_count();
+        array
+            .push(record(count), &mut tracker, &mut || Ok(()))
+            .unwrap();
+        assert_eq!(fixture.spill.run_count(), runs + 1);
+        assert_eq!(array.len(), count + 1);
+        assert_eq!(fixture.memory.spill_pool_snapshot().unwrap().active_runs, 1);
+        for i in 0..=count {
+            assert_eq!(array.get(i).unwrap().relationship, record(i).relationship);
+        }
+        let bytes = array.memory_bytes();
+        drop(array);
+        tracker.release(bytes);
+        fixture.assert_empty();
+    }
+
+    #[test]
     fn external_parent_array_preserves_indexes_and_resident_mutations() {
         let fixture = external_index::tests::Fixture::new(1 << 24);
         let mut tracker = OperatorMemoryTracker::new(NonZeroUsize::new(64 * 1024).unwrap());
@@ -328,6 +390,9 @@ mod tests {
             array.get_mut(index as usize).unwrap().next = index + 1;
         }
         assert_eq!(array.len(), 2049);
+        assert_eq!(fixture.spill.run_count(), 8);
+        // The eighth carry copies all eight tails, with no intermediate files.
+        assert_eq!(fixture.spill.used_bytes(), (20 * TAIL * Link::WIDTH) as u64);
         assert!(array.get_mut(0).is_err());
         assert!(array.get(2049).is_err());
         for index in (0..2049).rev() {
