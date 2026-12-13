@@ -397,6 +397,8 @@ static NEXT_SCOPE_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU6
 /// What a scope deferred since its last [`DeferredSyncScope::sync_tree`].
 #[derive(Debug, Default)]
 pub(crate) struct DeferredSyncCounters {
+    /// Cleared when the scope drops, so files opened under it stop deferring.
+    live: std::sync::atomic::AtomicBool,
     /// Directory syncs of the root itself skipped: one per publication.
     root_syncs: std::sync::atomic::AtomicU64,
     /// Total length of the files whose own sync was skipped.
@@ -444,6 +446,9 @@ impl DeferredSyncScope {
         }
         let id = NEXT_SCOPE_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let counters = Arc::new(DeferredSyncCounters::default());
+        counters
+            .live
+            .store(true, std::sync::atomic::Ordering::Release);
         scopes.push((root.clone(), id, Arc::clone(&counters)));
         DEFERRED_SYNC_ACTIVE.store(true, std::sync::atomic::Ordering::SeqCst);
         Ok(Self {
@@ -516,6 +521,9 @@ impl DeferredSyncScope {
 
 impl Drop for DeferredSyncScope {
     fn drop(&mut self) {
+        self.counters
+            .live
+            .store(false, std::sync::atomic::Ordering::Release);
         let mut scopes = DEFERRED_SYNC_SCOPES
             .write()
             .unwrap_or_else(|error| error.into_inner());
@@ -557,6 +565,21 @@ pub(crate) fn path_sync_deferred(path: &Path) -> bool {
     deferred_scope_for(path).is_some()
 }
 
+/// Publications and file bytes deferred under the live scope covering
+/// `path`, or `None` when no live scope covers it.
+pub fn deferred_pending_for(path: &Path) -> Option<(u64, u64)> {
+    deferred_scope_for(path).map(|(_, counters)| {
+        (
+            counters
+                .root_syncs
+                .load(std::sync::atomic::Ordering::Acquire),
+            counters
+                .file_bytes
+                .load(std::sync::atomic::Ordering::Acquire),
+        )
+    })
+}
+
 /// Records a skipped sync of the directory `directory`: the root itself
 /// counts as one publication.
 pub(crate) fn note_deferred_directory_sync(directory: &Path) {
@@ -575,6 +598,10 @@ pub(crate) fn deferred_counters_for(path: &Path) -> Option<Arc<DeferredSyncCount
 }
 
 impl DeferredSyncCounters {
+    pub(crate) fn is_live(&self) -> bool {
+        self.live.load(std::sync::atomic::Ordering::Acquire)
+    }
+
     /// Records a skipped file sync of a file of `bytes` bytes.
     pub(crate) fn note_file(&self, bytes: u64) {
         self.file_bytes
@@ -614,7 +641,13 @@ fn sync_tree_now(root: &Path, fault: InjectedFault) -> io::Result<(u64, u64)> {
             if file_type.is_dir() {
                 walk(&entry.path(), files, dirs, fault)?;
             } else if file_type.is_file() {
-                match std::fs::File::open(entry.path()) {
+                // FlushFileBuffers needs write access on Windows; elsewhere a
+                // read-only handle syncs the file.
+                let mut options = std::fs::OpenOptions::new();
+                options.read(true);
+                #[cfg(windows)]
+                options.write(true);
+                match options.open(entry.path()) {
                     Ok(file) => {
                         #[cfg(any(test, feature = "test-support"))]
                         if matches!(fault, Some(DeferredSyncFault::File { after }) if *after == *files)
@@ -673,9 +706,26 @@ pub fn sync_directory(directory: &Path) -> io::Result<()> {
     sync_directory_with_context(directory, &context)
 }
 
+/// Makes the directory's entries durable now, even under a deferred-sync scope
+/// (the checkpoint's own barrier, #27). Windows-safe: the same open mode as
+/// [`sync_directory`].
+pub fn sync_directory_now(directory: &Path) -> io::Result<()> {
+    let context = crate::file_descriptors::context_for_path(directory)
+        .map_err(|error| directory_sync_error("resolve", directory, error))?;
+    sync_directory_with_context_mode(directory, &context, true)
+}
+
 pub(crate) fn sync_directory_with_context(
     directory: &Path,
     context: &crate::file_descriptors::FileOpenContext,
+) -> io::Result<()> {
+    sync_directory_with_context_mode(directory, context, false)
+}
+
+fn sync_directory_with_context_mode(
+    directory: &Path,
+    context: &crate::file_descriptors::FileOpenContext,
+    forced: bool,
 ) -> io::Result<()> {
     #[cfg(test)]
     {
@@ -722,9 +772,12 @@ pub(crate) fn sync_directory_with_context(
     let handle = handle.map_err(|error| directory_sync_error("open", directory, error))?;
     require_directory(&handle)
         .map_err(|error| directory_sync_error("inspect", directory, error))?;
-    handle
-        .sync_all()
-        .map_err(|error| directory_sync_error("flush", directory, error))
+    let flushed = if forced {
+        handle.sync_all_forced()
+    } else {
+        handle.sync_all()
+    };
+    flushed.map_err(|error| directory_sync_error("flush", directory, error))
 }
 
 fn require_directory(file: &fs::File) -> io::Result<()> {

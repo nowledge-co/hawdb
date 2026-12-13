@@ -565,7 +565,7 @@ pub(crate) fn record_synced_selector(root: &Path) -> std::io::Result<()> {
     }
     // A real sync of the root, outside any deferred scope's skip: the link
     // must be durable before the checkpoint is reported.
-    std::fs::File::open(root)?.sync_all()
+    hawdb_storage::durability::sync_directory_now(root)
 }
 
 /// Preserves the selector that is about to be replaced as the previous one,
@@ -917,10 +917,22 @@ pub fn verify_current_and_reclaim_previous_with_task(
 
 /// Records a clean shutdown. Absent marker means unclean: the next start
 /// verifies everything. Its absence never prevents opening.
+///
+/// A projection that defers its syncs to checkpoints (#27) refuses while it has
+/// unsynced publications: the marker makes the next open skip full
+/// verification, which is only sound once the tree is durable. Checkpoint
+/// first (`EmbeddedStoreHandle::mark_search_projection_clean_shutdown` does).
 pub fn mark_clean_shutdown(root: impl AsRef<Path>) -> std::io::Result<()> {
     let root = root.as_ref();
     if !root.is_dir() {
         return Ok(());
+    }
+    if let Some((publications, bytes)) = hawdb_storage::durability::deferred_pending_for(root)
+        && (publications, bytes) != (0, 0)
+    {
+        return Err(std::io::Error::other(
+            "the search projection has unsynced publications; checkpoint it before marking a clean shutdown",
+        ));
     }
     let marker = root.join(CLEAN_SHUTDOWN_MARKER_FILE);
     let temporary = root.join(format!(

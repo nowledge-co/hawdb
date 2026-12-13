@@ -322,6 +322,11 @@ impl File {
     pub fn sync_all(&self) -> io::Result<()> {
         self.synchronize(false)
     }
+    /// `sync_all` that ignores a deferred-sync scope: the checkpoint itself
+    /// uses it to make a directory durable (#27).
+    pub(crate) fn sync_all_forced(&self) -> io::Result<()> {
+        self.synchronize_with(false, true)
+    }
     pub fn sync_data(&self) -> io::Result<()> {
         self.synchronize(true)
     }
@@ -465,8 +470,20 @@ impl File {
     }
 
     fn synchronize(&self, data_only: bool) -> io::Result<()> {
+        self.synchronize_with(data_only, false)
+    }
+
+    fn synchronize_with(&self, data_only: bool, forced: bool) -> io::Result<()> {
         match &self.backing {
-            FileBacking::Native(file) if file.defer_sync.is_some() => {
+            // Deferred only while the scope that was live at open still is: a
+            // writer that outlives its scope syncs for real again.
+            FileBacking::Native(file)
+                if !forced
+                    && file
+                        .defer_sync
+                        .as_ref()
+                        .is_some_and(|counters| counters.is_live()) =>
+            {
                 if let Some(counters) = &file.defer_sync {
                     counters.note_file(file.inner.metadata().map_or(0, |metadata| metadata.len()));
                 }

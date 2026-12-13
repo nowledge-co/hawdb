@@ -2954,6 +2954,8 @@ impl EmbeddedStoreHandle {
         io_slots: usize,
         task_context: &RuntimeTaskContext,
     ) -> Result<RuntimePermit> {
+        // A checkpoint a publication asked for runs here, before any lock.
+        self.run_requested_search_projection_checkpoint();
         // Release the store guard before admission: a queued caller must not
         // block the writer whose permit it is waiting for.
         let (governor, working_memory_bytes) = {

@@ -66,7 +66,14 @@ pub(super) struct DeferredProjectionSync {
     /// only a bounded window of epochs; a checkpoint is forced well before that
     /// window can slide past this epoch, so a power loss can always be caught
     /// up from the last durable generation instead of rebuilt.
-    synced_epoch: std::sync::atomic::AtomicU64,
+    pub(super) synced_epoch: std::sync::atomic::AtomicU64,
+    /// Whether `synced_epoch` is a real source epoch of the durable
+    /// generation (usable to catch up from the change log) or only the
+    /// graph's epoch at the checkpoint of a projection without one.
+    synced_epoch_known: std::sync::atomic::AtomicBool,
+    /// The unsynced limits were reached during a publication: the next entry
+    /// point runs the checkpoint before taking any store lock.
+    inline_requested: std::sync::atomic::AtomicBool,
     last_error: std::sync::Mutex<Option<String>>,
 }
 
@@ -78,9 +85,15 @@ impl DeferredProjectionSync {
         if options.projection_durability != SearchProjectionDurability::AtCheckpoint {
             return Ok(None);
         }
+        // A root another handle already defers, or one that cannot be resolved,
+        // is a caller or precondition refusal, not store damage: a typed
+        // semantic error (hosts map `Storage` to a poisoned runtime).
         let scope =
             hawdb_storage::durability::DeferredSyncScope::register(root).map_err(|error| {
-                HawDBError::Storage(format!("search projection deferred sync: {error}"))
+                HawDBError::Semantic(format!(
+                    "search projection deferred sync cannot cover {}: {error}",
+                    root.display()
+                ))
             })?;
         Ok(Some(Arc::new(Self {
             root: root.to_path_buf(),
@@ -88,13 +101,15 @@ impl DeferredProjectionSync {
             max_publications: options.max_unsynced_publications.get(),
             max_bytes: options.max_unsynced_bytes.get(),
             synced_epoch: std::sync::atomic::AtomicU64::new(0),
+            synced_epoch_known: std::sync::atomic::AtomicBool::new(false),
+            inline_requested: std::sync::atomic::AtomicBool::new(false),
             last_error: std::sync::Mutex::new(None),
         })))
     }
 
     pub(super) fn checkpoint(
         &self,
-        covered_epoch: Option<u64>,
+        covered_epoch: Option<(u64, bool)>,
     ) -> Result<SearchProjectionCheckpoint> {
         let result =
             crate::search::projection_recovery::sync_projection_checkpoint(&self.root, &self.scope);
@@ -105,9 +120,11 @@ impl DeferredProjectionSync {
         match result {
             Ok(report) => {
                 *last = None;
-                if let Some(epoch) = covered_epoch {
+                if let Some((epoch, known)) = covered_epoch {
                     self.synced_epoch
                         .store(epoch, std::sync::atomic::Ordering::Release);
+                    self.synced_epoch_known
+                        .store(known, std::sync::atomic::Ordering::Release);
                 }
                 Ok(SearchProjectionCheckpoint {
                     files: report.files,
@@ -123,12 +140,19 @@ impl DeferredProjectionSync {
         }
     }
 
-    /// The unsynced limits are reached, or the graph change log has advanced
-    /// half its window past the last durable epoch: the next publication
-    /// checkpoints.
+    /// The unsynced limits are reached, or the graph change log is about to
+    /// slide past the last durable epoch: a checkpoint is due.
+    ///
+    /// The change log keeps the epochs `(resume_floor, graph_commit_epoch]`
+    /// and trims its oldest entries by an entry count and a byte bound. A
+    /// checkpoint is due when the durable epoch is no longer in the newer half
+    /// of what the log retains (so a trim by either bound is still far from
+    /// it), and, while nothing was trimmed yet, when the graph has advanced
+    /// half the entry window past it.
     pub(super) fn over_limit(
         &self,
         graph_commit_epoch: u64,
+        resume_floor: u64,
         change_log_entries: Option<usize>,
     ) -> bool {
         let (publications, bytes) = self.scope.pending();
@@ -136,6 +160,12 @@ impl DeferredProjectionSync {
             return true;
         }
         let synced = self.synced_epoch.load(std::sync::atomic::Ordering::Acquire);
+        if resume_floor > 0 {
+            let retained = graph_commit_epoch.saturating_sub(resume_floor);
+            if synced < resume_floor.saturating_add(retained / 2) {
+                return true;
+            }
+        }
         change_log_entries.is_some_and(|window| {
             graph_commit_epoch.saturating_sub(synced) >= (window as u64 / 2).max(1)
         })
@@ -351,10 +381,20 @@ impl PreflightedIncrementalSearchMigration {
         crate::SearchStorageMigrationReport,
     )> {
         let (reader, report) = self.migration.execute()?;
+        let deferred_sync = DeferredProjectionSync::register(&self.path, &self.options)?;
+        if let Some(sync) = &deferred_sync {
+            // The migrated generation is the durable baseline (see
+            // `open_incremental`).
+            sync.checkpoint(
+                reader
+                    .source_graph_commit_epoch()
+                    .map(|epoch| (epoch, true)),
+            )?;
+        }
         Ok((
             OutOfCoreSearchProjection {
                 reader: Arc::new(reader),
-                deferred_sync: DeferredProjectionSync::register(&self.path, &self.options)?,
+                deferred_sync,
                 maintenance: Some((self.path, self.options)),
             },
             report,
@@ -420,11 +460,12 @@ impl OutOfCoreSearchProjection {
         )?;
         let deferred_sync = DeferredProjectionSync::register(path, &options)?;
         if let Some(sync) = &deferred_sync {
-            // The generation that passed open-time verification is the baseline.
-            sync.synced_epoch.store(
-                reader.source_graph_commit_epoch().unwrap_or(0),
-                std::sync::atomic::Ordering::Release,
-            );
+            // The opened generation is the baseline: make it durable and record
+            // it as the synced selector now, so a power loss before the first
+            // checkpoint still has a durable fallback and a synced selector
+            // that forces full verification.
+            let baseline = reader.source_graph_commit_epoch();
+            sync.checkpoint(baseline.map(|epoch| (epoch, true)))?;
         }
         Ok(Self {
             reader: Arc::new(reader),
@@ -446,11 +487,12 @@ impl OutOfCoreSearchProjection {
 }
 
 impl EmbeddedStore {
-    /// Runs the inline checkpoint once the unsynced limits of a projection
-    /// that defers its syncs are reached. The publication it follows is
-    /// already committed, so a failure is recorded (see
-    /// [`EmbeddedStoreHandle::search_projection_unsynced`]) and retried by the
-    /// next publication instead of failing this one.
+    /// Asks for the inline checkpoint once the unsynced limits of a projection
+    /// that defers its syncs are reached. The tree sync itself must not run
+    /// while this publication holds the store's write lock (queries would wait
+    /// for the fsyncs), so it only raises a flag: the next maintenance entry
+    /// point of the handle runs the checkpoint before it takes any lock (see
+    /// [`EmbeddedStoreHandle::run_requested_search_projection_checkpoint`]).
     pub(super) fn checkpoint_search_projection_if_over_limit(&self) {
         let Some(projection) = self.out_of_core_search_projection() else {
             return;
@@ -459,20 +501,33 @@ impl EmbeddedStore {
             return;
         };
         let database = self.graph.database();
-        let epoch = database
-            .search_projection_changefeed_status()
-            .map_or(0, |status| status.graph_commit_epoch);
+        let Ok(status) = database.search_projection_changefeed_status() else {
+            return;
+        };
         let window = database.config().max_search_projection_change_log_entries;
-        if sync.over_limit(epoch, window) {
-            // A projection without a source epoch cannot be caught up from the
-            // change log at all; its durable epoch is then the graph's now, so
-            // the window guard does not force a checkpoint on every publication.
-            let _ = sync.checkpoint(
-                projection
-                    .reader
-                    .source_graph_commit_epoch()
-                    .or(Some(epoch)),
-            );
+        if sync.over_limit(
+            status.graph_commit_epoch,
+            status.resume_floor_commit_epoch,
+            window,
+        ) {
+            sync.inline_requested
+                .store(true, std::sync::atomic::Ordering::Release);
+        }
+    }
+
+    /// The epoch a checkpoint taken now covers: the projection's source epoch,
+    /// else the graph's (flagged unknown, so it is never offered as a catch-up
+    /// start).
+    fn covered_search_epoch(&self) -> Option<(u64, bool)> {
+        let projection = self.out_of_core_search_projection()?;
+        match projection.reader.source_graph_commit_epoch() {
+            Some(epoch) => Some((epoch, true)),
+            None => self
+                .graph
+                .database()
+                .search_projection_changefeed_status()
+                .ok()
+                .map(|status| (status.graph_commit_epoch, false)),
         }
     }
 }
@@ -493,19 +548,11 @@ impl EmbeddedStoreHandle {
     pub fn checkpoint_search_projection(&self) -> Result<SearchProjectionCheckpoint> {
         let (sync, covered_epoch) = {
             let store = self.read_store()?;
-            let projection = store.out_of_core_search_projection();
             (
-                projection.and_then(|projection| projection.deferred_sync.clone()),
-                projection
-                    .and_then(|projection| projection.reader.source_graph_commit_epoch())
-                    .or_else(|| {
-                        store
-                            .graph
-                            .database()
-                            .search_projection_changefeed_status()
-                            .ok()
-                            .map(|status| status.graph_commit_epoch)
-                    }),
+                store
+                    .out_of_core_search_projection()
+                    .and_then(|projection| projection.deferred_sync.clone()),
+                store.covered_search_epoch(),
             )
         };
         let Some(sync) = sync else {
@@ -521,6 +568,48 @@ impl EmbeddedStoreHandle {
             &task,
         )?;
         sync.checkpoint(covered_epoch)
+    }
+
+    /// Runs the checkpoint a publication asked for (its unsynced limits were
+    /// reached) before the caller takes any store lock or admission, so the
+    /// whole-tree fsync never blocks queries behind the store's write lock.
+    /// A failure is recorded (see [`Self::search_projection_unsynced`]) and
+    /// retried by the next entry point; it never fails the caller's work.
+    pub(super) fn run_requested_search_projection_checkpoint(&self) {
+        let requested = self.read_store().ok().and_then(|store| {
+            store
+                .out_of_core_search_projection()
+                .and_then(|projection| projection.deferred_sync.clone())
+                .filter(|sync| {
+                    sync.inline_requested
+                        .swap(false, std::sync::atomic::Ordering::AcqRel)
+                })
+        });
+        if requested.is_some() {
+            let _ = self.checkpoint_search_projection();
+        }
+    }
+
+    /// Checkpoints the projection and then records a clean shutdown (see
+    /// [`mark_clean_shutdown`](crate::search::projection_recovery::mark_clean_shutdown)).
+    /// For a projection that defers its syncs the marker is written only after
+    /// the checkpoint succeeded; on a checkpoint failure nothing is marked and
+    /// the next open verifies every artifact. The bare `mark_clean_shutdown`
+    /// refuses while publications are unsynced.
+    pub fn mark_search_projection_clean_shutdown(&self) -> Result<()> {
+        self.checkpoint_search_projection()?;
+        let root = {
+            let store = self.read_store()?;
+            store
+                .out_of_core_search_projection()
+                .and_then(|projection| projection.maintenance.as_ref())
+                .map(|(root, _)| root.clone())
+        };
+        if let Some(root) = root {
+            crate::search::projection_recovery::mark_clean_shutdown(root)
+                .map_err(|error| HawDBError::Storage(error.to_string()))?;
+        }
+        Ok(())
     }
 
     /// Publications and file bytes whose syncs a projection opened with
@@ -543,16 +632,21 @@ impl EmbeddedStoreHandle {
             }))
     }
 
-    /// The graph commit epoch the last durable generation covers, for a
-    /// projection that defers its syncs; `None` otherwise. The graph change
-    /// log keeps a bounded window of epochs, and a checkpoint runs inline
-    /// before that window can slide past this epoch.
+    /// The source epoch of the last durable generation, usable as a catch-up
+    /// start, for a projection that defers its syncs; `None` for a projection
+    /// that syncs per publication or has no source epoch. The graph change log
+    /// keeps a bounded window of epochs, and a checkpoint runs before that
+    /// window can slide past this epoch.
     pub fn search_projection_synced_epoch(&self) -> Result<Option<u64>> {
         let store = self.read_store()?;
         Ok(store
             .out_of_core_search_projection()
             .and_then(|projection| projection.deferred_sync.as_ref())
-            .map(|sync| sync.synced_epoch.load(std::sync::atomic::Ordering::Acquire)))
+            .and_then(|sync| {
+                sync.synced_epoch_known
+                    .load(std::sync::atomic::Ordering::Acquire)
+                    .then(|| sync.synced_epoch.load(std::sync::atomic::Ordering::Acquire))
+            }))
     }
 
     /// Attempts one bounded compaction on the host's background worker.
@@ -838,6 +932,7 @@ impl EmbeddedStoreHandle {
         task_context: &RuntimeTaskContext,
         label: &'static str,
     ) -> Result<RuntimePermit> {
+        self.run_requested_search_projection_checkpoint();
         let (governor, request) = {
             let store = self.read_store()?;
             store.search_maintenance_request(priority, input_bytes)

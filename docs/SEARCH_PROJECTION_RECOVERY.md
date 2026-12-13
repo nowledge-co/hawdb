@@ -212,21 +212,36 @@ handle registers the projection root in a `DeferredSyncScope`
 skipped (and counted) while the scope lives; the graph write-ahead log keeps its
 own setting. The scope belongs to the handle and deregisters when it drops, so
 two stores in one process, or the same root after a close, never share state;
-a second live scope on the same root is refused at open.
+a second live scope on the same root is refused at open with the typed
+`HawDBError::Semantic` (a precondition refusal, not store damage). A file opened
+under the scope stops deferring when the scope drops. While any scope is live,
+each `OpenOptions::open` and `sync_directory` in the process pays two path
+canonicalizations to decide whether it is under a scope; nothing is paid when no
+scope exists.
+
+**Baseline.** Opening with `AtCheckpoint` first makes the opened generation
+durable and records it as the synced selector, so a power loss before the first
+checkpoint still has a durable fallback, and the synced selector forces full
+verification from the start.
 
 **Checkpoint.** `EmbeddedStoreHandle::checkpoint_search_projection()` takes the
 publication lease, syncs every file and then every directory under the root
 (`DeferredSyncScope::sync_tree`), then hard links the active selector as
 `search_projection.out_of_core.manifest.synced.hawdb` (the *synced selector*,
 replaced atomically, root synced) and records the graph commit epoch it covers.
-It is also run by a clean close of the handle (best effort), and inline by the
-next publication when `max_unsynced_publications` (256) or `max_unsynced_bytes`
+It is also run by a clean close of the handle (best effort), and by the next
+maintenance entry point of the handle, before it takes any lock (so the fsyncs
+never run under the store's write lock), when `max_unsynced_publications` (256) or `max_unsynced_bytes`
 (64 MiB) is reached, or when the graph commit epoch has advanced half of
 `max_search_projection_change_log_entries` past the last durable epoch (below).
 A failed checkpoint records nothing, is reported by
 `search_projection_unsynced()` (`last error`) and is retried by the next
-publication. The host should still call it periodically and before
-`mark_clean_shutdown`.
+publication. The host should still call it periodically. **Clean shutdown:** a clean marker
+makes the next open skip full verification, which is only sound when the tree is
+durable, so `mark_clean_shutdown` refuses while a deferring projection has
+unsynced publications, and `EmbeddedStoreHandle::mark_search_projection_clean_shutdown`
+checkpoints and writes the marker only when that succeeded (a failed checkpoint
+marks nothing: the next open verifies everything).
 
 **Retention.** The synced selector's closure is protected like the previous
 selector's: ordinary generation cleanup keeps it, and
@@ -245,11 +260,15 @@ projection; nothing is rebuilt.
 
 **Change-log window.** The graph change log is a bounded window
 (`max_search_projection_change_log_entries`, default 4096, and a byte bound),
-trimmed regardless of projection consumers. Catching up from the synced
-generation needs the window to still start at or before the synced epoch, so
-the checkpoint guard above keeps the durable epoch within half a window of the
-graph epoch. A projection without a source epoch cannot be caught up from the
-log anyway and only uses the publication and byte limits.
+trimmed oldest first regardless of projection consumers. Catching up from the
+synced generation needs the window to still start at or before the synced
+epoch. A checkpoint is therefore due when the durable epoch is no longer in the
+newer half of the epochs the log retains (this follows the log's actual start,
+so a trim by the byte bound is covered too), or, while nothing was trimmed yet,
+when the graph has advanced half the entry window past it. A projection without
+a source epoch cannot be caught up from the log anyway: it only uses the
+publication and byte limits, and `search_projection_synced_epoch()` returns
+`None` for it.
 
 **LazyFS.** LazyFS rejects `renameat2(RENAME_NOREPLACE)` with `EINVAL`. HawDB
 uses it only to create new files (`file_io::rename_new`); selector replacement

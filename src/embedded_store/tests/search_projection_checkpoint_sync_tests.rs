@@ -15,6 +15,7 @@
 
 use super::search_compaction_2098_tests::{delta, files, BOOTSTRAP_DOCUMENTS};
 use super::*;
+use crate::embedded_store::OutOfCoreSearchProjection;
 use crate::search::projection_recovery::{
     mark_clean_shutdown, recover_out_of_core_projection, ProjectionRecovery,
     ProjectionRecoveryOptions, SYNCED_SELECTOR_FILE,
@@ -116,10 +117,30 @@ fn copy_tree(from: &Path, to: &Path) {
 /// `durable_generation` keeps its name and directory entry but lost its data,
 /// as after a crash before the file's pages were written back.
 fn power_loss_image(search: &Path, durable_generation: u64, destination: &Path) {
+    power_loss_image_with(search, durable_generation, destination, false);
+}
+
+/// `keep_length`: the lost files keep their length but are zero-filled (the
+/// pages never reached the disk), which length checks alone cannot see.
+fn power_loss_image_with(
+    search: &Path,
+    durable_generation: u64,
+    destination: &Path,
+    keep_length: bool,
+) {
     copy_tree(search, destination);
     for name in files(destination) {
-        if generation_of(&name).is_some_and(|generation| generation > durable_generation) {
-            std::fs::write(destination.join(&name), b"").unwrap();
+        // Zero-filled variant: only payload artifacts lose their data (the
+        // small control files are always fully hashed, which would hide the
+        // difference between budgeted and forced verification).
+        let payload = name.contains("payloads")
+            || (name.starts_with("search_lexical.") && !name.contains("manifest"));
+        if generation_of(&name).is_some_and(|generation| generation > durable_generation)
+            && (!keep_length || payload)
+        {
+            let path = destination.join(&name);
+            let length = std::fs::metadata(&path).unwrap().len() as usize;
+            std::fs::write(&path, vec![0u8; if keep_length { length } else { 0 }]).unwrap();
         }
     }
     // No clean shutdown marker: the host did not close the projection.
@@ -137,7 +158,8 @@ fn deferred_publications_are_counted_until_the_checkpoint_records_the_synced_sel
         None,
     );
     let search = root.join("search");
-    assert!(!search.join(SYNCED_SELECTOR_FILE).exists());
+    // The opened generation is already the durable baseline.
+    let baseline = std::fs::read(search.join(SYNCED_SELECTOR_FILE)).unwrap();
     for round in 1..=3 {
         publish(&handle, BOOTSTRAP_DOCUMENTS + round);
     }
@@ -145,7 +167,10 @@ fn deferred_publications_are_counted_until_the_checkpoint_records_the_synced_sel
     assert!(publications >= 3, "{publications}");
     assert!(bytes > 0);
     assert_eq!(error, None);
-    assert!(!search.join(SYNCED_SELECTOR_FILE).exists());
+    assert_eq!(
+        std::fs::read(search.join(SYNCED_SELECTOR_FILE)).unwrap(),
+        baseline
+    );
 
     let report = handle.checkpoint_search_projection().unwrap();
     assert!(report.files > 0 && report.directories > 0, "{report:?}");
@@ -315,12 +340,16 @@ fn the_unsynced_limits_run_a_checkpoint_inline() {
         Some((3, u64::MAX)),
     );
     let search = root.join("search");
+    let baseline = std::fs::read(search.join(SYNCED_SELECTOR_FILE)).unwrap();
     for round in 1..=6 {
         publish(&handle, BOOTSTRAP_DOCUMENTS + round);
     }
     // The host never called the checkpoint: the limit did, and it keeps the
-    // unsynced work bounded.
-    assert!(search.join(SYNCED_SELECTOR_FILE).exists());
+    // unsynced work bounded (the synced selector moved off the open baseline).
+    assert_ne!(
+        std::fs::read(search.join(SYNCED_SELECTOR_FILE)).unwrap(),
+        baseline
+    );
     let (publications, _, error) = handle.search_projection_unsynced().unwrap().unwrap();
     assert!(
         publications <= 3 + 1,
@@ -369,7 +398,22 @@ fn the_change_log_window_never_slides_past_the_last_durable_epoch() {
     .with_incremental_search_maintenance(maintenance);
     let (handle, _) = EmbeddedStoreHandle::open_with_options(options).unwrap();
     let mut forced = 0u32;
-    let mut last_synced = handle.search_projection_synced_epoch().unwrap().unwrap();
+    let raw_synced = |handle: &EmbeddedStoreHandle| {
+        // This projection has no source epoch, so the public accessor is None;
+        // read the guard's own epoch.
+        assert_eq!(handle.search_projection_synced_epoch().unwrap(), None);
+        handle
+            .read_store()
+            .unwrap()
+            .out_of_core_search_projection()
+            .unwrap()
+            .deferred_sync
+            .as_ref()
+            .unwrap()
+            .synced_epoch
+            .load(std::sync::atomic::Ordering::Acquire)
+    };
+    let mut last_synced = raw_synced(&handle);
     for round in 0..60usize {
         handle
             .transaction(&[NowledgeGraphStatement {
@@ -381,7 +425,7 @@ fn the_change_log_window_never_slides_past_the_last_durable_epoch() {
         if round % 3 == 2 {
             publish(&handle, BOOTSTRAP_DOCUMENTS + round);
         }
-        let synced = handle.search_projection_synced_epoch().unwrap().unwrap();
+        let synced = raw_synced(&handle);
         if synced > last_synced {
             forced += 1;
             last_synced = synced;
@@ -493,4 +537,103 @@ fn a_failed_sync_during_a_checkpoint_records_nothing_and_a_later_one_advances() 
             Some((0, 0, None))
         );
     }
+}
+
+#[test]
+#[cfg(feature = "background-maintenance")]
+fn power_loss_before_the_first_checkpoint_falls_back_to_the_open_baseline() {
+    // Opening with `AtCheckpoint` makes the opened generation durable and records
+    // it as the synced selector, so a power loss before any checkpoint still has
+    // a fallback and a synced selector that forces full verification.
+    let (root, handle) = fresh_store(
+        "ckpt_sync_baseline",
+        SearchProjectionDurability::AtCheckpoint,
+        None,
+    );
+    let search = root.join("search");
+    let durable = newest_generation(&search);
+    publish(&handle, BOOTSTRAP_DOCUMENTS + 1);
+    publish(&handle, BOOTSTRAP_DOCUMENTS + 2);
+    let image = unique_embedded_store_test_dir("ckpt_sync_baseline_image");
+    power_loss_image(&search, durable, &image);
+    match recover_out_of_core_projection(&image, ProjectionRecoveryOptions::default()).unwrap() {
+        ProjectionRecovery::FellBackToPrevious {
+            restored_generation,
+            ..
+        } => {
+            assert!(restored_generation <= durable)
+        }
+        other => panic!("expected the open baseline to be restored, got {other:?}"),
+    }
+}
+
+#[test]
+#[cfg(feature = "background-maintenance")]
+fn zero_filled_files_of_the_right_length_are_found_by_the_forced_full_verification() {
+    // After an unclean shutdown a file can keep its name and length and lose its
+    // data. With a verification budget that only length-checks payloads, only the
+    // full verification a synced selector forces (no clean marker) finds it.
+    let (root, handle) = fresh_store(
+        "ckpt_sync_zero_fill",
+        SearchProjectionDurability::AtCheckpoint,
+        None,
+    );
+    let search = root.join("search");
+    publish(&handle, BOOTSTRAP_DOCUMENTS + 1);
+    handle.checkpoint_search_projection().unwrap();
+    let durable = newest_generation(&search);
+    publish(&handle, BOOTSTRAP_DOCUMENTS + 2);
+    let image = unique_embedded_store_test_dir("ckpt_sync_zero_fill_image");
+    power_loss_image_with(&search, durable, &image, true);
+    let lazy = ProjectionRecoveryOptions {
+        verify_budget_bytes: 0,
+        force_full_verify: false,
+    };
+    match recover_out_of_core_projection(&image, lazy).unwrap() {
+        ProjectionRecovery::FellBackToPrevious {
+            restored_generation,
+            ..
+        } => {
+            assert!(restored_generation <= durable)
+        }
+        other => panic!("the torn generation was served: {other:?}"),
+    }
+}
+
+#[test]
+fn a_second_handle_on_a_deferred_root_is_a_semantic_refusal_not_storage_damage() {
+    let (root, _handle) = fresh_store(
+        "ckpt_sync_two_handles",
+        SearchProjectionDurability::AtCheckpoint,
+        None,
+    );
+    let options = IncrementalSearchMaintenanceOptions::new()
+        .with_projection_durability(SearchProjectionDurability::AtCheckpoint);
+    let error =
+        OutOfCoreSearchProjection::open_incremental(&root.join("search"), options).unwrap_err();
+    assert!(matches!(error, HawDBError::Semantic(_)), "{error:?}");
+}
+
+#[test]
+#[cfg(feature = "background-maintenance")]
+fn a_clean_shutdown_is_marked_only_after_the_tree_is_durable() {
+    use crate::search::projection_recovery::CLEAN_SHUTDOWN_MARKER_FILE;
+    use hawdb_storage::durability::DeferredSyncFault;
+    let (root, handle) = fresh_store(
+        "ckpt_sync_clean",
+        SearchProjectionDurability::AtCheckpoint,
+        None,
+    );
+    let search = root.join("search");
+    publish(&handle, BOOTSTRAP_DOCUMENTS + 1);
+    // The bare marker refuses while publications are unsynced.
+    assert!(mark_clean_shutdown(&search).is_err());
+    assert!(!search.join(CLEAN_SHUTDOWN_MARKER_FILE).exists());
+    // A failing checkpoint marks nothing either.
+    inject(&handle, Some(DeferredSyncFault::File { after: 0 }));
+    assert!(handle.mark_search_projection_clean_shutdown().is_err());
+    assert!(!search.join(CLEAN_SHUTDOWN_MARKER_FILE).exists());
+    inject(&handle, None);
+    handle.mark_search_projection_clean_shutdown().unwrap();
+    assert!(search.join(CLEAN_SHUTDOWN_MARKER_FILE).exists());
 }
