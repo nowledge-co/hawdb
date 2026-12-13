@@ -449,6 +449,7 @@ fn the_change_log_window_never_slides_past_the_last_durable_epoch() {
     );
 }
 
+#[cfg(feature = "test-support")]
 fn inject(
     handle: &EmbeddedStoreHandle,
     fault: Option<hawdb_storage::durability::DeferredSyncFault>,
@@ -468,6 +469,7 @@ fn inject(
 /// synced selector, must be reported (not reported as success), must keep the
 /// deferred work pending, and a later successful checkpoint advances normally.
 #[test]
+#[cfg(feature = "test-support")]
 #[cfg(feature = "background-maintenance")]
 fn a_failed_sync_during_a_checkpoint_records_nothing_and_a_later_one_advances() {
     use hawdb_storage::durability::DeferredSyncFault;
@@ -615,6 +617,7 @@ fn a_second_handle_on_a_deferred_root_is_a_semantic_refusal_not_storage_damage()
 }
 
 #[test]
+#[cfg(feature = "test-support")]
 #[cfg(feature = "background-maintenance")]
 fn a_clean_shutdown_is_marked_only_after_the_tree_is_durable() {
     use crate::search::projection_recovery::CLEAN_SHUTDOWN_MARKER_FILE;
@@ -659,6 +662,7 @@ fn recover_marked_image(search: &Path, durable: u64, name: &str) -> ProjectionRe
 }
 
 #[test]
+#[cfg(feature = "test-support")]
 #[cfg(feature = "background-maintenance")]
 fn a_marker_written_after_the_handle_was_dropped_does_not_skip_full_verification() {
     use hawdb_storage::durability::DeferredSyncFault;
