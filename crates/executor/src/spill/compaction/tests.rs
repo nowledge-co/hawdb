@@ -880,15 +880,17 @@ fn elastic_initial_writer_retains_admission_through_finish_failure_and_close() {
         assert_eq!(spill.run_count(), 1);
         let result = writer.write(7, &Binding::scalar("value", Value::Int(7)), &spill);
         assert_eq!(result.is_err(), fail_write);
+        let held_after_write = fixture.ledger.snapshot().used_bytes;
+        assert!(held_after_write >= held);
         drop(owner);
-        assert_eq!(pool.snapshot().granted_bytes, held as u64);
+        assert_eq!(pool.snapshot().granted_bytes, held_after_write as u64);
         if fail_write {
             drop(writer);
         } else {
             writer.finish().unwrap();
         }
         let retained_metadata = fixture.ledger.snapshot().used_bytes;
-        assert!(retained_metadata > 0 && retained_metadata < held);
+        assert!(retained_metadata > 0 && retained_metadata < held_after_write);
         assert_eq!(pool.snapshot().granted_bytes, retained_metadata as u64);
         drop(run);
         assert_eq!(pool.snapshot().granted_bytes, 0);

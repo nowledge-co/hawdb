@@ -319,6 +319,7 @@ struct SpillPoolAdmission {
     admitted: Mutex<Option<SpillPool>>,
     elastic_io: std::sync::OnceLock<QueryMemoryAccount>,
     elastic_metadata: std::sync::OnceLock<QueryMemoryAccount>,
+    shared_key_dict: Arc<Mutex<std::sync::Weak<crate::spill::SpillKeyDict>>>,
     completion: Option<SpillCompletion>,
 }
 
@@ -449,6 +450,7 @@ impl SpillBudgetTracker {
                 admitted: Mutex::new(None),
                 elastic_io: std::sync::OnceLock::new(),
                 elastic_metadata: std::sync::OnceLock::new(),
+                shared_key_dict: Arc::new(Mutex::new(std::sync::Weak::new())),
                 completion: None,
             }),
             max_bytes: memory.max_spill_bytes.get(),
@@ -745,7 +747,14 @@ impl SpillBudgetTracker {
                 Err(observed) => current = observed,
             }
         }
-        match SpillRun::create_with_admission(pool, file_operator, buffer_bytes, memory, metadata) {
+        match SpillRun::create_with_admission(
+            pool,
+            file_operator,
+            buffer_bytes,
+            memory,
+            metadata,
+            Arc::clone(&self.pool.shared_key_dict),
+        ) {
             Ok(run) => Ok(run),
             Err(error) => {
                 // A run that never opened must not consume its slot.

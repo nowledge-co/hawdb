@@ -53,25 +53,204 @@ fn spill_io_error(action: &str, path: &std::path::Path, error: std::io::Error) -
     }
 }
 
+#[derive(Debug)]
+pub(crate) struct SpillKeyDict {
+    strings: Vec<String>,
+    _lease: Option<QueryMemoryLease>,
+}
+
+const MAX_SHARED_SLICE_DICT_LEN: usize = 16;
+
+#[derive(Clone, Copy)]
+enum SpillKeyLookup<'a> {
+    Map(&'a HashMap<String, u32>),
+    Slice(&'a [String]),
+}
+
+impl SpillKeyLookup<'_> {
+    #[inline]
+    fn get(self, key: &str) -> Option<u32> {
+        match self {
+            Self::Map(map) => map.get(key).copied(),
+            Self::Slice(slice) => slice.iter().position(|s| s == key).map(|idx| idx as u32),
+        }
+    }
+
+    #[inline]
+    fn contains_key(self, key: &str) -> bool {
+        self.get(key).is_some()
+    }
+}
+
+impl SpillKeyDict {
+    fn as_slice(&self) -> &[String] {
+        &self.strings
+    }
+
+    fn matches_prefix(&self, src: &[String]) -> bool {
+        self.strings.len() >= src.len()
+            && self
+                .strings
+                .iter()
+                .zip(src.iter())
+                .all(|(lhs, rhs)| lhs == rhs)
+    }
+
+    fn contains_all_binding_keys(&self, binding: &Binding) -> bool {
+        if self.strings.len() > MAX_SHARED_SLICE_DICT_LEN {
+            return false;
+        }
+        self.contains_all_value_map_keys(&binding.values, 0)
+            && binding.nodes.iter().all(|(name, node)| {
+                self.contains_key(name) && self.contains_all_value_map_keys(&node.properties, 0)
+            })
+            && binding.relationships.iter().all(|(name, rel)| {
+                self.contains_key(name) && self.contains_all_value_map_keys(&rel.properties, 0)
+            })
+    }
+
+    fn contains_key(&self, key: &str) -> bool {
+        self.strings.iter().any(|s| s == key)
+    }
+
+    fn contains_all_value_map_keys(&self, values: &BTreeMap<String, Value>, depth: usize) -> bool {
+        if depth >= MAX_VALUE_DEPTH {
+            return true;
+        }
+        values.iter().all(|(key, value)| {
+            self.contains_key(key) && self.contains_all_value_keys(value, depth + 1)
+        })
+    }
+
+    fn contains_all_value_keys(&self, value: &Value, depth: usize) -> bool {
+        if depth >= MAX_VALUE_DEPTH {
+            return true;
+        }
+        match value {
+            Value::List(items) => items
+                .iter()
+                .all(|item| self.contains_all_value_keys(item, depth + 1)),
+            Value::Map(map) => self.contains_all_value_map_keys(map, depth + 1),
+            _ => true,
+        }
+    }
+}
+
 #[derive(Default)]
 struct SpillKeyDictBuilder {
     ids: HashMap<String, u32>,
     strings: Vec<String>,
     total_bytes: usize,
+    string_cap_bytes: usize,
+    lease: Option<QueryMemoryLease>,
+    admission_exhausted: bool,
 }
 
 impl SpillKeyDictBuilder {
+    fn new(lease: Option<QueryMemoryLease>) -> Self {
+        Self {
+            lease,
+            ..Self::default()
+        }
+    }
+
+    fn map_table_bytes(entries: usize) -> usize {
+        if entries == 0 {
+            return 0;
+        }
+        let buckets = entries
+            .saturating_mul(8)
+            .saturating_div(7)
+            .saturating_add(1)
+            .checked_next_power_of_two()
+            .unwrap_or(usize::MAX / 64)
+            .max(4);
+        buckets
+            .saturating_mul(std::mem::size_of::<(String, u32)>().saturating_add(1))
+            .saturating_add(64)
+    }
+
+    fn builder_memory_bound(&self, next_key_len: usize) -> usize {
+        let next_len = self.strings.len().saturating_add(1);
+        let cur_vec_cap = self.strings.capacity();
+        let vec_bytes = if self.strings.len() == cur_vec_cap {
+            let next_cap = cur_vec_cap.saturating_mul(2).max(4);
+            cur_vec_cap
+                .saturating_add(next_cap)
+                .saturating_mul(std::mem::size_of::<String>())
+        } else {
+            cur_vec_cap.saturating_mul(std::mem::size_of::<String>())
+        };
+        let cur_map_cap = self.ids.capacity();
+        let map_bytes = if self.ids.len() == cur_map_cap {
+            Self::map_table_bytes(cur_map_cap).saturating_add(Self::map_table_bytes(
+                next_len.max(cur_map_cap.saturating_mul(2)),
+            ))
+        } else {
+            Self::map_table_bytes(cur_map_cap)
+        };
+        let string_bytes = self
+            .string_cap_bytes
+            .saturating_add(next_key_len)
+            .saturating_mul(2);
+        std::mem::size_of::<SpillKeyDict>()
+            .saturating_add(2 * std::mem::size_of::<usize>())
+            .saturating_add(vec_bytes)
+            .saturating_add(map_bytes)
+            .saturating_add(string_bytes)
+    }
+
     fn intern(&mut self, key: &str) {
-        if self.ids.contains_key(key)
+        if self.admission_exhausted
+            || self.ids.contains_key(key)
             || self.strings.len() >= MAX_SPILL_KEY_DICT_ENTRIES
             || self.total_bytes.saturating_add(key.len()) > MAX_SPILL_KEY_DICT_BYTES
         {
             return;
         }
+        if self.lease.is_some() {
+            let required = self.builder_memory_bound(key.len());
+            if let Some(lease) = &mut self.lease
+                && required > lease.bytes()
+                && !lease.try_grow_opportunistic(required - lease.bytes())
+            {
+                self.admission_exhausted = true;
+                return;
+            }
+        }
         let id = self.strings.len() as u32;
         self.total_bytes = self.total_bytes.saturating_add(key.len());
-        self.strings.push(key.to_owned());
-        self.ids.insert(key.to_owned(), id);
+        let owned = key.to_owned();
+        let map_owned = key.to_owned();
+        self.string_cap_bytes = self
+            .string_cap_bytes
+            .saturating_add(owned.capacity().max(map_owned.capacity()));
+        self.strings.push(owned);
+        self.ids.insert(map_owned, id);
+    }
+
+    fn freeze(mut self) -> Arc<SpillKeyDict> {
+        drop(self.ids);
+        if let Some(lease) = &mut self.lease {
+            let retained = std::mem::size_of::<SpillKeyDict>()
+                .saturating_add(2 * std::mem::size_of::<usize>())
+                .saturating_add(
+                    self.strings
+                        .capacity()
+                        .saturating_mul(std::mem::size_of::<String>()),
+                )
+                .saturating_add(
+                    self.strings
+                        .iter()
+                        .map(String::capacity)
+                        .fold(0usize, usize::saturating_add),
+                );
+            lease.shrink(lease.bytes().saturating_sub(retained));
+        }
+        Arc::new(SpillKeyDict {
+            strings: self.strings,
+            _lease: self.lease,
+        })
     }
 
     fn intern_value_map(&mut self, values: &BTreeMap<String, Value>, depth: usize) {
@@ -130,7 +309,6 @@ impl SpillKeyDictBuilder {
 pub struct SpillRun {
     lease: Arc<RunLease>,
     memory: Arc<RunMemory>,
-    key_dict: Option<Arc<OnceLock<Arc<[String]>>>>,
 }
 
 // Ephemeral bounds collected while producing a run; never persisted or inferred
@@ -140,6 +318,7 @@ struct RunMemory {
     record: AtomicUsize,
     staging: AtomicUsize,
     sort_key: AtomicUsize,
+    key_dict: OnceLock<Arc<SpillKeyDict>>,
     _metadata: Option<QueryMemoryLease>,
 }
 
@@ -226,6 +405,7 @@ impl SpillRun {
         buffer_bytes: NonZeroUsize,
         memory: Option<workspace::SpillWorkspaceMemory>,
         metadata: Option<QueryMemoryLease>,
+        shared_key_dict: Arc<std::sync::Mutex<std::sync::Weak<SpillKeyDict>>>,
     ) -> Result<(Self, SpillWriter)> {
         pool.begin_run(operator)?;
         let safe_operator: String = operator
@@ -269,31 +449,33 @@ impl SpillRun {
                         }),
                         None => file,
                     };
+                    let dict_lease = metadata
+                        .as_ref()
+                        .map(|lease| lease.reserve_related(0))
+                        .transpose()?;
+                    let shared_dict = shared_key_dict
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner())
+                        .upgrade();
                     let memory = Arc::new(RunMemory {
                         _metadata: metadata,
                         ..RunMemory::default()
                     });
                     let lease = Arc::new(RunLease::new(path, pool, Arc::clone(&memory)));
-                    // Elastic runs encode keys inline until the dictionary's
-                    // growth and frozen representation have their own admission.
-                    let key_dict = memory
-                        ._metadata
-                        .is_none()
-                        .then(|| Arc::new(OnceLock::new()));
                     return Ok((
                         Self {
                             lease: Arc::clone(&lease),
                             memory: Arc::clone(&memory),
-                            key_dict: key_dict.clone(),
                         },
                         SpillWriter {
                             writer: BufWriter::with_capacity(buffer_bytes.get(), file),
                             lease,
                             memory,
-                            key_dict_builder: SpillKeyDictBuilder::default(),
+                            key_dict_builder: SpillKeyDictBuilder::new(dict_lease),
+                            shared_dict,
+                            shared_key_dict_slot: shared_key_dict,
                             uses_key_dict: false,
                             written_any: false,
-                            run_key_dict: key_dict,
                         },
                     ));
                 }
@@ -334,7 +516,7 @@ impl SpillRun {
         Ok(SpillReader {
             reader: BufReader::with_capacity(buffer_bytes.get(), file),
             _lease: Arc::clone(&self.lease),
-            key_dict: self.key_dict.as_ref().and_then(|dict| dict.get().cloned()),
+            key_dict: self.memory.key_dict.get().cloned(),
         })
     }
 }
@@ -379,9 +561,10 @@ pub struct SpillWriter {
     lease: Arc<RunLease>,
     memory: Arc<RunMemory>,
     key_dict_builder: SpillKeyDictBuilder,
+    shared_dict: Option<Arc<SpillKeyDict>>,
+    shared_key_dict_slot: Arc<std::sync::Mutex<std::sync::Weak<SpillKeyDict>>>,
     uses_key_dict: bool,
     written_any: bool,
-    run_key_dict: Option<Arc<OnceLock<Arc<[String]>>>>,
 }
 
 impl SpillWriter {
@@ -412,12 +595,49 @@ impl SpillWriter {
         binding: &Binding,
         spill_budget: &SpillBudgetTracker,
     ) -> Result<u64> {
-        if self.run_key_dict.is_some() {
+        if let Some(shared) = &self.shared_dict {
+            if (!self.written_any || self.uses_key_dict)
+                && shared.contains_all_binding_keys(binding)
+            {
+                self.uses_key_dict = true;
+            } else {
+                let shared = self.shared_dict.take().expect("shared dict present");
+                if self.written_any && self.uses_key_dict {
+                    // Preserve already-written dict IDs as exact prefix before
+                    // extending with new keys.
+                    self.key_dict_builder.adopt(shared.as_slice());
+                    if !self.key_dict_builder.matches_prefix(shared.as_slice()) {
+                        // Tight budget refused copying the shared prefix; keep
+                        // using the shared dict for existing keys and encode
+                        // any unknown keys inline.
+                        self.key_dict_builder =
+                            SpillKeyDictBuilder::new(self.key_dict_builder.lease.take());
+                        self.shared_dict = Some(shared);
+                    } else {
+                        self.key_dict_builder.intern_binding(binding);
+                    }
+                } else if !self.written_any {
+                    self.key_dict_builder.adopt(shared.as_slice());
+                    self.key_dict_builder.intern_binding(binding);
+                    self.uses_key_dict = !self.key_dict_builder.strings.is_empty()
+                        || !self.key_dict_builder.admission_exhausted;
+                }
+            }
+        } else if !self.written_any {
             self.key_dict_builder.intern_binding(binding);
-            self.uses_key_dict = true;
+            self.uses_key_dict = !self.key_dict_builder.strings.is_empty()
+                || !self.key_dict_builder.admission_exhausted;
+        } else if self.uses_key_dict {
+            self.key_dict_builder.intern_binding(binding);
         }
         self.written_any = true;
-        let dict = self.uses_key_dict.then_some(&self.key_dict_builder.ids);
+        let dict = if !self.uses_key_dict {
+            None
+        } else if let Some(shared) = &self.shared_dict {
+            Some(SpillKeyLookup::Slice(shared.as_slice()))
+        } else {
+            Some(SpillKeyLookup::Map(&self.key_dict_builder.ids))
+        };
         let encoded_len = binding_record_encoded_len_with_dict(binding, dict)?;
         self.note_merge_record_bytes(crate::binding::binding_memory_bytes(binding));
         self.memory
@@ -481,51 +701,96 @@ impl SpillWriter {
         record: &SpillBindingRecord,
         spill_budget: &SpillBudgetTracker,
     ) -> Result<u64> {
-        let src_dict = record.key_dict.as_deref();
+        let src_dict = record.key_dict.as_deref().map(SpillKeyDict::as_slice);
+        if let (Some(shared), Some(src_arc)) = (&self.shared_dict, &record.key_dict) {
+            if (!self.written_any || self.uses_key_dict)
+                && (Arc::ptr_eq(shared, src_arc) || shared.matches_prefix(src_arc.as_slice()))
+            {
+                self.uses_key_dict = true;
+                return self.write_record_payload(record.payload(), spill_budget);
+            }
+            if !self.written_any {
+                self.shared_dict = None;
+            } else if self.uses_key_dict {
+                let shared = self.shared_dict.take().expect("shared dict present");
+                self.key_dict_builder.adopt(shared.as_slice());
+                if !self.key_dict_builder.matches_prefix(shared.as_slice()) {
+                    self.key_dict_builder =
+                        SpillKeyDictBuilder::new(self.key_dict_builder.lease.take());
+                    self.shared_dict = Some(shared);
+                }
+            }
+        } else if !self.written_any && record.key_dict.is_none() {
+            self.shared_dict = None;
+        }
         match (src_dict, self.uses_key_dict, self.written_any) {
             (None, false, _) => self.write_record_payload(record.payload(), spill_budget),
-            (Some(src), false, false) if self.run_key_dict.is_some() => {
+            (Some(src), false, false) => {
                 self.key_dict_builder.adopt(src);
-                self.uses_key_dict = true;
-                self.write_record_payload(record.payload(), spill_budget)
+                if self.key_dict_builder.matches_prefix(src) {
+                    self.uses_key_dict = true;
+                    return self.write_record_payload(record.payload(), spill_budget);
+                }
+                if !self.key_dict_builder.strings.is_empty() {
+                    self.uses_key_dict = true;
+                }
+                self.write_remapped_binding_record(record.payload(), src_dict, spill_budget)
             }
-            (Some(src), true, _) if self.key_dict_builder.matches_prefix(src) => {
+            (Some(src), true, _)
+                if self.shared_dict.is_none() && self.key_dict_builder.matches_prefix(src) =>
+            {
                 self.write_record_payload(record.payload(), spill_budget)
             }
             _ => {
                 if self.uses_key_dict
+                    && self.shared_dict.is_none()
                     && let Some(src) = src_dict
                 {
                     self.key_dict_builder.adopt(src);
                 }
-                let dst_dict = self.uses_key_dict.then_some(&self.key_dict_builder.ids);
-                let encoded_len = remap_binding_record_len(record.payload(), src_dict, dst_dict)?;
-                self.memory
-                    .staging
-                    .fetch_max(encoded_len, Ordering::Relaxed);
-                let payload_len = u64::try_from(encoded_len).map_err(|_| {
-                    HawDBError::Execution("spill record exceeds the supported size".to_string())
-                })?;
-                let record_bytes = payload_len.saturating_add(8);
-                let (reservation, budget_reservation) = spill_budget.reserve_write(record_bytes)?;
-                write_u64(&mut self.writer, payload_len)?;
-                let mut payload = SpillPayloadWriter {
-                    writer: &mut self.writer,
-                    remaining: encoded_len,
-                };
-                remap_binding_record_write(&mut payload, record.payload(), src_dict, dst_dict)?;
-                if payload.remaining != 0 {
-                    return Err(HawDBError::Execution(format!(
-                        "spill remap codec declared {encoded_len} bytes but encoded {} bytes",
-                        encoded_len - payload.remaining
-                    )));
-                }
-                self.written_any = true;
-                reservation.commit(&self.lease);
-                budget_reservation.commit();
-                Ok(record_bytes)
+                self.write_remapped_binding_record(record.payload(), src_dict, spill_budget)
             }
         }
+    }
+
+    fn write_remapped_binding_record(
+        &mut self,
+        src_payload: &[u8],
+        src_dict: Option<&[String]>,
+        spill_budget: &SpillBudgetTracker,
+    ) -> Result<u64> {
+        let dst_dict = if !self.uses_key_dict {
+            None
+        } else if let Some(shared) = &self.shared_dict {
+            Some(SpillKeyLookup::Slice(shared.as_slice()))
+        } else {
+            Some(SpillKeyLookup::Map(&self.key_dict_builder.ids))
+        };
+        let encoded_len = remap_binding_record_len(src_payload, src_dict, dst_dict)?;
+        self.memory
+            .staging
+            .fetch_max(encoded_len, Ordering::Relaxed);
+        let payload_len = u64::try_from(encoded_len).map_err(|_| {
+            HawDBError::Execution("spill record exceeds the supported size".to_string())
+        })?;
+        let record_bytes = payload_len.saturating_add(8);
+        let (reservation, budget_reservation) = spill_budget.reserve_write(record_bytes)?;
+        write_u64(&mut self.writer, payload_len)?;
+        let mut payload = SpillPayloadWriter {
+            writer: &mut self.writer,
+            remaining: encoded_len,
+        };
+        remap_binding_record_write(&mut payload, src_payload, src_dict, dst_dict)?;
+        if payload.remaining != 0 {
+            return Err(HawDBError::Execution(format!(
+                "spill remap codec declared {encoded_len} bytes but encoded {} bytes",
+                encoded_len - payload.remaining
+            )));
+        }
+        self.written_any = true;
+        reservation.commit(&self.lease);
+        budget_reservation.commit();
+        Ok(record_bytes)
     }
 
     pub fn finish(mut self) -> Result<()> {
@@ -534,11 +799,21 @@ impl SpillWriter {
                 HawDBError::Execution(format!("failed to flush spill run: {error}"))
             })
         })?;
-        if self.uses_key_dict
-            && let Some(key_dict) = self.run_key_dict
-        {
-            let frozen: Arc<[String]> = self.key_dict_builder.strings.into();
-            let _ = key_dict.set(frozen);
+        if self.uses_key_dict {
+            let frozen = if let Some(shared) = self.shared_dict.take() {
+                shared
+            } else {
+                let frozen = self.key_dict_builder.freeze();
+                if !frozen.strings.is_empty() {
+                    let mut slot = self
+                        .shared_key_dict_slot
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    *slot = Arc::downgrade(&frozen);
+                }
+                frozen
+            };
+            let _ = self.memory.key_dict.set(frozen);
         }
         self.lease.mark_flushed();
         Ok(())
@@ -572,7 +847,7 @@ pub struct SpillReader {
     reader: BufReader<Box<dyn Read + Send>>,
     // Close the read handle before removing the run, including on Windows.
     _lease: Arc<RunLease>,
-    key_dict: Option<Arc<[String]>>,
+    key_dict: Option<Arc<SpillKeyDict>>,
 }
 
 pub(crate) struct SpillRecordPayload {
@@ -583,7 +858,7 @@ pub(crate) struct SpillRecordPayload {
 pub struct SpillBindingRecord {
     payload: SpillRecordPayload,
     decoded_binding_bytes: usize,
-    key_dict: Option<Arc<[String]>>,
+    key_dict: Option<Arc<SpillKeyDict>>,
 }
 
 impl SpillBindingRecord {
@@ -622,16 +897,18 @@ impl SpillBindingRecord {
             key_dict,
         } = self;
         tracker.try_charge(decoded_binding_bytes)?;
-        let (mut key_allocation, item) =
-            match decode_binding_record_with_dict(payload.as_slice(), key_dict.as_deref())
-                .and_then(|(ordinal, binding)| map(ordinal, binding))
-            {
-                Ok((item, allocation)) => (allocation, item),
-                Err(error) => {
-                    tracker.release(decoded_binding_bytes);
-                    return Err(error);
-                }
-            };
+        let (mut key_allocation, item) = match decode_binding_record_with_dict(
+            payload.as_slice(),
+            key_dict.as_deref().map(SpillKeyDict::as_slice),
+        )
+        .and_then(|(ordinal, binding)| map(ordinal, binding))
+        {
+            Ok((item, allocation)) => (allocation, item),
+            Err(error) => {
+                tracker.release(decoded_binding_bytes);
+                return Err(error);
+            }
+        };
         let bytes = memory_bytes(&item);
         if bytes > max_item_bytes {
             let error = tracker.limit_error(bytes, 0, max_item_bytes, format!(
@@ -734,7 +1011,10 @@ impl SpillReader {
         })?;
         let mut cursor = Cursor::new(payload.as_slice());
         let ordinal = read_u64(&mut cursor)?;
-        let binding = read_binding_with_dict(&mut cursor, self.key_dict.as_deref())?;
+        let binding = read_binding_with_dict(
+            &mut cursor,
+            self.key_dict.as_deref().map(SpillKeyDict::as_slice),
+        )?;
         if cursor.position() != payload.len() as u64 {
             return Err(HawDBError::Execution(
                 "spill record contains trailing bytes".to_string(),
@@ -796,8 +1076,10 @@ impl SpillReader {
         };
         let mut cursor = Cursor::new(payload.as_slice());
         read_u64(&mut cursor)?;
-        let decoded_binding_bytes =
-            estimate_binding_memory_bytes_with_dict(&mut cursor, self.key_dict.as_deref())?;
+        let decoded_binding_bytes = estimate_binding_memory_bytes_with_dict(
+            &mut cursor,
+            self.key_dict.as_deref().map(SpillKeyDict::as_slice),
+        )?;
         if cursor.position() != payload.as_slice().len() as u64 {
             return Err(HawDBError::Execution(
                 "spill record contains trailing bytes".to_string(),
@@ -1065,13 +1347,9 @@ fn skip_key(input: &mut Cursor<&[u8]>, dict: Option<&[String]>) -> Result<usize>
     }
 }
 
-fn write_key(
-    output: &mut impl Write,
-    key: &str,
-    dict: Option<&HashMap<String, u32>>,
-) -> Result<()> {
+fn write_key(output: &mut impl Write, key: &str, dict: Option<SpillKeyLookup<'_>>) -> Result<()> {
     if let Some(dict) = dict {
-        if let Some(&id) = dict.get(key) {
+        if let Some(id) = dict.get(key) {
             write_bytes(output, &[SPILL_KEY_TAG_DICT])?;
             write_bytes(output, &id.to_le_bytes())?;
         } else {
@@ -1109,7 +1387,7 @@ fn read_key(input: &mut Cursor<&[u8]>, dict: Option<&[String]>) -> Result<String
     }
 }
 
-fn key_encoded_len(key: &str, dict: Option<&HashMap<String, u32>>) -> Result<usize> {
+fn key_encoded_len(key: &str, dict: Option<SpillKeyLookup<'_>>) -> Result<usize> {
     if let Some(dict) = dict {
         if dict.contains_key(key) {
             Ok(5)
@@ -1163,7 +1441,7 @@ fn key_ref<'a>(input: &mut Cursor<&'a [u8]>, dict: Option<&'a [String]>) -> Resu
 fn remap_binding_record_len<'a>(
     payload: &'a [u8],
     src_dict: Option<&'a [String]>,
-    dst_dict: Option<&HashMap<String, u32>>,
+    dst_dict: Option<SpillKeyLookup<'_>>,
 ) -> Result<usize> {
     let mut input = Cursor::new(payload);
     let _ordinal = read_u64(&mut input)?;
@@ -1212,7 +1490,7 @@ fn remap_value_map_len<'a>(
     input: &mut Cursor<&'a [u8]>,
     depth: usize,
     src_dict: Option<&'a [String]>,
-    dst_dict: Option<&HashMap<String, u32>>,
+    dst_dict: Option<SpillKeyLookup<'_>>,
 ) -> Result<usize> {
     check_depth(depth)?;
     let count = read_len(input)?;
@@ -1232,7 +1510,7 @@ fn remap_value_len<'a>(
     input: &mut Cursor<&'a [u8]>,
     depth: usize,
     src_dict: Option<&'a [String]>,
-    dst_dict: Option<&HashMap<String, u32>>,
+    dst_dict: Option<SpillKeyLookup<'_>>,
 ) -> Result<usize> {
     check_depth(depth)?;
     let start = input.position() as usize;
@@ -1264,7 +1542,7 @@ fn remap_binding_record_write<'a>(
     output: &mut impl Write,
     payload: &'a [u8],
     src_dict: Option<&'a [String]>,
-    dst_dict: Option<&HashMap<String, u32>>,
+    dst_dict: Option<SpillKeyLookup<'_>>,
 ) -> Result<()> {
     let mut input = Cursor::new(payload);
     write_u64(output, read_u64(&mut input)?)?;
@@ -1301,7 +1579,7 @@ fn remap_value_map_write<'a>(
     input: &mut Cursor<&'a [u8]>,
     depth: usize,
     src_dict: Option<&'a [String]>,
-    dst_dict: Option<&HashMap<String, u32>>,
+    dst_dict: Option<SpillKeyLookup<'_>>,
 ) -> Result<()> {
     check_depth(depth)?;
     let count = read_len(input)?;
@@ -1319,7 +1597,7 @@ fn remap_value_write<'a>(
     input: &mut Cursor<&'a [u8]>,
     depth: usize,
     src_dict: Option<&'a [String]>,
-    dst_dict: Option<&HashMap<String, u32>>,
+    dst_dict: Option<SpillKeyLookup<'_>>,
 ) -> Result<()> {
     check_depth(depth)?;
     let start = input.position() as usize;
@@ -1383,14 +1661,14 @@ fn estimate_value_memory(input: &mut Cursor<&[u8]>, depth: usize, validate: bool
 
 fn binding_record_encoded_len_with_dict(
     binding: &Binding,
-    dict: Option<&HashMap<String, u32>>,
+    dict: Option<SpillKeyLookup<'_>>,
 ) -> Result<usize> {
     encoded_len_add(8, binding_encoded_len_with_dict(binding, dict)?)
 }
 
 fn binding_encoded_len_with_dict(
     binding: &Binding,
-    dict: Option<&HashMap<String, u32>>,
+    dict: Option<SpillKeyLookup<'_>>,
 ) -> Result<usize> {
     let mut bytes = value_map_encoded_len_with_dict(&binding.values, 0, dict)?;
     bytes = encoded_len_add(bytes, 8)?;
@@ -1419,7 +1697,7 @@ fn binding_encoded_len_with_dict(
 fn value_map_encoded_len_with_dict(
     values: &BTreeMap<String, Value>,
     depth: usize,
-    dict: Option<&HashMap<String, u32>>,
+    dict: Option<SpillKeyLookup<'_>>,
 ) -> Result<usize> {
     check_depth(depth)?;
     values.iter().try_fold(8usize, |bytes, (name, value)| {
@@ -1433,7 +1711,7 @@ fn value_map_encoded_len_with_dict(
 fn value_encoded_len_with_dict(
     value: &Value,
     depth: usize,
-    dict: Option<&HashMap<String, u32>>,
+    dict: Option<SpillKeyLookup<'_>>,
 ) -> Result<usize> {
     check_depth(depth)?;
     match value {
@@ -1485,7 +1763,7 @@ fn write_binding(output: &mut impl Write, binding: &Binding) -> Result<()> {
 fn write_binding_with_dict(
     output: &mut impl Write,
     binding: &Binding,
-    dict: Option<&HashMap<String, u32>>,
+    dict: Option<SpillKeyLookup<'_>>,
 ) -> Result<()> {
     write_value_map_with_dict(output, &binding.values, 0, dict)?;
     write_len(output, binding.nodes.len())?;
@@ -1563,7 +1841,7 @@ fn write_value_map_with_dict(
     output: &mut impl Write,
     values: &BTreeMap<String, Value>,
     depth: usize,
-    dict: Option<&HashMap<String, u32>>,
+    dict: Option<SpillKeyLookup<'_>>,
 ) -> Result<()> {
     check_depth(depth)?;
     write_len(output, values.len())?;
@@ -1594,7 +1872,7 @@ fn write_value_with_dict(
     output: &mut impl Write,
     value: &Value,
     depth: usize,
-    dict: Option<&HashMap<String, u32>>,
+    dict: Option<SpillKeyLookup<'_>>,
 ) -> Result<()> {
     check_depth(depth)?;
     match value {
@@ -1978,7 +2256,9 @@ mod tests {
 
         let mut dict = SpillKeyDictBuilder::default();
         dict.intern_binding(&binding);
-        let encoded_len = binding_record_encoded_len_with_dict(&binding, Some(&dict.ids)).unwrap();
+        let encoded_len =
+            binding_record_encoded_len_with_dict(&binding, Some(SpillKeyLookup::Map(&dict.ids)))
+                .unwrap();
         assert_eq!(
             writer.write(42, &binding, &spill_budget).unwrap(),
             (encoded_len + 8) as u64
@@ -2421,12 +2701,15 @@ mod tests {
     }
 
     #[test]
-    fn elastic_spill_remaps_interned_keys_without_retaining_a_dictionary() {
+    fn elastic_spill_admits_key_dictionary_and_falls_back_inline_under_tight_budget() {
         use hawdb_qos::unstable::{ElasticMemoryPolicy, ElasticMemoryPool};
 
-        let memory = test_memory("elastic-inline");
+        let memory = test_memory("elastic-dict");
         let fixed = SpillBudgetTracker::new("Fixed", &memory);
-        let binding = Binding::scalar("payload", Value::String("value".into()));
+        let binding = Binding::scalar(
+            "shared_long_property_key_name",
+            Value::String("value".into()),
+        );
         let (fixed_run, mut writer) = fixed.create_run("fixed").unwrap();
         writer.write(1, &binding, &fixed).unwrap();
         writer.finish().unwrap();
@@ -2438,6 +2721,8 @@ mod tests {
             .unwrap();
         assert!(record.key_dict.is_some());
 
+        // With ample elastic budget, elastic runs admit and retain a frozen key
+        // dictionary whose lease stays charged while any SpillBindingRecord lives.
         let capacity = NonZeroU64::new(64 * 1024).unwrap();
         let pool = ElasticMemoryPool::new(capacity, NonZeroU64::MIN, NonZeroUsize::MIN).unwrap();
         let policy = ElasticMemoryPolicy::new(NonZeroU64::MIN, NonZeroU64::MIN, capacity).unwrap();
@@ -2452,12 +2737,82 @@ mod tests {
         writer.write(2, &binding, &elastic).unwrap();
         writer.finish().unwrap();
 
-        assert!(run.key_dict.is_none());
+        let frozen_dict = run
+            .memory
+            .key_dict
+            .get()
+            .expect("elastic run with headroom should freeze an admitted key dictionary");
+        assert_eq!(frozen_dict.as_slice(), &["shared_long_property_key_name"]);
+        let dict_lease_bytes = frozen_dict
+            ._lease
+            .as_ref()
+            .expect("elastic key dictionary must carry its own lease")
+            .bytes();
+        assert!(dict_lease_bytes > 0);
+        // A second run on the same tracker with the same keys reuses the frozen
+        // Arc<SpillKeyDict> with zero extra dictionary allocation or charge.
+        let (run2, mut writer2) = elastic.create_run("elastic-shared").unwrap();
+        let before_run2_write = ledger.snapshot().used_bytes;
+        writer2.write(3, &binding, &elastic).unwrap();
+        assert_eq!(ledger.snapshot().used_bytes, before_run2_write);
+        writer2.finish().unwrap();
+        assert!(Arc::ptr_eq(
+            frozen_dict,
+            run2.memory.key_dict.get().expect("shared dict reused")
+        ));
+        drop(run2);
+        assert_eq!(
+            run.flushed_bytes(),
+            fixed_run.flushed_bytes() * 2,
+            "elastic dictionary encoding must match fixed interned size"
+        );
+
         let mut reader = run.reader().unwrap();
-        assert_eq!(reader.read(4096).unwrap(), Some((1, binding.clone())));
-        assert_eq!(reader.read(4096).unwrap(), Some((2, binding)));
+        let elastic_rec = reader.read_binding_record(4096, &elastic).unwrap().unwrap();
+        assert_eq!(reader.read(4096).unwrap(), Some((2, binding.clone())));
         assert_eq!(reader.read(4096).unwrap(), None);
-        drop((reader, run, record, fixed_run));
+        // Drop the run and reader while retaining one SpillBindingRecord; the
+        // dictionary's lease must remain charged until the last record drops.
+        drop((reader, run));
+        assert!(ledger.snapshot().used_bytes >= dict_lease_bytes);
+        let mut tracker = OperatorMemoryTracker::new(NonZeroUsize::new(64 * 1024).unwrap());
+        let decoded = elastic_rec
+            .try_map(
+                "ElasticDictTest",
+                4096,
+                &mut tracker,
+                |ordinal, decoded| Ok((ordinal, decoded)),
+                |_| 0,
+            )
+            .unwrap();
+        assert_eq!(decoded, (1, binding.clone()));
+        assert_eq!(ledger.snapshot().used_bytes, 0);
+
+        // Under a tight budget that covers run metadata but cannot admit the
+        // dictionary builder, elastic writes must degrade cleanly to inline keys
+        // without failing or corrupting records.
+        let tight_account = ledger.account(
+            crate::QueryMemoryClass::BlockingState,
+            "tight-spill-holder",
+            ledger.budget_bytes(),
+        );
+        let (tight_run, mut tight_writer) = elastic.create_run("elastic-tight").unwrap();
+        let remaining = (capacity.get() as usize).saturating_sub(ledger.snapshot().used_bytes);
+        let _exhaust = tight_account.reserve(remaining).unwrap();
+        tight_writer
+            .write_binding_record(&record, &elastic)
+            .unwrap();
+        tight_writer.write(2, &binding, &elastic).unwrap();
+        tight_writer.finish().unwrap();
+        assert!(
+            tight_run.memory.key_dict.get().is_none(),
+            "tight-budget run must fall back to untagged inline encoding"
+        );
+        let mut tight_reader = tight_run.reader().unwrap();
+        assert_eq!(tight_reader.read(4096).unwrap(), Some((1, binding.clone())));
+        assert_eq!(tight_reader.read(4096).unwrap(), Some((2, binding)));
+        assert_eq!(tight_reader.read(4096).unwrap(), None);
+        drop((tight_reader, tight_run, _exhaust, record, fixed_run));
         assert_eq!(ledger.snapshot().used_bytes, 0);
         assert_eq!(memory.spill_pool_snapshot().unwrap().active_runs, 0);
         std::fs::remove_dir(&memory.spill_directory).unwrap();
@@ -2470,7 +2825,9 @@ mod tests {
         let mut dict = SpillKeyDictBuilder::default();
         dict.intern_binding(&binding);
         let record_bytes =
-            (binding_record_encoded_len_with_dict(&binding, Some(&dict.ids)).unwrap() + 8) as u64;
+            (binding_record_encoded_len_with_dict(&binding, Some(SpillKeyLookup::Map(&dict.ids)))
+                .unwrap()
+                + 8) as u64;
         memory.max_spill_bytes = NonZeroU64::new(record_bytes).unwrap();
         let spill_budget = SpillBudgetTracker::new("Preflight", &memory);
         let (run, mut writer) = spill_budget.create_run("preflight").unwrap();
