@@ -1970,6 +1970,112 @@ mod lock_wait_tests {
     }
 
     #[test]
+    fn lock_wait_queue_holder_passes_repeatedly_and_new_arrivals_stay_behind() {
+        let manager = Arc::new(LockManager::default());
+        acquire(
+            &manager,
+            1,
+            LockRequest::graph_node(LockMode::Exclusive, 1),
+            Duration::ZERO,
+        )
+        .unwrap();
+        let other = Arc::clone(&manager);
+        let waiter = std::thread::spawn(move || {
+            let result = acquire(
+                &other,
+                2,
+                LockRequest::database(LockMode::Exclusive),
+                Duration::from_secs(10),
+            );
+            other.release(2);
+            result
+        });
+        wait_until_queued(&manager, 2);
+        for node in 10..15 {
+            acquire(
+                &manager,
+                1,
+                LockRequest::graph_node(LockMode::Exclusive, node),
+                Duration::from_secs(1),
+            )
+            .expect("the holder passes the queued exclusive every time");
+            // A transaction that holds nothing the X waits for stays behind it.
+            let blocked = manager
+                .acquire(
+                    3,
+                    &[LockRequest::graph_node(LockMode::Exclusive, 100 + node)],
+                    Instant::now(),
+                    Duration::ZERO,
+                )
+                .unwrap_err();
+            assert!(matches!(blocked, LockAcquireError::Retryable(_)));
+            manager.release(3);
+        }
+        manager.release(1);
+        waiter.join().unwrap().unwrap();
+    }
+
+    #[test]
+    fn lock_wait_queue_holder_passes_a_waiter_that_only_indirectly_waits_for_it() {
+        // A holds R1; maintenance X (W) waits for A; V holds nothing A needs and
+        // queues behind W for R2. A then asks for R2: V waits for A only through
+        // W. Queueing A behind V would close A -> V -> W -> A.
+        let manager = Arc::new(LockManager::default());
+        acquire(
+            &manager,
+            1,
+            LockRequest::graph_node(LockMode::Exclusive, 1),
+            Duration::ZERO,
+        )
+        .unwrap();
+        let (granted, received) = mpsc::channel();
+        let m = Arc::clone(&manager);
+        let w = std::thread::spawn(move || {
+            acquire(
+                &m,
+                2,
+                LockRequest::database(LockMode::Exclusive),
+                Duration::from_secs(10),
+            )
+            .unwrap();
+            granted.send("W").unwrap();
+            std::thread::sleep(Duration::from_millis(50));
+            m.release(2);
+        });
+        wait_until_queued(&manager, 2);
+        let (v_granted, v_received) = mpsc::channel();
+        let m = Arc::clone(&manager);
+        let v = std::thread::spawn(move || {
+            acquire(
+                &m,
+                3,
+                LockRequest::graph_node(LockMode::Exclusive, 2),
+                Duration::from_secs(10),
+            )
+            .unwrap();
+            v_granted.send("V").unwrap();
+            m.release(3);
+        });
+        wait_until_queued(&manager, 3);
+        acquire(
+            &manager,
+            1,
+            LockRequest::graph_node(LockMode::Exclusive, 2),
+            Duration::from_secs(1),
+        )
+        .expect("A passes both W and V instead of closing A -> V -> W -> A");
+        manager.release(1);
+        // W (the maintenance exclusive) is granted once A is done, then V; V is not starved.
+        assert_eq!(received.recv_timeout(Duration::from_secs(5)).unwrap(), "W");
+        assert_eq!(
+            v_received.recv_timeout(Duration::from_secs(5)).unwrap(),
+            "V"
+        );
+        w.join().unwrap();
+        v.join().unwrap();
+    }
+
+    #[test]
     fn lock_wait_queue_still_detects_a_real_two_transaction_cycle() {
         let manager = Arc::new(LockManager::default());
         acquire(

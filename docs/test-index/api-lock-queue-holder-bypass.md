@@ -1,11 +1,11 @@
 # A lock holder passes a queued waiter that waits for it (#2376)
 
-Owner: `api::concurrent::coordinator::lock_wait_tests::lock_wait_queue_lets_a_lock_holder_pass_a_queued_database_exclusive`; `api::concurrent::coordinator::lock_wait_tests::lock_wait_queue_still_detects_a_real_two_transaction_cycle`; `transaction_locks::tests::wait_queue_lets_a_holder_pass_a_waiter_that_waits_for_it`; `transaction_locks::tests::wait_queue_detects_real_lock_cycles_and_forgets_stale_dependencies`; `transaction_locks::tests::wait_queue_matches_independent_dependency_graph`
+Owner: `api::concurrent::coordinator::lock_wait_tests::lock_wait_queue_lets_a_lock_holder_pass_a_queued_database_exclusive`; `api::concurrent::coordinator::lock_wait_tests::lock_wait_queue_still_detects_a_real_two_transaction_cycle`; `transaction_locks::tests::wait_queue_lets_a_holder_pass_a_waiter_that_waits_for_it`; `transaction_locks::tests::wait_queue_detects_real_lock_cycles_and_forgets_stale_dependencies`; `api::concurrent::coordinator::lock_wait_tests::lock_wait_queue_holder_passes_repeatedly_and_new_arrivals_stay_behind`; `api::concurrent::coordinator::lock_wait_tests::lock_wait_queue_holder_passes_a_waiter_that_only_indirectly_waits_for_it`; `transaction_locks::tests::wait_queue_lets_a_holder_pass_indirect_waiters_but_not_past_the_cap`; `transaction_locks::tests::wait_queue_matches_independent_dependency_graph`; `embedded_store::tests::search_compaction_2098_tests::measure_compaction_with_lock_holding_writers` (manual, ignored)
 Lane: `//:hawdb_unit_general_tests` (existing root lane of `api::concurrent::*`); `//crates/storage:hawdb_storage_tests` (existing storage unit lane of `transaction_locks::tests`)
-Replay: `cargo test --locked -p hawdb --lib lock_wait_queue`; `cargo test --locked -p hawdb-storage --lib wait_queue`
+Replay: `cargo test --locked -p hawdb --lib lock_wait_queue`; `cargo test --locked -p hawdb-storage --lib wait_queue`; `cargo test --locked -p hawdb --lib measure_compaction_with_lock_holding_writers -- --ignored --nocapture`
 
-A queued request no longer blocks a requester that already holds a lock the
-queued request is waiting for (`LockWaitQueue::blockers_for_holder`); queueing
+A queued request no longer blocks a requester that it (or a waiter behind it) waits for,
+directly (a lock the requester holds) or indirectly through other waiters (bounded to 64 queued entries; longer queues keep the ordinary rule) (`LockWaitQueue::blockers_for_holder`); queueing
 that requester behind it made a certain cycle (a maintenance `Database`
 exclusive queued behind a user row lock, then the user transaction asking for
 another lock, mem#85). `lock_wait_queue_lets_a_lock_holder_pass_a_queued_database_exclusive`

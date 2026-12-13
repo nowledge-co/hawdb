@@ -37,14 +37,22 @@ remove any pending entry and wake waiters.
 ## Holder exception (hawdb#2376)
 
 The relation above is for a requester that holds nothing the older waiters
-need. If `t` already holds a lock that an older queued request `q` conflicts
-with, then `q` already waits for `t` (`t ∈ Owners(q)`). Queueing `t` behind `q`
-would close the cycle `t -> q -> t`, so `Older(t,r)` excludes every such `q`
-(`LockWaitQueue::blockers_for_holder`, used by the grant gate and by cycle
-detection). This does not weaken the no-bypass argument for arrivals: only
-current owners of what `q` waits for are excepted, and a transaction that holds
-nothing `q` needs is still blocked by `q`. The set of owners `q` waits for
-therefore never grows, so the progress argument is unchanged. The TLA+ model
+need. If `t` holds a lock that an older queued request `q` conflicts with, then
+`q` waits for `t` directly (`t ∈ Owners(q)`); if `q` only waits for `t`
+through other transactions, via granted locks or via older queue entries, it
+waits for `t` indirectly. Queueing `t` behind such a `q` closes a cycle
+(`t -> q -> t`, or `t -> v -> w -> t` for a third waiter `v` that queued behind
+a maintenance exclusive `w` that waits for `t`). So `Older(t,r)` excludes every
+`q` that reaches `t` in the plain wait-for graph (`LockWaitQueue::blockers_for_holder`,
+used by the grant gate and by cycle detection). The reachability is computed
+over at most `MAX_INDIRECT_WAITERS` (64) queued entries; with a longer queue
+only direct waiters are excepted and the rest queue by the ordinary rule and
+are left to deadlock detection, never passed on a guess.
+
+This does not weaken the no-bypass argument for arrivals: only transactions
+that `q` (transitively) waits for are excepted, and a transaction that `q` does
+not wait for is still blocked by `q`. The set of owners an older waiter waits
+for therefore never grows, so the progress argument is unchanged. The TLA+ model
 (`HawDBLockWaitFairness`) gives each transaction one request and has no
 holder that requests again, so `Older(t)` there is identical and the model and
 its mutants are unaffected.
