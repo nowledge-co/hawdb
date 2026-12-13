@@ -107,6 +107,26 @@ fn seed_graph_with_uncheckpointed_writes(graph_path: &Path) {
     }
 }
 
+fn bind_fixture_projection(fixture: &StartupFixture) {
+    let mut cfg = DatabaseConfig::default();
+    cfg.runtime_capabilities.background_maintenance = false;
+    let db = crate::Database::open_with_config(&fixture.graph, cfg).unwrap();
+    let _ = db.commit_epoch().unwrap();
+    let lease = db.exclusive_directory_lease().unwrap();
+    let binding = lease
+        .graph_binding_identity()
+        .unwrap()
+        .expect("initialized graph fixture must expose a durable binding identity");
+    crate::search::projection_ownership::record_graph_binding_if_absent(&fixture.search, &binding)
+        .unwrap();
+}
+
+fn seed_bound_fixture(fixture: &StartupFixture, docs: &[SearchDocument]) {
+    seed_graph_with_uncheckpointed_writes(&fixture.graph);
+    seed_compatible_projection(&fixture.search, docs);
+    bind_fixture_projection(fixture);
+}
+
 fn incremental_options(
     fixture: &StartupFixture,
     maintenance: IncrementalSearchMaintenanceOptions,
@@ -145,7 +165,9 @@ fn non_lock_entries(dir: &Path) -> Vec<String> {
         .unwrap()
         .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
         .filter(|name| {
-            name != ".search_projection.publish.lock" && name != ".search_projection.access.lock"
+            name != ".search_projection.publish.lock"
+                && name != ".search_projection.access.lock"
+                && name != crate::search::projection_ownership::GRAPH_BINDING_MARKER
         })
         .collect();
     entries.sort();
@@ -288,8 +310,7 @@ fn startup_default_preserves_compatible_format_and_authorized_upgrade_is_idempot
 fn startup_migration_refuses_unauthorized_downgrades_and_invalid_modes() {
     let fixture = StartupFixture::new("startup_search_mig_refusals");
     let docs = sample_docs(12);
-    seed_graph_with_uncheckpointed_writes(&fixture.graph);
-    seed_compatible_projection(&fixture.search, &docs);
+    seed_bound_fixture(&fixture, &docs);
 
     let selector_path = fixture.search.join(SELECTOR_FILE);
     let before_selector = std::fs::read(&selector_path).unwrap();
@@ -404,8 +425,7 @@ fn startup_migration_refuses_unauthorized_downgrades_and_invalid_modes() {
 fn startup_migration_refuses_newer_unsupported_selector_before_mutation() {
     let fixture = StartupFixture::new("startup_search_mig_future_selector");
     let docs = sample_docs(8);
-    seed_graph_with_uncheckpointed_writes(&fixture.graph);
-    seed_compatible_projection(&fixture.search, &docs);
+    seed_bound_fixture(&fixture, &docs);
 
     // Stamp an intact future selector (`min_reader_version = 99`) with a valid
     // envelope checksum.
@@ -455,8 +475,7 @@ fn startup_migration_succeeds_under_tiny_host_governor_and_working_memory_budget
 ) {
     let fixture = StartupFixture::new("startup_search_mig_uncapped_tiny_budget");
     let docs = sample_docs(24);
-    seed_graph_with_uncheckpointed_writes(&fixture.graph);
-    seed_compatible_projection(&fixture.search, &docs);
+    seed_bound_fixture(&fixture, &docs);
 
     // Configure a shared host governor whose total memory budget (4 MiB) is
     // far smaller than the default 256 MiB maintenance setting, occupy its sole
@@ -518,8 +537,7 @@ fn startup_migration_succeeds_under_tiny_host_governor_and_working_memory_budget
 fn startup_migration_interruption_before_swap_fails_closed_and_retries() {
     let fixture = StartupFixture::new("startup_search_mig_interrupt_retry");
     let docs = sample_docs(16);
-    seed_graph_with_uncheckpointed_writes(&fixture.graph);
-    seed_compatible_projection(&fixture.search, &docs);
+    seed_bound_fixture(&fixture, &docs);
 
     let selector_path = fixture.search.join(SELECTOR_FILE);
     let before_selector = std::fs::read(&selector_path).unwrap();
@@ -595,8 +613,7 @@ fn constrained_governor(memory_budget_bytes: u64, background_slots: usize) -> Ru
 fn startup_schema_commit_then_post_preflight_search_failure_recovers_on_retry() {
     let fixture = StartupFixture::new("startup_search_mig_schema_then_search_fail");
     let docs = sample_docs(14);
-    seed_graph_with_uncheckpointed_writes(&fixture.graph);
-    seed_compatible_projection(&fixture.search, &docs);
+    seed_bound_fixture(&fixture, &docs);
 
     let selector_path = fixture.search.join(SELECTOR_FILE);
     let before_selector = std::fs::read(&selector_path).unwrap();
@@ -772,20 +789,25 @@ fn startup_migration_cross_process_child_helper() {
                 "second process must not acquire live database branch lease, got: {lease_err:?}"
             );
 
-            // 2. Even if a second process acquires an unrelated dummy database
-            //    lease and invokes the low-level search migration entry point
-            //    directly against the live search directory, cross-process OS
-            //    locking on `.search_projection.access.lock` refuses it with
-            //    `ProjectionBusy`.
-            let dummy = StartupFixture::new("startup_mig_child_dummy_lease");
-            let dummy_lease =
-                hawdb_storage::ownership::DatabaseDirectoryLease::acquire(&dummy.graph).unwrap();
-            let ownership = crate::search::StartupMigrationOwnership::from_database_lease(
-                &std::sync::Arc::new(dummy_lease),
-            )
-            .unwrap();
+            // 2. Even if a second process opens an unrelated database and
+            //    invokes the hidden cross-crate preflight entry point directly
+            //    against the live search directory, durable graph-binding
+            //    verification refuses it before creating any stage or mutating
+            //    disk.
+            let dummy = StartupFixture::new("startup_mig_child_unrelated_db");
+            seed_graph_with_uncheckpointed_writes(&dummy.graph);
+            let mut dummy_cfg = DatabaseConfig::default();
+            dummy_cfg.runtime_capabilities.background_maintenance = false;
+            let dummy_db = crate::Database::open_with_config(&dummy.graph, dummy_cfg).unwrap();
+            let _ = dummy_db.commit_epoch().unwrap();
+            let dummy_lease = dummy_db.exclusive_directory_lease().unwrap();
+            let ownership =
+                crate::search::__startup_migration_internal::StartupMigrationOwnership::from_database_lease(
+                    &dummy_lease,
+                )
+                .unwrap();
             let low_level_err =
-                SearchOutOfCoreReader::preflight_startup_storage_migration_internal(
+                crate::search::__startup_migration_internal::preflight_startup_storage_migration(
                     &search_path,
                     crate::search::SearchOutOfCoreConfig::default(),
                     crate::search::SearchAnalyzerLexicon::default(),
@@ -796,9 +818,12 @@ fn startup_migration_cross_process_child_helper() {
                 .err()
                 .expect("second-process low-level migration against live database must fail");
             assert!(
-                matches!(low_level_err, HawDBError::ProjectionBusy),
-                "expected ProjectionBusy for second-process low-level migration, got: {low_level_err:?}"
+                matches!(low_level_err, HawDBError::ProjectionBusy)
+                    || low_level_err.to_string().contains("unrelated graph lease"),
+                "expected ProjectionBusy or unrelated graph lease refusal, got: {low_level_err:?}"
             );
+            drop(dummy_lease);
+            drop(dummy_db);
 
             // 3. Full EmbeddedStoreHandle startup migration from a second
             //    process also fails closed.
@@ -874,8 +899,7 @@ fn startup_migration_and_low_level_entry_reject_cross_process_live_database() {
 
     let fixture = StartupFixture::new("startup_search_mig_cross_process");
     let docs = sample_docs(12);
-    seed_graph_with_uncheckpointed_writes(&fixture.graph);
-    seed_compatible_projection(&fixture.search, &docs);
+    seed_bound_fixture(&fixture, &docs);
 
     let selector_path = fixture.search.join(SELECTOR_FILE);
     let before_selector = std::fs::read(&selector_path).unwrap();
@@ -934,11 +958,190 @@ fn startup_migration_and_low_level_entry_reject_cross_process_live_database() {
 }
 
 #[test]
+fn startup_migration_rejects_unrelated_and_unverified_legacy_pairings() {
+    let fixture_b = StartupFixture::new("startup_search_mig_pairing_b");
+    let docs = sample_docs(12);
+    seed_graph_with_uncheckpointed_writes(&fixture_b.graph);
+    // Intentionally start as a legacy external projection WITHOUT
+    // `.search_projection.graph_binding`.
+    seed_compatible_projection(&fixture_b.search, &docs);
+
+    let selector_path = fixture_b.search.join(SELECTOR_FILE);
+    let before_selector = std::fs::read(&selector_path).unwrap();
+    let before_entries = non_lock_entries(&fixture_b.search);
+
+    let fixture_a = StartupFixture::new("startup_search_mig_pairing_a");
+    seed_graph_with_uncheckpointed_writes(&fixture_a.graph);
+
+    let mig_options =
+        SearchStorageMigrationOptions::new(SearchOutOfCoreStorageFormat::CompactDeduplicated, true);
+
+    // 1. Hold graph B open in graph-only mode while projection B is an
+    //    unverified legacy external projection (no `.search_projection.graph_binding`).
+    //    Submitting unrelated lease A with projection B — via either the hidden
+    //    internal preflight OR EmbeddedStoreHandle — must be refused before
+    //    creating any stage or modifying the selector.
+    {
+        let mut cfg_b = DatabaseConfig::default();
+        cfg_b.runtime_capabilities.background_maintenance = false;
+        let (graph_only_b, _) = EmbeddedStoreHandle::open_with_options(
+            EmbeddedStoreOpenOptions::graph_only(&fixture_b.graph, GraphMode::WritableCutover)
+                .with_database_config(cfg_b),
+        )
+        .unwrap();
+
+        let mut cfg_a = DatabaseConfig::default();
+        cfg_a.runtime_capabilities.background_maintenance = false;
+        let db_a = crate::Database::open_with_config(&fixture_a.graph, cfg_a.clone()).unwrap();
+        let _ = db_a.commit_epoch().unwrap();
+        let lease_a = db_a.exclusive_directory_lease().unwrap();
+        let ownership_a =
+            crate::search::__startup_migration_internal::StartupMigrationOwnership::from_database_lease(
+                &lease_a,
+            )
+            .unwrap();
+        let low_level_err =
+            crate::search::__startup_migration_internal::preflight_startup_storage_migration(
+                &fixture_b.search,
+                crate::search::SearchOutOfCoreConfig::default(),
+                crate::search::SearchAnalyzerLexicon::default(),
+                crate::search::SearchLexicalSourcePolicy::default(),
+                &mig_options,
+                ownership_a,
+            )
+            .err()
+            .expect("unverified legacy external projection with lease A must be refused");
+        assert!(
+            low_level_err
+                .to_string()
+                .contains("no verified graph binding"),
+            "expected unverified graph binding refusal, got: {low_level_err:?}"
+        );
+        drop(lease_a);
+        drop(db_a);
+
+        let mismatched_store_options = EmbeddedStoreOpenOptions::with_search_projection(
+            &fixture_a.graph,
+            &fixture_b.search,
+            GraphMode::WritableCutover,
+        )
+        .with_incremental_search_maintenance(IncrementalSearchMaintenanceOptions::default())
+        .with_database_config(cfg_a)
+        .with_search_storage_format_migration(mig_options.clone());
+        let store_err = EmbeddedStoreHandle::open_with_options(mismatched_store_options)
+            .expect_err("EmbeddedStore startup migration on unverified legacy external projection must be refused");
+        assert!(
+            store_err.to_string().contains("no verified graph binding"),
+            "expected unverified graph binding refusal, got: {store_err:?}"
+        );
+        assert_eq!(std::fs::read(&selector_path).unwrap(), before_selector);
+        assert_eq!(non_lock_entries(&fixture_b.search), before_entries);
+
+        let rows = graph_only_b
+            .query_with_report("MATCH (m:Memory) RETURN count(m) AS n")
+            .unwrap();
+        assert_eq!(rows.output.rows[0].get("n"), Some(&Value::Int(8)));
+    }
+
+    // 2. Normal writable open on the real (graph B, projection B) pair durably
+    //    records `.search_projection.graph_binding` for graph B.
+    {
+        let (_handle_b, _) = EmbeddedStoreHandle::open_with_options(incremental_options(
+            &fixture_b,
+            IncrementalSearchMaintenanceOptions::default(),
+            None,
+        ))
+        .unwrap();
+    }
+
+    // 3. Hold graph B open in graph-only mode again; submitting unrelated
+    //    lease A against now-bound projection B must be refused before staging
+    //    or selector changes via both low-level preflight and EmbeddedStore.
+    {
+        let mut cfg_b = DatabaseConfig::default();
+        cfg_b.runtime_capabilities.background_maintenance = false;
+        let (graph_only_b, _) = EmbeddedStoreHandle::open_with_options(
+            EmbeddedStoreOpenOptions::graph_only(&fixture_b.graph, GraphMode::WritableCutover)
+                .with_database_config(cfg_b),
+        )
+        .unwrap();
+
+        let mut cfg_a = DatabaseConfig::default();
+        cfg_a.runtime_capabilities.background_maintenance = false;
+        let db_a = crate::Database::open_with_config(&fixture_a.graph, cfg_a.clone()).unwrap();
+        let _ = db_a.commit_epoch().unwrap();
+        let lease_a = db_a.exclusive_directory_lease().unwrap();
+        let ownership_a =
+            crate::search::__startup_migration_internal::StartupMigrationOwnership::from_database_lease(
+                &lease_a,
+            )
+            .unwrap();
+        let unrelated_err =
+            crate::search::__startup_migration_internal::preflight_startup_storage_migration(
+                &fixture_b.search,
+                crate::search::SearchOutOfCoreConfig::default(),
+                crate::search::SearchAnalyzerLexicon::default(),
+                crate::search::SearchLexicalSourcePolicy::default(),
+                &mig_options,
+                ownership_a,
+            )
+            .err()
+            .expect("unrelated lease A must be refused against bound projection B");
+        assert!(
+            unrelated_err.to_string().contains("unrelated graph lease"),
+            "expected unrelated graph lease refusal, got: {unrelated_err:?}"
+        );
+        drop(lease_a);
+        drop(db_a);
+
+        let mismatched_store_options = EmbeddedStoreOpenOptions::with_search_projection(
+            &fixture_a.graph,
+            &fixture_b.search,
+            GraphMode::WritableCutover,
+        )
+        .with_incremental_search_maintenance(IncrementalSearchMaintenanceOptions::default())
+        .with_database_config(cfg_a)
+        .with_search_storage_format_migration(mig_options.clone());
+        let store_err = EmbeddedStoreHandle::open_with_options(mismatched_store_options)
+            .expect_err("EmbeddedStore with graph A must be refused against bound projection B");
+        assert!(
+            store_err.to_string().contains("unrelated graph lease"),
+            "expected unrelated graph lease refusal, got: {store_err:?}"
+        );
+        assert_eq!(std::fs::read(&selector_path).unwrap(), before_selector);
+        assert_eq!(non_lock_entries(&fixture_b.search), before_entries);
+
+        let rows = graph_only_b
+            .query_with_report("MATCH (m:Memory) RETURN count(m) AS n")
+            .unwrap();
+        assert_eq!(rows.output.rows[0].get("n"), Some(&Value::Int(8)));
+    }
+
+    // 4. Closing graph B and running authorized startup migration on the true
+    //    verified (graph B, projection B) pair succeeds cleanly to v6.
+    let (handle_b, _) = EmbeddedStoreHandle::open_with_options(
+        incremental_options(
+            &fixture_b,
+            IncrementalSearchMaintenanceOptions::default(),
+            None,
+        )
+        .with_search_storage_format_migration(mig_options),
+    )
+    .unwrap();
+    let report = handle_b
+        .startup_search_storage_migration_report()
+        .unwrap()
+        .unwrap();
+    assert!(report.migrated);
+    assert_eq!(report.new_min_reader_version, 6);
+    assert!(report.peak_working_memory_bytes > 0);
+}
+
+#[test]
 fn startup_migration_rejects_already_open_serving_reader_and_recovers_after_close() {
     let fixture = StartupFixture::new("startup_search_mig_existing_reader_exclusion");
     let docs = sample_docs(12);
-    seed_graph_with_uncheckpointed_writes(&fixture.graph);
-    seed_compatible_projection(&fixture.search, &docs);
+    seed_bound_fixture(&fixture, &docs);
 
     let selector_path = fixture.search.join(SELECTOR_FILE);
     let before_selector = std::fs::read(&selector_path).unwrap();
@@ -1002,8 +1205,7 @@ fn startup_preflights_search_and_ownership_before_durable_schema_or_format_mutat
     {
         let fixture = StartupFixture::new("startup_preflight_schema_unauth");
         let docs = sample_docs(10);
-        seed_graph_with_uncheckpointed_writes(&fixture.graph);
-        seed_compatible_projection(&fixture.search, &docs);
+        seed_bound_fixture(&fixture, &docs);
         let selector_path = fixture.search.join(SELECTOR_FILE);
         let before_selector = std::fs::read(&selector_path).unwrap();
 
@@ -1057,8 +1259,7 @@ fn startup_preflights_search_and_ownership_before_durable_schema_or_format_mutat
     {
         let fixture = StartupFixture::new("startup_preflight_schema_future_search");
         let docs = sample_docs(8);
-        seed_graph_with_uncheckpointed_writes(&fixture.graph);
-        seed_compatible_projection(&fixture.search, &docs);
+        seed_bound_fixture(&fixture, &docs);
 
         let selector_path = fixture.search.join(SELECTOR_FILE);
         let mut envelope: serde_json::Value =
@@ -1107,8 +1308,7 @@ fn startup_preflights_search_and_ownership_before_durable_schema_or_format_mutat
     {
         let fixture = StartupFixture::new("startup_preflight_ownership_mismatch");
         let docs = sample_docs(10);
-        seed_graph_with_uncheckpointed_writes(&fixture.graph);
-        seed_compatible_projection(&fixture.search, &docs);
+        seed_bound_fixture(&fixture, &docs);
 
         // First open records `externally_owned_search_kinds = [Memory]` on the
         // v3 Compatible projection without migrating format.
@@ -1186,8 +1386,7 @@ fn startup_migration_blocks_concurrent_openers_publishers_and_background_checkpo
 
     let fixture = StartupFixture::new("startup_search_mig_exclusive_boundary");
     let docs = sample_docs(16);
-    seed_graph_with_uncheckpointed_writes(&fixture.graph);
-    seed_compatible_projection(&fixture.search, &docs);
+    seed_bound_fixture(&fixture, &docs);
 
     let selector_path = fixture.search.join(SELECTOR_FILE);
     let initial_selector = std::fs::read(&selector_path).unwrap();

@@ -88,6 +88,35 @@ impl DatabaseDirectoryLease {
     pub fn is_writable(&self) -> bool {
         self.writable
     }
+
+    /// Returns a durable graph-owner identity verified directly from the native
+    /// directory handle locked by this lease, or `Ok(None)` when the locked
+    /// directory is not an initialized HawDB database/branch directory.
+    pub fn graph_binding_identity(&self) -> io::Result<Option<String>> {
+        let context = self.directory.operation_context();
+        let _operation = context.internal_operation().map_err(io::Error::other)?;
+        match self.directory.open_child(&context, "branch.head") {
+            Ok(file) => {
+                let head =
+                    crate::branch_head::read_branch_head_file(file).map_err(io::Error::other)?;
+                let project_id = hawdb_core::Uuid::from_bytes(head.project_id);
+                let branch_id = hawdb_core::Uuid::from_bytes(head.branch_id);
+                return Ok(Some(format!("branch:{project_id}:{branch_id}")));
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error),
+        }
+        for marker in ["manifest.hawdb", "wal.hawdb", "checkpoint.hawdb"] {
+            match self.directory.open_child(&context, marker) {
+                Ok(_file) => {
+                    return Ok(Some(format!("dir:{:?}", self.directory.identity())));
+                }
+                Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+                Err(error) => return Err(error),
+            }
+        }
+        Ok(None)
+    }
     pub(crate) fn owns_directory(&self, path: &Path) -> io::Result<bool> {
         self.captured_directory().matches_namespace(path)
     }

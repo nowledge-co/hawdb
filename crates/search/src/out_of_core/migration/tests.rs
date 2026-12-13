@@ -16,20 +16,56 @@ use std::path::PathBuf;
 
 struct TempDir(PathBuf);
 
+fn seed_test_branch_head(graph_dir: &Path) -> String {
+    use hawdb_storage::branch_head::{ActiveWalIdentity, BranchHead};
+    use hawdb_storage::immutable_object::{ObjectKind, ObjectReference};
+    std::fs::create_dir_all(graph_dir).unwrap();
+    let project_id = hawdb_core::generate_uuidv7().unwrap();
+    let branch_id = hawdb_core::generate_uuidv7().unwrap();
+    let head = BranchHead {
+        project_id: *project_id.as_bytes(),
+        branch_id: *branch_id.as_bytes(),
+        physical_generation: 1,
+        sealed_root: ObjectReference::for_bytes(ObjectKind::SealedRoot, 1, b"test-migration-root"),
+        logical_commit_epoch: 10,
+        active_wal: ActiveWalIdentity {
+            generation: 1,
+            replay_start_lsn: 0,
+            byte_length: 0,
+            sha256: hawdb_integrity::sha256(b""),
+        },
+    };
+    std::fs::write(graph_dir.join("branch.head"), head.encode().unwrap()).unwrap();
+    format!("branch:{project_id}:{branch_id}")
+}
+
+fn paired_graph_dir(search_root: &Path) -> PathBuf {
+    search_root
+        .parent()
+        .expect("TempDir search root must have parent")
+        .join("graph")
+}
+
 impl TempDir {
     fn new(name: &str) -> Self {
-        let path = std::env::temp_dir().join(format!(
+        let base = std::env::temp_dir().join(format!(
             "hawdb-phase-c-migration-{name}-{}",
             hawdb_core::generate_uuidv7().unwrap()
         ));
-        std::fs::create_dir_all(&path).unwrap();
-        Self(path)
+        let search_dir = base.join("search");
+        let graph_dir = base.join("graph");
+        std::fs::create_dir_all(&search_dir).unwrap();
+        let owner = seed_test_branch_head(&graph_dir);
+        crate::projection_ownership::record_graph_binding_if_absent(&search_dir, &owner).unwrap();
+        Self(search_dir)
     }
 }
 
 impl Drop for TempDir {
     fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
+        if let Some(base) = self.0.parent() {
+            let _ = std::fs::remove_dir_all(base);
+        }
     }
 }
 
@@ -93,12 +129,12 @@ fn open_migrated_with_policy(
     options: &SearchStorageMigrationOptions,
     policy: crate::SearchLexicalSourcePolicy,
 ) -> Result<(SearchOutOfCoreReader, SearchStorageMigrationReport)> {
-    let graph_dir = TempDir::new("mig-owner-lease");
-    let graph_lease = hawdb_storage::ownership::DatabaseDirectoryLease::acquire(&graph_dir.0)
+    let graph_dir = paired_graph_dir(root);
+    let graph_lease = hawdb_storage::ownership::DatabaseDirectoryLease::acquire(&graph_dir)
         .map_err(|error| HawDBError::Execution(format!("test graph lease failed: {error}")))?;
     let ownership =
         StartupMigrationOwnership::from_database_lease(&std::sync::Arc::new(graph_lease))?;
-    let preflighted = SearchOutOfCoreReader::preflight_startup_storage_migration_internal(
+    let preflighted = preflight_startup_storage_migration(
         root,
         SearchOutOfCoreConfig::default(),
         crate::SearchAnalyzerLexicon::default(),
@@ -115,16 +151,16 @@ fn preflight_keeps_graph_exclusive_until_execute_or_drop() {
     use std::sync::Arc;
 
     for execute in [false, true] {
-        let graph = TempDir::new("retained-graph-lease");
         let projection = TempDir::new("retained-graph-projection");
+        let graph_dir = paired_graph_dir(&projection.0);
         build_projection(
             &projection.0,
             &sample_documents(1, 4),
             SearchOutOfCoreStorageFormat::Compatible,
             None,
         );
-        let lease = Arc::new(DatabaseDirectoryLease::acquire(&graph.0).unwrap());
-        let plan = SearchOutOfCoreReader::preflight_startup_storage_migration_internal(
+        let lease = Arc::new(DatabaseDirectoryLease::acquire(&graph_dir).unwrap());
+        let plan = preflight_startup_storage_migration(
             &projection.0,
             SearchOutOfCoreConfig::default(),
             crate::SearchAnalyzerLexicon::default(),
@@ -135,7 +171,7 @@ fn preflight_keeps_graph_exclusive_until_execute_or_drop() {
         .unwrap();
         drop(lease);
         assert!(
-            DatabaseDirectoryLease::acquire(&graph.0).is_err(),
+            DatabaseDirectoryLease::acquire(&graph_dir).is_err(),
             "preflight released graph ownership"
         );
         if execute {
@@ -143,7 +179,7 @@ fn preflight_keeps_graph_exclusive_until_execute_or_drop() {
         } else {
             drop(plan);
         }
-        DatabaseDirectoryLease::acquire(&graph.0)
+        DatabaseDirectoryLease::acquire(&graph_dir)
             .expect("completed or dropped plan releases graph");
     }
 }
@@ -285,7 +321,9 @@ fn root_entry_names(root: &Path) -> Vec<String> {
         .unwrap()
         .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
         .filter(|name| {
-            name != ".search_projection.publish.lock" && name != ".search_projection.access.lock"
+            name != ".search_projection.publish.lock"
+                && name != ".search_projection.access.lock"
+                && name != crate::projection_ownership::GRAPH_BINDING_MARKER
         })
         .collect();
     names.sort();
@@ -1287,12 +1325,16 @@ fn startup_migration_enforces_exclusive_publish_lease_and_rejects_future_selecto
     );
     assert_eq!(root_entry_names(&dir.0), before_entries);
 
-    // 0b. Read-only database directory leases cannot construct a startup
-    //     migration ownership proof.
+    // 0b. Read-only database directory leases, non-database empty directories,
+    //     unrelated graph leases (while graph B stays open), and unverified
+    //     legacy external projections without a binding marker must all be
+    //     refused before staging or selector changes.
     {
         let ro_dir = TempDir::new("mig-ro-lease");
-        let ro_lease =
-            hawdb_storage::ownership::DatabaseDirectoryLease::acquire_read_only(&ro_dir.0).unwrap();
+        let ro_lease = hawdb_storage::ownership::DatabaseDirectoryLease::acquire_read_only(
+            &paired_graph_dir(&ro_dir.0),
+        )
+        .unwrap();
         let ro_err = StartupMigrationOwnership::from_database_lease(&std::sync::Arc::new(ro_lease))
             .err()
             .expect("read-only database lease must be rejected");
@@ -1300,12 +1342,105 @@ fn startup_migration_enforces_exclusive_publish_lease_and_rejects_future_selecto
             matches!(ro_err, HawDBError::Semantic(_)),
             "expected Semantic refusal for read-only lease, got {ro_err:?}"
         );
+
+        let empty_dir = std::env::temp_dir().join(format!(
+            "hawdb-phase-c-non-db-{}",
+            hawdb_core::generate_uuidv7().unwrap()
+        ));
+        std::fs::create_dir_all(&empty_dir).unwrap();
+        let empty_lease = std::sync::Arc::new(
+            hawdb_storage::ownership::DatabaseDirectoryLease::acquire(&empty_dir).unwrap(),
+        );
+        let empty_err = StartupMigrationOwnership::from_database_lease(&empty_lease)
+            .err()
+            .expect("non-database directory lease must be rejected");
+        assert!(
+            matches!(empty_err, HawDBError::Semantic(_)),
+            "expected Semantic refusal for non-database directory, got {empty_err:?}"
+        );
+        drop(empty_lease);
+        let _ = std::fs::remove_dir_all(&empty_dir);
+
+        // Hold graph B open while submitting unrelated lease A for projection B.
+        let _held_graph_b =
+            hawdb_storage::ownership::DatabaseDirectoryLease::acquire(&paired_graph_dir(&dir.0))
+                .unwrap();
+        let unrelated_a = TempDir::new("mig-unrelated-a");
+        let lease_a = std::sync::Arc::new(
+            hawdb_storage::ownership::DatabaseDirectoryLease::acquire(&paired_graph_dir(
+                &unrelated_a.0,
+            ))
+            .unwrap(),
+        );
+        let unrelated_err = preflight_startup_storage_migration(
+            &dir.0,
+            SearchOutOfCoreConfig::default(),
+            crate::SearchAnalyzerLexicon::default(),
+            crate::SearchLexicalSourcePolicy::default(),
+            &SearchStorageMigrationOptions::new(
+                SearchOutOfCoreStorageFormat::CompactDeduplicated,
+                true,
+            ),
+            StartupMigrationOwnership::from_database_lease(&lease_a).unwrap(),
+        )
+        .err()
+        .expect("unrelated lease A must be refused while graph B is held open");
+        assert!(
+            unrelated_err.to_string().contains("unrelated graph lease"),
+            "expected unrelated graph lease refusal, got {unrelated_err:?}"
+        );
+        assert_eq!(
+            std::fs::read(dir.0.join(OUT_OF_CORE_MANIFEST_FILE)).unwrap(),
+            before_selector
+        );
+        assert_eq!(root_entry_names(&dir.0), before_entries);
+
+        // Legacy external projection without `.search_projection.graph_binding`:
+        // unverified pairing with lease A must also be refused before staging
+        // or selector changes.
+        let legacy_dir = TempDir::new("mig-legacy-unbound");
+        std::fs::remove_file(
+            legacy_dir
+                .0
+                .join(crate::projection_ownership::GRAPH_BINDING_MARKER),
+        )
+        .unwrap();
+        build_projection(
+            &legacy_dir.0,
+            &docs,
+            SearchOutOfCoreStorageFormat::Compatible,
+            None,
+        );
+        let legacy_before_selector =
+            std::fs::read(legacy_dir.0.join(OUT_OF_CORE_MANIFEST_FILE)).unwrap();
+        let legacy_before_entries = root_entry_names(&legacy_dir.0);
+        let legacy_err = preflight_startup_storage_migration(
+            &legacy_dir.0,
+            SearchOutOfCoreConfig::default(),
+            crate::SearchAnalyzerLexicon::default(),
+            crate::SearchLexicalSourcePolicy::default(),
+            &SearchStorageMigrationOptions::new(
+                SearchOutOfCoreStorageFormat::CompactDeduplicated,
+                true,
+            ),
+            StartupMigrationOwnership::from_database_lease(&lease_a).unwrap(),
+        )
+        .err()
+        .expect("unverified legacy external projection pairing must be refused");
+        assert!(
+            legacy_err.to_string().contains("no verified graph binding"),
+            "expected unverified graph binding refusal, got {legacy_err:?}"
+        );
+        assert_eq!(
+            std::fs::read(legacy_dir.0.join(OUT_OF_CORE_MANIFEST_FILE)).unwrap(),
+            legacy_before_selector
+        );
+        assert_eq!(root_entry_names(&legacy_dir.0), legacy_before_entries);
     }
 
     // 2. While startup migration is actively running (paused right before
     //    atomic selector swap), new serving reader opens, concurrent publish
-    //    leases, and a second startup migration must all be rejected with
-    //    `ProjectionBusy`.
+    //    leases, and a second startup migration must all be rejected.
     let concurrent_root = dir.0.clone();
     set_before_publish_hook(move || {
         let new_reader_err = SearchOutOfCoreReader::open(&concurrent_root).unwrap_err();
@@ -1323,8 +1458,11 @@ fn startup_migration_enforces_exclusive_publish_lease_and_rejects_future_selecto
         )
         .unwrap_err();
         assert!(
-            matches!(second_open, HawDBError::ProjectionBusy),
-            "second startup migration while exclusive guard is held must return ProjectionBusy, got {second_open:?}"
+            matches!(
+                second_open,
+                HawDBError::ProjectionBusy | HawDBError::Execution(_)
+            ),
+            "second startup migration while exclusive ownership is held must fail, got {second_open:?}"
         );
 
         let publish_lease_err =

@@ -2945,6 +2945,7 @@ impl EmbeddedStore {
         let Some(path) = options.search_projection_path.as_ref() else {
             return Ok((Self::new(graph, None), report));
         };
+        let may_record_graph_binding = options.may_record_externally_owned_search_kinds();
         match &options.search_projection_open_mode {
             SearchProjectionOpenMode::FullResidencyMaintenance => {
                 let mut projection = SearchProjection::open(path)?;
@@ -2953,6 +2954,14 @@ impl EmbeddedStore {
                         .search_range_read_config
                         .unwrap_or(default_search_range_read_config),
                 );
+                if may_record_graph_binding
+                    && let Ok(lease) = graph.database().exclusive_directory_lease()
+                    && let Some(binding) = lease.graph_binding_identity()?
+                {
+                    crate::search::projection_ownership::record_graph_binding_if_absent(
+                        path, &binding,
+                    )?;
+                }
                 report.search_projection_opened = true;
                 Ok((Self::new(graph, Some(projection)), report))
             }
@@ -2962,7 +2971,17 @@ impl EmbeddedStore {
                         let (projection, migration_report) = preflighted.execute()?;
                         (projection, Some(migration_report))
                     }
-                    PreflightedIncrementalSearch::Opened(projection) => (*projection, None),
+                    PreflightedIncrementalSearch::Opened(projection) => {
+                        if may_record_graph_binding
+                            && let Ok(lease) = graph.database().exclusive_directory_lease()
+                            && let Some(binding) = lease.graph_binding_identity()?
+                        {
+                            crate::search::projection_ownership::record_graph_binding_if_absent(
+                                path, &binding,
+                            )?;
+                        }
+                        (*projection, None)
+                    }
                     PreflightedIncrementalSearch::None => {
                         unreachable!("incremental maintenance was preflighted above")
                     }

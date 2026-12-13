@@ -153,7 +153,7 @@ impl EmbeddedStoreOpenOptions {
 pub(super) struct PreflightedIncrementalSearchMigration {
     path: PathBuf,
     options: IncrementalSearchMaintenanceOptions,
-    migration: crate::search::StartupSearchStorageMigration,
+    migration: crate::search::__startup_migration_internal::StartupSearchStorageMigration,
 }
 
 impl PreflightedIncrementalSearchMigration {
@@ -177,8 +177,9 @@ impl PreflightedIncrementalSearchMigration {
 impl OutOfCoreSearchProjection {
     /// Preflights an opt-in pre-ready startup storage format migration without
     /// mutating disk, tying exclusive cross-process reader and publication
-    /// ownership to the opening database's writable directory lease before any
-    /// schema or format mutation commits.
+    /// ownership to the opening database's writable directory lease and
+    /// verified `.search_projection.graph_binding` before any schema or format
+    /// mutation commits.
     ///
     /// Startup migration runs before readiness and does not impose a host
     /// governor memory reservation or `working_memory_bytes` ceiling; streaming,
@@ -193,18 +194,21 @@ impl OutOfCoreSearchProjection {
         options.validate()?;
         let graph_lease = graph.database().exclusive_directory_lease()?;
         let ownership =
-            crate::search::StartupMigrationOwnership::from_database_lease(&graph_lease)?;
-        let preflighted = SearchOutOfCoreReader::preflight_startup_storage_migration_internal(
-            path,
-            options.reader_config.clone(),
-            options.build_options.analyzer_lexicon.clone(),
-            SearchLexicalSourcePolicy::new(
-                options.build_options.lexical_max_document_source_bytes,
-            )?
-            .with_max_document_tokens(options.build_options.lexical_max_document_tokens),
-            migration,
-            ownership,
-        )?;
+            crate::search::__startup_migration_internal::StartupMigrationOwnership::from_database_lease(
+                &graph_lease,
+            )?;
+        let preflighted =
+            crate::search::__startup_migration_internal::preflight_startup_storage_migration(
+                path,
+                options.reader_config.clone(),
+                options.build_options.analyzer_lexicon.clone(),
+                SearchLexicalSourcePolicy::new(
+                    options.build_options.lexical_max_document_source_bytes,
+                )?
+                .with_max_document_tokens(options.build_options.lexical_max_document_tokens),
+                migration,
+                ownership,
+            )?;
         Ok(PreflightedIncrementalSearchMigration {
             path: path.to_path_buf(),
             options,

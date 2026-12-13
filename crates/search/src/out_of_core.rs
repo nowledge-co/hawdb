@@ -363,11 +363,13 @@ use migration::VectorStorageMode;
 pub use migration::{
     inject_migration_fail_before_publish_for_tests, set_migration_before_publish_hook_for_tests,
 };
+#[doc(hidden)]
+pub use migration::{
+    preflight_startup_storage_migration, StartupMigrationOwnership, StartupSearchStorageMigration,
+};
 pub use migration::{
     SearchOutOfCoreStorageFormat, SearchStorageMigrationOptions, SearchStorageMigrationReport,
 };
-#[doc(hidden)]
-pub use migration::{StartupMigrationOwnership, StartupSearchStorageMigration};
 mod postings;
 mod projection_scan;
 mod verified_body;

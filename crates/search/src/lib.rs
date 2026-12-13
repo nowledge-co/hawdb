@@ -114,7 +114,12 @@ pub use out_of_core::{
     inject_migration_fail_before_publish_for_tests, set_migration_before_publish_hook_for_tests,
 };
 #[doc(hidden)]
-pub use out_of_core::{StartupMigrationOwnership, StartupSearchStorageMigration};
+pub mod __startup_migration_internal {
+    pub use crate::out_of_core::{
+        preflight_startup_storage_migration, StartupMigrationOwnership,
+        StartupSearchStorageMigration,
+    };
+}
 mod projection_catch_up;
 mod projection_delta_contracts;
 #[doc(hidden)]

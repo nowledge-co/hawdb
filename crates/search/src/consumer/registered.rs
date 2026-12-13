@@ -297,6 +297,7 @@ impl ConsumerProjection {
                 GENERATION_METADATA_FILE.to_owned(),
                 ".search_projection.publish.lock".to_owned(),
                 ".search_projection.access.lock".to_owned(),
+                crate::projection_ownership::GRAPH_BINDING_MARKER.to_owned(),
                 ".search-source-process.lock".to_owned(),
             ]);
             let mut target = ConsumerStationaryTargetLease::acquire_governed(

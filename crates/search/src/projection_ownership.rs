@@ -50,18 +50,24 @@ use std::path::Path;
 pub const MARKER: &str = ".externally_owned_search_kinds";
 /// File name of the rows-required state inside the projection directory.
 pub const ROWS_MARKER: &str = ".externally_owned_rows_required";
+/// File name binding a search projection directory to its owning graph database
+/// identity for pre-ready startup storage format migration verification.
+pub const GRAPH_BINDING_MARKER: &str = ".search_projection.graph_binding";
 const HEADER: &str = "hawdb externally owned search kinds v1";
 const ROWS_HEADER: &str = "hawdb externally owned rows v2";
+const GRAPH_BINDING_HEADER: &str = "hawdb search projection graph binding v1";
 /// Headers, six kind names, an incarnation, an epoch and their separators fit comfortably.
 const MAX_MARKER_BYTES: u64 = 4096;
 
 /// Whether `name` is a record or one of its write temporaries. Generation
 /// cleanup never treats these as candidates.
 pub(crate) fn is_record_name(name: &str) -> bool {
-    [MARKER, ROWS_MARKER].iter().any(|marker| {
-        name.strip_prefix(marker)
-            .is_some_and(|rest| rest.is_empty() || rest.starts_with(".tmp."))
-    })
+    [MARKER, ROWS_MARKER, GRAPH_BINDING_MARKER]
+        .iter()
+        .any(|marker| {
+            name.strip_prefix(marker)
+                .is_some_and(|rest| rest.is_empty() || rest.starts_with(".tmp."))
+        })
 }
 
 /// The fencing token the host must acknowledge after supplying its externally
@@ -319,6 +325,55 @@ pub fn write_record(projection: &Path, kinds: &BTreeSet<SearchProjectionKind>) -
     write_durably(projection, MARKER, &text)
 }
 
+/// Reads the owning graph database identity recorded for `projection`, or
+/// `Ok(None)` when no graph binding has been recorded yet.
+pub fn read_graph_binding(projection: &Path) -> Result<Option<String>> {
+    let Some(text) = read_bounded(projection, GRAPH_BINDING_MARKER)? else {
+        return Ok(None);
+    };
+    let bad = |problem| malformed(projection, GRAPH_BINDING_MARKER, problem);
+    let mut lines = text.lines();
+    if lines.next() != Some(GRAPH_BINDING_HEADER) {
+        return Err(bad("has an unknown header"));
+    }
+    let owner = lines
+        .next()
+        .and_then(|line| line.strip_prefix("owner "))
+        .filter(|value| !value.is_empty())
+        .ok_or_else(|| bad("has no graph owner identity"))?;
+    if lines.any(|line| !line.is_empty()) {
+        return Err(bad("has unexpected trailing lines"));
+    }
+    Ok(Some(owner.to_string()))
+}
+
+/// Requires that `projection` has a durable graph binding matching
+/// `expected_owner`. Refuses both mismatched graph owners (unrelated lease A
+/// targeting projection B) and unverified legacy external projections with no
+/// recorded graph binding.
+pub fn require_verified_graph_binding(projection: &Path, expected_owner: &str) -> Result<()> {
+    match read_graph_binding(projection)? {
+        Some(recorded) if recorded == expected_owner => Ok(()),
+        Some(recorded) => Err(HawDBError::Execution(format!(
+            "search projection {} is bound to graph database `{recorded}` and cannot be migrated using unrelated graph lease `{expected_owner}`",
+            projection.display()
+        ))),
+        None => Err(HawDBError::Execution(format!(
+            "search projection {} has no verified graph binding for `{expected_owner}`; open the projection with its owning writable database before running startup storage format migration",
+            projection.display()
+        ))),
+    }
+}
+
+/// Durably binds `projection` to `owner` when no binding exists yet.
+pub fn record_graph_binding_if_absent(projection: &Path, owner: &str) -> Result<()> {
+    if read_graph_binding(projection)?.is_some() {
+        return Ok(());
+    }
+    let text = format!("{GRAPH_BINDING_HEADER}\nowner {owner}\n");
+    write_durably(projection, GRAPH_BINDING_MARKER, &text)
+}
+
 fn read_bounded(projection: &Path, name: &str) -> Result<Option<String>> {
     let file = match File::open(projection.join(name)) {
         Ok(file) => file,
@@ -334,18 +389,11 @@ fn read_bounded(projection: &Path, name: &str) -> Result<Option<String>> {
 }
 
 fn write_durably(projection: &Path, name: &str, text: &str) -> Result<()> {
-    use std::sync::atomic::{AtomicU64, Ordering};
-    static TEMP_SEQUENCE: AtomicU64 = AtomicU64::new(0);
-
     let target = projection.join(name);
-    let sequence = TEMP_SEQUENCE.fetch_add(1, Ordering::Relaxed);
-    let temporary = projection.join(format!("{name}.tmp.{}.{sequence}", std::process::id()));
+    let temporary = projection.join(format!("{name}.tmp.{}", std::process::id()));
     let written = (|| -> std::io::Result<()> {
         {
-            let mut file = fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&temporary)?;
+            let mut file = File::create(&temporary)?;
             file.write_all(text.as_bytes())?;
             file.sync_all()?;
         }
