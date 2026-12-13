@@ -1757,10 +1757,11 @@ impl EmbeddedStoreHandle {
     /// Background pool for up to its wait window instead of being refused at
     /// once, and its deadline and cancellation bound the admission wait, the
     /// store lock wait and the build. Stopping while queued returns
-    /// `RuntimeTaskStopped` and applies nothing. The pool is always
-    /// Background; pass a wait window at least as long as the longest single
+    /// `RuntimeTaskStopped` and applies nothing. The pool is
+    /// Background unless the admission selects Foreground; pass a wait window at least as long as the longest single
     /// Background hold. `SearchMaintenanceAdmission::default()` behaves like
-    /// the plain entry point.
+    /// the plain entry point; `.foreground()` admits the call in the Foreground
+    /// pool instead (see [`SearchMaintenancePriority`]).
     ///
     /// The permit is admitted before the store lock is taken, so a queued
     /// call never blocks the writer whose capacity it waits for; once
@@ -1772,7 +1773,7 @@ impl EmbeddedStoreHandle {
     ) -> Result<SearchProjectionDeltaReport> {
         let task = admission.task_context();
         let permit = self.admit_search_projection_maintenance_context(
-            RuntimeWorkPriority::Background,
+            admission.priority.work_priority(),
             search_projection_delta_bytes(&delta),
             &task,
         )?;
@@ -2485,7 +2486,7 @@ impl EmbeddedStoreHandle {
         ) -> Result<SearchProjectionRelationalDelta>,
     {
         self.catch_up_search_projection_with_batch_hydrator_admitted(
-            RuntimeWorkPriority::Background,
+            admission.priority.work_priority(),
             (
                 max_change_operations_per_batch,
                 max_projection_operations_per_batch,
@@ -2516,7 +2517,7 @@ impl EmbeddedStoreHandle {
         ) -> Result<SearchProjectionRelationalDelta>,
     {
         self.catch_up_search_projection_with_batch_hydrator_admitted(
-            RuntimeWorkPriority::Background,
+            admission.priority.work_priority(),
             (
                 max_change_operations_per_batch,
                 max_projection_operations_per_batch,

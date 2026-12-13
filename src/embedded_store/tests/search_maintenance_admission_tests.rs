@@ -345,3 +345,83 @@ fn issue_2140_handle_reports_live_segment_counts_without_admission() {
     drop(handle);
     std::fs::remove_dir_all(root).unwrap();
 }
+
+/// Occupies every Foreground slot a blocking foreground request needs.
+fn hold_foreground(governor: &RuntimeGovernor) -> Vec<RuntimePermit> {
+    let mut held = Vec::new();
+    loop {
+        match governor.try_admit(
+            RuntimeWorkRequest::foreground_query(0, 0)
+                .with_io_slots(1)
+                .with_blocking(true),
+        ) {
+            Ok(permit) => held.push(permit),
+            Err(error) => {
+                assert!(error.is_retryable(), "{error:?}");
+                break;
+            }
+        }
+        assert!(held.len() < 1024, "foreground pool never filled");
+    }
+    assert!(!held.is_empty());
+    held
+}
+
+/// `SearchMaintenanceAdmission::foreground()` admits the publication in the
+/// Foreground pool (a user write waits on it); the default stays Background
+/// (nothing else changes, #2388 follow-up).
+#[test]
+#[cfg(feature = "background-maintenance")]
+fn foreground_admission_uses_the_foreground_pool() {
+    let (_root, handle, _) = four_segment_store("delta_foreground_pool");
+    let governor = governor(&handle);
+    let next = BOOTSTRAP_DOCUMENTS + 4;
+    let call = delta_call(&handle, next);
+
+    // A full Background pool refuses the default admission and does not
+    // touch the Foreground option.
+    let held_background = hold_background(&governor);
+    let refused = call(&SearchMaintenanceAdmission::default()).unwrap_err();
+    assert!(
+        matches!(refused, HawDBError::RuntimeAdmissionRefused(ref refusal) if refusal.retryable),
+        "{refused:?}"
+    );
+    assert!(!has_document(&handle, next));
+    call(&SearchMaintenanceAdmission::new().foreground()).unwrap();
+    assert!(has_document(&handle, next));
+    drop(held_background);
+
+    // A full Foreground pool refuses the Foreground option and leaves the
+    // default Background admission untouched.
+    let held_foreground = hold_foreground(&governor);
+    let call = delta_call(&handle, next + 1);
+    let refused = call(&SearchMaintenanceAdmission::new().foreground()).unwrap_err();
+    assert!(
+        matches!(refused, HawDBError::RuntimeAdmissionRefused(ref refusal) if refusal.retryable),
+        "{refused:?}"
+    );
+    // (Reading a document is a Foreground request itself, so check after
+    // the pool is released.)
+    call(&SearchMaintenanceAdmission::default()).unwrap();
+    drop(held_foreground);
+    assert!(has_document(&handle, next + 1));
+
+    // A Foreground admission queues FIFO in the Foreground pool.
+    let held_foreground = hold_foreground(&governor);
+    let call = delta_call(&handle, next + 2);
+    std::thread::scope(|scope| {
+        let queued = scope.spawn(|| {
+            call(
+                &SearchMaintenanceAdmission::new()
+                    .foreground()
+                    .with_wait(PROMPT),
+            )
+        });
+        wait_for_waiters(&governor, 1);
+        assert!(!queued.is_finished(), "foreground call did not queue");
+        drop(held_foreground);
+        queued.join().unwrap().unwrap();
+    });
+    assert!(has_document(&handle, next + 2));
+    assert_eq!(governor.snapshot().queued_admission_waiters, 0);
+}
