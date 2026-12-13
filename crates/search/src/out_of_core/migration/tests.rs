@@ -2770,3 +2770,97 @@ fn read_only_legacy_windows_reader_holds_the_publication_lock_until_close() {
     drop(SearchProjectionPublishLease::acquire(&dir.0).unwrap());
     drop(reader);
 }
+
+#[test]
+fn startup_migration_refuses_legacy_without_branch_head_and_same_directory_replacement() {
+    use hawdb_storage::file_io::SourceDirectory;
+    use hawdb_storage::ownership::DatabaseDirectoryLease;
+    use std::sync::Arc;
+
+    let dir = TempDir::new("same-dir-replacement");
+    let graph_dir = paired_graph_dir(&dir.0);
+    let docs = sample_documents(8, 4);
+    build_projection(
+        &dir.0,
+        &docs,
+        SearchOutOfCoreStorageFormat::Compatible,
+        None,
+    );
+    let selector_path = dir.0.join(OUT_OF_CORE_MANIFEST_FILE);
+    let binding_path = dir
+        .0
+        .join(crate::projection_ownership::GRAPH_BINDING_MARKER);
+    let before_selector = std::fs::read(&selector_path).unwrap();
+    let before_binding = std::fs::read(&binding_path).unwrap();
+    let before_entries = root_entry_names(&dir.0);
+    let original_dir_identity = SourceDirectory::capture_for_path(&graph_dir)
+        .unwrap()
+        .identity();
+    let original_branch_head = std::fs::read(graph_dir.join("branch.head")).unwrap();
+
+    // 1. Replace graph A's files inside the SAME retained directory with
+    //    legacy single-root markers (no `branch.head`): must refuse before
+    //    staging or mutating the projection.
+    std::fs::remove_file(graph_dir.join("branch.head")).unwrap();
+    std::fs::write(graph_dir.join("manifest.hawdb"), b"hawdb-storage-v1\n").unwrap();
+    assert_eq!(
+        SourceDirectory::capture_for_path(&graph_dir)
+            .unwrap()
+            .identity(),
+        original_dir_identity
+    );
+    {
+        let lease = Arc::new(DatabaseDirectoryLease::acquire(&graph_dir).unwrap());
+        let err = StartupMigrationOwnership::from_database_lease(&lease)
+            .err()
+            .expect("legacy directory without branch.head must be refused");
+        assert!(matches!(err, HawDBError::Semantic(_)), "{err:?}");
+    }
+    assert_eq!(std::fs::read(&selector_path).unwrap(), before_selector);
+    assert_eq!(std::fs::read(&binding_path).unwrap(), before_binding);
+    assert_eq!(root_entry_names(&dir.0), before_entries);
+
+    // 2. Replace graph A's files inside the SAME retained directory with
+    //    different graph B's `branch.head`: must refuse with unrelated graph
+    //    lease before staging or mutating the projection.
+    let _owner_b = seed_test_branch_head(&graph_dir);
+    assert_eq!(
+        SourceDirectory::capture_for_path(&graph_dir)
+            .unwrap()
+            .identity(),
+        original_dir_identity
+    );
+    {
+        let lease_b = Arc::new(DatabaseDirectoryLease::acquire(&graph_dir).unwrap());
+        let ownership_b = StartupMigrationOwnership::from_database_lease(&lease_b).unwrap();
+        let err = preflight_startup_storage_migration(
+            &dir.0,
+            SearchOutOfCoreConfig::default(),
+            crate::SearchAnalyzerLexicon::default(),
+            crate::SearchLexicalSourcePolicy::default(),
+            &SearchStorageMigrationOptions::new(SearchOutOfCoreStorageFormat::MetadataBlocks, true),
+            ownership_b,
+        )
+        .err()
+        .expect("same-directory graph B must be refused against graph A's projection");
+        assert!(
+            err.to_string().contains("unrelated graph lease"),
+            "expected unrelated graph lease refusal, got {err:?}"
+        );
+    }
+    assert_eq!(std::fs::read(&selector_path).unwrap(), before_selector);
+    assert_eq!(std::fs::read(&binding_path).unwrap(), before_binding);
+    assert_eq!(root_entry_names(&dir.0), before_entries);
+
+    // 3. Restoring original graph A's `branch.head` succeeds cleanly on reopen
+    //    and migrates to v5.
+    std::fs::write(graph_dir.join("branch.head"), &original_branch_head).unwrap();
+    let (reader, report) = open_migrated(
+        &dir.0,
+        &SearchStorageMigrationOptions::new(SearchOutOfCoreStorageFormat::MetadataBlocks, true),
+    )
+    .unwrap();
+    assert!(report.migrated);
+    assert_eq!(report.new_min_reader_version, 5);
+    assert_eq!(reader.manifest.document_count, docs.len());
+}

@@ -90,8 +90,14 @@ impl DatabaseDirectoryLease {
     }
 
     /// Returns a durable graph-owner identity verified directly from the native
-    /// directory handle locked by this lease, or `Ok(None)` when the locked
-    /// directory is not an initialized HawDB database/branch directory.
+    /// directory handle locked by this lease (`branch:{project_id}:{branch_id}`
+    /// read from `branch.head`), or `Ok(None)` when the locked directory does
+    /// not contain a published `branch.head` (including uninitialized
+    /// directories and legacy single-root directories lacking a durable branch
+    /// UUID).
+    ///
+    /// Never persists handle-scoped [`SourceDirectoryIdentity`] values across
+    /// reopen.
     pub fn graph_binding_identity(&self) -> io::Result<Option<String>> {
         let context = self.directory.operation_context();
         let _operation = context.internal_operation().map_err(io::Error::other)?;
@@ -101,21 +107,11 @@ impl DatabaseDirectoryLease {
                     crate::branch_head::read_branch_head_file(file).map_err(io::Error::other)?;
                 let project_id = hawdb_core::Uuid::from_bytes(head.project_id);
                 let branch_id = hawdb_core::Uuid::from_bytes(head.branch_id);
-                return Ok(Some(format!("branch:{project_id}:{branch_id}")));
+                Ok(Some(format!("branch:{project_id}:{branch_id}")))
             }
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-            Err(error) => return Err(error),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(error),
         }
-        for marker in ["manifest.hawdb", "wal.hawdb", "checkpoint.hawdb"] {
-            match self.directory.open_child(&context, marker) {
-                Ok(_file) => {
-                    return Ok(Some(format!("dir:{:?}", self.directory.identity())));
-                }
-                Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
-                Err(error) => return Err(error),
-            }
-        }
-        Ok(None)
     }
     pub(crate) fn owns_directory(&self, path: &Path) -> io::Result<bool> {
         self.captured_directory().matches_namespace(path)
@@ -511,5 +507,84 @@ mod tests {
             "hawdb-storage-ownership-{name}-{}-{nonce}",
             std::process::id()
         ))
+    }
+
+    #[test]
+    fn graph_binding_identity_requires_branch_head_and_rejects_legacy_directory_identity() {
+        use crate::branch_head::{ActiveWalIdentity, BranchHead};
+        use crate::file_io::SourceDirectory;
+        use crate::immutable_object::{ObjectKind, ObjectReference};
+
+        let path = unique_test_dir("durable-binding-identity");
+        fs::create_dir_all(&path).unwrap();
+        let original_dir_identity = SourceDirectory::capture_for_path(&path).unwrap().identity();
+
+        // Legacy single-root markers without `branch.head` must never mint a
+        // handle-scoped `SourceDirectoryIdentity` binding.
+        for marker in ["manifest.hawdb", "wal.hawdb", "checkpoint.hawdb"] {
+            fs::write(path.join(marker), b"legacy-marker").unwrap();
+        }
+        {
+            let lease = DatabaseDirectoryLease::acquire(&path).unwrap();
+            assert_eq!(lease.graph_binding_identity().unwrap(), None);
+        }
+
+        // Publishing `branch.head` supplies a durable UUID-backed binding.
+        let write_head = |dir: &Path| -> String {
+            let project_id = hawdb_core::generate_uuidv7().unwrap();
+            let branch_id = hawdb_core::generate_uuidv7().unwrap();
+            let head = BranchHead {
+                project_id: *project_id.as_bytes(),
+                branch_id: *branch_id.as_bytes(),
+                physical_generation: 1,
+                sealed_root: ObjectReference::for_bytes(ObjectKind::SealedRoot, 1, b"test-root"),
+                logical_commit_epoch: 1,
+                active_wal: ActiveWalIdentity {
+                    generation: 1,
+                    replay_start_lsn: 0,
+                    byte_length: 0,
+                    sha256: hawdb_integrity::sha256(b""),
+                },
+            };
+            fs::write(dir.join("branch.head"), head.encode().unwrap()).unwrap();
+            format!("branch:{project_id}:{branch_id}")
+        };
+        let owner_a = write_head(&path);
+        {
+            let lease = DatabaseDirectoryLease::acquire(&path).unwrap();
+            assert_eq!(
+                lease.graph_binding_identity().unwrap().as_deref(),
+                Some(owner_a.as_str())
+            );
+        }
+
+        // Replacing files inside the SAME retained directory inode changes the
+        // durable identity (or yields None for legacy files without branch.head).
+        let owner_b = write_head(&path);
+        assert_ne!(owner_a, owner_b);
+        assert_eq!(
+            SourceDirectory::capture_for_path(&path).unwrap().identity(),
+            original_dir_identity,
+            "test must retain the exact directory inode"
+        );
+        {
+            let lease = DatabaseDirectoryLease::acquire(&path).unwrap();
+            assert_eq!(
+                lease.graph_binding_identity().unwrap().as_deref(),
+                Some(owner_b.as_str())
+            );
+        }
+
+        fs::remove_file(path.join("branch.head")).unwrap();
+        assert_eq!(
+            SourceDirectory::capture_for_path(&path).unwrap().identity(),
+            original_dir_identity
+        );
+        {
+            let lease = DatabaseDirectoryLease::acquire(&path).unwrap();
+            assert_eq!(lease.graph_binding_identity().unwrap(), None);
+        }
+
+        fs::remove_dir_all(path).unwrap();
     }
 }

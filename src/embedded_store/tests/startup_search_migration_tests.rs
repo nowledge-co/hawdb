@@ -1639,3 +1639,261 @@ fn startup_migration_blocks_concurrent_openers_publishers_and_background_checkpo
         .unwrap();
     assert_eq!(rows.output.rows[0].get("n"), Some(&Value::Int(8)));
 }
+
+#[test]
+fn startup_migration_refuses_legacy_without_branch_head_and_same_directory_graph_replacement() {
+    use hawdb_storage::file_io::SourceDirectory;
+    use hawdb_storage::ownership::DatabaseDirectoryLease;
+
+    fn seed_legacy_single_root_graph(dir: &Path, marker_id: &str) {
+        std::fs::create_dir_all(dir).unwrap();
+        let mut catalog = hawdb_core::Catalog::default();
+        let _files = hawdb_storage::file_descriptors::ProjectFileDescriptors::acquire(
+            dir,
+            hawdb_storage::file_descriptors::DEFAULT_MAX_OPEN_FILES,
+        )
+        .unwrap();
+        let mut store = crate::store::GraphStore::open_with_durability_and_replay_config(
+            dir,
+            &mut catalog,
+            hawdb_storage::config::DurabilityPolicy::SyncOnEveryWrite,
+            hawdb_storage::config::WalReplayConfig::default(),
+        )
+        .unwrap();
+        store
+            .create_node(
+                &mut catalog,
+                "Memory",
+                BTreeMap::from([("id".to_string(), Value::String(marker_id.to_string()))]),
+            )
+            .unwrap();
+        store.checkpoint(&catalog).unwrap();
+    }
+
+    fn copy_dir_contents_recursive(src: &Path, dst: &Path) {
+        for entry in std::fs::read_dir(src).unwrap() {
+            let entry = entry.unwrap();
+            let src_path = entry.path();
+            let dst_path = dst.join(entry.file_name());
+            if entry.file_type().unwrap().is_dir() {
+                std::fs::create_dir_all(&dst_path).unwrap();
+                copy_dir_contents_recursive(&src_path, &dst_path);
+            } else {
+                std::fs::copy(&src_path, &dst_path).unwrap();
+            }
+        }
+    }
+
+    fn clear_dir_contents_retaining_dir(dir: &Path) {
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let entry = entry.unwrap();
+            let path = entry.path();
+            if entry.file_type().unwrap().is_dir() {
+                std::fs::remove_dir_all(&path).unwrap();
+            } else {
+                std::fs::remove_file(&path).unwrap();
+            }
+        }
+    }
+
+    let schema_registry = || {
+        SchemaMigrationRegistry::new(
+            "nowledge.same_dir_replacement",
+            [SchemaMigration::new(
+                1,
+                "create_same_dir_guard",
+                ["CREATE TABLE same_dir_guard (id TEXT PRIMARY KEY)"],
+            )],
+        )
+    };
+    let table_exists = |graph: &Path| -> bool {
+        let mut cfg = DatabaseConfig::default();
+        cfg.runtime_capabilities.background_maintenance = false;
+        let mut db = crate::Database::open_with_config(graph, cfg).unwrap();
+        db.query_sql("SELECT COUNT(*) FROM same_dir_guard").is_ok()
+    };
+
+    let fixture = StartupFixture::new("same_dir_legacy_replacement");
+    let legacy_b_source = StartupFixture::new("same_dir_legacy_b_source");
+    let branch_b_source = StartupFixture::new("same_dir_branch_b_source");
+    let original_a_backup = StartupFixture::new("same_dir_original_a_backup");
+
+    let docs = sample_docs(8);
+    seed_legacy_single_root_graph(&fixture.graph, "legacy-a");
+    seed_legacy_single_root_graph(&legacy_b_source.graph, "legacy-b");
+    seed_graph_with_uncheckpointed_writes(&branch_b_source.graph);
+    seed_compatible_projection(&fixture.search, &docs);
+
+    let selector_path = fixture.search.join(SELECTOR_FILE);
+    let binding_marker_path = fixture
+        .search
+        .join(crate::search::projection_ownership::GRAPH_BINDING_MARKER);
+    let initial_legacy_manifest = std::fs::read(fixture.graph.join("manifest.hawdb")).unwrap();
+    let initial_selector = std::fs::read(&selector_path).unwrap();
+    let mig_options =
+        SearchStorageMigrationOptions::new(SearchOutOfCoreStorageFormat::CompactDeduplicated, true);
+
+    // 1. Before branch initialization, a legacy single-root graph has no
+    //    durable `branch.head` identity and startup migration refuses BEFORE
+    //    converting the legacy graph, running schema migrations, or touching
+    //    the search projection.
+    {
+        let lease = DatabaseDirectoryLease::acquire(&fixture.graph).unwrap();
+        assert_eq!(lease.graph_binding_identity().unwrap(), None);
+    }
+    let mut cfg = DatabaseConfig::default();
+    cfg.runtime_capabilities.background_maintenance = false;
+    let legacy_mig_err = EmbeddedStoreHandle::open_with_options(
+        incremental_options(
+            &fixture,
+            IncrementalSearchMaintenanceOptions::default(),
+            Some(cfg.clone()),
+        )
+        .with_schema_migration_registry(schema_registry())
+        .with_search_storage_format_migration(mig_options.clone()),
+    )
+    .expect_err("legacy single-root graph without durable branch identity must be refused");
+    assert!(
+        matches!(legacy_mig_err, HawDBError::Semantic(_)),
+        "expected Semantic refusal for legacy single-root graph, got {legacy_mig_err:?}"
+    );
+    assert_eq!(
+        std::fs::read(fixture.graph.join("manifest.hawdb")).unwrap(),
+        initial_legacy_manifest,
+        "refused startup migration must not convert legacy graph layout"
+    );
+    assert_eq!(std::fs::read(&selector_path).unwrap(), initial_selector);
+    assert!(!binding_marker_path.exists());
+
+    // 2. Explicit initialization + adoption path: ordinary writable open
+    //    without migration initializes durable branch metadata, then explicit
+    //    `adopt_legacy_search_projection_binding` durably binds the projection.
+    {
+        let (handle_a, _) = EmbeddedStoreHandle::open_with_options(incremental_options(
+            &fixture,
+            IncrementalSearchMaintenanceOptions::default(),
+            Some(cfg.clone()),
+        ))
+        .unwrap();
+        assert!(handle_a.adopt_legacy_search_projection_binding().unwrap());
+    }
+    let bound_marker_bytes = std::fs::read(&binding_marker_path).unwrap();
+    let bound_marker_text = String::from_utf8(bound_marker_bytes.clone()).unwrap();
+    assert!(
+        bound_marker_text.contains("owner branch:"),
+        "durable graph binding must use branch UUIDs, got {bound_marker_text:?}"
+    );
+    assert_eq!(std::fs::read(&selector_path).unwrap(), initial_selector);
+
+    // Snapshot original graph A's files and record the directory inode.
+    std::fs::create_dir_all(&original_a_backup.graph).unwrap();
+    copy_dir_contents_recursive(&fixture.graph, &original_a_backup.graph);
+    let retained_dir_identity = SourceDirectory::capture_for_path(&fixture.graph)
+        .unwrap()
+        .identity();
+
+    // 3. Same-directory replacement with legacy graph B's files while retaining
+    //    the exact directory inode: must refuse BEFORE modifying legacy graph
+    //    B's manifest, committing schema migrations, or mutating the search
+    //    binding/selector.
+    clear_dir_contents_retaining_dir(&fixture.graph);
+    copy_dir_contents_recursive(&legacy_b_source.graph, &fixture.graph);
+    assert_eq!(
+        SourceDirectory::capture_for_path(&fixture.graph)
+            .unwrap()
+            .identity(),
+        retained_dir_identity,
+        "directory inode must stay identical across same-directory replacement"
+    );
+    let legacy_b_manifest = std::fs::read(fixture.graph.join("manifest.hawdb")).unwrap();
+    let err_legacy_b = EmbeddedStoreHandle::open_with_options(
+        incremental_options(
+            &fixture,
+            IncrementalSearchMaintenanceOptions::default(),
+            Some(cfg.clone()),
+        )
+        .with_schema_migration_registry(schema_registry())
+        .with_search_storage_format_migration(mig_options.clone()),
+    )
+    .expect_err("same-directory legacy graph B must be refused");
+    assert!(
+        matches!(err_legacy_b, HawDBError::Semantic(_)),
+        "{err_legacy_b:?}"
+    );
+    assert_eq!(
+        std::fs::read(fixture.graph.join("manifest.hawdb")).unwrap(),
+        legacy_b_manifest,
+        "legacy graph B manifest must stay untouched on refusal"
+    );
+    assert_eq!(
+        std::fs::read(&binding_marker_path).unwrap(),
+        bound_marker_bytes
+    );
+    assert_eq!(std::fs::read(&selector_path).unwrap(), initial_selector);
+
+    // 4. Same-directory replacement with initialized branch graph B's files
+    //    while retaining the exact directory inode: must refuse with unrelated
+    //    graph lease BEFORE committing pending schema migrations or mutating
+    //    the search binding/selector.
+    clear_dir_contents_retaining_dir(&fixture.graph);
+    copy_dir_contents_recursive(&branch_b_source.graph, &fixture.graph);
+    assert_eq!(
+        SourceDirectory::capture_for_path(&fixture.graph)
+            .unwrap()
+            .identity(),
+        retained_dir_identity
+    );
+    let err_branch_b = EmbeddedStoreHandle::open_with_options(
+        incremental_options(
+            &fixture,
+            IncrementalSearchMaintenanceOptions::default(),
+            Some(cfg.clone()),
+        )
+        .with_schema_migration_registry(schema_registry())
+        .with_search_storage_format_migration(mig_options.clone()),
+    )
+    .expect_err("same-directory branch graph B must be refused against graph A's projection");
+    assert!(
+        err_branch_b.to_string().contains("unrelated graph lease"),
+        "expected unrelated graph lease refusal, got {err_branch_b:?}"
+    );
+    assert!(
+        !table_exists(&fixture.graph),
+        "pending schema migration must NOT commit on same-directory graph replacement refusal"
+    );
+    assert_eq!(
+        std::fs::read(&binding_marker_path).unwrap(),
+        bound_marker_bytes
+    );
+    assert_eq!(std::fs::read(&selector_path).unwrap(), initial_selector);
+
+    // 5. Restoring original graph A into the directory and reopening with
+    //    pending schema + authorized search migration succeeds cleanly.
+    clear_dir_contents_retaining_dir(&fixture.graph);
+    copy_dir_contents_recursive(&original_a_backup.graph, &fixture.graph);
+    assert_eq!(
+        SourceDirectory::capture_for_path(&fixture.graph)
+            .unwrap()
+            .identity(),
+        retained_dir_identity
+    );
+    let (handle_a, open_report) = EmbeddedStoreHandle::open_with_options(
+        incremental_options(
+            &fixture,
+            IncrementalSearchMaintenanceOptions::default(),
+            Some(cfg),
+        )
+        .with_schema_migration_registry(schema_registry())
+        .with_search_storage_format_migration(mig_options),
+    )
+    .unwrap();
+    assert_eq!(open_report.system_schema_upgrades.len(), 1);
+    let report = handle_a
+        .startup_search_storage_migration_report()
+        .unwrap()
+        .unwrap();
+    assert!(report.migrated);
+    assert_eq!(report.new_min_reader_version, 6);
+    drop(handle_a);
+    assert!(table_exists(&fixture.graph));
+}

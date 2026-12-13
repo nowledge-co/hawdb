@@ -2834,6 +2834,17 @@ impl EmbeddedStore {
         runtime_governor: RuntimeGovernor,
     ) -> Result<(Self, EmbeddedStoreOpenReport)> {
         options.validate()?;
+        if options.search_storage_format_migration.is_some()
+            && !matches!(
+                hawdb_storage::branch_project::inspect_project_manifest(&options.graph_path)?,
+                hawdb_storage::branch_project::ProjectManifest::Branch(_)
+            )
+        {
+            return Err(HawDBError::Semantic(format!(
+                "startup search storage migration requires an initialized branch-project graph with a durable identity at {}; open the graph writable without search storage format migration to initialize its durable branch identity and explicitly adopt (`adopt_legacy_search_projection_binding`) or rebuild its search projection binding first",
+                options.graph_path.display()
+            )));
+        }
         options.ensure_writable_directories()?;
         let mut report = options.sanitized_report();
         let graph_config = options.effective_database_config();

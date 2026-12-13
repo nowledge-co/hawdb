@@ -278,7 +278,7 @@ impl StartupMigrationOwnership {
         }
         let binding_identity = graph_lease.graph_binding_identity()?.ok_or_else(|| {
             HawDBError::Semantic(
-                "startup search storage migration requires a lease on an initialized HawDB database directory"
+                "startup search storage migration requires a lease on an initialized branch-head HawDB database directory with a durable identity; open legacy single-root graphs writable without search migration to initialize durable branch metadata, then explicitly adopt or rebuild the search projection binding"
                     .to_string(),
             )
         })?;
