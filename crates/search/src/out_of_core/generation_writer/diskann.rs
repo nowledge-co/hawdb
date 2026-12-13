@@ -224,7 +224,11 @@ impl DiskAnnArtifactBuilder {
         drop(index);
         // Unlink only the file this stage created: a name that now resolves to
         // another native file is a replacement, which is preserved, and the
-        // generation is not published.
+        // generation is not published. The stage directory is private to this
+        // writer and is removed wholesale by the failed-build cleanup (or, after
+        // a crash, by the dead-process stage sweep), so "preserved" means this
+        // writer never unlinks the replacement itself, not that it outlives the
+        // stage.
         if !spill_file.matches_native_path(self.spill_path.as_ref())? {
             return Err(HawDBError::SearchProjectionIntegrity {
                 detail: "DiskANN source spill was replaced during the build; replacement preserved"
