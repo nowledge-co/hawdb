@@ -430,8 +430,7 @@ pub fn recover_out_of_core_projection(
     // published after the last checkpoint. This does not depend on the order in
     // which the host closed the handle and wrote the marker.
     if root.join(SYNCED_MANIFEST_FILE).exists()
-        && (!root.join(CLEAN_SHUTDOWN_MARKER_FILE).exists()
-            || !selector_matches_synced(root))
+        && (!root.join(CLEAN_SHUTDOWN_MARKER_FILE).exists() || !selector_matches_synced(root))
     {
         options.force_full_verify = true;
     }
@@ -529,6 +528,9 @@ pub struct ProjectionCheckpointReport {
     /// Publications and file bytes whose syncs had been deferred.
     pub publications: u64,
     pub bytes: u64,
+    /// The generation of the selector now recorded as the last durable one;
+    /// every publication up to and including it survives a power loss.
+    pub synced_generation: Option<u64>,
 }
 
 /// Makes the whole projection tree durable and records the active selector as
@@ -543,14 +545,19 @@ pub fn sync_projection_checkpoint(
     let _lease = SearchProjectionPublishLease::acquire(root)?;
     let (publications, bytes) = scope.pending();
     let (files, directories) = scope.sync_tree()?;
+    let mut synced_generation = None;
     if root.join(OUT_OF_CORE_MANIFEST_FILE).exists() {
         record_synced_selector(root)?;
+        if let Some(Ok((_, manifest))) = read_selector(root, SYNCED_MANIFEST_FILE)? {
+            synced_generation = Some(manifest.generation);
+        }
     }
     Ok(ProjectionCheckpointReport {
         files,
         directories,
         publications,
         bytes,
+        synced_generation,
     })
 }
 

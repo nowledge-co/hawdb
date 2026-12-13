@@ -243,6 +243,19 @@ unsynced publications, and `EmbeddedStoreHandle::mark_search_projection_clean_sh
 checkpoints and writes the marker only when that succeeded (a failed checkpoint
 marks nothing: the next open verifies everything).
 
+**What a host may retire.** After a power loss the projection can be older than
+what the host was told. The graph change log catches it up for documents the
+graph carries, but a document owned outside the graph (a repair entry the host
+holds only until the publication returns) has no other source. Such an entry
+must not be retired when its publication returns. Read
+`EmbeddedStoreHandle::search_projection_generation()` after the publication
+returned (a concurrent publication can only raise it, which only delays the
+retirement) and retire the entry once
+`search_projection_synced_generation()` is at or above it; recover entries still
+waiting by replaying them. Generations only increase and persist across
+restarts. With `PerPublish` the synced generation is the served one, so the
+condition holds at once.
+
 **Retention.** The synced selector's closure is protected like the previous
 selector's: ordinary generation cleanup keeps it, and
 `verify_current_and_reclaim_previous` never deletes a file the synced selector
