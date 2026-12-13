@@ -499,7 +499,15 @@ pub fn preflight_startup_storage_migration(
         )));
     }
 
-    let already_migrated = reader.manifest.mutation_runs.is_empty()
+    // Require the selector's `min_reader_version` to already satisfy an
+    // upgraded target profile alongside segment encodings so `already_migrated`
+    // can never short-circuit while the selector floor is still at a legacy
+    // version (which would skip upgrade authorization and let subsequent
+    // ordinary writes inherit the old Compatible profile).
+    let version_meets_target = target == SearchOutOfCoreStorageFormat::Compatible
+        || previous_min_reader_version >= target_min_version;
+    let already_migrated = version_meets_target
+        && reader.manifest.mutation_runs.is_empty()
         && reader.manifest.segments.iter().all(|segment| {
             segment.metadata_encoding == target.metadata_encoding()
                 && segment.vector_storage == target.vector_storage_mode()

@@ -2864,3 +2864,142 @@ fn startup_migration_refuses_legacy_without_branch_head_and_same_directory_repla
     assert_eq!(report.new_min_reader_version, 5);
     assert_eq!(reader.manifest.document_count, docs.len());
 }
+
+#[test]
+fn empty_compatible_projection_requires_authorization_upgrades_floor_and_preserves_profile_on_writes(
+) {
+    for (label, target, expected_version) in [
+        (
+            "empty-v5",
+            SearchOutOfCoreStorageFormat::MetadataBlocks,
+            manifest_version::METADATA_BLOCKS_VERSION,
+        ),
+        (
+            "empty-v6",
+            SearchOutOfCoreStorageFormat::CompactDeduplicated,
+            manifest_version::COMPACT_VECTOR_STORAGE_VERSION,
+        ),
+    ] {
+        let dir = TempDir::new(label);
+        build_projection(&dir.0, &[], SearchOutOfCoreStorageFormat::Compatible, None);
+
+        let initial = SearchOutOfCoreReader::open(&dir.0).unwrap();
+        assert_eq!(initial.manifest.document_count, 0);
+        assert!(initial.manifest.mutation_runs.is_empty());
+        let initial_version = initial.manifest.min_reader_version;
+        let initial_gen = initial.manifest.generation;
+        assert!(initial_version < expected_version);
+        drop(initial);
+
+        let selector_path = dir.0.join(OUT_OF_CORE_MANIFEST_FILE);
+        let before_selector = std::fs::read(&selector_path).unwrap();
+
+        // 1. Same-profile Compatible migration on an empty Compatible projection
+        //    stays an idempotent no-op without modifying the selector.
+        let (compat_reader, compat_report) = open_migrated(
+            &dir.0,
+            &SearchStorageMigrationOptions::new(SearchOutOfCoreStorageFormat::Compatible, false),
+        )
+        .unwrap();
+        assert!(!compat_report.migrated);
+        assert_eq!(compat_report.new_generation, initial_gen);
+        assert_eq!(compat_report.new_min_reader_version, initial_version);
+        assert_eq!(std::fs::read(&selector_path).unwrap(), before_selector);
+        drop(compat_reader);
+
+        // 2. Upgrading an empty Compatible projection to v5/v6 WITHOUT
+        //    authorization must be refused before staging or mutating disk.
+        let unauth_err =
+            open_migrated(&dir.0, &SearchStorageMigrationOptions::new(target, false)).unwrap_err();
+        assert!(
+            unauth_err.to_string().contains("authorize_one_way_upgrade"),
+            "{label}: expected authorization refusal on empty projection, got: {unauth_err:?}"
+        );
+        assert_eq!(std::fs::read(&selector_path).unwrap(), before_selector);
+
+        // 3. Authorized upgrade advances the empty projection's selector floor
+        //    to v5/v6.
+        let (upgraded_reader, upgraded_report) =
+            open_migrated(&dir.0, &SearchStorageMigrationOptions::new(target, true)).unwrap();
+        assert!(
+            upgraded_report.migrated,
+            "{label}: empty Compatible -> {target:?} must rewrite and stamp floor v{expected_version}"
+        );
+        assert_eq!(upgraded_report.previous_min_reader_version, initial_version);
+        assert_eq!(upgraded_report.new_min_reader_version, expected_version);
+        assert_eq!(upgraded_report.previous_generation, initial_gen);
+        assert!(upgraded_report.new_generation > initial_gen);
+        assert_eq!(upgraded_report.document_count, 0);
+        assert_eq!(
+            upgraded_reader.manifest.min_reader_version,
+            expected_version
+        );
+        let upgraded_gen = upgraded_report.new_generation;
+        drop(upgraded_reader);
+
+        // 4. Subsequent migration with the same target is an idempotent no-op,
+        //    and downgrading the empty upgraded projection to Compatible is refused.
+        let selector_after_upgrade = std::fs::read(&selector_path).unwrap();
+        let (noop_reader, noop_report) =
+            open_migrated(&dir.0, &SearchStorageMigrationOptions::new(target, false)).unwrap();
+        assert!(!noop_report.migrated);
+        assert_eq!(noop_report.previous_generation, upgraded_gen);
+        assert_eq!(noop_report.new_generation, upgraded_gen);
+        assert_eq!(noop_report.new_min_reader_version, expected_version);
+        assert_eq!(
+            std::fs::read(&selector_path).unwrap(),
+            selector_after_upgrade
+        );
+        drop(noop_reader);
+
+        let downgrade_err = open_migrated(
+            &dir.0,
+            &SearchStorageMigrationOptions::new(SearchOutOfCoreStorageFormat::Compatible, true),
+        )
+        .unwrap_err();
+        assert!(
+            downgrade_err.to_string().contains("cannot downgrade"),
+            "{label}: expected downgrade refusal on empty upgraded projection, got: {downgrade_err:?}"
+        );
+        assert_eq!(
+            std::fs::read(&selector_path).unwrap(),
+            selector_after_upgrade
+        );
+
+        // 5. Ordinary delta write after upgrading the empty projection inherits
+        //    the upgraded v5/v6 profile instead of falling back to Compatible.
+        let docs = sample_documents(6, 16);
+        let reader_before_write = SearchOutOfCoreReader::open(&dir.0).unwrap();
+        let mut mutator = SearchOutOfCoreGenerationWriter::prepare_streamed_delta(
+            &reader_before_write,
+            SearchOutOfCoreGenerationBuildOptions {
+                vector_backend: None,
+                source_graph_commit_epoch: Some(5),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        for doc in &docs {
+            upsert_document(&mut mutator, doc.clone()).unwrap();
+        }
+        mutator.finish().unwrap();
+        drop(reader_before_write);
+
+        let after_write = SearchOutOfCoreReader::open(&dir.0).unwrap();
+        assert_eq!(after_write.manifest.document_count, docs.len());
+        assert_eq!(after_write.manifest.min_reader_version, expected_version);
+        assert!(!after_write.manifest.segments.is_empty());
+        assert!(
+            after_write.manifest.segments.iter().all(|segment| {
+                segment.metadata_encoding == target.metadata_encoding()
+                    && segment.vector_storage == target.vector_storage_mode()
+            }),
+            "{label}: ordinary write after empty upgrade must inherit {target:?}"
+        );
+        let ids: Vec<String> = docs.iter().map(|doc| doc.id.clone()).collect();
+        assert_documents_bit_exact(
+            &after_write.hydrate_documents(&ids).unwrap().documents,
+            &docs,
+        );
+    }
+}
