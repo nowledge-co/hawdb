@@ -680,10 +680,11 @@ impl EmbeddedStoreHandle {
                 .map(|(root, _)| root.clone())
         };
         if let Some(root) = root {
-            crate::search::projection_recovery::mark_clean_shutdown(root)
-                .map_err(|error| HawDBError::Semantic(format!(
+            crate::search::projection_recovery::mark_clean_shutdown(root).map_err(|error| {
+                HawDBError::Semantic(format!(
                     "the search projection could not be marked as cleanly shut down: {error}"
-                )))?;
+                ))
+            })?;
         }
         Ok(())
     }
