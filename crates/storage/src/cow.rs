@@ -908,6 +908,9 @@ impl<K: Ord + Clone + CowPageWeight, V: Clone + CowPageWeight> CowSegmentedMap<K
         {
             return;
         }
+        if let Some(growth) = &growth {
+            growth.mark_split();
+        }
         let split_after_bytes = segment_bytes / 2;
         let mut bytes = 0u128;
         let split_key = segment

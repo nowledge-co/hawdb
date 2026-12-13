@@ -97,6 +97,7 @@ impl Fixture {
             publication: None,
             stationary: None,
             expected_stationary_manifest: None,
+            allow_under_exclusive_migration: false,
         }
     }
 }

@@ -521,6 +521,14 @@ impl BranchRuntimeCell {
             .map(Some)
     }
 
+    /// Suspends automatic checkpointing before branch admission can arm the
+    /// background worker, and waits idle if a worker is already active.
+    pub(super) fn suspend_automatic_checkpoint_for_startup(&self) -> Result<Suspension> {
+        let suspension = self.publication.suspend()?;
+        suspension.wait_idle()?;
+        Ok(suspension)
+    }
+
     pub(super) fn suspend_automatic_checkpoint(&mut self) -> Result<Option<Suspension>> {
         self.get()?;
         if self.automatic.get().is_none_or(Option::is_none) {

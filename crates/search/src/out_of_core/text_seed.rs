@@ -543,44 +543,31 @@ impl<'a> AdmittedMetadataLookup<'a> {
         .ok_or_else(|| HawDBError::Storage(format!("text seed document {id} is missing")))?;
         let layer = route.artifact_index;
         let segment_id = route.segment.segment_id;
-        if self
-            .cached
-            .as_ref()
-            .is_none_or(|cached| cached.layer != layer || cached.segment_id != segment_id)
-        {
+        let artifact = &self.reader.segments[layer];
+        let cache_hit = self.cached.as_ref().is_some_and(|cached| {
+            cached.layer == layer
+                && cached.segment_id == segment_id
+                && (artifact.metadata_encoding == super::metadata_blocks::MetadataEncoding::Stream1
+                    || cached
+                        .documents
+                        .binary_search_by(|document| document.id.as_str().cmp(id))
+                        .is_ok())
+        });
+        if !cache_hit {
             self.cached = None;
-            let artifact = &self.reader.segments[layer];
             let segment = artifact
                 .descriptor
                 .segments
                 .iter()
                 .find(|segment| segment.segment_id == segment_id)
                 .expect("selected metadata segment exists");
-            let (memory, documents) = match (|| -> Result<_> {
-                let memory = self.reserve_segment(artifact, segment)?;
-                let documents = self.reader.read_metadata_segment_admitted(
-                    artifact,
-                    segment,
-                    &mut SearchOutOfCoreMetrics::default(),
-                    self.memory,
-                    self.task,
-                )?;
-                Ok((memory, documents))
-            })() {
+            let (memory, documents) = match self.load_metadata_segment(artifact, segment, id) {
                 Ok(loaded) => loaded,
                 Err(HawDBError::ResourceBudgetExceeded(_))
                     if self.probers.iter().any(Option::is_some) =>
                 {
                     self.clear_probers();
-                    let memory = self.reserve_segment(artifact, segment)?;
-                    let documents = self.reader.read_metadata_segment_admitted(
-                        artifact,
-                        segment,
-                        &mut SearchOutOfCoreMetrics::default(),
-                        self.memory,
-                        self.task,
-                    )?;
-                    (memory, documents)
+                    self.load_metadata_segment(artifact, segment, id)?
                 }
                 Err(error) => return Err(error),
             };
@@ -599,6 +586,44 @@ impl<'a> AdmittedMetadataLookup<'a> {
         crate::query_control::checkpoint(self.task)?;
         self.last_document = Some(offset);
         Ok(&cached.documents[offset])
+    }
+
+    fn load_metadata_segment(
+        &self,
+        artifact: &SearchOutOfCoreSegmentReader,
+        segment: &SearchSegmentDescriptorEntry,
+        id: &str,
+    ) -> Result<(
+        hawdb_executor::QueryMemoryLease,
+        Vec<SearchMetadataDocument>,
+    )> {
+        if artifact.metadata_encoding == super::metadata_blocks::MetadataEncoding::Blocks1 {
+            let layout =
+                SearchOutOfCoreReader::artifact_layout_range(artifact, segment.segment_id)?;
+            let (_, documents, lease) = super::metadata_blocks::read_block_for_id(
+                super::metadata_blocks::SegmentRef {
+                    artifact,
+                    segment,
+                    layout,
+                    max_uncompressed_bytes: self.reader.config.max_uncompressed_segment_bytes.get(),
+                },
+                id,
+                &mut SearchOutOfCoreMetrics::default(),
+                self.memory,
+                self.task,
+            )?;
+            Ok((lease, documents))
+        } else {
+            let lease = self.reserve_segment(artifact, segment)?;
+            let documents = self.reader.read_metadata_segment_admitted(
+                artifact,
+                segment,
+                &mut SearchOutOfCoreMetrics::default(),
+                self.memory,
+                self.task,
+            )?;
+            Ok((lease, documents))
+        }
     }
 
     fn reserve_segment(

@@ -297,6 +297,21 @@ impl EmbeddedStoreHandle {
                 if !owned.is_empty() {
                     record_ownership(&stage.path, &owned)?;
                 }
+                let graph_binding = {
+                    let store = self.read_store()?;
+                    store
+                        .graph
+                        .database()
+                        .exclusive_directory_lease()
+                        .ok()
+                        .and_then(|lease| lease.graph_binding_identity().ok().flatten())
+                };
+                if let Some(binding) = graph_binding {
+                    crate::search::projection_ownership::record_graph_binding_if_absent(
+                        &stage.path,
+                        &binding,
+                    )?;
+                }
                 Ok(built)
             });
         let BuiltStage {

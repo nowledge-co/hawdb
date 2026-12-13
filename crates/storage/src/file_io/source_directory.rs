@@ -321,6 +321,21 @@ impl SourceDirectory {
         self.root.matches_native_path(path)
     }
 
+    /// Open an independent Unix advisory-lock handle on the captured directory
+    /// inode. Directory identity survives publication and needs no writable child.
+    #[cfg(unix)]
+    pub fn open_directory_lock(&self, context: &FileOpenContext) -> io::Result<File> {
+        self.require_context(context)?;
+        let scope = native_scope(context)?;
+        self.require_scope(&scope)?;
+        let permit = context.acquire(DescriptorKind::OwnershipLock)?;
+        let inner = self
+            .root
+            .with_native(platform::open_directory_lock)
+            .map_err(|error| context.map_open_error(error))?;
+        Ok(counted(inner, permit))
+    }
+
     /// Opens only a hidden `.lock` control file, never truncating an existing
     /// file. Lock acquisition/release and process-registry lifetime belong to
     /// the caller. ReadExisting supports a read-only root without creating data.

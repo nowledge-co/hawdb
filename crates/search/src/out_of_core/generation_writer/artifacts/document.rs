@@ -48,4 +48,18 @@ impl RecordSource for SegmentDocument {
             Self::Spool(document) => document.write_encoded(output),
         }
     }
+    fn raw_content_len(&self, task: Option<&RuntimeTaskContext>) -> Result<Option<u64>> {
+        match self {
+            #[cfg(test)]
+            Self::Owned(document) => document.raw_content_len(task),
+            Self::Spool(document) => document.raw_content_len(task),
+        }
+    }
+    fn write_raw_content(&self, output: &mut impl Write) -> Option<io::Result<()>> {
+        match self {
+            #[cfg(test)]
+            Self::Owned(document) => document.write_raw_content(output),
+            Self::Spool(document) => document.write_raw_content(output),
+        }
+    }
 }

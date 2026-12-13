@@ -36,6 +36,7 @@ pub(in crate::out_of_core) struct Source<'execution> {
 }
 
 struct CaptureContext<'a, 'execution> {
+    artifact: &'a SearchOutOfCoreSegmentReader,
     segment: &'a SearchSegmentDescriptorEntry,
     id: &'a str,
     output: File,
@@ -60,6 +61,7 @@ impl Source<'static> {
             .ok_or_else(|| invalid("segment has no payload range"))?;
         Self::capture_reader(
             CaptureContext {
+                artifact,
                 segment,
                 id,
                 output,
@@ -111,6 +113,7 @@ impl<'execution> Source<'execution> {
                 let input = crate::build_control::read_observation::track_reads(input);
                 Self::capture_reader(
                     CaptureContext {
+                        artifact,
                         segment,
                         id,
                         output,
@@ -129,6 +132,7 @@ impl<'execution> Source<'execution> {
 
     fn capture_reader(context: CaptureContext<'_, 'execution>, input: impl Read) -> Result<Self> {
         let CaptureContext {
+            artifact,
             segment,
             id,
             mut output,
@@ -146,7 +150,7 @@ impl<'execution> Source<'execution> {
             task,
             max_header_bytes: limits.1,
         };
-        let receipt = read_validated(
+        let mut receipt = read_validated(
             input,
             range.length,
             range.checksum,
@@ -154,6 +158,18 @@ impl<'execution> Source<'execution> {
             Some(admission),
             |text| selected_body::select(text, segment, id, &mut output, limits.0, admission),
         )?;
+        if receipt.header.embedding.is_none() && artifact.vector_storage.is_deduplicated() {
+            let wanted = BTreeSet::from([id]);
+            let mut external = artifact.read_external_embeddings_by_ids(
+                segment,
+                None,
+                Some(&wanted),
+                Some(task),
+            )?;
+            if let Some(embedding) = external.remove(id) {
+                receipt.header.header.embedding = Some(embedding);
+            }
+        }
         let needs_chinese = receipt.needs_chinese
             || std::iter::once((receipt.header.title.as_str(), 1))
                 .chain(crate::analyzer_stream::metadata_token_fields(
@@ -252,6 +268,27 @@ impl RecordSource for Source<'_> {
         )
         .map(|_| ())
         .map_err(io::Error::other)
+    }
+    fn raw_content_len(&self, _: Option<&RuntimeTaskContext>) -> Result<Option<u64>> {
+        Ok(Some(self.bytes))
+    }
+    fn write_raw_content(&self, output: &mut impl std::io::Write) -> Option<io::Result<()>> {
+        Some(
+            streamed::write_raw_body(
+                output,
+                &mut self.reader(),
+                crate::SearchDocumentBody {
+                    bytes: self.bytes,
+                    expected_checksum: Some(self.checksum),
+                },
+                Control {
+                    memory: Some(crate::analyzer_memory::Memory::Build(&self.memory)),
+                    task: Some(&self.task),
+                    ..Control::default()
+                },
+            )
+            .map_err(io::Error::other),
+        )
     }
 }
 impl DocumentSource for Source<'_> {

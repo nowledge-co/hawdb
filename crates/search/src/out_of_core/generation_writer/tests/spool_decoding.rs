@@ -84,6 +84,9 @@ fn streamed_spool_syntax_failures_never_emit_bad_rows_or_publish() {
     let mut initial = SearchOutOfCoreGenerationWriter::create(&root, Default::default()).unwrap();
     initial.push(document(0)).unwrap();
     let generation = initial.finish().unwrap().generation;
+    // Establish the serving reader's coordination state before comparing the
+    // full root byte-for-byte across writer failures.
+    drop(crate::SearchOutOfCoreReader::open(&root).unwrap());
     let before = published_files(&root);
     for field in 0..7 {
         let mut replacement =

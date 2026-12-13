@@ -39,9 +39,20 @@ pub(super) const CONTENT_BLOCKS_VERSION: u16 = 3;
 /// Older readers reject that descriptor, so the selector refuses them first.
 pub(super) const VALUE_SUMMARY_VERSION: u16 = 4;
 
+/// Version 5 adds `metadata_encoding: "blocks1"` on a content segment entry:
+/// its metadata sidecar frames binary records in independently checksummed
+/// `HDMBLK01` blocks with compact `HDPOST03` postings.
+pub(super) const METADATA_BLOCKS_VERSION: u16 = 5;
+
+/// Version 6 adds `vector_storage: "deduplicated"` on a content segment entry:
+/// `HDCBLK01` omits duplicate raw embeddings (`FLAG_EXTERNAL_EMBEDDINGS`) and
+/// `HDVSEG03` stores only the ordinal-to-ID head when `HDANN002` holds the
+/// canonical raw vectors.
+pub(super) const COMPACT_VECTOR_STORAGE_VERSION: u16 = 6;
+
 /// The highest selector version this reader decodes. It is also the
 /// `format_version` this writer stamps on a selector above the base version.
-pub(super) const READER_VERSION: u16 = VALUE_SUMMARY_VERSION;
+pub(super) const READER_VERSION: u16 = COMPACT_VECTOR_STORAGE_VERSION;
 
 pub(super) const fn base_version() -> u16 {
     BASE_VERSION

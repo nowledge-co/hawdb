@@ -52,6 +52,7 @@ fn build(root: &Path, body_bytes: usize) {
     writer.finish().unwrap();
 }
 
+#[cfg(feature = "full-text-search")]
 fn filtered(
     reader: &SearchOutOfCoreReader,
     field: &str,

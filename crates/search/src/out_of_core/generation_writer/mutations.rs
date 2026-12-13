@@ -60,6 +60,14 @@ impl SearchOutOfCoreGenerationWriter {
 }
 
 impl<'reader> SearchOutOfCoreMutationWriter<'reader> {
+    #[cfg(test)]
+    pub(in crate::out_of_core) fn set_storage_format_for_tests(
+        &mut self,
+        storage_format: super::super::SearchOutOfCoreStorageFormat,
+    ) {
+        self.writer.options.set_storage_format(storage_format);
+    }
+
     pub(super) fn create(
         reader: &'reader SearchOutOfCoreReader,
         options: SearchOutOfCoreGenerationBuildOptions,

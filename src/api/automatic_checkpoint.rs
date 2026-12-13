@@ -1954,7 +1954,7 @@ impl Control {
 }
 
 #[derive(Debug)]
-pub(super) struct Suspension {
+pub(crate) struct Suspension {
     control: Arc<Control>,
 }
 

@@ -436,6 +436,33 @@ struct Selection {
     source_bytes: u64,
 }
 
+/// Streams every visible document across `reader`'s active content segments in
+/// strictly increasing ID order into `writer` under `writer.memory`, avoiding
+/// full-corpus ID inventories or uncharged document batches during migration.
+pub(in crate::out_of_core) fn stream_all_visible_documents(
+    reader: &SearchOutOfCoreReader,
+    writer: &mut SearchOutOfCoreGenerationWriter,
+) -> Result<SearchOutOfCoreMetrics> {
+    if reader.segments.is_empty() {
+        return Ok(SearchOutOfCoreMetrics::default());
+    }
+    let selection = Selection {
+        start: 0,
+        end: reader.segments.len(),
+        first_segment_id: reader.segments[0].content_segment_id,
+        last_segment_id: reader.segments[reader.segments.len() - 1].content_segment_id,
+        target_level: 0,
+        document_count: reader.manifest.document_count,
+        logical_document_count: reader.manifest.document_count,
+        logical_documents_digest: reader.manifest.documents_digest,
+        rewrite_mutations: false,
+        source_bytes: 0,
+    };
+    let memory = writer.memory.clone();
+    let task = writer.task_context.clone();
+    streaming::copy(reader, &selection, writer, &memory, &task, None)
+}
+
 pub(super) fn segment_background_work_plan(
     reader: &SearchOutOfCoreReader,
     policy: SearchOutOfCoreSegmentCompactionPolicy,

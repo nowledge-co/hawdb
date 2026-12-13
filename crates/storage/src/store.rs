@@ -2523,6 +2523,21 @@ impl GraphStore {
         self.commit_epoch
     }
 
+    /// Returns the writable exclusive directory lease held by this store's
+    /// durable branch runtime, or `None` for read-only or in-memory stores.
+    pub fn exclusive_branch_lease(
+        &self,
+    ) -> Option<Arc<hawdb_storage::ownership::DatabaseDirectoryLease>> {
+        self.branch_lease
+            .clone()
+            .or_else(|| {
+                self.durable
+                    .as_ref()
+                    .map(|durable| Arc::clone(&durable._directory_lease))
+            })
+            .filter(|lease| lease.is_writable())
+    }
+
     /// Returns the commit epoch of the newest commit that changed graph nodes,
     /// relationships, their properties, or graph schema (tables, labels,
     /// relationship types, property definitions, indexes, constraints and

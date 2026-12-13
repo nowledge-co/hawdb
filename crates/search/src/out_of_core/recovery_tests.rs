@@ -620,13 +620,15 @@ fn a_failing_fence_raise_refuses_the_fallback_before_switching_the_selector() {
         .cloned()
         .unwrap();
     corrupt(&path.join(newest), Corruption::FlipMiddle);
-    // The fence's temporary name is taken by a directory: only that write fails.
-    std::fs::create_dir(path.join(format!(
+    // The fence's temporary parent is blocked by a regular file: only that write fails.
+    let blocker_name = format!(
         "{}.tmp.{}",
         crate::projection_ownership::ROWS_MARKER,
         std::process::id()
-    )))
-    .unwrap();
+    );
+    std::fs::write(path.join(&blocker_name), b"not-a-directory").unwrap();
+    let _temp_parent_guard =
+        crate::projection_ownership::TempSubdirOverrideGuard::set(blocker_name);
     let names = |path: &Path| -> BTreeSet<String> {
         std::fs::read_dir(path)
             .unwrap()

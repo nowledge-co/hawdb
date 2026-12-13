@@ -85,6 +85,7 @@ pub use mutations::SearchOutOfCoreMutationWriter;
 mod tests;
 
 pub(super) use compaction::segment_counts;
+pub(in crate::out_of_core) use compaction::stream_all_visible_documents;
 pub use compaction::{
     ScheduledSearchOutOfCoreSegmentCompactionReport, SearchOutOfCoreSegmentCompaction,
     SearchOutOfCoreSegmentCompactionPolicy, SearchOutOfCoreSegmentCompactionReport,
@@ -343,6 +344,48 @@ impl std::fmt::Debug for SearchOutOfCoreGenerationWriter {
 }
 
 impl SearchOutOfCoreGenerationWriter {
+    /// Configures the on-disk storage format profile for newly built segments
+    /// without altering [`SearchOutOfCoreGenerationBuildOptions`]'s public
+    /// struct-literal layout.
+    pub fn with_storage_format(
+        mut self,
+        storage_format: super::SearchOutOfCoreStorageFormat,
+    ) -> Self {
+        self.options.set_storage_format(storage_format);
+        self
+    }
+
+    pub(in crate::out_of_core) fn expect_active_generation(&mut self, generation: u64) {
+        self.expected_active_generation = Some(generation);
+    }
+
+    pub(in crate::out_of_core) fn memory_ledger(&self) -> hawdb_executor::QueryMemoryLedger {
+        self.memory.ledger.clone()
+    }
+
+    pub(in crate::out_of_core) fn document_count(&self) -> usize {
+        self.document_count
+    }
+
+    pub(in crate::out_of_core) fn set_min_reader_version_floor(&mut self, floor: u16) {
+        self.options.set_min_reader_version_floor(floor);
+    }
+
+    pub(in crate::out_of_core) fn check_expected_active_generation(&self) -> Result<()> {
+        if let Some(expected) = self.expected_active_generation {
+            let actual = discovery::active(&self.root, &self.memory, &self.task_context)?;
+            match actual {
+                Some(active) if active == expected => {}
+                Some(active) => return Err(generation_changed(expected, active)),
+                None => {
+                    return Err(HawDBError::StorageIntegrity(format!(
+                        "search projection active generation {expected} is missing"
+                    )));
+                }
+            }
+        }
+        Ok(())
+    }
     #[cfg(all(test, target_os = "linux", feature = "full-text-search"))]
     pub(in crate::out_of_core) fn memory_for_test(&self) -> BuildMemory {
         self.memory.clone()
@@ -888,6 +931,23 @@ impl SearchOutOfCoreGenerationWriter {
     /// embedded owner must validate source/target dependencies while excluding
     /// relevant mutations before calling the candidate's `publish` operation.
     pub fn prepare_publication(self) -> Result<SearchOutOfCorePreparedGeneration> {
+        self.prepare_publication_inner(None)
+    }
+
+    /// Prepares a publication while the caller already holds the root's
+    /// exclusive [`super::SearchProjectionPublishLease`] (for example during
+    /// pre-startup storage format migration).
+    pub(in crate::out_of_core) fn prepare_publication_with_held_lease(
+        self,
+        lease: &super::SearchProjectionPublishLease,
+    ) -> Result<SearchOutOfCorePreparedGeneration> {
+        self.prepare_publication_inner(Some(lease))
+    }
+
+    fn prepare_publication_inner(
+        self,
+        held_lease: Option<&super::SearchProjectionPublishLease>,
+    ) -> Result<SearchOutOfCorePreparedGeneration> {
         self.prepare_publication_with_artifacts(
             |writer, source, generation| {
                 if writer.needs_chinese_analyzer {
@@ -908,6 +968,7 @@ impl SearchOutOfCoreGenerationWriter {
             },
             None,
             false,
+            held_lease,
         )
     }
 
@@ -925,8 +986,13 @@ impl SearchOutOfCoreGenerationWriter {
         generation_override: Option<u64>,
         private_partition: bool,
     ) -> Result<SearchOutOfCoreGenerationBuildReport> {
-        self.prepare_publication_with_artifacts(build, generation_override, private_partition)?
-            .publish()
+        self.prepare_publication_with_artifacts(
+            build,
+            generation_override,
+            private_partition,
+            None,
+        )?
+        .publish()
     }
 
     fn input_source(&self) -> Result<SpoolSource<'_>> {
@@ -967,12 +1033,17 @@ impl SearchOutOfCoreGenerationWriter {
         build: impl FnOnce(&Self, &SpoolSource, u64) -> Result<GenerationArtifacts>,
         generation_override: Option<u64>,
         private_partition: bool,
+        held_lease: Option<&super::SearchProjectionPublishLease>,
     ) -> Result<SearchOutOfCorePreparedGeneration> {
         let original = self.task_context.clone();
         let scope = io_phase::Scope::acquire(&original, &self.memory)?;
         scope.install(&mut self);
-        let mut prepared =
-            self.prepare_publication_in_wave(build, generation_override, private_partition)?;
+        let mut prepared = self.prepare_publication_in_wave(
+            build,
+            generation_override,
+            private_partition,
+            held_lease,
+        )?;
         prepared.restore_io_task(original);
         Ok(prepared)
     }
@@ -982,6 +1053,7 @@ impl SearchOutOfCoreGenerationWriter {
         build: impl FnOnce(&Self, &SpoolSource, u64) -> Result<GenerationArtifacts>,
         generation_override: Option<u64>,
         private_partition: bool,
+        held_lease: Option<&super::SearchProjectionPublishLease>,
     ) -> Result<SearchOutOfCorePreparedGeneration> {
         checkpoint(&self.task_context)?;
         if self.poisoned {
@@ -996,11 +1068,14 @@ impl SearchOutOfCoreGenerationWriter {
         // Concurrent candidates may use the same names only in distinct private
         // stages. Activation checks this base again before touching real files.
         let (base, generation) = {
-            let _lease = super::SearchProjectionPublishLease::acquire_with_context(
-                &self.root,
-                &self.memory,
-                &self.task_context,
-            )?;
+            let _acquired_lease = match held_lease {
+                Some(_) => None,
+                None => Some(super::SearchProjectionPublishLease::acquire_with_context(
+                    &self.root,
+                    &self.memory,
+                    &self.task_context,
+                )?),
+            };
             let base = prepared::CapturedBase::capture(&self)?;
             let generation = match generation_override {
                 Some(generation) => generation,
@@ -1018,6 +1093,9 @@ impl SearchOutOfCoreGenerationWriter {
             };
             (base, generation)
         };
+        if let Some(active_format) = base.storage_format {
+            self.options.inherit_upgraded_profile(active_format);
+        }
         let compacting = matches!(
             self.active_manifest_update,
             Some(ActiveManifestUpdate::Compact { .. })
@@ -1116,6 +1194,8 @@ impl SearchOutOfCoreGenerationWriter {
                 metadata_payload_bytes: segment_output.metadata_payload_bytes,
                 vector_payload_bytes: segment_output.vector_payload_bytes,
                 max_generation_bytes: self.options.max_generation_bytes.get(),
+                storage_format: self.options.storage_format(),
+                min_reader_version_floor: self.options.min_reader_version_floor(),
             },
             &self.memory,
             &self.task_context,
@@ -1237,6 +1317,9 @@ impl SearchOutOfCoreGenerationWriter {
         workspace: Option<&crate::analyzer_workspace::Workspace>,
         scan: impl FnOnce(&mut dyn FnMut(u64, spool::SpoolRecord) -> Result<()>) -> Result<()>,
     ) -> Result<GenerationArtifacts> {
+        let mut vectors = VectorArtifactBuilder::new(self, generation)?;
+        let storage_format = self.options.storage_format();
+        let id_only_vectors = storage_format.uses_deduplicated_vectors() && vectors.uses_diskann();
         let mut segments = SegmentArtifactBuilder::new_with_context(
             &self.stage.path,
             generation,
@@ -1244,8 +1327,9 @@ impl SearchOutOfCoreGenerationWriter {
             &self.options,
             self.memory.clone(),
             self.task_context.clone(),
-        )?;
-        let mut vectors = VectorArtifactBuilder::new(self, generation)?;
+        )?
+        .with_storage_format(storage_format)
+        .with_id_only_vectors(id_only_vectors);
         let mut completed = None;
         let lexical_config = LexicalProjectionConfig {
             max_manifest_bytes: self.max_lexical_manifest_bytes,

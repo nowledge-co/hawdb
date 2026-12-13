@@ -71,7 +71,7 @@ impl<R> GraphProjection<R> {
         self.graph.metadata().metric
     }
 
-    pub(super) fn read_embedding_by_id(
+    pub(in crate::out_of_core) fn read_embedding_by_id(
         &self,
         id: u64,
         out: &mut Vec<f32>,

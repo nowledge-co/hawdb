@@ -703,6 +703,25 @@ impl EmbeddedStoreHandle {
             .storage_handle_poisoned()
     }
 
+    /// Outcome of an opt-in pre-ready startup search storage format migration
+    /// executed during open, if requested on [`EmbeddedStoreOpenOptions`].
+    pub fn startup_search_storage_migration_report(
+        &self,
+    ) -> Result<Option<crate::SearchStorageMigrationReport>> {
+        Ok(self
+            .read_store()?
+            .startup_search_storage_migration_report()
+            .cloned())
+    }
+
+    /// Explicitly adopts an existing legacy external out-of-core search
+    /// projection under this writable store's graph database identity.
+    ///
+    /// See [`EmbeddedStore::adopt_legacy_search_projection_binding`].
+    pub fn adopt_legacy_search_projection_binding(&self) -> Result<bool> {
+        self.read_store()?.adopt_legacy_search_projection_binding()
+    }
+
     /// Effective read ceilings this handle enforces after configuration
     /// defaults are applied.
     ///

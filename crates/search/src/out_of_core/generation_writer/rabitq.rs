@@ -130,6 +130,10 @@ impl VectorArtifactBuilder {
         })
     }
 
+    pub(super) fn uses_diskann(&self) -> bool {
+        self.diskann.is_some()
+    }
+
     #[cfg(test)]
     pub(super) fn push(&mut self, document: &SearchDocument) -> Result<()> {
         self.push_embedding(document.embedding.as_deref())
@@ -303,6 +307,9 @@ impl VectorArtifactBuilder {
     pub(super) fn new(input: &SearchOutOfCoreGenerationWriter, _: u64) -> Result<Self> {
         checkpoint(&input.task_context)?;
         Ok(Self(input.task_context.clone()))
+    }
+    pub(super) fn uses_diskann(&self) -> bool {
+        false
     }
     pub(super) fn push_embedding(&mut self, _: Option<&[f32]>) -> Result<()> {
         checkpoint(&self.0)

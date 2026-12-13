@@ -27,6 +27,8 @@ use std::ops::Deref;
 #[derive(Debug)]
 pub(super) struct Options {
     value: SearchOutOfCoreGenerationBuildOptions,
+    storage_format: crate::out_of_core::SearchOutOfCoreStorageFormat,
+    min_reader_version_floor: Option<u16>,
     // All owned payload drops before its originating reservation.
     _memory: QueryMemoryLease,
 }
@@ -40,6 +42,8 @@ impl Options {
         let lease = memory.retained.reserve(options_bytes(&self.value, task)?)?;
         Ok(Self {
             value: self.value.clone(),
+            storage_format: self.storage_format,
+            min_reader_version_floor: self.min_reader_version_floor,
             _memory: lease,
         })
     }
@@ -54,8 +58,54 @@ impl Options {
         let lease = memory.retained.reserve(options_bytes(&value, task)?)?;
         Ok(Self {
             value,
+            storage_format: crate::out_of_core::SearchOutOfCoreStorageFormat::default(),
+            min_reader_version_floor: None,
             _memory: lease,
         })
+    }
+
+    pub(super) fn storage_format(&self) -> crate::out_of_core::SearchOutOfCoreStorageFormat {
+        self.storage_format
+    }
+
+    pub(super) fn set_storage_format(
+        &mut self,
+        storage_format: crate::out_of_core::SearchOutOfCoreStorageFormat,
+    ) {
+        self.storage_format = storage_format;
+    }
+
+    pub(super) fn min_reader_version_floor(&self) -> Option<u16> {
+        self.min_reader_version_floor
+    }
+
+    pub(super) fn set_min_reader_version_floor(&mut self, floor: u16) {
+        self.min_reader_version_floor = Some(floor);
+    }
+
+    /// Inherits an upgraded active storage format profile (`MetadataBlocks` or
+    /// `CompactDeduplicated`) and its minimum reader version floor across
+    /// ordinary writes, compactions, scheduled maintenance, and full
+    /// replacements so upgraded directories never silently drop back to
+    /// `Compatible`.
+    ///
+    /// For `Compatible` directories (`<= v4`), `min_reader_version` remains
+    /// governed strictly by the `#1763`/`#1746` feature rules derived from the
+    /// published segments (`required_reader_version()`).
+    pub(super) fn inherit_upgraded_profile(
+        &mut self,
+        active_format: crate::out_of_core::SearchOutOfCoreStorageFormat,
+    ) {
+        if active_format.format_rank() > self.storage_format.format_rank() {
+            self.storage_format = active_format;
+        }
+        if self.storage_format != crate::out_of_core::SearchOutOfCoreStorageFormat::Compatible {
+            let floor = self
+                .min_reader_version_floor
+                .unwrap_or(0)
+                .max(self.storage_format.min_reader_version());
+            self.min_reader_version_floor = Some(floor);
+        }
     }
 
     fn apply_backend_options(value: &mut SearchOutOfCoreGenerationBuildOptions) -> Result<()> {
@@ -231,6 +281,9 @@ impl Options {
         self._memory.shrink(old);
         self.value.source_graph_commit_epoch = source_graph_commit_epoch;
         self.value.import_source_graph_commit_epoch = reader.import_source_graph_commit_epoch();
+        self.inherit_upgraded_profile(crate::out_of_core::migration::source_storage_format(
+            &reader.manifest,
+        ));
         Ok(())
     }
 

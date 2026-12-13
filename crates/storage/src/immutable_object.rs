@@ -361,10 +361,21 @@ pub(crate) struct ObjectSweepReport {
 
 /// Unreachable objects this process found corrupt, by path, length and
 /// modification time. An automatic pass reports an unchanged one again
-/// without re-hashing it.
+/// without re-hashing it. Bounded to match the published-object cache cap.
+const MAX_KNOWN_CORRUPT_ENTRIES: usize = 16_384;
 type CorruptObjectKey = (PathBuf, u64, Option<std::time::SystemTime>);
 static KNOWN_CORRUPT: std::sync::Mutex<BTreeSet<CorruptObjectKey>> =
     std::sync::Mutex::new(BTreeSet::new());
+
+fn record_known_corrupt(key: CorruptObjectKey) {
+    let mut known = KNOWN_CORRUPT
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    if !known.contains(&key) && known.len() >= MAX_KNOWN_CORRUPT_ENTRIES {
+        let _ = known.pop_first();
+    }
+    known.insert(key);
+}
 
 fn corrupt_object_key(path: PathBuf) -> CorruptObjectKey {
     let metadata = fs::symlink_metadata(&path).ok();
@@ -667,10 +678,7 @@ impl ImmutableObjectStore {
                 {
                     Ok(true)
                 } else if skip_unverifiable {
-                    KNOWN_CORRUPT
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .insert(corrupt_object_key(self.object_path(reference)));
+                    record_known_corrupt(corrupt_object_key(self.object_path(reference)));
                     report.skipped_corrupt_objects += 1;
                     report.skipped_bytes =
                         report.skipped_bytes.saturating_add(reference.byte_length);

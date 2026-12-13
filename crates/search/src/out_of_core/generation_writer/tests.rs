@@ -79,6 +79,9 @@ fn descriptor_file_budget_preserves_previous_generation_and_accepts_exact_size()
             SearchOutOfCoreGenerationWriter::create(&root, Default::default()).unwrap();
         initial.push(previous.clone()).unwrap();
         let initial = initial.finish().unwrap();
+        // Establish the serving reader's coordination state before comparing the
+        // full root byte-for-byte across writer failures.
+        drop(crate::SearchOutOfCoreReader::open(&root).unwrap());
         let before = published_files(&root);
         let limit = report.descriptor_bytes - u64::from(!exact);
         let mut replacement = SearchOutOfCoreGenerationWriter::create(

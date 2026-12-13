@@ -47,6 +47,21 @@ pub(crate) trait HeaderSource {
 pub(crate) trait RecordSource: HeaderSource {
     fn encoded_len(&self, task: Option<&hawdb_core::RuntimeTaskContext>) -> Result<usize>;
     fn write_encoded(&self, output: &mut impl io::Write) -> io::Result<()>;
+
+    /// Raw UTF-8 content byte length when the source can report it directly
+    /// without computing the hex-encoded text record length.
+    fn raw_content_len(
+        &self,
+        _task: Option<&hawdb_core::RuntimeTaskContext>,
+    ) -> Result<Option<u64>> {
+        Ok(None)
+    }
+
+    /// Streams raw UTF-8 content bytes directly to `output` when available,
+    /// avoiding hex-encoding + decoding round-trips during binary block writes.
+    fn write_raw_content(&self, _output: &mut impl io::Write) -> Option<io::Result<()>> {
+        None
+    }
 }
 
 impl<T: Borrow<SearchDocument>> HeaderSource for T {
@@ -69,6 +84,15 @@ impl<T: Borrow<SearchDocument>> RecordSource for T {
         DocumentEncoding::new_with_context(self.borrow(), None)
             .map_err(io::Error::other)?
             .write_to(output)
+    }
+    fn raw_content_len(
+        &self,
+        _task: Option<&hawdb_core::RuntimeTaskContext>,
+    ) -> Result<Option<u64>> {
+        Ok(Some(self.borrow().content.len() as u64))
+    }
+    fn write_raw_content(&self, output: &mut impl io::Write) -> Option<io::Result<()>> {
+        Some(output.write_all(self.borrow().content.as_bytes()))
     }
 }
 

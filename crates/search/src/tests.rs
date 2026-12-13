@@ -51,6 +51,7 @@ use std::num::{NonZeroU64, NonZeroUsize};
 
 /// A refused QoS background admission is a typed, non-poisoning refusal
 /// (#1926), never a storage error.
+#[cfg(feature = "background-maintenance")]
 #[track_caller]
 fn assert_background_refusal(error: &HawDBError, requested: u64, available: u64, retryable: bool) {
     assert_eq!(
