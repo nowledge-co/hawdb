@@ -1321,7 +1321,11 @@ impl LockManager {
             }
             loop {
                 let mut blockers = state.locks.blockers(transaction_id, &request);
-                blockers.extend(state.waiters.blockers(transaction_id, &request));
+                let queued =
+                    state
+                        .waiters
+                        .blockers_for_holder(transaction_id, &request, &state.locks);
+                blockers.extend(queued);
                 if blockers.is_empty() {
                     state.waiters.remove(transaction_id);
                     state
@@ -1917,7 +1921,11 @@ mod lock_wait_tests {
     }
 
     #[test]
-    fn lock_wait_queue_detects_a_cycle_through_older_queue_priority() {
+    fn lock_wait_queue_lets_a_lock_holder_pass_a_queued_database_exclusive() {
+        // Maintenance `Database` X queues behind user transaction 1's row lock;
+        // transaction 1 then asks for another lock. It must not queue behind
+        // the X that waits for it (a certain deadlock, hawdb#24 / mem#85): it
+        // is granted, and the X is granted once transaction 1 releases.
         let manager = Arc::new(LockManager::default());
         acquire(
             &manager,
@@ -1932,6 +1940,58 @@ mod lock_wait_tests {
                 &other,
                 2,
                 LockRequest::database(LockMode::Exclusive),
+                Duration::from_secs(10),
+            );
+            other.release(2);
+            result
+        });
+        wait_until_queued(&manager, 2);
+        acquire(
+            &manager,
+            1,
+            LockRequest::graph_node(LockMode::Exclusive, 2),
+            Duration::from_secs(1),
+        )
+        .expect("a holder must pass the queued exclusive instead of deadlocking");
+        // A transaction that holds nothing the X waits for still queues behind it.
+        let blocked = manager
+            .acquire(
+                3,
+                &[LockRequest::graph_node(LockMode::Exclusive, 9)],
+                Instant::now(),
+                Duration::ZERO,
+            )
+            .unwrap_err();
+        assert!(matches!(blocked, LockAcquireError::Retryable(_)));
+        manager.release(3);
+        // The exclusive is not starved: it is granted once the holder is done.
+        manager.release(1);
+        waiter.join().unwrap().unwrap();
+    }
+
+    #[test]
+    fn lock_wait_queue_still_detects_a_real_two_transaction_cycle() {
+        let manager = Arc::new(LockManager::default());
+        acquire(
+            &manager,
+            1,
+            LockRequest::graph_node(LockMode::Exclusive, 1),
+            Duration::ZERO,
+        )
+        .unwrap();
+        acquire(
+            &manager,
+            2,
+            LockRequest::graph_node(LockMode::Exclusive, 2),
+            Duration::ZERO,
+        )
+        .unwrap();
+        let other = Arc::clone(&manager);
+        let waiter = std::thread::spawn(move || {
+            let result = acquire(
+                &other,
+                2,
+                LockRequest::graph_node(LockMode::Exclusive, 1),
                 Duration::from_secs(5),
             );
             other.release(2);

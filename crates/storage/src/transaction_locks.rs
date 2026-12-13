@@ -674,6 +674,36 @@ impl LockWaitQueue {
             .collect()
     }
 
+    /// Queue-order blockers of `request`, except older waiters that are
+    /// themselves waiting for a lock `transaction_id` already holds.
+    ///
+    /// FIFO priority exists so that arrivals cannot starve an older waiter.
+    /// A requester that holds what the older waiter is waiting for is not an
+    /// arrival that starves it: queueing the requester behind that waiter
+    /// would make a certain cycle (requester -> waiter -> requester), for
+    /// example a maintenance `Database` exclusive request queued behind a user
+    /// transaction's row lock, which then asks for another lock. Letting the
+    /// holder proceed cannot starve the waiter: the set of holders it waits for
+    /// only shrinks, because new conflicting requests queue behind it.
+    pub fn blockers_for_holder(
+        &self,
+        transaction_id: u64,
+        request: &LockRequest,
+        locks: &LockTable,
+    ) -> BTreeSet<u64> {
+        self.requests
+            .iter()
+            .take_while(|r| r.transaction_id != transaction_id)
+            .filter(|r| requests_conflict(&r.request, request))
+            .filter(|r| {
+                !locks
+                    .blockers(r.transaction_id, &r.request)
+                    .contains(&transaction_id)
+            })
+            .map(|r| r.transaction_id)
+            .collect()
+    }
+
     /// Derive dependencies from current ownership and queue order, rather than
     /// retaining stale edges after grant, timeout, rollback or cancellation.
     /// The BFS stores only visited waiters and parents, not a quadratic graph.
@@ -690,7 +720,7 @@ impl LockWaitQueue {
                 continue; // An active owner that is not waiting cannot close a cycle.
             };
             let mut blockers = locks.blockers(waiter, request);
-            blockers.extend(self.blockers(waiter, request));
+            blockers.extend(self.blockers_for_holder(waiter, request, locks));
             for blocker in blockers {
                 if blocker == transaction_id {
                     let mut path = vec![waiter];
@@ -1220,14 +1250,45 @@ mod tests {
     }
 
     #[test]
-    fn wait_queue_detects_queue_owner_cycles_without_stale_dependencies() {
+    fn wait_queue_lets_a_holder_pass_a_waiter_that_waits_for_it() {
         let mut locks = LockTable::default();
         locks
             .grant(1, LockRequest::graph_node(LockMode::Exclusive, 1))
             .unwrap();
         let mut queue = LockWaitQueue::default();
+        // A maintenance Database X waits behind transaction 1's row lock.
         queue
             .enqueue(2, &LockRequest::database(LockMode::Exclusive))
+            .unwrap();
+        queue.check_deadlock(2, &locks).unwrap();
+        // Transaction 1 asks for another lock: queueing it behind the X that
+        // waits for it would be a certain deadlock, so it passes.
+        let wanted = LockRequest::graph_node(LockMode::Exclusive, 2);
+        assert_eq!(queue.blockers(1, &wanted), BTreeSet::from([2]));
+        assert!(queue.blockers_for_holder(1, &wanted, &locks).is_empty());
+        queue.enqueue(1, &wanted).unwrap();
+        queue.check_deadlock(1, &locks).unwrap();
+        queue.remove(1);
+        // A transaction that holds nothing the waiter needs still queues
+        // behind it (no starvation of the waiter by new arrivals).
+        assert_eq!(
+            queue.blockers_for_holder(3, &wanted, &locks),
+            BTreeSet::from([2])
+        );
+    }
+
+    #[test]
+    fn wait_queue_detects_real_lock_cycles_and_forgets_stale_dependencies() {
+        let mut locks = LockTable::default();
+        locks
+            .grant(1, LockRequest::graph_node(LockMode::Exclusive, 1))
+            .unwrap();
+        locks
+            .grant(2, LockRequest::graph_node(LockMode::Exclusive, 2))
+            .unwrap();
+        let mut queue = LockWaitQueue::default();
+        queue
+            .enqueue(2, &LockRequest::graph_node(LockMode::Exclusive, 1))
             .unwrap();
         queue.check_deadlock(2, &locks).unwrap();
         queue
@@ -1240,9 +1301,6 @@ mod tests {
         assert!(error.to_string().contains("1 -> 2 -> 1"));
         queue.remove(2);
         queue.check_deadlock(1, &locks).unwrap();
-        assert!(queue
-            .blockers(1, &LockRequest::graph_node(LockMode::Exclusive, 2))
-            .is_empty());
     }
 
     #[test]
@@ -1290,12 +1348,22 @@ mod tests {
                 let (mode, mask) = wanted[id];
                 let mut older = BTreeSet::new();
                 for other in order.into_iter().take_while(|&other| other != id) {
-                    if conflict[mode][wanted[other].0] && mask & wanted[other].1 != 0 {
+                    // An older waiter that waits for a lock `id` holds is passed.
+                    let waits_for_me = held[id].1 != 0
+                        && conflict[wanted[other].0][held[id].0]
+                        && wanted[other].1 & held[id].1 != 0;
+                    if conflict[mode][wanted[other].0]
+                        && mask & wanted[other].1 != 0
+                        && !waits_for_me
+                    {
                         older.insert(other as u64);
                         edges[id][other] = true;
                     }
                 }
-                assert_eq!(queue.blockers(id as u64, &request(mode, mask)), older);
+                assert_eq!(
+                    queue.blockers_for_holder(id as u64, &request(mode, mask), &locks),
+                    older
+                );
                 for other in 0..3 {
                     edges[id][other] |=
                         other != id && conflict[mode][held[other].0] && mask & held[other].1 != 0;
