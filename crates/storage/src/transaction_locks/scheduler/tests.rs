@@ -463,3 +463,38 @@ fn wait_queue_direct_scan_preserves_shortest_cycle_and_fifo() {
         super::super::deadlock_error(1, &[1, 71, 70, 1]).to_string()
     );
 }
+
+#[test]
+fn wait_queue_fifo_only_path_cannot_promote_a_non_holder() {
+    for fallback in [false, true] {
+        let mut s = LockScheduler::default();
+        let shared = LockRequest::graph_node(Shared, 2);
+        let db = LockRequest::database(Exclusive);
+        assert!(s.try_acquire(1, &node(1), |_| {}).unwrap());
+        assert!(s.try_acquire(2, &shared, |_| {}).unwrap());
+        assert!(!s.try_acquire(3, &db, |_| {}).unwrap());
+        if fallback {
+            s.index = None;
+        }
+        assert!(!s.try_acquire(4, &shared, |_| {}).unwrap());
+        assert!(!s.try_acquire(1, &node(2), |_| {}).unwrap());
+        // T1's FIFO edge to T4 cannot make T4 a holder. T4 must still
+        // wait for maintenance, including after a spurious notification.
+        assert!(
+            !s.try_acquire(4, &shared, |_| {}).unwrap(),
+            "fallback={fallback}"
+        );
+        assert_eq!(
+            s.queue.blockers_for_holder(4, &shared, &s.locks),
+            BTreeSet::from([3])
+        );
+        s.release(2, |_| {});
+        assert!(s.try_acquire(1, &node(2), |_| {}).unwrap());
+        s.release(1, |_| {});
+        assert!(!s.try_acquire(4, &shared, |_| {}).unwrap());
+        assert!(s.try_acquire(3, &db, |_| {}).unwrap());
+        assert!(!s.try_acquire(4, &shared, |_| {}).unwrap());
+        s.release(3, |_| {});
+        assert!(s.try_acquire(4, &shared, |_| {}).unwrap());
+    }
+}

@@ -38,3 +38,10 @@ times separately. The native regression uses the thread-local test allocator
 to bound total allocation traffic at the index limit and during a 512-waiter
 recheck. The cycle tests pin ownership and FIFO paths above the indirect
 limit. Wall-clock measurements are manual diagnostics only.
+
+The four-transaction non-holder regression runs with the index and forced
+scan fallback. A FIFO-only final hop cannot promote a shared reader above
+an older database-exclusive waiter. After the competing reader releases,
+the holder proceeds first, maintenance second and the new reader last.
+The independent matrix oracle restricts incoming edges to the requester
+to granted conflicts before computing each forward closure.

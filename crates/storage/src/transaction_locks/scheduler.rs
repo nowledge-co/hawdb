@@ -67,15 +67,15 @@ impl WaitIndex {
         }
     }
 
-    // Traverse plain dependencies, including FIFO edges that might be
-    // bypassed. Never use effective dependencies to justify another bypass.
-    fn reaching(&self, id: u64) -> BTreeSet<u64> {
+    // Notifications need every predecessor. Bypass starts only from
+    // waiters blocked by a grant, then follows all earlier dependencies.
+    fn predecessors(&self, id: u64, first_hop: impl Fn(u64) -> bool) -> BTreeSet<u64> {
         let mut seen = BTreeSet::new();
         let mut pending = vec![id];
         while let Some(owner) = pending.pop() {
             if let Some(waiters) = self.incoming.get(&owner) {
                 for &waiter in waiters {
-                    if waiter != id && seen.insert(waiter) {
+                    if waiter != id && (owner != id || first_hop(waiter)) && seen.insert(waiter) {
                         pending.push(waiter);
                     }
                 }
@@ -88,7 +88,7 @@ impl WaitIndex {
         let mut result = deps.hard.clone();
         if !deps.fifo.is_empty() {
             if self.outgoing.len() <= MAX_INDIRECT_WAITERS {
-                let pass = self.reaching(id);
+                let pass = self.predecessors(id, |w| self.outgoing[&w].hard.contains(&id));
                 result.extend(deps.fifo.difference(&pass).copied());
             } else {
                 result.extend(
@@ -104,7 +104,7 @@ impl WaitIndex {
 
     fn check(&self, id: u64) -> Result<()> {
         // A BFS can query many FIFO exceptions in one immutable snapshot.
-        // Compute their closure once, lazily, only for small mixed queues.
+        // Build reverse masks once, lazily, only for small mixed queues.
         let mut reach = None;
         check_cycle(
             id,
@@ -114,13 +114,14 @@ impl WaitIndex {
                 if deps.fifo.is_empty() || self.outgoing.len() > MAX_INDIRECT_WAITERS {
                     return self.blockers(w, deps);
                 }
-                let paths = reach.get_or_insert_with(|| Reachability::new(self));
+                let paths = reach.get_or_insert_with(|| ReverseEdges::new(self));
+                let pass = paths.reaching(w);
                 let mut result = deps.hard.clone();
                 result.extend(
                     deps.fifo
                         .iter()
                         .copied()
-                        .filter(|&older| !paths.contains(older, w)),
+                        .filter(|&older| !paths.contains(pass, older)),
                 );
                 result
             },
@@ -128,40 +129,49 @@ impl WaitIndex {
     }
 }
 
-// Row i is a bit set of queued transactions reachable from i. A nonwaiting
-// owner cannot extend a path, so it has no row. No allocation survives a check.
-struct Reachability {
+// Each row lists the queued predecessors of one owner. Only hard
+// predecessors seed a bypass. Earlier hops may also use FIFO dependencies.
+struct ReverseEdges {
     ids: Vec<u64>,
-    rows: [u64; MAX_INDIRECT_WAITERS],
+    hard: [u64; MAX_INDIRECT_WAITERS],
+    all: [u64; MAX_INDIRECT_WAITERS],
 }
 
-impl Reachability {
+impl ReverseEdges {
     fn new(index: &WaitIndex) -> Self {
         let ids: Vec<_> = index.outgoing.keys().copied().collect();
-        let mut rows = [0_u64; MAX_INDIRECT_WAITERS];
-        for (row, deps) in rows.iter_mut().zip(index.outgoing.values()) {
-            for owner in deps.hard.iter().chain(&deps.fifo) {
-                if let Ok(bit) = ids.binary_search(owner) {
-                    *row |= 1 << bit;
+        let mut hard = [0_u64; MAX_INDIRECT_WAITERS];
+        let mut all = [0_u64; MAX_INDIRECT_WAITERS];
+        for (i, deps) in index.outgoing.values().enumerate() {
+            for owner in &deps.hard {
+                if let Ok(j) = ids.binary_search(owner) {
+                    hard[j] |= 1 << i;
+                    all[j] |= 1 << i;
                 }
             }
-        }
-        // Warshall's algorithm with a whole row propagated per word.
-        for k in 0..ids.len() {
-            let via = rows[k];
-            for row in &mut rows[..ids.len()] {
-                if *row & (1 << k) != 0 {
-                    *row |= via;
-                }
+            for owner in &deps.fifo {
+                let j = ids.binary_search(owner).expect("queued predecessor");
+                all[j] |= 1 << i;
             }
         }
-        Self { ids, rows }
+        Self { ids, hard, all }
     }
 
-    fn contains(&self, from: u64, to: u64) -> bool {
-        let row = self.ids.binary_search(&from).expect("queued predecessor");
-        let bit = self.ids.binary_search(&to).expect("queued requester");
-        self.rows[row] & (1 << bit) != 0
+    fn reaching(&self, id: u64) -> u64 {
+        let target = self.ids.binary_search(&id).expect("queued requester");
+        let mut pending = self.hard[target];
+        let mut seen = 1_u64 << target;
+        while pending != 0 {
+            let i = pending.trailing_zeros() as usize;
+            seen |= 1 << i;
+            pending = (pending | self.all[i]) & !seen;
+        }
+        seen & !(1 << target)
+    }
+
+    fn contains(&self, mask: u64, id: u64) -> bool {
+        let bit = self.ids.binary_search(&id).expect("queued predecessor");
+        mask & (1 << bit) != 0
     }
 }
 
@@ -255,7 +265,7 @@ impl LockScheduler {
             return;
         };
         if g.outgoing.len() <= MAX_INDIRECT_WAITERS {
-            for w in g.reaching(id) {
+            for w in g.predecessors(id, |_| true) {
                 if !g.outgoing[&w].fifo.is_empty() {
                     wake(w);
                 }

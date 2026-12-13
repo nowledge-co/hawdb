@@ -752,6 +752,7 @@ impl LockWaitQueue {
         assert!(self.requests.len() <= MAX_INDIRECT_WAITERS);
         let ids: Vec<_> = self.requests.iter().map(|r| r.transaction_id).collect();
         let mut out = vec![0_u64; ids.len()];
+        let mut hard = vec![0_u64; ids.len()];
         let mut external = 0;
         for (index, waiter) in self.requests.iter().enumerate() {
             for (older_index, older) in self.requests.iter().take(index).enumerate() {
@@ -769,13 +770,19 @@ impl LockWaitQueue {
                 if owner != Some(i) && requests_conflict(&held.request, &waiter.request) {
                     if let Some(j) = owner {
                         out[i] |= 1 << j;
+                        hard[j] |= 1 << i;
                     } else {
                         external |= 1 << i;
                     }
                 }
             }
         }
-        PlainEdges { ids, out, external }
+        PlainEdges {
+            ids,
+            out,
+            hard,
+            external,
+        }
     }
 
     /// Reference each grant at most once, irrespective of fan-out. Owners
@@ -879,13 +886,17 @@ struct PlainEdges {
     ids: Vec<u64>,
     /// Bit j of row i represents a dependency on queued transaction j.
     out: Vec<u64>,
+    /// Waiters blocked by each queued owner, excluding FIFO-only edges.
+    hard: Vec<u64>,
     external: u64,
 }
 
 impl PlainEdges {
     fn reaching(&self, target: u64) -> BTreeSet<u64> {
         let target_index = self.ids.iter().position(|id| *id == target);
-        let mut reaching = target_index.map_or(self.external, |t| 1 << t);
+        // The last hop must be an ownership conflict. Do not pass through
+        // the target itself to justify a bypass with its own FIFO edge.
+        let mut reaching = target_index.map_or(self.external, |t| self.hard[t]);
         loop {
             let mut next = reaching;
             for (index, edges) in self.out.iter().enumerate() {
@@ -1583,6 +1594,7 @@ mod tests {
             // Plain wait-for edges: granted conflicting owners and older
             // conflicting queue entries, without the holder exception.
             let mut plain = [[false; 3]; 3];
+            let mut hard = [[false; 3]; 3];
             for id in 0..3 {
                 let (mode, mask) = wanted[id];
                 for other in order.into_iter().take_while(|&other| other != id) {
@@ -1591,8 +1603,9 @@ mod tests {
                     }
                 }
                 for other in 0..3 {
-                    plain[id][other] |=
+                    hard[id][other] =
                         other != id && conflict[mode][held[other].0] && mask & held[other].1 != 0;
+                    plain[id][other] |= hard[id][other];
                 }
             }
             let closure = |edges: [[bool; 3]; 3]| {
@@ -1606,11 +1619,15 @@ mod tests {
                 }
                 reach
             };
-            let plain_reach = closure(plain);
-            // The pass-through rule: an older conflicting waiter that
-            // (transitively) waits for the requester is passed.
+            // Only a hard edge may enter the target. Compute a separate
+            // forward closure for each possible requester.
             let mut edges = plain;
             for id in 0..3 {
+                let mut paths = plain;
+                for from in 0..3 {
+                    paths[from][id] = hard[from][id];
+                }
+                let plain_reach = closure(paths);
                 let (mode, mask) = wanted[id];
                 let mut older = BTreeSet::new();
                 for other in order.into_iter().take_while(|&other| other != id) {

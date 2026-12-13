@@ -44,7 +44,10 @@ through other transactions, via granted locks or via older queue entries, it
 waits for `t` indirectly. Queueing `t` behind such a `q` closes a cycle
 (`t -> q -> t`, or `t -> v -> w -> t` for a third waiter `v` that queued behind
 a maintenance exclusive `w` that waits for `t`). So `Older(t,r)` excludes every
-`q` that reaches `t` in the plain wait-for graph. The indexed grant gate and
+`q` that reaches `t` along a path whose final edge is a conflicting granted
+lock held by `t`. Earlier hops may include plain FIFO dependencies. The
+path may not visit `t` before the final hop. A FIFO edge into a non-holder
+cannot justify granting it priority, even when that edge closes a plain cycle. The indexed grant gate and
 cycle detector implement the same rule as
 `LockWaitQueue::blockers_for_holder`. The reachability is computed
 over at most `MAX_INDIRECT_WAITERS` (64) queued entries; with a longer queue
@@ -64,9 +67,9 @@ its mutants are unaffected.
 No-bypass follows by induction on grants. An initial queue is empty. Enqueue
 appends a younger request, repeated waiting does not reorder it, and removals
 preserve relative order. Before every grant, `Older(t,r)` must be empty.
-Consequently no later conflicting grant can increase the set of owners
-blocking an already queued request. Compatible grants do not block that
-request and do not invalidate this property.
+Consequently a non-holder cannot jump an older conflicting request.
+An existing holder may pass only under the exception above. A compatible
+grant cannot directly block the queued request.
 
 Conditional progress is narrower than unconditional transaction starvation
 freedom. Assume a pending request keeps its target/mode, is not cancelled or
@@ -93,8 +96,11 @@ owners and older conflicting requests, **before** applying the holder exception.
 Its reverse map contains a pair while either set contains the dependency.
 A nonwaiting owner has no outgoing edges. No transitive result survives a
 mutation. For up to 64 waiters, the grant gate traverses reverse edges and
-the BFS computes a single word-per-row transitive closure lazily when it
-first needs a FIFO decision. Hard-only chains skip that work.
+the BFS builds hard and combined reverse masks lazily when it first needs
+a FIFO decision. Only hard predecessors seed the bypass traversal. The
+notification traversal still starts with both kinds of edge so a change in
+queue priority cannot strand a sleeping waiter. Hard-only chains skip
+mask construction.
 
 - Enqueue derives the new row from the table and FIFO. A repeated request
   retains its row and position. A newly queued request can complete an
@@ -139,7 +145,7 @@ equals the queue entry limit (65,536 by default). If a blocked row would
 overflow it, successful enqueue switches to scans and conservative notifications
 until the queue drains. A rejected enqueue leaves the index intact.
 
-In scan mode a queue of at most 64 entries can use one word per waiter
+In scan mode a queue of at most 64 entries can use two words per waiter
 plus one mask for an external requester. Larger queues test direct conflicts
 only. The grant gate references only the requester's locks. Cycle detection
 groups granted lock references by queued owner and retains a sorted list
