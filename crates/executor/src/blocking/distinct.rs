@@ -14,6 +14,7 @@
 
 use super::*;
 
+#[cfg(test)]
 #[derive(Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 struct DistinctKey {
     schema_id: usize,
@@ -89,7 +90,157 @@ enum DistinctBucket {
 struct DistinctEntry {
     ordinal: u64,
     schema_id: usize,
-    binding: Binding,
+    values: Vec<Value>,
+    nodes: crate::binding::GraphSlots<hawdb_storage_contracts::NodeRecord>,
+    relationships: crate::binding::GraphSlots<hawdb_storage_contracts::RelRecord>,
+    retained_bytes: usize,
+}
+
+impl DistinctEntry {
+    fn from_binding(ordinal: u64, schema_id: usize, binding: Binding) -> Self {
+        let retained_bytes = compact_distinct_entry_bytes(&binding);
+        let values: Vec<Value> = binding.values.into_values().collect();
+        Self {
+            ordinal,
+            schema_id,
+            values,
+            nodes: binding.nodes,
+            relationships: binding.relationships,
+            retained_bytes,
+        }
+    }
+
+    fn into_binding(self, schemas: &DistinctSchemaInterner) -> Binding {
+        let values = schemas.schemas[self.schema_id]
+            .iter()
+            .cloned()
+            .zip(self.values)
+            .collect();
+        Binding {
+            values,
+            nodes: self.nodes,
+            relationships: self.relationships,
+        }
+    }
+}
+
+fn compact_distinct_entry_bytes(binding: &Binding) -> usize {
+    let values_bytes = std::mem::size_of::<DistinctEntry>().saturating_add(
+        binding.values.values().fold(0usize, |total, v| {
+            total.saturating_add(value_memory_bytes(v))
+        }),
+    );
+    let graph_bytes = crate::binding::binding_memory_bytes_with_parts(
+        std::iter::empty(),
+        binding
+            .nodes
+            .iter()
+            .map(|(name, node)| (name.as_str(), node)),
+        binding
+            .relationships
+            .iter()
+            .map(|(name, rel)| (name.as_str(), rel)),
+    )
+    .saturating_sub(std::mem::size_of::<Binding>());
+    values_bytes.saturating_add(graph_bytes)
+}
+
+fn ordered_distinct_values_bytes(values: &BTreeMap<String, Value>) -> usize {
+    crate::binding::binding_memory_bytes_with_parts(
+        values.iter().map(|(name, value)| (name.as_str(), value)),
+        std::iter::empty(),
+        std::iter::empty(),
+    )
+}
+
+/// O(1)-memory streaming distinct when upstream rows are guaranteed ordered on
+/// all output value columns (#2341).
+pub fn stream_ordered_distinct_batches<P>(
+    input: &P,
+    source: &mut dyn BindingBatchSource<P>,
+    context: BlockingExecutionContext<'_>,
+    execution_limit: ExecutionLimit,
+    emit: &mut dyn FnMut(BindingBatch) -> Result<BatchControl>,
+) -> Result<BatchControl> {
+    runtime_checkpoint(context.task_context)?;
+    if execution_limit.output_rows == Some(0) {
+        return Ok(BatchControl::Continue);
+    }
+    let blocking_account = context.operator_account("DistinctExec");
+    let mut tracker = OperatorMemoryTracker::with_blocking_account(
+        context.memory.blocking_operator_bytes,
+        blocking_account.clone(),
+    );
+    let mut output = AccountedBindingBatch::with_account(
+        "DistinctExec",
+        context.memory.batch_rows.get(),
+        context.memory.batch_payload_bytes,
+        blocking_account.sibling(
+            QueryMemoryClass::PipelineBatch,
+            "DistinctExec output batch",
+            context.memory.batch_payload_bytes,
+        ),
+    );
+    let mut last_values: Option<BTreeMap<String, Value>> = None;
+    let mut last_bytes = 0usize;
+    let mut input_rows = 0usize;
+    let mut emitted_rows = 0usize;
+    let limit = execution_limit.output_rows.unwrap_or(usize::MAX);
+    let control = source.execute(input, ExecutionLimit::unlimited(), &mut |batch| {
+        for binding in batch {
+            runtime_checkpoint(context.task_context)?;
+            input_rows = input_rows.saturating_add(1);
+            if last_values
+                .as_ref()
+                .is_some_and(|prev| prev == &binding.values)
+            {
+                continue;
+            }
+            let next_bytes = ordered_distinct_values_bytes(&binding.values);
+            ensure_operator_item_fits("DistinctExec", next_bytes, &tracker)?;
+            // Drop and release the previous comparison state before charging
+            // and cloning the next row so old and new copies never overlap in
+            // memory and budget refusal never clones `binding.values`.
+            last_values = None;
+            if last_bytes > 0 {
+                tracker.release(last_bytes);
+                last_bytes = 0;
+            }
+            tracker.try_charge(next_bytes)?;
+            last_values = Some(binding.values.clone());
+            last_bytes = next_bytes;
+            emitted_rows = emitted_rows.saturating_add(1);
+            if output.push(binding, emit)? == BatchControl::Stop {
+                return Ok(BatchControl::Stop);
+            }
+            if output.is_full() && output.emit(emit)? == BatchControl::Stop {
+                return Ok(BatchControl::Stop);
+            }
+            if emitted_rows >= limit {
+                return Ok(BatchControl::Stop);
+            }
+        }
+        Ok(BatchControl::Continue)
+    })?;
+    drop(last_values);
+    tracker.reset();
+    context
+        .observer
+        .record_blocking_memory_report(in_memory_report(
+            "DistinctExec",
+            &tracker,
+            tracker.peak_bytes,
+            input_rows,
+            context.memory,
+        ));
+    if output.emit(emit)? == BatchControl::Stop {
+        return Ok(BatchControl::Stop);
+    }
+    Ok(if control == BatchControl::Stop && emitted_rows < limit {
+        BatchControl::Stop
+    } else {
+        BatchControl::Continue
+    })
 }
 
 struct DistinctOperator<'a> {
@@ -169,8 +320,7 @@ impl<'a> DistinctOperator<'a> {
         };
         let matches = |index: usize| {
             let entry = &self.entries[index];
-            entry.schema_id == schema_id
-                && entry.binding.values.values().eq(binding.values.values())
+            entry.schema_id == schema_id && entry.values.iter().eq(binding.values.values())
         };
         match bucket {
             DistinctBucket::Single(index) => matches(*index),
@@ -218,9 +368,8 @@ impl<'a> DistinctOperator<'a> {
         } else {
             0
         };
-        let entry_bytes = binding_memory_bytes(&binding)
-            .saturating_add(distinct_binding_key_memory_bytes(&binding))
-            .saturating_add(hash_entry_overhead::<DistinctKey, (u64, Binding)>());
+        let entry_bytes = compact_distinct_entry_bytes(&binding)
+            .saturating_add(hash_entry_overhead::<u64, DistinctBucket>());
         let admitted_bytes = schema_bytes.saturating_add(entry_bytes);
         ensure_operator_item_fits("DistinctExec", admitted_bytes, &self.tracker)?;
         if self.tracker.should_spill(admitted_bytes, self.task_context) && !self.entries.is_empty()
@@ -235,11 +384,11 @@ impl<'a> DistinctOperator<'a> {
         }
         self.tracker.try_charge(entry_bytes)?;
         let index = self.entries.len();
-        self.entries.push(DistinctEntry {
-            ordinal: self.input_rows,
+        self.entries.push(DistinctEntry::from_binding(
+            self.input_rows,
             schema_id,
             binding,
-        });
+        ));
         self.insert_bucket(hash, index);
         self.input_rows = self.input_rows.saturating_add(1);
         Ok(())
@@ -249,6 +398,7 @@ impl<'a> DistinctOperator<'a> {
         self.buckets.clear();
         self.runs.push(spill_distinct_run(
             &mut self.entries,
+            &self.schemas,
             &mut self.spill_budget,
             self.task_context,
         )?);
@@ -281,26 +431,12 @@ impl<'a> DistinctOperator<'a> {
         if self.runs.is_empty() {
             self.record_memory_report(0, self.tracker.peak_bytes);
             self.buckets.clear();
-            let mut selected = std::mem::take(&mut self.entries)
-                .into_iter()
-                .map(|entry| (entry.ordinal, entry.binding))
-                .collect::<Vec<_>>();
-            selected.truncate(execution_limit.output_rows.unwrap_or(usize::MAX));
-            let schemas = std::mem::take(&mut self.schemas);
-            drop(schemas);
-            // Keys and discarded payloads are gone, but the complete selection
-            // buffer remains live until its iterator is destroyed.
-            let retained_bytes = selected.iter().fold(
-                std::mem::size_of_val(&selected).saturating_add(
-                    selected
-                        .capacity()
-                        .saturating_mul(std::mem::size_of::<(u64, Binding)>()),
-                ),
-                |bytes, (_, binding)| {
-                    bytes.saturating_add(
-                        binding_memory_bytes(binding) - std::mem::size_of::<Binding>(),
-                    )
-                },
+            let mut entries = std::mem::take(&mut self.entries);
+            entries.truncate(execution_limit.output_rows.unwrap_or(usize::MAX));
+            let retained_bytes = self.schemas.memory_bytes.saturating_add(
+                entries.iter().fold(0usize, |bytes, entry| {
+                    bytes.saturating_add(entry.retained_bytes)
+                }),
             );
             if retained_bytes > self.tracker.used_bytes {
                 self.tracker
@@ -310,11 +446,12 @@ impl<'a> DistinctOperator<'a> {
                     .release(self.tracker.used_bytes - retained_bytes);
             }
             let mut output = self.output_batch();
-            let mut rows = selected.into_iter();
-            while let Some((_, binding)) = rows.next() {
+            let schemas = std::mem::take(&mut self.schemas);
+            let mut rows = entries.into_iter();
+            while let Some(entry) = rows.next() {
                 runtime_checkpoint(self.task_context)?;
-                let source_bytes =
-                    binding_memory_bytes(&binding).saturating_sub(std::mem::size_of::<Binding>());
+                let source_bytes = entry.retained_bytes;
+                let binding = entry.into_binding(&schemas);
                 if output.transfer_from(&mut self.tracker, source_bytes, binding, emit)?
                     == BatchControl::Stop
                 {
@@ -330,6 +467,7 @@ impl<'a> DistinctOperator<'a> {
                 }
             }
             drop(rows);
+            drop(schemas);
             self.tracker.reset();
             runtime_checkpoint(self.task_context)?;
             return output.emit(emit);
@@ -410,6 +548,7 @@ fn distinct_binding_key(binding: &Binding, schema_id: usize) -> DistinctKey {
 
 fn spill_distinct_run(
     entries: &mut Vec<DistinctEntry>,
+    schemas: &DistinctSchemaInterner,
     spill_budget: &mut SpillBudgetTracker,
     task_context: Option<&RuntimeTaskContext>,
 ) -> Result<spill::SpillRun> {
@@ -417,16 +556,15 @@ fn spill_distinct_run(
     let (run, mut writer) = spill_budget.create_run("distinct")?;
     let mut sorted = std::mem::take(entries);
     sorted.sort_unstable_by(|left, right| {
-        left.schema_id.cmp(&right.schema_id).then_with(|| {
-            left.binding
-                .values
-                .values()
-                .cmp(right.binding.values.values())
-        })
+        left.schema_id
+            .cmp(&right.schema_id)
+            .then_with(|| left.values.cmp(&right.values))
     });
     for entry in sorted {
         runtime_checkpoint(task_context)?;
-        writer.write(entry.ordinal, &entry.binding, spill_budget)?;
+        let ordinal = entry.ordinal;
+        let binding = entry.into_binding(schemas);
+        writer.write(ordinal, &binding, spill_budget)?;
     }
     writer.finish()?;
     Ok(run)
@@ -701,14 +839,6 @@ fn emit_distinct_run(
     drop(run);
     runtime_checkpoint(task_context)?;
     output.emit(emit)
-}
-
-fn distinct_binding_key_memory_bytes(binding: &Binding) -> usize {
-    std::mem::size_of::<DistinctKey>().saturating_add(
-        binding.values.values().fold(0usize, |total, value| {
-            total.saturating_add(value_memory_bytes(value))
-        }),
-    )
 }
 
 #[cfg(test)]

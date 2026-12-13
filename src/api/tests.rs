@@ -90,6 +90,7 @@ mod graph_change_epoch;
 mod graph_hash_join;
 mod graph_match_reads;
 mod graph_meta;
+mod graph_query_streaming_memory;
 mod graph_rag_schema_guidance;
 mod hidden_row_id;
 mod identity_group_keys;

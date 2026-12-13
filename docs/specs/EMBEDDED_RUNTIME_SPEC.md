@@ -391,9 +391,19 @@ append coverage is defined by the
 [MVCC commit validation protocol](../MVCC_COMMIT_VALIDATION_PROTOCOL.md).
 
 A pessimistic concurrent transaction obtains locks before statement execution.
-Supported relational primary-key lookups and inserts may use shared or
-exclusive point/range spans. Statements whose complete access span cannot be
-derived conservatively use a database-wide lock. Graph mutations are first
+Ordinary relational `SELECT` queries without `FOR SHARE` / `FOR UPDATE` remain
+pinned snapshot reads and acquire no logical lock. Locking `SELECT ... FOR SHARE`
+/ `FOR UPDATE`, `INSERT` (including `ON CONFLICT DO NOTHING` and resident-absent
+`ON CONFLICT DO UPDATE`), `UPDATE`, and `DELETE` over public keyed tables may use
+shared or exclusive point/range spans on the primary key, unique constraints, or
+non-partial secondary indexes (with bounded key discovery across key/index
+namespaces), escalating to relational table locks for joins, keyless tables,
+unindexed/non-key predicates, missing `WHERE` on mutations,
+non-literal/non-parameter secondary-index updates, or discovery-budget overflow.
+Strict Append statements, DDL, constraint-key updates, deletes on
+foreign-key-referenced parent tables, unknown/non-public tables, and statements
+whose complete access span cannot be derived conservatively use a database-wide
+lock. Graph mutations are first
 staged in a COW statement workspace to derive concrete node, relationship,
 allocation, node-delete-guard, and typed adjacency identities. The workspace is
 then restored, the normalized lock set is acquired, and the statement is
@@ -656,6 +666,42 @@ watermark.
 ANN, quantized vectors, FTS, BM25, property indexes, segment summaries, and
 membership filters are rebuildable. Their corruption MUST NOT make canonical
 graph data unrecoverable.
+
+## Bounded pre-open Search metadata inspection
+
+A host MAY explicitly acquire `SearchMetadataInspectionResources` before opening
+Graph or Search. This establishes or borrows Search's descriptor domain using
+the intended SDK open options. For a Search path nested beneath Graph, Graph's configured domain MUST be
+established first. Search then uses the same nearest-domain selection as SDK
+opening, preserving any already-registered, more-specific Search domain.
+A sibling Search path MUST retain its independent containing or standalone policy. Actual host-clamped
+capacity, rather than a configured default constant, governs the domain. This
+constructor MUST NOT create a projection directory or recover a store.
+
+`inspect` consumes fresh `SearchGenerationAdmission` from the same governor and
+reads exactly one selector through a captured native directory and counted head
+handle. It admits encoded bytes and conservative owned decode capacity before
+allocation. The caller's encoded/decode limits bound every selector pass,
+including malformed input. The entry limit bounds accepted selectors after that
+bounded decode. Version probing, envelope scanning, checksum/identity hashing,
+JSON parsing and name validation remain cooperatively cancellable. The result
+contains generation, optional source epoch, counts, dimensions and the exact
+selector reference. It MUST NOT open referenced payloads or an ordinary reader.
+
+The result retains the captured directory/head and their shared resource funding
+until final drop; neither the result nor the resource owner retains execution
+admission. A host may therefore acquire fresh CPU admission on a one-slot
+runtime while keeping the observation. Cancellation, refusal and final drop
+MUST refund their owned resources. Comparing two live captured directories does
+not establish logical incarnation or publication authority.
+
+This is a metadata-only observation. It neither pins the artifact closure nor
+excludes publication/cleanup, and it grants no serving, refresh, activation or
+maintenance capability. Generation/epoch equality alone MUST NOT authorize later
+execution. A complete maintenance plan still requires operation/workload-bound
+phase accounting, old/new reader overlap, refresh, actual compaction and cleanup,
+plus current-source revalidation; this inspection is not that estimate and does
+not change existing build limits or maintenance defaults.
 
 ## Runtime Status
 

@@ -10,7 +10,7 @@ homepage.workspace = true
 
 [dependencies]
 opentelemetry = { version = "0.33", default-features = false, features = ["metrics"], optional = true }
-hawdb-qos = { path = "../qos", version = "0.47.0" }
+hawdb-qos = { path = "../qos", version = "0.48.0" }
 
 [features]
 default = []

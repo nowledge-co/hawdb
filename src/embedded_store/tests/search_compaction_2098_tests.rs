@@ -280,9 +280,10 @@ fn issue_2098_handle_compaction_reclaims_superseded_generations() {
     }
 }
 
-/// The cleanup-retry flag a host polls stays clear after a handle compaction,
-/// and the compaction itself, not a later delta, removes the superseded
-/// segment generations.
+/// The cleanup-retry flag a host polls stays clear after a handle compaction.
+/// The pre-compaction closure is kept as the previous selector's closure (the
+/// open-time fallback), so the compaction deletes nothing yet; the next
+/// content publication reclaims the merged segments' generations.
 #[test]
 #[cfg(feature = "background-maintenance")]
 fn issue_2098_handle_compaction_leaves_no_cleanup_retry() {
@@ -314,20 +315,90 @@ fn issue_2098_handle_compaction_leaves_no_cleanup_retry() {
     assert!(!outcome.retry_required, "{outcome:?}");
     assert!(!outcome.closure_unverified, "{outcome:?}");
     assert_eq!(outcome.pending_files, 0, "{outcome:?}");
-    assert!(outcome.deleted_files > 0, "{outcome:?}");
-    // The two merged segments' generations are gone; the unselected ones and
-    // the new generation remain.
+    // The previous selector (the pre-compaction closure) is the open-time
+    // fallback, so cleanup retains its generations: nothing is deleted yet.
+    assert_eq!(outcome.deleted_files, 0, "{outcome:?}");
     let before: Vec<u64> = before.into_iter().collect();
     let newest = *after.last().unwrap();
     assert!(newest > before[3]);
-    assert_eq!(
-        after,
-        BTreeSet::from([before[2], before[3], newest]),
-        "{before:?}"
+    let mut retained = before.clone();
+    retained.push(newest);
+    assert_eq!(after.iter().copied().collect::<Vec<_>>(), retained);
+    // The next content publication moves the previous selector to the
+    // compaction's closure, and its cleanup reclaims the merged segments'
+    // generations.
+    handle
+        .apply_search_projection_delta_and_checkpoint(delta(BOOTSTRAP_DOCUMENTS + 4))
+        .unwrap();
+    let later = file_generations(&search_path);
+    assert!(
+        !later.contains(&before[0]) && !later.contains(&before[1]),
+        "{before:?} -> {later:?}"
     );
+    assert!(later.contains(&before[2]) && later.contains(&before[3]) && later.contains(&newest));
     check_search(&handle, "after compaction");
     let snapshot = handle.runtime_governor_snapshot().unwrap();
     assert_eq!(snapshot.admissions, snapshot.completions);
+    drop(handle);
+    std::fs::remove_dir_all(&root).unwrap();
+}
+
+/// Health and release of the retained previous generation through the handle:
+/// after a compaction the pre-compaction closure is retained and reported; a
+/// full verification of the current generation releases it.
+#[test]
+#[cfg(feature = "background-maintenance")]
+fn issue_2369_handle_verification_releases_the_retained_previous_generation() {
+    let (root, handle, _) = four_segment_store("issue_2369_handle_reclaim");
+    let search_path = root.join("search");
+    let before = file_generations(&search_path);
+    handle
+        .compact_search_projection_segments_with_context(
+            pairwise(),
+            Default::default(),
+            Default::default(),
+        )
+        .unwrap();
+    let retention = handle
+        .search_projection_previous_retention()
+        .unwrap()
+        .expect("maintained store");
+    assert!(retention.awaiting_verification, "{retention:?}");
+    assert!(retention.retained_bytes > 0, "{retention:?}");
+    assert_eq!(file_generations(&search_path).len(), before.len() + 1);
+
+    let outcome = handle
+        .verify_search_projection_and_reclaim_previous()
+        .unwrap();
+    assert!(
+        matches!(
+            outcome,
+            crate::search::projection_recovery::PreviousReclaim::Reclaimed {
+                deleted_files,
+                reclaimed_bytes
+            } if deleted_files > 0 && reclaimed_bytes == retention.retained_bytes
+        ),
+        "{outcome:?}"
+    );
+    let after = handle
+        .search_projection_previous_retention()
+        .unwrap()
+        .unwrap();
+    assert!(!after.awaiting_verification && after.retained_bytes == 0);
+    // A merged segment's generation is gone; a generation shared with the
+    // current closure stays.
+    let generations = file_generations(&search_path);
+    let merged_only = *before.iter().nth(1).unwrap();
+    assert!(
+        !generations.contains(&merged_only),
+        "{before:?} -> {generations:?}"
+    );
+    assert_eq!(
+        generations.len(),
+        before.len(),
+        "{before:?} -> {generations:?}"
+    );
+    check_search(&handle, "after reclaim");
     drop(handle);
     std::fs::remove_dir_all(&root).unwrap();
 }

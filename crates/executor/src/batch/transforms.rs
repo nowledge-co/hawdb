@@ -98,6 +98,7 @@ pub(super) fn stream_filter_batches(
     if let PhysicalPlan::SeqNodeScan { variable, label } = input {
         let filter = property_filter_from_predicate(predicate).ok();
         return stream_node_scan_batches(
+            Some(input),
             variable,
             label,
             Some((predicate, filter.as_ref())),
@@ -171,6 +172,15 @@ pub(super) fn stream_filter_batches(
     // Push FilterExec predicates directly into index/projection leaf scans so
     // rejected rows release source grants immediately while preserving full
     // `batch_rows` batching (#2208).
+    if let Some(result) = try_stream_projected_index_plan(
+        input,
+        context,
+        execution_limit,
+        Some(&mut eval_filter),
+        emit,
+    ) {
+        return result;
+    }
     match input {
         PhysicalPlan::NodeProjectionScanExec {
             variable,
@@ -327,22 +337,28 @@ pub(super) fn stream_filter_batches(
 }
 
 pub(super) fn stream_projection_batches(
+    plan: &PhysicalPlan,
     items: &[Projection],
     input: &PhysicalPlan,
     context: BatchReadContext<'_>,
     execution_limit: ExecutionLimit,
     emit: &mut dyn FnMut(BindingBatch) -> Result<BatchControl>,
 ) -> Result<BatchControl> {
-    if context.observer.seed_graph_scoring_input().is_none()
+    let early_items = crate::plan_analysis::active_project_early_items(plan);
+    let effective_items = early_items.as_deref().unwrap_or(items);
+    if early_items.is_none()
+        && context.observer.seed_graph_scoring_input().is_none()
         && let Some(result) =
             try_stream_columnar_projection_batches(items, input, context, execution_limit, emit)
     {
         return result;
     }
+    let live_slots = crate::plan_analysis::active_project_live_slots(plan);
     let mut source = PreparedTransformSource { context };
-    executor_transform::stream_projection_batches(
-        items,
+    executor_transform::stream_projection_batches_with_liveness(
+        effective_items,
         input,
+        live_slots.as_ref(),
         &mut source,
         context.kernel_context(),
         execution_limit,
@@ -351,6 +367,7 @@ pub(super) fn stream_projection_batches(
 }
 
 pub(super) fn stream_limit_batches(
+    plan: &PhysicalPlan,
     offset: usize,
     limit: Option<usize>,
     input: &PhysicalPlan,
@@ -359,6 +376,31 @@ pub(super) fn stream_limit_batches(
     emit: &mut dyn FnMut(BindingBatch) -> Result<BatchControl>,
 ) -> Result<BatchControl> {
     let mut source = PreparedTransformSource { context };
+    if let Some(hydration) = crate::plan_analysis::active_deferred_hydration(plan) {
+        let hydration_account = context
+            .kernel_context()
+            .source_account("LimitExec deferred hydration");
+        let mut hydrating_emit = |mut batch: BindingBatch| {
+            crate::plan_analysis::hydrate_deferred_batch(
+                &mut batch,
+                &hydration,
+                context.catalog,
+                context.store,
+                &hydration_account,
+                context.task_context,
+            )?;
+            emit(batch)
+        };
+        return executor_transform::stream_limit_batches(
+            offset,
+            limit,
+            input,
+            &mut source,
+            context.kernel_context(),
+            execution_limit,
+            &mut hydrating_emit,
+        );
+    }
     executor_transform::stream_limit_batches(
         offset,
         limit,

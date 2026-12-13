@@ -118,6 +118,9 @@ pub(super) fn exact_union_index_seek_candidate(
             branches.last_mut()?
         };
         for value in values {
+            if matches!(value, Value::Null) {
+                continue;
+            }
             if !branch.values.contains(value) {
                 branch.values.push(value.clone());
                 lookup_value_count = lookup_value_count.saturating_add(1);
@@ -225,7 +228,7 @@ fn composite_range_index_seek_candidate(
                 variable,
                 property,
                 value,
-            } if variable == scan_variable => {
+            } if variable == scan_variable && !matches!(value, Value::Null) => {
                 equality_values.insert(property.clone(), value.clone());
             }
             Predicate::PropertyCompare {
@@ -233,7 +236,7 @@ fn composite_range_index_seek_candidate(
                 property,
                 op,
                 value,
-            } if variable == scan_variable => {
+            } if variable == scan_variable && !matches!(value, Value::Null) => {
                 let (candidate_lower, candidate_upper) =
                     range_bounds_for_comparison(*op, value.clone());
                 let (lower, upper) = ranges.entry(property.clone()).or_default();
@@ -416,7 +419,10 @@ fn equality_index_seek_candidate(
         else {
             continue;
         };
-        if variable != scan_variable || !catalog.has_property_index(label, property) {
+        if variable != scan_variable
+            || matches!(value, Value::Null)
+            || !catalog.has_property_index(label, property)
+        {
             continue;
         }
         let distinct_count = catalog.distinct_count(label, property).max(1);
@@ -450,13 +456,22 @@ fn equality_index_seek_candidate(
         if variable != scan_variable || !catalog.has_property_index(label, property) {
             continue;
         }
+        let seek_values: Vec<Value> = values
+            .iter()
+            .filter(|value| !matches!(value, Value::Null))
+            .cloned()
+            .collect();
+        if seek_values.is_empty() {
+            continue;
+        }
         let distinct_count = catalog.distinct_count(label, property).max(1);
-        let estimated_rows = catalog.estimate_property_index_values_rows(label, property, values);
-        let seek_cost = estimate_node_index_seek_cost(estimated_rows, values.len() as u64);
+        let estimated_rows =
+            catalog.estimate_property_index_values_rows(label, property, &seek_values);
+        let seek_cost = estimate_node_index_seek_cost(estimated_rows, seek_values.len() as u64);
         if node_index_seek_is_cheaper(label_count, seek_cost) {
+            let value_count = seek_values.len();
             let decision = format!(
-                "choose IndexNodeMultiSeek for {label}.{property} in conjunction: seek_cost={seek_cost} scan_cost={scan_cost} label_count={label_count} distinct_count={distinct_count} value_count={}",
-                values.len()
+                "choose IndexNodeMultiSeek for {label}.{property} in conjunction: seek_cost={seek_cost} scan_cost={scan_cost} label_count={label_count} distinct_count={distinct_count} value_count={value_count}"
             );
             let plan = PhysicalPlan::FilterExec {
                 predicate: full_predicate.clone(),
@@ -464,7 +479,7 @@ fn equality_index_seek_candidate(
                     variable: variable.clone(),
                     label: label.to_string(),
                     property: property.clone(),
-                    values: values.clone(),
+                    values: seek_values,
                 }),
             };
             keep_best_candidate(&mut best_candidate, seek_cost, plan, decision);
@@ -490,7 +505,7 @@ fn composite_index_seek_candidate(
         else {
             continue;
         };
-        if variable == scan_variable {
+        if variable == scan_variable && !matches!(value, Value::Null) {
             equality_values.insert(property.clone(), value.clone());
         }
     }
@@ -552,7 +567,10 @@ fn range_index_seek_candidate(
         else {
             continue;
         };
-        if variable != scan_variable || !catalog.has_range_property_index(label, property) {
+        if variable != scan_variable
+            || matches!(value, Value::Null)
+            || !catalog.has_range_property_index(label, property)
+        {
             continue;
         }
         let (lower, upper) = ranges.entry(property.clone()).or_default();

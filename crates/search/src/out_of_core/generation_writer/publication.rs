@@ -119,6 +119,9 @@ impl InstalledGeneration {
         task: &RuntimeTaskContext,
     ) -> Result<PublishedGeneration> {
         let io = GenerationIo::new(memory, task);
+        // Keep the closure being replaced reachable as the previous
+        // generation before the new selector takes its place.
+        crate::out_of_core::recovery::retain_previous_selector(root, &self.head.bytes);
         io.write(
             &io.path(root, Path::new(OUT_OF_CORE_MANIFEST_FILE))?,
             &self.head.bytes,

@@ -83,7 +83,8 @@ impl SearchOutOfCoreReader {
                 selected,
                 external,
                 visit,
-            )?,
+            )
+            .map_err(|error| artifact.locate(SegmentFile::Vector, error))?,
             None => vector_segment::visit_selected_by_id_with_external(
                 &mut PlainVectorSource {
                     file: &artifact.vector_payload,
@@ -93,7 +94,8 @@ impl SearchOutOfCoreReader {
                 selected,
                 external,
                 visit,
-            )?,
+            )
+            .map_err(|error| artifact.locate(SegmentFile::Vector, error))?,
         };
         record_vector_reads(metrics, stats);
         Ok(())
@@ -182,7 +184,8 @@ impl SearchOutOfCoreReader {
                 expected,
                 ordinals,
                 visit,
-            )?,
+            )
+            .map_err(|error| artifact.locate(SegmentFile::Vector, error))?,
             None => vector_segment::visit_selected_ids(
                 &mut PlainVectorSource {
                     file: &artifact.vector_payload,
@@ -191,7 +194,8 @@ impl SearchOutOfCoreReader {
                 expected,
                 ordinals,
                 visit,
-            )?,
+            )
+            .map_err(|error| artifact.locate(SegmentFile::Vector, error))?,
         };
         record_vector_reads(metrics, stats);
         Ok(())

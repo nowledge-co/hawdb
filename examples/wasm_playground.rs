@@ -170,6 +170,7 @@ impl QueryBridge {
                     HawDBError::SearchProjectionOwnershipMarkerCorrupt { .. } => {
                         "search_projection_ownership_marker_corrupt"
                     }
+                    HawDBError::SearchProjectionIntegrity { .. } => "search_projection_integrity",
                     HawDBError::SearchProjectionOwnershipMismatch { .. } => {
                         "search_projection_ownership_mismatch"
                     }

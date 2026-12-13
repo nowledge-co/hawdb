@@ -72,6 +72,10 @@ impl<'a, S: ExecutionStore> ExecutionResources<'a, S> {
         }
     }
 
+    pub(super) fn catalog(&self) -> &Catalog {
+        self.access.read().0
+    }
+
     pub(super) fn store(&self) -> &S {
         self.access.read().1
     }

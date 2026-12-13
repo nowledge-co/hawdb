@@ -640,7 +640,130 @@ impl BufferedGroupRow {
     }
 }
 
-type BufferedGroups = HashGroups<Vec<GroupKeyValue>, Vec<BufferedGroupRow>>;
+#[derive(Clone, Copy)]
+struct DistinctInsertPlan {
+    /// Bytes reserved before cloning/inserting: value payload plus the full new
+    /// `HashSet` table allocation when `len == capacity` (overlapping with the
+    /// already-charged old table while hashbrown reallocates).
+    reserve_bytes: usize,
+    /// Steady-state table charge retained after `insert` drops any old table.
+    next_table_bytes: usize,
+    /// Previously charged table bytes released once `insert` finishes growing.
+    release_after_bytes: usize,
+}
+
+#[derive(Default)]
+struct DistinctValueSet {
+    identities: HashSet<(u8, u64)>,
+    identities_charged_table_bytes: usize,
+    values: HashSet<Value>,
+    values_charged_table_bytes: usize,
+}
+
+impl DistinctValueSet {
+    fn contains(&self, input: &AggregateInput) -> bool {
+        match input {
+            AggregateInput::Identity(kind, id) => self.identities.contains(&(*kind, *id)),
+            AggregateInput::Value(v) if !matches!(v, Value::Null) => self.values.contains(v),
+            _ => false,
+        }
+    }
+
+    /// Conservative single-table heap footprint for `buckets` slots in std's
+    /// hashbrown `HashSet<T>`: `buckets * (size_of::<T>() + 1)` plus 64 bytes
+    /// covering SIMD control-group padding (up to 32 B) and alignment rounding.
+    const fn single_table_bytes<T>(buckets: usize) -> usize {
+        if buckets == 0 {
+            0
+        } else {
+            buckets
+                .saturating_mul(std::mem::size_of::<T>().saturating_add(1))
+                .saturating_add(64)
+        }
+    }
+
+    /// Next power-of-two bucket count hashbrown allocates when `len == cap`:
+    /// `cap == 0 -> 4`, `cap == 3 -> 8`, `cap == 7 -> 16`, `cap == 14 -> 32`.
+    const fn next_growth_buckets(cap: usize) -> usize {
+        if cap == 0 {
+            4
+        } else {
+            let pow2 = cap.saturating_add(1).next_power_of_two();
+            let current_buckets = if pow2 < 4 { 4 } else { pow2 };
+            current_buckets.saturating_mul(2)
+        }
+    }
+
+    fn plan_table_growth<T>(len: usize, cap: usize, old_charged: usize) -> (usize, usize, usize) {
+        if len < cap {
+            (0, old_charged, 0)
+        } else {
+            let new_buckets = Self::next_growth_buckets(cap);
+            let new_table = Self::single_table_bytes::<T>(new_buckets);
+            (new_table, new_table, old_charged)
+        }
+    }
+
+    fn plan_insertion(&self, input: &AggregateInput) -> Option<DistinctInsertPlan> {
+        match input {
+            AggregateInput::Identity(_, _) => {
+                let (reserve_table, next_table_bytes, release_after_bytes) =
+                    Self::plan_table_growth::<(u8, u64)>(
+                        self.identities.len(),
+                        self.identities.capacity(),
+                        self.identities_charged_table_bytes,
+                    );
+                Some(DistinctInsertPlan {
+                    reserve_bytes: reserve_table,
+                    next_table_bytes,
+                    release_after_bytes,
+                })
+            }
+            AggregateInput::Value(v) if !matches!(v, Value::Null) => {
+                let (reserve_table, next_table_bytes, release_after_bytes) =
+                    Self::plan_table_growth::<Value>(
+                        self.values.len(),
+                        self.values.capacity(),
+                        self.values_charged_table_bytes,
+                    );
+                let val_bytes = value_memory_bytes(v);
+                Some(DistinctInsertPlan {
+                    reserve_bytes: val_bytes.saturating_add(reserve_table),
+                    next_table_bytes,
+                    release_after_bytes,
+                })
+            }
+            _ => None,
+        }
+    }
+
+    fn insert_admitted(&mut self, input: &AggregateInput, next_table_bytes: usize) {
+        match input {
+            AggregateInput::Identity(kind, id) => {
+                self.identities.insert((*kind, *id));
+                self.identities_charged_table_bytes = next_table_bytes;
+            }
+            AggregateInput::Value(v) if !matches!(v, Value::Null) => {
+                self.values.insert(v.clone());
+                self.values_charged_table_bytes = next_table_bytes;
+            }
+            _ => {}
+        }
+    }
+}
+
+enum GroupDistinctCache {
+    Uninitialized,
+    Active(Vec<DistinctValueSet>),
+    Disabled,
+}
+
+struct BufferedGroupEntry {
+    rows: Vec<BufferedGroupRow>,
+    distinct_seen: GroupDistinctCache,
+}
+
+type BufferedGroups = HashGroups<Vec<GroupKeyValue>, BufferedGroupEntry>;
 
 fn buffered_key_bytes(key: &[GroupKeyValue]) -> usize {
     group_key_memory_bytes(key)
@@ -765,6 +888,155 @@ pub fn stream_aggregate_batches(
         execution_limit,
         emit,
     )
+}
+
+/// O(1)-group streaming aggregation when upstream rows are guaranteed ordered
+/// on all `group_keys` (and `graph_keys == GraphGroupKeys::Values`) (#2341).
+pub fn stream_ordered_grouped_aggregate_batches(
+    input: &PhysicalPlan,
+    group_keys: &[Projection],
+    items: &[Aggregation],
+    source: &mut dyn BindingBatchSource,
+    context: BlockingExecutionContext<'_>,
+    execution_limit: ExecutionLimit,
+    emit: &mut dyn FnMut(BindingBatch) -> Result<BatchControl>,
+) -> Result<BatchControl> {
+    if items.iter().any(|item| {
+        item.distinct
+            || item.function == AggregateFunction::Collect
+            || matches!(item.target, AggregateTarget::Ranked { .. })
+    }) || group_keys.is_empty()
+    {
+        return stream_grouped_aggregate_batches(
+            input,
+            group_keys,
+            items,
+            GraphGroupKeys::Values,
+            source,
+            context,
+            execution_limit,
+            emit,
+        );
+    }
+    let primary_account = context.memory_ledger.account(
+        QueryMemoryClass::BlockingState,
+        "AggregateExec",
+        context.memory.blocking_operator_bytes,
+    );
+    let graph_account = primary_account.clone();
+    let graph = context
+        .expression_graph()
+        .map(|graph| graph.with_account(&graph_account));
+    let BlockingExecutionContext {
+        catalog,
+        memory,
+        memory_ledger,
+        task_context,
+        observer,
+        graph: _,
+    } = context;
+    runtime_checkpoint(task_context)?;
+    if execution_limit.output_rows == Some(0) {
+        return Ok(BatchControl::Continue);
+    }
+    let group_output = GroupOutput {
+        group_keys,
+        items,
+        graph_keys: GraphGroupKeys::Values,
+        catalog,
+    };
+    let mut tracker = OperatorMemoryTracker::with_blocking_account(
+        memory.blocking_operator_bytes,
+        primary_account.clone(),
+    );
+    let key_memory = KeyMemory::new(
+        &primary_account,
+        memory.query_memory_bytes,
+        "ExecutionMemoryConfig.query_memory_bytes",
+        "AggregateExec expressions",
+        "AggregateExec keys",
+    );
+    let mut output = AccountedBindingBatch::with_account(
+        "AggregateExec",
+        memory.batch_rows.get(),
+        memory.batch_payload_bytes,
+        primary_account.sibling(
+            QueryMemoryClass::PipelineBatch,
+            "AggregateExec output batch",
+            memory.batch_payload_bytes,
+        ),
+    );
+    let mut current: Option<GroupAccumulator<'_>> = None;
+    let mut input_rows = 0usize;
+    let mut emitted_groups = 0usize;
+    let group_limit = execution_limit.output_rows.unwrap_or(usize::MAX);
+    let control = source.execute(input, ExecutionLimit::unlimited(), &mut |batch| {
+        runtime_checkpoint(task_context)?;
+        for binding in batch {
+            runtime_checkpoint(task_context)?;
+            let PreparedKey {
+                allocation: _allocation,
+                values: key,
+            } = key_memory.group_by_identity(
+                group_keys,
+                catalog,
+                &binding,
+                task_context,
+                graph.as_ref(),
+            )?;
+            let same_group = current.as_ref().is_some_and(|acc| acc.key == key);
+            if !same_group {
+                if let Some(finished) = current.take() {
+                    let row = finished.finish();
+                    let source_bytes = tracker.used_bytes;
+                    emitted_groups = emitted_groups.saturating_add(1);
+                    if output.transfer_from(&mut tracker, source_bytes, row, emit)?
+                        == BatchControl::Stop
+                    {
+                        return Ok(BatchControl::Stop);
+                    }
+                    tracker.reset();
+                    if output.is_full() && output.emit(emit)? == BatchControl::Stop {
+                        return Ok(BatchControl::Stop);
+                    }
+                    if emitted_groups >= group_limit {
+                        return Ok(BatchControl::Stop);
+                    }
+                }
+                let next_acc = GroupAccumulator::new(key, group_output);
+                let base_bytes = next_acc.base_memory_bytes();
+                ensure_operator_item_fits("AggregateExec", base_bytes, &tracker)?;
+                tracker.try_charge(base_bytes)?;
+                current = Some(next_acc);
+            }
+            if let Some(acc) = current.as_mut() {
+                update_group_accumulator(acc, catalog, &binding, &mut tracker, graph.as_ref())?;
+            }
+            input_rows = input_rows.saturating_add(1);
+        }
+        Ok(BatchControl::Continue)
+    })?;
+    if control != BatchControl::Stop
+        && emitted_groups < group_limit
+        && let Some(finished) = current.take()
+    {
+        let row = finished.finish();
+        let source_bytes = tracker.used_bytes;
+        let _ = output.transfer_from(&mut tracker, source_bytes, row, emit)?;
+        tracker.reset();
+    } else {
+        drop(current);
+        tracker.reset();
+    }
+    observer.record_blocking_memory_report(in_memory_report(
+        "AggregateExec",
+        &tracker,
+        tracker.peak_bytes,
+        input_rows,
+        memory,
+    ));
+    let _ = memory_ledger;
+    output.emit(emit)
 }
 
 /// Aggregates with `graph_keys` selecting how grouped graph variables leave.
@@ -904,6 +1176,30 @@ pub fn stream_grouped_aggregate_batches(
     let key_hasher = RandomState::new();
     let mut runs = Vec::<spill::SpillRun>::new();
     let mut ordinal = 0u64;
+    // When no COLLECT is present, deduplicate `COUNT/SUM/AVG(DISTINCT ...)`
+    // inputs per group in memory before buffering/spilling, reducing memory
+    // from O(N_rows) to O(N_distinct) on skewed inputs (#2341).
+    let has_collect = items
+        .iter()
+        .any(|item| item.function == AggregateFunction::Collect);
+    let dedup_distinct_mask: Vec<bool> = if has_collect {
+        Vec::new()
+    } else {
+        items
+            .iter()
+            .map(|item| {
+                item.distinct
+                    && matches!(
+                        item.function,
+                        AggregateFunction::Count | AggregateFunction::Sum | AggregateFunction::Avg
+                    )
+            })
+            .collect()
+    };
+    let can_dedup_distinct = dedup_distinct_mask.iter().any(|&flag| flag);
+    let all_dedup_distinct = can_dedup_distinct && dedup_distinct_mask.iter().all(|&flag| flag);
+    let distinct_seen_budget = memory.blocking_operator_bytes.get() / 4;
+    let mut distinct_seen_bytes = 0usize;
     source.execute(input, ExecutionLimit::unlimited(), &mut |batch| {
         runtime_checkpoint(task_context)?;
         for binding in batch {
@@ -917,22 +1213,122 @@ pub fn stream_grouped_aggregate_batches(
                 task_context,
                 graph.as_ref(),
             )?;
-            let inputs = items
+            let mut inputs = items
                 .iter()
                 .map(|item| aggregate_input(item, catalog, &binding, graph.as_ref()))
                 .collect::<Result<Vec<_>>>()?;
+            let key = HashedKey::new(key, &key_hasher);
+            if can_dedup_distinct
+                && distinct_seen_budget > 0
+                && let Some(entry) = groups.get_mut(&key)
+            {
+                // Lazily initialize per-group distinct sets on the second row
+                // of a group, admitting Vec + initial HashSet tables + seed
+                // values BEFORE allocating anything (#2341).
+                if matches!(entry.distinct_seen, GroupDistinctCache::Uninitialized) {
+                    let seed_row = entry.rows.first();
+                    let vec_bytes = items
+                        .len()
+                        .saturating_mul(std::mem::size_of::<DistinctValueSet>());
+                    let mut init_bytes = vec_bytes;
+                    if let Some(first_row) = seed_row {
+                        for (seed_input, &is_distinct) in
+                            first_row.inputs.iter().zip(&dedup_distinct_mask)
+                        {
+                            if is_distinct {
+                                match seed_input {
+                                    AggregateInput::Identity(_, _) => {
+                                        init_bytes = init_bytes.saturating_add(
+                                            DistinctValueSet::single_table_bytes::<(u8, u64)>(4),
+                                        );
+                                    }
+                                    AggregateInput::Value(v) if !matches!(v, Value::Null) => {
+                                        init_bytes = init_bytes
+                                            .saturating_add(value_memory_bytes(v))
+                                            .saturating_add(
+                                                DistinctValueSet::single_table_bytes::<Value>(4),
+                                            );
+                                    }
+                                    _ => {}
+                                }
+                            }
+                        }
+                    }
+                    if distinct_seen_bytes.saturating_add(init_bytes) <= distinct_seen_budget
+                        && !tracker.should_spill(init_bytes, task_context)
+                        && tracker.try_charge(init_bytes).is_ok()
+                    {
+                        distinct_seen_bytes = distinct_seen_bytes.saturating_add(init_bytes);
+                        let mut sets = Vec::with_capacity(items.len());
+                        for _ in 0..items.len() {
+                            sets.push(DistinctValueSet::default());
+                        }
+                        if let Some(first_row) = seed_row {
+                            for (idx, (seed_input, &is_distinct)) in first_row
+                                .inputs
+                                .iter()
+                                .zip(&dedup_distinct_mask)
+                                .enumerate()
+                            {
+                                if is_distinct
+                                    && let Some(plan) = sets[idx].plan_insertion(seed_input)
+                                {
+                                    debug_assert_eq!(plan.release_after_bytes, 0);
+                                    sets[idx].insert_admitted(seed_input, plan.next_table_bytes);
+                                }
+                            }
+                        }
+                        entry.distinct_seen = GroupDistinctCache::Active(sets);
+                    } else {
+                        entry.distinct_seen = GroupDistinctCache::Disabled;
+                    }
+                }
+                if let GroupDistinctCache::Active(sets) = &mut entry.distinct_seen {
+                    let mut any_kept = false;
+                    for (idx, (input, &is_distinct)) in
+                        inputs.iter_mut().zip(&dedup_distinct_mask).enumerate()
+                    {
+                        if !is_distinct {
+                            any_kept = true;
+                            continue;
+                        }
+                        if sets[idx].contains(input) {
+                            *input = AggregateInput::Missing;
+                        } else if let Some(plan) = sets[idx].plan_insertion(input) {
+                            if distinct_seen_bytes.saturating_add(plan.reserve_bytes)
+                                <= distinct_seen_budget
+                                && !tracker.should_spill(plan.reserve_bytes, task_context)
+                                && tracker.try_charge(plan.reserve_bytes).is_ok()
+                            {
+                                distinct_seen_bytes =
+                                    distinct_seen_bytes.saturating_add(plan.reserve_bytes);
+                                sets[idx].insert_admitted(input, plan.next_table_bytes);
+                                if plan.release_after_bytes > 0 {
+                                    tracker.release(plan.release_after_bytes);
+                                    distinct_seen_bytes = distinct_seen_bytes
+                                        .saturating_sub(plan.release_after_bytes);
+                                }
+                            }
+                            any_kept = true;
+                        }
+                    }
+                    if all_dedup_distinct && !any_kept {
+                        ordinal = ordinal.saturating_add(1);
+                        continue;
+                    }
+                }
+            }
             let row = BufferedGroupRow { ordinal, inputs };
-            let key_bytes = buffered_key_bytes(&key);
+            let key_bytes = buffered_key_bytes(&key.key);
             let bytes = std::mem::size_of::<GroupRunRow>()
                 .saturating_add(key_bytes)
                 .saturating_add(row.payload_bytes());
             ensure_operator_item_fits("AggregateExec", bytes, &tracker)?;
-            let key = HashedKey::new(key, &key_hasher);
             let new_group_payload = key_bytes
                 .saturating_add(std::mem::size_of::<BufferedGroupRow>())
                 .saturating_add(row.payload_bytes());
-            let insertion_bytes = if let Some(rows) = groups.get(&key) {
-                buffered_row_insertion_bytes(rows, row.payload_bytes())
+            let insertion_bytes = if let Some(entry) = groups.get(&key) {
+                buffered_row_insertion_bytes(&entry.rows, row.payload_bytes())
             } else {
                 groups.insertion_bytes(new_group_payload)
             };
@@ -943,13 +1339,17 @@ pub fn stream_grouped_aggregate_batches(
                     task_context,
                 )?);
                 tracker.reset();
+                distinct_seen_bytes = 0;
             }
-            if let Some(rows) = groups.get_mut(&key) {
-                push_buffered_row(rows, row, &mut tracker)?;
+            if let Some(entry) = groups.get_mut(&key) {
+                push_buffered_row(&mut entry.rows, row, &mut tracker)?;
             } else {
                 groups.insert_prepared(
                     key,
-                    vec![row],
+                    BufferedGroupEntry {
+                        rows: vec![row],
+                        distinct_seen: GroupDistinctCache::Uninitialized,
+                    },
                     new_group_payload,
                     &mut tracker,
                     Some(&mut allocation),
@@ -959,6 +1359,14 @@ pub fn stream_grouped_aggregate_batches(
         }
         Ok(BatchControl::Continue)
     })?;
+    if distinct_seen_bytes > 0 {
+        for entry in groups.values_mut() {
+            entry.distinct_seen = GroupDistinctCache::Disabled;
+        }
+        tracker.release(distinct_seen_bytes);
+        distinct_seen_bytes = 0;
+    }
+    let _ = distinct_seen_bytes;
 
     if runs.is_empty() {
         observer.record_blocking_memory_report(in_memory_report(
@@ -1031,8 +1439,8 @@ fn spill_group_run(
     runtime_checkpoint(task_context)?;
     let (run, mut writer) = spill_budget.create_run("aggregate")?;
     let (groups, _) = std::mem::take(groups).into_sorted();
-    for (mut key, rows) in groups {
-        let mut rows = rows.into_iter();
+    for (mut key, entry) in groups {
+        let mut rows = entry.rows.into_iter();
         while let Some(row) = rows.next() {
             runtime_checkpoint(task_context)?;
             let row_key = if rows.len() == 0 {
@@ -1185,7 +1593,8 @@ fn aggregate_buffered_groups(
     let (groups, released_bytes) = groups.into_output_order(graph_keys);
     input_tracker.release(released_bytes);
     let mut emitted = 0usize;
-    for (key, rows) in groups {
+    for (key, entry) in groups {
+        let rows = entry.rows;
         runtime_checkpoint(task_context)?;
         let key_bytes = buffered_key_bytes(&key);
         let row_array_bytes = rows
@@ -1618,5 +2027,84 @@ mod tests {
             )
             .unwrap_err();
         assert!(error.to_string().contains("numeric"), "{error}");
+    }
+
+    #[test]
+    fn distinct_value_set_reserves_overlap_at_every_hashset_growth_boundary() {
+        // Identities: verify 0 -> 3 -> 7 -> 14 -> 28 capacity transitions all
+        // reserve a full new table while the previous table charge is still held.
+        let mut set = DistinctValueSet::default();
+        let mut charged = 0usize;
+        let mut observed_caps = Vec::new();
+        for id in 0..30u64 {
+            let input = AggregateInput::Identity(0, id);
+            assert!(!set.contains(&input));
+            let cap_before = set.identities.capacity();
+            let prev_table = set.identities_charged_table_bytes;
+            let plan = set.plan_insertion(&input).unwrap();
+            let peak_charged = charged.saturating_add(plan.reserve_bytes);
+            set.insert_admitted(&input, plan.next_table_bytes);
+            charged = peak_charged.saturating_sub(plan.release_after_bytes);
+            let cap_after = set.identities.capacity();
+            if cap_after != cap_before {
+                observed_caps.push((cap_before, cap_after));
+                assert!(
+                    plan.reserve_bytes > 0,
+                    "growth {cap_before} -> {cap_after} must reserve new table before insert"
+                );
+                assert_eq!(plan.release_after_bytes, prev_table);
+                assert!(
+                    peak_charged >= prev_table + plan.next_table_bytes,
+                    "peak {peak_charged} must cover old ({prev_table}) + new ({}) overlap",
+                    plan.next_table_bytes
+                );
+                assert!(
+                    set.identities_charged_table_bytes
+                        >= cap_after * (std::mem::size_of::<(u8, u64)>() + 1) + 32,
+                    "steady table charge {} under-accounts capacity {cap_after}",
+                    set.identities_charged_table_bytes
+                );
+            }
+            assert!(set.contains(&input));
+        }
+        assert!(
+            observed_caps.contains(&(3, 7)) && observed_caps.contains(&(7, 14)),
+            "expected 3->7 and 7->14 transitions, saw {observed_caps:?}"
+        );
+        assert_eq!(charged, set.identities_charged_table_bytes);
+
+        // Values: verify 0 -> 3 -> 7 -> 14 -> 28 transitions for HashSet<Value>.
+        let mut val_set = DistinctValueSet::default();
+        let mut val_charged = 0usize;
+        let mut val_caps = Vec::new();
+        for v in 0..30i64 {
+            let input = AggregateInput::Value(Value::Int(v));
+            assert!(!val_set.contains(&input));
+            let cap_before = val_set.values.capacity();
+            let prev_table = val_set.values_charged_table_bytes;
+            let plan = val_set.plan_insertion(&input).unwrap();
+            let peak_charged = val_charged.saturating_add(plan.reserve_bytes);
+            val_set.insert_admitted(&input, plan.next_table_bytes);
+            val_charged = peak_charged.saturating_sub(plan.release_after_bytes);
+            let cap_after = val_set.values.capacity();
+            if cap_after != cap_before {
+                val_caps.push((cap_before, cap_after));
+                assert!(
+                    plan.reserve_bytes > value_memory_bytes(&Value::Int(v)),
+                    "value growth {cap_before} -> {cap_after} must reserve new table before insert"
+                );
+                assert_eq!(plan.release_after_bytes, prev_table);
+                assert!(
+                    val_set.values_charged_table_bytes
+                        >= cap_after * (std::mem::size_of::<Value>() + 1) + 32
+                );
+            }
+            assert!(val_set.contains(&input));
+        }
+        assert!(
+            val_caps.contains(&(3, 7)) && val_caps.contains(&(7, 14)),
+            "expected value 3->7 and 7->14 transitions, saw {val_caps:?}"
+        );
+        assert!(val_charged > val_set.values_charged_table_bytes);
     }
 }

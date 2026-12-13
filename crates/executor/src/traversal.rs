@@ -38,7 +38,7 @@ use hawdb_plan_cypher::{
     RelationshipCountFilter, RelationshipCountLeg, ShortestPathProjection,
     ShortestPathProjectionExpression, THREAD_REPAIR_STATS_COLUMNS,
 };
-use hawdb_storage_contracts::read_view::{AdmittedNodeRead, AdmittedNodeRecord};
+use hawdb_storage_contracts::read_view::AdmittedNodeRead;
 use hawdb_storage_contracts::{
     adjacency::AdjacencyDirection, mutation::PropertyFilter, NodeId, NodeRecord, RelId, RelRecord,
 };
@@ -101,6 +101,7 @@ pub fn execute_shortest_path(
         store,
         input.source_label,
         input.source_id,
+        input.source_visibility_filter,
         &source_account,
         task_context,
     )?
@@ -113,6 +114,7 @@ pub fn execute_shortest_path(
         store,
         input.target_label,
         input.target_id,
+        input.target_visibility_filter,
         &source_account,
         task_context,
     )?
@@ -219,19 +221,195 @@ fn empty_accounted_binding_set(
     )
 }
 
+pub(crate) fn stream_shortest_path_batches(
+    catalog: &Catalog,
+    store: &dyn GraphExecutionRead,
+    input: ShortestPathExecInput<'_>,
+    execution_limit: ExecutionLimit,
+    context: TraversalExecutionContext<'_>,
+    emit: &mut dyn FnMut(crate::pipeline::BindingBatch) -> Result<crate::pipeline::BatchControl>,
+) -> Result<crate::pipeline::BatchControl> {
+    let TraversalExecutionContext {
+        memory,
+        memory_ledger,
+        task_context,
+        observer,
+    } = context;
+    runtime_checkpoint(task_context)?;
+    let blocking_account = memory_ledger.account(
+        QueryMemoryClass::BlockingState,
+        "ShortestPathExec",
+        memory.blocking_operator_bytes,
+    );
+    let source_account = memory_ledger.source_account_retaining(
+        "ShortestPathExec source",
+        memory.query_memory_bytes,
+        blocking_account.clone(),
+    );
+    let Some((source, source_allocation)) = find_node_by_id_property(
+        catalog,
+        store,
+        input.source_label,
+        input.source_id,
+        input.source_visibility_filter,
+        &source_account,
+        task_context,
+    )?
+    else {
+        return Ok(crate::pipeline::BatchControl::Continue);
+    };
+    let Some((target, target_allocation)) = find_node_by_id_property(
+        catalog,
+        store,
+        input.target_label,
+        input.target_id,
+        input.target_visibility_filter,
+        &source_account,
+        task_context,
+    )?
+    else {
+        return Ok(crate::pipeline::BatchControl::Continue);
+    };
+    if input
+        .source_visibility_filter
+        .map(|filter| !node_matches_property_filter(&source, filter))
+        .unwrap_or(false)
+        || input
+            .target_visibility_filter
+            .map(|filter| !node_matches_property_filter(&target, filter))
+            .unwrap_or(false)
+    {
+        return Ok(crate::pipeline::BatchControl::Continue);
+    }
+    let rel_type_id = if input.rel_type.is_empty() {
+        None
+    } else {
+        let Some(rel_type_id) = catalog.rel_type_id(input.rel_type) else {
+            return Ok(crate::pipeline::BatchControl::Continue);
+        };
+        Some(rel_type_id)
+    };
+    let source_id = source.id;
+    let target_id = target.id;
+    drop((source, source_allocation, target, target_allocation));
+
+    let output_account = memory_ledger.account(
+        QueryMemoryClass::ResultMaterialization,
+        "ShortestPathExec output",
+        memory.batch_payload_bytes,
+    );
+    let mut output = crate::pipeline::AccountedBindingBatch::with_account(
+        "ShortestPathExec",
+        memory.batch_rows.get(),
+        memory.batch_payload_bytes,
+        output_account,
+    );
+    let mut scratch_tracker = OperatorMemoryTracker::with_account(
+        memory.query_memory_bytes,
+        memory_ledger.account(
+            QueryMemoryClass::ResultMaterialization,
+            "ShortestPathExec row builder",
+            memory.query_memory_bytes,
+        ),
+    );
+    let summary = shortest_path::visit_shortest_paths(
+        store,
+        ShortestPathSearch {
+            source: source_id,
+            target: target_id,
+            rel_type_id,
+            direction: input.direction,
+            min_hops: input.min_hops,
+            max_hops: input.max_hops,
+            path_node_visibility_filter: input.path_node_visibility_filter,
+        },
+        memory.blocking_operator_bytes,
+        execution_limit.output_rows.unwrap_or(usize::MAX),
+        blocking_account.clone(),
+        task_context,
+        &mut |path| {
+            runtime_checkpoint(task_context)?;
+            let binding = shortest_path_binding(
+                store,
+                path,
+                input.returns,
+                &mut scratch_tracker,
+                &source_account,
+                task_context,
+            )?;
+            scratch_tracker.reset();
+            let push_control = output.push(binding, emit)?;
+            if push_control == crate::pipeline::BatchControl::Stop {
+                return Ok(ScanControl::Stop);
+            }
+            if output.is_full() && output.emit(emit)? == crate::pipeline::BatchControl::Stop {
+                return Ok(ScanControl::Stop);
+            }
+            Ok(ScanControl::Continue)
+        },
+    )?;
+    observer.record_blocking_memory_report(in_memory_report(
+        "ShortestPathExec",
+        &summary.tracker,
+        blocking_account.peak_bytes(),
+        summary.visited_paths,
+        memory,
+    ));
+    if summary.control == ScanControl::Stop {
+        return Ok(crate::pipeline::BatchControl::Stop);
+    }
+    output.emit(emit)
+}
+
+pub(super) fn property_filter_required_properties(filter: &PropertyFilter) -> BTreeSet<String> {
+    fn collect(filter: &PropertyFilter, props: &mut BTreeSet<String>) {
+        match filter {
+            PropertyFilter::And(children) | PropertyFilter::Or(children) => {
+                for child in children {
+                    collect(child, props);
+                }
+            }
+            PropertyFilter::Not(child) => collect(child, props),
+            PropertyFilter::IdEq { .. }
+            | PropertyFilter::IdNotEq { .. }
+            | PropertyFilter::IdRange { .. }
+            | PropertyFilter::IdIn { .. } => {}
+            PropertyFilter::Eq { property, .. }
+            | PropertyFilter::NotEq { property, .. }
+            | PropertyFilter::IsNull { property }
+            | PropertyFilter::IsNotNull { property }
+            | PropertyFilter::In { property, .. }
+            | PropertyFilter::ListContains { property, .. }
+            | PropertyFilter::ListContainsLower { property, .. }
+            | PropertyFilter::Contains { property, .. }
+            | PropertyFilter::StartsWith { property, .. }
+            | PropertyFilter::EndsWith { property, .. }
+            | PropertyFilter::RegexMatch { property, .. }
+            | PropertyFilter::DefaultIfNullOrEq { property, .. }
+            | PropertyFilter::Range { property, .. } => {
+                props.insert(property.clone());
+            }
+        }
+    }
+    let mut props = BTreeSet::new();
+    collect(filter, &mut props);
+    props
+}
+
+type AdmittedNodeLookup = (
+    NodeRecord,
+    Option<Box<dyn hawdb_storage_contracts::read_view::GraphReadAllocation>>,
+);
+
 fn find_node_by_id_property(
     catalog: &Catalog,
     store: &dyn GraphExecutionRead,
     label: &str,
     id: &Value,
+    visibility_filter: Option<&PropertyFilter>,
     account: &QueryMemoryAccount,
     task_context: Option<&RuntimeTaskContext>,
-) -> Result<
-    Option<(
-        NodeRecord,
-        Box<dyn hawdb_storage_contracts::read_view::GraphReadAllocation>,
-    )>,
-> {
+) -> Result<Option<AdmittedNodeLookup>> {
     let label_id = if label.is_empty() {
         None
     } else {
@@ -240,20 +418,80 @@ fn find_node_by_id_property(
         };
         Some(label_id)
     };
+    let mut required_props = visibility_filter
+        .map(property_filter_required_properties)
+        .unwrap_or_default();
+    required_props.insert("id".to_string());
+
+    // Fast path: use scalar equality index on `(label, "id")` when available,
+    // decoding only `"id"` + visibility filter properties (#2341).
+    if let Some(label_id) = label_id
+        && catalog.has_scalar_property_index(label_id, "id")
+    {
+        let mut matched: Option<NodeRecord> = None;
+        let mut admit = |bytes| crate::store::admit_graph_read(account, task_context, bytes);
+        let mut allocator =
+            hawdb_storage_contracts::read_view::GraphReadAllocator::new(&mut admit, task_context);
+        let mut consumer = |projected: hawdb_storage_contracts::ProjectedNodeRecord| {
+            runtime_checkpoint(task_context)?;
+            if projected.properties.get("id") == Some(id) {
+                matched = Some(NodeRecord {
+                    id: projected.id,
+                    labels: projected.labels,
+                    properties: projected.properties,
+                });
+                Ok(ScanControl::Stop)
+            } else {
+                Ok(ScanControl::Continue)
+            }
+        };
+        if store
+            .visit_indexed_projected_nodes_by_property_admitted(
+                label_id,
+                "id",
+                std::slice::from_ref(id),
+                &required_props,
+                &mut allocator,
+                &mut consumer,
+            )?
+            .is_some()
+        {
+            return match matched {
+                Some(node) => {
+                    let allocation = crate::store::admit_graph_read(
+                        account,
+                        task_context,
+                        hawdb_core::ids::node_allocation_bytes(&node),
+                    )?;
+                    Ok(Some((node, Some(allocation))))
+                }
+                None => Ok(None),
+            };
+        }
+    }
+
     let mut matched = None;
     let mut admit = |bytes| crate::store::admit_graph_read(account, task_context, bytes).map(Some);
-    let mut visit = |input: AdmittedNodeRecord| {
+    let mut visit = |input: hawdb_storage_contracts::read_view::AdmittedProjectedNode| {
         runtime_checkpoint(task_context)?;
-        let (node, allocation) = input.into_parts();
-        if node.properties.get("id") == Some(id) {
-            matched = Some((node, allocation));
+        let (projected, allocation) = input.into_parts();
+        if projected.properties.get("id") == Some(id) {
+            matched = Some((
+                NodeRecord {
+                    id: projected.id,
+                    labels: projected.labels,
+                    properties: projected.properties,
+                },
+                Some(allocation),
+            ));
             Ok(ScanControl::Stop)
         } else {
             Ok(ScanControl::Continue)
         }
     };
-    store.visit_nodes_with_allocation(
+    store.visit_projected_nodes_with_allocation(
         label_id,
+        &required_props,
         &mut hawdb_storage_contracts::read_view::ControlledGraphReadAllocator::new(
             &mut admit,
             task_context,
@@ -322,20 +560,21 @@ fn shortest_path_binding(
                         .saturating_add(path.len().saturating_mul(std::mem::size_of::<Value>())),
                 )?;
                 let mut result = Vec::with_capacity(path.len());
-                let mut admit =
-                    |bytes| crate::store::admit_graph_read(account, task_context, bytes).map(Some);
+                let mut required_prop = BTreeSet::new();
+                required_prop.insert(property.clone());
                 for node_id in path {
                     runtime_checkpoint(task_context)?;
-                    match store.node_with_allocation(
+                    let mut admit =
+                        |bytes| crate::store::admit_graph_read(account, task_context, bytes);
+                    match projected_node_with_allocation(
+                        store,
                         *node_id,
                         None,
-                        &mut hawdb_storage_contracts::read_view::ControlledGraphReadAllocator::new(
-                            &mut admit,
-                            task_context,
-                        ),
+                        &required_prop,
+                        &mut admit,
+                        task_context,
                     )? {
-                        AdmittedNodeRead::Node(input) => {
-                            let (node, _allocation) = input.into_parts();
+                        Some((node, _allocation)) => {
                             let value = node.properties.get(property).unwrap_or(&Value::Null);
                             tracker.try_charge(
                                 value_memory_bytes(value)
@@ -343,12 +582,7 @@ fn shortest_path_binding(
                             )?;
                             result.push(value.clone());
                         }
-                        AdmittedNodeRead::Missing => result.push(Value::Null),
-                        AdmittedNodeRead::Stopped => {
-                            return Err(HawDBError::Execution(
-                                "ShortestPathExec property scan is incomplete".into(),
-                            ))
-                        }
+                        None => result.push(Value::Null),
                     }
                 }
                 Value::List(result)
@@ -388,6 +622,12 @@ pub fn visit_one_hop_relationships_with_budget(
     visit_one_hop_relationships_with_context(store, spec, memory, observer, None, consumer)
 }
 
+#[derive(Clone, Copy, Default)]
+pub(crate) struct OneHopProjection<'a> {
+    pub(crate) target_properties: Option<&'a BTreeSet<String>>,
+    pub(crate) rel_properties: Option<&'a BTreeSet<String>>,
+}
+
 pub(crate) fn visit_one_hop_relationships_with_context(
     store: &dyn GraphExecutionRead,
     spec: OneHopRelationshipSpec<'_>,
@@ -402,7 +642,27 @@ pub(crate) fn visit_one_hop_relationships_with_context(
         memory,
         observer,
         task_context,
-        None,
+        OneHopProjection::default(),
+        consumer,
+    )
+}
+
+pub(crate) fn visit_one_hop_relationships_projected(
+    store: &dyn GraphExecutionRead,
+    spec: OneHopRelationshipSpec<'_>,
+    memory: AdjacencyReadMemory<'_>,
+    observer: &dyn ExecutionObserver,
+    task_context: Option<&hawdb_core::RuntimeTaskContext>,
+    projection: OneHopProjection<'_>,
+    consumer: &mut dyn FnMut(RelRecord, NodeRecord) -> Result<ScanControl>,
+) -> Result<ScanControl> {
+    visit_one_hop_relationships_selected(
+        store,
+        spec,
+        memory,
+        observer,
+        task_context,
+        projection,
         consumer,
     )
 }
@@ -501,14 +761,16 @@ fn visit_one_hop_relationships_selected(
     memory: AdjacencyReadMemory<'_>,
     observer: &dyn ExecutionObserver,
     task_context: Option<&RuntimeTaskContext>,
-    target_properties: Option<&BTreeSet<String>>,
+    projection: OneHopProjection<'_>,
     consumer: &mut dyn FnMut(RelRecord, NodeRecord) -> Result<ScanControl>,
 ) -> Result<ScanControl> {
+    let target_properties = projection.target_properties;
+    let rel_properties_projected = projection.rel_properties;
     let relationship_filter = combine_property_filters(
         property_filter_from_properties(spec.rel_properties),
         spec.relationship_scan_filter.cloned(),
     );
-    let mut admit_relationship = |relationship: RelRecord| -> Result<ScanControl> {
+    let mut admit_relationship = |mut relationship: RelRecord| -> Result<ScanControl> {
         let Some(target_id) =
             relationship_target_for_source_direction(&relationship, spec.source, spec.direction)
         else {
@@ -520,6 +782,11 @@ fn visit_one_hop_relationships_selected(
             })
         {
             return Ok(ScanControl::Continue);
+        }
+        if let Some(rel_props) = rel_properties_projected {
+            relationship
+                .properties
+                .retain(|name, _| rel_props.contains(name));
         }
         if let Some(properties) = target_properties {
             let related_bytes = relationship_memory_bytes(&relationship);
@@ -590,6 +857,17 @@ fn visit_one_hop_relationships_selected(
                 observer.record_scan_pruning_report(report);
             }
             Ok(control)
+        } else if let Some(rel_props) = rel_properties_projected {
+            store.visit_ordered_projected_relationships_with_allocation(
+                (spec.source, spec.rel_type_id, adjacency_direction),
+                rel_props,
+                memory,
+                &mut hawdb_storage_contracts::read_view::ControlledGraphReadAllocator::new(
+                    &mut |bytes| memory.admit_node(bytes, 0, task_context).map(Some),
+                    task_context,
+                ),
+                &mut visit,
+            )
         } else {
             store.visit_ordered_adjacent_relationships_with_allocation(
                 spec.source,
@@ -762,9 +1040,22 @@ pub fn visit_bounded_expand_targets(
     task_context: Option<&RuntimeTaskContext>,
     consumer: &mut dyn FnMut(NodeRecord, usize) -> Result<ScanControl>,
 ) -> Result<ScanControl> {
+    visit_bounded_expand_targets_projected(store, spec, None, memory, task_context, consumer)
+}
+
+pub(crate) fn visit_bounded_expand_targets_projected(
+    store: &dyn GraphExecutionRead,
+    spec: BoundedExpandSpec<'_>,
+    target_properties: Option<&BTreeSet<String>>,
+    memory: AdjacencyReadMemory<'_>,
+    task_context: Option<&RuntimeTaskContext>,
+    consumer: &mut dyn FnMut(NodeRecord, usize) -> Result<ScanControl>,
+) -> Result<ScanControl> {
+    let mut resolved = ResolvedBoundedExpandSpec::typed(spec, None);
+    resolved.target_properties = target_properties;
     visit_bounded_expand_inner(
         store,
-        ResolvedBoundedExpandSpec::typed(spec, None),
+        resolved,
         memory,
         task_context,
         &mut |node, hop, _| consumer(node, hop),
@@ -1027,46 +1318,44 @@ fn visit_bounded_expand_inner(
             let store = self.store;
             let memory = self.memory;
             let task_context = self.task_context;
-            let mut visit =
-                |input: hawdb_storage_contracts::read_view::AdmittedRelationshipRecord| {
-                    let (relationship, _allocation) = input.into_parts();
-                    if (skip_self_loops && relationship.source == relationship.target)
-                        || self.relationships.contains(&relationship.id)
-                        || self
-                            .spec
-                            .excluded
-                            .is_some_and(|excluded| excluded.contains(&relationship.id))
-                    {
-                        return Ok(ScanControl::Continue);
-                    }
-                    let next = match direction {
-                        AdjacencyDirection::Outgoing => relationship.target,
-                        AdjacencyDirection::Incoming => relationship.source,
-                    };
-                    if self
-                        .unbounded_depth_limit
-                        .is_some_and(|limit| self.relationships.len() == limit)
-                    {
-                        return Err(HawDBError::Execution(format!(
-                            "unbounded variable-length pattern has a trail longer than \
+            let mut visit = |entry: hawdb_storage_contracts::adjacency::OrderedAdjacencyEntry| {
+                if (skip_self_loops && entry.neighbor_id == current)
+                    || self.relationships.contains(&entry.relationship_id)
+                    || self
+                        .spec
+                        .excluded
+                        .is_some_and(|excluded| excluded.contains(&entry.relationship_id))
+                {
+                    return Ok(ScanControl::Continue);
+                }
+                if self
+                    .unbounded_depth_limit
+                    .is_some_and(|limit| self.relationships.len() == limit)
+                {
+                    return Err(HawDBError::Execution(format!(
+                        "unbounded variable-length pattern has a trail longer than \
                          {MAX_STREAMING_EXPAND_RECURSION_DEPTH} relationships; give the \
                          pattern an upper bound"
-                        )));
-                    }
-                    self.relationships.push(relationship.id);
-                    let control = self.visit_depth(next);
-                    self.relationships.pop();
-                    control
-                };
-            store.visit_ordered_adjacent_relationships_with_allocation(
-                current,
-                Some(rel_type_id),
-                direction,
-                memory,
-                &mut hawdb_storage_contracts::read_view::ControlledGraphReadAllocator::new(
-                    &mut |bytes| memory.admit_node(bytes, 0, task_context).map(Some),
+                    )));
+                }
+                self.relationships.push(entry.relationship_id);
+                let control = self.visit_depth(entry.neighbor_id);
+                self.relationships.pop();
+                control
+            };
+            // Variable-length trails only require `(neighbor_id, relationship_id)`
+            // for isomorphism and traversal; avoid decoding full relationship
+            // records at every intermediate hop (#2341).
+            let mut admit = |bytes| memory.admit_node(bytes, 0, task_context).map(Some);
+            let mut allocator =
+                hawdb_storage_contracts::read_view::ControlledGraphReadAllocator::new(
+                    &mut admit,
                     task_context,
-                ),
+                );
+            store.visit_ordered_adjacency_entries_with_allocation(
+                (current, Some(rel_type_id), direction),
+                memory,
+                &mut allocator,
                 &mut visit,
             )
         }
@@ -1152,13 +1441,25 @@ fn count_one_hop_relationships(
 ) -> Result<usize> {
     runtime_checkpoint(task_context)?;
     let mut count = 0usize;
+    let rel_props: Option<BTreeSet<String>> = match count_filter {
+        None => Some(BTreeSet::new()),
+        Some(RelationshipCountFilter::PropertyNotEqOrEmpty { property, .. }) => {
+            let mut props = BTreeSet::new();
+            props.insert(property.clone());
+            Some(props)
+        }
+    };
+    let empty_props = BTreeSet::new();
     visit_one_hop_relationships_selected(
         store,
         spec,
         memory,
         observer,
         task_context,
-        Some(&BTreeSet::new()),
+        OneHopProjection {
+            target_properties: Some(&empty_props),
+            rel_properties: rel_props.as_ref(),
+        },
         &mut |relationship, _| {
             runtime_checkpoint(task_context)?;
             if relationship_count_filter_matches(&relationship, count_filter) {
@@ -1523,4 +1824,217 @@ pub fn thread_repair_stats_rows(
         })
     );
     Ok(AccountedBindingSet::new(rows, tracker))
+}
+
+pub(crate) struct ThreadRepairSchema<'a> {
+    pub(crate) label: &'a str,
+    pub(crate) identity_label: &'a str,
+    pub(crate) identity_ref_property: &'a str,
+    pub(crate) thread_id_property: &'a str,
+    pub(crate) message_rel_type: &'a str,
+    pub(crate) message_label: &'a str,
+    pub(crate) memory_rel_type: &'a str,
+    pub(crate) memory_label: &'a str,
+}
+
+pub(crate) fn stream_thread_repair_stats_batches(
+    store: &dyn GraphExecutionRead,
+    schema: ThreadRepairSchema<'_>,
+    context: crate::pipeline::BatchExecutionContext<'_>,
+    emit: &mut dyn FnMut(crate::pipeline::BindingBatch) -> Result<crate::pipeline::BatchControl>,
+) -> Result<crate::pipeline::BatchControl> {
+    let catalog = context.catalog;
+    let memory = context.memory;
+    let memory_ledger = context.memory_ledger;
+    let observer = context.observer;
+    let task_context = context.task_context;
+    let ThreadRepairSchema {
+        label,
+        identity_label,
+        identity_ref_property,
+        thread_id_property,
+        message_rel_type,
+        message_label,
+        memory_rel_type,
+        memory_label,
+    } = schema;
+    runtime_checkpoint(task_context)?;
+    let thread_label_ids = label_ids_for_pattern(catalog, label);
+    let identity_label_ids = label_ids_for_pattern(catalog, identity_label);
+    let message_label_ids = label_ids_for_pattern(catalog, message_label);
+    let memory_label_ids = label_ids_for_pattern(catalog, memory_label);
+    let message_rel_type_id = catalog.rel_type_id(message_rel_type);
+    let memory_rel_type_id = catalog.rel_type_id(memory_rel_type);
+    let mut identity_counts = BTreeMap::<Value, usize>::new();
+    let mut threads = Vec::new();
+    let blocking_account = memory_ledger.account(
+        QueryMemoryClass::BlockingState,
+        "ThreadRepairStatsExec",
+        memory.blocking_operator_bytes,
+    );
+    let mut tracker = OperatorMemoryTracker::with_account(
+        memory.blocking_operator_bytes,
+        blocking_account.clone(),
+    );
+    let property_account = memory_ledger.source_account_retaining(
+        "ThreadRepairStatsExec properties",
+        memory_ledger.budget_bytes(),
+        blocking_account.clone(),
+    );
+    let mut identity_bytes = 0usize;
+    let (identity_properties, identity_property_allocation) =
+        thread_repair_properties(&[identity_ref_property], &property_account, task_context)?;
+    visit_thread_repair_nodes(
+        store,
+        identity_label_ids.as_deref(),
+        &identity_properties,
+        &property_account,
+        task_context,
+        &mut |node| {
+            if let Some(identity_ref) = node.properties.get(identity_ref_property) {
+                if let Some(count) = identity_counts.get_mut(identity_ref) {
+                    *count = count.saturating_add(1);
+                } else {
+                    let bytes = thread_repair_identity_entry_bytes(identity_ref);
+                    if tracker.would_exceed(bytes) {
+                        return Err(HawDBError::Execution(format!(
+                            "ThreadRepairStatsExec state exceeds blocking_operator_bytes {}",
+                            tracker.budget_bytes
+                        )));
+                    }
+                    tracker.try_charge(bytes)?;
+                    identity_bytes = identity_bytes.saturating_add(bytes);
+                    identity_counts.insert(identity_ref.clone(), 1);
+                }
+            }
+            Ok(ScanControl::Continue)
+        },
+    )?;
+    drop(identity_properties);
+    drop(identity_property_allocation);
+    let (thread_properties, _thread_property_allocation) = thread_repair_properties(
+        &[
+            "id",
+            thread_id_property,
+            "thread_id",
+            "space_id",
+            "message_count",
+        ],
+        &property_account,
+        task_context,
+    )?;
+    visit_thread_repair_nodes(
+        store,
+        thread_label_ids.as_deref(),
+        &thread_properties,
+        &property_account,
+        task_context,
+        &mut |node| {
+            let bytes = ThreadRepairThread::borrowed_memory_bytes(&node, thread_id_property);
+            if tracker.would_exceed(bytes) {
+                return Err(HawDBError::Execution(format!(
+                    "ThreadRepairStatsExec state exceeds blocking_operator_bytes {}",
+                    tracker.budget_bytes
+                )));
+            }
+            tracker.try_charge(bytes)?;
+            threads.try_reserve_exact(1).map_err(|_| {
+                HawDBError::Execution(
+                    "ThreadRepairStatsExec cannot reserve thread state".to_string(),
+                )
+            })?;
+            threads.push(ThreadRepairThread::from_node(node, thread_id_property));
+            Ok(ScanControl::Continue)
+        },
+    )?;
+    threads.sort_by(|left, right| left.id.cmp(&right.id));
+    let output_account = memory_ledger.account(
+        QueryMemoryClass::PipelineBatch,
+        "ThreadRepairStatsExec output",
+        memory.batch_payload_bytes,
+    );
+    let mut output = crate::pipeline::AccountedBindingBatch::with_account(
+        "ThreadRepairStatsExec",
+        memory.batch_rows.get(),
+        memory.batch_payload_bytes,
+        output_account,
+    );
+    for thread in threads {
+        runtime_checkpoint(task_context)?;
+        let thread_bytes = thread.memory_bytes();
+        let identity_refs = identity_counts
+            .get(&thread.identity_key)
+            .copied()
+            .unwrap_or_default();
+        let legacy_messages = match message_rel_type_id {
+            Some(rel_type_id) => count_one_hop_relationships(
+                store,
+                OneHopRelationshipSpec {
+                    source: thread.node_id,
+                    rel_type_id: Some(rel_type_id),
+                    target_label_ids: message_label_ids.as_deref(),
+                    rel_properties: &BTreeMap::new(),
+                    relationship_scan_filter: None,
+                    direction: RelationshipDirection::Outgoing,
+                },
+                AdjacencyReadMemory {
+                    budget_bytes: property_account.budget_bytes().get(),
+                    account: Some(&property_account),
+                },
+                observer,
+                None,
+                task_context,
+            )?,
+            None => 0,
+        };
+        let compacted_memories = match memory_rel_type_id {
+            Some(rel_type_id) => count_one_hop_relationships(
+                store,
+                OneHopRelationshipSpec {
+                    source: thread.node_id,
+                    rel_type_id: Some(rel_type_id),
+                    target_label_ids: memory_label_ids.as_deref(),
+                    rel_properties: &BTreeMap::new(),
+                    relationship_scan_filter: None,
+                    direction: RelationshipDirection::Outgoing,
+                },
+                AdjacencyReadMemory {
+                    budget_bytes: property_account.budget_bytes().get(),
+                    account: Some(&property_account),
+                },
+                observer,
+                None,
+                task_context,
+            )?,
+            None => 0,
+        };
+        let binding = Binding {
+            values: THREAD_REPAIR_STATS_COLUMNS
+                .into_iter()
+                .map(str::to_owned)
+                .zip([
+                    thread.id,
+                    thread.thread_id,
+                    thread.space_id,
+                    thread.message_count,
+                    Value::Int(identity_refs as i64),
+                    Value::Int(legacy_messages as i64),
+                    Value::Int(compacted_memories as i64),
+                ])
+                .collect(),
+            nodes: BTreeMap::new().into(),
+            relationships: BTreeMap::new().into(),
+        };
+        tracker.release(thread_bytes);
+        if output.push(binding, emit)? == crate::pipeline::BatchControl::Stop {
+            tracker.release(identity_bytes);
+            return Ok(crate::pipeline::BatchControl::Stop);
+        }
+        if output.is_full() && output.emit(emit)? == crate::pipeline::BatchControl::Stop {
+            tracker.release(identity_bytes);
+            return Ok(crate::pipeline::BatchControl::Stop);
+        }
+    }
+    tracker.release(identity_bytes);
+    output.emit(emit)
 }

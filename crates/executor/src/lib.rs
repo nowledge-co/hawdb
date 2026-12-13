@@ -53,6 +53,8 @@ pub use output::{QueryCounters, QueryOutput};
 #[doc(hidden)]
 pub mod pipeline;
 #[doc(hidden)]
+pub mod plan_analysis;
+#[doc(hidden)]
 pub mod predicate;
 pub mod profile;
 mod read_output;

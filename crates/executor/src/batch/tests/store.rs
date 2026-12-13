@@ -43,6 +43,7 @@ pub(crate) struct ReadFixture {
     pub(crate) node_admissions: Cell<usize>,
     pub(crate) node_copies: Cell<usize>,
     pub(crate) relationship_copies: Cell<usize>,
+    pub(crate) adjacency_entry_reads: Cell<usize>,
     /// Calls of `node_owned`, an existence read outside matching.
     pub(crate) node_owned_reads: Cell<usize>,
 }
@@ -162,6 +163,45 @@ impl GraphExecutionRead for ReadFixture {
         }
         Ok(ScanControl::Continue)
     }
+    fn visit_ordered_adjacency_entries_with_allocation(
+        &self,
+        adjacency: (NodeId, Option<RelTypeId>, AdjacencyDirection),
+        _: crate::store::AdjacencyReadMemory<'_>,
+        _: &mut hawdb_storage_contracts::read_view::ControlledGraphReadAllocator<'_>,
+        consumer: &mut dyn FnMut(
+            hawdb_storage_contracts::adjacency::OrderedAdjacencyEntry,
+        ) -> Result<ScanControl>,
+    ) -> Result<ScanControl> {
+        let (node_id, rel_type, direction) = adjacency;
+        self.adjacency_entry_reads
+            .set(self.adjacency_entry_reads.get() + 1);
+        for relationship in &self.relationships {
+            if let Some(token) = &self.adjacency_cancellation {
+                token.cancel();
+            }
+            let neighbor_id = match direction {
+                AdjacencyDirection::Outgoing if relationship.source == node_id => {
+                    relationship.target
+                }
+                AdjacencyDirection::Incoming if relationship.target == node_id => {
+                    relationship.source
+                }
+                _ => continue,
+            };
+            if rel_type.is_some_and(|id| relationship.rel_type != id) {
+                continue;
+            }
+            if consumer(hawdb_storage_contracts::adjacency::OrderedAdjacencyEntry {
+                neighbor_id,
+                relationship_id: relationship.id,
+            })? == ScanControl::Stop
+            {
+                return Ok(ScanControl::Stop);
+            }
+        }
+        Ok(ScanControl::Continue)
+    }
+
     fn visit_ordered_adjacent_relationships_with_allocation(
         &self,
         node_id: NodeId,

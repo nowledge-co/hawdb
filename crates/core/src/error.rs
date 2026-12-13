@@ -237,6 +237,16 @@ impl SearchProjectionBatchBudget {
     }
 }
 
+/// The artifact a [`HawDBError::SearchProjectionIntegrity`] names. Either
+/// field may be empty when the reader does not know it.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct SearchProjectionArtifact {
+    /// What the artifact is (for example `segment_payload`, `lexical_block`).
+    pub kind: String,
+    /// The artifact's file name or path, when known.
+    pub path: String,
+}
+
 /// Not exhaustive: new variants are not breaking changes, so matches outside
 /// this crate need a fallback arm (#2054).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -545,6 +555,20 @@ pub enum HawDBError {
         marker: String,
         message: String,
     },
+    /// A derived Search projection artifact failed a block, row or range
+    /// checksum (or a structural check) while it was being read. The graph
+    /// store is untouched and nothing was changed: this is not a storage
+    /// failure and does not poison a handle. The host marks the generation
+    /// bad and falls back to the previous generation or rebuilds the
+    /// projection from the graph (`projection_recovery`).
+    ///
+    /// `artifact` names the damaged artifact when the reader knows it (kind
+    /// and path; either may be empty). Code `search_projection_integrity`,
+    /// `is_retryable() == false`.
+    SearchProjectionIntegrity {
+        detail: String,
+        artifact: Option<SearchProjectionArtifact>,
+    },
     Execution(String),
     /// Box the diagnostic so successful Result values do not grow with its fields.
     ResourceBudgetExceeded(Box<ResourceBudgetError>),
@@ -794,6 +818,19 @@ impl Display for HawDBError {
                 "search projection ownership record {marker} in {} is unreadable ({message}); reopen with the externally owned search kinds reset to rewrite it",
                 projection.display()
             ),
+            HawDBError::SearchProjectionIntegrity { detail, artifact } => match artifact {
+                Some(artifact) if !artifact.path.is_empty() => write!(
+                    f,
+                    "search projection integrity failure: {detail} ({} {})",
+                    artifact.kind, artifact.path
+                ),
+                Some(artifact) if !artifact.kind.is_empty() => write!(
+                    f,
+                    "search projection integrity failure: {detail} ({})",
+                    artifact.kind
+                ),
+                _ => write!(f, "search projection integrity failure: {detail}"),
+            },
             HawDBError::Execution(message) => write!(f, "execution error: {message}"),
             HawDBError::ResourceBudgetExceeded(error) => write!(f, "execution error: {error}"),
             HawDBError::ReadBudgetExceeded(error) => write!(f, "execution error: {error}"),
@@ -2142,6 +2179,7 @@ impl HawDBError {
             Self::SearchProjectionOwnershipMarkerCorrupt { .. } => {
                 "search_projection_ownership_marker_corrupt"
             }
+            Self::SearchProjectionIntegrity { .. } => "search_projection_integrity",
             Self::Execution(..) => "execution",
             Self::ResourceBudgetExceeded(..) => "resource_budget_exceeded",
             Self::ReadBudgetExceeded(..) => "read_budget_exceeded",
@@ -2372,6 +2410,13 @@ pub fn every_variant_sample() -> Vec<HawDBError> {
             marker: "sample".into(),
             message: "sample".into(),
         },
+        HawDBError::SearchProjectionIntegrity {
+            detail: "sample".into(),
+            artifact: Some(SearchProjectionArtifact {
+                kind: "sample".into(),
+                path: "sample".into(),
+            }),
+        },
         HawDBError::Execution("sample".into()),
         HawDBError::from(ResourceBudgetError {
             resource: ResourceBudgetKind::MemoryBytes,
@@ -2495,7 +2540,7 @@ pub fn reason_code_samples() -> Vec<HawDBError> {
 }
 
 /// The number of `HawDBError` variants; see `variant_ordinal`.
-const VARIANT_COUNT: usize = 48;
+const VARIANT_COUNT: usize = 49;
 
 /// A distinct index in `0..VARIANT_COUNT` for each variant. `#[non_exhaustive]`
 /// does not relax exhaustiveness inside this crate, so this match has no
@@ -2553,6 +2598,7 @@ fn variant_ordinal(error: &HawDBError) -> usize {
         HawDBError::SearchProjectionRebuildRequired { .. } => 45,
         HawDBError::StorageWritesFenced { .. } => 46,
         HawDBError::DiskCapacity(..) => 47,
+        HawDBError::SearchProjectionIntegrity { .. } => 48,
     }
 }
 

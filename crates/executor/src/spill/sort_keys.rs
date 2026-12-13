@@ -10,7 +10,10 @@ use hawdb_plan_cypher::{SortDirection, SortItem, SortKey};
 mod tests;
 
 enum Key<'a> {
-    Encoded(&'a [u8]),
+    Encoded {
+        bytes: &'a [u8],
+        dict: Option<&'a [String]>,
+    },
     Id(u64),
     Null,
 }
@@ -18,14 +21,16 @@ enum Key<'a> {
 impl Key<'_> {
     fn retained_bytes(&self) -> Result<usize> {
         match self {
-            Self::Encoded(bytes) => estimate_value_memory(&mut Cursor::new(bytes), 1, true),
+            Self::Encoded { bytes, dict } => {
+                estimate_value_memory_with_dict(&mut Cursor::new(bytes), 1, true, *dict)
+            }
             Self::Id(_) | Self::Null => Ok(size_of::<Value>()),
         }
     }
 
     fn decode(self) -> Result<Value> {
         match self {
-            Self::Encoded(bytes) => read_value(&mut Cursor::new(bytes), 1),
+            Self::Encoded { bytes, dict } => read_value_with_dict(&mut Cursor::new(bytes), 1, dict),
             Self::Id(id) => Ok(Value::Int(id as i64)),
             Self::Null => Ok(Value::Null),
         }
@@ -78,6 +83,7 @@ impl SpillBindingRecord {
     }
 
     fn key(&self, key: &SortKey) -> Result<Key<'_>> {
+        let dict = self.key_dict.as_deref();
         let mut input = Cursor::new(self.payload());
         read_u64(&mut input)?;
         let column = match key {
@@ -89,9 +95,9 @@ impl SpillBindingRecord {
             }
             _ => None,
         };
-        let value = select_map(&mut input, column)?;
+        let value = select_map(&mut input, column, dict)?;
         if column.is_some() {
-            return Ok(value.map_or(Key::Null, Key::Encoded));
+            return Ok(value.map_or(Key::Null, |bytes| Key::Encoded { bytes, dict }));
         }
         let (variable, property) = match key {
             SortKey::Property { variable, property } => {
@@ -102,32 +108,32 @@ impl SpillBindingRecord {
         };
         let mut node = None;
         for _ in 0..read_len(&mut input)? {
-            let name = string_ref(&mut input)?;
+            let name = key_ref(&mut input, dict)?;
             let id = read_u64(&mut input)?;
             for _ in 0..read_len(&mut input)? {
                 read_u32(&mut input)?;
             }
-            let value = select_map(&mut input, property)?;
+            let value = select_map(&mut input, property, dict)?;
             if name == variable {
                 // Match BTreeMap decoding: the last variable entry wins, even
                 // when that entry lacks the requested property.
                 node = match property {
-                    Some(_) => value.map(Key::Encoded),
+                    Some(_) => value.map(|bytes| Key::Encoded { bytes, dict }),
                     None => Some(Key::Id(id)),
                 };
             }
         }
         let mut relationship = None;
         for _ in 0..read_len(&mut input)? {
-            let name = string_ref(&mut input)?;
+            let name = key_ref(&mut input, dict)?;
             let id = read_u64(&mut input)?;
             read_u64(&mut input)?;
             read_u64(&mut input)?;
             read_u32(&mut input)?;
-            let value = select_map(&mut input, property)?;
+            let value = select_map(&mut input, property, dict)?;
             if name == variable {
                 relationship = match property {
-                    Some(_) => value.map(Key::Encoded),
+                    Some(_) => value.map(|bytes| Key::Encoded { bytes, dict }),
                     None => Some(Key::Id(id)),
                 };
             }
@@ -136,22 +142,16 @@ impl SpillBindingRecord {
     }
 }
 
-fn string_ref<'a>(input: &mut Cursor<&'a [u8]>) -> Result<&'a str> {
-    let start = input.position() as usize + 8;
-    let len = skip_string(input)?;
-    std::str::from_utf8(&input.get_ref()[start..start + len]).map_err(|error| {
-        HawDBError::or_stop(&error, || {
-            HawDBError::Execution(format!("invalid spill string: {error}"))
-        })
-    })
-}
-
-fn select_map<'a>(input: &mut Cursor<&'a [u8]>, wanted: Option<&str>) -> Result<Option<&'a [u8]>> {
+fn select_map<'a>(
+    input: &mut Cursor<&'a [u8]>,
+    wanted: Option<&str>,
+    dict: Option<&'a [String]>,
+) -> Result<Option<&'a [u8]>> {
     let mut selected = None;
     for _ in 0..read_len(input)? {
-        let name = string_ref(input)?;
+        let name = key_ref(input, dict)?;
         let start = input.position() as usize;
-        estimate_value_memory(input, 1, true)?;
+        estimate_value_memory_with_dict(input, 1, true, dict)?;
         if wanted == Some(name) {
             selected = Some(&input.get_ref()[start..input.position() as usize]);
         }

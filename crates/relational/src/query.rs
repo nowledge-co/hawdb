@@ -450,6 +450,10 @@ fn execute_fromless_select(
     )?);
     expression::validate_projection_columns(select, state)?;
     validate_scalar_expressions(select, parameters, state)?;
+    let schema = select_output_schema(select, state)?;
+    for item in &select.order_by {
+        compound::validate_output_order_item(item, &schema)?;
+    }
     let limit = bind_bound(select.limit, parameters, "LIMIT")?;
     let offset = bind_bound(select.offset, parameters, "OFFSET")?;
     let bound = BoundRow::default();
@@ -478,7 +482,7 @@ fn execute_fromless_select(
             push_relational_output(row, &mut rows, &mut payload_bytes, resources.limits)?;
         }
     }
-    let rows = QueryRows::try_from_named_rows(select_output_schema(select, state)?, rows)?;
+    let rows = QueryRows::try_from_named_rows(schema, rows)?;
     let access_path = RelationalAccessPathDescriptor {
         kind: RelationalAccessPathKind::FullScan,
         name: "(no table)".to_string(),

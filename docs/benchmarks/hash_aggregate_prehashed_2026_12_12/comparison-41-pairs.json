@@ -1,0 +1,1763 @@
+{
+  "binary_sha256": {
+    "baseline": "c382fa71257388792aa4f9dbc8a750778de618459bd4953f7ebad5146448b033",
+    "candidate": "963135d2d8a4ee8e52e3a31575bc7162ba8d04830c369a9c86c4fb0a1f4b65e3"
+  },
+  "rounds": 41,
+  "samples": [
+    {
+      "round": 0,
+      "variant": "baseline",
+      "workload": "group_by_64_groups_20k_rows",
+      "ns_per_iter": 5967479.1,
+      "digest": 7965984153634792983
+    },
+    {
+      "round": 0,
+      "variant": "baseline",
+      "workload": "group_by_512_groups_20k_rows_having",
+      "ns_per_iter": 7200820.8,
+      "digest": 5083474362063951928
+    },
+    {
+      "round": 0,
+      "variant": "baseline",
+      "workload": "ungrouped_aggregate_20k_rows",
+      "ns_per_iter": 5868547.2,
+      "digest": 12679414362903335404
+    },
+    {
+      "round": 0,
+      "variant": "candidate",
+      "workload": "group_by_64_groups_20k_rows",
+      "ns_per_iter": 5903595.8,
+      "digest": 7965984153634792983
+    },
+    {
+      "round": 0,
+      "variant": "candidate",
+      "workload": "group_by_512_groups_20k_rows_having",
+      "ns_per_iter": 7123679.1,
+      "digest": 5083474362063951928
+    },
+    {
+      "round": 0,
+      "variant": "candidate",
+      "workload": "ungrouped_aggregate_20k_rows",
+      "ns_per_iter": 5823130.53,
+      "digest": 12679414362903335404
+    },
+    {
+      "round": 1,
+      "variant": "candidate",
+      "workload": "group_by_64_groups_20k_rows",
+      "ns_per_iter": 5712212.5,
+      "digest": 7965984153634792983
+    },
+    {
+      "round": 1,
+      "variant": "candidate",
+      "workload": "group_by_512_groups_20k_rows_having",
+      "ns_per_iter": 6707379.2,
+      "digest": 5083474362063951928
+    },
+    {
+      "round": 1,
+      "variant": "candidate",
+      "workload": "ungrouped_aggregate_20k_rows",
+      "ns_per_iter": 5868883.33,
+      "digest": 12679414362903335404
+    },
+    {
+      "round": 1,
+      "variant": "baseline",
+      "workload": "group_by_64_groups_20k_rows",
+      "ns_per_iter": 6289212.5,
+      "digest": 7965984153634792983
+    },
+    {
+      "round": 1,
+      "variant": "baseline",
+      "workload": "group_by_512_groups_20k_rows_having",
+      "ns_per_iter": 6885545.8,
+      "digest": 5083474362063951928
+    },
+    {
+      "round": 1,
+      "variant": "baseline",
+      "workload": "ungrouped_aggregate_20k_rows",
+      "ns_per_iter": 5935547.2,
+      "digest": 12679414362903335404
+    },
+    {
+      "round": 2,
+      "variant": "baseline",
+      "workload": "group_by_64_groups_20k_rows",
+      "ns_per_iter": 5997470.8,
+      "digest": 7965984153634792983
+    },
+    {
+      "round": 2,
+      "variant": "baseline",
+      "workload": "group_by_512_groups_20k_rows_having",
+      "ns_per_iter": 7481666.6,
+      "digest": 5083474362063951928
+    },
+    {
+      "round": 2,
+      "variant": "baseline",
+      "workload": "ungrouped_aggregate_20k_rows",
+      "ns_per_iter": 5981519.47,
+      "digest": 12679414362903335404
+    },
+    {
+      "round": 2,
+      "variant": "candidate",
+      "workload": "group_by_64_groups_20k_rows",
+      "ns_per_iter": 5884850.0,
+      "digest": 7965984153634792983
+    },
+    {
+      "round": 2,
+      "variant": "candidate",
+      "workload": "group_by_512_groups_20k_rows_having",
+      "ns_per_iter": 7018766.7,
+      "digest": 5083474362063951928
+    },
+    {
+      "round": 2,
+      "variant": "candidate",
+      "workload": "ungrouped_aggregate_20k_rows",
+      "ns_per_iter": 6025552.8,
+      "digest": 12679414362903335404
+    },
+    {
+      "round": 3,
+      "variant": "candidate",
+      "workload": "group_by_64_groups_20k_rows",
+      "ns_per_iter": 5758800.0,
+      "digest": 7965984153634792983
+    },
+    {
+      "round": 3,
+      "variant": "candidate",
+      "workload": "group_by_512_groups_20k_rows_having",
+      "ns_per_iter": 6919408.3,
+      "digest": 5083474362063951928
+    },
+    {
+      "round": 3,
+      "variant": "candidate",
+      "workload": "ungrouped_aggregate_20k_rows",
+      "ns_per_iter": 5817272.2,
+      "digest": 12679414362903335404
+    },
+    {
+      "round": 3,
+      "variant": "baseline",
+      "workload": "group_by_64_groups_20k_rows",
+      "ns_per_iter": 6064125.0,
+      "digest": 7965984153634792983
+    },
+    {
+      "round": 3,
+      "variant": "baseline",
+      "workload": "group_by_512_groups_20k_rows_having",
+      "ns_per_iter": 7550241.7,
+      "digest": 5083474362063951928
+    },
+    {
+      "round": 3,
+      "variant": "baseline",
+      "workload": "ungrouped_aggregate_20k_rows",
+      "ns_per_iter": 6078963.87,
+      "digest": 12679414362903335404
+    },
+    {
+      "round": 4,
+      "variant": "baseline",
+      "workload": "group_by_64_groups_20k_rows",
+      "ns_per_iter": 6086041.6,
+      "digest": 7965984153634792983
+    },
+    {
+      "round": 4,
+      "variant": "baseline",
+      "workload": "group_by_512_groups_20k_rows_having",
+      "ns_per_iter": 6993045.8,
+      "digest": 5083474362063951928
+    },
+    {
+      "round": 4,
+      "variant": "baseline",
+      "workload": "ungrouped_aggregate_20k_rows",
+      "ns_per_iter": 5862000.0,
+      "digest": 12679414362903335404
+    },
+    {
+      "round": 4,
+      "variant": "candidate",
+      "workload": "group_by_64_groups_20k_rows",
+      "ns_per_iter": 5906795.8,
+      "digest": 7965984153634792983
+    },
+    {
+      "round": 4,
+      "variant": "candidate",
+      "workload": "group_by_512_groups_20k_rows_having",
+      "ns_per_iter": 7328133.4,
+      "digest": 5083474362063951928
+    },
+    {
+      "round": 4,
+      "variant": "candidate",
+      "workload": "ungrouped_aggregate_20k_rows",
+      "ns_per_iter": 6453983.33,
+      "digest": 12679414362903335404
+    },
+    {
+      "round": 5,
+      "variant": "candidate",
+      "workload": "group_by_64_groups_20k_rows",
+      "ns_per_iter": 5624458.4,
+      "digest": 7965984153634792983
+    },
+    {
+      "round": 5,
+      "variant": "candidate",
+      "workload": "group_by_512_groups_20k_rows_having",
+      "ns_per_iter": 6629225.0,
+      "digest": 5083474362063951928
+    },
+    {
+      "round": 5,
+      "variant": "candidate",
+      "workload": "ungrouped_aggregate_20k_rows",
+      "ns_per_iter": 5814263.87,
+      "digest": 12679414362903335404
+    },
+    {
+      "round": 5,
+      "variant": "baseline",
+      "workload": "group_by_64_groups_20k_rows",
+      "ns_per_iter": 5871250.0,
+      "digest": 7965984153634792983
+    },
+    {
+      "round": 5,
+      "variant": "baseline",
+      "workload": "group_by_512_groups_20k_rows_having",
+      "ns_per_iter": 7245583.4,
+      "digest": 5083474362063951928
+    },
+    {
+      "round": 5,
+      "variant": "baseline",
+      "workload": "ungrouped_aggregate_20k_rows",
+      "ns_per_iter": 5654113.93,
+      "digest": 12679414362903335404
+    },
+    {
+      "round": 6,
+      "variant": "baseline",
+      "workload": "group_by_64_groups_20k_rows",
+      "ns_per_iter": 5715275.0,
+      "digest": 7965984153634792983
+    },
+    {
+      "round": 6,
+      "variant": "baseline",
+      "workload": "group_by_512_groups_20k_rows_having",
+      "ns_per_iter": 7000183.3,
+      "digest": 5083474362063951928
+    },
+    {
+      "round": 6,
+      "variant": "baseline",
+      "workload": "ungrouped_aggregate_20k_rows",
+      "ns_per_iter": 6012955.53,
+      "digest": 12679414362903335404
+    },
+    {
+      "round": 6,
+      "variant": "candidate",
+      "workload": "group_by_64_groups_20k_rows",
+      "ns_per_iter": 5945087.5,
+      "digest": 7965984153634792983
+    },
+    {
+      "round": 6,
+      "variant": "candidate",
+      "workload": "group_by_512_groups_20k_rows_having",
+      "ns_per_iter": 7158666.6,
+      "digest": 5083474362063951928
+    },
+    {
+      "round": 6,
+      "variant": "candidate",
+      "workload": "ungrouped_aggregate_20k_rows",
+      "ns_per_iter": 6199583.33,
+      "digest": 12679414362903335404
+    },
+    {
+      "round": 7,
+      "variant": "candidate",
+      "workload": "group_by_64_groups_20k_rows",
+      "ns_per_iter": 5943737.5,
+      "digest": 7965984153634792983
+    },
+    {
+      "round": 7,
+      "variant": "candidate",
+      "workload": "group_by_512_groups_20k_rows_having",
+      "ns_per_iter": 6965950.0,
+      "digest": 5083474362063951928
+    },
+    {
+      "round": 7,
+      "variant": "candidate",
+      "workload": "ungrouped_aggregate_20k_rows",
+      "ns_per_iter": 5947711.13,
+      "digest": 12679414362903335404
+    },
+    {
+      "round": 7,
+      "variant": "baseline",
+      "workload": "group_by_64_groups_20k_rows",
+      "ns_per_iter": 5697720.8,
+      "digest": 7965984153634792983
+    },
+    {
+      "round": 7,
+      "variant": "baseline",
+      "workload": "group_by_512_groups_20k_rows_having",
+      "ns_per_iter": 6499162.5,
+      "digest": 5083474362063951928
+    },
+    {
+      "round": 7,
+      "variant": "baseline",
+      "workload": "ungrouped_aggregate_20k_rows",
+      "ns_per_iter": 5464913.87,
+      "digest": 12679414362903335404
+    },
+    {
+      "round": 8,
+      "variant": "baseline",
+      "workload": "group_by_64_groups_20k_rows",
+      "ns_per_iter": 5469425.0,
+      "digest": 7965984153634792983
+    },
+    {
+      "round": 8,
+      "variant": "baseline",
+      "workload": "group_by_512_groups_20k_rows_having",
+      "ns_per_iter": 6472104.1,
+      "digest": 5083474362063951928
+    },
+    {
+      "round": 8,
+      "variant": "baseline",
+      "workload": "ungrouped_aggregate_20k_rows",
+      "ns_per_iter": 5277005.53,
+      "digest": 12679414362903335404
+    },
+    {
+      "round": 8,
+      "variant": "candidate",
+      "workload": "group_by_64_groups_20k_rows",
+      "ns_per_iter": 5127441.7,
+      "digest": 7965984153634792983
+    },
+    {
+      "round": 8,
+      "variant": "candidate",
+      "workload": "group_by_512_groups_20k_rows_having",
+      "ns_per_iter": 6140770.8,
+      "digest": 5083474362063951928
+    },
+    {
+      "round": 8,
+      "variant": "candidate",
+      "workload": "ungrouped_aggregate_20k_rows",
+      "ns_per_iter": 5382244.4,
+      "digest": 12679414362903335404
+    },
+    {
+      "round": 9,
+      "variant": "candidate",
+      "workload": "group_by_64_groups_20k_rows",
+      "ns_per_iter": 5298875.0,
+      "digest": 7965984153634792983
+    },
+    {
+      "round": 9,
+      "variant": "candidate",
+      "workload": "group_by_512_groups_20k_rows_having",
+      "ns_per_iter": 6224700.0,
+      "digest": 5083474362063951928
+    },
+    {
+      "round": 9,
+      "variant": "candidate",
+      "workload": "ungrouped_aggregate_20k_rows",
+      "ns_per_iter": 5542808.33,
+      "digest": 12679414362903335404
+    },
+    {
+      "round": 9,
+      "variant": "baseline",
+      "workload": "group_by_64_groups_20k_rows",
+      "ns_per_iter": 5583866.7,
+      "digest": 7965984153634792983
+    },
+    {
+      "round": 9,
+      "variant": "baseline",
+      "workload": "group_by_512_groups_20k_rows_having",
+      "ns_per_iter": 5831875.0,
+      "digest": 5083474362063951928
+    },
+    {
+      "round": 9,
+      "variant": "baseline",
+      "workload": "ungrouped_aggregate_20k_rows",
+      "ns_per_iter": 5025100.0,
+      "digest": 12679414362903335404
+    },
+    {
+      "round": 10,
+      "variant": "baseline",
+      "workload": "group_by_64_groups_20k_rows",
+      "ns_per_iter": 4847616.7,
+      "digest": 7965984153634792983
+    },
+    {
+      "round": 10,
+      "variant": "baseline",
+      "workload": "group_by_512_groups_20k_rows_having",
+      "ns_per_iter": 5587816.7,
+      "digest": 5083474362063951928
+    },
+    {
+      "round": 10,
+      "variant": "baseline",
+      "workload": "ungrouped_aggregate_20k_rows",
+      "ns_per_iter": 5149852.8,
+      "digest": 12679414362903335404
+    },
+    {
+      "round": 10,
+      "variant": "candidate",
+      "workload": "group_by_64_groups_20k_rows",
+      "ns_per_iter": 4931275.0,
+      "digest": 7965984153634792983
+    },
+    {
+      "round": 10,
+      "variant": "candidate",
+      "workload": "group_by_512_groups_20k_rows_having",
+      "ns_per_iter": 5310279.2,
+      "digest": 5083474362063951928
+    },
+    {
+      "round": 10,
+      "variant": "candidate",
+      "workload": "ungrouped_aggregate_20k_rows",
+      "ns_per_iter": 4971613.87,
+      "digest": 12679414362903335404
+    },
+    {
+      "round": 11,
+      "variant": "candidate",
+      "workload": "group_by_64_groups_20k_rows",
+      "ns_per_iter": 5005141.6,
+      "digest": 7965984153634792983
+    },
+    {
+      "round": 11,
+      "variant": "candidate",
+      "workload": "group_by_512_groups_20k_rows_having",
+      "ns_per_iter": 5408495.8,
+      "digest": 5083474362063951928
+    },
+    {
+      "round": 11,
+      "variant": "candidate",
+      "workload": "ungrouped_aggregate_20k_rows",
+      "ns_per_iter": 4692536.07,
+      "digest": 12679414362903335404
+    },
+    {
+      "round": 11,
+      "variant": "baseline",
+      "workload": "group_by_64_groups_20k_rows",
+      "ns_per_iter": 4818575.0,
+      "digest": 7965984153634792983
+    },
+    {
+      "round": 11,
+      "variant": "baseline",
+      "workload": "group_by_512_groups_20k_rows_having",
+      "ns_per_iter": 5538137.5,
+      "digest": 5083474362063951928
+    },
+    {
+      "round": 11,
+      "variant": "baseline",
+      "workload": "ungrouped_aggregate_20k_rows",
+      "ns_per_iter": 4420386.13,
+      "digest": 12679414362903335404
+    },
+    {
+      "round": 12,
+      "variant": "baseline",
+      "workload": "group_by_64_groups_20k_rows",
+      "ns_per_iter": 4676933.3,
+      "digest": 7965984153634792983
+    },
+    {
+      "round": 12,
+      "variant": "baseline",
+      "workload": "group_by_512_groups_20k_rows_having",
+      "ns_per_iter": 5207779.2,
+      "digest": 5083474362063951928
+    },
+    {
+      "round": 12,
+      "variant": "baseline",
+      "workload": "ungrouped_aggregate_20k_rows",
+      "ns_per_iter": 4829000.0,
+      "digest": 12679414362903335404
+    },
+    {
+      "round": 12,
+      "variant": "candidate",
+      "workload": "group_by_64_groups_20k_rows",
+      "ns_per_iter": 4495470.9,
+      "digest": 7965984153634792983
+    },
+    {
+      "round": 12,
+      "variant": "candidate",
+      "workload": "group_by_512_groups_20k_rows_having",
+      "ns_per_iter": 5072858.4,
+      "digest": 5083474362063951928
+    },
+    {
+      "round": 12,
+      "variant": "candidate",
+      "workload": "ungrouped_aggregate_20k_rows",
+      "ns_per_iter": 4688097.2,
+      "digest": 12679414362903335404
+    },
+    {
+      "round": 13,
+      "variant": "candidate",
+      "workload": "group_by_64_groups_20k_rows",
+      "ns_per_iter": 5213541.6,
+      "digest": 7965984153634792983
+    },
+    {
+      "round": 13,
+      "variant": "candidate",
+      "workload": "group_by_512_groups_20k_rows_having",
+      "ns_per_iter": 4898391.6,
+      "digest": 5083474362063951928
+    },
+    {
+      "round": 13,
+      "variant": "candidate",
+      "workload": "ungrouped_aggregate_20k_rows",
+      "ns_per_iter": 4408211.13,
+      "digest": 12679414362903335404
+    },
+    {
+      "round": 13,
+      "variant": "baseline",
+      "workload": "group_by_64_groups_20k_rows",
+      "ns_per_iter": 4869195.9,
+      "digest": 7965984153634792983
+    },
+    {
+      "round": 13,
+      "variant": "baseline",
+      "workload": "group_by_512_groups_20k_rows_having",
+      "ns_per_iter": 5387466.7,
+      "digest": 5083474362063951928
+    },
+    {
+      "round": 13,
+      "variant": "baseline",
+      "workload": "ungrouped_aggregate_20k_rows",
+      "ns_per_iter": 4786450.0,
+      "digest": 12679414362903335404
+    },
+    {
+      "round": 14,
+      "variant": "baseline",
+      "workload": "group_by_64_groups_20k_rows",
+      "ns_per_iter": 4581700.0,
+      "digest": 7965984153634792983
+    },
+    {
+      "round": 14,
+      "variant": "baseline",
+      "workload": "group_by_512_groups_20k_rows_having",
+      "ns_per_iter": 5629104.1,
+      "digest": 5083474362063951928
+    },
+    {
+      "round": 14,
+      "variant": "baseline",
+      "workload": "ungrouped_aggregate_20k_rows",
+      "ns_per_iter": 4602433.33,
+      "digest": 12679414362903335404
+    },
+    {
+      "round": 14,
+      "variant": "candidate",
+      "workload": "group_by_64_groups_20k_rows",
+      "ns_per_iter": 4438945.8,
+      "digest": 7965984153634792983
+    },
+    {
+      "round": 14,
+      "variant": "candidate",
+      "workload": "group_by_512_groups_20k_rows_having",
+      "ns_per_iter": 5233341.6,
+      "digest": 5083474362063951928
+    },
+    {
+      "round": 14,
+      "variant": "candidate",
+      "workload": "ungrouped_aggregate_20k_rows",
+      "ns_per_iter": 4407119.47,
+      "digest": 12679414362903335404
+    },
+    {
+      "round": 15,
+      "variant": "candidate",
+      "workload": "group_by_64_groups_20k_rows",
+      "ns_per_iter": 4304745.8,
+      "digest": 7965984153634792983
+    },
+    {
+      "round": 15,
+      "variant": "candidate",
+      "workload": "group_by_512_groups_20k_rows_having",
+      "ns_per_iter": 5369162.5,
+      "digest": 5083474362063951928
+    },
+    {
+      "round": 15,
+      "variant": "candidate",
+      "workload": "ungrouped_aggregate_20k_rows",
+      "ns_per_iter": 4584944.47,
+      "digest": 12679414362903335404
+    },
+    {
+      "round": 15,
+      "variant": "baseline",
+      "workload": "group_by_64_groups_20k_rows",
+      "ns_per_iter": 4781070.9,
+      "digest": 7965984153634792983
+    },
+    {
+      "round": 15,
+      "variant": "baseline",
+      "workload": "group_by_512_groups_20k_rows_having",
+      "ns_per_iter": 5202037.5,
+      "digest": 5083474362063951928
+    },
+    {
+      "round": 15,
+      "variant": "baseline",
+      "workload": "ungrouped_aggregate_20k_rows",
+      "ns_per_iter": 4732041.67,
+      "digest": 12679414362903335404
+    },
+    {
+      "round": 16,
+      "variant": "baseline",
+      "workload": "group_by_64_groups_20k_rows",
+      "ns_per_iter": 4788729.2,
+      "digest": 7965984153634792983
+    },
+    {
+      "round": 16,
+      "variant": "baseline",
+      "workload": "group_by_512_groups_20k_rows_having",
+      "ns_per_iter": 5365466.7,
+      "digest": 5083474362063951928
+    },
+    {
+      "round": 16,
+      "variant": "baseline",
+      "workload": "ungrouped_aggregate_20k_rows",
+      "ns_per_iter": 4540038.87,
+      "digest": 12679414362903335404
+    },
+    {
+      "round": 16,
+      "variant": "candidate",
+      "workload": "group_by_64_groups_20k_rows",
+      "ns_per_iter": 4945575.0,
+      "digest": 7965984153634792983
+    },
+    {
+      "round": 16,
+      "variant": "candidate",
+      "workload": "group_by_512_groups_20k_rows_having",
+      "ns_per_iter": 5665333.4,
+      "digest": 5083474362063951928
+    },
+    {
+      "round": 16,
+      "variant": "candidate",
+      "workload": "ungrouped_aggregate_20k_rows",
+      "ns_per_iter": 4702286.07,
+      "digest": 12679414362903335404
+    },
+    {
+      "round": 17,
+      "variant": "candidate",
+      "workload": "group_by_64_groups_20k_rows",
+      "ns_per_iter": 4890425.0,
+      "digest": 7965984153634792983
+    },
+    {
+      "round": 17,
+      "variant": "candidate",
+      "workload": "group_by_512_groups_20k_rows_having",
+      "ns_per_iter": 5184258.4,
+      "digest": 5083474362063951928
+    },
+    {
+      "round": 17,
+      "variant": "candidate",
+      "workload": "ungrouped_aggregate_20k_rows",
+      "ns_per_iter": 4768211.07,
+      "digest": 12679414362903335404
+    },
+    {
+      "round": 17,
+      "variant": "baseline",
+      "workload": "group_by_64_groups_20k_rows",
+      "ns_per_iter": 4847891.7,
+      "digest": 7965984153634792983
+    },
+    {
+      "round": 17,
+      "variant": "baseline",
+      "workload": "group_by_512_groups_20k_rows_having",
+      "ns_per_iter": 5274208.3,
+      "digest": 5083474362063951928
+    },
+    {
+      "round": 17,
+      "variant": "baseline",
+      "workload": "ungrouped_aggregate_20k_rows",
+      "ns_per_iter": 4612594.47,
+      "digest": 12679414362903335404
+    },
+    {
+      "round": 18,
+      "variant": "baseline",
+      "workload": "group_by_64_groups_20k_rows",
+      "ns_per_iter": 4439608.4,
+      "digest": 7965984153634792983
+    },
+    {
+      "round": 18,
+      "variant": "baseline",
+      "workload": "group_by_512_groups_20k_rows_having",
+      "ns_per_iter": 5088595.9,
+      "digest": 5083474362063951928
+    },
+    {
+      "round": 18,
+      "variant": "baseline",
+      "workload": "ungrouped_aggregate_20k_rows",
+      "ns_per_iter": 4857758.33,
+      "digest": 12679414362903335404
+    },
+    {
+      "round": 18,
+      "variant": "candidate",
+      "workload": "group_by_64_groups_20k_rows",
+      "ns_per_iter": 4698929.2,
+      "digest": 7965984153634792983
+    },
+    {
+      "round": 18,
+      "variant": "candidate",
+      "workload": "group_by_512_groups_20k_rows_having",
+      "ns_per_iter": 5648104.2,
+      "digest": 5083474362063951928
+    },
+    {
+      "round": 18,
+      "variant": "candidate",
+      "workload": "ungrouped_aggregate_20k_rows",
+      "ns_per_iter": 4987669.4,
+      "digest": 12679414362903335404
+    },
+    {
+      "round": 19,
+      "variant": "candidate",
+      "workload": "group_by_64_groups_20k_rows",
+      "ns_per_iter": 5058316.7,
+      "digest": 7965984153634792983
+    },
+    {
+      "round": 19,
+      "variant": "candidate",
+      "workload": "group_by_512_groups_20k_rows_having",
+      "ns_per_iter": 6757316.7,
+      "digest": 5083474362063951928
+    },
+    {
+      "round": 19,
+      "variant": "candidate",
+      "workload": "ungrouped_aggregate_20k_rows",
+      "ns_per_iter": 5091555.53,
+      "digest": 12679414362903335404
+    },
+    {
+      "round": 19,
+      "variant": "baseline",
+      "workload": "group_by_64_groups_20k_rows",
+      "ns_per_iter": 5197408.3,
+      "digest": 7965984153634792983
+    },
+    {
+      "round": 19,
+      "variant": "baseline",
+      "workload": "group_by_512_groups_20k_rows_having",
+      "ns_per_iter": 6098250.0,
+      "digest": 5083474362063951928
+    },
+    {
+      "round": 19,
+      "variant": "baseline",
+      "workload": "ungrouped_aggregate_20k_rows",
+      "ns_per_iter": 5207358.33,
+      "digest": 12679414362903335404
+    },
+    {
+      "round": 20,
+      "variant": "baseline",
+      "workload": "group_by_64_groups_20k_rows",
+      "ns_per_iter": 5653366.7,
+      "digest": 7965984153634792983
+    },
+    {
+      "round": 20,
+      "variant": "baseline",
+      "workload": "group_by_512_groups_20k_rows_having",
+      "ns_per_iter": 6680575.0,
+      "digest": 5083474362063951928
+    },
+    {
+      "round": 20,
+      "variant": "baseline",
+      "workload": "ungrouped_aggregate_20k_rows",
+      "ns_per_iter": 5273708.33,
+      "digest": 12679414362903335404
+    },
+    {
+      "round": 20,
+      "variant": "candidate",
+      "workload": "group_by_64_groups_20k_rows",
+      "ns_per_iter": 5475458.3,
+      "digest": 7965984153634792983
+    },
+    {
+      "round": 20,
+      "variant": "candidate",
+      "workload": "group_by_512_groups_20k_rows_having",
+      "ns_per_iter": 6258450.0,
+      "digest": 5083474362063951928
+    },
+    {
+      "round": 20,
+      "variant": "candidate",
+      "workload": "ungrouped_aggregate_20k_rows",
+      "ns_per_iter": 5263088.87,
+      "digest": 12679414362903335404
+    },
+    {
+      "round": 21,
+      "variant": "candidate",
+      "workload": "group_by_64_groups_20k_rows",
+      "ns_per_iter": 5721325.0,
+      "digest": 7965984153634792983
+    },
+    {
+      "round": 21,
+      "variant": "candidate",
+      "workload": "group_by_512_groups_20k_rows_having",
+      "ns_per_iter": 6805754.2,
+      "digest": 5083474362063951928
+    },
+    {
+      "round": 21,
+      "variant": "candidate",
+      "workload": "ungrouped_aggregate_20k_rows",
+      "ns_per_iter": 6400547.27,
+      "digest": 12679414362903335404
+    },
+    {
+      "round": 21,
+      "variant": "baseline",
+      "workload": "group_by_64_groups_20k_rows",
+      "ns_per_iter": 6036575.0,
+      "digest": 7965984153634792983
+    },
+    {
+      "round": 21,
+      "variant": "baseline",
+      "workload": "group_by_512_groups_20k_rows_having",
+      "ns_per_iter": 7723541.7,
+      "digest": 5083474362063951928
+    },
+    {
+      "round": 21,
+      "variant": "baseline",
+      "workload": "ungrouped_aggregate_20k_rows",
+      "ns_per_iter": 6247641.67,
+      "digest": 12679414362903335404
+    },
+    {
+      "round": 22,
+      "variant": "baseline",
+      "workload": "group_by_64_groups_20k_rows",
+      "ns_per_iter": 5874916.7,
+      "digest": 7965984153634792983
+    },
+    {
+      "round": 22,
+      "variant": "baseline",
+      "workload": "group_by_512_groups_20k_rows_having",
+      "ns_per_iter": 6214420.8,
+      "digest": 5083474362063951928
+    },
+    {
+      "round": 22,
+      "variant": "baseline",
+      "workload": "ungrouped_aggregate_20k_rows",
+      "ns_per_iter": 5557277.8,
+      "digest": 12679414362903335404
+    },
+    {
+      "round": 22,
+      "variant": "candidate",
+      "workload": "group_by_64_groups_20k_rows",
+      "ns_per_iter": 5017270.9,
+      "digest": 7965984153634792983
+    },
+    {
+      "round": 22,
+      "variant": "candidate",
+      "workload": "group_by_512_groups_20k_rows_having",
+      "ns_per_iter": 6655091.7,
+      "digest": 5083474362063951928
+    },
+    {
+      "round": 22,
+      "variant": "candidate",
+      "workload": "ungrouped_aggregate_20k_rows",
+      "ns_per_iter": 5624188.87,
+      "digest": 12679414362903335404
+    },
+    {
+      "round": 23,
+      "variant": "candidate",
+      "workload": "group_by_64_groups_20k_rows",
+      "ns_per_iter": 5413116.7,
+      "digest": 7965984153634792983
+    },
+    {
+      "round": 23,
+      "variant": "candidate",
+      "workload": "group_by_512_groups_20k_rows_having",
+      "ns_per_iter": 6066720.8,
+      "digest": 5083474362063951928
+    },
+    {
+      "round": 23,
+      "variant": "candidate",
+      "workload": "ungrouped_aggregate_20k_rows",
+      "ns_per_iter": 5630252.73,
+      "digest": 12679414362903335404
+    },
+    {
+      "round": 23,
+      "variant": "baseline",
+      "workload": "group_by_64_groups_20k_rows",
+      "ns_per_iter": 5413037.5,
+      "digest": 7965984153634792983
+    },
+    {
+      "round": 23,
+      "variant": "baseline",
+      "workload": "group_by_512_groups_20k_rows_having",
+      "ns_per_iter": 6392845.8,
+      "digest": 5083474362063951928
+    },
+    {
+      "round": 23,
+      "variant": "baseline",
+      "workload": "ungrouped_aggregate_20k_rows",
+      "ns_per_iter": 5620794.4,
+      "digest": 12679414362903335404
+    },
+    {
+      "round": 24,
+      "variant": "baseline",
+      "workload": "group_by_64_groups_20k_rows",
+      "ns_per_iter": 5823479.2,
+      "digest": 7965984153634792983
+    },
+    {
+      "round": 24,
+      "variant": "baseline",
+      "workload": "group_by_512_groups_20k_rows_having",
+      "ns_per_iter": 7147316.7,
+      "digest": 5083474362063951928
+    },
+    {
+      "round": 24,
+      "variant": "baseline",
+      "workload": "ungrouped_aggregate_20k_rows",
+      "ns_per_iter": 5819805.6,
+      "digest": 12679414362903335404
+    },
+    {
+      "round": 24,
+      "variant": "candidate",
+      "workload": "group_by_64_groups_20k_rows",
+      "ns_per_iter": 5995550.0,
+      "digest": 7965984153634792983
+    },
+    {
+      "round": 24,
+      "variant": "candidate",
+      "workload": "group_by_512_groups_20k_rows_having",
+      "ns_per_iter": 7052016.7,
+      "digest": 5083474362063951928
+    },
+    {
+      "round": 24,
+      "variant": "candidate",
+      "workload": "ungrouped_aggregate_20k_rows",
+      "ns_per_iter": 5907913.87,
+      "digest": 12679414362903335404
+    },
+    {
+      "round": 25,
+      "variant": "candidate",
+      "workload": "group_by_64_groups_20k_rows",
+      "ns_per_iter": 5759795.8,
+      "digest": 7965984153634792983
+    },
+    {
+      "round": 25,
+      "variant": "candidate",
+      "workload": "group_by_512_groups_20k_rows_having",
+      "ns_per_iter": 6463658.3,
+      "digest": 5083474362063951928
+    },
+    {
+      "round": 25,
+      "variant": "candidate",
+      "workload": "ungrouped_aggregate_20k_rows",
+      "ns_per_iter": 5710677.8,
+      "digest": 12679414362903335404
+    },
+    {
+      "round": 25,
+      "variant": "baseline",
+      "workload": "group_by_64_groups_20k_rows",
+      "ns_per_iter": 5693691.6,
+      "digest": 7965984153634792983
+    },
+    {
+      "round": 25,
+      "variant": "baseline",
+      "workload": "group_by_512_groups_20k_rows_having",
+      "ns_per_iter": 6713516.7,
+      "digest": 5083474362063951928
+    },
+    {
+      "round": 25,
+      "variant": "baseline",
+      "workload": "ungrouped_aggregate_20k_rows",
+      "ns_per_iter": 5343752.8,
+      "digest": 12679414362903335404
+    },
+    {
+      "round": 26,
+      "variant": "baseline",
+      "workload": "group_by_64_groups_20k_rows",
+      "ns_per_iter": 5802625.0,
+      "digest": 7965984153634792983
+    },
+    {
+      "round": 26,
+      "variant": "baseline",
+      "workload": "group_by_512_groups_20k_rows_having",
+      "ns_per_iter": 6201533.4,
+      "digest": 5083474362063951928
+    },
+    {
+      "round": 26,
+      "variant": "baseline",
+      "workload": "ungrouped_aggregate_20k_rows",
+      "ns_per_iter": 5263913.87,
+      "digest": 12679414362903335404
+    },
+    {
+      "round": 26,
+      "variant": "candidate",
+      "workload": "group_by_64_groups_20k_rows",
+      "ns_per_iter": 5308183.4,
+      "digest": 7965984153634792983
+    },
+    {
+      "round": 26,
+      "variant": "candidate",
+      "workload": "group_by_512_groups_20k_rows_having",
+      "ns_per_iter": 6043891.7,
+      "digest": 5083474362063951928
+    },
+    {
+      "round": 26,
+      "variant": "candidate",
+      "workload": "ungrouped_aggregate_20k_rows",
+      "ns_per_iter": 5230780.6,
+      "digest": 12679414362903335404
+    },
+    {
+      "round": 27,
+      "variant": "candidate",
+      "workload": "group_by_64_groups_20k_rows",
+      "ns_per_iter": 5390041.6,
+      "digest": 7965984153634792983
+    },
+    {
+      "round": 27,
+      "variant": "candidate",
+      "workload": "group_by_512_groups_20k_rows_having",
+      "ns_per_iter": 6190716.6,
+      "digest": 5083474362063951928
+    },
+    {
+      "round": 27,
+      "variant": "candidate",
+      "workload": "ungrouped_aggregate_20k_rows",
+      "ns_per_iter": 4986544.47,
+      "digest": 12679414362903335404
+    },
+    {
+      "round": 27,
+      "variant": "baseline",
+      "workload": "group_by_64_groups_20k_rows",
+      "ns_per_iter": 4697258.3,
+      "digest": 7965984153634792983
+    },
+    {
+      "round": 27,
+      "variant": "baseline",
+      "workload": "group_by_512_groups_20k_rows_having",
+      "ns_per_iter": 5525433.3,
+      "digest": 5083474362063951928
+    },
+    {
+      "round": 27,
+      "variant": "baseline",
+      "workload": "ungrouped_aggregate_20k_rows",
+      "ns_per_iter": 4383411.13,
+      "digest": 12679414362903335404
+    },
+    {
+      "round": 28,
+      "variant": "baseline",
+      "workload": "group_by_64_groups_20k_rows",
+      "ns_per_iter": 4739408.3,
+      "digest": 7965984153634792983
+    },
+    {
+      "round": 28,
+      "variant": "baseline",
+      "workload": "group_by_512_groups_20k_rows_having",
+      "ns_per_iter": 5501929.1,
+      "digest": 5083474362063951928
+    },
+    {
+      "round": 28,
+      "variant": "baseline",
+      "workload": "ungrouped_aggregate_20k_rows",
+      "ns_per_iter": 4915658.33,
+      "digest": 12679414362903335404
+    },
+    {
+      "round": 28,
+      "variant": "candidate",
+      "workload": "group_by_64_groups_20k_rows",
+      "ns_per_iter": 4871850.0,
+      "digest": 7965984153634792983
+    },
+    {
+      "round": 28,
+      "variant": "candidate",
+      "workload": "group_by_512_groups_20k_rows_having",
+      "ns_per_iter": 5085262.5,
+      "digest": 5083474362063951928
+    },
+    {
+      "round": 28,
+      "variant": "candidate",
+      "workload": "ungrouped_aggregate_20k_rows",
+      "ns_per_iter": 4495438.93,
+      "digest": 12679414362903335404
+    },
+    {
+      "round": 29,
+      "variant": "candidate",
+      "workload": "group_by_64_groups_20k_rows",
+      "ns_per_iter": 4324045.9,
+      "digest": 7965984153634792983
+    },
+    {
+      "round": 29,
+      "variant": "candidate",
+      "workload": "group_by_512_groups_20k_rows_having",
+      "ns_per_iter": 5432683.3,
+      "digest": 5083474362063951928
+    },
+    {
+      "round": 29,
+      "variant": "candidate",
+      "workload": "ungrouped_aggregate_20k_rows",
+      "ns_per_iter": 4355844.4,
+      "digest": 12679414362903335404
+    },
+    {
+      "round": 29,
+      "variant": "baseline",
+      "workload": "group_by_64_groups_20k_rows",
+      "ns_per_iter": 4649387.5,
+      "digest": 7965984153634792983
+    },
+    {
+      "round": 29,
+      "variant": "baseline",
+      "workload": "group_by_512_groups_20k_rows_having",
+      "ns_per_iter": 5444904.1,
+      "digest": 5083474362063951928
+    },
+    {
+      "round": 29,
+      "variant": "baseline",
+      "workload": "ungrouped_aggregate_20k_rows",
+      "ns_per_iter": 4534147.2,
+      "digest": 12679414362903335404
+    },
+    {
+      "round": 30,
+      "variant": "baseline",
+      "workload": "group_by_64_groups_20k_rows",
+      "ns_per_iter": 4617458.4,
+      "digest": 7965984153634792983
+    },
+    {
+      "round": 30,
+      "variant": "baseline",
+      "workload": "group_by_512_groups_20k_rows_having",
+      "ns_per_iter": 5429354.1,
+      "digest": 5083474362063951928
+    },
+    {
+      "round": 30,
+      "variant": "baseline",
+      "workload": "ungrouped_aggregate_20k_rows",
+      "ns_per_iter": 4596425.0,
+      "digest": 12679414362903335404
+    },
+    {
+      "round": 30,
+      "variant": "candidate",
+      "workload": "group_by_64_groups_20k_rows",
+      "ns_per_iter": 4278920.9,
+      "digest": 7965984153634792983
+    },
+    {
+      "round": 30,
+      "variant": "candidate",
+      "workload": "group_by_512_groups_20k_rows_having",
+      "ns_per_iter": 4801912.5,
+      "digest": 5083474362063951928
+    },
+    {
+      "round": 30,
+      "variant": "candidate",
+      "workload": "ungrouped_aggregate_20k_rows",
+      "ns_per_iter": 4131975.0,
+      "digest": 12679414362903335404
+    },
+    {
+      "round": 31,
+      "variant": "candidate",
+      "workload": "group_by_64_groups_20k_rows",
+      "ns_per_iter": 4262383.3,
+      "digest": 7965984153634792983
+    },
+    {
+      "round": 31,
+      "variant": "candidate",
+      "workload": "group_by_512_groups_20k_rows_having",
+      "ns_per_iter": 4888183.4,
+      "digest": 5083474362063951928
+    },
+    {
+      "round": 31,
+      "variant": "candidate",
+      "workload": "ungrouped_aggregate_20k_rows",
+      "ns_per_iter": 4217022.27,
+      "digest": 12679414362903335404
+    },
+    {
+      "round": 31,
+      "variant": "baseline",
+      "workload": "group_by_64_groups_20k_rows",
+      "ns_per_iter": 4392166.7,
+      "digest": 7965984153634792983
+    },
+    {
+      "round": 31,
+      "variant": "baseline",
+      "workload": "group_by_512_groups_20k_rows_having",
+      "ns_per_iter": 5007179.2,
+      "digest": 5083474362063951928
+    },
+    {
+      "round": 31,
+      "variant": "baseline",
+      "workload": "ungrouped_aggregate_20k_rows",
+      "ns_per_iter": 4377391.67,
+      "digest": 12679414362903335404
+    },
+    {
+      "round": 32,
+      "variant": "baseline",
+      "workload": "group_by_64_groups_20k_rows",
+      "ns_per_iter": 4466229.2,
+      "digest": 7965984153634792983
+    },
+    {
+      "round": 32,
+      "variant": "baseline",
+      "workload": "group_by_512_groups_20k_rows_having",
+      "ns_per_iter": 5023854.1,
+      "digest": 5083474362063951928
+    },
+    {
+      "round": 32,
+      "variant": "baseline",
+      "workload": "ungrouped_aggregate_20k_rows",
+      "ns_per_iter": 4585966.67,
+      "digest": 12679414362903335404
+    },
+    {
+      "round": 32,
+      "variant": "candidate",
+      "workload": "group_by_64_groups_20k_rows",
+      "ns_per_iter": 4258579.2,
+      "digest": 7965984153634792983
+    },
+    {
+      "round": 32,
+      "variant": "candidate",
+      "workload": "group_by_512_groups_20k_rows_having",
+      "ns_per_iter": 5021604.2,
+      "digest": 5083474362063951928
+    },
+    {
+      "round": 32,
+      "variant": "candidate",
+      "workload": "ungrouped_aggregate_20k_rows",
+      "ns_per_iter": 4331783.33,
+      "digest": 12679414362903335404
+    },
+    {
+      "round": 33,
+      "variant": "candidate",
+      "workload": "group_by_64_groups_20k_rows",
+      "ns_per_iter": 4148516.6,
+      "digest": 7965984153634792983
+    },
+    {
+      "round": 33,
+      "variant": "candidate",
+      "workload": "group_by_512_groups_20k_rows_having",
+      "ns_per_iter": 4855016.6,
+      "digest": 5083474362063951928
+    },
+    {
+      "round": 33,
+      "variant": "candidate",
+      "workload": "ungrouped_aggregate_20k_rows",
+      "ns_per_iter": 4088538.93,
+      "digest": 12679414362903335404
+    },
+    {
+      "round": 33,
+      "variant": "baseline",
+      "workload": "group_by_64_groups_20k_rows",
+      "ns_per_iter": 4183316.7,
+      "digest": 7965984153634792983
+    },
+    {
+      "round": 33,
+      "variant": "baseline",
+      "workload": "group_by_512_groups_20k_rows_having",
+      "ns_per_iter": 4911720.8,
+      "digest": 5083474362063951928
+    },
+    {
+      "round": 33,
+      "variant": "baseline",
+      "workload": "ungrouped_aggregate_20k_rows",
+      "ns_per_iter": 4313263.93,
+      "digest": 12679414362903335404
+    },
+    {
+      "round": 34,
+      "variant": "baseline",
+      "workload": "group_by_64_groups_20k_rows",
+      "ns_per_iter": 4496683.3,
+      "digest": 7965984153634792983
+    },
+    {
+      "round": 34,
+      "variant": "baseline",
+      "workload": "group_by_512_groups_20k_rows_having",
+      "ns_per_iter": 5030541.6,
+      "digest": 5083474362063951928
+    },
+    {
+      "round": 34,
+      "variant": "baseline",
+      "workload": "ungrouped_aggregate_20k_rows",
+      "ns_per_iter": 4337411.07,
+      "digest": 12679414362903335404
+    },
+    {
+      "round": 34,
+      "variant": "candidate",
+      "workload": "group_by_64_groups_20k_rows",
+      "ns_per_iter": 4061187.5,
+      "digest": 7965984153634792983
+    },
+    {
+      "round": 34,
+      "variant": "candidate",
+      "workload": "group_by_512_groups_20k_rows_having",
+      "ns_per_iter": 4952741.7,
+      "digest": 5083474362063951928
+    },
+    {
+      "round": 34,
+      "variant": "candidate",
+      "workload": "ungrouped_aggregate_20k_rows",
+      "ns_per_iter": 4332527.73,
+      "digest": 12679414362903335404
+    },
+    {
+      "round": 35,
+      "variant": "candidate",
+      "workload": "group_by_64_groups_20k_rows",
+      "ns_per_iter": 4393162.5,
+      "digest": 7965984153634792983
+    },
+    {
+      "round": 35,
+      "variant": "candidate",
+      "workload": "group_by_512_groups_20k_rows_having",
+      "ns_per_iter": 5217070.8,
+      "digest": 5083474362063951928
+    },
+    {
+      "round": 35,
+      "variant": "candidate",
+      "workload": "ungrouped_aggregate_20k_rows",
+      "ns_per_iter": 4681702.73,
+      "digest": 12679414362903335404
+    },
+    {
+      "round": 35,
+      "variant": "baseline",
+      "workload": "group_by_64_groups_20k_rows",
+      "ns_per_iter": 4702845.9,
+      "digest": 7965984153634792983
+    },
+    {
+      "round": 35,
+      "variant": "baseline",
+      "workload": "group_by_512_groups_20k_rows_having",
+      "ns_per_iter": 5317625.0,
+      "digest": 5083474362063951928
+    },
+    {
+      "round": 35,
+      "variant": "baseline",
+      "workload": "ungrouped_aggregate_20k_rows",
+      "ns_per_iter": 4574383.33,
+      "digest": 12679414362903335404
+    },
+    {
+      "round": 36,
+      "variant": "baseline",
+      "workload": "group_by_64_groups_20k_rows",
+      "ns_per_iter": 4953041.7,
+      "digest": 7965984153634792983
+    },
+    {
+      "round": 36,
+      "variant": "baseline",
+      "workload": "group_by_512_groups_20k_rows_having",
+      "ns_per_iter": 5347850.0,
+      "digest": 5083474362063951928
+    },
+    {
+      "round": 36,
+      "variant": "baseline",
+      "workload": "ungrouped_aggregate_20k_rows",
+      "ns_per_iter": 4549227.8,
+      "digest": 12679414362903335404
+    },
+    {
+      "round": 36,
+      "variant": "candidate",
+      "workload": "group_by_64_groups_20k_rows",
+      "ns_per_iter": 4516583.4,
+      "digest": 7965984153634792983
+    },
+    {
+      "round": 36,
+      "variant": "candidate",
+      "workload": "group_by_512_groups_20k_rows_having",
+      "ns_per_iter": 5014158.3,
+      "digest": 5083474362063951928
+    },
+    {
+      "round": 36,
+      "variant": "candidate",
+      "workload": "ungrouped_aggregate_20k_rows",
+      "ns_per_iter": 4404222.2,
+      "digest": 12679414362903335404
+    },
+    {
+      "round": 37,
+      "variant": "candidate",
+      "workload": "group_by_64_groups_20k_rows",
+      "ns_per_iter": 4313950.0,
+      "digest": 7965984153634792983
+    },
+    {
+      "round": 37,
+      "variant": "candidate",
+      "workload": "group_by_512_groups_20k_rows_having",
+      "ns_per_iter": 5092366.7,
+      "digest": 5083474362063951928
+    },
+    {
+      "round": 37,
+      "variant": "candidate",
+      "workload": "ungrouped_aggregate_20k_rows",
+      "ns_per_iter": 4460558.33,
+      "digest": 12679414362903335404
+    },
+    {
+      "round": 37,
+      "variant": "baseline",
+      "workload": "group_by_64_groups_20k_rows",
+      "ns_per_iter": 4591900.0,
+      "digest": 7965984153634792983
+    },
+    {
+      "round": 37,
+      "variant": "baseline",
+      "workload": "group_by_512_groups_20k_rows_having",
+      "ns_per_iter": 5407875.0,
+      "digest": 5083474362063951928
+    },
+    {
+      "round": 37,
+      "variant": "baseline",
+      "workload": "ungrouped_aggregate_20k_rows",
+      "ns_per_iter": 4706963.93,
+      "digest": 12679414362903335404
+    },
+    {
+      "round": 38,
+      "variant": "baseline",
+      "workload": "group_by_64_groups_20k_rows",
+      "ns_per_iter": 4756433.3,
+      "digest": 7965984153634792983
+    },
+    {
+      "round": 38,
+      "variant": "baseline",
+      "workload": "group_by_512_groups_20k_rows_having",
+      "ns_per_iter": 5371070.9,
+      "digest": 5083474362063951928
+    },
+    {
+      "round": 38,
+      "variant": "baseline",
+      "workload": "ungrouped_aggregate_20k_rows",
+      "ns_per_iter": 4327116.67,
+      "digest": 12679414362903335404
+    },
+    {
+      "round": 38,
+      "variant": "candidate",
+      "workload": "group_by_64_groups_20k_rows",
+      "ns_per_iter": 4179416.7,
+      "digest": 7965984153634792983
+    },
+    {
+      "round": 38,
+      "variant": "candidate",
+      "workload": "group_by_512_groups_20k_rows_having",
+      "ns_per_iter": 4948858.3,
+      "digest": 5083474362063951928
+    },
+    {
+      "round": 38,
+      "variant": "candidate",
+      "workload": "ungrouped_aggregate_20k_rows",
+      "ns_per_iter": 4132508.33,
+      "digest": 12679414362903335404
+    },
+    {
+      "round": 39,
+      "variant": "candidate",
+      "workload": "group_by_64_groups_20k_rows",
+      "ns_per_iter": 4566562.5,
+      "digest": 7965984153634792983
+    },
+    {
+      "round": 39,
+      "variant": "candidate",
+      "workload": "group_by_512_groups_20k_rows_having",
+      "ns_per_iter": 5383925.0,
+      "digest": 5083474362063951928
+    },
+    {
+      "round": 39,
+      "variant": "candidate",
+      "workload": "ungrouped_aggregate_20k_rows",
+      "ns_per_iter": 4548761.13,
+      "digest": 12679414362903335404
+    },
+    {
+      "round": 39,
+      "variant": "baseline",
+      "workload": "group_by_64_groups_20k_rows",
+      "ns_per_iter": 4484037.5,
+      "digest": 7965984153634792983
+    },
+    {
+      "round": 39,
+      "variant": "baseline",
+      "workload": "group_by_512_groups_20k_rows_having",
+      "ns_per_iter": 5262679.1,
+      "digest": 5083474362063951928
+    },
+    {
+      "round": 39,
+      "variant": "baseline",
+      "workload": "ungrouped_aggregate_20k_rows",
+      "ns_per_iter": 4428905.53,
+      "digest": 12679414362903335404
+    },
+    {
+      "round": 40,
+      "variant": "baseline",
+      "workload": "group_by_64_groups_20k_rows",
+      "ns_per_iter": 4394991.7,
+      "digest": 7965984153634792983
+    },
+    {
+      "round": 40,
+      "variant": "baseline",
+      "workload": "group_by_512_groups_20k_rows_having",
+      "ns_per_iter": 4897237.5,
+      "digest": 5083474362063951928
+    },
+    {
+      "round": 40,
+      "variant": "baseline",
+      "workload": "ungrouped_aggregate_20k_rows",
+      "ns_per_iter": 4470888.93,
+      "digest": 12679414362903335404
+    },
+    {
+      "round": 40,
+      "variant": "candidate",
+      "workload": "group_by_64_groups_20k_rows",
+      "ns_per_iter": 4149758.3,
+      "digest": 7965984153634792983
+    },
+    {
+      "round": 40,
+      "variant": "candidate",
+      "workload": "group_by_512_groups_20k_rows_having",
+      "ns_per_iter": 4926154.2,
+      "digest": 5083474362063951928
+    },
+    {
+      "round": 40,
+      "variant": "candidate",
+      "workload": "ungrouped_aggregate_20k_rows",
+      "ns_per_iter": 4306644.47,
+      "digest": 12679414362903335404
+    }
+  ],
+  "summary": [
+    {
+      "workload": "group_by_64_groups_20k_rows",
+      "baseline_median_ns": 4847891.7,
+      "candidate_median_ns": 5005141.6,
+      "median_change_percent": 3.2436760086864025,
+      "paired_median_change_percent": -3.115747429993243,
+      "candidate_faster_pairs": 27,
+      "pairs": 41,
+      "digest": 7965984153634792983
+    },
+    {
+      "workload": "group_by_512_groups_20k_rows_having",
+      "baseline_median_ns": 5538137.5,
+      "candidate_median_ns": 5648104.2,
+      "median_change_percent": 1.985626034023169,
+      "paired_median_change_percent": -2.340889874980534,
+      "candidate_faster_pairs": 29,
+      "pairs": 41,
+      "digest": 5083474362063951928
+    },
+    {
+      "workload": "ungrouped_aggregate_20k_rows",
+      "baseline_median_ns": 4857758.33,
+      "candidate_median_ns": 4971613.87,
+      "median_change_percent": 2.3437876540062463,
+      "paired_median_change_percent": -0.2013660850295862,
+      "candidate_faster_pairs": 22,
+      "pairs": 41,
+      "digest": 12679414362903335404
+    }
+  ]
+}

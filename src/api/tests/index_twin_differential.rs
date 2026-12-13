@@ -296,3 +296,38 @@ fn indexed_database_reads_match_an_unindexed_twin() {
         );
     }
 }
+
+#[test]
+fn indexed_cypher_null_literals_in_eq_in_and_range_match_unindexed() {
+    let mut bare = Database::new();
+    let mut indexed = Database::new();
+
+    for db in [&mut bare, &mut indexed] {
+        for i in 0..40 {
+            let cypher = match i % 5 {
+                0 => format!("CREATE (:Item {{id: {i}, g: null, k: null}})"),
+                1 => format!("CREATE (:Item {{id: {i}}})"),
+                2 => format!("CREATE (:Item {{id: {i}, g: 3, k: {i}}})"),
+                3 => format!("CREATE (:Item {{id: {i}, g: 5, k: {i}}})"),
+                _ => format!("CREATE (:Item {{id: {i}, g: 1, k: {i}}})"),
+            };
+            db.query(&cypher).unwrap();
+        }
+    }
+    indexed.query("CREATE INDEX ON :Item(g)").unwrap();
+    indexed.query("CREATE RANGE INDEX ON :Item(k)").unwrap();
+    indexed.query("CREATE INDEX ON :Item(g, k)").unwrap();
+
+    for cypher in [
+        "MATCH (a:Item) WHERE a.g IN [5, 3, null] RETURN a.id AS id ORDER BY a.id ASC",
+        "MATCH (a:Item) WHERE a.g IN [null] RETURN a.id AS id ORDER BY a.id ASC",
+        "MATCH (a:Item) WHERE a.g = null RETURN a.id AS id ORDER BY a.id ASC",
+        "MATCH (a:Item) WHERE a.k >= null RETURN a.id AS id ORDER BY a.id ASC",
+        "MATCH (a:Item) WHERE a.g = 3 AND a.k >= null RETURN a.id AS id ORDER BY a.id ASC",
+        "MATCH (a:Item) WHERE a.g = null AND a.k = 2 RETURN a.id AS id ORDER BY a.id ASC",
+    ] {
+        let expected = bare.query(cypher).unwrap().rows.into_rows();
+        let actual = indexed.query(cypher).unwrap().rows.into_rows();
+        assert_eq!(actual, expected, "mismatch for `{cypher}`");
+    }
+}

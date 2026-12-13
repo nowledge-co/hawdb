@@ -26,7 +26,7 @@ use crate::pipeline::{
     runtime_checkpoint, BatchControl, BatchExecutionContext, BindingBatch, BindingBatchSource,
     TransformBatchBuilder,
 };
-use crate::{ExecutionLimit, QueryMemoryAccount, QueryMemoryLease};
+use crate::{ExecutionLimit, QueryMemoryAccount, QueryMemoryClass, QueryMemoryLease};
 use hawdb_core::{Result, Value};
 use hawdb_plan_cypher::{PhysicalPlan, Projection, ProjectionExpression};
 use std::cell::Cell;
@@ -125,6 +125,26 @@ pub fn stream_projection_batches(
     execution_limit: ExecutionLimit,
     emit: &mut dyn FnMut(BindingBatch) -> Result<BatchControl>,
 ) -> Result<BatchControl> {
+    stream_projection_batches_with_liveness(
+        items,
+        input,
+        None,
+        source,
+        context,
+        execution_limit,
+        emit,
+    )
+}
+
+pub(crate) fn stream_projection_batches_with_liveness(
+    items: &[Projection],
+    input: &PhysicalPlan,
+    live_slots: Option<&std::collections::BTreeSet<String>>,
+    source: &mut dyn BindingBatchSource,
+    context: BatchExecutionContext<'_>,
+    execution_limit: ExecutionLimit,
+    emit: &mut dyn FnMut(BindingBatch) -> Result<BatchControl>,
+) -> Result<BatchControl> {
     runtime_checkpoint(context.task_context)?;
     let prepared_account = context.source_account("ProjectExec CASE dispatch");
     let prepared = PreparedProjectionExpressions::new(
@@ -135,6 +155,16 @@ pub fn stream_projection_batches(
     )?;
     let working = context.source_account("ProjectExec expressions");
     let preserves_annotations = context.observer.seed_graph_scoring_input().is_some();
+    let live_slots = if preserves_annotations {
+        None
+    } else {
+        live_slots
+    };
+    let output_account = context.memory_ledger.account(
+        QueryMemoryClass::PipelineBatch,
+        "ProjectExec output batch",
+        context.memory.batch_payload_bytes,
+    );
     let unique_names = !items.iter().enumerate().any(|(index, item)| {
         items[..index]
             .iter()
@@ -147,8 +177,7 @@ pub fn stream_projection_batches(
         .any(|item| matches!(item.expression, ProjectionExpression::Column(_)));
     let emitted = Cell::new(0usize);
     source.execute(input, execution_limit, &mut |batch| {
-        let mut projected = TransformBatchBuilder::new(
-            "ProjectExec",
+        let mut projected = TransformBatchBuilder::with_account(
             context.memory.batch_rows.get(),
             projection_batch_budget(
                 items,
@@ -156,7 +185,7 @@ pub fn stream_projection_batches(
                 context.memory.batch_payload_bytes,
                 preserves_annotations,
             ),
-            context.memory_ledger,
+            &output_account,
         )?;
         let mut emit_projected = |output: BindingBatch| {
             emitted.set(emitted.get().saturating_add(output.len()));
@@ -182,8 +211,19 @@ pub fn stream_projection_batches(
                         graph.as_ref(),
                     )?);
                 }
+                let mut out_nodes = binding.nodes.clone();
+                let mut out_relationships = binding.relationships.clone();
+                if let Some(live) = live_slots {
+                    out_nodes.retain_keys(live);
+                    out_relationships.retain_keys(live);
+                }
+                let output_graph_binding = Binding {
+                    values: BTreeMap::new(),
+                    nodes: out_nodes,
+                    relationships: out_relationships,
+                };
                 let mut bytes = binding_memory_bytes_with_values(
-                    &binding,
+                    &output_graph_binding,
                     items
                         .iter()
                         .zip(&values)
@@ -211,7 +251,7 @@ pub fn stream_projection_batches(
                         )?);
                     }
                     bytes = binding_memory_bytes_with_values(
-                        &binding,
+                        &output_graph_binding,
                         items
                             .iter()
                             .zip(&values)
@@ -240,8 +280,8 @@ pub fn stream_projection_batches(
                 projected.push_admitted(
                     Binding {
                         values: owned,
-                        nodes: binding.nodes,
-                        relationships: binding.relationships,
+                        nodes: output_graph_binding.nodes,
+                        relationships: output_graph_binding.relationships,
                     },
                     bytes,
                 );
@@ -255,8 +295,19 @@ pub fn stream_projection_batches(
                 runtime_checkpoint(context.task_context)?;
                 let (mut values, mut layout) =
                     prepare_projection_values(items, &binding, context, &working, &prepared)?;
+                let mut out_nodes = binding.nodes.clone();
+                let mut out_relationships = binding.relationships.clone();
+                if let Some(live) = live_slots {
+                    out_nodes.retain_keys(live);
+                    out_relationships.retain_keys(live);
+                }
+                let output_graph_binding = Binding {
+                    values: BTreeMap::new(),
+                    nodes: out_nodes,
+                    relationships: out_relationships,
+                };
                 let mut bytes = binding_memory_bytes_with_values(
-                    &binding,
+                    &output_graph_binding,
                     values
                         .iter()
                         .map(|(name, value)| (name.as_str(), value.as_ref())),
@@ -276,7 +327,7 @@ pub fn stream_projection_batches(
                     (values, layout) =
                         prepare_projection_values(items, &binding, context, &working, &prepared)?;
                     bytes = binding_memory_bytes_with_values(
-                        &binding,
+                        &output_graph_binding,
                         values
                             .iter()
                             .map(|(name, value)| (name.as_str(), value.as_ref())),
@@ -294,8 +345,8 @@ pub fn stream_projection_batches(
                 projected.push_admitted(
                     Binding {
                         values,
-                        nodes: binding.nodes,
-                        relationships: binding.relationships,
+                        nodes: output_graph_binding.nodes,
+                        relationships: output_graph_binding.relationships,
                     },
                     bytes,
                 );
@@ -552,6 +603,11 @@ pub fn stream_limit_batches(
         (None, Some(parent)) => parent,
         (None, None) => usize::MAX,
     };
+    let output_account = context.memory_ledger.account(
+        QueryMemoryClass::PipelineBatch,
+        "LimitExec output batch",
+        context.memory.batch_payload_bytes,
+    );
     let control =
         source.execute(
             input,
@@ -577,11 +633,10 @@ pub fn stream_limit_batches(
                         )
                     },
                 )?;
-                let mut output = TransformBatchBuilder::new(
-                    "LimitExec",
+                let mut output = TransformBatchBuilder::with_account(
                     context.memory.batch_rows.get(),
                     std::num::NonZeroUsize::new(payload.max(1)).expect("positive transfer budget"),
-                    context.memory_ledger,
+                    &output_account,
                 )?;
                 let mut emit_output = |batch: BindingBatch| {
                     emitted.set(emitted.get().saturating_add(batch.len()));

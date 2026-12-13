@@ -20,6 +20,7 @@ fn record(binding: &Binding) -> SpillBindingRecord {
             _lease: None,
         },
         decoded_binding_bytes,
+        key_dict: None,
     }
 }
 

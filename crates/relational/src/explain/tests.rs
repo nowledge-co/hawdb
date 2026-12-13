@@ -434,3 +434,38 @@ fn explain_estimated_rows_never_render_zero() {
     assert_eq!(optional_estimated_rows_explain_value(None), Value::Null);
     assert_eq!(optional_usize_explain_value(Some(0)), Value::Int(0));
 }
+
+#[test]
+fn explain_predicate_formats_cast_arithmetic_negate_and_timestamp_without_recursion() {
+    for (sql, expected_fragment) in [
+        (
+            "SELECT x FROM docs WHERE x = CAST(-0.0 AS DOUBLE PRECISION)",
+            "CAST(0.0 AS DOUBLE PRECISION)",
+        ),
+        ("SELECT x FROM docs WHERE x + 1 = 2", "(x + 1) = 2"),
+        ("SELECT x FROM docs WHERE -x = 1", "-(x) = 1"),
+        (
+            "SELECT x FROM docs WHERE x = CAST(1 AS DECIMAL(10, 2))",
+            "CAST(1 AS DECIMAL(10, 2))",
+        ),
+        (
+            "SELECT x FROM docs WHERE ts >= CURRENT_TIMESTAMP(6)",
+            "CURRENT_TIMESTAMP(6)",
+        ),
+        (
+            "SELECT x FROM docs WHERE CAST(ts AS TEXT) = '2026-01-01T00:00:00Z'",
+            "CAST(ts AS TEXT)",
+        ),
+        (
+            "SELECT x FROM docs WHERE CAST(ts AS TIMESTAMPTZ(3)) >= CURRENT_TIMESTAMP(3)",
+            "CAST(ts AS TIMESTAMPTZ(3))",
+        ),
+    ] {
+        let query = select(sql);
+        let rendered = explain_predicate(query.selection.as_ref().expect("selection"));
+        assert!(
+            rendered.contains(expected_fragment),
+            "expected `{expected_fragment}` in `{rendered}` for `{sql}`"
+        );
+    }
+}

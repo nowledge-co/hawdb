@@ -364,6 +364,17 @@ fn format_hawdb_error_typed(error: &HawDBError) -> PyErr {
             })();
             attributes.err().unwrap_or(exception)
         }),
+        HawDBError::SearchProjectionIntegrity { .. } => Python::attach(|py| {
+            // Derived Search data failed its checksum on read: not poisoning,
+            // the host rebuilds the projection.
+            let exception = ExecutionError::new_err(message);
+            let value = exception.value(py);
+            let attributes = (|| -> PyResult<()> {
+                value.setattr("kind", "search_projection_integrity")?;
+                value.setattr("retryable", false)
+            })();
+            attributes.err().unwrap_or(exception)
+        }),
         HawDBError::SearchProjectionOwnershipMarkerCorrupt {
             projection, marker, ..
         } => Python::attach(|py| {

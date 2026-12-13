@@ -164,7 +164,7 @@ separately. Plan counters describe the initial fixture, not every later step.
 Failures retain typed rows, queries/parameters, plans for result mismatches,
 the transaction step, complete setup and operation sequence. Reduction removes
 whole transactions on fresh databases and retains only the same failure
-signature. The campaign protocol is `shiro-multi-oracle-fuzz-v6`; older progress
+signature. The campaign protocol is `shiro-multi-oracle-fuzz-v7`; older progress
 files cannot resume with the stronger oracle. Maintenance replay bundles use
 `shiro-sql-maintenance-v2` and describe explicit commit/rollback boundaries.
 
@@ -214,6 +214,20 @@ Shiro now additionally runs these relations against one pinned relational snapsh
 | COUNT DISTINCT | Compare the SQL aggregate with independently deduplicated non-NULL raw values |
 | CROSS/comma JOIN | Compare CROSS JOIN plus WHERE, comma FROM plus WHERE and INNER JOIN ON under bag semantics |
 | Ordered pagination | Compare LIMIT/OFFSET against the corresponding slice of a full result with total ordering and explicit NULL placement |
+| UNION ALL TLP | Recombine all eight generated SQL TLP shapes (including joins, IN lists, and 3VL predicates) inside a single `UNION ALL` query and CTE wrapper, verifying `SetOperationExec` plan evidence and bag equality |
+| UNION ALL commutativity & identity | Verify bag equivalence across `Q1 UNION ALL Q2`, `Q2 UNION ALL Q1`, and left/right empty-branch identities (including nullable LEFT JOIN branches) |
+| UNION ALL filter & join distributivity | Compare derived-table and CTE `WHERE`, `INNER JOIN`, `LEFT JOIN`, and CTE self-join over `UNION ALL` against pushed-down branch forms under 3VL predicates |
+| UNION vs DISTINCT over UNION ALL | Compare multi-column nullable `UNION` deduplication against `SELECT DISTINCT` over `UNION ALL` derived tables and CTEs |
+| UNION ALL global & grouped aggregates | Compare global and `GROUP BY` `COUNT(*)`, `COUNT(col)`, `COUNT(DISTINCT col)`, `SUM`, `MIN`, and `MAX` over a 3-way TLP `UNION ALL` derived table against direct base-table aggregation |
+| Ordered UNION ALL & empty slices | Compare `ORDER BY ... NULLS FIRST/LAST LIMIT ... OFFSET ...` over `UNION ALL` against full ordered slices and verify `LIMIT 0` / large `OFFSET` empty slices |
+| UNION ALL subquery membership | Verify 3VL equivalence for `IN`, `NOT IN`, tuple `IN`, correlated `IN`, `EXISTS`, branch-local subqueries, and branch-`DISTINCT` TLP over `UNION ALL` |
+| Large `InConstSet` & `LEFT JOIN` pushdown | Compare 10-element nullable `IN`/`NOT IN`/`TEXT IN` lists (above the compiled `InConstSet` threshold) and 2-/3-way `LEFT JOIN` `WHERE` predicates against equivalent rewrites |
+
+Additional local-only differential fuzzers in `tools/shiro` cover:
+- SQL bound plan-cache invalidation (`sql_oracle::pushdown_and_cache`) and `OutOfCore`/`DemandPaged` overflow `TEXT`/`BYTEA`/`TIMESTAMPTZ` `UNION ALL` checkpoint/reopen recovery.
+- Randomized SQL DML, `ON CONFLICT DO UPDATE`/`DO NOTHING`, `RETURNING`, data-modifying CTEs, partial/covering indexes, incrementally maintained materialized views, and transaction rollback isolation (`sql_oracle::dml_and_index_fuzz`).
+- Randomized nested compound SQL query-tree fuzzing (`sql_oracle::compound_fuzz`).
+- 205-node Cypher SIMD columnar/substring/plan-cache differential fuzzing (`capability_oracle::simd_and_plan_cache`), independent edge-simple DFS variable-length path & `OPTIONAL MATCH` models (`capability_oracle::cypher_paths_and_optional`), and randomized Cypher index/optimizer/columnar-shadow/3VL TLP fuzzing (`capability_oracle::cypher_fuzz`).
 
 CASE WHEN and boolean predicate projections remain unsupported by the engine.
 The NoREC-style reference deliberately uses supported aggregate FILTER and SUM;
@@ -360,10 +374,16 @@ seed/index replay remains available; v5 progress cannot resume as v6 coverage.
 
 Keyless capability cases also check SQL compound queries with independent
 Rust models. The set-operation model counts nullable keys for UNION,
-INTERSECT and EXCEPT, including their ALL forms. Recursive UNION uses a
-visited set to verify reachability through cycles. Bounded recursive UNION
-ALL keeps every walk through duplicate edges and compares its depth and
-endpoint as a bag. Exact statements and parameters are retained for replay.
+INTERSECT and EXCEPT, including their ALL forms, widens numeric BIGINT and
+DOUBLE PRECISION branches across empty and non-empty inputs, and checks
+multi-column 3-way UNION ALL, SQL INTERSECT-over-UNION precedence,
+parenthesized EXCEPT ALL, self-UNION ALL multiplicity doubling, parameterized
+VALUES branches, scoped CTEs per branch, GROUP BY/aggregates over UNION ALL,
+branch-local and outer ORDER BY NULLS FIRST/LAST with LIMIT/OFFSET, and typed
+arity/type refusals. Recursive UNION uses a visited set to verify reachability
+through cycles. Bounded recursive UNION ALL keeps every walk through duplicate
+edges (including nullable payload columns) and compares its depth and endpoint
+as a bag. Exact statements and parameters are retained for replay.
 
 The parser byte campaign uses a corpus derived from the Cypher, relational SQL, and SQL/PGQ test
 suites. It keeps the non-ASCII keyword-probe and excessive-nesting regressions as exact seeds, then

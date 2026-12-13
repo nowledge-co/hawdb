@@ -29,14 +29,22 @@ pub(super) fn parse(input: &str) -> Result<SqlStatement> {
             next = syntax::first_token(&input[offset..])
                 .map_err(|error| HawDBError::Parse(error.to_string()))?;
         }
+        let mut parenthesized = false;
+        while next.kind == syntax::TokenKind::LeftParen {
+            parenthesized = true;
+            offset += next.span.end;
+            next = syntax::first_token(&input[offset..])
+                .map_err(|error| HawDBError::Parse(error.to_string()))?;
+        }
         if !next.is_keyword(&input[offset..], "SELECT")
             && !next.is_keyword(&input[offset..], "WITH")
             && !next.is_keyword(&input[offset..], "VALUES")
         {
             return Err(HawDBError::Semantic(
-                if ["UPDATE", "DELETE", "INSERT", "CREATE", "ALTER", "DROP"]
-                    .iter()
-                    .any(|keyword| next.is_keyword(&input[offset..], keyword))
+                if !parenthesized
+                    && ["UPDATE", "DELETE", "INSERT", "CREATE", "ALTER", "DROP"]
+                        .iter()
+                        .any(|keyword| next.is_keyword(&input[offset..], keyword))
                 {
                     "EXPLAIN only supports relational SELECT"
                 } else {
@@ -210,17 +218,20 @@ impl<'a> Lowerer<'a> {
     }
 
     pub(super) fn select(&self, select: &syntax::PostgresSelectSyntax) -> Result<SqlStatement> {
-        let (select, with) = self.select_statement(select)?;
+        let (mut select, with) = self.select_statement(select)?;
         if with.is_empty() && select.subquery_predicate.is_none() {
             Ok(SqlStatement::Select(select))
         } else {
+            let order_by = std::mem::take(&mut select.order_by);
+            let limit = select.limit.take();
+            let offset = select.offset.take();
             Ok(SqlStatement::Query(SqlQueryStatement {
                 recursive: false,
                 with,
                 body: SqlQueryBody::Select(Box::new(select)),
-                order_by: Vec::new(),
-                limit: None,
-                offset: None,
+                order_by,
+                limit,
+                offset,
                 lock_strength: None,
             }))
         }
@@ -251,6 +262,7 @@ impl<'a> Lowerer<'a> {
             .collect::<Result<Vec<_>>>()?;
         let (body, derived) = self.query_body(&query.body)?;
         with.extend(derived);
+        let allow_positional_order = !with.is_empty() || !matches!(body, SqlQueryBody::Select(_));
         Ok(SqlQueryStatement {
             recursive: query.recursive,
             with,
@@ -258,7 +270,7 @@ impl<'a> Lowerer<'a> {
             order_by: query
                 .order_by
                 .iter()
-                .map(|item| self.order_item(item))
+                .map(|item| self.order_item(item, allow_positional_order))
                 .collect::<Result<_>>()?,
             limit: query
                 .limit
@@ -331,9 +343,22 @@ impl<'a> Lowerer<'a> {
         })
     }
 
-    fn order_item(&self, item: &syntax::OrderBySyntax) -> Result<SqlOrderItem> {
+    fn order_item(
+        &self,
+        item: &syntax::OrderBySyntax,
+        allow_positional: bool,
+    ) -> Result<SqlOrderItem> {
+        let expression = if allow_positional
+            && matches!(
+                item.expression.kind,
+                syntax::ExpressionKindSyntax::Literal(syntax::LiteralSyntax::Number(_))
+            ) {
+            self.lower(&item.expression, ExpressionPosition::Value)?
+        } else {
+            self.lower(&item.expression, ExpressionPosition::Column)?
+        };
         Ok(SqlOrderItem {
-            expression: self.lower(&item.expression, ExpressionPosition::Column)?,
+            expression,
             direction: match item.direction {
                 Some(syntax::OrderDirectionSyntax::Descending) => SqlOrderDirection::Desc,
                 _ => SqlOrderDirection::Asc,
@@ -451,6 +476,7 @@ impl<'a> Lowerer<'a> {
             ),
             None => (None, None),
         };
+        let allow_positional_order = !derived.is_empty();
         let statement = SelectStatement {
             table_function,
             projection,
@@ -473,7 +499,7 @@ impl<'a> Lowerer<'a> {
             order_by: select
                 .order_by
                 .iter()
-                .map(|item| self.order_item(item))
+                .map(|item| self.order_item(item, allow_positional_order))
                 .collect::<Result<_>>()?,
             limit: select
                 .limit
@@ -721,6 +747,65 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    #[test]
+    fn compound_queries_accept_positional_order_by_items() {
+        for sql in [
+            "SELECT 1 AS a, 2 AS b UNION ALL SELECT 3 AS a, 4 AS b ORDER BY 2 DESC, 1 ASC",
+            "SELECT u.a, u.b FROM (SELECT 1 AS a, 2 AS b UNION ALL SELECT 3 AS a, 4 AS b) AS u ORDER BY 2 DESC, 1 ASC LIMIT 1",
+        ] {
+            let SqlStatement::Query(query) =
+                parse_postgres_sql(sql).unwrap_or_else(|error| panic!("failed for {sql}: {error}"))
+            else {
+                panic!("expected Query statement for {sql}");
+            };
+            assert_eq!(query.order_by.len(), 2, "for {sql}");
+            assert!(matches!(
+                query.order_by[0].expression.kind,
+                ExprKind::Value(SqlValue::Literal(Value::Int(2)))
+            ));
+            assert!(matches!(
+                query.order_by[1].expression.kind,
+                ExprKind::Value(SqlValue::Literal(Value::Int(1)))
+            ));
+        }
+    }
+
+    #[test]
+    fn explain_accepts_parenthesized_compound_queries_and_rejects_options() {
+        for (sql, expected_analyze) in [
+            ("EXPLAIN (SELECT 1 AS v) UNION ALL (SELECT 2 AS v)", false),
+            (
+                "EXPLAIN ANALYZE ((SELECT 1 AS v) UNION ALL (SELECT 2 AS v)) UNION ALL (SELECT 3 AS v)",
+                true,
+            ),
+            (
+                "EXPLAIN (WITH c(v) AS (SELECT 1) SELECT v FROM c) UNION ALL (VALUES (2))",
+                false,
+            ),
+        ] {
+            let SqlStatement::Explain(explain) = parse_postgres_sql(sql)
+                .unwrap_or_else(|error| panic!("parenthesized EXPLAIN should parse: {sql}: {error}"))
+            else {
+                panic!("expected EXPLAIN statement for {sql}");
+            };
+            assert_eq!(explain.analyze, expected_analyze);
+            assert!(matches!(*explain.statement, SqlStatement::Query(_)));
+        }
+        for sql in [
+            "EXPLAIN VERBOSE SELECT 1",
+            "EXPLAIN (FORMAT JSON) SELECT 1",
+            "EXPLAIN (ANALYZE) SELECT 1",
+        ] {
+            let error = parse_postgres_sql(sql).expect_err("unsupported EXPLAIN option must fail");
+            assert!(
+                error
+                    .to_string()
+                    .contains("unsupported PostgreSQL EXPLAIN option"),
+                "unexpected error for {sql}: {error}"
+            );
+        }
     }
 
     #[test]

@@ -3499,7 +3499,10 @@ fn run_blocking_source_admission(persisted: bool, source: BlockingSource) {
     drop(window);
     if matches!(
         source,
-        BlockingSource::CountSum | BlockingSource::ThreadRepair | BlockingSource::ThreadCountTarget
+        BlockingSource::CountSum
+            | BlockingSource::ThreadRepair
+            | BlockingSource::ThreadCountTarget
+            | BlockingSource::ShortestPath
     ) {
         assert!(
             result.is_ok(),
@@ -5217,4 +5220,750 @@ fn empty_and_sparse_columnar_filters_preserve_lazy_allocation_contract() {
             "sparse bool filter allocated {bytes_b} bytes (bitmap would be {FULL_BITMAP_BYTES})"
         );
     }
+}
+
+struct SliceBatchSource {
+    batches: Vec<BindingBatch>,
+}
+
+impl BindingBatchSource<usize> for SliceBatchSource {
+    fn execute(
+        &mut self,
+        _plan: &usize,
+        _execution_limit: ExecutionLimit,
+        emit: &mut dyn FnMut(BindingBatch) -> Result<BatchControl>,
+    ) -> Result<BatchControl> {
+        for batch in self.batches.drain(..) {
+            if emit(batch)? == BatchControl::Stop {
+                return Ok(BatchControl::Stop);
+            }
+        }
+        Ok(BatchControl::Continue)
+    }
+}
+
+#[test]
+fn ordered_distinct_admits_wide_comparison_state_before_cloning_and_succeeds_at_boundary() {
+    use hawdb_executor::blocking::{stream_ordered_distinct_batches, BlockingExecutionContext};
+    use hawdb_executor::QueryMemoryClass;
+
+    const WIDE_BYTES: usize = 64 * 1024;
+    let wide_a = Value::String("A".repeat(WIDE_BYTES));
+    let wide_b = Value::String("B".repeat(WIDE_BYTES));
+    let make_row = |v: &Value| Binding::values(BTreeMap::from([("v".to_string(), v.clone())]));
+    let row_bytes = binding_memory_bytes(&make_row(&wide_a));
+    let catalog = Catalog::default();
+    let plan_token = 0usize;
+
+    // 1. Too-small blocking_operator_bytes refuses BEFORE cloning `binding.values`.
+    {
+        let mut source = SliceBatchSource {
+            batches: vec![vec![make_row(&wide_a)]],
+        };
+        let memory = ExecutionMemoryConfig {
+            query_memory_bytes: nz(512 * 1024),
+            blocking_operator_bytes: nz(row_bytes - 1),
+            batch_payload_bytes: nz(256 * 1024),
+            batch_rows: nz(4),
+            ..Default::default()
+        };
+        let ledger = QueryMemoryLedger::new(memory.query_memory_bytes);
+        let plan = PhysicalPlan::EmptyExec;
+        let observer = QueryExecutionObserver::new(&plan);
+        let context = BlockingExecutionContext {
+            catalog: &catalog,
+            memory: &memory,
+            memory_ledger: &ledger,
+            task_context: None,
+            observer: &observer,
+            graph: None,
+        };
+        let window = AllocationWindow::start(WIDE_BYTES);
+        let result = stream_ordered_distinct_batches(
+            &plan_token,
+            &mut source,
+            context,
+            ExecutionLimit::unlimited(),
+            &mut |_| panic!("refused ordered DISTINCT must not emit rows"),
+        );
+        let allocs = window.allocations();
+        drop(window);
+        assert_eq!(
+            allocs, 0,
+            "ordered DISTINCT cloned a wide value before blocking_operator_bytes admission"
+        );
+        assert!(matches!(result, Err(HawDBError::ResourceBudgetExceeded(_))));
+        assert_eq!(ledger.snapshot().used_bytes, 0);
+    }
+
+    // 2. Too-small remaining query_memory_bytes refuses BEFORE cloning `binding.values`.
+    {
+        let mut source = SliceBatchSource {
+            batches: vec![vec![make_row(&wide_a)]],
+        };
+        let memory = ExecutionMemoryConfig {
+            query_memory_bytes: nz(row_bytes + 4096),
+            blocking_operator_bytes: nz(256 * 1024),
+            batch_payload_bytes: nz(256 * 1024),
+            batch_rows: nz(4),
+            ..Default::default()
+        };
+        let ledger = QueryMemoryLedger::new(memory.query_memory_bytes);
+        let held_account = ledger.account(
+            QueryMemoryClass::BlockingState,
+            "pinned sibling",
+            memory.query_memory_bytes,
+        );
+        let _held = held_account.reserve(8192).unwrap();
+        let plan = PhysicalPlan::EmptyExec;
+        let observer = QueryExecutionObserver::new(&plan);
+        let context = BlockingExecutionContext {
+            catalog: &catalog,
+            memory: &memory,
+            memory_ledger: &ledger,
+            task_context: None,
+            observer: &observer,
+            graph: None,
+        };
+        let window = AllocationWindow::start(WIDE_BYTES);
+        let result = stream_ordered_distinct_batches(
+            &plan_token,
+            &mut source,
+            context,
+            ExecutionLimit::unlimited(),
+            &mut |_| panic!("ledger-refused ordered DISTINCT must not emit rows"),
+        );
+        let allocs = window.allocations();
+        drop(window);
+        assert_eq!(
+            allocs, 0,
+            "ordered DISTINCT cloned a wide value before query-memory ledger admission"
+        );
+        assert!(matches!(result, Err(HawDBError::ResourceBudgetExceeded(_))));
+        assert_eq!(ledger.snapshot().used_bytes, 8192);
+    }
+
+    // 3. Successful boundary case: blocking_operator_bytes fits ONE wide row
+    //    (proving old and new comparison states do not overlap) and deduplicates
+    //    [A, A, B, B] -> [A, B] with zero leaked bytes.
+    {
+        let mut source = SliceBatchSource {
+            batches: vec![vec![
+                make_row(&wide_a),
+                make_row(&wide_a),
+                make_row(&wide_b),
+                make_row(&wide_b),
+            ]],
+        };
+        let memory = ExecutionMemoryConfig {
+            query_memory_bytes: nz(row_bytes * 3),
+            blocking_operator_bytes: nz(row_bytes),
+            batch_payload_bytes: nz(row_bytes * 2),
+            batch_rows: nz(1),
+            ..Default::default()
+        };
+        let ledger = QueryMemoryLedger::new(memory.query_memory_bytes);
+        let plan = PhysicalPlan::EmptyExec;
+        let observer = QueryExecutionObserver::new(&plan);
+        let context = BlockingExecutionContext {
+            catalog: &catalog,
+            memory: &memory,
+            memory_ledger: &ledger,
+            task_context: None,
+            observer: &observer,
+            graph: None,
+        };
+        let mut emitted = Vec::new();
+        let window = AllocationWindow::start(WIDE_BYTES);
+        stream_ordered_distinct_batches(
+            &plan_token,
+            &mut source,
+            context,
+            ExecutionLimit::unlimited(),
+            &mut |batch| {
+                for row in batch {
+                    emitted.push(row.values["v"].clone());
+                }
+                Ok(BatchControl::Continue)
+            },
+        )
+        .unwrap();
+        // Exactly 2 wide clones for last_values (A and B) + 2 clones inside our
+        // test callback above = 4; duplicates never clone.
+        let allocs = window.allocations();
+        drop(window);
+        assert_eq!(allocs, 4);
+        assert_eq!(emitted, vec![wide_a, wide_b]);
+        let report = observer
+            .into_reports()
+            .blocking_memory
+            .into_iter()
+            .find(|r| r.operator == "DistinctExec")
+            .unwrap();
+        assert_eq!(report.spill_run_count, 0);
+        assert_eq!(report.peak_tracked_bytes, row_bytes);
+        assert_eq!(ledger.snapshot().used_bytes, 0);
+    }
+}
+
+struct PlanSliceBatchSource {
+    batches: Vec<BindingBatch>,
+}
+
+impl BindingBatchSource<PhysicalPlan> for PlanSliceBatchSource {
+    fn execute(
+        &mut self,
+        _plan: &PhysicalPlan,
+        _execution_limit: ExecutionLimit,
+        emit: &mut dyn FnMut(BindingBatch) -> Result<BatchControl>,
+    ) -> Result<BatchControl> {
+        for batch in self.batches.drain(..) {
+            if emit(batch)? == BatchControl::Stop {
+                return Ok(BatchControl::Stop);
+            }
+        }
+        Ok(BatchControl::Continue)
+    }
+}
+
+#[test]
+fn distinct_aggregate_cache_admits_before_allocation_for_wide_values_and_many_groups() {
+    use hawdb_executor::blocking::{stream_grouped_aggregate_batches, BlockingExecutionContext};
+    use hawdb_plan_cypher::{AggregateFunction, AggregateTarget, Aggregation, GraphGroupKeys};
+    use std::num::NonZeroU64;
+
+    const WIDE_BYTES: usize = 64 * 1024;
+    let nonce = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let spill_dir = std::env::temp_dir().join(format!("hawdb-distinct-agg-cache-{nonce}"));
+    std::fs::create_dir_all(&spill_dir).unwrap();
+
+    let catalog = Catalog::default();
+    let group_keys = vec![Projection {
+        name: "grp".to_string(),
+        expression: ProjectionExpression::Column("grp".to_string()),
+    }];
+    let items = vec![Aggregation {
+        name: "dcnt".to_string(),
+        function: AggregateFunction::Count,
+        distinct: true,
+        target: AggregateTarget::Column("val".to_string()),
+    }];
+    let dummy_input = PhysicalPlan::EmptyExec;
+
+    // 1. Wide values with distinct_seen_budget (blocking / 4 = 40 KiB) smaller
+    //    than the 64 KiB value: cache must refuse BEFORE cloning `val` (0 cache
+    //    clones), spill cleanly, and return exact COUNT(DISTINCT) results.
+    {
+        let wide_0 = Value::String("X".repeat(WIDE_BYTES));
+        let wide_1 = Value::String("Y".repeat(WIDE_BYTES));
+        let make_row = |grp: i64, val: &Value| {
+            Binding::values(BTreeMap::from([
+                ("grp".to_string(), Value::Int(grp)),
+                ("val".to_string(), val.clone()),
+            ]))
+        };
+        // 4 rows across 2 groups: each group has 1 distinct 64 KiB value repeated twice.
+        let batches = vec![vec![
+            make_row(0, &wide_0),
+            make_row(0, &wide_0),
+            make_row(1, &wide_1),
+            make_row(1, &wide_1),
+        ]];
+        let memory = ExecutionMemoryConfig {
+            query_memory_bytes: nz(2 * 1024 * 1024),
+            blocking_operator_bytes: nz(160 * 1024),
+            batch_payload_bytes: nz(256 * 1024),
+            batch_rows: nz(8),
+            spill_directory: spill_dir.clone(),
+            min_spill_free_bytes: NonZeroU64::MIN,
+            ..Default::default()
+        };
+        let ledger = QueryMemoryLedger::new(memory.query_memory_bytes);
+        let observer = QueryExecutionObserver::new(&dummy_input);
+        let mut source = PlanSliceBatchSource { batches };
+        let mut results = BTreeMap::new();
+        let window = AllocationWindow::start(WIDE_BYTES);
+        stream_grouped_aggregate_batches(
+            &dummy_input,
+            &group_keys,
+            &items,
+            GraphGroupKeys::Values,
+            &mut source,
+            BlockingExecutionContext {
+                catalog: &catalog,
+                memory: &memory,
+                memory_ledger: &ledger,
+                task_context: None,
+                observer: &observer,
+                graph: None,
+            },
+            ExecutionLimit::unlimited(),
+            &mut |batch| {
+                for row in batch {
+                    let Value::Int(g) = row.values["grp"] else {
+                        panic!("expected int grp");
+                    };
+                    results.insert(g, row.values["dcnt"].clone());
+                }
+                Ok(BatchControl::Continue)
+            },
+        )
+        .unwrap();
+        let wide_allocs_when_cache_refused = window.allocations();
+        drop(window);
+        assert_eq!(results.len(), 2);
+        assert_eq!(results[&0], Value::Int(1));
+        assert_eq!(results[&1], Value::Int(1));
+        let report = observer
+            .into_reports()
+            .blocking_memory
+            .into_iter()
+            .find(|r| r.operator == "AggregateExec")
+            .unwrap();
+        assert!(report.spill_run_count > 1);
+        assert!(report.peak_tracked_bytes <= report.budget_bytes);
+        assert_eq!(ledger.snapshot().used_bytes, 0);
+        // Every input row clones once in `aggregate_input` (4) plus spill read/merge
+        // decoding; the distinct cache itself made 0 clones (would have been +4 if
+        // cloned before refusal).
+        assert!(
+            wide_allocs_when_cache_refused <= 14,
+            "unexpected wide allocations under refused distinct cache: {wide_allocs_when_cache_refused}"
+        );
+    }
+
+    // 2. Wide values admitted into the cache: duplicate rows check borrowed
+    //    `&Value` in HashSet::contains with ZERO cache clones and stay unspilled.
+    {
+        let wide_0 = Value::String("Z".repeat(WIDE_BYTES));
+        let make_row = |grp: i64, val: &Value| {
+            Binding::values(BTreeMap::from([
+                ("grp".to_string(), Value::Int(grp)),
+                ("val".to_string(), val.clone()),
+            ]))
+        };
+        // 8 duplicate rows in 1 group; cache budget = 128 KiB (> 64 KiB).
+        let batches = vec![(0..8).map(|_| make_row(0, &wide_0)).collect()];
+        let memory = ExecutionMemoryConfig {
+            query_memory_bytes: nz(4 * 1024 * 1024),
+            blocking_operator_bytes: nz(512 * 1024),
+            batch_payload_bytes: nz(256 * 1024),
+            batch_rows: nz(8),
+            spill_directory: spill_dir.clone(),
+            min_spill_free_bytes: NonZeroU64::MIN,
+            ..Default::default()
+        };
+        let ledger = QueryMemoryLedger::new(memory.query_memory_bytes);
+        let observer = QueryExecutionObserver::new(&dummy_input);
+        let mut source = PlanSliceBatchSource { batches };
+        let mut counts = Vec::new();
+        let window = AllocationWindow::start(WIDE_BYTES);
+        stream_grouped_aggregate_batches(
+            &dummy_input,
+            &group_keys,
+            &items,
+            GraphGroupKeys::Values,
+            &mut source,
+            BlockingExecutionContext {
+                catalog: &catalog,
+                memory: &memory,
+                memory_ledger: &ledger,
+                task_context: None,
+                observer: &observer,
+                graph: None,
+            },
+            ExecutionLimit::unlimited(),
+            &mut |batch| {
+                for row in batch {
+                    counts.push(row.values["dcnt"].clone());
+                }
+                Ok(BatchControl::Continue)
+            },
+        )
+        .unwrap();
+        let allocs = window.allocations();
+        drop(window);
+        assert_eq!(counts, vec![Value::Int(1)]);
+        // 8 clones in `aggregate_input` + 1 cache seed clone (from row 0 on row 1)
+        // = 9 total wide allocations (0 clones on the 7 duplicate checks!).
+        assert_eq!(
+            allocs, 9,
+            "duplicate checks in distinct cache must not clone wide values"
+        );
+        let report = observer
+            .into_reports()
+            .blocking_memory
+            .into_iter()
+            .find(|r| r.operator == "AggregateExec")
+            .unwrap();
+        assert_eq!(report.spill_run_count, 0);
+        assert_eq!(ledger.snapshot().used_bytes, 0);
+    }
+
+    // 3. Many distinct groups under tight blocking budget: spills cleanly across
+    //    multiple runs without uncharged HashMap bucket growth, and retry on the
+    //    same ledger succeeds with identical results.
+    {
+        let memory = ExecutionMemoryConfig {
+            query_memory_bytes: nz(2 * 1024 * 1024),
+            blocking_operator_bytes: nz(12 * 1024),
+            batch_payload_bytes: nz(64 * 1024),
+            batch_rows: nz(16),
+            spill_directory: spill_dir.clone(),
+            min_spill_free_bytes: NonZeroU64::MIN,
+            ..Default::default()
+        };
+        let ledger = QueryMemoryLedger::new(memory.query_memory_bytes);
+        for attempt in 0..2 {
+            let mut batch = Vec::new();
+            for grp in 0..120i64 {
+                for dup in 0..2i64 {
+                    batch.push(Binding::values(BTreeMap::from([
+                        ("grp".to_string(), Value::Int(grp)),
+                        (
+                            "val".to_string(),
+                            Value::String(format!("g{grp}-v{}", dup % 2)),
+                        ),
+                    ])));
+                }
+            }
+            let observer = QueryExecutionObserver::new(&dummy_input);
+            let mut source = PlanSliceBatchSource {
+                batches: vec![batch],
+            };
+            let mut results = BTreeMap::new();
+            stream_grouped_aggregate_batches(
+                &dummy_input,
+                &group_keys,
+                &items,
+                GraphGroupKeys::Values,
+                &mut source,
+                BlockingExecutionContext {
+                    catalog: &catalog,
+                    memory: &memory,
+                    memory_ledger: &ledger,
+                    task_context: None,
+                    observer: &observer,
+                    graph: None,
+                },
+                ExecutionLimit::unlimited(),
+                &mut |batch| {
+                    for row in batch {
+                        let Value::Int(g) = row.values["grp"] else {
+                            panic!("expected int grp");
+                        };
+                        results.insert(g, row.values["dcnt"].clone());
+                    }
+                    Ok(BatchControl::Continue)
+                },
+            )
+            .unwrap();
+            assert_eq!(results.len(), 120, "attempt={attempt}");
+            for grp in 0..120i64 {
+                assert_eq!(results[&grp], Value::Int(2), "attempt={attempt} grp={grp}");
+            }
+            let report = observer
+                .into_reports()
+                .blocking_memory
+                .into_iter()
+                .find(|r| r.operator == "AggregateExec")
+                .unwrap();
+            assert!(report.spill_run_count > 1, "attempt={attempt}");
+            assert!(
+                report.peak_tracked_bytes <= report.budget_bytes,
+                "attempt={attempt}"
+            );
+            assert_eq!(ledger.snapshot().used_bytes, 0, "attempt={attempt}");
+        }
+    }
+
+    let _ = std::fs::remove_dir_all(&spill_dir);
+}
+
+#[test]
+fn distinct_aggregate_cache_admits_hashset_growth_overlap_at_3_to_7_and_7_to_14() {
+    use hawdb_core::ids::NodeId;
+    use hawdb_executor::blocking::{stream_grouped_aggregate_batches, BlockingExecutionContext};
+    use hawdb_plan_cypher::{AggregateFunction, AggregateTarget, Aggregation, GraphGroupKeys};
+    use hawdb_storage::store::NodeRecord;
+    use std::collections::HashSet;
+    use std::num::NonZeroU64;
+
+    // 1. Measure actual GlobalAlloc table allocations for HashSet<(u8, u64)> and
+    //    HashSet<Value> across 0 -> 3 -> 7 -> 14 growth boundaries and assert our
+    //    conservative single_table_bytes formula covers both overlap peak and
+    //    steady retained allocations on this platform/toolchain.
+    fn single_table_formula<T>(buckets: usize) -> usize {
+        buckets
+            .saturating_mul(std::mem::size_of::<T>().saturating_add(1))
+            .saturating_add(64)
+    }
+    {
+        let mut set: HashSet<(u8, u64)> = HashSet::new();
+        let mut prev_alloc = 0usize;
+        let mut prev_charge = 0usize;
+        let mut next_buckets = 4usize;
+        for id in 0..16u64 {
+            let cap_before = set.capacity();
+            let window = AllocationWindow::start(1);
+            set.insert((0, id));
+            let alloc_bytes = WATCH_BYTES.with(Cell::get);
+            drop(window);
+            let cap_after = set.capacity();
+            if cap_after != cap_before {
+                let new_charge = single_table_formula::<(u8, u64)>(next_buckets);
+                let actual_peak = prev_alloc + alloc_bytes;
+                let charged_peak = prev_charge + new_charge;
+                assert!(
+                    charged_peak >= actual_peak,
+                    "identity growth {cap_before}->{cap_after}: actual peak {actual_peak} > charged peak {charged_peak}"
+                );
+                assert!(
+                    new_charge >= alloc_bytes,
+                    "identity steady {cap_after}: actual {alloc_bytes} > charged {new_charge}"
+                );
+                prev_alloc = alloc_bytes;
+                prev_charge = new_charge;
+                next_buckets *= 2;
+            }
+        }
+        assert!(set.capacity() >= 14);
+    }
+    let value_table_16_bytes = {
+        let mut set: HashSet<Value> = HashSet::new();
+        let mut prev_alloc = 0usize;
+        let mut prev_charge = 0usize;
+        let mut next_buckets = 4usize;
+        let mut table_16_actual = 0usize;
+        for v in 0..16i64 {
+            let cap_before = set.capacity();
+            let window = AllocationWindow::start(1);
+            set.insert(Value::Int(v));
+            let alloc_bytes = WATCH_BYTES.with(Cell::get);
+            drop(window);
+            let cap_after = set.capacity();
+            if cap_after != cap_before {
+                let new_charge = single_table_formula::<Value>(next_buckets);
+                let actual_peak = prev_alloc + alloc_bytes;
+                let charged_peak = prev_charge + new_charge;
+                assert!(
+                    charged_peak >= actual_peak,
+                    "value growth {cap_before}->{cap_after}: actual peak {actual_peak} > charged peak {charged_peak}"
+                );
+                assert!(
+                    new_charge >= alloc_bytes,
+                    "value steady {cap_after}: actual {alloc_bytes} > charged {new_charge}"
+                );
+                if next_buckets == 16 {
+                    table_16_actual = alloc_bytes;
+                }
+                prev_alloc = alloc_bytes;
+                prev_charge = new_charge;
+                next_buckets *= 2;
+            }
+        }
+        assert!(table_16_actual > 0);
+        table_16_actual
+    };
+
+    let nonce = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let spill_dir = std::env::temp_dir().join(format!("hawdb-distinct-agg-growth-{nonce}"));
+    std::fs::create_dir_all(&spill_dir).unwrap();
+
+    let catalog = Catalog::default();
+    let group_keys = vec![Projection {
+        name: "grp".to_string(),
+        expression: ProjectionExpression::Column("grp".to_string()),
+    }];
+    let dummy_input = PhysicalPlan::EmptyExec;
+
+    // 2. Identity COUNT(DISTINCT n) crossing 0 -> 3 -> 7 -> 14 -> 28 under tight
+    //    budgets that refuse 3->7 (budget=1536, cache cap=384), allow 3->7 while
+    //    refusing 7->14 (budget=2200, cache cap=550), and allow both (budget=4096,
+    //    cache cap=1024). Verify exact results, bounded peak, and clean retry on
+    //    the same ledger at every threshold.
+    let identity_items = vec![Aggregation {
+        name: "dcnt".to_string(),
+        function: AggregateFunction::Count,
+        distinct: true,
+        target: AggregateTarget::Variable("n".to_string()),
+    }];
+    for blocking_budget in [1536usize, 2200, 4096] {
+        let memory = ExecutionMemoryConfig {
+            query_memory_bytes: nz(2 * 1024 * 1024),
+            blocking_operator_bytes: nz(blocking_budget),
+            batch_payload_bytes: nz(64 * 1024),
+            batch_rows: nz(16),
+            spill_directory: spill_dir.clone(),
+            min_spill_free_bytes: NonZeroU64::MIN,
+            ..Default::default()
+        };
+        let ledger = QueryMemoryLedger::new(memory.query_memory_bytes);
+        for attempt in 0..2 {
+            // 10 distinct node identities (crossing 0->3->7->14, each repeated
+            // twice = 20 rows) in 1 group.
+            let mut rows = Vec::with_capacity(20);
+            for pass in 0..2 {
+                for id in 0..10u64 {
+                    let mut binding =
+                        Binding::values(BTreeMap::from([("grp".to_string(), Value::Int(0))]));
+                    binding.nodes.insert(
+                        "n".to_string(),
+                        NodeRecord {
+                            id: NodeId(id),
+                            labels: BTreeSet::new(),
+                            properties: BTreeMap::new(),
+                        },
+                    );
+                    let _ = pass;
+                    rows.push(binding);
+                }
+            }
+            let observer = QueryExecutionObserver::new(&dummy_input);
+            let mut source = PlanSliceBatchSource {
+                batches: vec![rows],
+            };
+            let mut out = Vec::new();
+            stream_grouped_aggregate_batches(
+                &dummy_input,
+                &group_keys,
+                &identity_items,
+                GraphGroupKeys::Values,
+                &mut source,
+                BlockingExecutionContext {
+                    catalog: &catalog,
+                    memory: &memory,
+                    memory_ledger: &ledger,
+                    task_context: None,
+                    observer: &observer,
+                    graph: None,
+                },
+                ExecutionLimit::unlimited(),
+                &mut |batch| {
+                    for row in batch {
+                        out.push(row.values["dcnt"].clone());
+                    }
+                    Ok(BatchControl::Continue)
+                },
+            )
+            .unwrap();
+            assert_eq!(
+                out,
+                vec![Value::Int(10)],
+                "budget={blocking_budget} attempt={attempt}"
+            );
+            let report = observer
+                .into_reports()
+                .blocking_memory
+                .into_iter()
+                .find(|r| r.operator == "AggregateExec")
+                .unwrap();
+            assert!(
+                report.peak_tracked_bytes <= report.budget_bytes,
+                "budget={blocking_budget} attempt={attempt} peak={} > budget={}",
+                report.peak_tracked_bytes,
+                report.budget_bytes
+            );
+            assert_eq!(
+                ledger.snapshot().used_bytes,
+                0,
+                "budget={blocking_budget} attempt={attempt}"
+            );
+        }
+    }
+
+    // 3. Value COUNT(DISTINCT val) with 10 distinct integers (crossing 3->7 and
+    //    attempting 7->14) under a budget whose cache cap (blocking / 4 = 800 B)
+    //    allows 3->7 (~700 B) but refuses 7->14 (~1150 B overlap): verify with
+    //    AllocationWindow that no 16-bucket HashSet<Value> growth allocates past
+    //    refusal during ingestion and both initial run and retry return exact 10.
+    let value_items = vec![Aggregation {
+        name: "dcnt".to_string(),
+        function: AggregateFunction::Count,
+        distinct: true,
+        target: AggregateTarget::Column("val".to_string()),
+    }];
+    {
+        let memory = ExecutionMemoryConfig {
+            query_memory_bytes: nz(2 * 1024 * 1024),
+            blocking_operator_bytes: nz(3200),
+            batch_payload_bytes: nz(64 * 1024),
+            batch_rows: nz(16),
+            spill_directory: spill_dir.clone(),
+            min_spill_free_bytes: NonZeroU64::MIN,
+            ..Default::default()
+        };
+        let ledger = QueryMemoryLedger::new(memory.query_memory_bytes);
+        for attempt in 0..2 {
+            // 10 distinct ints, each appearing twice (20 rows total).
+            let mut rows = Vec::with_capacity(20);
+            for id in 0..10i64 {
+                rows.push(Binding::values(BTreeMap::from([
+                    ("grp".to_string(), Value::Int(0)),
+                    ("val".to_string(), Value::Int(id)),
+                ])));
+            }
+            for id in 0..10i64 {
+                rows.push(Binding::values(BTreeMap::from([
+                    ("grp".to_string(), Value::Int(0)),
+                    ("val".to_string(), Value::Int(id)),
+                ])));
+            }
+            let observer = QueryExecutionObserver::new(&dummy_input);
+            let mut source = PlanSliceBatchSource {
+                batches: vec![rows],
+            };
+            let mut out = Vec::new();
+            let window = AllocationWindow::start(value_table_16_bytes);
+            stream_grouped_aggregate_batches(
+                &dummy_input,
+                &group_keys,
+                &value_items,
+                GraphGroupKeys::Values,
+                &mut source,
+                BlockingExecutionContext {
+                    catalog: &catalog,
+                    memory: &memory,
+                    memory_ledger: &ledger,
+                    task_context: None,
+                    observer: &observer,
+                    graph: None,
+                },
+                ExecutionLimit::unlimited(),
+                &mut |batch| {
+                    for row in batch {
+                        out.push(row.values["dcnt"].clone());
+                    }
+                    Ok(BatchControl::Continue)
+                },
+            )
+            .unwrap();
+            let big_allocs = window.allocations();
+            drop(window);
+            assert_eq!(out, vec![Value::Int(10)], "attempt={attempt}");
+            // Note: final GroupAccumulator in aggregate_buffered_groups legitimately
+            // holds all 10 distinct values (one 16-bucket HashSet<Value>); the
+            // ingestion distinct cache must NOT allocate a second 16-bucket table.
+            assert!(
+                big_allocs <= 4,
+                "unexpected large table allocations during refused 7->14 growth: {big_allocs}"
+            );
+            let report = observer
+                .into_reports()
+                .blocking_memory
+                .into_iter()
+                .find(|r| r.operator == "AggregateExec")
+                .unwrap();
+            assert!(report.peak_tracked_bytes <= report.budget_bytes);
+            assert_eq!(ledger.snapshot().used_bytes, 0);
+        }
+    }
+
+    let _ = std::fs::remove_dir_all(&spill_dir);
 }

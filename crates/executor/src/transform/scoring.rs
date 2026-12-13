@@ -209,22 +209,26 @@ impl BindingBatchSource for ScoringSource<'_, '_> {
         emit: &mut dyn FnMut(BindingBatch) -> Result<BatchControl>,
     ) -> Result<BatchControl> {
         let context = self.context;
+        let input_account = context.memory_ledger.account(
+            QueryMemoryClass::PipelineBatch,
+            self.spec.input_account(),
+            context.memory.batch_payload_bytes,
+        );
+        let output_account = context.memory_ledger.account(
+            QueryMemoryClass::PipelineBatch,
+            format!("{} output batch", self.spec.operator()),
+            context.memory.batch_payload_bytes,
+        );
         self.source.execute(input, execution_limit, &mut |batch| {
             runtime_checkpoint(context.task_context)?;
             let input_bytes = batch.iter().fold(0usize, |total, row| {
                 total.saturating_add(binding_memory_bytes(row))
             });
-            let input_account = context.memory_ledger.account(
-                QueryMemoryClass::PipelineBatch,
-                self.spec.input_account(),
-                context.memory.batch_payload_bytes,
-            );
             let mut input_lease = input_account.reserve(input_bytes)?;
-            let mut output = TransformBatchBuilder::new(
-                self.spec.operator(),
+            let mut output = TransformBatchBuilder::with_account(
                 context.memory.batch_rows.get(),
                 context.memory.batch_payload_bytes,
-                context.memory_ledger,
+                &output_account,
             )?;
             let mut output_bytes = 0usize;
             for mut binding in batch {

@@ -214,6 +214,21 @@ impl JoinAdapter<'_, '_, '_> {
         })
     }
 
+    fn append_owned(&mut self, row: Binding) -> Result<AdmittedHashJoinControl> {
+        if self.output.push(row, self.emit)? == BatchControl::Stop {
+            return Ok(AdmittedHashJoinControl::Stop);
+        }
+        self.emitted += 1;
+        if self.output.is_full() && self.output.emit(self.emit)? == BatchControl::Stop {
+            return Ok(AdmittedHashJoinControl::Stop);
+        }
+        Ok(if self.limit.is_reached(self.emitted) {
+            AdmittedHashJoinControl::Stop
+        } else {
+            AdmittedHashJoinControl::Continue
+        })
+    }
+
     fn holds(&self, conjunct: &Predicate, row: &Binding) -> Result<bool> {
         crate::expression::evaluate_predicate_with_prepared_context(
             conjunct,
@@ -336,19 +351,15 @@ impl AdmittedHashJoinAdapter for JoinAdapter<'_, '_, '_> {
             .account
             .reserve(binding_memory_bytes(probe).saturating_add(binding_memory_bytes(build)))?;
         let mut row = probe.clone();
-        for (name, node) in build.nodes.iter() {
-            row.nodes.insert(name.clone(), node.clone());
-        }
-        for (name, relationship) in build.relationships.iter() {
-            row.relationships.insert(name.clone(), relationship.clone());
-        }
+        row.nodes.extend_shared(&build.nodes);
+        row.relationships.extend_shared(&build.relationships);
         for (name, value) in &build.values {
             row.values.insert(name.clone(), value.clone());
         }
         if !self.residual.is_empty() && !self.joined_holds(&row)? {
             return Ok(AdmittedHashJoinCandidate::rejected());
         }
-        let control = self.append(&row)?;
+        let control = self.append_owned(row)?;
         Ok(AdmittedHashJoinCandidate::matched(control))
     }
 
@@ -456,16 +467,24 @@ pub(super) fn stream_graph_match_hash_join(
     let mut empty = Binding::values(BTreeMap::new());
     let mut build_error = None;
     // The build's key ids: a probe key outside it matches nothing, and is
-    // checked against the snapshot instead (see below).
-    let mut keys = HashSet::new();
+    // checked against the snapshot instead (see below). Bounded so a large
+    // spilling build never retains an unspillable key set in memory (#2341).
+    let max_key_set_bytes = (context.memory.blocking_operator_bytes.get() / 8).max(4096);
+    let mut keys: Option<HashSet<u64>> = Some(HashSet::new());
     let mut keys_lease = account.reserve(0)?;
     runtime.visit(0, &mut empty, &mut BTreeSet::new(), &mut |row| {
         let Some(node) = row.nodes.get(&join.key) else {
             build_error = Some(invalid("a build match does not bind its key"));
             return Ok(ScanControl::Stop);
         };
-        if keys.insert(node.id.0) {
-            keys_lease.grow(KEY_BYTES)?;
+        if let Some(key_set) = keys.as_mut() {
+            let next_bytes = keys_lease.bytes().saturating_add(KEY_BYTES);
+            if next_bytes > max_key_set_bytes
+                || (key_set.insert(node.id.0) && keys_lease.grow(KEY_BYTES).is_err())
+            {
+                keys = None;
+                keys_lease.reset();
+            }
         }
         let hash = adapter.hash(node.id.0);
         table.push_build(AdmittedHashJoinRecord {
@@ -479,16 +498,33 @@ pub(super) fn stream_graph_match_hash_join(
     }
     table.finish_build()?;
     let source_control = source.execute(input, ExecutionLimit::unlimited(), &mut |batch| {
-        for row in &batch {
+        for mut probe in batch {
             runtime_checkpoint(context.task_context)?;
-            let mut probe = row.clone();
             for name in &program.introduced {
                 probe.nodes.discard(name);
                 probe.relationships.discard(name);
                 probe.values.remove(name);
             }
             let control = match probe_key(&probe, adapter.import)? {
-                Some((id, _)) if keys.contains(&id) => {
+                Some((id, _)) if keys.as_ref().is_some_and(|set| set.contains(&id)) => {
+                    if adapter.probe_rejected(&probe)? {
+                        adapter.visit_unmatched(&probe)?
+                    } else {
+                        table.push_probe(
+                            AdmittedHashJoinRecord {
+                                hash: adapter.hash(id),
+                                binding: probe,
+                            },
+                            &mut adapter,
+                        )?
+                    }
+                }
+                Some((id, from_column)) if keys.is_none() => {
+                    if from_column && !node_exists(store, &runtime, NodeId(id))? {
+                        return Err(HawDBError::Execution(
+                            "bound node disappeared during MATCH".to_string(),
+                        ));
+                    }
                     if adapter.probe_rejected(&probe)? {
                         adapter.visit_unmatched(&probe)?
                     } else {

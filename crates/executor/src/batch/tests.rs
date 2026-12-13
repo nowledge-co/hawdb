@@ -28,6 +28,7 @@ mod operator_fast_paths;
 mod scan_permits;
 mod source_memory;
 pub(crate) mod store;
+mod streaming_memory;
 
 fn with_context<T>(
     task_context: Option<&RuntimeTaskContext>,

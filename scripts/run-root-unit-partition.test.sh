@@ -52,6 +52,9 @@ if [[ "${1:-}" == --list ]]; then
     echo 'api::automatic_checkpoint::tests::coalesced_capture::coalesced_commits_refresh_and_checkpoint_without_another_frontend_call: test'
     echo 'api::automatic_checkpoint::tests::new_family::future_lifecycle: test'
     echo 'api::automatic_checkpoint::tests::future_lifecycle: test'
+    echo 'api::automatic_checkpoint::tests::progress::default_facade_sustained_writes_checkpoint_beyond_default_operation_limit: test'
+    echo 'api::automatic_checkpoint::tests::working_memory_floor::checkpoint_charges_stay_within_the_floor_and_row_envelope_from_1x_to_8x: test'
+    echo 'api::automatic_checkpoint::tests::working_memory_floor::budget_below_floor_refuses_retryably_then_recovers: test'
   fi
   if [[ "${PARTITION_PROBE_EMPTY_HEADROOM:-0}" == 0 ]]; then
     echo 'api::automatic_checkpoint::tests::headroom::pending_idle: test'
@@ -87,7 +90,7 @@ exit "${PARTITION_PROBE_EXIT:-0}"
 EOF
 chmod +x "${fixture}/binary"
 
-for partition in general concurrent checkpoint_headroom checkpoint_headroom_growing_table checkpoint_headroom_controls checkpoint_lifecycle checkpoint_large_commit checkpoint_large_commit_interrupted analytics analytics_core analytics_core_general analytics_identity analytics_rss recovery; do
+for partition in general concurrent checkpoint_headroom checkpoint_headroom_growing_table checkpoint_headroom_controls checkpoint_lifecycle checkpoint_lifecycle_sustained checkpoint_lifecycle_floor checkpoint_large_commit checkpoint_large_commit_interrupted analytics analytics_core analytics_core_general analytics_identity analytics_rss recovery; do
   "${runner}" "${fixture}/binary" "${partition}" custom_filter --exact --skip user_skip
   cp "${PARTITION_PROBE_ARGS}" "${fixture}/args.${partition}"
   python3 - "${PARTITION_PROBE_ARGS}" "${partition}" <<'PY'
@@ -122,6 +125,16 @@ owners = {
         "api::automatic_checkpoint::tests::coalesced_capture::coalesced_commits_refresh_and_checkpoint_without_another_frontend_call",
         "api::automatic_checkpoint::tests::new_family::future_lifecycle",
         "api::automatic_checkpoint::tests::future_lifecycle",
+        "api::automatic_checkpoint::tests::progress::default_facade_sustained_writes_checkpoint_beyond_default_operation_limit",
+        "api::automatic_checkpoint::tests::working_memory_floor::checkpoint_charges_stay_within_the_floor_and_row_envelope_from_1x_to_8x",
+        "api::automatic_checkpoint::tests::working_memory_floor::budget_below_floor_refuses_retryably_then_recovers",
+    },
+    "checkpoint_lifecycle_sustained": {
+        "api::automatic_checkpoint::tests::progress::default_facade_sustained_writes_checkpoint_beyond_default_operation_limit",
+    },
+    "checkpoint_lifecycle_floor": {
+        "api::automatic_checkpoint::tests::working_memory_floor::checkpoint_charges_stay_within_the_floor_and_row_envelope_from_1x_to_8x",
+        "api::automatic_checkpoint::tests::working_memory_floor::budget_below_floor_refuses_retryably_then_recovers",
     },
     "checkpoint_headroom": headroom,
     "checkpoint_headroom_growing_table": growing_table,
@@ -199,6 +212,9 @@ names = {
     "api::automatic_checkpoint::tests::coalesced_capture::coalesced_commits_refresh_and_checkpoint_without_another_frontend_call",
     "api::automatic_checkpoint::tests::new_family::future_lifecycle",
     "api::automatic_checkpoint::tests::future_lifecycle",
+    "api::automatic_checkpoint::tests::progress::default_facade_sustained_writes_checkpoint_beyond_default_operation_limit",
+    "api::automatic_checkpoint::tests::working_memory_floor::checkpoint_charges_stay_within_the_floor_and_row_envelope_from_1x_to_8x",
+    "api::automatic_checkpoint::tests::working_memory_floor::budget_below_floor_refuses_retryably_then_recovers",
     "api::automatic_checkpoint::tests::headroom::pending_idle",
     "api::automatic_checkpoint::tests::headroom::capacity_wait::deadline",
     "api::automatic_checkpoint::tests::delta_pressure_sustains_generations_and_preserves_all_values_after_reopen",

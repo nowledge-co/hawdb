@@ -815,7 +815,12 @@ covers the fresh-root unordered writer. The fixtures are small temporary
 persistent graphs; no lane, profile or timeout is added. Local replay:
 `cargo test --locked -p hawdb --lib search_projection_rebuild_tests -- --test-threads=4`
 and `cargo test --locked -p hawdb-search --lib fresh_replacement`. See
-[the contract](SEARCH_PROJECTION_REBUILD.md).
+[the contract](SEARCH_PROJECTION_REBUILD.md). Regression
+`rebuild_host_rows_may_run_read_queries` (`SearchProjectionRebuildOptions::host_query_result_bytes`):
+a host source that runs a Cypher streaming read inside `visit_host_rows` (the
+read Mem's Thread metadata hydration uses) must succeed; with the reservation
+forced to zero (mutation check) the rebuild fails with `runtime-admitted query
+result reservation must be non-zero`. Replay: `cargo test --locked -p hawdb --lib rebuild_host_rows_may_run`.
 
 `embedded_store::tests::search_epoch_advance_tests` (`nowledge-co/hawdb#1756`)
 belongs to the existing root `//:hawdb_unit_general_tests` owner. It covers
@@ -2051,7 +2056,9 @@ legacy document tombstones before reducing the complete pinned source interval.
 | Race test: `.github/workflows/race.yml`, `api::tests::race::concurrent_commits_reads_and_checkpoints_hold_snapshots` (also runs in the ordinary root lib suite) | Concurrent autocommit commits, pinned reads and checkpoint publication/reclamation under real threads. ThreadSanitizer reports Rust data races while the test asserts pinned snapshot stability, monotonic latest counts, the final count and reopen durability | PR path-scoped GitHub Actions lane (`src/**`, `crates/**`, Cargo, `rust-toolchain.toml` or the workflow itself), nightly `-Zsanitizer=thread -Zbuild-std` on `x86_64-unknown-linux-gnu`, 60-minute job ceiling and `CARGO_BUILD_JOBS=2`. Replay with `RUSTFLAGS=-Zsanitizer=thread TSAN_OPTIONS=halt_on_error=1:second_deadlock_stack=1 cargo +nightly test -p hawdb --features tokio-runtime -Zbuild-std --target x86_64-unknown-linux-gnu --lib api::tests::race::`. Not a fuzz or timing campaign. |
 | Prow checkpoint growing-table presubmit: `//:hawdb_unit_checkpoint_headroom_growing_table_tests` | Complete steady-insert growing-table headroom regression | Required PR context `ci/skein-bazel-test-checkpoint-growing-table`; exclusive local test execution over the shared checked root binary. |
 | Prow checkpoint large-commit presubmit: `//:hawdb_unit_checkpoint_large_commit_tests` | Uninterrupted whole-district and oversized-commit checkpoint controls | Required PR context `ci/skein-bazel-test-checkpoint-large-commit`; exclusive local test execution over the shared checked root binary. |
-| Prow checkpoint controls presubmit: `//:hawdb_unit_checkpoint_headroom_controls_tests`, `//:hawdb_unit_checkpoint_lifecycle_tests`, `//:hawdb_unit_checkpoint_large_commit_interrupted_tests` | Remaining headroom controls, lifecycle, cancellation, deadline and process-stop cases | Required PR context `ci/skein-bazel-test-checkpoint-controls`; exclusive local test execution over the shared checked root binary. |
+| Prow checkpoint lifecycle presubmit: `//:hawdb_unit_checkpoint_lifecycle_tests`, `//:hawdb_unit_checkpoint_large_commit_interrupted_tests` | Lifecycle, cancellation, deadline and process-stop cases | Required PR context `ci/skein-bazel-test-checkpoint-lifecycle`; exclusive local test execution over the shared checked root binary. |
+| Prow checkpoint lifecycle presubmit (slow cases): `//:hawdb_unit_checkpoint_lifecycle_sustained_tests`, `//:hawdb_unit_checkpoint_lifecycle_floor_tests` | The three slowest `api::automatic_checkpoint::tests` lifecycle cases (`progress::default_facade_sustained_writes_checkpoint_beyond_default_operation_limit`; `working_memory_floor::checkpoint_charges_stay_within_the_floor_and_row_envelope_from_1x_to_8x`, `working_memory_floor::budget_below_floor_refuses_retryably_then_recovers`), each also still selected by `//:hawdb_unit_checkpoint_lifecycle_tests` until a follow-up moves them ([#2372](https://github.com/nowledge-co/hawdb/issues/2372)) | Required PR context `ci/skein-bazel-test-checkpoint-lifecycle` (targets listed explicitly in `nowledge-co/test-infra`); not part of `//:hawdb_unit_tests`, so the root job never runs them; `exclusive`, single-threaded, per-target 900 s limit. |
+| Prow checkpoint controls presubmit: `//:hawdb_unit_checkpoint_headroom_controls_tests` | Remaining headroom controls | Required PR context `ci/skein-bazel-test-checkpoint-controls`; exclusive local test execution over the shared checked root binary. |
 | Prow dense analytics: `//:hawdb_unit_analytics_rss_tests` | Persistent graph identity admission, edge streaming and bounded incremental RSS in a fresh process | Separate exclusive target; dense fixture construction is outside the measured child's RSS baseline. |
 | Prow storage crash recovery: `//:hawdb_storage_crash_recovery_tests` | Subprocess termination at persistence boundaries, complete transaction recovery, endpoint integrity and artifact generations | Dedicated job binds evidence to source/toolchain/features. Process termination does not alone establish power-loss safety. |
 | Node.js and Electron binding ([#1829](https://github.com/nowledge-co/hawdb/issues/1829)) | `bindings/node/tests/database.test.mjs` covers parameterized SQL/Cypher, lossless int64/binary/tagged values, worker-environment finalization, atomic callback transactions and expired scopes, persistent reopen, backup/restore, logical dumps, budget refusals and reentrant close. `package.test.mjs` packs and installs a root/platform pair into a fresh consumer. `tests/electron.mjs` uses that installed package in an actual Electron utility process, then repeats SQL/Cypher, transactions, bigint IPC and reopen in an ASAR-packaged app. It checks the native addon's unpacked archive metadata using a host-native member path and confirms the unpacked file exists. Owned by `.github/workflows/node-bindings.yml` on macOS arm64/x64, Linux glibc arm64/x64 and Windows x64; all use the repository profile, two Cargo build jobs and serial Node tests, with a 90-minute job ceiling (not an execution-time measurement). Each case uses its own temporary database paths. No fuzz or benchmark lane. Independent binding strict Clippy runs per host. Replay and explicit unsupported targets/publication setup: [Node binding](../bindings/node/README.md#build-and-validation). The pinned Electron installer runs before runtime qualification, with at most three attempts, 5/10-second backoff and a 10-minute installation ceiling; exhaustion fails the job. Actual and ASAR-packaged runtime tests execute once, without retries. No Electron version is qualified until its runtime lane passes. |
@@ -3326,8 +3333,15 @@ in the existing TLA suite; native capacity-band tests own Tokio waiter renewal.
   shutdown. New lifecycle families inherit this second owner. Together the two
   disjoint partitions isolate the complete automatic-checkpoint namespace from
   general, without putting all 97 current cases under one deadline.
-- Both checkpoint targets are included through the existing required root unit
-  suites. They reuse the ordinary root executable and global checked profile,
+- Three slow lifecycle cases have their own targets so the family keeps headroom
+  under the per-target 900 s limit ([#2372](https://github.com/nowledge-co/hawdb/issues/2372)):
+  `//:hawdb_unit_checkpoint_lifecycle_sustained_tests` (`progress::default_facade_sustained_writes_checkpoint_beyond_default_operation_limit`) and
+  `//:hawdb_unit_checkpoint_lifecycle_floor_tests` (`working_memory_floor::checkpoint_charges_stay_within_the_floor_and_row_envelope_from_1x_to_8x`,
+  `working_memory_floor::budget_below_floor_refuses_retryably_then_recovers`). Both run single-threaded and exclusive; they are listed in the
+  `checkpoint-lifecycle` required context in `nowledge-co/test-infra`.
+- Both checkpoint targets are in `hawdb_unit_fast_tests` but excluded from the
+  root job (`-//:...` in `nowledge-co/test-infra`) and run by their dedicated
+  `ci/skein-bazel-test-checkpoint-*` contexts. They reuse the ordinary root executable and global checked profile,
   each with one libtest thread, Bazel `exclusive` and the unchanged 900-second
   deadline per invocation. The headroom aggregate now owns the two explicit
   targets documented above; the lifecycle target remains unsharded. Internal test-created concurrency remains intact. Automatic-checkpoint

@@ -28,7 +28,7 @@ rust_shared_library(
     crate_name = "hawdb_ffi",
     crate_root = "src/lib.rs",
     edition = "2024",
-    version = "0.47.0",
+    version = "0.48.0",
     deps = _FFI_DEPS,
 )
 
@@ -43,7 +43,7 @@ rust_static_library(
     crate_name = "hawdb_ffi",
     crate_root = "src/lib.rs",
     edition = "2024",
-    version = "0.47.0",
+    version = "0.48.0",
     deps = _FFI_DEPS,
     # Retained compiler diagnostics are an action output for cached iOS packaging.
     rustc_flags = select({
@@ -59,7 +59,7 @@ rust_library(
     crate_name = "hawdb_ffi",
     crate_root = "src/lib.rs",
     edition = "2024",
-    version = "0.47.0",
+    version = "0.48.0",
     deps = _FFI_DEPS,
 )
 
@@ -71,7 +71,7 @@ rust_shared_library(
     crate_root = "src/lib.rs",
     crate_features = ["boundary-profiling"],
     edition = "2024",
-    version = "0.47.0",
+    version = "0.48.0",
     deps = _FFI_DEPS,
     tags = ["manual"],
 )

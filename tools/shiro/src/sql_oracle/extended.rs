@@ -5,7 +5,23 @@
 use super::*;
 use crate::typed_value_json;
 
-pub(crate) const PROTOCOL: &str = "shiro-sql-operators-v1";
+pub(crate) const PROTOCOL: &str = "shiro-sql-operators-v2";
+
+pub(crate) fn oracle_names() -> Vec<&'static str> {
+    let mut names = vec![
+        "norec_filter",
+        "dqp",
+        "having_tlp",
+        "distinct_tlp",
+        "sum_tlp",
+        "distinct_count",
+        "cross_join",
+        "ordered_limit",
+    ];
+    names.extend_from_slice(union_all::ORACLE_NAMES);
+    names.extend_from_slice(pushdown_and_cache::ORACLE_NAMES);
+    names
+}
 
 fn fingerprint(text: &str) -> String {
     use std::hash::{Hash, Hasher};
@@ -62,7 +78,7 @@ pub(super) fn coverage(cases: &[JsonValue]) -> JsonValue {
 }
 
 #[derive(Clone, Copy)]
-enum Relation {
+pub(super) enum Relation {
     Equivalent,
     BagPartition,
     SetPartition,
@@ -73,13 +89,13 @@ enum Relation {
     Dqp,
 }
 
-struct Definition {
-    name: &'static str,
-    relation: Relation,
-    queries: Vec<SqlQueryInvocation>,
+pub(super) struct Definition {
+    pub(super) name: &'static str,
+    pub(super) relation: Relation,
+    pub(super) queries: Vec<SqlQueryInvocation>,
 }
 
-fn query(sql: impl Into<String>, parameters: Vec<Value>) -> SqlQueryInvocation {
+pub(super) fn query(sql: impl Into<String>, parameters: Vec<Value>) -> SqlQueryInvocation {
     SqlQueryInvocation {
         sql: sql.into(),
         parameters,
@@ -124,7 +140,7 @@ fn definitions(case: &SqlFuzzCase) -> Vec<Definition> {
     let offset = (case.seed % 4) as usize;
     let limit = (case.seed % 5 + 1) as usize;
     let ordered = "SELECT r.id AS id, r.score AS score FROM sql_fuzz_rows AS r ORDER BY r.score ASC NULLS FIRST, r.id ASC";
-    vec![
+    let mut defs = vec![
         Definition { name: "sql_norec_filter", relation: Relation::NoRecFilter,
             queries: vec![case.norec.original.clone(), case.norec.rewritten.clone()] },
         Definition { name: "sql_dqp", relation: Relation::Dqp,
@@ -143,17 +159,24 @@ fn definitions(case: &SqlFuzzCase) -> Vec<Definition> {
             query("SELECT r.bucket AS bucket, g.priority AS value FROM sql_fuzz_rows AS r INNER JOIN sql_fuzz_groups AS g ON r.group_id = g.id", vec![])] },
         Definition { name: "sql_ordered_limit", relation: Relation::OrderedSlice { offset, limit }, queries: vec![
             query(format!("{ordered} LIMIT {limit} OFFSET {offset}"), vec![]), query(ordered, vec![])] },
-    ]
+    ];
+    defs.extend(union_all::definitions(case));
+    defs.extend(pushdown_and_cache::definitions(case));
+    defs
 }
 
-struct Verdict {
-    signature: Option<String>,
-    reason: Option<String>,
-    observations: Vec<SqlExecutionObservation>,
-    distinct_plans: Option<bool>,
+pub(super) struct Verdict {
+    pub(super) signature: Option<String>,
+    pub(super) reason: Option<String>,
+    pub(super) observations: Vec<SqlExecutionObservation>,
+    pub(super) distinct_plans: Option<bool>,
 }
 
-fn check(snapshot: &DatabaseReadTransaction, epoch: u64, definition: &Definition) -> Verdict {
+pub(super) fn check(
+    snapshot: &DatabaseReadTransaction,
+    epoch: u64,
+    definition: &Definition,
+) -> Verdict {
     let observations: Vec<_> = definition
         .queries
         .iter()
@@ -344,7 +367,7 @@ fn replay(case: &SqlFuzzCase, definition: &Definition) -> JsonValue {
         })).collect::<Vec<_>>() })
 }
 
-fn reduce(case: &SqlFuzzCase, definition: &Definition, signature: &str) -> JsonValue {
+pub(super) fn reduce(case: &SqlFuzzCase, definition: &Definition, signature: &str) -> JsonValue {
     let mut reduced = case.clone();
     let mut attempts = 0;
     loop {
@@ -480,7 +503,10 @@ mod tests {
                 generator::generate_sql_case(211 + index as u64, index, index.is_multiple_of(2));
             let report = evaluate(&case);
             assert_eq!(report["success"], true, "{report}");
-            assert_eq!(report["cases"].as_array().unwrap().len(), 8);
+            assert_eq!(
+                report["cases"].as_array().unwrap().len(),
+                oracle_names().len()
+            );
             assert_eq!(case.norec.name, "sum_filter_reference");
             let dqp = &report["cases"][1];
             assert!(dqp["distinct_plans"].is_boolean());

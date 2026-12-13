@@ -145,7 +145,7 @@ impl<'a> Merge<'a> {
                     .saturating_add(entry.key_bytes),
             );
             writer.note_sort_key_bytes(entry.key_bytes);
-            writer.write_record_payload(entry.record.payload(), self.spill)?;
+            writer.write_binding_record(&entry.record, self.spill)?;
             let bytes = entry.key_bytes;
             drop(entry);
             tracker.release(bytes);
