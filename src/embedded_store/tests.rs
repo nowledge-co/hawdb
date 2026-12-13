@@ -1617,7 +1617,9 @@ fn embedded_handle_charges_out_of_core_buffers_to_runtime_admission() {
     }
     let governor = hawdb_qos::RuntimeGovernor::detect(
         hawdb_qos::RuntimeGovernorConfig {
-            memory_budget_bytes: Some(256 * 1024 * 1024),
+            // Below `MIN_FITTED_CAPACITY_BYTES` admission cannot shrink the
+            // request into the capacity, so it is still refused (#2003).
+            memory_budget_bytes: Some(4 * 1024 * 1024),
             result_budget_bytes: 64 * 1024 * 1024,
             ..hawdb_qos::RuntimeGovernorConfig::default()
         },

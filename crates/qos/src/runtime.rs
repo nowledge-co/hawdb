@@ -132,6 +132,10 @@ pub struct RuntimeWorkRequest {
     pub label: Option<&'static str>,
 }
 
+/// A capacity below this is too small to shrink a request into: the
+/// reservation would stop bounding the memory the work actually uses.
+pub const MIN_FITTED_CAPACITY_BYTES: u64 = 8 << 20;
+
 impl RuntimeWorkRequest {
     pub const fn new(priority: RuntimeWorkPriority, kind: RuntimeWorkKind) -> Self {
         Self {
@@ -290,6 +294,32 @@ impl RuntimeWorkRequest {
 
     pub const fn with_blocking(mut self, blocking: bool) -> Self {
         self.blocking = blocking;
+        self
+    }
+
+    /// Shrinks the memory and result reservation of a request that could never
+    /// fit `capacity` so it takes the normal admission path (admitted when
+    /// idle, retryable when busy) instead of being refused as non-retryable.
+    /// A shrunk request keeps at most half of the room left after retained
+    /// memory, so one Foreground and one Background request can still be
+    /// admitted together; of that half the result reservation keeps at most a
+    /// quarter and the working memory the rest. A request that fits, a
+    /// request whose retained memory alone exceeds `capacity`, and any
+    /// request against a capacity below [`MIN_FITTED_CAPACITY_BYTES`], where a
+    /// shrunk reservation would no longer bound real work, are returned
+    /// unchanged.
+    #[must_use]
+    pub fn fitted_to_memory_capacity(mut self, capacity: u64) -> Self {
+        if !self.exceeds_memory_capacity(capacity)
+            || self.retained_memory_bytes > capacity
+            || capacity < MIN_FITTED_CAPACITY_BYTES
+        {
+            return self;
+        }
+        let room = capacity.saturating_sub(self.retained_memory_bytes) / 2;
+        let result = self.result_bytes.min(room / 4);
+        self.result_bytes = result;
+        self.memory_bytes = self.memory_bytes.min(room.saturating_sub(result));
         self
     }
 
@@ -3722,5 +3752,46 @@ mod tests {
                 .unwrap(),
         );
         assert_eq!(mutex_lock(&sink.events).len(), 2);
+    }
+}
+
+#[cfg(test)]
+mod fitted_request_tests {
+    use super::*;
+
+    const MIB: u64 = 1 << 20;
+
+    #[test]
+    fn a_request_that_fits_is_unchanged() {
+        let request = RuntimeWorkRequest::foreground_query(100 * MIB, 20 * MIB);
+        let fitted = request.fitted_to_memory_capacity(256 * MIB);
+        assert_eq!(fitted.memory_bytes, 100 * MIB);
+        assert_eq!(fitted.result_bytes, 20 * MIB);
+    }
+
+    #[test]
+    fn an_oversized_request_is_shrunk_to_the_capacity() {
+        let request = RuntimeWorkRequest::foreground_query(256 * MIB, 64 * MIB);
+        let fitted = request.fitted_to_memory_capacity(128 * MIB);
+        // Half of the capacity: 16 MiB (a quarter of it) for results, the rest
+        // for working memory.
+        assert_eq!(fitted.result_bytes, 16 * MIB);
+        assert_eq!(fitted.memory_bytes, 48 * MIB);
+        assert!(!fitted.exceeds_memory_capacity(128 * MIB));
+    }
+
+    #[test]
+    fn retained_memory_is_never_released_to_fit() {
+        let request = RuntimeWorkRequest::foreground_query(256 * MIB, 0)
+            .with_retained_memory_bytes(200 * MIB);
+        let over = request.fitted_to_memory_capacity(128 * MIB);
+        assert_eq!(
+            over.memory_bytes,
+            256 * MIB,
+            "impossible requests stay refused"
+        );
+        let fitted = request.fitted_to_memory_capacity(300 * MIB);
+        assert_eq!(fitted.memory_bytes, 50 * MIB);
+        assert_eq!(fitted.retained_memory_bytes, 200 * MIB);
     }
 }

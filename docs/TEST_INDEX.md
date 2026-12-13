@@ -727,6 +727,20 @@ profile or timeout. Replay with
 `cargo test --locked -p hawdb-qos --lib progress_floor` and
 `cargo test --locked -p hawdb --all-features --lib admission_sizing_tests`.
 
+Typed admission fits a request into the governor capacity (`nowledge-co/hawdb#2003`).
+`hawdb-qos` `runtime::fitted_request_tests` check `RuntimeWorkRequest::fitted_to_memory_capacity`:
+a request that fits is unchanged, an oversized one is shrunk to half of the room (a quarter of
+that half for results, the rest for working memory, so a Foreground and a Background request can run together), retained memory is never released and a
+capacity below `MIN_FITTED_CAPACITY_BYTES` leaves the request to be refused. Root
+`embedded_store::admission_capacity_fit_tests` pin a governor on a 512 MiB limit
+(capacity 128 MiB, below the 320 MiB default reservation): the default config is fitted at
+open and a typed read is admitted; a host-built store whose reservation is shrunk at
+admission reserves half the capacity; a busy governor still refuses the shrunk request
+retryably. The governor-level rule is unchanged (a direct `try_admit` above capacity stays
+non-retryable); the shrink happens in the embedded typed admission only. Replay with
+`cargo test --locked -p hawdb-qos --lib fitted_request` and
+`cargo test --locked -p hawdb --all-features --lib admission_capacity_fit_tests`.
+
 `embedded_store::tests::storage_pressure_tests` (`nowledge-co/hawdb#1725`)
 belongs to the existing root `//:hawdb_unit_general_tests` owner. It opens a
 durable handle with explicit checkpoints only and pins

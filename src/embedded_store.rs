@@ -211,6 +211,8 @@ use std::sync::{Arc, Mutex, RwLock, RwLockReadGuard};
 use std::time::Instant;
 
 #[cfg(test)]
+mod admission_capacity_fit_tests;
+#[cfg(test)]
 mod admission_sizing_tests;
 #[cfg(test)]
 mod admission_wait_tests;
@@ -294,6 +296,43 @@ pub fn graph_config_with_search_mode(
         compressed_vector_search_mode,
         ..DatabaseConfig::default()
     }
+}
+
+/// Fits the per-request memory a typed read or transaction reserves into what
+/// the runtime governor can ever admit. Every typed request reserves
+/// `execution_memory.query_memory_bytes` plus the read result limit; a request
+/// larger than the governor's capacity can never be admitted, so under a small
+/// cgroup limit (capacity is a fraction of it) every query would fail with the
+/// non-retryable `memory_saturated`. A configuration that exceeds the capacity
+/// is shrunk to half of it (the result limit keeps at most a quarter of that
+/// half, the query memory the rest; neither goes below 1 MiB), matching
+/// `RuntimeWorkRequest::fitted_to_memory_capacity`, so a Foreground and a
+/// Background request can still be admitted together. A configuration that
+/// already fits is left unchanged. The capacity is read once at open; a later
+/// change of the sensed limit does not re-fit it.
+pub(crate) fn fit_config_to_memory_capacity(config: &mut DatabaseConfig, capacity: u64) -> bool {
+    const FLOOR: u64 = 1 << 20;
+    let capacity = capacity.max(2 * FLOOR);
+    let query = u64::try_from(config.execution_memory.query_memory_bytes.get()).unwrap_or(u64::MAX);
+    let result = config
+        .max_read_result_payload_bytes
+        .map_or(0, |bytes| u64::try_from(bytes).unwrap_or(u64::MAX));
+    if query.saturating_add(result) <= capacity {
+        return false;
+    }
+    let half = capacity / 2;
+    let fitted_result = result.min((half / 4).max(FLOOR));
+    let fitted_query = query.min(half.saturating_sub(fitted_result)).max(FLOOR);
+    if config.max_read_result_payload_bytes.is_some() {
+        config.max_read_result_payload_bytes = usize::try_from(fitted_result).ok();
+    }
+    if let Some(bytes) = usize::try_from(fitted_query)
+        .ok()
+        .and_then(std::num::NonZeroUsize::new)
+    {
+        config.execution_memory.query_memory_bytes = bytes;
+    }
+    true
 }
 
 fn default_embedded_runtime_governor(
@@ -1129,9 +1168,13 @@ impl EmbeddedGraph {
 
     pub fn open_with_config_and_runtime_governor(
         path: impl AsRef<Path>,
-        config: DatabaseConfig,
+        mut config: DatabaseConfig,
         runtime_governor: RuntimeGovernor,
     ) -> Result<Self> {
+        fit_config_to_memory_capacity(
+            &mut config,
+            runtime_governor.snapshot().limits.memory_capacity_bytes,
+        );
         let mode = if config.read_only {
             GraphMode::ShadowReadOnly
         } else {
@@ -2689,9 +2732,16 @@ impl EmbeddedStore {
     }
 
     pub fn open_with_options_and_runtime_governor(
-        options: EmbeddedStoreOpenOptions,
+        mut options: EmbeddedStoreOpenOptions,
         runtime_governor: RuntimeGovernor,
     ) -> Result<(Self, EmbeddedStoreOpenReport)> {
+        let mut fitted = options.effective_database_config();
+        if fit_config_to_memory_capacity(
+            &mut fitted,
+            runtime_governor.snapshot().limits.memory_capacity_bytes,
+        ) {
+            options.database_config = Some(fitted);
+        }
         let tables = Arc::new(non_projection_relational_table_set(
             &options.non_projection_relational_tables,
         )?);
