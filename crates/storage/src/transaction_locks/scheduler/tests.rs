@@ -219,3 +219,141 @@ fn wait_queue_crossing_indirect_limit_rechecks_queued_requests() {
     }
     verify(&s);
 }
+
+/// Which queued requests a full scan would grant right now.
+fn grantable(s: &LockScheduler) -> BTreeMap<u64, bool> {
+    s.queue
+        .requests
+        .iter()
+        .map(|r| {
+            let mut blockers = s.locks.blockers(r.transaction_id, &r.request);
+            blockers.extend(
+                s.queue
+                    .blockers_for_holder(r.transaction_id, &r.request, &s.locks),
+            );
+            (r.transaction_id, blockers.is_empty())
+        })
+        .collect()
+}
+
+/// Random transitions; after each one every waiter that was blocked and is
+/// grantable now (and still queued) must have been woken, otherwise it would
+/// sleep until its lock-wait timeout. Waking more than needed is allowed.
+/// Returns (largest queue seen, whether the wait index was ever dropped).
+fn wake_is_complete(
+    ids: u64,
+    hold_database: bool,
+    max_entries: Option<usize>,
+    steps: usize,
+) -> (usize, bool) {
+    let mut s = LockScheduler::default();
+    if let Some(max_entries) = max_entries {
+        s.queue.limits.max_entries = max_entries;
+    }
+    let holder = 10_000;
+    if hold_database {
+        assert!(s
+            .try_acquire(holder, &LockRequest::database(Exclusive), |_| {})
+            .unwrap());
+    }
+    let (mut largest, mut dropped) = (0, false);
+    let mut seed = 7u64;
+    for _ in 0..steps {
+        seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+        let id = (seed >> 32) % ids;
+        let before = grantable(&s);
+        let mut woken = BTreeSet::new();
+        let mut actor = Some(id);
+        match (seed >> 16) % 10 {
+            0 | 1 => s.release(id, |w| {
+                woken.insert(w);
+            }),
+            2 => s.cancel(id, |w| {
+                woken.insert(w);
+            }),
+            3 => {
+                let mut snapshot = s.table().savepoint(id);
+                snapshot.pop();
+                s.restore(id, snapshot, |w| {
+                    woken.insert(w);
+                });
+            }
+            // The database holder commits now and then, freeing the queue.
+            4 if hold_database && seed & 0x700 == 0 => {
+                actor = Some(holder);
+                s.release(holder, |w| {
+                    woken.insert(w);
+                });
+                s.try_acquire(holder, &LockRequest::database(Exclusive), |_| {})
+                    .ok();
+            }
+            _ => {
+                let key = seed >> 61;
+                let request = s
+                    .queue
+                    .requests
+                    .iter()
+                    .find(|r| r.transaction_id == id)
+                    .map(|r| r.request.clone())
+                    .unwrap_or_else(|| match key {
+                        0 => LockRequest::graph_all_nodes(Exclusive),
+                        k => LockRequest::graph_node(
+                            if seed & 1 == 0 { Exclusive } else { Shared },
+                            k,
+                        ),
+                    });
+                let result = s.acquire_or_wait(id, request, |w| {
+                    woken.insert(w);
+                });
+                if result.is_err() {
+                    s.release(id, |w| {
+                        woken.insert(w);
+                    });
+                }
+            }
+        }
+        let after = grantable(&s);
+        for (waiter, now) in &after {
+            if Some(*waiter) == actor {
+                continue;
+            }
+            if before.get(waiter) == Some(&false) && *now {
+                assert!(
+                    woken.contains(waiter),
+                    "waiter {waiter} became grantable without a wake (woken: {woken:?})"
+                );
+            }
+        }
+        largest = largest.max(s.queue.requests.len());
+        dropped |= s.index.is_none();
+        if s.index.is_some() {
+            verify(&s);
+        }
+    }
+    (largest, dropped)
+}
+
+#[test]
+fn wakes_cover_every_waiter_that_becomes_grantable_below_the_indirect_limit() {
+    let (largest, dropped) = wake_is_complete(10, false, None, 4096);
+    assert!(largest > 0 && largest <= MAX_INDIRECT_WAITERS);
+    assert!(!dropped);
+}
+
+#[test]
+fn wakes_cover_every_waiter_that_becomes_grantable_across_the_indirect_limit() {
+    // A database holder blocks everyone, so the queue grows past the limit
+    // and shrinks back across it as the holder commits.
+    let (largest, dropped) = wake_is_complete(100, true, None, 3000);
+    assert!(
+        largest > MAX_INDIRECT_WAITERS,
+        "the queue never crossed the limit ({largest})"
+    );
+    assert!(!dropped);
+}
+
+#[test]
+fn wakes_cover_every_waiter_that_becomes_grantable_in_fallback_mode() {
+    let (_, dropped) = wake_is_complete(10, true, Some(3), 4096);
+    assert!(dropped, "the wait index was never dropped");
+}
