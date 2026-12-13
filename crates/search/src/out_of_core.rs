@@ -6929,6 +6929,18 @@ fn open_exact_length_artifact_with_pool(
                         HawDBError::or_stop(&error, || {
                             HawDBError::Storage(format!("{name}: {error}"))
                         })
+                    } else if error.kind() == std::io::ErrorKind::NotFound {
+                        // A derived Search artifact that the selector names is
+                        // gone. The graph is untouched, so this is damage to
+                        // the projection (the host degrades Search and
+                        // rebuilds), never a failure of the canonical store.
+                        HawDBError::SearchProjectionIntegrity {
+                            detail: format!("{name} is missing"),
+                            artifact: Some(hawdb_core::SearchProjectionArtifact {
+                                kind: name.to_string(),
+                                path: path.display().to_string(),
+                            }),
+                        }
                     } else {
                         error.into()
                     }
@@ -7057,6 +7069,14 @@ fn read_search_range(file: &File, offset: u64, bytes: &mut [u8]) -> Result<()> {
             Err(error) if error.kind() == std::io::ErrorKind::UnexpectedEof => Err(
                 HawDBError::Storage("search range read reached an unexpected EOF".to_string()),
             ),
+            // A pooled artifact reopened by name after an eviction is gone: the
+            // projection is damaged, the canonical store is not.
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                Err(HawDBError::SearchProjectionIntegrity {
+                    detail: "a search artifact the selector names is missing".into(),
+                    artifact: None,
+                })
+            }
             Err(error) => Err(error.into()),
         }
     }

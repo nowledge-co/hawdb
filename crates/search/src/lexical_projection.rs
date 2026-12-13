@@ -2402,7 +2402,18 @@ impl LexicalProjectionReader {
         bytes.resize(length, 0);
         // File clones can share a cursor. Each read must carry its own offset
         // so concurrent posting streams cannot redirect one another's I/O.
-        hawdb_storage::io::read_exact_at(&self.file, bytes, block.offset)?;
+        hawdb_storage::io::read_exact_at(&self.file, bytes, block.offset).map_err(|error| {
+            if error.kind() == std::io::ErrorKind::NotFound {
+                // A pooled artifact reopened by name after an eviction is gone:
+                // the projection is damaged, the canonical store is not.
+                HawDBError::SearchProjectionIntegrity {
+                    detail: format!("lexical block {} source is missing", block.block_id),
+                    artifact: None,
+                }
+            } else {
+                error.into()
+            }
+        })?;
         if let Some(task) = task {
             query_context::checkpoint(task)?;
         }

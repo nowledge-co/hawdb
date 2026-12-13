@@ -937,3 +937,97 @@ fn a_cancelled_verification_reclaims_nothing() {
     );
     fs::remove_dir_all(path).unwrap();
 }
+
+/// A reader opened before a compaction still serves the previous generation:
+/// reclaiming that generation's exclusive files must not take files from under
+/// it. The reader's descriptor pool is bounded (48) and reopens an evicted
+/// artifact by name, protected by a per-artifact pin; reclaiming through a raw
+/// `remove_file` ignored that pin, so the reopen got `ENOENT` and the host
+/// poisoned its runtime (mem#84).
+#[test]
+fn reclaiming_the_previous_generation_keeps_files_a_live_reader_pins() {
+    // Many segments: more artifacts than the pool holds, so the reader evicts.
+    let path = build("recovery-reclaim-live-reader", 40);
+    let reader = SearchOutOfCoreReader::open(&path).unwrap();
+    let query = |label: &str| {
+        for (text, embedding, mode) in [
+            ("", Some([1.0_f32, 15.0].as_slice()), SearchMode::Vector),
+            ("document", None, SearchMode::Text),
+        ] {
+            let output = reader
+                .search_with_options(text, embedding, mode, super::tests::options(64, None))
+                .unwrap_or_else(|error| panic!("live reader failed ({label}): {error}"));
+            assert_eq!(output.result.hits.len(), 40, "{label}");
+        }
+    };
+    query("before the compaction");
+    assert!(
+        reader.pooled_open_file_count() >= 40,
+        "the pool must be busy enough to evict ({} open)",
+        reader.pooled_open_file_count()
+    );
+    let policy = SearchOutOfCoreSegmentCompactionPolicy::default()
+        .with_max_merge_segments(std::num::NonZeroUsize::new(2).unwrap())
+        .unwrap();
+    SearchOutOfCoreGenerationWriter::compact_segments(&reader, policy, Default::default())
+        .unwrap()
+        .expect("a compaction ran");
+    let exclusive = exclusive_previous_files(&path);
+    assert!(!exclusive.is_empty());
+    let outcome = verify_current_and_reclaim_previous(&path).unwrap();
+    assert!(
+        matches!(outcome, PreviousReclaim::Reclaimed { .. }),
+        "{outcome:?}"
+    );
+    // The reader still serves its generation; any artifact its bounded pool
+    // evicted is reopened by name.
+    query("after the reclaim");
+    drop(reader);
+    fs::remove_dir_all(path).unwrap();
+}
+
+/// A derived artifact the selector names that is gone (here removed behind a
+/// live reader's back) is damage to the projection, not a failure of the
+/// canonical store: the typed non-poisoning error, so the host degrades Search
+/// and rebuilds instead of poisoning its runtime (mem#84).
+#[test]
+fn a_missing_derived_artifact_is_projection_integrity_not_a_storage_failure() {
+    let path = build("recovery-missing-artifact", 40);
+    let reader = SearchOutOfCoreReader::open(&path).unwrap();
+    // Text and vector queries open different artifacts, so together they push
+    // the bounded descriptor pool into evicting and reopening by name.
+    let searches = || {
+        [
+            reader.search_with_options(
+                "document",
+                None,
+                SearchMode::Text,
+                super::tests::options(64, None),
+            ),
+            reader.search_with_options(
+                "",
+                Some(&[1.0, 15.0]),
+                SearchMode::Vector,
+                super::tests::options(64, None),
+            ),
+        ]
+    };
+    for result in searches() {
+        result.unwrap();
+    }
+    let current = files_of(&selector(&path, OUT_OF_CORE_MANIFEST_FILE));
+    for name in &current {
+        let _ = fs::remove_file(path.join(name));
+    }
+    let error = (0..4)
+        .flat_map(|_| searches())
+        .find_map(|result| result.err())
+        .expect("a query over removed artifacts fails once its pool reopens them");
+    assert!(
+        matches!(error, HawDBError::SearchProjectionIntegrity { .. }),
+        "{error:?}"
+    );
+    assert!(!error.to_string().contains("No such file"), "{error}");
+    drop(reader);
+    fs::remove_dir_all(path).unwrap();
+}
