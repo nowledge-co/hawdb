@@ -945,6 +945,7 @@ fn a_cancelled_verification_reclaims_nothing() {
 /// `remove_file` ignored that pin, so the reopen got `ENOENT` and the host
 /// poisoned its runtime (mem#84).
 #[test]
+#[cfg(all(feature = "full-text-search", feature = "vector-search"))]
 fn reclaiming_the_previous_generation_keeps_files_a_live_reader_pins() {
     // Many segments: more artifacts than the pool holds, so the reader evicts.
     let path = build("recovery-reclaim-live-reader", 40);
@@ -1004,6 +1005,7 @@ fn reclaiming_the_previous_generation_keeps_files_a_live_reader_pins() {
 /// canonical store: the typed non-poisoning error, so the host degrades Search
 /// and rebuilds instead of poisoning its runtime (mem#84).
 #[test]
+#[cfg(all(feature = "full-text-search", feature = "vector-search"))]
 fn a_missing_derived_artifact_is_projection_integrity_not_a_storage_failure() {
     let path = build("recovery-missing-artifact", 40);
     let reader = SearchOutOfCoreReader::open(&path).unwrap();
