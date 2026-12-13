@@ -399,55 +399,56 @@ pub fn record_graph_binding_if_absent(
     projection: &Path,
     owner: &str,
 ) -> Result<GraphBindingRecordOutcome> {
+    record_graph_binding_with_sync(projection, owner, hawdb_storage::durability::sync_directory)
+}
+
+fn record_graph_binding_with_sync(
+    projection: &Path,
+    owner: &str,
+    sync_directory: impl FnOnce(&Path) -> std::io::Result<()>,
+) -> Result<GraphBindingRecordOutcome> {
     if owner.is_empty() || owner.contains('\n') || owner.contains('\r') {
         return Err(HawDBError::Semantic(
             "search projection graph binding owner identity must be non-empty single-line text"
                 .into(),
         ));
     }
-    if let Some(existing) = read_graph_binding(projection)? {
-        return if existing == owner {
-            Ok(GraphBindingRecordOutcome::AlreadyBoundToSameOwner)
-        } else {
-            Err(unrelated_graph_binding_error(projection, &existing, owner))
-        };
-    }
+    let outcome = match read_graph_binding(projection)? {
+        Some(existing) if existing == owner => GraphBindingRecordOutcome::AlreadyBoundToSameOwner,
+        Some(existing) => return Err(unrelated_graph_binding_error(projection, &existing, owner)),
+        None => publish_graph_binding(projection, owner)?,
+    };
+    // A visible link can precede the winner's directory sync or survive a
+    // failed sync. Every successful caller must complete its own barrier.
+    sync_directory(projection)?;
+    Ok(outcome)
+}
+
+fn publish_graph_binding(projection: &Path, owner: &str) -> Result<GraphBindingRecordOutcome> {
     let text = format!("{GRAPH_BINDING_HEADER}\nowner {owner}\n");
     let owned = create_exclusive_temp(projection, GRAPH_BINDING_MARKER, &text)?;
     let target = projection.join(GRAPH_BINDING_MARKER);
-    match hawdb_storage::file_io::hard_link(&owned.path, &target) {
-        Ok(()) => {
-            // Unlink only this call's temporary name while `target` retains
-            // the synced inode, then sync the directory so publication is durable.
-            drop(owned);
-            hawdb_storage::durability::sync_directory(projection)?;
-            match read_graph_binding(projection)? {
-                Some(winner) if winner == owner => Ok(GraphBindingRecordOutcome::Recorded),
-                Some(winner) => Err(unrelated_graph_binding_error(projection, &winner, owner)),
-                None => Err(malformed(
-                    projection,
-                    GRAPH_BINDING_MARKER,
-                    "disappeared immediately after publication",
-                )),
-            }
-        }
+    let outcome = match hawdb_storage::file_io::hard_link(&owned.path, &target) {
+        Ok(()) => GraphBindingRecordOutcome::Recorded,
         Err(error) if error.kind() == ErrorKind::AlreadyExists => {
-            // Another writer won the no-replace race; remove only our own
-            // temporary and verify the winning owner.
-            drop(owned);
-            match read_graph_binding(projection)? {
-                Some(winner) if winner == owner => {
-                    Ok(GraphBindingRecordOutcome::AlreadyBoundToSameOwner)
-                }
-                Some(winner) => Err(unrelated_graph_binding_error(projection, &winner, owner)),
-                None => Err(malformed(
-                    projection,
-                    GRAPH_BINDING_MARKER,
-                    "absent after concurrent publication race",
-                )),
-            }
+            GraphBindingRecordOutcome::AlreadyBoundToSameOwner
         }
-        Err(error) => Err(error.into()),
+        Err(error) => return Err(error.into()),
+    };
+    drop(owned);
+    match read_graph_binding(projection)? {
+        Some(winner) if winner == owner => Ok(outcome),
+        Some(winner) => Err(unrelated_graph_binding_error(projection, &winner, owner)),
+        None => Err(malformed(
+            projection,
+            GRAPH_BINDING_MARKER,
+            match outcome {
+                GraphBindingRecordOutcome::Recorded => "disappeared immediately after publication",
+                GraphBindingRecordOutcome::AlreadyBoundToSameOwner => {
+                    "absent after concurrent publication race"
+                }
+            },
+        )),
     }
 }
 
@@ -832,6 +833,31 @@ mod tests {
                 Err(HawDBError::SearchProjectionOwnershipMarkerCorrupt { .. })
             ));
         }
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn graph_binding_retry_requires_a_successful_directory_sync() {
+        let root = directory("binding-sync-retry");
+        let selector = root.join(crate::out_of_core::OUT_OF_CORE_MANIFEST_FILE);
+        fs::write(&selector, b"original selector").unwrap();
+        let owner = "branch:proj-a:main";
+        for _ in 0..2 {
+            let error = record_graph_binding_with_sync(&root, owner, |directory| {
+                assert_eq!(directory, root);
+                Err(std::io::Error::other("injected binding sync failure"))
+            })
+            .unwrap_err();
+            assert!(error.to_string().contains("injected binding sync failure"));
+            assert_eq!(read_graph_binding(&root).unwrap().as_deref(), Some(owner));
+            assert_eq!(fs::read(&selector).unwrap(), b"original selector");
+        }
+        assert_eq!(
+            record_graph_binding_if_absent(&root, owner).unwrap(),
+            GraphBindingRecordOutcome::AlreadyBoundToSameOwner
+        );
+        assert_eq!(read_graph_binding(&root).unwrap().as_deref(), Some(owner));
+        assert_eq!(fs::read(&selector).unwrap(), b"original selector");
         fs::remove_dir_all(root).unwrap();
     }
 

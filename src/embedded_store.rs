@@ -3082,6 +3082,10 @@ impl EmbeddedStore {
     /// an error without modifying disk when the store is read-only, has no
     /// writable incremental out-of-core projection, or the projection is
     /// already bound to a different graph database.
+    ///
+    /// Both success outcomes require a directory sync. If that sync fails,
+    /// the marker may already be visible. Retry with the same graph before
+    /// relying on the binding. A successful retry can return `Ok(false)`.
     pub fn adopt_legacy_search_projection_binding(&self) -> Result<bool> {
         if matches!(self.graph.mode(), GraphMode::ShadowReadOnly) {
             return Err(HawDBError::Semantic(
