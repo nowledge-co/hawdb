@@ -201,3 +201,79 @@ rebuild from the graph with `rebuild_out_of_core_search_projection`. HawDB does
 not rebuild by itself; a host that maps this error to "degrade Search and
 rebuild" (Mem) must schedule that rebuild, or Search stays unavailable until
 the next successful rebuild.
+
+## Projection syncs only at a checkpoint (hawdb#2392)
+
+`IncrementalSearchMaintenanceOptions::projection_durability` selects when the
+projection's files are made durable. The default, `PerPublish`, is unchanged:
+every publication syncs its files and directories. With `AtCheckpoint` the
+handle registers the projection root in a `DeferredSyncScope`
+(`hawdb_storage::durability`): file syncs and directory syncs under the root are
+skipped (and counted) while the scope lives; the graph write-ahead log keeps its
+own setting. The scope belongs to the handle and deregisters when it drops, so
+two stores in one process, or the same root after a close, never share state;
+a second live scope on the same root is refused at open with the typed
+`HawDBError::Semantic` (a precondition refusal, not store damage). A file opened
+under the scope stops deferring when the scope drops. While any scope is live,
+each `OpenOptions::open` and `sync_directory` in the process pays two path
+canonicalizations to decide whether it is under a scope; nothing is paid when no
+scope exists.
+
+**Baseline.** Opening with `AtCheckpoint` first makes the opened generation
+durable and records it as the synced selector, so a power loss before the first
+checkpoint still has a durable fallback, and the synced selector forces full
+verification from the start.
+
+**Checkpoint.** `EmbeddedStoreHandle::checkpoint_search_projection()` takes the
+publication lease, syncs every file and then every directory under the root
+(`DeferredSyncScope::sync_tree`), then hard links the active selector as
+`search_projection.out_of_core.manifest.synced.hawdb` (the *synced selector*,
+replaced atomically, root synced) and records the graph commit epoch it covers.
+It is also run by a clean close of the handle (best effort), and by the next
+maintenance entry point of the handle, before it takes any lock (so the fsyncs
+never run under the store's write lock), when `max_unsynced_publications` (256) or `max_unsynced_bytes`
+(64 MiB) is reached, or when the graph commit epoch has advanced half of
+`max_search_projection_change_log_entries` past the last durable epoch (below).
+A failed checkpoint records nothing, is reported by
+`search_projection_unsynced()` (`last error`) and is retried by the next
+publication. The host should still call it periodically. **Clean shutdown:** a clean marker
+makes the next open skip full verification, which is only sound when the tree is
+durable, so `mark_clean_shutdown` refuses while a deferring projection has
+unsynced publications, and `EmbeddedStoreHandle::mark_search_projection_clean_shutdown`
+checkpoints and writes the marker only when that succeeded (a failed checkpoint
+marks nothing: the next open verifies everything).
+
+**Retention.** The synced selector's closure is protected like the previous
+selector's: ordinary generation cleanup keeps it, and
+`verify_current_and_reclaim_previous` never deletes a file the synced selector
+names. It is released when a later checkpoint moves the synced selector forward.
+
+**Recovery.** `recover_out_of_core_projection` tries, after the active
+generation, the previous selector and then the synced selector, and restores the
+first that verifies (reported as `FellBackToPrevious`, whose `restored_generation`
+identifies it). With a synced selector present and no clean-shutdown marker,
+every artifact is fully hashed (a power loss can leave a file with its name and
+length but without its data). Only when none verifies is the result
+`Unrecoverable` and the host rebuilds from the graph. After a restore the host
+catches the projection up from the graph change log as for any lagging
+projection; nothing is rebuilt.
+
+**Change-log window.** The graph change log is a bounded window
+(`max_search_projection_change_log_entries`, default 4096, and a byte bound),
+trimmed oldest first regardless of projection consumers. Catching up from the
+synced generation needs the window to still start at or before the synced
+epoch. A checkpoint is therefore due when the durable epoch is no longer in the
+newer half of the epochs the log retains (this follows the log's actual start,
+so a trim by the byte bound is covered too), or, while nothing was trimmed yet,
+when the graph has advanced half the entry window past it. A projection without
+a source epoch cannot be caught up from the log anyway: it only uses the
+publication and byte limits, and `search_projection_synced_epoch()` returns
+`None` for it.
+
+**LazyFS.** LazyFS rejects `renameat2(RENAME_NOREPLACE)` with `EINVAL`. HawDB
+uses it only to create new files (`file_io::rename_new`); selector replacement
+uses an ordinary rename. A power-loss experiment under LazyFS therefore needs a
+test-only shim that treats `RENAME_NOREPLACE` as "rename when the destination
+does not exist"; the automated tests here do not use LazyFS (see
+`search_projection_checkpoint_sync_tests`, which drops unsynced files from a
+copy of the directory).

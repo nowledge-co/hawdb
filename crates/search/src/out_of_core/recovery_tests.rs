@@ -1150,3 +1150,31 @@ fn files_skipped_by_the_reclaim_before_a_crash_are_deleted_after_reopen() {
     let _ = fs::remove_file(skipped_file);
     fs::remove_dir_all(path).unwrap();
 }
+
+#[test]
+fn synced_selector_protects_its_closure_in_cleanup_after_the_previous_one_is_gone() {
+    let path = build("recovery-synced-retained", 3);
+    record_synced_selector(&path).unwrap();
+    let synced = selector(&path, SYNCED_MANIFEST_FILE);
+    assert_eq!(synced.document_count, 3);
+    assert_eq!(
+        std::fs::read(path.join(SYNCED_MANIFEST_FILE)).unwrap(),
+        std::fs::read(path.join(OUT_OF_CORE_MANIFEST_FILE)).unwrap()
+    );
+    std::fs::remove_file(path.join(PREVIOUS_MANIFEST_FILE)).unwrap();
+    let mut retained = PublishedArtifactGenerations {
+        active_generation: 0,
+        lexical_generations: BTreeSet::new(),
+        out_of_core_generations: BTreeSet::new(),
+        mutation_run_generations: BTreeSet::new(),
+        rabitq_generations: BTreeSet::new(),
+    };
+    merge_previous_closure(&path, &mut retained);
+    assert!(
+        !retained.out_of_core_generations.is_empty() && !retained.lexical_generations.is_empty(),
+        "the synced closure is not retained: {:?} {:?}",
+        retained.out_of_core_generations,
+        retained.lexical_generations
+    );
+    fs::remove_dir_all(path).unwrap();
+}

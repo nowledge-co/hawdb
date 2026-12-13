@@ -108,6 +108,7 @@ impl File {
                 trace: file.trace.clone(),
                 #[cfg(any(test, feature = "test-support"))]
                 probed: file.probed,
+                defer_sync: file.defer_sync.clone(),
             }),
         })
     }

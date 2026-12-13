@@ -5707,3 +5707,24 @@ not added to GitHub's 10 GiB quota.
   `ProjectFileDescriptors::spill_io_context()` -> `QueryMemoryLedger::with_file_descriptors`.
   Replay: `cargo test --locked -p hawdb --test explain_public_api_compat`.
 
+Search projection syncs only at a checkpoint ([#2392](https://github.com/nowledge-co/hawdb/issues/2392))
+uses the root `//:hawdb_unit_general_tests` owner (and the existing search and storage unit owners).
+`hawdb-storage` `durability::deferred_scope_tests`: syncs under a registered root are skipped and
+counted (publications = root syncs, bytes = file lengths) until `sync_tree`, a path outside every
+scope is not deferred, scopes never overlap and deregister on drop. `hawdb-search`
+`recovery_tests::synced_selector_protects_its_closure_in_cleanup_after_the_previous_one_is_gone`.
+Root `embedded_store::tests::search_projection_checkpoint_sync_tests`: deferred publications are
+counted until the checkpoint records the synced selector (equal to the active one); a default
+(`PerPublish`) projection has no deferred state and its checkpoint is a no-op; a power-loss image
+(files newer than the durable generation keep their names but lose their data, no clean marker)
+recovers to the synced generation, reopens and holds exactly the documents the checkpoint covered,
+and the same image without the synced selector is `Unrecoverable` (the pre-change outcome that sent
+the host to a full rebuild); cleanup and reclaim keep every file of the synced generation across
+compactions; the unsynced limits run a checkpoint inline; the change-log window never starts after
+the last durable epoch under graph writes with a small window; a file or directory sync that fails during a
+checkpoint (injected through `DeferredSyncScope::inject_sync_fault`) leaves the synced selector, the pending
+counters and the covered epoch untouched, reports the error and leaves no temporary link, and the next
+successful checkpoint advances the synced selector. Replay with
+`cargo test --locked -p hawdb-storage --lib deferred_scope_tests`,
+`cargo test --locked -p hawdb-search --lib synced_selector_protects` and
+`cargo test --locked -p hawdb --all-features --lib search_projection_checkpoint_sync_tests`.

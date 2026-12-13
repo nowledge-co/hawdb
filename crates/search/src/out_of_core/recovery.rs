@@ -31,6 +31,8 @@ use std::collections::BTreeSet;
 /// Selector of the generation that preceded the active one *in content*
 /// (a metadata-only epoch advance does not replace it).
 pub const PREVIOUS_SELECTOR_FILE: &str = PREVIOUS_MANIFEST_FILE;
+/// Selector of the last generation a checkpoint made durable (#27).
+pub const SYNCED_SELECTOR_FILE: &str = SYNCED_MANIFEST_FILE;
 /// Marker written at a clean shutdown and removed at the next start.
 pub const CLEAN_SHUTDOWN_MARKER_FILE: &str = "search_projection.clean_shutdown.hawdb";
 /// Default closure size up to which payload files are fully hashed at open.
@@ -419,14 +421,28 @@ pub fn recover_out_of_core_projection(
         return Ok(ProjectionRecovery::NoProjection);
     }
     let _lease = SearchProjectionPublishLease::acquire(root)?;
+    // A projection that defers its syncs to checkpoints (#27) can lose the
+    // newest generations to a power loss with their length intact: after an
+    // unclean shutdown every artifact of every candidate is hashed.
+    let mut options = options;
+    // The clean-shutdown marker alone is not trusted: it only counts when the
+    // active selector is byte-identical to the synced one, i.e. nothing was
+    // published after the last checkpoint. This does not depend on the order in
+    // which the host closed the handle and wrote the marker.
+    if root.join(SYNCED_MANIFEST_FILE).exists()
+        && (!root.join(CLEAN_SHUTDOWN_MARKER_FILE).exists()
+            || !selector_matches_synced(root))
+    {
+        options.force_full_verify = true;
+    }
+    let fallbacks_exist =
+        root.join(PREVIOUS_MANIFEST_FILE).exists() || root.join(SYNCED_MANIFEST_FILE).exists();
     let (active_defect, active_manifest) =
         match check_selector(root, OUT_OF_CORE_MANIFEST_FILE, &options)? {
-            // A vanished selector with a previous one beside it is damage (the
+            // A vanished selector with a fallback beside it is damage (the
             // selector is never absent once published); with nothing beside it
             // there is no projection.
-            None if root.join(PREVIOUS_MANIFEST_FILE).exists() => {
-                (defect(OUT_OF_CORE_MANIFEST_FILE, "missing"), None)
-            }
+            None if fallbacks_exist => (defect(OUT_OF_CORE_MANIFEST_FILE, "missing"), None),
             None => return Ok(ProjectionRecovery::NoProjection),
             Some(Ok((_, manifest, verification))) => {
                 return Ok(ProjectionRecovery::Healthy {
@@ -436,59 +452,127 @@ pub fn recover_out_of_core_projection(
             }
             Some(Err(failure)) => failure,
         };
-    match check_selector(root, PREVIOUS_MANIFEST_FILE, &options)? {
-        Some(Ok((bytes, previous, _))) => {
-            // Keep the damaged selector as evidence, then reinstate the
-            // previous one durably.
-            // The externally owned rows cannot be replayed from the graph
-            // change log. Decide and fence BEFORE any selector is switched: an
-            // unreadable record or a fence that cannot be raised refuses the
-            // recovery with nothing changed, never serves the older generation
-            // unfenced.
-            let owned_kinds = crate::projection_ownership::read_recorded_kinds(root)?
-                .is_some_and(|kinds| !kinds.is_empty());
-            if owned_kinds {
-                crate::projection_ownership::raise_rows_required(root)?;
+    // The previous generation first, then the last one a checkpoint made
+    // durable: with deferred syncs the previous one can be as incomplete as
+    // the active one.
+    let mut previous_defect = None;
+    for name in [PREVIOUS_MANIFEST_FILE, SYNCED_MANIFEST_FILE] {
+        match check_selector(root, name, &options)? {
+            Some(Ok((bytes, previous, _))) => {
+                return restore_selector(root, bytes, previous, active_defect, active_manifest);
             }
-            let selector = root.join(OUT_OF_CORE_MANIFEST_FILE);
-            if selector.exists() {
-                let evidence = root.join(format!(
-                    "{OUT_OF_CORE_MANIFEST_FILE}.corrupt.{}",
-                    unix_millis()
-                ));
-                if fs::hard_link(&selector, &evidence).is_err() {
-                    let _ = fs::copy(&selector, &evidence);
-                }
-            }
-            let temporary = root.join(format!(
-                "{OUT_OF_CORE_MANIFEST_FILE}.restore.{}.tmp",
-                std::process::id()
-            ));
-            {
-                let mut file = File::create(&temporary)?;
-                file.write_all(&bytes)?;
-                file.sync_all()?;
-            }
-            durable_replace_file(&temporary, &selector)?;
-            let quarantined =
-                quarantine_unselected_newer_artifacts(root, &previous, active_manifest.as_ref())?;
-            Ok(ProjectionRecovery::FellBackToPrevious {
-                failed: active_defect,
-                failed_generation: active_manifest.map(|manifest| manifest.generation),
-                restored_generation: previous.generation,
-                quarantined_files: quarantined,
-                rows_required_raised: owned_kinds,
-            })
+            Some(Err((found, _))) => previous_defect = previous_defect.or(Some(found)),
+            None => {}
         }
-        Some(Err((previous_defect, _))) => Ok(ProjectionRecovery::Unrecoverable {
-            active: active_defect,
-            previous: Some(previous_defect),
-        }),
-        None => Ok(ProjectionRecovery::Unrecoverable {
-            active: active_defect,
-            previous: None,
-        }),
     }
+    Ok(ProjectionRecovery::Unrecoverable {
+        active: active_defect,
+        previous: previous_defect,
+    })
+}
+
+/// Reinstates `previous` (already verified) as the active selector.
+fn restore_selector(
+    root: &Path,
+    bytes: Vec<u8>,
+    previous: SearchOutOfCoreManifestBody,
+    active_defect: ProjectionDefect,
+    active_manifest: Option<SearchOutOfCoreManifestBody>,
+) -> Result<ProjectionRecovery> {
+    // Keep the damaged selector as evidence, then reinstate the previous one
+    // durably. The externally owned rows cannot be replayed from the graph
+    // change log. Decide and fence BEFORE any selector is switched: an
+    // unreadable record or a fence that cannot be raised refuses the recovery
+    // with nothing changed, never serves the older generation unfenced.
+    let owned_kinds = crate::projection_ownership::read_recorded_kinds(root)?
+        .is_some_and(|kinds| !kinds.is_empty());
+    if owned_kinds {
+        crate::projection_ownership::raise_rows_required(root)?;
+    }
+    let selector = root.join(OUT_OF_CORE_MANIFEST_FILE);
+    if selector.exists() {
+        let evidence = root.join(format!(
+            "{OUT_OF_CORE_MANIFEST_FILE}.corrupt.{}",
+            unix_millis()
+        ));
+        if fs::hard_link(&selector, &evidence).is_err() {
+            let _ = fs::copy(&selector, &evidence);
+        }
+    }
+    let temporary = root.join(format!(
+        "{OUT_OF_CORE_MANIFEST_FILE}.restore.{}.tmp",
+        std::process::id()
+    ));
+    {
+        let mut file = File::create(&temporary)?;
+        file.write_all(&bytes)?;
+        file.sync_all()?;
+    }
+    durable_replace_file(&temporary, &selector)?;
+    let quarantined =
+        quarantine_unselected_newer_artifacts(root, &previous, active_manifest.as_ref())?;
+    Ok(ProjectionRecovery::FellBackToPrevious {
+        failed: active_defect,
+        failed_generation: active_manifest.map(|manifest| manifest.generation),
+        restored_generation: previous.generation,
+        quarantined_files: quarantined,
+        rows_required_raised: owned_kinds,
+    })
+}
+
+/// Result of one [`sync_projection_checkpoint`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ProjectionCheckpointReport {
+    /// Files and directories synced.
+    pub files: u64,
+    pub directories: u64,
+    /// Publications and file bytes whose syncs had been deferred.
+    pub publications: u64,
+    pub bytes: u64,
+}
+
+/// Makes the whole projection tree durable and records the active selector as
+/// the last durable one (#27). Takes the publication lease, so no publication
+/// replaces the selector between the sync and the record. Nothing is recorded
+/// when the tree sync fails.
+pub fn sync_projection_checkpoint(
+    root: impl AsRef<Path>,
+    scope: &hawdb_storage::durability::DeferredSyncScope,
+) -> Result<ProjectionCheckpointReport> {
+    let root = root.as_ref();
+    let _lease = SearchProjectionPublishLease::acquire(root)?;
+    let (publications, bytes) = scope.pending();
+    let (files, directories) = scope.sync_tree()?;
+    if root.join(OUT_OF_CORE_MANIFEST_FILE).exists() {
+        record_synced_selector(root)?;
+    }
+    Ok(ProjectionCheckpointReport {
+        files,
+        directories,
+        publications,
+        bytes,
+    })
+}
+
+/// Records the selector that is active now as the last durable one (#27),
+/// after the whole projection tree was synced: a hard link replaced
+/// atomically, then the root directory is synced. The caller holds the
+/// publication lease, so no publication replaces the selector meanwhile.
+pub(crate) fn record_synced_selector(root: &Path) -> std::io::Result<()> {
+    let selector = root.join(OUT_OF_CORE_MANIFEST_FILE);
+    let temporary = root.join(format!(
+        "{SYNCED_MANIFEST_FILE}.link.{}.tmp",
+        std::process::id()
+    ));
+    let _ = fs::remove_file(&temporary);
+    fs::hard_link(&selector, &temporary)?;
+    if let Err(error) = fs::rename(&temporary, root.join(SYNCED_MANIFEST_FILE)) {
+        let _ = fs::remove_file(&temporary);
+        return Err(error);
+    }
+    // A real sync of the root, outside any deferred scope's skip: the link
+    // must be durable before the checkpoint is reported.
+    hawdb_storage::durability::sync_directory_now(root)
 }
 
 /// Preserves the selector that is about to be replaced as the previous one,
@@ -535,21 +619,40 @@ pub(super) fn previous_closure_generations(root: &Path) -> Option<PublishedArtif
     Some(artifact_generations_from_manifest(&manifest))
 }
 
-/// Unions the previous selector's closure into `generations`.
+/// Generations a retention-aware cleanup must keep for the last selector a
+/// checkpoint made durable (#27), or `None` when there is none.
+pub(super) fn synced_closure_generations(root: &Path) -> Option<PublishedArtifactGenerations> {
+    let bytes = read_bounded_file(
+        &root.join(SYNCED_MANIFEST_FILE),
+        MAX_OUT_OF_CORE_MANIFEST_BYTES,
+    )
+    .ok()?;
+    let manifest = SearchOutOfCoreManifestBody::decode(&bytes).ok()?;
+    Some(artifact_generations_from_manifest(&manifest))
+}
+
+/// Unions the previous selector's closure and the last durable (synced)
+/// selector's closure into `generations`.
 pub(crate) fn merge_previous_closure(root: &Path, generations: &mut PublishedArtifactGenerations) {
-    if let Some(previous) = previous_closure_generations(root) {
+    for retained in [
+        previous_closure_generations(root),
+        synced_closure_generations(root),
+    ]
+    .into_iter()
+    .flatten()
+    {
         generations
             .lexical_generations
-            .extend(previous.lexical_generations);
+            .extend(retained.lexical_generations);
         generations
             .out_of_core_generations
-            .extend(previous.out_of_core_generations);
+            .extend(retained.out_of_core_generations);
         generations
             .mutation_run_generations
-            .extend(previous.mutation_run_generations);
+            .extend(retained.mutation_run_generations);
         generations
             .rabitq_generations
-            .extend(previous.rabitq_generations);
+            .extend(retained.rabitq_generations);
     }
 }
 
@@ -770,7 +873,12 @@ pub fn verify_current_and_reclaim_previous_with_task(
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
         Err(error) => return Err(error.into()),
     }
-    let keep = closure_names(&current);
+    let mut keep = closure_names(&current);
+    // The last selector a checkpoint made durable keeps its files too (#27):
+    // it is the fallback after a power loss.
+    if let Some(Ok((_, synced))) = read_selector(root, SYNCED_MANIFEST_FILE)? {
+        keep.extend(closure_names(&synced));
+    }
     let (mut deleted_files, mut reclaimed_bytes) = (0usize, 0u64);
     for (name, bytes) in previous
         .as_ref()
@@ -814,12 +922,36 @@ pub fn verify_current_and_reclaim_previous_with_task(
     })
 }
 
+/// `true` only when the active selector and the synced selector have the same
+/// bytes (any read failure counts as different).
+fn selector_matches_synced(root: &Path) -> bool {
+    match (
+        fs::read(root.join(OUT_OF_CORE_MANIFEST_FILE)),
+        fs::read(root.join(SYNCED_MANIFEST_FILE)),
+    ) {
+        (Ok(active), Ok(synced)) => active == synced,
+        _ => false,
+    }
+}
+
 /// Records a clean shutdown. Absent marker means unclean: the next start
 /// verifies everything. Its absence never prevents opening.
+///
+/// A projection that defers its syncs to checkpoints (#27) refuses while it has
+/// unsynced publications: the marker makes the next open skip full
+/// verification, which is only sound once the tree is durable. Checkpoint
+/// first (`EmbeddedStoreHandle::mark_search_projection_clean_shutdown` does).
 pub fn mark_clean_shutdown(root: impl AsRef<Path>) -> std::io::Result<()> {
     let root = root.as_ref();
     if !root.is_dir() {
         return Ok(());
+    }
+    if let Some((publications, bytes)) = hawdb_storage::durability::deferred_pending_for(root)
+        && (publications, bytes) != (0, 0)
+    {
+        return Err(std::io::Error::other(
+            "the search projection has unsynced publications; checkpoint it before marking a clean shutdown",
+        ));
     }
     let marker = root.join(CLEAN_SHUTDOWN_MARKER_FILE);
     let temporary = root.join(format!(

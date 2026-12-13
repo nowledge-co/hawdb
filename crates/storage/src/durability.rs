@@ -17,6 +17,7 @@ use crate::file_io as fs;
 use std::ffi::OsString;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 #[derive(Debug)]
 struct DirectorySyncError {
@@ -378,6 +379,314 @@ fn inject_durable_replace_failure(destination: &Path) -> io::Result<()> {
     Ok(())
 }
 
+// ---- Deferred synchronization scopes (#27) --------------------------------
+//
+// A host that wants the search projection fsynced only at its checkpoint
+// registers the projection root in a [`DeferredSyncScope`]: file and directory
+// syncs of everything under the root are skipped while the scope lives, and
+// [`DeferredSyncScope::sync_tree`] makes the whole tree durable. The scope is
+// owned by one store handle and deregisters when dropped, so another store in
+// the same process, or the same root after the handle closed, is unaffected.
+
+static DEFERRED_SYNC_SCOPES: std::sync::RwLock<Vec<(PathBuf, u64, Arc<DeferredSyncCounters>)>> =
+    std::sync::RwLock::new(Vec::new());
+static DEFERRED_SYNC_ACTIVE: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+static NEXT_SCOPE_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+/// What a scope deferred since its last [`DeferredSyncScope::sync_tree`].
+#[derive(Debug, Default)]
+pub(crate) struct DeferredSyncCounters {
+    /// Cleared when the scope drops, so files opened under it stop deferring.
+    live: std::sync::atomic::AtomicBool,
+    /// Directory syncs of the root itself skipped: one per publication.
+    root_syncs: std::sync::atomic::AtomicU64,
+    /// Total length of the files whose own sync was skipped.
+    file_bytes: std::sync::atomic::AtomicU64,
+}
+
+/// A synchronous failure injected into [`DeferredSyncScope::sync_tree`] by
+/// tests: the `after`-th file (or directory) sync fails with an I/O error.
+#[cfg(any(test, feature = "test-support"))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DeferredSyncFault {
+    /// Fail the file sync with this zero-based index in the walk.
+    File { after: u64 },
+    /// Fail the directory sync with this zero-based index (deepest first).
+    Directory { after: u64 },
+}
+
+/// Registration of one root whose file and directory syncs are deferred.
+#[derive(Debug)]
+pub struct DeferredSyncScope {
+    root: PathBuf,
+    id: u64,
+    counters: Arc<DeferredSyncCounters>,
+    #[cfg(any(test, feature = "test-support"))]
+    fault: std::sync::Mutex<Option<DeferredSyncFault>>,
+}
+
+impl DeferredSyncScope {
+    /// Defers the syncs of every path under `root` until
+    /// [`Self::sync_tree`]. Fails when another live scope already covers
+    /// `root` or lies inside it, so two handles never share a tree.
+    pub fn register(root: &Path) -> io::Result<Self> {
+        let root = std::fs::canonicalize(root)?;
+        let mut scopes = DEFERRED_SYNC_SCOPES
+            .write()
+            .unwrap_or_else(|error| error.into_inner());
+        if scopes
+            .iter()
+            .any(|(other, _, _)| other.starts_with(&root) || root.starts_with(other))
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                "a deferred sync scope already covers this search projection root",
+            ));
+        }
+        let id = NEXT_SCOPE_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let counters = Arc::new(DeferredSyncCounters::default());
+        counters
+            .live
+            .store(true, std::sync::atomic::Ordering::Release);
+        scopes.push((root.clone(), id, Arc::clone(&counters)));
+        DEFERRED_SYNC_ACTIVE.store(true, std::sync::atomic::Ordering::SeqCst);
+        Ok(Self {
+            root,
+            id,
+            counters,
+            #[cfg(any(test, feature = "test-support"))]
+            fault: std::sync::Mutex::new(None),
+        })
+    }
+
+    pub fn root(&self) -> &Path {
+        &self.root
+    }
+
+    /// Makes every file, then every directory, under the root durable.
+    /// Returns `(files, directories)` synced. Files removed by a concurrent
+    /// publication step are skipped. The caller must serialize this with
+    /// publications, as the search publication lease does.
+    pub fn sync_tree(&self) -> io::Result<(u64, u64)> {
+        // Zero the counters before walking so a publication that races the
+        // walk is counted for the next checkpoint, never lost.
+        let publications = self
+            .counters
+            .root_syncs
+            .swap(0, std::sync::atomic::Ordering::AcqRel);
+        let bytes = self
+            .counters
+            .file_bytes
+            .swap(0, std::sync::atomic::Ordering::AcqRel);
+        #[cfg(any(test, feature = "test-support"))]
+        let fault = *self.fault.lock().unwrap_or_else(|error| error.into_inner());
+        #[cfg(not(any(test, feature = "test-support")))]
+        let fault = None;
+        match sync_tree_now(&self.root, fault) {
+            Ok(counts) => Ok(counts),
+            Err(error) => {
+                // The tree is not durable: keep counting what was pending.
+                self.counters
+                    .root_syncs
+                    .fetch_add(publications, std::sync::atomic::Ordering::AcqRel);
+                self.counters
+                    .file_bytes
+                    .fetch_add(bytes, std::sync::atomic::Ordering::AcqRel);
+                Err(error)
+            }
+        }
+    }
+
+    /// Test hook: make the next [`Self::sync_tree`] calls fail at `fault`
+    /// (`None` clears it).
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn inject_sync_fault(&self, fault: Option<DeferredSyncFault>) {
+        *self.fault.lock().unwrap_or_else(|error| error.into_inner()) = fault;
+    }
+
+    /// Publications (root directory syncs) and file bytes deferred since the
+    /// last successful [`Self::sync_tree`].
+    pub fn pending(&self) -> (u64, u64) {
+        (
+            self.counters
+                .root_syncs
+                .load(std::sync::atomic::Ordering::Acquire),
+            self.counters
+                .file_bytes
+                .load(std::sync::atomic::Ordering::Acquire),
+        )
+    }
+}
+
+impl Drop for DeferredSyncScope {
+    fn drop(&mut self) {
+        self.counters
+            .live
+            .store(false, std::sync::atomic::Ordering::Release);
+        let mut scopes = DEFERRED_SYNC_SCOPES
+            .write()
+            .unwrap_or_else(|error| error.into_inner());
+        scopes.retain(|(_, id, _)| *id != self.id);
+        DEFERRED_SYNC_ACTIVE.store(!scopes.is_empty(), std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+/// The counters of the live scope covering `path`, if any.
+fn deferred_scope_for(path: &Path) -> Option<(PathBuf, Arc<DeferredSyncCounters>)> {
+    if !DEFERRED_SYNC_ACTIVE.load(std::sync::atomic::Ordering::Relaxed) {
+        return None;
+    }
+    let scopes = DEFERRED_SYNC_SCOPES
+        .read()
+        .unwrap_or_else(|error| error.into_inner());
+    // Paths are compared as given and canonicalized: a relative path or a
+    // symlinked parent must not slip past the registered canonical root.
+    let canonical = std::fs::canonicalize(path).ok();
+    let parent = path
+        .parent()
+        .and_then(|parent| std::fs::canonicalize(parent).ok());
+    scopes
+        .iter()
+        .find(|(root, _, _)| {
+            path.starts_with(root)
+                || canonical
+                    .as_ref()
+                    .is_some_and(|canonical| canonical.starts_with(root))
+                || parent
+                    .as_ref()
+                    .is_some_and(|parent| parent.starts_with(root))
+        })
+        .map(|(root, _, counters)| (root.clone(), Arc::clone(counters)))
+}
+
+/// Whether the syncs of `path` are deferred by a live scope.
+pub(crate) fn path_sync_deferred(path: &Path) -> bool {
+    deferred_scope_for(path).is_some()
+}
+
+/// Publications and file bytes deferred under the live scope covering
+/// `path`, or `None` when no live scope covers it.
+pub fn deferred_pending_for(path: &Path) -> Option<(u64, u64)> {
+    deferred_scope_for(path).map(|(_, counters)| {
+        (
+            counters
+                .root_syncs
+                .load(std::sync::atomic::Ordering::Acquire),
+            counters
+                .file_bytes
+                .load(std::sync::atomic::Ordering::Acquire),
+        )
+    })
+}
+
+/// Records a skipped sync of the directory `directory`: the root itself
+/// counts as one publication.
+pub(crate) fn note_deferred_directory_sync(directory: &Path) {
+    if let Some((root, counters)) = deferred_scope_for(directory)
+        && std::fs::canonicalize(directory).is_ok_and(|directory| directory == root)
+    {
+        counters
+            .root_syncs
+            .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+    }
+}
+
+/// The counters of the live scope covering `path`, for files opened under it.
+pub(crate) fn deferred_counters_for(path: &Path) -> Option<Arc<DeferredSyncCounters>> {
+    deferred_scope_for(path).map(|(_, counters)| counters)
+}
+
+impl DeferredSyncCounters {
+    pub(crate) fn is_live(&self) -> bool {
+        self.live.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    /// Records a skipped file sync of a file of `bytes` bytes.
+    pub(crate) fn note_file(&self, bytes: u64) {
+        self.file_bytes
+            .fetch_add(bytes, std::sync::atomic::Ordering::AcqRel);
+    }
+}
+
+#[cfg(any(test, feature = "test-support"))]
+type InjectedFault = Option<DeferredSyncFault>;
+#[cfg(not(any(test, feature = "test-support")))]
+type InjectedFault = Option<std::convert::Infallible>;
+
+fn sync_tree_now(root: &Path, fault: InjectedFault) -> io::Result<(u64, u64)> {
+    fn walk(
+        dir: &Path,
+        files: &mut u64,
+        dirs: &mut Vec<PathBuf>,
+        fault: &InjectedFault,
+    ) -> io::Result<()> {
+        dirs.push(dir.to_path_buf());
+        let entries = match std::fs::read_dir(dir) {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+            Err(error) => return Err(error),
+        };
+        for entry in entries {
+            let entry = match entry {
+                Ok(entry) => entry,
+                Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+                Err(error) => return Err(error),
+            };
+            let file_type = match entry.file_type() {
+                Ok(file_type) => file_type,
+                Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+                Err(error) => return Err(error),
+            };
+            if file_type.is_dir() {
+                walk(&entry.path(), files, dirs, fault)?;
+            } else if file_type.is_file() {
+                // FlushFileBuffers needs write access on Windows; elsewhere a
+                // read-only handle syncs the file.
+                let mut options = std::fs::OpenOptions::new();
+                options.read(true);
+                #[cfg(windows)]
+                options.write(true);
+                match options.open(entry.path()) {
+                    Ok(file) => {
+                        #[cfg(any(test, feature = "test-support"))]
+                        if matches!(fault, Some(DeferredSyncFault::File { after }) if *after == *files)
+                        {
+                            return Err(io::Error::other("injected file fsync failure"));
+                        }
+                        let _ = fault;
+                        file.sync_all()?;
+                        *files += 1;
+                    }
+                    Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                    Err(error) => return Err(error),
+                }
+            }
+        }
+        Ok(())
+    }
+    let mut files = 0;
+    let mut dirs = Vec::new();
+    walk(root, &mut files, &mut dirs, &fault)?;
+    let mut synced_dirs = 0;
+    for dir in dirs.iter().rev() {
+        match std::fs::File::open(dir) {
+            Ok(handle) => {
+                #[cfg(any(test, feature = "test-support"))]
+                if matches!(fault, Some(DeferredSyncFault::Directory { after }) if after == synced_dirs)
+                {
+                    return Err(io::Error::other("injected directory fsync failure"));
+                }
+                handle.sync_all()?;
+                synced_dirs += 1;
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error),
+        }
+    }
+    Ok((files, synced_dirs))
+}
+
 /// Persists a directory entry change when the platform exposes that primitive.
 pub fn sync_parent_directory(path: &Path) -> io::Result<()> {
     let Some(parent) = path.parent() else {
@@ -388,14 +697,35 @@ pub fn sync_parent_directory(path: &Path) -> io::Result<()> {
 
 /// Persists pending directory entry changes when supported by the platform.
 pub fn sync_directory(directory: &Path) -> io::Result<()> {
+    if path_sync_deferred(directory) {
+        note_deferred_directory_sync(directory);
+        return Ok(());
+    }
     let context = crate::file_descriptors::context_for_path(directory)
         .map_err(|error| directory_sync_error("resolve", directory, error))?;
     sync_directory_with_context(directory, &context)
 }
 
+/// Makes the directory's entries durable now, even under a deferred-sync scope
+/// (the checkpoint's own barrier, #27). Windows-safe: the same open mode as
+/// [`sync_directory`].
+pub fn sync_directory_now(directory: &Path) -> io::Result<()> {
+    let context = crate::file_descriptors::context_for_path(directory)
+        .map_err(|error| directory_sync_error("resolve", directory, error))?;
+    sync_directory_with_context_mode(directory, &context, true)
+}
+
 pub(crate) fn sync_directory_with_context(
     directory: &Path,
     context: &crate::file_descriptors::FileOpenContext,
+) -> io::Result<()> {
+    sync_directory_with_context_mode(directory, context, false)
+}
+
+fn sync_directory_with_context_mode(
+    directory: &Path,
+    context: &crate::file_descriptors::FileOpenContext,
+    forced: bool,
 ) -> io::Result<()> {
     #[cfg(test)]
     {
@@ -442,9 +772,12 @@ pub(crate) fn sync_directory_with_context(
     let handle = handle.map_err(|error| directory_sync_error("open", directory, error))?;
     require_directory(&handle)
         .map_err(|error| directory_sync_error("inspect", directory, error))?;
-    handle
-        .sync_all()
-        .map_err(|error| directory_sync_error("flush", directory, error))
+    let flushed = if forced {
+        handle.sync_all_forced()
+    } else {
+        handle.sync_all()
+    };
+    flushed.map_err(|error| directory_sync_error("flush", directory, error))
 }
 
 fn require_directory(file: &fs::File) -> io::Result<()> {
@@ -999,5 +1332,72 @@ mod tests {
         assert_eq!(fs::read(&destination).unwrap(), b"new");
         assert!(!candidate.exists());
         fs::remove_dir_all(root).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod deferred_scope_tests {
+    //! Deferred synchronization scopes (#27): file and directory syncs under a
+    //! registered root are skipped and counted until `sync_tree`, the scope is
+    //! per root, and it deregisters on drop.
+    use super::{sync_directory, DeferredSyncScope};
+    use crate::file_io::File;
+    use std::io::Write;
+    use std::path::PathBuf;
+
+    fn temp(name: &str) -> PathBuf {
+        let path =
+            std::env::temp_dir().join(format!("hawdb_deferred_sync_{name}_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&path);
+        std::fs::create_dir_all(&path).unwrap();
+        path
+    }
+
+    fn write_synced(path: &std::path::Path, bytes: &[u8]) {
+        let mut file = File::create(path).unwrap();
+        file.write_all(bytes).unwrap();
+        file.sync_all().unwrap();
+    }
+
+    #[test]
+    fn syncs_under_a_scope_are_counted_until_the_tree_is_synced() {
+        let root = temp("counted");
+        let scope = DeferredSyncScope::register(&root).unwrap();
+        assert_eq!(scope.pending(), (0, 0));
+        write_synced(&root.join("a.bin"), &[1u8; 4096]);
+        write_synced(&root.join("b.bin"), &[2u8; 1000]);
+        sync_directory(&root).unwrap();
+        sync_directory(&root).unwrap();
+        // Two root syncs (publications) and 5096 file bytes were deferred.
+        assert_eq!(scope.pending(), (2, 5096));
+        let (files, directories) = scope.sync_tree().unwrap();
+        assert_eq!((files, directories), (2, 1));
+        assert_eq!(scope.pending(), (0, 0));
+    }
+
+    #[test]
+    fn a_path_outside_every_scope_is_not_deferred() {
+        let inside = temp("inside");
+        let outside = temp("outside");
+        let scope = DeferredSyncScope::register(&inside).unwrap();
+        write_synced(&outside.join("c.bin"), &[3u8; 512]);
+        sync_directory(&outside).unwrap();
+        assert_eq!(scope.pending(), (0, 0));
+    }
+
+    #[test]
+    fn scopes_do_not_overlap_and_deregister_on_drop() {
+        let root = temp("overlap");
+        let nested = root.join("nested");
+        std::fs::create_dir_all(&nested).unwrap();
+        let outer = DeferredSyncScope::register(&root).unwrap();
+        assert!(DeferredSyncScope::register(&root).is_err());
+        assert!(DeferredSyncScope::register(&nested).is_err());
+        drop(outer);
+        // After the drop the same root syncs for real again (nothing is counted
+        // by a new scope for a file written before it existed).
+        write_synced(&root.join("d.bin"), &[4u8; 100]);
+        let again = DeferredSyncScope::register(&nested).unwrap();
+        assert_eq!(again.pending(), (0, 0));
     }
 }
