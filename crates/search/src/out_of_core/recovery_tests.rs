@@ -1063,3 +1063,88 @@ fn every_closure_file_has_an_artifact_key() {
     }
     fs::remove_dir_all(path).unwrap();
 }
+
+/// A process that dies while a live reader pins files the reclaim skipped
+/// leaves files no selector names. A crash is a different process: pins are
+/// gone when it is reopened, and the next ordinary cleanup (a publication) must
+/// delete them, so they do not occupy the disk forever.
+#[cfg(all(feature = "full-text-search", feature = "vector-search"))]
+#[test]
+fn files_skipped_by_the_reclaim_before_a_crash_are_deleted_after_reopen() {
+    const CHILD: &str = "HAWDB_RECLAIM_CRASH_CHILD";
+    if let Some(root) = std::env::var_os(CHILD) {
+        // Child: build, pin through a live reader, reclaim (skips pinned
+        // files), record what was skipped, then die without any shutdown.
+        let path = PathBuf::from(root);
+        let reader = SearchOutOfCoreReader::open(&path).unwrap();
+        for (text, embedding, mode) in [
+            ("", Some([1.0_f32, 15.0].as_slice()), SearchMode::Vector),
+            ("document", None, SearchMode::Text),
+        ] {
+            reader
+                .search_with_options(text, embedding, mode, super::tests::options(64, None))
+                .unwrap();
+        }
+        let policy = SearchOutOfCoreSegmentCompactionPolicy::default()
+            .with_max_merge_segments(std::num::NonZeroUsize::new(2).unwrap())
+            .unwrap();
+        SearchOutOfCoreGenerationWriter::compact_segments(&reader, policy, Default::default())
+            .unwrap()
+            .expect("a compaction ran");
+        let exclusive = exclusive_previous_files(&path);
+        verify_current_and_reclaim_previous(&path).unwrap();
+        let skipped = exclusive
+            .iter()
+            .filter(|name| path.join(name).exists())
+            .cloned()
+            .collect::<Vec<_>>();
+        std::fs::write(path.with_extension("skipped"), skipped.join("\n")).unwrap();
+        std::process::abort();
+    }
+    let path = build("recovery-reclaim-crash-orphans", 40);
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "out_of_core::recovery_tests::files_skipped_by_the_reclaim_before_a_crash_are_deleted_after_reopen",
+            "--nocapture",
+        ])
+        .env(CHILD, &path)
+        .output()
+        .unwrap();
+    assert!(
+        !output.status.success(),
+        "the child must die abnormally: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let skipped_file = path.with_extension("skipped");
+    let skipped = std::fs::read_to_string(&skipped_file)
+        .unwrap_or_else(|error| {
+            panic!(
+                "child died before recording: {error}\n{}",
+                String::from_utf8_lossy(&output.stderr)
+            )
+        })
+        .lines()
+        .map(str::to_string)
+        .collect::<BTreeSet<_>>();
+    assert!(
+        !skipped.is_empty(),
+        "the live reader's pins kept some files"
+    );
+    assert_eq!(
+        existing(&path, &skipped),
+        skipped.len(),
+        "orphans on disk after the crash"
+    );
+    assert!(!path.join(PREVIOUS_MANIFEST_FILE).exists());
+    // Reopen and publish: ordinary cleanup runs and reclaims the orphans.
+    publish_delta(&path, 100);
+    assert_eq!(
+        existing(&path, &skipped),
+        0,
+        "orphans reclaimed after reopen"
+    );
+    assert_eq!(document_count(&path), 41);
+    let _ = fs::remove_file(skipped_file);
+    fs::remove_dir_all(path).unwrap();
+}
