@@ -534,6 +534,10 @@ fn a_replaced_source_spill_is_preserved_and_refuses_publication() {
         std::fs::write(path, vec![0x7f_u8; size]).unwrap();
     });
     let error = writer.finish().unwrap_err();
+    assert!(
+        matches!(error, HawDBError::SearchProjectionIntegrity { .. }),
+        "a replaced scratch spill is a projection error, not a store failure: {error:?}"
+    );
     assert!(error.to_string().contains("replaced"), "{error}");
     assert!(
         SearchOutOfCoreReader::open(&root.0).is_err(),

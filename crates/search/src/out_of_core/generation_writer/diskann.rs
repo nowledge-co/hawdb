@@ -226,9 +226,14 @@ impl DiskAnnArtifactBuilder {
         // another native file is a replacement, which is preserved, and the
         // generation is not published.
         if !spill_file.matches_native_path(self.spill_path.as_ref())? {
-            return Err(HawDBError::StorageIntegrity(
-                "DiskANN source spill was replaced during the build; replacement preserved".into(),
-            ));
+            return Err(HawDBError::SearchProjectionIntegrity {
+                detail: "DiskANN source spill was replaced during the build; replacement preserved"
+                    .into(),
+                artifact: Some(hawdb_core::SearchProjectionArtifact {
+                    kind: "diskann_source_spill".into(),
+                    path: self.spill_path.as_ref().display().to_string(),
+                }),
+            });
         }
         drop(spill_file);
         hawdb_storage::file_io::remove_file(self.spill_path.as_ref())?;

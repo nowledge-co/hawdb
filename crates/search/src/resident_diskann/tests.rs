@@ -1425,7 +1425,11 @@ fn spill_replaced_during_the_checkpoint_is_preserved_and_refuses_publication() {
         std::fs::write(&path, b"replacement")?;
         Ok(())
     });
-    assert!(result.is_err(), "a replaced spill must refuse publication");
+    let error = result.expect_err("a replaced spill must refuse publication");
+    assert!(
+        matches!(error, HawDBError::SearchProjectionIntegrity { .. }),
+        "damage to scratch space is a projection error, not a store failure: {error:?}"
+    );
     assert_eq!(std::fs::read(&path).unwrap(), b"replacement");
     drop(lease);
     std::fs::remove_dir_all(root).unwrap();

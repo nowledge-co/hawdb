@@ -159,20 +159,31 @@ pub(super) fn with_spill<T>(
     })?;
     let result = body(&mut spill);
     // Unlink only the file this checkpoint created: a name that now resolves
-    // to a different native file (a replacement) is preserved and reported.
+    // to a different native file (a replacement) is preserved and reported as
+    // damage to the projection's scratch space, never as a canonical-store
+    // failure (it does not poison the host).
+    let replaced = std::cell::Cell::new(false);
     let removed = publication.with_captured_directory(|directory| {
         let context = directory.operation_context();
         let named = directory.open_child(&context, name)?;
         if !spill.same_native_file_as(&named)? {
-            return Err(std::io::Error::other(
-                "spill file was replaced during the checkpoint; replacement preserved",
-            ));
+            replaced.set(true);
+            return Ok(());
         }
         drop(named);
         directory.remove_child(&context, name)
     });
     let value = result?;
     removed?;
+    if replaced.get() {
+        return Err(HawDBError::SearchProjectionIntegrity {
+            detail: "spill file was replaced during the checkpoint; replacement preserved".into(),
+            artifact: Some(hawdb_core::SearchProjectionArtifact {
+                kind: "resident_diskann_source_spill".into(),
+                path: name.into(),
+            }),
+        });
+    }
     Ok(value)
 }
 
