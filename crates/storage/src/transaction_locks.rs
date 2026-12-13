@@ -695,63 +695,58 @@ impl LockWaitQueue {
         request: &LockRequest,
         locks: &LockTable,
     ) -> BTreeSet<u64> {
-        let waits_for_requester = self.waiters_reaching(transaction_id, locks);
-        self.requests
+        let older = self
+            .requests
             .iter()
             .take_while(|r| r.transaction_id != transaction_id)
             .filter(|r| requests_conflict(&r.request, request))
-            .filter(|r| !waits_for_requester.contains(&r.transaction_id))
             .map(|r| r.transaction_id)
+            .collect::<Vec<_>>();
+        if older.is_empty() {
+            return BTreeSet::new(); // the common case: nothing queued conflicts
+        }
+        let waits_for_requester = self.plain_edges(locks).reaching(transaction_id);
+        older
+            .into_iter()
+            .filter(|id| !waits_for_requester.contains(id))
             .collect()
     }
 
-    /// Queued transactions that wait for `transaction_id`, directly (a lock it
-    /// holds) or indirectly (through granted locks or older queue entries of
-    /// other waiters), by plain wait-for edges without any exception. Past
-    /// `MAX_INDIRECT_WAITERS` queued entries only direct waiters are
-    /// reported: the rest queue by the ordinary rule and are left to deadlock
-    /// detection, never passed on a guess.
-    fn waiters_reaching(&self, transaction_id: u64, locks: &LockTable) -> BTreeSet<u64> {
-        let mut reaching = BTreeSet::new();
-        if self.requests.len() > MAX_INDIRECT_WAITERS {
-            for waiter in &self.requests {
-                if waiter.transaction_id != transaction_id
-                    && locks
-                        .blockers(waiter.transaction_id, &waiter.request)
-                        .contains(&transaction_id)
-                {
-                    reaching.insert(waiter.transaction_id);
-                }
-            }
-            return reaching;
-        }
-        loop {
-            let before = reaching.len();
+    /// Plain wait-for edges of every queued request (granted conflicting
+    /// owners and older conflicting queue entries), computed once per grant
+    /// check or deadlock check. Past `MAX_INDIRECT_WAITERS` queued entries only
+    /// the granted-lock edges are kept, so just direct waiters are reported as
+    /// waiting for a requester: the rest queue by the ordinary rule and are left
+    /// to deadlock detection, never passed on a guess.
+    fn plain_edges(&self, locks: &LockTable) -> PlainEdges {
+        let indirect = self.requests.len() <= MAX_INDIRECT_WAITERS;
+        let ids = self
+            .requests
+            .iter()
+            .map(|r| r.transaction_id)
+            .collect::<Vec<_>>();
+        let by_lock = self
+            .requests
+            .iter()
+            .map(|r| locks.blockers(r.transaction_id, &r.request))
+            .collect::<Vec<_>>();
+        // With at most 64 queued entries every edge is one bit of a `u64`.
+        let mut out = vec![0_u64; if indirect { ids.len() } else { 0 }];
+        if indirect {
             for (index, waiter) in self.requests.iter().enumerate() {
-                if waiter.transaction_id == transaction_id
-                    || reaching.contains(&waiter.transaction_id)
-                {
-                    continue;
+                for (older_index, older) in self.requests.iter().take(index).enumerate() {
+                    if requests_conflict(&older.request, &waiter.request) {
+                        out[index] |= 1 << older_index;
+                    }
                 }
-                let waits_on_reaching = |id: u64| id == transaction_id || reaching.contains(&id);
-                let direct = locks
-                    .blockers(waiter.transaction_id, &waiter.request)
-                    .into_iter()
-                    .any(waits_on_reaching);
-                let queued = self
-                    .requests
-                    .iter()
-                    .take(index)
-                    .filter(|older| requests_conflict(&older.request, &waiter.request))
-                    .any(|older| waits_on_reaching(older.transaction_id));
-                if direct || queued {
-                    reaching.insert(waiter.transaction_id);
+                for (holder_index, id) in ids.iter().enumerate() {
+                    if by_lock[index].contains(id) {
+                        out[index] |= 1 << holder_index;
+                    }
                 }
-            }
-            if reaching.len() == before {
-                return reaching;
             }
         }
+        PlainEdges { ids, by_lock, out }
     }
 
     /// Derive dependencies from current ownership and queue order, rather than
@@ -763,6 +758,8 @@ impl LockWaitQueue {
             .iter()
             .map(|pending| (pending.transaction_id, &pending.request))
             .collect::<BTreeMap<_, _>>();
+        let mut edges: Option<PlainEdges> = None;
+        let mut reaching: BTreeMap<u64, BTreeSet<u64>> = BTreeMap::new();
         let mut parents = BTreeMap::from([(transaction_id, None)]);
         let mut pending = VecDeque::from([transaction_id]);
         while let Some(waiter) = pending.pop_front() {
@@ -770,7 +767,25 @@ impl LockWaitQueue {
                 continue; // An active owner that is not waiting cannot close a cycle.
             };
             let mut blockers = locks.blockers(waiter, request);
-            blockers.extend(self.blockers_for_holder(waiter, request, locks));
+            let older = self
+                .requests
+                .iter()
+                .take_while(|r| r.transaction_id != waiter)
+                .filter(|r| requests_conflict(&r.request, request))
+                .map(|r| r.transaction_id)
+                .collect::<Vec<_>>();
+            if !older.is_empty() {
+                let waits_for_waiter = reaching.entry(waiter).or_insert_with(|| {
+                    edges
+                        .get_or_insert_with(|| self.plain_edges(locks))
+                        .reaching(waiter)
+                });
+                blockers.extend(
+                    older
+                        .into_iter()
+                        .filter(|id| !waits_for_waiter.contains(id)),
+                );
+            }
             for blocker in blockers {
                 if blocker == transaction_id {
                     let mut path = vec![waiter];
@@ -793,6 +808,58 @@ impl LockWaitQueue {
             }
         }
         Ok(())
+    }
+}
+
+/// Plain wait-for edges between queued requests, by index into the queue.
+struct PlainEdges {
+    ids: Vec<u64>,
+    /// Transactions holding a lock that conflicts with request `i`.
+    by_lock: Vec<BTreeSet<u64>>,
+    /// Bit `j` of `out[i]`: queued request `i` waits for queued `j` (an older
+    /// conflicting entry or a conflicting granted-lock holder). Empty when the
+    /// queue exceeds `MAX_INDIRECT_WAITERS`.
+    out: Vec<u64>,
+}
+
+impl PlainEdges {
+    /// Queued transactions that wait for `target`: directly through a granted
+    /// lock it holds (or an older queue entry it owns), and, while the queue is
+    /// within `MAX_INDIRECT_WAITERS`, through other waiters (a reverse
+    /// closure over bitmasks, at most one pass per waiter).
+    fn reaching(&self, target: u64) -> BTreeSet<u64> {
+        let target_index = self.ids.iter().position(|id| *id == target);
+        let direct = |index: usize| {
+            self.ids[index] != target
+                && (self.by_lock[index].contains(&target)
+                    || target_index
+                        .is_some_and(|t| self.out.get(index).is_some_and(|m| m >> t & 1 == 1)))
+        };
+        if self.out.is_empty() {
+            return (0..self.ids.len())
+                .filter(|&index| direct(index))
+                .map(|index| self.ids[index])
+                .collect();
+        }
+        let mut reaching = (0..self.ids.len())
+            .filter(|&index| direct(index))
+            .fold(0_u64, |mask, index| mask | 1 << index);
+        loop {
+            let mut next = reaching;
+            for (index, edges) in self.out.iter().enumerate() {
+                if Some(index) != target_index && edges & reaching != 0 {
+                    next |= 1 << index;
+                }
+            }
+            if next == reaching {
+                break;
+            }
+            reaching = next;
+        }
+        (0..self.ids.len())
+            .filter(|&index| reaching >> index & 1 == 1)
+            .map(|index| self.ids[index])
+            .collect()
     }
 }
 
@@ -1391,6 +1458,44 @@ mod tests {
         assert!(error.to_string().contains("1 -> 2 -> 1"));
         queue.remove(2);
         queue.check_deadlock(1, &locks).unwrap();
+    }
+
+    #[test]
+    #[ignore = "manual measurement; run with --ignored --nocapture"]
+    fn measure_check_deadlock_with_a_full_queue() {
+        // 64 queued waiters: waiter i holds node i and wants node i-1 (a chain),
+        // plus a Database X at the head; the last one closes no cycle.
+        let mut locks = LockTable::default();
+        let mut queue = LockWaitQueue::default();
+        for id in 1..=64u64 {
+            locks
+                .grant(id, LockRequest::graph_node(LockMode::Exclusive, id))
+                .unwrap();
+        }
+        for id in 1..=64u64 {
+            let wanted = if id == 1 {
+                LockRequest::database(LockMode::Exclusive)
+            } else {
+                LockRequest::graph_node(LockMode::Exclusive, id - 1)
+            };
+            queue.enqueue(id, &wanted).unwrap();
+        }
+        let started = std::time::Instant::now();
+        let rounds = 200;
+        for _ in 0..rounds {
+            let _ = queue.check_deadlock(64, &locks);
+        }
+        let per = started.elapsed().as_secs_f64() * 1e6 / rounds as f64;
+        let started = std::time::Instant::now();
+        for _ in 0..rounds {
+            let _ = queue.blockers_for_holder(
+                64,
+                &LockRequest::graph_node(LockMode::Exclusive, 63),
+                &locks,
+            );
+        }
+        let gate = started.elapsed().as_secs_f64() * 1e6 / rounds as f64;
+        eprintln!("MEASURE check_deadlock(64 waiters)={per:.1}us grant_gate={gate:.1}us");
     }
 
     #[test]
