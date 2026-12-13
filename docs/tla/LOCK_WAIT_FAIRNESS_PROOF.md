@@ -34,6 +34,21 @@ stale queue blockers and a second waiter selecting another victim from a cycle
 that has already been rejected. Release and statement-lock restoration also
 remove any pending entry and wake waiters.
 
+## Holder exception (hawdb#2376)
+
+The relation above is for a requester that holds nothing the older waiters
+need. If `t` already holds a lock that an older queued request `q` conflicts
+with, then `q` already waits for `t` (`t ∈ Owners(q)`). Queueing `t` behind `q`
+would close the cycle `t -> q -> t`, so `Older(t,r)` excludes every such `q`
+(`LockWaitQueue::blockers_for_holder`, used by the grant gate and by cycle
+detection). This does not weaken the no-bypass argument for arrivals: only
+current owners of what `q` waits for are excepted, and a transaction that holds
+nothing `q` needs is still blocked by `q`. The set of owners `q` waits for
+therefore never grows, so the progress argument is unchanged. The TLA+ model
+(`HawDBLockWaitFairness`) gives each transaction one request and has no
+holder that requests again, so `Older(t)` there is identical and the model and
+its mutants are unaffected.
+
 ## Safety and progress argument
 
 No-bypass follows by induction on grants. An initial queue is empty. Enqueue
