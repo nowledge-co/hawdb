@@ -1002,6 +1002,7 @@ fn counted_traced(
             permit,
             trace,
             probed: false,
+            defer_sync: None,
         }),
     }
 }
@@ -1015,6 +1016,7 @@ fn counted(inner: std::fs::File, permit: DescriptorPermit) -> File {
             trace: None,
             #[cfg(any(test, feature = "test-support"))]
             probed: false,
+            defer_sync: None,
         }),
     }
 }

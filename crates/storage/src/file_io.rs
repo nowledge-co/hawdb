@@ -108,6 +108,9 @@ struct NativeFile {
     /// file when it was opened.
     #[cfg(any(test, feature = "test-support"))]
     probed: bool,
+    /// Opened under a live deferred-sync scope (#27), so
+    /// `sync_all`/`sync_data` are skipped and covered by `sync_deferred_tree`.
+    defer_sync: Option<Arc<crate::durability::DeferredSyncCounters>>,
 }
 
 impl NativeFile {
@@ -212,6 +215,7 @@ impl File {
                     trace: file.trace.clone(),
                     #[cfg(any(test, feature = "test-support"))]
                     probed: file.probed,
+                    defer_sync: file.defer_sync.clone(),
                 })
             }
         };
@@ -462,6 +466,12 @@ impl File {
 
     fn synchronize(&self, data_only: bool) -> io::Result<()> {
         match &self.backing {
+            FileBacking::Native(file) if file.defer_sync.is_some() => {
+                if let Some(counters) = &file.defer_sync {
+                    counters.note_file(file.inner.metadata().map_or(0, |metadata| metadata.len()));
+                }
+                Ok(())
+            }
             FileBacking::Native(file) => {
                 let sync = || {
                     if data_only {
@@ -746,6 +756,7 @@ impl OpenOptions {
                 trace,
                 #[cfg(any(test, feature = "test-support"))]
                 probed: write_probe::selects(path),
+                defer_sync: crate::durability::deferred_counters_for(path),
             }),
         })
     }

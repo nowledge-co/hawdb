@@ -8107,6 +8107,8 @@ mod search_epoch_advance_tests;
 mod search_maintenance_admission_tests;
 mod search_manifest_limit_tests;
 mod search_marker_tests;
+#[cfg(test)]
+mod search_projection_checkpoint_sync_tests;
 mod search_projection_document_lookup_tests;
 mod search_projection_rebuild_tests;
 mod search_publication_busy_tests;

@@ -413,6 +413,10 @@ use vector_serving::VectorScoreScan;
 pub(crate) const OUT_OF_CORE_MANIFEST_FILE: &str = "search_projection.out_of_core.manifest.hawdb";
 /// The selector that preceded the active one, kept for open-time fallback.
 pub(crate) const PREVIOUS_MANIFEST_FILE: &str = "search_projection.out_of_core.manifest.prev.hawdb";
+/// The selector of the last generation a checkpoint made durable, kept while
+/// the projection defers its per-publication syncs (#27). Retained like the
+/// previous selector and tried after it when the active generation is damaged.
+pub(crate) const SYNCED_MANIFEST_FILE: &str = "search_projection.out_of_core.manifest.synced.hawdb";
 const OUT_OF_CORE_FORMAT: &str = "HAWDB_SEARCH_OUT_OF_CORE_V4";
 /// V4 gives per-segment metadata value postings explicit field semantics for
 /// reserved scalar fields (`out_of_core::postings`).

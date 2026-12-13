@@ -123,7 +123,10 @@ pub use hawdb_readiness::slow_query::{
 };
 pub use hawdb_readiness::{ReadinessAreaMap, ReadinessAreaSummary};
 
-pub use incremental_search::{IncrementalSearchMaintenanceOptions, SearchMaintenanceAdmission};
+pub use incremental_search::{
+    IncrementalSearchMaintenanceOptions, SearchMaintenanceAdmission, SearchProjectionCheckpoint,
+    SearchProjectionDurability,
+};
 pub use registered_search::{
     DefinedSearchProjectionConsumer, PreparedSearchProjectionConsumerUpdate,
     RegisteredSearchProjectionConsumer,
@@ -1727,6 +1730,8 @@ pub struct SearchProjection {
 pub struct OutOfCoreSearchProjection {
     reader: Arc<SearchOutOfCoreReader>,
     maintenance: Option<(PathBuf, IncrementalSearchMaintenanceOptions)>,
+    /// Present when the projection defers its syncs to checkpoints (#27).
+    deferred_sync: Option<Arc<incremental_search::DeferredProjectionSync>>,
 }
 
 /// Out-of-core candidates share the same explicit coverage boundary as resident candidates.
@@ -1759,6 +1764,7 @@ impl OutOfCoreSearchProjection {
         Ok(Self {
             reader: Arc::new(SearchOutOfCoreReader::open(path)?),
             maintenance: None,
+            deferred_sync: None,
         })
     }
 
@@ -1766,6 +1772,7 @@ impl OutOfCoreSearchProjection {
         Ok(Self {
             reader: Arc::new(SearchOutOfCoreReader::open_with_config(path, config)?),
             maintenance: None,
+            deferred_sync: None,
         })
     }
 
@@ -1809,6 +1816,7 @@ impl OutOfCoreSearchProjection {
         Self {
             reader: Arc::clone(&self.reader),
             maintenance: None,
+            deferred_sync: None,
         }
     }
 
