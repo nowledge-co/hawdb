@@ -637,3 +637,73 @@ fn a_clean_shutdown_is_marked_only_after_the_tree_is_durable() {
     handle.mark_search_projection_clean_shutdown().unwrap();
     assert!(search.join(CLEAN_SHUTDOWN_MARKER_FILE).exists());
 }
+
+/// Zero-fills the generations newer than `durable` in a copy of `search`, keeps
+/// the clean-shutdown marker the live tree has, and recovers it with a budget
+/// that only length-checks payloads.
+#[cfg(feature = "background-maintenance")]
+fn recover_marked_image(search: &Path, durable: u64, name: &str) -> ProjectionRecovery {
+    use crate::search::projection_recovery::CLEAN_SHUTDOWN_MARKER_FILE;
+    assert!(search.join(CLEAN_SHUTDOWN_MARKER_FILE).exists());
+    let image = unique_embedded_store_test_dir(name);
+    power_loss_image_with(search, durable, &image, true);
+    std::fs::write(image.join(CLEAN_SHUTDOWN_MARKER_FILE), b"clean\n").unwrap();
+    recover_out_of_core_projection(
+        &image,
+        ProjectionRecoveryOptions {
+            verify_budget_bytes: 0,
+            force_full_verify: false,
+        },
+    )
+    .unwrap()
+}
+
+#[test]
+#[cfg(feature = "background-maintenance")]
+fn a_marker_written_after_the_handle_was_dropped_does_not_skip_full_verification() {
+    use hawdb_storage::durability::DeferredSyncFault;
+    let (root, handle) = fresh_store(
+        "ckpt_sync_marker_after_drop",
+        SearchProjectionDurability::AtCheckpoint,
+        None,
+    );
+    let search = root.join("search");
+    publish(&handle, BOOTSTRAP_DOCUMENTS + 1);
+    handle.checkpoint_search_projection().unwrap();
+    let durable = newest_generation(&search);
+    publish(&handle, BOOTSTRAP_DOCUMENTS + 2);
+    // The drop-time checkpoint fails, so the newest generation stays unsynced.
+    inject(&handle, Some(DeferredSyncFault::File { after: 0 }));
+    drop(handle);
+    // The scope is gone: the bare marker no longer sees unsynced publications.
+    mark_clean_shutdown(&search).unwrap();
+    match recover_marked_image(&search, durable, "ckpt_sync_marker_after_drop_image") {
+        ProjectionRecovery::FellBackToPrevious {
+            restored_generation,
+            ..
+        } => assert!(restored_generation <= durable),
+        other => panic!("the torn generation was served: {other:?}"),
+    }
+}
+
+#[test]
+#[cfg(feature = "background-maintenance")]
+fn a_publication_after_the_clean_marker_does_not_skip_full_verification() {
+    let (root, handle) = fresh_store(
+        "ckpt_sync_publish_after_marker",
+        SearchProjectionDurability::AtCheckpoint,
+        None,
+    );
+    let search = root.join("search");
+    publish(&handle, BOOTSTRAP_DOCUMENTS + 1);
+    handle.mark_search_projection_clean_shutdown().unwrap();
+    let durable = newest_generation(&search);
+    publish(&handle, BOOTSTRAP_DOCUMENTS + 2);
+    match recover_marked_image(&search, durable, "ckpt_sync_publish_after_marker_image") {
+        ProjectionRecovery::FellBackToPrevious {
+            restored_generation,
+            ..
+        } => assert!(restored_generation <= durable),
+        other => panic!("the torn generation was served: {other:?}"),
+    }
+}

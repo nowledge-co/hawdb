@@ -607,7 +607,9 @@ impl EmbeddedStoreHandle {
         };
         if let Some(root) = root {
             crate::search::projection_recovery::mark_clean_shutdown(root)
-                .map_err(|error| HawDBError::Storage(error.to_string()))?;
+                .map_err(|error| HawDBError::Semantic(format!(
+                    "the search projection could not be marked as cleanly shut down: {error}"
+                )))?;
         }
         Ok(())
     }

@@ -425,7 +425,14 @@ pub fn recover_out_of_core_projection(
     // newest generations to a power loss with their length intact: after an
     // unclean shutdown every artifact of every candidate is hashed.
     let mut options = options;
-    if root.join(SYNCED_MANIFEST_FILE).exists() && !root.join(CLEAN_SHUTDOWN_MARKER_FILE).exists() {
+    // The clean-shutdown marker alone is not trusted: it only counts when the
+    // active selector is byte-identical to the synced one, i.e. nothing was
+    // published after the last checkpoint. This does not depend on the order in
+    // which the host closed the handle and wrote the marker.
+    if root.join(SYNCED_MANIFEST_FILE).exists()
+        && (!root.join(CLEAN_SHUTDOWN_MARKER_FILE).exists()
+            || !selector_matches_synced(root))
+    {
         options.force_full_verify = true;
     }
     let fallbacks_exist =
@@ -913,6 +920,18 @@ pub fn verify_current_and_reclaim_previous_with_task(
         deleted_files,
         reclaimed_bytes,
     })
+}
+
+/// `true` only when the active selector and the synced selector have the same
+/// bytes (any read failure counts as different).
+fn selector_matches_synced(root: &Path) -> bool {
+    match (
+        fs::read(root.join(OUT_OF_CORE_MANIFEST_FILE)),
+        fs::read(root.join(SYNCED_MANIFEST_FILE)),
+    ) {
+        (Ok(active), Ok(synced)) => active == synced,
+        _ => false,
+    }
 }
 
 /// Records a clean shutdown. Absent marker means unclean: the next start
