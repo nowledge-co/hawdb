@@ -303,3 +303,31 @@ fn cached_debits_share_the_last_credit_and_cannot_refill_or_outlive_the_owner() 
     assert_eq!(ledger.snapshot().used_bytes, 0);
     assert_eq!(pool.snapshot().granted_bytes, 0);
 }
+
+#[test]
+fn local_reclaim_keeps_freed_credit_for_retry_under_growth_pause() {
+    struct Cache(std::sync::Mutex<Option<QueryMemoryLease>>);
+    impl QueryMemoryReclaimer for Cache {
+        fn reclaim(&self, _needed: usize) -> usize {
+            let lease = self.0.lock().unwrap().take();
+            let bytes = lease.as_ref().map_or(0, QueryMemoryLease::bytes);
+            drop(lease);
+            bytes
+        }
+    }
+    let (pool, query, task) = setup(128, 128, 16);
+    let ledger = ledger(&task);
+    let cache = Arc::new(Cache(std::sync::Mutex::new(Some(
+        account(&ledger).reserve(64).unwrap(),
+    ))));
+    let _registration = ledger
+        .register_reclaimer(Arc::downgrade(&cache) as std::sync::Weak<dyn QueryMemoryReclaimer>);
+    // Pause pool growth: if trim_elastic surrendered the reclaimed 64 bytes back
+    // to the pool during self.reclaim(), the immediate retry would fail!
+    pool.set_growth_paused(true);
+    let mandatory = account(&ledger).reserve(48).unwrap();
+    assert!(cache.0.lock().unwrap().is_none());
+    assert_eq!(ledger.snapshot().used_bytes, 48);
+    drop((mandatory, query));
+    assert_eq!(pool.snapshot().granted_bytes, 0);
+}

@@ -91,7 +91,10 @@ struct Pool {
     #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
     wake: Arc<Condvar>,
     state: Mutex<PoolState>,
-    reclaiming: AtomicBool,
+    reclaim_lock: Mutex<()>,
+    reclaimer_count: AtomicUsize,
+    paused: AtomicBool,
+    pressure_epoch: AtomicU64,
     async_waiters: AtomicUsize,
     benefits_enabled: AtomicBool,
     external_graph_spill: AtomicBool,
@@ -105,6 +108,8 @@ struct PoolState {
     paused: bool,
     pressure_epoch: u64,
     grant_changes: u64,
+    active_benefit_count: usize,
+    pending_count: usize,
     spare: Arc<AtomicU64>,
     wake: Arc<Condvar>,
     benefit_policy: Option<ElasticBenefitPolicy>,
@@ -137,6 +142,7 @@ pub trait ElasticMemoryReclaimer: fmt::Debug + Send + Sync {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Phase {
     Pending,
+    Admitting,
     Active,
     Retained,
 }
@@ -212,6 +218,8 @@ struct Query {
     id: u64,
     policy: ElasticMemoryPolicy,
     target: Arc<AtomicU64>,
+    granted: AtomicU64,
+    used: AtomicU64,
     state: Mutex<QueryState>,
     closed: Arc<AtomicBool>,
     requested_at: Instant,
@@ -224,6 +232,7 @@ struct QueryState {
     used: u64,
     peak: u64,
     phase_floor_bytes: u64,
+    pending_workspace_bytes: u64,
     diagnostics: ElasticQueryMemoryDiagnostics,
     events: ElasticMemoryEvents,
     spill_attribution: ElasticSpillAttribution,
@@ -293,7 +302,10 @@ impl ElasticMemoryPool {
                 limit: limit.get(),
                 quantum: quantum.get(),
                 spare: spare.clone(),
-                reclaiming: AtomicBool::new(false),
+                reclaim_lock: Mutex::new(()),
+                reclaimer_count: AtomicUsize::new(0),
+                paused: AtomicBool::new(false),
+                pressure_epoch: AtomicU64::new(0),
                 async_waiters: AtomicUsize::new(0),
                 benefits_enabled: AtomicBool::new(false),
                 external_graph_spill: AtomicBool::new(false),
@@ -306,6 +318,8 @@ impl ElasticMemoryPool {
                     paused: false,
                     pressure_epoch: 0,
                     grant_changes: 0,
+                    active_benefit_count: 0,
+                    pending_count: 0,
                     benefit_policy: None,
                     spare,
                     wake,
@@ -343,6 +357,8 @@ impl ElasticMemoryPool {
             id: 0,
             policy,
             target: target.clone(),
+            granted: AtomicU64::new(0),
+            used: AtomicU64::new(0),
             state: Mutex::new(QueryState::default()),
             requested_at: Instant::now(),
             closed: Arc::new(AtomicBool::new(false)),
@@ -361,6 +377,7 @@ impl ElasticMemoryPool {
         identity.slot = slot;
         identity.id = id;
         state.next_id = id;
+        state.pending_count += 1;
         state.entries[slot] = Some(Entry {
             id,
             policy,
@@ -379,6 +396,162 @@ impl ElasticMemoryPool {
         Ok(ElasticMemoryRequest { query: Some(query) })
     }
 
+    /// Fast path for embedded runtimes: admit immediately in a single pool
+    /// transition when uncontended, or fall back to an age-ordered pending
+    /// request without creating an unnecessary intermediate Pending retarget.
+    #[doc(hidden)]
+    pub fn try_admit_or_request(
+        &self,
+        policy: ElasticMemoryPolicy,
+    ) -> Result<Result<ElasticQueryMemory, ElasticMemoryRequest>, ElasticMemoryError> {
+        if policy.hard > self.inner.limit {
+            return Err(ElasticMemoryError::InvalidPolicy);
+        }
+        let requested_at = Instant::now();
+        let target = Arc::new(AtomicU64::new(policy.floor));
+        let mut query = Arc::new(Query {
+            pool: self.inner.clone(),
+            slot: 0,
+            id: 0,
+            policy,
+            target: target.clone(),
+            granted: AtomicU64::new(0),
+            used: AtomicU64::new(0),
+            state: Mutex::new(QueryState::default()),
+            requested_at,
+            closed: Arc::new(AtomicBool::new(false)),
+        });
+        let (slot, id, tentative_grant, governed) = {
+            let mut state = lock(&self.inner.state);
+            let slot = state
+                .entries
+                .iter()
+                .position(Option::is_none)
+                .ok_or(ElasticMemoryError::Capacity)?;
+            let id = state
+                .next_id
+                .checked_add(1)
+                .ok_or(ElasticMemoryError::IdentityExhausted)?;
+            let identity = Arc::get_mut(&mut query).expect("unpublished query owner is unique");
+            identity.slot = slot;
+            identity.id = id;
+            state.next_id = id;
+            let available = self.inner.limit - state.granted;
+            if !state.paused && state.pending_count == 0 && available >= policy.floor {
+                let grant = policy.initial.max(policy.floor).min(available);
+                let governed = self.inner.governor.is_some();
+                state.granted += grant;
+                state.grant_changes = state.grant_changes.saturating_add(1);
+                state.entries[slot] = Some(Entry {
+                    id,
+                    policy,
+                    demand: policy.initial,
+                    granted: grant,
+                    phase: if governed {
+                        Phase::Admitting
+                    } else {
+                        Phase::Active
+                    },
+                    async_signal: None,
+                    target,
+                    bypasses: 0,
+                    reclaimer: None,
+                    created_at: requested_at,
+                    benefit_epoch: 0,
+                    benefit: None,
+                });
+                if !governed {
+                    state.retarget(self.inner.limit);
+                }
+                (slot, id, Some(grant), governed)
+            } else {
+                state.pending_count += 1;
+                state.entries[slot] = Some(Entry {
+                    id,
+                    policy,
+                    demand: policy.initial,
+                    granted: 0,
+                    phase: Phase::Pending,
+                    async_signal: None,
+                    target,
+                    bypasses: 0,
+                    reclaimer: None,
+                    created_at: requested_at,
+                    benefit_epoch: 0,
+                    benefit: None,
+                });
+                state.retarget(self.inner.limit);
+                (slot, id, None, false)
+            }
+        };
+        let Some(grant) = tentative_grant else {
+            return Ok(Err(ElasticMemoryRequest { query: Some(query) }));
+        };
+        if !governed {
+            let mut local = lock(&query.state);
+            local.granted = grant;
+            query.granted.store(grant, Ordering::Release);
+            local.diagnostics.initial_grant_bytes = grant;
+            local.diagnostics.peak_grant_bytes = grant;
+            drop(local);
+            return Ok(Ok(ElasticQueryMemory { inner: query }));
+        }
+        let mut local = lock(&query.state);
+        match query.back_grant(&mut local, grant, policy.floor) {
+            Ok(grant) => {
+                let signal = {
+                    let mut state = lock(&self.inner.state);
+                    let entry = state.entry_mut(slot, id)?;
+                    entry.phase = Phase::Active;
+                    state.retarget(self.inner.limit);
+                    self.inner.take_selected_async(&state)
+                };
+                local.granted = grant;
+                query.granted.store(grant, Ordering::Release);
+                local.diagnostics.initial_grant_bytes = grant;
+                local.diagnostics.peak_grant_bytes = grant;
+                local.diagnostics.queue_duration = query.requested_at.elapsed();
+                drop(local);
+                if let Some(signal) = signal {
+                    signal.notify();
+                }
+                Ok(Ok(ElasticQueryMemory { inner: query }))
+            }
+            Err(ElasticMemoryError::Governor(error)) if error.retryable => {
+                let signal = {
+                    let mut state = lock(&self.inner.state);
+                    state.change_grant(slot, id, 0)?;
+                    let entry = state.entry_mut(slot, id)?;
+                    entry.phase = Phase::Pending;
+                    state.pending_count += 1;
+                    state.retarget(self.inner.limit);
+                    state.wake_sync_waiters();
+                    self.inner.take_selected_async(&state)
+                };
+                drop(local);
+                if let Some(signal) = signal {
+                    signal.notify();
+                }
+                Ok(Err(ElasticMemoryRequest { query: Some(query) }))
+            }
+            Err(error) => {
+                let signal = {
+                    let mut state = lock(&self.inner.state);
+                    state.change_grant(slot, id, 0)?;
+                    state.entries[slot] = None;
+                    state.retarget(self.inner.limit);
+                    state.wake_sync_waiters();
+                    self.inner.take_selected_async(&state)
+                };
+                drop(local);
+                if let Some(signal) = signal {
+                    signal.notify();
+                }
+                Err(error)
+            }
+        }
+    }
+
     /// Pausing blocks admission and growth, not valid existing allocations.
     /// Recovery hysteresis and process sample freshness belong to the caller.
     pub fn set_growth_paused(&self, paused: bool) {
@@ -386,30 +559,42 @@ impl ElasticMemoryPool {
         if state.paused != paused {
             state.pressure_epoch = state.pressure_epoch.saturating_add(1);
             state.paused = paused;
+            self.inner.paused.store(paused, Ordering::Release);
+            self.inner
+                .pressure_epoch
+                .store(state.pressure_epoch, Ordering::Release);
         }
         state.retarget(self.inner.limit);
+        let signal = if !paused {
+            state.wake_sync_waiters();
+            self.inner.take_selected_async(&state)
+        } else {
+            None
+        };
         drop(state);
-        if !paused {
-            self.inner.notify_selected_async();
+        if let Some(signal) = signal {
+            signal.notify();
         }
     }
 
     pub fn snapshot(&self) -> ElasticMemoryPoolSnapshot {
         let state = lock(&self.inner.state);
-        let count = |phase| {
-            state
-                .entries
-                .iter()
-                .flatten()
-                .filter(|e| e.phase == phase)
-                .count()
-        };
+        let mut active_queries = 0;
+        let mut pending_queries = 0;
+        let mut retained_owners = 0;
+        for entry in state.entries.iter().flatten() {
+            match entry.phase {
+                Phase::Active => active_queries += 1,
+                Phase::Pending | Phase::Admitting => pending_queries += 1,
+                Phase::Retained => retained_owners += 1,
+            }
+        }
         ElasticMemoryPoolSnapshot {
             limit_bytes: self.inner.limit,
             granted_bytes: state.granted,
-            active_queries: count(Phase::Active),
-            pending_queries: count(Phase::Pending),
-            retained_owners: count(Phase::Retained),
+            active_queries,
+            pending_queries,
+            retained_owners,
             growth_paused: state.paused,
             pressure_epoch: state.pressure_epoch,
             grant_changes: state.grant_changes,
@@ -417,25 +602,44 @@ impl ElasticMemoryPool {
     }
 }
 
+thread_local! {
+    static IN_ELASTIC_RECLAIM: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 impl Pool {
-    fn reclaim(&self, requester: usize, bytes: u64) -> Option<u64> {
-        if self.reclaiming.swap(true, Ordering::AcqRel) {
+    fn reclaim(&self, requester: usize, requester_id: u64, bytes: u64) -> Option<u64> {
+        if self.reclaimer_count.load(Ordering::Acquire) == 0 {
             return None;
         }
-        struct Reset<'a>(&'a AtomicBool);
-        impl Drop for Reset<'_> {
+        let reentrant = IN_ELASTIC_RECLAIM.with(|flag| {
+            if flag.get() {
+                true
+            } else {
+                flag.set(true);
+                false
+            }
+        });
+        if reentrant {
+            return None;
+        }
+        struct ResetThreadLocal;
+        impl Drop for ResetThreadLocal {
             fn drop(&mut self) {
-                self.0.store(false, Ordering::Release);
+                IN_ELASTIC_RECLAIM.with(|flag| flag.set(false));
             }
         }
-        let _reset = Reset(&self.reclaiming);
-        let slots = {
+        let _reset = ResetThreadLocal;
+        // Serialize cross-thread reclamation instead of dropping concurrent
+        // workers' retries; same-thread reentrancy returned None above.
+        let _reclaim_guard = lock(&self.reclaim_lock);
+        let donors = {
             let pool = lock(&self.state);
             if pool.paused
                 || pool
                     .entries
                     .get(requester)
                     .and_then(Option::as_ref)
+                    .filter(|entry| entry.id == requester_id)
                     .is_some_and(|entry| {
                         entry.phase == Phase::Pending
                             && (pool.oldest_pending() != Some(entry.id)
@@ -444,7 +648,7 @@ impl Pool {
                                     |total, owner| {
                                         total.saturating_add(match owner.phase {
                                             Phase::Active => owner.policy.floor,
-                                            Phase::Retained => owner.granted,
+                                            Phase::Retained | Phase::Admitting => owner.granted,
                                             Phase::Pending => 0,
                                         })
                                     },
@@ -453,75 +657,97 @@ impl Pool {
             {
                 return None;
             }
-            pool.entries.len()
+            let mut donors = Vec::new();
+            for (slot, entry) in pool.entries.iter().enumerate() {
+                if slot == requester {
+                    continue;
+                }
+                if let Some(entry) = entry
+                    && entry.phase == Phase::Active
+                    && let Some(callback) = entry.reclaimer.as_ref().and_then(Weak::upgrade)
+                {
+                    donors.push((slot, callback, entry.id));
+                }
+            }
+            donors
         };
+        if donors.is_empty() {
+            return None;
+        }
         let mut donated: Option<u64> = None;
         let mut remaining = bytes;
-        for slot in 0..slots {
+        for (slot, donor, id) in donors {
             if remaining == 0 {
                 break;
             }
-            if slot == requester {
-                continue;
-            }
-            let donor = {
+            let (grant, before) = {
                 let pool = lock(&self.state);
-                pool.entries[slot].as_ref().and_then(|entry| {
-                    if entry.phase != Phase::Active {
-                        return None;
-                    }
-                    let callback = entry.reclaimer.as_ref()?.upgrade()?;
-                    Some((callback, entry.id, entry.granted, pool.granted))
-                })
-            };
-            if let Some((donor, id, grant, before)) = donor {
-                donor.reclaim(remaining);
-                let pool = lock(&self.state);
-                // Only net pool relief can satisfy this request. Track the
-                // donor separately: concurrent draws can consume its refund,
-                // and a new owner may already occupy the vacated slot.
-                remaining = remaining.saturating_sub(before.saturating_sub(pool.granted));
-                let after = pool.entries[slot]
+                let Some(entry) = pool.entries[slot]
                     .as_ref()
-                    .filter(|entry| entry.id == id)
-                    .map_or(0, |entry| entry.granted);
-                donated = Some(
-                    donated
-                        .unwrap_or(0)
-                        .saturating_add(grant.saturating_sub(after)),
-                );
-            }
+                    .filter(|entry| entry.id == id && entry.phase == Phase::Active)
+                else {
+                    continue;
+                };
+                (entry.granted, pool.granted)
+            };
+            donor.reclaim(remaining);
+            let pool = lock(&self.state);
+            // Only net pool relief can satisfy this request. Track the
+            // donor separately: concurrent draws can consume its refund,
+            // and a new owner may already occupy the vacated slot.
+            remaining = remaining.saturating_sub(before.saturating_sub(pool.granted));
+            let after = pool.entries[slot]
+                .as_ref()
+                .filter(|entry| entry.id == id)
+                .map_or(0, |entry| entry.granted);
+            donated = Some(
+                donated
+                    .unwrap_or(0)
+                    .saturating_add(grant.saturating_sub(after)),
+            );
         }
         donated
     }
-}
 
-impl Pool {
-    fn notify_selected_async(&self) {
-        if self.async_waiters.load(Ordering::Acquire) == 0 {
-            return;
+    fn take_selected_async(&self, state: &PoolState) -> Option<Arc<RuntimeAdmissionSignal>> {
+        if self.async_waiters.load(Ordering::Acquire) == 0 || state.paused {
+            return None;
         }
-        let signal = {
-            let state = lock(&self.state);
-            if state.paused {
-                return;
-            }
-            state.selected_pending(self.limit).and_then(|id| {
-                state
-                    .entries
-                    .iter()
-                    .flatten()
-                    .find(|entry| entry.id == id)
-                    .and_then(|entry| entry.async_signal.clone())
-            })
-        };
-        if let Some(signal) = signal {
-            signal.notify();
-        }
+        state.selected_pending(self.limit).and_then(|id| {
+            state
+                .entries
+                .iter()
+                .flatten()
+                .find(|entry| entry.id == id)
+                .and_then(|entry| entry.async_signal.clone())
+        })
     }
 }
 
 impl PoolState {
+    fn wake_sync_waiters(&self) {
+        if self.pending_count > 0 {
+            self.wake.notify_all();
+        }
+    }
+
+    fn remove_entry(&mut self, slot: usize, pool: &Pool) -> Option<Entry> {
+        let removed = self.entries[slot].take()?;
+        if removed.phase == Phase::Pending {
+            self.pending_count = self.pending_count.saturating_sub(1);
+        }
+        if removed.benefit.is_some() {
+            self.active_benefit_count = self.active_benefit_count.saturating_sub(1);
+        }
+        if removed.reclaimer.is_some() {
+            pool.reclaimer_count.fetch_sub(1, Ordering::Release);
+        }
+        if removed.async_signal.is_some() {
+            pool.async_waiters.fetch_sub(1, Ordering::Release);
+        }
+        Some(removed)
+    }
+
     fn entry_mut(&mut self, slot: usize, id: u64) -> Result<&mut Entry, ElasticMemoryError> {
         self.entries
             .get_mut(slot)
@@ -531,6 +757,9 @@ impl PoolState {
     }
 
     fn oldest_pending(&self) -> Option<u64> {
+        if self.pending_count == 0 {
+            return None;
+        }
         self.entries
             .iter()
             .flatten()
@@ -542,39 +771,46 @@ impl PoolState {
     /// At most four successful small admissions may bypass a blocked head.
     /// After that, returned capacity is protected until it fits or leaves.
     fn selected_pending(&self, limit: u64) -> Option<u64> {
-        let head = self.oldest_pending()?;
-        let first = self
-            .entries
-            .iter()
-            .flatten()
-            .find(|entry| entry.id == head)?;
+        if self.pending_count == 0 {
+            return None;
+        }
         let available = limit - self.granted;
+        let mut head: Option<&Entry> = None;
+        let mut smallest_fit: Option<u64> = None;
+        for entry in self.entries.iter().flatten() {
+            if entry.phase != Phase::Pending {
+                continue;
+            }
+            if head.is_none_or(|prev| entry.id < prev.id) {
+                head = Some(entry);
+            }
+            if entry.policy.floor <= available && smallest_fit.is_none_or(|prev| entry.id < prev) {
+                smallest_fit = Some(entry.id);
+            }
+        }
+        let first = head?;
         if first.policy.floor <= available {
-            return Some(head);
+            return Some(first.id);
         }
         if first.bypasses >= 4 {
             return None;
         }
-        self.entries
-            .iter()
-            .flatten()
-            .filter(|entry| entry.phase == Phase::Pending && entry.policy.floor <= available)
-            .map(|entry| entry.id)
-            .min()
+        smallest_fit
     }
 
     /// Equal max-min targets above progress floors, capped by declared demand.
     /// No allocation or callbacks: bounded by owner count and 64 search steps.
     fn retarget(&self, limit: u64) {
         self.distribute(limit, None, |entry, target| {
-            entry.target.store(target, Ordering::Release);
+            if entry.target.load(Ordering::Relaxed) != target {
+                entry.target.store(target, Ordering::Release);
+            }
         });
     }
 
     // Projecting one owner's maximum demand gives the fair ceiling for its
     // next draw. A projection must never publish targets, spare or wakeups.
     fn distribute(&self, limit: u64, projected: Option<u64>, mut visit: impl FnMut(&Entry, u64)) {
-        let entries = || self.entries.iter().flatten();
         // Use one freshness decision for the fit check and every water level.
         let active_benefits = benefit::active_policy(self);
         let demand_for = |entry: &Entry| {
@@ -584,17 +820,19 @@ impl PoolState {
                 entry.effective_demand(active_benefits)
             }
         };
-        let desired = |e: &Entry| demand_for(e).saturating_sub(e.policy.floor);
-        let mut retained = 0;
-        let mut floors = 0;
-        let mut demand = Some(0u64);
+        let mut retained = 0u64;
+        let mut floors = 0u64;
+        let mut total_demand = Some(0u64);
         let mut oldest: Option<&Entry> = None;
-        for entry in entries() {
+        let mut active_count = 0usize;
+        for entry in self.entries.iter().flatten() {
             match entry.phase {
-                Phase::Retained => retained += entry.granted,
+                Phase::Retained | Phase::Admitting => retained += entry.granted,
                 Phase::Active => {
+                    active_count += 1;
                     floors += entry.policy.floor;
-                    demand = demand.and_then(|sum| sum.checked_add(desired(entry)));
+                    let desired = demand_for(entry).saturating_sub(entry.policy.floor);
+                    total_demand = total_demand.and_then(|sum| sum.checked_add(desired));
                 }
                 Phase::Pending => {
                     if oldest.is_none_or(|previous| entry.id < previous.id) {
@@ -613,19 +851,16 @@ impl PoolState {
             0
         };
         if projected.is_none() {
-            if oldest.is_some() {
-                self.wake.notify_all();
+            let new_spare = if self.paused {
+                0
+            } else {
+                limit
+                    .saturating_sub(self.granted)
+                    .saturating_sub(pending_floor)
+            };
+            if self.spare.load(Ordering::Relaxed) != new_spare {
+                self.spare.store(new_spare, Ordering::Release);
             }
-            self.spare.store(
-                if self.paused {
-                    0
-                } else {
-                    limit
-                        .saturating_sub(self.granted)
-                        .saturating_sub(pending_floor)
-                },
-                Ordering::Release,
-            );
         }
         let extra = if self.paused {
             0
@@ -634,38 +869,75 @@ impl PoolState {
         };
         // With enough capacity, weights cannot alter any owner's target.
         // Skip the water-level search when all effective demands fit.
-        if demand.is_some_and(|demand| demand <= extra) {
-            for entry in entries() {
+        if total_demand.is_some_and(|demand| demand <= extra) {
+            for entry in self.entries.iter().flatten() {
                 let target = match entry.phase {
                     Phase::Active => demand_for(entry).max(entry.policy.floor),
                     Phase::Pending => entry.policy.floor,
-                    Phase::Retained => entry.granted,
+                    Phase::Retained | Phase::Admitting => entry.granted,
                 };
                 visit(entry, target);
             }
             return;
         }
-        let weight_divisor = if active_benefits.is_some() {
-            entries()
-                .filter(|entry| entry.phase == Phase::Active)
-                .map(|entry| benefit::weight(entry, active_benefits))
-                .fold(0, |mut a, mut b| {
-                    while b != 0 {
-                        (a, b) = (b, a % b);
-                    }
-                    a
-                })
-                .max(1)
+        // Pre-collect active (slot, desired, weight) once so the water-level
+        // binary search touches a compact slice without scanning None slots or
+        // recomputing benefit weights (u128 divisions) on every search step.
+        const STACK_CAP: usize = 64;
+        let mut stack_buf = [(0usize, 0u64, 1u64); STACK_CAP];
+        let mut heap_buf: Vec<(usize, u64, u64)> = Vec::new();
+        let active_slice: &mut [(usize, u64, u64)] = if active_count <= STACK_CAP {
+            let mut len = 0;
+            for (slot, entry) in self.entries.iter().enumerate() {
+                if let Some(entry) = entry
+                    && entry.phase == Phase::Active
+                {
+                    let d = demand_for(entry).saturating_sub(entry.policy.floor);
+                    let w = benefit::weight(entry, active_benefits);
+                    stack_buf[len] = (slot, d, w);
+                    len += 1;
+                }
+            }
+            &mut stack_buf[..len]
         } else {
-            1
+            heap_buf.reserve(active_count);
+            for (slot, entry) in self.entries.iter().enumerate() {
+                if let Some(entry) = entry
+                    && entry.phase == Phase::Active
+                {
+                    let d = demand_for(entry).saturating_sub(entry.policy.floor);
+                    let w = benefit::weight(entry, active_benefits);
+                    heap_buf.push((slot, d, w));
+                }
+            }
+            &mut heap_buf
         };
-        let weight = |entry: &Entry| benefit::weight(entry, active_benefits) / weight_divisor;
-        let desired_at =
-            |entry: &Entry, water: u64| water.saturating_mul(weight(entry)).min(desired(entry));
+        if active_benefits.is_some() {
+            let mut divisor = 0u64;
+            for &(_, _, w) in active_slice.iter() {
+                let (mut a, mut b) = (divisor, w);
+                while b != 0 {
+                    (a, b) = (b, a % b);
+                }
+                divisor = a;
+            }
+            let divisor = divisor.max(1);
+            if divisor > 1 {
+                for item in active_slice.iter_mut() {
+                    item.2 /= divisor;
+                }
+            }
+        }
+        let mut maximum_demand = 0u64;
+        for &(_, d, _) in active_slice.iter() {
+            if d > maximum_demand {
+                maximum_demand = d;
+            }
+        }
         let fits = |water: u64| {
             let mut remaining = extra;
-            for e in entries().filter(|e| e.phase == Phase::Active) {
-                let wanted = desired_at(e, water);
+            for &(_, d, w) in active_slice.iter() {
+                let wanted = water.saturating_mul(w).min(d);
                 if wanted > remaining {
                     return false;
                 }
@@ -673,14 +945,7 @@ impl PoolState {
             }
             true
         };
-        let maximum_demand = entries()
-            .filter(|e| e.phase == Phase::Active)
-            .map(desired)
-            .max()
-            .unwrap_or(0);
         let mut high = extra.min(maximum_demand);
-        // Uncontended growth is the common in-memory path. No water-level
-        // search is needed when every demand fits; keep the same targets.
         let mut low = if fits(high) { high } else { 0 };
         while low < high {
             let mid = low + (high - low).div_ceil(2);
@@ -690,20 +955,26 @@ impl PoolState {
                 high = mid - 1;
             }
         }
-        let assigned = entries()
-            .filter(|e| e.phase == Phase::Active)
-            .map(|e| desired_at(e, low))
-            .sum::<u64>();
+        let mut assigned = 0u64;
+        for &(_, d, w) in active_slice.iter() {
+            assigned += low.saturating_mul(w).min(d);
+        }
         let mut remainder = extra - assigned;
-        for e in entries() {
+        let mut active_idx = 0usize;
+        for (slot, entry) in self.entries.iter().enumerate() {
+            let Some(e) = entry else {
+                continue;
+            };
             let target = match e.phase {
                 Phase::Pending => e.policy.floor,
-                Phase::Retained => e.granted,
+                Phase::Retained | Phase::Admitting => e.granted,
                 Phase::Active => {
-                    let desired = desired(e);
-                    let mut part = desired_at(e, low);
-                    if part < desired && remainder > 0 {
-                        let increment = weight(e).min(desired - part).min(remainder);
+                    let (a_slot, d, w) = active_slice[active_idx];
+                    debug_assert_eq!(a_slot, slot);
+                    active_idx += 1;
+                    let mut part = low.saturating_mul(w).min(d);
+                    if part < d && remainder > 0 {
+                        let increment = w.min(d - part).min(remainder);
                         part += increment;
                         remainder -= increment;
                     }
@@ -756,6 +1027,13 @@ impl ElasticMemoryRequest {
             };
             let remaining = deadline.saturating_duration_since(Instant::now());
             if remaining.is_zero() {
+                return Err(ElasticMemoryError::TimedOut);
+            }
+            let remaining = task.deadline().map_or(remaining, |until| {
+                remaining.min(until.saturating_duration_since(Instant::now()))
+            });
+            if remaining.is_zero() {
+                task.checkpoint().map_err(ElasticMemoryError::Stopped)?;
                 return Err(ElasticMemoryError::TimedOut);
             }
             let query = self.query.as_ref().ok_or(ElasticMemoryError::Closed)?;
@@ -817,10 +1095,17 @@ impl ElasticMemoryRequest {
         debug_assert_eq!(entry.phase, Phase::Pending);
         entry.policy.floor = floor;
         local.phase_floor_bytes = bytes.get();
+        local.pending_workspace_bytes = bytes.get();
         pool.retarget(query.pool.limit);
+        if pool.pending_count > 1 {
+            pool.wake_sync_waiters();
+        }
+        let signal = query.pool.take_selected_async(&pool);
         drop(pool);
         drop(local);
-        query.pool.notify_selected_async();
+        if let Some(signal) = signal {
+            signal.notify();
+        }
         Ok(true)
     }
 
@@ -876,6 +1161,33 @@ impl ElasticMemoryRequest {
                 .expect("pending head exists")
                 .bypasses += 1;
         }
+        pool.pending_count = pool.pending_count.saturating_sub(1);
+        if query.pool.governor.is_none() {
+            let entry = pool.entry_mut(query.slot, query.id)?;
+            entry.phase = Phase::Active;
+            let signal_old = entry.async_signal.take();
+            if signal_old.is_some() {
+                query.pool.async_waiters.fetch_sub(1, Ordering::Release);
+            }
+            pool.retarget(query.pool.limit);
+            pool.wake_sync_waiters();
+            let next_signal = query.pool.take_selected_async(&pool);
+            drop(pool);
+            local.granted = grant;
+            query.granted.store(grant, Ordering::Release);
+            local.diagnostics.initial_grant_bytes = grant;
+            local.diagnostics.peak_grant_bytes = grant;
+            local.diagnostics.queue_duration = query.requested_at.elapsed();
+            drop(local);
+            drop(signal_old);
+            if let Some(signal) = next_signal {
+                signal.notify();
+            }
+            return Ok(Some(ElasticQueryMemory {
+                inner: self.query.take().unwrap(),
+            }));
+        }
+        pool.entry_mut(query.slot, query.id)?.phase = Phase::Admitting;
         pool.retarget(query.pool.limit);
         drop(pool);
         let grant = match query.back_grant(&mut local, grant, floor) {
@@ -883,6 +1195,8 @@ impl ElasticMemoryRequest {
             Err(error) => {
                 let mut pool = lock(&query.pool.state);
                 pool.change_grant(query.slot, query.id, 0)?;
+                pool.entry_mut(query.slot, query.id)?.phase = Phase::Pending;
+                pool.pending_count += 1;
                 if bypass
                     && let Some(first) = pool
                         .entries
@@ -893,6 +1207,13 @@ impl ElasticMemoryRequest {
                     first.bypasses -= 1;
                 }
                 pool.retarget(query.pool.limit);
+                pool.wake_sync_waiters();
+                let signal = query.pool.take_selected_async(&pool);
+                drop(pool);
+                drop(local);
+                if let Some(signal) = signal {
+                    signal.notify();
+                }
                 return Err(error);
             }
         };
@@ -904,14 +1225,19 @@ impl ElasticMemoryRequest {
             query.pool.async_waiters.fetch_sub(1, Ordering::Release);
         }
         local.granted = grant;
+        query.granted.store(grant, Ordering::Release);
         local.diagnostics.initial_grant_bytes = grant;
         local.diagnostics.peak_grant_bytes = grant;
         local.diagnostics.queue_duration = query.requested_at.elapsed();
         pool.retarget(query.pool.limit);
+        pool.wake_sync_waiters();
+        let next_signal = query.pool.take_selected_async(&pool);
         drop(pool);
         drop(local);
         drop(signal);
-        query.pool.notify_selected_async();
+        if let Some(signal) = next_signal {
+            signal.notify();
+        }
         Ok(Some(ElasticQueryMemory {
             inner: self.query.take().unwrap(),
         }))
@@ -927,15 +1253,16 @@ impl Drop for ElasticMemoryRequest {
             query.closed.store(true, Ordering::Release);
             let mut pool = lock(&query.pool.state);
             if pool.entry_mut(query.slot, query.id).is_ok() {
-                let removed = pool.entries[query.slot].take().unwrap();
-                if removed.async_signal.is_some() {
-                    query.pool.async_waiters.fetch_sub(1, Ordering::Release);
-                }
+                let removed = pool.remove_entry(query.slot, &query.pool).unwrap();
                 pool.retarget(query.pool.limit);
+                pool.wake_sync_waiters();
+                let signal = query.pool.take_selected_async(&pool);
                 drop(pool);
                 drop(local);
                 drop(removed);
-                query.pool.notify_selected_async();
+                if let Some(signal) = signal {
+                    signal.notify();
+                }
             }
         }
     }
@@ -968,7 +1295,19 @@ impl ElasticQueryMemory {
         {
             return Err(ElasticMemoryError::InvalidPolicy);
         }
+        let had_reclaimer = entry.reclaimer.is_some();
+        let had_benefit = entry.benefit.take().is_some();
         entry.reclaimer = Some(reclaimer);
+        if had_benefit {
+            pool.active_benefit_count = pool.active_benefit_count.saturating_sub(1);
+            pool.retarget(self.inner.pool.limit);
+        }
+        if !had_reclaimer {
+            self.inner
+                .pool
+                .reclaimer_count
+                .fetch_add(1, Ordering::Release);
+        }
         Ok(())
     }
 
@@ -981,16 +1320,50 @@ impl ElasticQueryMemory {
             .policy
             .floor
             .saturating_add(local.phase_floor_bytes);
-        if !local.closed {
-            let mut pool = lock(&self.inner.pool.state);
-            if let Ok(entry) = pool.entry_mut(self.inner.slot, self.inner.id) {
-                entry.reset_demand(local.used.max(floor));
-            }
-            pool.retarget(self.inner.pool.limit);
-        }
-        let refund = self.inner.reclaim_to(&mut local, floor);
+        let refund = self
+            .inner
+            .reclaim_to_with(&mut local, floor, |entry, _pool, used, closed| {
+                if !closed {
+                    entry.reset_demand(used.max(floor));
+                }
+            });
         drop(local);
         self.inner.finish_refund(refund)
+    }
+
+    /// Transfers any workspace floor reserved while pending into a drop guard so
+    /// the caller can release that floor once plan rebuild finishes.
+    #[doc(hidden)]
+    pub fn take_pending_workspace_phase(&self) -> Option<ElasticMemoryPhase> {
+        let mut local = lock(&self.inner.state);
+        let bytes = std::mem::take(&mut local.pending_workspace_bytes);
+        if bytes == 0 || local.closed {
+            return None;
+        }
+        Some(ElasticMemoryPhase::from_existing(self.inner.clone(), bytes))
+    }
+
+    /// Lock-free current grant bytes for runtime admission reporting.
+    #[doc(hidden)]
+    pub fn granted_bytes(&self) -> u64 {
+        self.inner.granted.load(Ordering::Acquire)
+    }
+
+    /// Maximum unused headroom currently attainable by this owner (local unused
+    /// grant plus non-paused pool spare capacity, capped by remaining hard limit).
+    #[doc(hidden)]
+    pub fn attainable_headroom_bytes(&self) -> u64 {
+        let granted = self.inner.granted.load(Ordering::Acquire);
+        let used = self.inner.used.load(Ordering::Acquire);
+        let local_unused = granted.saturating_sub(used);
+        let spare = if self.inner.pool.paused.load(Ordering::Acquire) {
+            0
+        } else {
+            self.inner.pool.spare.load(Ordering::Acquire)
+        };
+        local_unused
+            .saturating_add(spare)
+            .min(self.inner.policy.hard.saturating_sub(used))
     }
     /// Protect additional simultaneous phase workspace without charging it as
     /// live memory. Draws still use ordinary leases from the same grant. Refusal
@@ -1068,14 +1441,18 @@ impl ElasticQueryMemory {
     /// and lower declared demand. Future draws can request growth again.
     pub fn release_unused(&self) -> u64 {
         let mut local = lock(&self.inner.state);
-        {
-            let mut pool = lock(&self.inner.pool.state);
-            if let Ok(entry) = pool.entry_mut(self.inner.slot, self.inner.id) {
-                entry.reset_demand(local.used.max(entry.policy.floor));
-            }
-            pool.retarget(self.inner.pool.limit);
-        }
-        let refund = self.inner.reclaim(&mut local);
+        let target = self
+            .inner
+            .policy
+            .floor
+            .saturating_add(local.phase_floor_bytes);
+        let refund =
+            self.inner
+                .reclaim_to_with(&mut local, target, |entry, _pool, used, closed| {
+                    if !closed {
+                        entry.reset_demand(used.max(entry.policy.floor));
+                    }
+                });
         drop(local);
         self.inner.finish_refund(refund)
     }
@@ -1102,12 +1479,22 @@ impl ElasticQueryMemory {
 
 impl Query {
     fn reclaim_unused(&self) -> u64 {
+        // Fast path: if all granted capacity is live (or at/below base floor),
+        // nothing can be returned without locking query state or sampling host feedback.
+        let granted = self.granted.load(Ordering::Acquire);
+        let used = self.used.load(Ordering::Acquire);
+        if granted <= used || granted <= self.policy.floor {
+            return 0;
+        }
         // Pressure sampling belongs at an explicit safe point, not every lease
         // release. Preserve the admitted floor even when feedback asks for less.
         let target = self.target.load(Ordering::Acquire);
         let target = self.pool.feedback.as_ref().map_or(target, |feedback| {
             target.min(feedback.target_bytes(self.policy.hard))
         });
+        if granted <= target.max(self.policy.floor) {
+            return 0;
+        }
         let mut local = lock(&self.state);
         let target = target.max(self.policy.floor.saturating_add(local.phase_floor_bytes));
         let refund = self.reclaim_to(&mut local, target);
@@ -1132,10 +1519,15 @@ impl Query {
         match self.back_exact_grant(local, next) {
             Ok(()) => Ok(next),
             Err(_) if next > minimum => {
-                {
+                let signal = {
                     let mut pool = lock(&self.pool.state);
                     pool.change_grant(self.slot, self.id, minimum)?;
                     pool.retarget(self.pool.limit);
+                    pool.wake_sync_waiters();
+                    self.pool.take_selected_async(&pool)
+                };
+                if let Some(signal) = signal {
+                    signal.notify();
                 }
                 self.back_exact_grant(local, minimum)?;
                 Ok(minimum)
@@ -1174,41 +1566,75 @@ impl Query {
                 available_bytes: ceiling,
             });
         }
-        self.reserve(bytes).map_err(|error| match error {
-            ElasticMemoryError::Closed => RuntimeMemoryError::Closed,
-            ElasticMemoryError::Governor(error) => RuntimeMemoryError::AdmissionDenied {
-                requested_bytes: error.requested,
-                available_bytes: error.available,
-                retryable: error.retryable,
-            },
-            _ => {
-                let local = lock(&self.state);
-                let pool = lock(&self.pool.state);
-                let available = if pool.paused {
-                    0
-                } else {
-                    (self.policy.hard - local.used)
-                        .min(local.granted - local.used + self.pool.limit - pool.granted)
-                };
-                RuntimeMemoryError::AdmissionDenied {
-                    requested_bytes: bytes,
-                    available_bytes: available,
-                    retryable: error == ElasticMemoryError::Capacity,
+        self.reserve_capped(bytes, Some(ceiling))
+            .map_err(|error| match error {
+                ElasticMemoryError::Closed => RuntimeMemoryError::Closed,
+                ElasticMemoryError::Governor(error) => RuntimeMemoryError::AdmissionDenied {
+                    requested_bytes: error.requested,
+                    available_bytes: error.available,
+                    retryable: error.retryable,
+                },
+                ElasticMemoryError::HardLimit => {
+                    let local = lock(&self.state);
+                    let ceiling_exceeded = local
+                        .used
+                        .checked_add(bytes)
+                        .is_none_or(|next| next > ceiling && next <= self.policy.hard);
+                    if ceiling_exceeded {
+                        return RuntimeMemoryError::ReservationExceeded {
+                            requested_bytes: bytes,
+                            available_bytes: ceiling.saturating_sub(local.used),
+                        };
+                    }
+                    let pool = lock(&self.pool.state);
+                    let available = if pool.paused {
+                        0
+                    } else {
+                        (self.policy.hard - local.used).min(
+                            (local.granted - local.used)
+                                .saturating_add(self.pool.limit - pool.granted),
+                        )
+                    };
+                    RuntimeMemoryError::AdmissionDenied {
+                        requested_bytes: bytes,
+                        available_bytes: available,
+                        retryable: false,
+                    }
                 }
-            }
-        })?;
+                _ => {
+                    let local = lock(&self.state);
+                    let pool = lock(&self.pool.state);
+                    let available = if pool.paused {
+                        0
+                    } else {
+                        (self.policy.hard.min(ceiling).saturating_sub(local.used)).min(
+                            (local.granted - local.used)
+                                .saturating_add(self.pool.limit - pool.granted),
+                        )
+                    };
+                    RuntimeMemoryError::AdmissionDenied {
+                        requested_bytes: bytes,
+                        available_bytes: available,
+                        retryable: error == ElasticMemoryError::Capacity,
+                    }
+                }
+            })?;
         Ok(())
     }
 
     fn reserve(&self, bytes: u64) -> Result<(), ElasticMemoryError> {
-        let result = self.reserve_once(bytes).inspect_err(|error| {
+        self.reserve_capped(bytes, None)
+    }
+
+    fn reserve_capped(&self, bytes: u64, ceiling: Option<u64>) -> Result<(), ElasticMemoryError> {
+        let result = self.reserve_once(bytes, ceiling).inspect_err(|error| {
             self.record_refusal(*error, false);
         });
         if (matches!(result, Err(ElasticMemoryError::Capacity))
             || matches!(result, Err(ElasticMemoryError::Governor(error)) if error.retryable))
             && self.reclaim_donors(bytes)
         {
-            let retried = self.reserve_once(bytes).inspect_err(|error| {
+            let retried = self.reserve_once(bytes, ceiling).inspect_err(|error| {
                 self.record_refusal(*error, false);
             });
             if retried.is_ok() {
@@ -1219,15 +1645,16 @@ impl Query {
         result
     }
 
-    fn reserve_once(&self, bytes: u64) -> Result<(), ElasticMemoryError> {
+    fn reserve_once(&self, bytes: u64, ceiling: Option<u64>) -> Result<(), ElasticMemoryError> {
         let mut local = lock(&self.state);
         if local.closed {
             return Err(ElasticMemoryError::Closed);
         }
+        let hard = ceiling.map_or(self.policy.hard, |cap| self.policy.hard.min(cap));
         let next = local
             .used
             .checked_add(bytes)
-            .filter(|n| *n <= self.policy.hard)
+            .filter(|n| *n <= hard)
             .ok_or(ElasticMemoryError::HardLimit)?;
         if next > local.granted {
             let mut pool = lock(&self.pool.state);
@@ -1238,12 +1665,17 @@ impl Query {
             }
             let desired =
                 next.saturating_add(self.pool.quantum - 1) / self.pool.quantum * self.pool.quantum;
-            let desired = desired.max(next).min(self.policy.hard);
+            let desired = desired.max(next).min(hard);
             let entry = pool.entry_mut(self.slot, self.id)?;
-            entry.demand = entry.demand.max(desired);
+            let previous_demand = entry.demand;
+            let demand_changed = desired > previous_demand;
+            if demand_changed {
+                entry.demand = desired;
+            }
             pool.retarget(self.pool.limit);
             let target = self.target.load(Ordering::Acquire);
-            let available = self.pool.limit - pool.granted;
+            // Respect capacity protected for the oldest pending waiter (`spare`).
+            let available = pool.spare.load(Ordering::Relaxed);
             let grant = desired
                 .min(local.granted.saturating_add(available))
                 .min(target);
@@ -1266,23 +1698,43 @@ impl Query {
             local.granted = match self.back_grant(&mut local, grant, next) {
                 Ok(grant) => grant,
                 Err(error) => {
-                    let mut pool = lock(&self.pool.state);
-                    local.diagnostics.growth_refusals =
-                        local.diagnostics.growth_refusals.saturating_add(1);
-                    pool.change_grant(self.slot, self.id, local.granted)?;
-                    pool.retarget(self.pool.limit);
+                    let signal = {
+                        let mut pool = lock(&self.pool.state);
+                        local.diagnostics.growth_refusals =
+                            local.diagnostics.growth_refusals.saturating_add(1);
+                        if demand_changed && let Ok(entry) = pool.entry_mut(self.slot, self.id) {
+                            entry.demand = previous_demand;
+                        }
+                        pool.change_grant(self.slot, self.id, local.granted)?;
+                        pool.retarget(self.pool.limit);
+                        pool.wake_sync_waiters();
+                        self.pool.take_selected_async(&pool)
+                    };
+                    drop(local);
+                    if let Some(signal) = signal {
+                        signal.notify();
+                    }
                     return Err(error);
                 }
             };
+            self.granted.store(local.granted, Ordering::Release);
             local.diagnostics.peak_grant_bytes =
                 local.diagnostics.peak_grant_bytes.max(local.granted);
         }
         local.used = next;
+        self.used.store(next, Ordering::Release);
         local.peak = local.peak.max(next);
         Ok(())
     }
 
-    fn reclaim(&self, local: &mut QueryState) -> (u64, Option<RuntimeRetainedMemory>) {
+    fn reclaim(
+        &self,
+        local: &mut QueryState,
+    ) -> (
+        u64,
+        Option<RuntimeRetainedMemory>,
+        Option<Arc<RuntimeAdmissionSignal>>,
+    ) {
         self.reclaim_to(local, self.target.load(Ordering::Acquire))
     }
 
@@ -1290,30 +1742,66 @@ impl Query {
         &self,
         local: &mut QueryState,
         target: u64,
-    ) -> (u64, Option<RuntimeRetainedMemory>) {
+    ) -> (
+        u64,
+        Option<RuntimeRetainedMemory>,
+        Option<Arc<RuntimeAdmissionSignal>>,
+    ) {
         let target = if local.closed { 0 } else { target };
         let next = local.granted.min(local.used.max(target));
         if next == local.granted {
-            return (0, None);
+            return (0, None, None);
         }
+        self.reclaim_to_with(local, target, |_, _, _, _| {})
+    }
+
+    fn reclaim_to_with(
+        &self,
+        local: &mut QueryState,
+        target: u64,
+        update_entry: impl FnOnce(&mut Entry, &mut usize, u64, bool),
+    ) -> (
+        u64,
+        Option<RuntimeRetainedMemory>,
+        Option<Arc<RuntimeAdmissionSignal>>,
+    ) {
+        let closed = local.closed;
+        let used = local.used;
+        let target = if closed { 0 } else { target };
+        let next = local.granted.min(used.max(target));
         let mut pool = lock(&self.pool.state);
-        // A stale target may surrender extra unused capacity; it cannot revoke
-        // a live allocation or change an entry after slot reuse.
-        if pool.change_grant(self.slot, self.id, next).is_err() {
-            return (0, None);
+        let Ok(entry) = pool.entry_mut(self.slot, self.id) else {
+            return (0, None, None);
+        };
+        let mut benefit_delta = 0usize;
+        update_entry(entry, &mut benefit_delta, used, closed);
+        if benefit_delta > 0 {
+            pool.active_benefit_count = pool.active_benefit_count.saturating_sub(benefit_delta);
         }
         let released = local.granted - next;
-        local.diagnostics.released_grant_bytes = local
-            .diagnostics
-            .released_grant_bytes
-            .saturating_add(released);
-        local.granted = next;
-        if local.closed && next == 0 {
-            pool.entries[self.slot] = None;
+        if released > 0 {
+            let _ = pool.change_grant(self.slot, self.id, next);
+            local.diagnostics.released_grant_bytes = local
+                .diagnostics
+                .released_grant_bytes
+                .saturating_add(released);
+            local.granted = next;
+            self.granted.store(next, Ordering::Release);
+        }
+        if closed && next == 0 {
+            let _ = pool.remove_entry(self.slot, &self.pool);
         }
         pool.retarget(self.pool.limit);
+        let signal = if released > 0 || (closed && next == 0) {
+            pool.wake_sync_waiters();
+            self.pool.take_selected_async(&pool)
+        } else {
+            None
+        };
         drop(pool);
-        let refund = if next == 0 {
+        let refund = if released == 0 {
+            None
+        } else if next == 0 {
             local.backing.take()
         } else {
             local
@@ -1321,14 +1809,21 @@ impl Query {
                 .as_mut()
                 .map(|backing| backing.split_refund(released))
         };
-        (released, refund)
+        (released, refund, signal)
     }
 
-    fn finish_refund(&self, (released, refund): (u64, Option<RuntimeRetainedMemory>)) -> u64 {
+    fn finish_refund(
+        &self,
+        (released, refund, signal): (
+            u64,
+            Option<RuntimeRetainedMemory>,
+            Option<Arc<RuntimeAdmissionSignal>>,
+        ),
+    ) -> u64 {
         // The selected waiter needs both domain and governor capacity back.
         drop(refund);
-        if released > 0 {
-            self.pool.notify_selected_async();
+        if let Some(signal) = signal {
+            signal.notify();
         }
         released
     }
@@ -1339,6 +1834,7 @@ impl Query {
         }
         let mut local = lock(&self.state);
         local.used -= bytes;
+        self.used.store(local.used, Ordering::Release);
         let refund = self.reclaim(&mut local);
         drop(local);
         self.finish_refund(refund);
@@ -1350,15 +1846,15 @@ impl Drop for ElasticQueryMemory {
         let mut local = lock(&self.inner.state);
         local.closed = true;
         self.inner.closed.store(true, Ordering::Release);
-        {
-            let mut pool = lock(&self.inner.pool.state);
-            if let Ok(entry) = pool.entry_mut(self.inner.slot, self.inner.id) {
-                entry.phase = Phase::Retained;
-                entry.policy.floor = 0;
-            }
-            pool.retarget(self.inner.pool.limit);
-        }
-        let refund = self.inner.reclaim(&mut local);
+        let refund =
+            self.inner
+                .reclaim_to_with(&mut local, 0, |entry, benefit_delta, _used, _closed| {
+                    entry.phase = Phase::Retained;
+                    entry.policy.floor = 0;
+                    if entry.benefit.take().is_some() {
+                        *benefit_delta += 1;
+                    }
+                });
         drop(local);
         self.inner.finish_refund(refund);
     }
@@ -1507,7 +2003,10 @@ impl RuntimeMemoryController for QueryController {
     }
 
     fn pooled_admission(&self) -> Option<u64> {
-        (!self.0.closed.load(Ordering::Acquire)).then_some(0)
+        if self.0.closed.load(Ordering::Acquire) || self.0.pool.paused.load(Ordering::Acquire) {
+            return None;
+        }
+        Some(self.0.pool.pressure_epoch.load(Ordering::Acquire))
     }
 }
 

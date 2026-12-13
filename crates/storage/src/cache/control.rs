@@ -65,10 +65,7 @@ impl SegmentCache {
             {
                 return Ok((None, Vec::new()));
             }
-            self.lock_shards()
-                .iter()
-                .map(|shard| shard.entries.len())
-                .sum::<usize>()
+            admission.entry_count
         };
         let bytes = count
             .checked_mul(std::mem::size_of::<Arc<SegmentPayload>>())

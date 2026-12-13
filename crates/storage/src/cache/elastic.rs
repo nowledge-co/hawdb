@@ -57,8 +57,33 @@ impl SegmentCache {
         match memory.owner.reserve(bytes) {
             Ok(lease) => Ok(Some(lease)),
             Err(_) => {
-                self.reclaim_clean_memory(bytes);
+                self.reclaim_for_self(bytes);
                 memory.owner.reserve(bytes).map(Some)
+            }
+        }
+    }
+
+    pub(super) fn admit_payload_capacity_with_reclaim(
+        &self,
+        capacity: usize,
+        memory: &mut Option<ElasticMemoryLease>,
+    ) -> Result<(), ()> {
+        match super::bytes::admit_payload_capacity(capacity, memory) {
+            Ok(()) => Ok(()),
+            Err(_) => {
+                if let Some(lease) = memory.as_ref() {
+                    let required = capacity
+                        .checked_add(super::bytes::payload_control_bytes())
+                        .and_then(|bytes| u64::try_from(bytes).ok())
+                        .ok_or(())?;
+                    let delta = required.saturating_sub(lease.bytes());
+                    if delta > 0 {
+                        self.reclaim_for_self(delta);
+                        return super::bytes::admit_payload_capacity(capacity, memory)
+                            .map_err(|_| ());
+                    }
+                }
+                Err(())
             }
         }
     }
@@ -152,6 +177,7 @@ impl SegmentCache {
                 std::mem::replace(&mut **shard, SegmentCacheShard::new(self.shard_hasher))
             });
             admission.resident_bytes = 0;
+            admission.entry_count = 0;
             self.elastic
                 .set(memory)
                 .expect("cache admission serializes domain attachment");
@@ -177,12 +203,11 @@ impl SegmentCache {
             .ok_or(())?;
         if memory.reclaimed.load(Ordering::Acquire) {
             let snapshot = memory.owner.snapshot();
+            let hysteresis = memory
+                .batch
+                .min(self.capacity_bytes.saturating_sub(memory.floor));
             if bytes > snapshot.granted_bytes.saturating_sub(snapshot.used_bytes)
-                && memory
-                    .owner
-                    .target_bytes()
-                    .saturating_sub(snapshot.used_bytes)
-                    < memory.batch
+                && memory.owner.attainable_headroom_bytes() < hysteresis
             {
                 return Err(());
             }
@@ -193,78 +218,126 @@ impl SegmentCache {
                 Ok(Some(lease))
             }
             Err(_) => {
-                self.reclaim_clean_memory(bytes);
-                memory.owner.reserve(bytes).map(Some).map_err(|_| ())
+                self.reclaim_for_self(bytes);
+                let lease = memory.owner.reserve(bytes).map_err(|_| ())?;
+                memory.reclaimed.store(false, Ordering::Release);
+                Ok(Some(lease))
             }
         }
     }
 }
 
 impl SegmentCache {
+    /// Evict unpinned clean entries to free capacity for the cache's own
+    /// allocation without surrendering its grant back to the pool.
+    fn reclaim_for_self(&self, requested_bytes: u64) {
+        self.reclaim_clean_memory_inner(requested_bytes, false);
+    }
+
     fn reclaim_clean_memory(&self, requested_bytes: u64) {
+        self.reclaim_clean_memory_inner(requested_bytes, true);
+    }
+
+    fn reclaim_clean_memory_inner(&self, requested_bytes: u64, external_donor: bool) {
         let Some(memory) = self.elastic.get() else {
             return;
         };
-        // Bounded CLOCK work, with a minimum reclaim batch to avoid repeated
-        // one-record eviction/refill cycles. Never cross the cache floor.
-        // Reclamation must not allocate while recovering from memory refusal.
-        // The CLOCK visit cap bounds both retirement arrays.
-        let mut evicted: [Option<Arc<SegmentPayload>>; CACHE_SHARD_COUNT * 64] =
+        // Bounded multi-pass CLOCK across shards so hot entries get a real
+        // second chance before any shard evicts referenced entries, and large
+        // referenced caches still yield clean bytes instead of evicting 0.
+        // Drop evicted payloads in bounded stack batches outside cache locks.
+        let wanted = if external_donor {
+            requested_bytes.max(memory.batch)
+        } else {
+            requested_bytes
+        };
+        let mut reclaimed_elastic = 0u64;
+        let mut any_evicted = false;
+        let mut retired_shards: [Option<SegmentCacheShard>; CACHE_SHARD_COUNT] =
             std::array::from_fn(|_| None);
-        let mut retired: [Option<SegmentCacheShard>; CACHE_SHARD_COUNT] =
-            std::array::from_fn(|_| None);
-        let mut evicted_count = 0;
-        {
-            let mut admission = self.lock_admission();
-            let wanted = requested_bytes.max(memory.batch);
-            let before = admission.resident_bytes;
-            let start = admission.eviction_cursor;
-            for (offset, retired_shard) in retired.iter_mut().enumerate() {
-                if before - admission.resident_bytes >= wanted {
+        let mut retired_shard_count = 0usize;
+        // Pass 0: evict unreferenced entries and clear `referenced` across all
+        // shards. Pass 1: evict entries that became unreferenced in pass 0.
+        for pass in 0..2 {
+            if reclaimed_elastic >= wanted {
+                break;
+            }
+            let start = {
+                let admission = self.lock_admission();
+                admission.eviction_cursor
+            };
+            for offset in 0..CACHE_SHARD_COUNT {
+                if reclaimed_elastic >= wanted {
                     break;
                 }
                 let index = (start + offset) % CACHE_SHARD_COUNT;
-                let mut shard = write_unpoisoned(&self.shards[index].inner);
-                for _ in 0..shard.clock.len().saturating_mul(2).min(64) {
-                    if before - admission.resident_bytes >= wanted {
-                        break;
+                let mut evicted: [Option<Arc<SegmentPayload>>; 64] = std::array::from_fn(|_| None);
+                let mut evicted_count = 0usize;
+                let mut retired_shard = None;
+                {
+                    let mut admission = self.lock_admission();
+                    let mut shard = write_unpoisoned(&self.shards[index].inner);
+                    let limit = shard.clock.len().min(64);
+                    for _ in 0..limit {
+                        if reclaimed_elastic >= wanted || evicted_count == evicted.len() {
+                            break;
+                        }
+                        let Some(key) = shard.clock.pop_front() else {
+                            break;
+                        };
+                        let Some(entry) = shard.entries.get(&key) else {
+                            continue;
+                        };
+                        let resident = entry.payload.data().len() as u64;
+                        let floor_blocks = external_donor
+                            && resident > admission.resident_bytes.saturating_sub(memory.floor);
+                        if entry.payload.is_pinned()
+                            || floor_blocks
+                            || (pass == 0 && entry.referenced.swap(false, Ordering::Relaxed))
+                            || (pass == 1 && entry.referenced.load(Ordering::Relaxed))
+                        {
+                            shard.clock.push_back(key);
+                            continue;
+                        }
+                        let entry = shard.entries.remove(&key).unwrap();
+                        let elastic_bytes = entry.payload.elastic_bytes();
+                        admission.resident_bytes -= resident;
+                        admission.entry_count = admission.entry_count.saturating_sub(1);
+                        admission.eviction_count = admission.eviction_count.saturating_add(1);
+                        reclaimed_elastic = reclaimed_elastic.saturating_add(elastic_bytes);
+                        evicted[evicted_count] = Some(entry.payload);
+                        evicted_count += 1;
                     }
-                    let Some(key) = shard.clock.pop_front() else {
-                        break;
-                    };
-                    let Some(entry) = shard.entries.get(&key) else {
-                        continue;
-                    };
-                    let bytes = entry.payload.data().len() as u64;
-                    if entry.payload.is_pinned()
-                        || bytes > admission.resident_bytes.saturating_sub(memory.floor)
-                        || entry.referenced.swap(false, Ordering::Relaxed)
-                    {
-                        shard.clock.push_back(key);
-                        continue;
+                    if shard.entries.is_empty() && shard.control.is_some() {
+                        retired_shard = Some(std::mem::replace(
+                            &mut *shard,
+                            SegmentCacheShard::new(self.shard_hasher),
+                        ));
                     }
-                    let entry = shard.entries.remove(&key).unwrap();
-                    admission.resident_bytes -= bytes;
-                    admission.eviction_count = admission.eviction_count.saturating_add(1);
-                    evicted[evicted_count] = Some(entry.payload);
-                    evicted_count += 1;
+                    admission.eviction_cursor = (index + 1) % CACHE_SHARD_COUNT;
                 }
-                if shard.entries.is_empty() && shard.control.is_some() {
-                    *retired_shard = Some(std::mem::replace(
-                        &mut *shard,
-                        SegmentCacheShard::new(self.shard_hasher),
-                    ));
+                if evicted_count != 0 {
+                    any_evicted = true;
                 }
-                admission.eviction_cursor = (index + 1) % CACHE_SHARD_COUNT;
+                drop(evicted);
+                if let Some(shard) = retired_shard {
+                    if retired_shard_count < retired_shards.len() {
+                        retired_shards[retired_shard_count] = Some(shard);
+                        retired_shard_count += 1;
+                    } else {
+                        drop(shard);
+                    }
+                }
             }
         }
         // Actual payload destruction precedes returning unused domain credit.
-        if evicted_count != 0 {
-            memory.reclaimed.store(true, Ordering::Release);
+        drop(retired_shards);
+        if external_donor {
+            if any_evicted {
+                memory.reclaimed.store(true, Ordering::Release);
+            }
+            memory.owner.reclaim_to_floor();
         }
-        drop(evicted);
-        drop(retired);
-        memory.owner.reclaim_to_floor();
     }
 }
 
@@ -702,6 +775,41 @@ mod tests {
         );
         drop(pin);
         assert_eq!(governor.snapshot().admitted_memory_bytes, 0);
+        assert_eq!(pool.snapshot().granted_bytes, 0);
+    }
+
+    #[test]
+    fn cache_insert_recovers_after_external_reclaim_when_pool_capacity_returns() {
+        let pool = pool();
+        let cache = SegmentCache::new_elastic(&pool, n(16), n(4096), n(256)).unwrap();
+        for id in 0..16 {
+            drop(cache.insert(key(id), vec![id as u8; 32]).unwrap());
+        }
+        // Simulate external donor reclaim (which calls reclaim_to_floor and sets reclaimed=true).
+        cache.reclaim_clean_memory(256);
+        assert!(cache.snapshot().eviction_count > 0);
+        // With the pool free, subsequent inserts must NOT stay permanently wedged.
+        let pin = cache.insert(key(99), vec![99u8; 32]).unwrap();
+        assert_eq!(&*pin, &[99u8; 32]);
+        drop((pin, cache));
+        assert_eq!(pool.snapshot().granted_bytes, 0);
+    }
+
+    #[test]
+    fn reclaim_clean_memory_evicts_referenced_entries_above_64_per_shard() {
+        let pool = ElasticMemoryPool::new(n(4 << 20), n(1), NonZeroUsize::new(8).unwrap()).unwrap();
+        let cache = SegmentCache::new_elastic(&pool, n(16), n(2 << 20), n(64)).unwrap();
+        // Insert enough entries that shards have >64 referenced entries each.
+        for id in 0..1600 {
+            drop(cache.insert(key(id), vec![(id & 0xff) as u8; 32]).unwrap());
+        }
+        let before = cache.snapshot().eviction_count;
+        cache.reclaim_clean_memory(512);
+        assert!(
+            cache.snapshot().eviction_count > before,
+            "multi-pass reclaim must evict clean entries even when >64 entries/shard are referenced"
+        );
+        drop(cache);
         assert_eq!(pool.snapshot().granted_bytes, 0);
     }
 }

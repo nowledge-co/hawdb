@@ -36,7 +36,7 @@ use tokio::task::{JoinError, JoinHandle};
 mod elastic_memory;
 mod segment_read;
 
-pub use elastic_memory::{admit_elastic_memory, ElasticPlanningGate};
+pub use elastic_memory::{admit_elastic_memory, ElasticPlanningGate, ElasticPlanningPermit};
 
 pub use segment_read::{TokioSegmentReadExecutionError, TokioSegmentReadExecutor};
 
@@ -697,6 +697,37 @@ impl TokioRuntimeAdapter {
     pub async fn execute_scheduled_with_context_binding_and_observer<T, E, S, F, R, B, C>(
         &self,
         state: S,
+        request_for_snapshot: R,
+        context: RuntimeTaskContext,
+        scheduling: (TaskKey, SchedulingPriority),
+        binding: (impl Fn(String) -> E + Clone + Send + Sync + 'static, B, C),
+        operation: F,
+    ) -> Result<T, TokioTaskError<E>>
+    where
+        T: Send + 'static,
+        E: Send + 'static,
+        S: Send + 'static,
+        F: FnOnce(Option<S>, &RuntimeTaskContext) -> Result<T, E> + Send + 'static,
+        R: FnMut(RuntimeGovernorSnapshot, Option<&S>) -> RuntimeWorkRequest + Send,
+        B: FnOnce(&hawdb_qos::RuntimePermit, RuntimeTaskContext) -> Result<RuntimeTaskContext, E>
+            + Send,
+        C: FnOnce(&Result<T, TokioTaskError<E>>) + Send + 'static,
+    {
+        self.execute_scheduled_with_optional_state_and_observer(
+            Some(state),
+            request_for_snapshot,
+            context,
+            scheduling,
+            binding,
+            operation,
+        )
+        .await
+    }
+
+    #[doc(hidden)]
+    pub async fn execute_scheduled_with_optional_state_and_observer<T, E, S, F, R, B, C>(
+        &self,
+        mut state: Option<S>,
         mut request_for_snapshot: R,
         context: RuntimeTaskContext,
         scheduling: (TaskKey, SchedulingPriority),
@@ -721,7 +752,6 @@ impl TokioRuntimeAdapter {
         // Admission reads feedback while holding the governor lock. Scheduler
         // workers release their queue lock before completion drops the permit.
         let feedback_source = (scheduler, key, priority);
-        let mut state = Some(state);
         let permit = self
             .acquire_with_state_priority(
                 &mut state,

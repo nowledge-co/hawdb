@@ -133,6 +133,7 @@ impl DatabaseReadSnapshot {
         };
         let mut options = query_runtime::QueryExecutionOptions::for_request(request, None);
         options.capture_trace = capture_trace;
+        options.capture_process_memory = capture_trace;
         let (cypher, prepared) = prepared.into_execution(&source.catalog, &source.store);
         let empty_parameters = BTreeMap::new();
         let parameters = request.parameters.unwrap_or(&empty_parameters);

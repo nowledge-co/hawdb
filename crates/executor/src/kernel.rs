@@ -191,6 +191,11 @@ impl OperatorMemoryTracker {
         Ok(())
     }
 
+    #[inline]
+    pub(crate) fn cached_checks_remaining(&self) -> usize {
+        usize::from(self.target_checks_remaining)
+    }
+
     /// Only combine rows inside a sampled pressure window. A miss leaves
     /// both the sampling cadence and the ordinary per-row spill path intact.
     pub(crate) fn try_charge_cached_rows(&mut self, rows: usize, bytes: usize) -> bool {

@@ -113,7 +113,8 @@ pub(crate) fn compact_runs_with_memory(
                         wave.push((index, blocking, spill));
                         descriptors.push(guard);
                     }
-                    Err(_) => break, // Release this wave before retrying admission.
+                    Err(error) if super::workspace::is_capacity_error(&error) => break, // Release this wave before retrying admission.
+                    Err(error) => return Err(error),
                 }
             }
             if wave.is_empty() {

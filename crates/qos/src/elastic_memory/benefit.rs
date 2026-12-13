@@ -64,6 +64,7 @@ impl ElasticMemoryPool {
             for entry in state.entries.iter_mut().flatten() {
                 entry.benefit = None;
             }
+            state.active_benefit_count = 0;
         }
         self.inner
             .benefits_enabled
@@ -120,6 +121,7 @@ pub(super) fn observe(
         .checked_add(1)
         .ok_or(ElasticMemoryError::IdentityExhausted)?;
     entry.benefit_epoch = epoch;
+    let had_benefit = entry.benefit.is_some();
     entry.benefit = Some(Observation {
         value,
         observed_at: Instant::now(),
@@ -128,6 +130,9 @@ pub(super) fn observe(
             .saturating_add(value.additional_bytes())
             .min(entry.policy.hard),
     });
+    if !had_benefit {
+        pool.active_benefit_count += 1;
+    }
     let before = query.target.load(Ordering::Relaxed);
     pool.retarget(query.pool.limit);
     let increased = query.target.load(Ordering::Relaxed) > before;
@@ -148,8 +153,9 @@ impl Drop for ElasticMemoryBenefit {
         let mut pool = lock(&self.query.pool.state);
         if let Ok(entry) = pool.entry_mut(self.query.slot, self.query.id)
             && entry.benefit_epoch == self.epoch
+            && entry.benefit.take().is_some()
         {
-            entry.benefit = None;
+            pool.active_benefit_count = pool.active_benefit_count.saturating_sub(1);
             pool.retarget(self.query.pool.limit);
         }
     }
@@ -160,6 +166,9 @@ impl Entry {
     // Real growth can occur while the observation is live, so restoring a
     // saved demand on guard drop would also lose legitimate requests.
     pub(super) fn effective_demand(&self, active: Option<(ElasticBenefitPolicy, Instant)>) -> u64 {
+        if self.reclaimer.is_some() {
+            return self.demand;
+        }
         match (active, self.benefit) {
             (Some((policy, now)), Some(sample)) if sample.useful(policy, now) => {
                 self.demand.max(sample.requested)
@@ -184,6 +193,9 @@ impl Observation {
 }
 
 pub(super) fn active_policy(pool: &PoolState) -> Option<(ElasticBenefitPolicy, Instant)> {
+    if pool.active_benefit_count == 0 {
+        return None;
+    }
     let policy = pool.benefit_policy?;
     let now = Instant::now();
     pool.entries

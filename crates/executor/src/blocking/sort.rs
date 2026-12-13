@@ -54,7 +54,13 @@ impl InputHeadroom {
                     && projected < task.working_memory_target(budget as u64)
                 {
                     let used = budget.saturating_sub(account.query_available_bytes());
-                    (projected as usize).saturating_sub(used.saturating_sub(resident))
+                    // Protect a minimum resident floor so transient short-query
+                    // waves cannot collapse a sort into tiny per-batch runs.
+                    let min_resident =
+                        (crate::spill::SPILL_IO_BUFFER_BYTES * 2).min(account.budget_bytes().get());
+                    (projected as usize)
+                        .saturating_sub(used.saturating_sub(resident))
+                        .max(min_resident)
                 } else {
                     usize::MAX
                 };
@@ -783,10 +789,10 @@ fn reserve_resident_slots(
         }
     };
     let actual = actual_capacity.saturating_mul(slot_bytes);
+    tracker.release(old_bytes.saturating_add(requested.saturating_sub(actual)));
     if actual > requested {
         tracker.try_charge(actual - requested)?;
     }
-    tracker.release(old_bytes.saturating_add(requested.saturating_sub(actual)));
     Ok(())
 }
 

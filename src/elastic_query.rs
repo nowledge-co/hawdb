@@ -202,7 +202,7 @@ fn query_elastic_inner(
                 work.with_retained_memory_bytes(
                     prepared
                         .planning_memory_bytes()
-                        .saturating_add(owner.snapshot().granted_bytes),
+                        .saturating_add(owner.granted_bytes()),
                 ),
                 &context,
                 Some(deadline),
@@ -217,9 +217,23 @@ fn query_elastic_inner(
         ),
     }
     .map_err(ElasticQueryError::Memory)?;
+    let request = if let Some(governor) = pool.governor() {
+        let max_payload_bytes = crate::api::runtime_result_memory_budget(
+            database.config(),
+            governor.result_budget_bytes(),
+        );
+        request
+            .with_task_context(&task)
+            .with_restrictive_output_limits(crate::QueryStreamOptions {
+                max_rows: database.config().read_result_row_limit(),
+                max_payload_bytes: Some(usize::try_from(max_payload_bytes).unwrap_or(usize::MAX)),
+            })
+    } else {
+        request.with_task_context(&task)
+    };
     observation.phase(ElasticQueryPhase::Running);
     let (output, trace) = database
-        .query_prepared_request_profile(prepared, request.with_task_context(&task))
+        .query_prepared_request_profile(prepared, request)
         .map_err(ElasticQueryError::Query)?;
     if let Some(profile) = trace.execution_profile {
         observation.execution(profile);

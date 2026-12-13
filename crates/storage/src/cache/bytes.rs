@@ -96,6 +96,12 @@ impl SegmentPayload {
         &self.bytes
     }
 
+    pub(super) fn elastic_bytes(&self) -> u64 {
+        self._memory
+            .as_ref()
+            .map_or(self.bytes.len() as u64, |lease| lease.bytes())
+    }
+
     /// Called under the owning shard read or write lock. Updates
     /// `shard_pinned_bytes` on the `0 -> 1` external-handle transition without
     /// requiring `SegmentBytes::drop` to acquire any shard lock, and serializes

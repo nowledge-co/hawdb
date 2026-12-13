@@ -188,10 +188,17 @@ impl Query {
     }
 
     pub(super) fn reclaim_donors(&self, bytes: u64) -> bool {
+        if self.pool.reclaimer_count.load(Ordering::Acquire) == 0 {
+            let mut state = lock(&self.state);
+            let events = &mut state.events;
+            events.reclaim_attempts = events.reclaim_attempts.saturating_add(1);
+            events.reclaim_requested_bytes = events.reclaim_requested_bytes.saturating_add(bytes);
+            return false;
+        }
         let started = Instant::now();
         // Callbacks can release this or another owner's allocations. Hold no
         // query-state lock until the entire callback pass has returned.
-        let donation = self.pool.reclaim(self.slot, bytes);
+        let donation = self.pool.reclaim(self.slot, self.id, bytes);
         let elapsed = started.elapsed();
         let mut state = lock(&self.state);
         let events = &mut state.events;

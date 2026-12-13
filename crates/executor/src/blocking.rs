@@ -282,7 +282,23 @@ impl CartesianOutput {
         }
         net_reserved =
             crate::pipeline::net_binding_row_bytes(reserved_bytes, self.spare_slot_bytes);
-        self.tracker.try_charge(net_reserved)?;
+        if let Err(error) = self.tracker.try_charge(net_reserved) {
+            if matches!(
+                error,
+                HawDBError::ResourceBudgetExceeded(ref cause)
+                    if cause.resource == hawdb_core::ResourceBudgetKind::MemoryBytes
+            ) && !self.batch.is_empty()
+            {
+                if self.emit(emit)? == BatchControl::Stop {
+                    return Ok(BatchControl::Stop);
+                }
+                net_reserved =
+                    crate::pipeline::net_binding_row_bytes(reserved_bytes, self.spare_slot_bytes);
+                self.tracker.try_charge(net_reserved)?;
+            } else {
+                return Err(error);
+            }
+        }
         let binding = merge_cartesian_bindings(left, right);
         let actual_bytes = binding_memory_bytes(&binding);
         self.tracker

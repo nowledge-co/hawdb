@@ -15,6 +15,10 @@ pub struct ElasticMemoryPhase {
 impl hawdb_core::RuntimeMemoryPhase for ElasticMemoryPhase {}
 
 impl ElasticMemoryPhase {
+    pub(super) fn from_existing(query: Arc<Query>, bytes: u64) -> Self {
+        Self { query, bytes }
+    }
+
     pub(super) fn enter(query: Arc<Query>, bytes: u64) -> Result<Self, ElasticMemoryError> {
         let result = Self::enter_once(query.clone(), bytes).inspect_err(|error| {
             query.record_refusal(*error, true);
@@ -64,15 +68,24 @@ impl ElasticMemoryPhase {
         if grant > local.granted
             && let Err(error) = query.back_exact_grant(&mut local, grant)
         {
-            let mut pool = lock(&query.pool.state);
-            let entry = pool.entry_mut(query.slot, query.id)?;
-            entry.policy.floor = previous_floor;
-            entry.demand = previous_demand;
-            pool.change_grant(query.slot, query.id, local.granted)?;
-            pool.retarget(query.pool.limit);
+            let signal = {
+                let mut pool = lock(&query.pool.state);
+                let entry = pool.entry_mut(query.slot, query.id)?;
+                entry.policy.floor = previous_floor;
+                entry.demand = previous_demand;
+                pool.change_grant(query.slot, query.id, local.granted)?;
+                pool.retarget(query.pool.limit);
+                pool.wake_sync_waiters();
+                query.pool.take_selected_async(&pool)
+            };
+            drop(local);
+            if let Some(signal) = signal {
+                signal.notify();
+            }
             return Err(error);
         }
         local.granted = grant;
+        query.granted.store(grant, Ordering::Release);
         let protected_bytes = next_floor - previous_floor;
         local.phase_floor_bytes += protected_bytes;
         local.diagnostics.peak_grant_bytes = local.diagnostics.peak_grant_bytes.max(grant);
@@ -94,19 +107,17 @@ impl Drop for ElasticMemoryPhase {
             return;
         }
         let floor = self.query.policy.floor + local.phase_floor_bytes;
-        {
-            let mut pool = lock(&self.query.pool.state);
-            let entry = pool
-                .entry_mut(self.query.slot, self.query.id)
-                .expect("active phase retains its query entry");
-            entry.policy.floor = floor;
-            // Live leases still protect their grants. Do not turn allocations
-            // awaiting destruction into fresh demand after their phase ends:
-            // their later release must be able to return to the remaining floor.
-            entry.reset_demand(floor);
-            pool.retarget(self.query.pool.limit);
-        }
-        let refund = self.query.reclaim_to(&mut local, floor);
+        let refund = self.query.reclaim_to_with(
+            &mut local,
+            floor,
+            |entry, _benefit_delta, _used, _closed| {
+                entry.policy.floor = floor;
+                // Live leases still protect their grants. Do not turn allocations
+                // awaiting destruction into fresh demand after their phase ends:
+                // their later release must be able to return to the remaining floor.
+                entry.reset_demand(floor);
+            },
+        );
         drop(local);
         // Process/governor callbacks must run outside query and pool locks.
         self.query.finish_refund(refund);

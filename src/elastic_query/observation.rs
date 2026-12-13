@@ -190,6 +190,10 @@ impl ObservationGuard {
         })
     }
 
+    pub(crate) fn is_active(&self) -> bool {
+        self.observation.is_some()
+    }
+
     pub(crate) fn phase(&self, phase: ElasticQueryPhase) {
         if let Some(observation) = &self.observation {
             lock(&observation.state).phase = phase;
@@ -309,12 +313,16 @@ impl Drop for ExecutionObservation {
         if !self.finished
             && let Some(observation) = &self.observation
         {
-            let outcome = self
+            let stopped = self
                 .context
                 .as_ref()
-                .and_then(|context| context.checkpoint().err())
-                .map_or(ElasticQueryOutcome::Abandoned, ElasticQueryOutcome::Stopped);
-            finish(observation, outcome);
+                .and_then(|context| context.checkpoint().err());
+            let caller_abandoned = lock(&observation.state).caller_abandoned;
+            if let Some(reason) = stopped {
+                finish(observation, ElasticQueryOutcome::Stopped(reason));
+            } else if caller_abandoned {
+                finish(observation, ElasticQueryOutcome::Abandoned);
+            }
         }
     }
 }

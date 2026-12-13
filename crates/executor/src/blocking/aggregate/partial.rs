@@ -230,7 +230,18 @@ pub(super) fn stream_partial_aggregate_batches(
                             .saturating_sub(partial_group_base_memory_bytes(&key.key))
                             .saturating_add(partial_key_payload_bytes(&key.key)),
                     );
-                    if tracker.would_exceed(delta.added_bytes) {
+                    let needs_spill = tracker.should_spill(delta.added_bytes, context.task_context)
+                        || (delta.added_bytes > 0
+                            && match tracker.try_charge(delta.added_bytes) {
+                                Ok(()) => false,
+                                Err(HawDBError::ResourceBudgetExceeded(_))
+                                    if !groups.is_empty() && blocking_account.is_elastic() =>
+                                {
+                                    true
+                                }
+                                Err(error) => return Err(error),
+                            });
+                    if needs_spill {
                         runs.push(spill_partial_group_run(
                             &mut groups,
                             &mut spill_budget,
@@ -250,7 +261,6 @@ pub(super) fn stream_partial_aggregate_batches(
                     } else {
                         // Reserve growth before replacing retained Min/Max values;
                         // release shrinkage only after the in-place merge.
-                        tracker.try_charge(delta.added_bytes)?;
                         merge_partial_states_drain(
                             &mut groups.value_mut(group_index).states,
                             scratch_states.drain(..),
@@ -273,10 +283,9 @@ pub(super) fn stream_partial_aggregate_batches(
                         partial_item_limit,
                     ));
                 }
-                if tracker.would_exceed(
-                    groups.insertion_bytes(partial_group_payload_bytes(&key.key, &incoming)),
-                ) && !groups.is_empty()
-                {
+                let payload_bytes = partial_group_payload_bytes(&key.key, &incoming);
+                let insert_bytes = groups.insertion_bytes(payload_bytes);
+                if tracker.should_spill(insert_bytes, context.task_context) && !groups.is_empty() {
                     runs.push(spill_partial_group_run(
                         &mut groups,
                         &mut spill_budget,
@@ -284,15 +293,39 @@ pub(super) fn stream_partial_aggregate_batches(
                     )?);
                     tracker.reset();
                 }
-                insert_partial_group(
-                    &mut groups,
+                if let Err((error, key, partial)) = groups.try_insert_prepared(
                     key,
-                    ordinal,
-                    incoming,
+                    PartialGroup {
+                        ordinal,
+                        states: incoming,
+                    },
+                    payload_bytes,
                     &mut tracker,
-                    &mut allocation,
-                    partial_item_limit,
-                )?;
+                    Some(&mut allocation),
+                ) {
+                    if blocking_account.is_elastic()
+                        && !groups.is_empty()
+                        && matches!(error, HawDBError::ResourceBudgetExceeded(_))
+                    {
+                        runs.push(spill_partial_group_run(
+                            &mut groups,
+                            &mut spill_budget,
+                            context.task_context,
+                        )?);
+                        tracker.reset();
+                        insert_partial_group(
+                            &mut groups,
+                            key,
+                            partial.ordinal,
+                            partial.states,
+                            &mut tracker,
+                            &mut allocation,
+                            partial_item_limit,
+                        )?;
+                    } else {
+                        return Err(error);
+                    }
+                }
             }
             ordinal = ordinal.saturating_add(1);
         }

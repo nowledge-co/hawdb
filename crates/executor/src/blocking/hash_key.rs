@@ -171,6 +171,63 @@ impl<K: Eq, V> HashGroups<K, V> {
         }
     }
 
+    pub(super) fn try_insert(
+        &mut self,
+        key: HashedKey<K>,
+        value: V,
+        payload_bytes: usize,
+        tracker: &mut OperatorMemoryTracker,
+    ) -> std::result::Result<(), (hawdb_core::HawDBError, V)> {
+        self.try_insert_prepared(key, value, payload_bytes, tracker, None)
+            .map_err(|(error, _, value)| (error, value))
+    }
+
+    pub(super) fn try_insert_prepared(
+        &mut self,
+        key: HashedKey<K>,
+        value: V,
+        payload_bytes: usize,
+        tracker: &mut OperatorMemoryTracker,
+        key_allocation: Option<&mut crate::QueryMemoryLease>,
+    ) -> std::result::Result<(), (hawdb_core::HawDBError, HashedKey<K>, V)> {
+        debug_assert!(self.find(&key).is_none());
+        let bytes = self.insertion_bytes(payload_bytes);
+        let charged = if let Some(allocation) = key_allocation {
+            tracker.try_charge_from(allocation, bytes)
+        } else {
+            tracker.try_charge(bytes)
+        };
+        if let Err(error) = charged {
+            return Err((error, key, value));
+        }
+        if self.entries.len() == self.buckets.len() {
+            let capacity = self.next_capacity();
+            let old_bytes = Self::array_bytes(self.buckets.len());
+            let mut entries = Vec::with_capacity(capacity);
+            let mut buckets = vec![None; capacity];
+            let mut bucket_tails: Vec<Option<NonZeroUsize>> = vec![None; capacity];
+            entries.append(&mut self.entries);
+            for index in 0..entries.len() {
+                entries[index].next = None;
+                let bucket = entries[index].key.hash as usize & (capacity - 1);
+                let next = NonZeroUsize::new(index + 1);
+                if let Some(tail) = bucket_tails[bucket] {
+                    entries[tail.get() - 1].next = next;
+                } else {
+                    buckets[bucket] = next;
+                }
+                bucket_tails[bucket] = next;
+            }
+            self.entries = entries;
+            self.buckets = buckets;
+            self.bucket_tails = bucket_tails;
+            tracker.release(old_bytes);
+        }
+        self.insert_charged(key, value);
+        Ok(())
+    }
+
+    #[cfg(test)]
     pub(super) fn insert(
         &mut self,
         key: HashedKey<K>,

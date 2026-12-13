@@ -161,27 +161,45 @@ impl<T: Record> External<T> {
             .map_or(self.tail_start, |chunk| chunk.start);
         let mut next = start;
         let (run, mut writer) = self.spill.create_run("graph-state")?;
-        let mut bytes = [0u8; 32];
-        let record = &mut bytes[..T::WIDTH];
+        const CHUNK_BYTES: usize = 4096;
+        let records_per_chunk = (CHUNK_BYTES / T::WIDTH).max(1);
+        let mut buf = [0u8; CHUNK_BYTES];
         for chunk in inputs.iter().rev().flatten() {
             if chunk.start != next {
                 return Err(invalid_index());
             }
             let mut reader = chunk.run.random_reader()?;
-            for _ in 0..chunk.len {
-                checkpoint()?;
-                reader.read_exact(record)?;
-                writer.write_fixed(record, &self.spill)?;
+            let mut remaining = chunk.len;
+            while remaining > 0 {
+                let take = remaining.min(records_per_chunk);
+                for _ in 0..take {
+                    checkpoint()?;
+                }
+                let byte_len = take * T::WIDTH;
+                reader.read_exact(&mut buf[..byte_len])?;
+                writer.write_fixed(&buf[..byte_len], &self.spill)?;
+                remaining -= take;
             }
             next += chunk.len;
         }
         if next != self.tail_start {
             return Err(invalid_index());
         }
-        for value in &self.tail {
-            checkpoint()?;
-            value.encode(record);
-            writer.write_fixed(record, &self.spill)?;
+        let mut tail_iter = self.tail.iter();
+        loop {
+            let mut written = 0usize;
+            while written < records_per_chunk {
+                let Some(value) = tail_iter.next() else {
+                    break;
+                };
+                checkpoint()?;
+                value.encode(&mut buf[written * T::WIDTH..(written + 1) * T::WIDTH]);
+                written += 1;
+            }
+            if written == 0 {
+                break;
+            }
+            writer.write_fixed(&buf[..written * T::WIDTH], &self.spill)?;
         }
         writer.finish()?;
         checkpoint()?;

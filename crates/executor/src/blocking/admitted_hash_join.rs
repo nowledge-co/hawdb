@@ -281,7 +281,12 @@ impl<'a> AdmittedHashJoin<'a> {
         let mut rows = batch.into_iter();
         let mut grouped = 0;
         while !rows.as_slice().is_empty() {
-            let count = rows.len().min(self.table.spare_slots()).min(WIDTH);
+            let remaining_checks = self.tracker.cached_checks_remaining();
+            let count = rows
+                .len()
+                .min(self.table.spare_slots())
+                .min(remaining_checks)
+                .min(WIDTH);
             if self.build_writer.is_none() && count >= 2 {
                 let mut hashes = [0; WIDTH];
                 let mut bytes = 0usize;
@@ -325,7 +330,8 @@ impl<'a> AdmittedHashJoin<'a> {
         }
         runtime_checkpoint(self.task_context)?;
         self.work.input_rows = self.work.input_rows.saturating_add(1);
-        if self.build_writer.is_none() && !self.can_insert(&record.binding) {
+        let row_bytes = binding_memory_bytes(&record.binding);
+        if self.build_writer.is_none() && !self.can_insert_sized(row_bytes) {
             let mut writer = self.writer(AdmittedHashJoinSide::Build)?;
             self.spill_table(&mut writer)?;
             self.build_writer = Some(writer);
@@ -335,7 +341,21 @@ impl<'a> AdmittedHashJoin<'a> {
             self.build_writer = Some(writer);
             result?;
         } else {
-            self.insert(record.hash, record.binding)?;
+            let AdmittedHashJoinRecord { hash, binding } = record;
+            if let Err((error, binding)) = self.try_insert_sized(hash, binding, row_bytes) {
+                if self.account.is_elastic()
+                    && !self.table.is_empty()
+                    && matches!(error, HawDBError::ResourceBudgetExceeded(_))
+                {
+                    let mut writer = self.writer(AdmittedHashJoinSide::Build)?;
+                    self.spill_table(&mut writer)?;
+                    let write_res = writer.write(hash, &binding, self);
+                    self.build_writer = Some(writer);
+                    write_res?;
+                } else {
+                    return Err(error);
+                }
+            }
         }
         Ok(())
     }
@@ -557,7 +577,11 @@ impl<'a> AdmittedHashJoin<'a> {
     }
 
     fn can_insert(&mut self, binding: &Binding) -> bool {
-        let insertion_bytes = self.table.insertion_bytes(binding_memory_bytes(binding));
+        self.can_insert_sized(binding_memory_bytes(binding))
+    }
+
+    fn can_insert_sized(&mut self, row_bytes: usize) -> bool {
+        let insertion_bytes = self.table.insertion_bytes(row_bytes);
         !self
             .tracker
             .should_spill(insertion_bytes, self.task_context)
@@ -566,27 +590,39 @@ impl<'a> AdmittedHashJoin<'a> {
 
     fn insert(&mut self, hash: u64, binding: Binding) -> Result<()> {
         let bytes = binding_memory_bytes(&binding);
+        self.try_insert_sized(hash, binding, bytes)
+            .map_err(|(error, _)| error)
+    }
+
+    fn try_insert_sized(
+        &mut self,
+        hash: u64,
+        binding: Binding,
+        bytes: usize,
+    ) -> std::result::Result<(), (HawDBError, Binding)> {
         self.table
-            .insert(
+            .try_insert(
                 HashedKey::with_hash(self.table.len(), hash),
                 binding,
                 bytes,
                 &mut self.tracker,
             )
-            .map_err(|error| {
+            .map_err(|(error, binding)| {
                 // Capacity can change after can_insert. Preserve the elastic
                 // refusal so callers can distinguish contention from a hard cap.
-                if self.account.is_elastic()
+                let error = if self.account.is_elastic()
                     && matches!(error, HawDBError::ResourceBudgetExceeded(_))
                 {
-                    return error;
-                }
-                HawDBError::or_stop(&error, || {
-                    HawDBError::Execution(format!(
-                        "{} cannot admit a hash table entry: {error}",
-                        self.operator,
-                    ))
-                })
+                    error
+                } else {
+                    HawDBError::or_stop(&error, || {
+                        HawDBError::Execution(format!(
+                            "{} cannot admit a hash table entry: {error}",
+                            self.operator,
+                        ))
+                    })
+                };
+                (error, binding)
             })
     }
 

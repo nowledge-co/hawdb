@@ -103,6 +103,7 @@ impl RuntimeRetainedMemory {
         }
         self.bytes = bytes;
         incoming.bytes = 0;
+        incoming.process_memory = None;
         true
     }
 

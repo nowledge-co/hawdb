@@ -79,8 +79,13 @@ pub(crate) type PathVisitor<'a> = dyn FnMut(&[NodeId], &[RelId]) -> Result<ScanC
 
 /// Receives one parent chain: entries from its start to the side's root, and
 /// the relationships between them.
-type ChainVisitor<'a> =
-    dyn FnMut(&[u32], &[RelId], &mut OperatorMemoryTracker) -> Result<ScanControl> + 'a;
+type ChainVisitor<'a> = dyn FnMut(
+        &[u32],
+        &[RelId],
+        &mut OperatorMemoryTracker,
+        &mut dyn FnMut() -> Result<()>,
+    ) -> Result<ScanControl>
+    + 'a;
 
 #[derive(Clone, Copy)]
 struct Entry {
@@ -259,7 +264,7 @@ impl Side {
                 entries.push(link.parent);
                 continue;
             }
-            if visit(&entries, &relationships, tracker)? == ScanControl::Stop {
+            if visit(&entries, &relationships, tracker, checkpoint)? == ScanControl::Stop {
                 break ScanControl::Stop;
             }
             // Advance the deepest link that has a sibling.
@@ -433,12 +438,12 @@ impl ShortestPathBfs {
                 forward,
                 tracker,
                 checkpoint,
-                &mut |prefix, prefix_relationships, tracker| {
+                &mut |prefix, prefix_relationships, tracker, checkpoint| {
                     self.backward.visit_chains(
                         backward,
                         tracker,
-                        &mut || Ok(()),
-                        &mut |suffix, suffix_relationships, _| {
+                        checkpoint,
+                        &mut |suffix, suffix_relationships, _, _| {
                             nodes.clear();
                             relationships.clear();
                             for &entry in prefix.iter().rev() {
@@ -527,10 +532,11 @@ impl ShortestPathBfs {
                         return Ok(ScanControl::Continue);
                     }
                     match side.lookup(neighbor, *checkpoint)? {
-                        Some(entry) if side.entries.get(entry as usize)?.depth == next_depth => {
-                            if spec.all {
-                                side.link(entry, current, relationship, tracker, *checkpoint)?;
-                            }
+                        Some(entry)
+                            if spec.all
+                                && side.entries.get(entry as usize)?.depth == next_depth =>
+                        {
+                            side.link(entry, current, relationship, tracker, *checkpoint)?;
                             Ok(ScanControl::Continue)
                         }
                         Some(_) => Ok(ScanControl::Continue),

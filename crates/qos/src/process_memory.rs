@@ -401,6 +401,14 @@ impl ProcessMemoryReservation {
             }
             _ => 0,
         };
+        if moved == 0 {
+            drop(state);
+            return Self {
+                policy: self.policy.clone(),
+                id: 0,
+                released: true,
+            };
+        }
         let previous = state.unobserved_reservations.insert(id, moved);
         debug_assert!(previous.is_none(), "reservation ids do not collide");
         drop(state);

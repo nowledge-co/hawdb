@@ -366,6 +366,11 @@ impl TransformBatchBuilder {
     }
 
     fn reserve_before_allocation_with_hint(&mut self, next_row_bytes: Option<usize>) -> Result<()> {
+        if self.elastic_quantum != 0
+            && let Some(bytes) = next_row_bytes
+        {
+            return self.reserve_elastic_row(bytes);
+        }
         if self
             .elastic_closed
             .as_ref()
@@ -374,11 +379,6 @@ impl TransformBatchBuilder {
             return Err(HawDBError::Execution(
                 "elastic query memory owner is closed".into(),
             ));
-        }
-        if self.elastic_quantum != 0
-            && let Some(bytes) = next_row_bytes
-        {
-            return self.reserve_elastic_row(bytes);
         }
         if self.reservation.bytes() < self.payload_bytes {
             self.reservation
@@ -462,6 +462,15 @@ impl TransformBatchBuilder {
         let capacity = if desired <= held {
             desired_capacity
         } else {
+            if self
+                .elastic_closed
+                .as_ref()
+                .is_some_and(|closed| closed.load(std::sync::atomic::Ordering::Acquire))
+            {
+                return Err(HawDBError::Execution(
+                    "elastic query memory owner is closed".into(),
+                ));
+            }
             match self.reservation.grow(desired - held) {
                 Ok(()) => desired_capacity,
                 Err(error) if is_batch_memory_refusal(&error) && desired > minimum => {
@@ -671,12 +680,27 @@ impl AccountedBindingBatch {
             return Ok(BatchControl::Stop);
         }
         let net_target_bytes = net_binding_row_bytes(target_bytes, self.spare_slot_bytes);
-        source
-            .transfer_to(source_bytes, &mut self.tracker, net_target_bytes)
-            .map_err(|error| HawDBError::or_stop(&error, || HawDBError::Execution(format!(
+        if let Err(error) = source.transfer_to(source_bytes, &mut self.tracker, net_target_bytes) {
+            if is_batch_memory_refusal(&error) && !self.bindings.is_empty() {
+                if self.emit(emit)? == BatchControl::Stop {
+                    return Ok(BatchControl::Stop);
+                }
+                let net_target_bytes = net_binding_row_bytes(target_bytes, self.spare_slot_bytes);
+                source
+                    .transfer_to(source_bytes, &mut self.tracker, net_target_bytes)
+                    .map_err(|error| HawDBError::or_stop(&error, || HawDBError::Execution(format!(
+                        "{} output batch could not take ownership of a {target_bytes}-byte binding: {error}",
+                        self.operator
+                    ))))?;
+            } else {
+                return Err(HawDBError::or_stop(&error, || {
+                    HawDBError::Execution(format!(
                     "{} output batch could not take ownership of a {target_bytes}-byte binding: {error}",
                     self.operator
-                ))))?;
+                ))
+                }));
+            }
+        }
         self.consume_or_grow_slot();
         self.bindings.push(binding);
         Ok(BatchControl::Continue)
@@ -746,7 +770,17 @@ impl AccountedBindingBatch {
             return Ok(FilteredBatchControl::Stop);
         }
         let net_bytes = net_binding_row_bytes(bytes, self.spare_slot_bytes);
-        self.tracker.try_charge(net_bytes)?;
+        if let Err(error) = self.tracker.try_charge(net_bytes) {
+            if is_batch_memory_refusal(&error) && !self.bindings.is_empty() {
+                if self.emit(emit)? == BatchControl::Stop {
+                    return Ok(FilteredBatchControl::Stop);
+                }
+                let net_bytes = net_binding_row_bytes(bytes, self.spare_slot_bytes);
+                self.tracker.try_charge(net_bytes)?;
+            } else {
+                return Err(error);
+            }
+        }
         let binding = create();
         debug_assert_eq!(binding_memory_bytes(&binding), bytes);
         match accept(&binding) {
@@ -787,7 +821,17 @@ impl AccountedBindingBatch {
             return Ok(BatchControl::Stop);
         }
         let net_bytes = net_binding_row_bytes(bytes, self.spare_slot_bytes);
-        self.tracker.try_charge(net_bytes)?;
+        if let Err(error) = self.tracker.try_charge(net_bytes) {
+            if is_batch_memory_refusal(&error) && !self.bindings.is_empty() {
+                if self.emit(emit)? == BatchControl::Stop {
+                    return Ok(BatchControl::Stop);
+                }
+                let net_bytes = net_binding_row_bytes(bytes, self.spare_slot_bytes);
+                self.tracker.try_charge(net_bytes)?;
+            } else {
+                return Err(error);
+            }
+        }
         Ok(BatchControl::Continue)
     }
 

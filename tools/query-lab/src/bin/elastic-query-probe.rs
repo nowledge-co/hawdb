@@ -281,12 +281,15 @@ fn main() -> Result<(), Box<dyn Error>> {
         }
         pool.set_external_graph_spill(matches!(args[3].as_str(), "v2-graph" | "v2-full"));
         if matches!(args[3].as_str(), "v2-cache" | "v2-full") {
+            let cache_capacity = manifest.segment_cache_capacity_bytes.unwrap_or(u64::MAX);
+            let floor = 4096_u64.min(cache_capacity).max(1);
+            let reclaim_batch = 65536_u64.min(cache_capacity).max(1);
             engine.with_embedded(|embedded| {
                 hawdb::experimental::attach_elastic_cache(
                     embedded.database(),
                     &pool,
-                    4096_u64.try_into().unwrap(),
-                    65536_u64.try_into().unwrap(),
+                    floor.try_into().unwrap(),
+                    reclaim_batch.try_into().unwrap(),
                 )
             })?;
         }

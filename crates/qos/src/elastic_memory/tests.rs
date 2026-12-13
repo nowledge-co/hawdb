@@ -1182,3 +1182,73 @@ fn donor_refund_survives_slot_reuse_even_when_retry_fails() {
     drop((callback, donor, requester));
     assert_eq!(pool.snapshot().granted_bytes, 0);
 }
+
+#[test]
+fn reserve_once_respects_pending_floor_when_peer_exceeds_target() {
+    let pool = pool(100, 1);
+    let a = admit(&pool, policy(10, 10, 100));
+    let b = admit(&pool, policy(10, 10, 100));
+    let a_live = a.reserve(70).unwrap();
+    // Pool granted is 80 (a=70, b=10); 20 bytes remain free.
+    // Pending waiter C needs floor 20: those 20 bytes are protected for C.
+    let mut c = pool.request(policy(20, 20, 20)).unwrap();
+    // B must NOT steal C's protected 20 bytes even though B's fair target > 10.
+    assert_eq!(b.reserve(20).unwrap_err(), ElasticMemoryError::Capacity);
+    // C can still be admitted into its protected 20-byte floor.
+    let c_owner = c.try_admit().unwrap().expect("pending head must fit");
+    assert_eq!(pool.snapshot().granted_bytes, 100);
+    drop((a_live, c_owner, a, b));
+    assert_eq!(pool.snapshot().granted_bytes, 0);
+}
+
+#[test]
+fn runtime_controller_enforces_cumulative_ceiling_and_handles_u64_max_pool() {
+    let pool = pool(u64::MAX, 1);
+    let owner = admit(&pool, policy(10, 20, 100));
+    let task = owner
+        .bind_task_context(RuntimeTaskContext::default())
+        .unwrap();
+    let controller = task.memory_controller().unwrap();
+    let first = controller.reserve(30, 50).unwrap();
+    // Second draw of 30 fits single-call ceiling 50 and hard 100, but exceeds
+    // cumulative ceiling 50 (30 + 30 = 60 > 50).
+    assert!(matches!(
+        controller.reserve(30, 50),
+        Err(RuntimeMemoryError::ReservationExceeded {
+            requested_bytes: 30,
+            available_bytes: 20,
+        })
+    ));
+    // Hard-limit refusal on a u64::MAX pool must not overflow available calculation.
+    assert!(matches!(
+        controller.reserve(80, 100),
+        Err(RuntimeMemoryError::AdmissionDenied {
+            requested_bytes: 80,
+            retryable: false,
+            ..
+        })
+    ));
+    drop((first, task, owner));
+    assert_eq!(pool.snapshot().granted_bytes, 0);
+}
+
+#[test]
+fn take_pending_workspace_phase_releases_floor_on_drop() {
+    let pool = pool(100, 1);
+    let blocker = admit(&pool, policy(100, 100, 100));
+    let mut pending = pool.request(policy(10, 10, 60)).unwrap();
+    assert!(pending.try_admit().unwrap().is_none());
+    assert!(pending.set_pending_workspace(nz(30)).unwrap());
+    drop(blocker);
+    let owner = pending.try_admit().unwrap().unwrap();
+    assert_eq!(owner.snapshot().granted_bytes, 40);
+    let phase = owner
+        .take_pending_workspace_phase()
+        .expect("pending workspace transfers to a phase guard");
+    assert!(owner.take_pending_workspace_phase().is_none());
+    drop(phase);
+    // Dropping the transferred phase guard releases the 30-byte workspace floor.
+    assert_eq!(owner.snapshot().granted_bytes, 10);
+    drop(owner);
+    assert_eq!(pool.snapshot().granted_bytes, 0);
+}

@@ -106,36 +106,32 @@ async fn query_elastic_tokio_inner(
     let bytes = input
         .planning_request(RuntimeWorkPriority::Foreground)
         .memory_bytes;
-    if engine.elastic_planning.needs_queue(bytes) {
+    let (guard, options) = if engine.elastic_planning.needs_queue(bytes) {
         let (guard, remaining) = engine
             .elastic_planning
             .acquire(bytes, &context, options.admission_timeout)
             .await?;
-        return Box::pin(run_prepared(
-            engine,
-            input,
-            pool,
-            observation,
-            context,
+        (
+            Some(guard),
             ElasticQueryOptions {
                 admission_timeout: remaining,
                 ..options
             },
-            guard,
-        ))
-        .await;
-    }
-    run_prepared(engine, input, pool, observation, context, options, ()).await
+        )
+    } else {
+        (None, options)
+    };
+    run_prepared(engine, input, pool, observation, context, options, guard).await
 }
 
-async fn run_prepared<G: Send + 'static>(
+async fn run_prepared(
     engine: &HawDBTokioEmbedded,
     input: Arc<RuntimeQueryInput>,
     pool: &ElasticMemoryPool,
     observation: &mut ObservationGuard,
     context: RuntimeTaskContext,
     options: ElasticQueryOptions,
-    guard: G,
+    guard: Option<hawdb_runtime_tokio::ElasticPlanningPermit>,
 ) -> Result<ElasticQueryOutput, ElasticTokioQueryError> {
     // Keep the plan at a stable address across the blocking worker,
     // admission future and scheduler queue.
@@ -183,32 +179,45 @@ async fn run_prepared<G: Send + 'static>(
     let policy = requirements
         .policy(options.initial_bytes, options.hard_bytes)?
         .with_priority(request.priority);
-    let mut pending = pool.request(policy)?;
-    observation.attach(pending.observation());
-    observation.phase(ElasticQueryPhase::Queued);
     let mut prepared = Some(prepared);
     let planning_bytes = input.planning_request(request.priority).memory_bytes;
-    let (owner, prepaid_rebuild) = match pending.try_admit() {
-        Ok(Some(owner)) => (owner, false),
-        outcome => {
-            match outcome {
-                Ok(None) => {}
-                Err(ElasticMemoryError::Governor(error)) if error.retryable => {}
-                Err(error) => return Err(error.into()),
-                Ok(Some(_)) => unreachable!(),
+    let (owner, prepaid_rebuild) = match pool.try_admit_or_request(policy)? {
+        Ok(owner) => {
+            if observation.is_active() {
+                observation.attach(Some(owner.observation()));
+                observation.phase(ElasticQueryPhase::Queued);
             }
-            // Waiting plans must not consume all governor memory while the
-            // queries capable of freeing capacity wait behind them.
-            drop(prepared.take());
-            let prepaid = pending
-                .set_pending_workspace(std::num::NonZeroU64::new(planning_bytes).unwrap())?;
-            let owner = hawdb_runtime_tokio::admit_elastic_memory(
-                pending,
-                &context,
-                options.admission_timeout,
-            )
-            .await?;
-            (owner, prepaid)
+            (owner, false)
+        }
+        Err(mut pending) => {
+            if observation.is_active() {
+                observation.attach(pending.observation());
+                observation.phase(ElasticQueryPhase::Queued);
+            }
+            match pending.try_admit() {
+                Ok(Some(owner)) => (owner, false),
+                outcome => {
+                    match outcome {
+                        Ok(None) => {}
+                        Err(ElasticMemoryError::Governor(error)) if error.retryable => {}
+                        Err(error) => return Err(error.into()),
+                        Ok(Some(_)) => unreachable!(),
+                    }
+                    // Waiting plans must not consume all governor memory while the
+                    // queries capable of freeing capacity wait behind them.
+                    drop(prepared.take());
+                    let prepaid = pending.set_pending_workspace(
+                        std::num::NonZeroU64::new(planning_bytes).unwrap(),
+                    )?;
+                    let owner = hawdb_runtime_tokio::admit_elastic_memory(
+                        pending,
+                        &context,
+                        options.admission_timeout,
+                    )
+                    .await?;
+                    (owner, prepaid)
+                }
+            }
         }
     };
     let owner = Arc::new(owner);
@@ -231,15 +240,13 @@ async fn run_prepared<G: Send + 'static>(
     let activity = completion.activity();
     engine
         .runtime
-        .execute_scheduled_with_context_binding_and_observer(
+        .execute_scheduled_with_optional_state_and_observer(
             prepared,
             move |_, prepared| {
                 request.with_retained_memory_bytes(
-                    request_owner.snapshot().granted_bytes.saturating_add(
-                        prepared
-                            .and_then(Option::as_ref)
-                            .map_or(0, |plan| plan.planning_memory_bytes()),
-                    ),
+                    request_owner
+                        .granted_bytes()
+                        .saturating_add(prepared.map_or(0, |plan| plan.planning_memory_bytes())),
                 )
             },
             context,
@@ -256,17 +263,16 @@ async fn run_prepared<G: Send + 'static>(
                 },
             ),
             move |prepared, context| {
-                // Dropping a prepared plan only defers its planning work.
-                // Keep its scheduling slot through a possible rebuild without
-                // retaining the old governor charge or reacquiring under load.
-                let _planning_slot = guard;
+                // Keep the scheduling slot through any plan rebuild, then
+                // release it before executing so other queries can plan.
+                let planning_slot = guard;
                 let activity = activity;
                 activity.start();
                 let planning = embedded.view().map_err(ElasticQueryError::Query)?;
                 input
                     .validate_source(&planning.sql_planning.identity)
                     .map_err(ElasticQueryError::Query)?;
-                let compatible = prepared.flatten().filter(|p| planning.accepts_prepared(p));
+                let compatible = prepared.filter(|p| planning.accepts_prepared(p));
                 let (prepared, rebuild_charges) = if let Some(prepared) = compatible {
                     // This is the same plan whose checked requirements the
                     // owner was admitted with.
@@ -282,12 +288,15 @@ async fn run_prepared<G: Send + 'static>(
                     .map_err(ElasticQueryError::Query)?;
                     (*prepared, None)
                 } else {
-                    let phase = (!prepaid_rebuild)
-                        .then(|| {
-                            owner.enter_phase(std::num::NonZeroU64::new(planning_bytes).unwrap())
-                        })
-                        .transpose()
-                        .map_err(ElasticQueryError::Memory)?;
+                    let phase = if prepaid_rebuild {
+                        owner.take_pending_workspace_phase()
+                    } else {
+                        Some(
+                            owner
+                                .enter_phase(std::num::NonZeroU64::new(planning_bytes).unwrap())
+                                .map_err(ElasticQueryError::Memory)?,
+                        )
+                    };
                     let memory = owner
                         .reserve(planning_bytes)
                         .map_err(ElasticQueryError::Memory)?;
@@ -300,14 +309,17 @@ async fn run_prepared<G: Send + 'static>(
                             context,
                         )
                         .map_err(ElasticQueryError::Query)?;
-                    if !prepared.uses_read_snapshot()
-                        || prepared.uses_external_seed()
-                        || prepared.elastic_memory_requirements() != Some(requirements)
-                    {
+                    if !prepared.uses_read_snapshot() || prepared.uses_external_seed() {
                         return Err(ElasticQueryError::UnsupportedStatement);
+                    }
+                    if prepared.elastic_memory_requirements() != Some(requirements) {
+                        return Err(ElasticQueryError::Query(HawDBError::Execution(
+                            "query admission changed during preparation; retry the query".into(),
+                        )));
                     }
                     (prepared, Some((memory, phase)))
                 };
+                drop(planning_slot);
                 let request = input
                     .request
                     .as_request()
@@ -318,21 +330,12 @@ async fn run_prepared<G: Send + 'static>(
                             usize::try_from(max_payload_bytes).unwrap_or(usize::MAX),
                         ),
                     });
-                // Batch reads can use the immutable generation directly.
-                // Other plans still need private transaction state.
-                let result = if prepared.uses_borrowed_read() {
-                    planning.query_prepared_request(prepared, request)
-                } else {
-                    let mut read = planning
-                        .begin_read_transaction_with_context(context)
-                        .map_err(ElasticQueryError::Query)?;
-                    drop(planning);
-                    read.query_prepared_request(prepared, request)
-                }
-                .map(|profiled| {
-                    activity.execution(profiled.execution_profile);
-                    profiled.output
-                });
+                let result = planning
+                    .query_prepared_request(prepared, request)
+                    .map(|profiled| {
+                        activity.execution(profiled.execution_profile);
+                        profiled.output
+                    });
                 let output = embedded
                     .finish_read(result)
                     .map_err(ElasticQueryError::Query)?;

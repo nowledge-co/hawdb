@@ -83,70 +83,80 @@ pub(super) fn compact(
                     3 | 5 if elastic && (offset != 0 || !merged.is_empty()) => remaining,
                     _ => 0,
                 };
-                for count in [8, tail, 4, 2] {
-                    if count == 0 || remaining < count {
-                        continue;
-                    }
-                    let inputs = &pending.as_slice()[offset..offset + count];
-                    if inputs.iter().any(|run| run.sort_key_bytes() == 0) {
-                        continue;
-                    }
-                    let key_bytes = inputs
-                        .iter()
-                        .fold(0usize, |sum, run| sum.saturating_add(run.sort_key_bytes()));
-                    let payload_bytes = inputs
-                        .iter()
-                        .fold(0usize, |sum, run| sum.saturating_add(run.staging_bytes()));
-                    let head_bytes = key_bytes.saturating_add(payload_bytes);
-                    let io_limit = budget
-                        .get()
-                        .saturating_sub(wave_bytes)
-                        .saturating_sub(head_bytes);
-                    if io_limit < Workspace::minimum_bytes(count) {
-                        if !wave.is_empty() {
-                            break 'wave;
+                // Prefer fan-ins that retain at least 4 KiB per I/O stream
+                // before falling back to sub-4 KiB buffers on tiny budgets.
+                'fan_in: for prefer_io in [true, false] {
+                    for count in [8, tail, 4, 2] {
+                        if count == 0 || remaining < count {
+                            continue;
                         }
-                        continue;
-                    }
-                    let admission = (|| {
-                        let keys = account.sub_account(NonZeroUsize::new(key_bytes).unwrap())?;
-                        let payloads = merge
-                            .spill
-                            .for_merge(NonZeroUsize::new(payload_bytes.max(1)).unwrap())?;
-                        let workspace = Workspace::new(
-                            merge.spill,
-                            merge.io_account.as_ref(),
-                            count,
-                            0,
-                            true,
-                            Some(io_limit),
-                        )?;
-                        let (buffers, descriptors) = workspace.into_parts();
-                        Ok((
-                            Group {
-                                start: offset,
-                                count,
-                                keys,
-                                payloads,
-                                working_bytes: head_bytes.saturating_add(buffers.bytes),
-                                buffers,
-                            },
-                            descriptors,
-                        ))
-                    })();
-                    match admission {
-                        Ok(group) => {
-                            admitted = Some(group);
-                            break;
+                        let inputs = &pending.as_slice()[offset..offset + count];
+                        if inputs.iter().any(|run| run.sort_key_bytes() == 0) {
+                            continue;
                         }
-                        Err(error) if workspace::is_capacity_error(&error) => {
-                            // Prefer another full fan-in wave over extra merge
-                            // passes caused only by currently in-flight groups.
+                        let key_bytes = inputs
+                            .iter()
+                            .fold(0usize, |sum, run| sum.saturating_add(run.sort_key_bytes()));
+                        let payload_bytes = inputs
+                            .iter()
+                            .fold(0usize, |sum, run| sum.saturating_add(run.staging_bytes()));
+                        let head_bytes = key_bytes.saturating_add(payload_bytes);
+                        let io_limit = budget
+                            .get()
+                            .saturating_sub(wave_bytes)
+                            .saturating_sub(head_bytes);
+                        let required_io = if prefer_io {
+                            Workspace::preferred_bytes(count)
+                        } else {
+                            Workspace::minimum_bytes(count)
+                        };
+                        if io_limit < required_io {
                             if !wave.is_empty() {
                                 break 'wave;
                             }
+                            continue;
                         }
-                        Err(error) => return Err(error),
+                        let admission = (|| {
+                            let keys =
+                                account.sub_account(NonZeroUsize::new(key_bytes).unwrap())?;
+                            let payloads = merge
+                                .spill
+                                .for_merge(NonZeroUsize::new(payload_bytes.max(1)).unwrap())?;
+                            let workspace = Workspace::new(
+                                merge.spill,
+                                merge.io_account.as_ref(),
+                                count,
+                                0,
+                                true,
+                                Some(io_limit),
+                            )?;
+                            let (buffers, descriptors) = workspace.into_parts();
+                            Ok((
+                                Group {
+                                    start: offset,
+                                    count,
+                                    keys,
+                                    payloads,
+                                    working_bytes: head_bytes.saturating_add(buffers.bytes),
+                                    buffers,
+                                },
+                                descriptors,
+                            ))
+                        })();
+                        match admission {
+                            Ok(group) => {
+                                admitted = Some(group);
+                                break 'fan_in;
+                            }
+                            Err(error) if workspace::is_capacity_error(&error) => {
+                                // Prefer another full fan-in wave over extra merge
+                                // passes caused only by currently in-flight groups.
+                                if !wave.is_empty() {
+                                    break 'wave;
+                                }
+                            }
+                            Err(error) => return Err(error),
+                        }
                     }
                 }
                 let Some((group, guard)) = admitted else {

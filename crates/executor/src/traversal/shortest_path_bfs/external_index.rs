@@ -89,22 +89,38 @@ impl Index {
             HawDBError::Execution("external visited index exceeds its level limit".into())
         })?;
         self.buffer.sort_unstable_by_key(|&(node, _)| node);
-        let (run, mut writer) = self.spill.create_run("graph-visited")?;
-        for &(node, value) in &self.buffer {
+        // When level >= 1, merge level 0 directly with the sorted resident
+        // buffer into one run instead of spilling the buffer to a throwaway file.
+        let (mut candidate, start_level) = if level > 0 {
+            let first_run = self.runs[0]
+                .as_ref()
+                .expect("occupied prefix has level 0 run");
+            (
+                merge_run_and_slice(first_run, &self.buffer, &self.spill, checkpoint)?,
+                1,
+            )
+        } else {
+            let (run, mut writer) = self.spill.create_run("graph-visited")?;
+            let mut out = BufferedRecordWriter::new(&mut writer, &self.spill);
+            for &(node, value) in &self.buffer {
+                out.push(node, value, checkpoint)?;
+            }
+            out.flush()?;
+            writer.finish()?;
             checkpoint()?;
-            write(&mut writer, &self.spill, node, value)?;
-        }
-        writer.finish()?;
-        checkpoint()?;
-        let mut candidate = SortedRun {
-            run,
-            count: self.buffer.len() as u64,
-            first: self.buffer[0].0,
-            last: self.buffer[self.buffer.len() - 1].0,
+            (
+                SortedRun {
+                    run,
+                    count: self.buffer.len() as u64,
+                    first: self.buffer[0].0,
+                    last: self.buffer[self.buffer.len() - 1].0,
+                },
+                0,
+            )
         };
         // A later merge can fail after an earlier one finishes. Keep all
         // published runs until the entire replacement has been flushed.
-        for previous in self.runs[..level].iter().flatten() {
+        for previous in self.runs[start_level..level].iter().flatten() {
             candidate = merge(previous, &candidate, &self.spill, checkpoint)?;
         }
         self.runs[level] = Some(candidate);
@@ -120,9 +136,10 @@ impl SortedRun {
             return Ok(None);
         }
         let mut reader = self.run.random_reader()?;
-        let mut low = 0;
+        let mut low = 0u64;
         let mut high = self.count;
-        while low < high {
+        const WINDOW_RECORDS: usize = 32;
+        while high - low > WINDOW_RECORDS as u64 {
             checkpoint()?;
             let mid = low + (high - low) / 2;
             reader.seek(SeekFrom::Start(mid * RECORD_BYTES))?;
@@ -133,20 +150,120 @@ impl SortedRun {
                 std::cmp::Ordering::Equal => return Ok(Some(value)),
             }
         }
+        if low < high {
+            checkpoint()?;
+            let len = (high - low) as usize;
+            let mut window = [0u8; WINDOW_RECORDS * RECORD_BYTES as usize];
+            let slice = &mut window[..len * RECORD_BYTES as usize];
+            reader.seek(SeekFrom::Start(low * RECORD_BYTES))?;
+            reader.read_exact(slice)?;
+            let mut lo = 0usize;
+            let mut hi = len;
+            while lo < hi {
+                let mid = lo + (hi - lo) / 2;
+                let rec = &slice[mid * RECORD_BYTES as usize..(mid + 1) * RECORD_BYTES as usize];
+                let key = NodeId(u64::from_le_bytes(rec[..8].try_into().unwrap()));
+                match key.cmp(&node) {
+                    std::cmp::Ordering::Less => lo = mid + 1,
+                    std::cmp::Ordering::Greater => hi = mid,
+                    std::cmp::Ordering::Equal => {
+                        return Ok(Some(u32::from_le_bytes(rec[8..].try_into().unwrap())));
+                    }
+                }
+            }
+        }
         Ok(None)
     }
 }
 
-fn write(
-    writer: &mut SpillWriter,
-    spill: &SpillBudgetTracker,
-    node: NodeId,
-    value: u32,
-) -> Result<()> {
-    let mut bytes = [0u8; RECORD_BYTES as usize];
-    bytes[..8].copy_from_slice(&node.0.to_le_bytes());
-    bytes[8..].copy_from_slice(&value.to_le_bytes());
-    writer.write_fixed(&bytes, spill)
+const STREAM_BATCH_RECORDS: usize = 128;
+const STREAM_BATCH_BYTES: usize = STREAM_BATCH_RECORDS * RECORD_BYTES as usize;
+
+struct BufferedRecordReader<'a> {
+    reader: &'a mut dyn SpillRandomRead,
+    remaining: u64,
+    buf: [u8; STREAM_BATCH_BYTES],
+    pos: usize,
+    len: usize,
+}
+
+impl<'a> BufferedRecordReader<'a> {
+    fn new(reader: &'a mut dyn SpillRandomRead, count: u64) -> Self {
+        Self {
+            reader,
+            remaining: count,
+            buf: [0u8; STREAM_BATCH_BYTES],
+            pos: 0,
+            len: 0,
+        }
+    }
+
+    fn next(&mut self) -> Result<Option<(NodeId, u32)>> {
+        if self.pos == self.len {
+            if self.remaining == 0 {
+                return Ok(None);
+            }
+            let take = (self.remaining as usize).min(STREAM_BATCH_RECORDS);
+            let bytes = take * RECORD_BYTES as usize;
+            self.reader.read_exact(&mut self.buf[..bytes])?;
+            self.remaining -= take as u64;
+            self.pos = 0;
+            self.len = bytes;
+        }
+        let rec = &self.buf[self.pos..self.pos + RECORD_BYTES as usize];
+        self.pos += RECORD_BYTES as usize;
+        Ok(Some((
+            NodeId(u64::from_le_bytes(rec[..8].try_into().unwrap())),
+            u32::from_le_bytes(rec[8..].try_into().unwrap()),
+        )))
+    }
+}
+
+struct BufferedRecordWriter<'a> {
+    writer: &'a mut SpillWriter,
+    spill: &'a SpillBudgetTracker,
+    buf: [u8; STREAM_BATCH_BYTES],
+    len: usize,
+    flush_threshold: usize,
+}
+
+impl<'a> BufferedRecordWriter<'a> {
+    fn new(writer: &'a mut SpillWriter, spill: &'a SpillBudgetTracker) -> Self {
+        let max_bytes = usize::try_from(spill.max_bytes).unwrap_or(STREAM_BATCH_BYTES);
+        let flush_threshold = STREAM_BATCH_BYTES.min(max_bytes).max(RECORD_BYTES as usize);
+        Self {
+            writer,
+            spill,
+            buf: [0u8; STREAM_BATCH_BYTES],
+            len: 0,
+            flush_threshold,
+        }
+    }
+
+    fn push(
+        &mut self,
+        node: NodeId,
+        value: u32,
+        checkpoint: &mut dyn FnMut() -> Result<()>,
+    ) -> Result<()> {
+        checkpoint()?;
+        if self.len + RECORD_BYTES as usize > self.flush_threshold {
+            self.flush()?;
+        }
+        let dst = &mut self.buf[self.len..self.len + RECORD_BYTES as usize];
+        dst[..8].copy_from_slice(&node.0.to_le_bytes());
+        dst[8..].copy_from_slice(&value.to_le_bytes());
+        self.len += RECORD_BYTES as usize;
+        Ok(())
+    }
+
+    fn flush(&mut self) -> Result<()> {
+        if self.len > 0 {
+            self.writer.write_fixed(&self.buf[..self.len], self.spill)?;
+            self.len = 0;
+        }
+        Ok(())
+    }
 }
 
 fn read(reader: &mut dyn SpillRandomRead) -> Result<(NodeId, u32)> {
@@ -158,21 +275,71 @@ fn read(reader: &mut dyn SpillRandomRead) -> Result<(NodeId, u32)> {
     ))
 }
 
+fn merge_run_and_slice(
+    left: &SortedRun,
+    right: &[(NodeId, u32)],
+    spill: &SpillBudgetTracker,
+    checkpoint: &mut dyn FnMut() -> Result<()>,
+) -> Result<SortedRun> {
+    let mut left_raw = left.run.random_reader()?;
+    let mut left_reader = BufferedRecordReader::new(&mut *left_raw, left.count);
+    let (run, mut writer) = spill.create_run("graph-visited-merge")?;
+    let mut out = BufferedRecordWriter::new(&mut writer, spill);
+    let mut a = left_reader.next()?;
+    let mut right_idx = 0usize;
+    while a.is_some() || right_idx < right.len() {
+        match (a, right.get(right_idx).copied()) {
+            (Some(av), Some(bv)) => {
+                if av.0 == bv.0 {
+                    return Err(HawDBError::Execution(
+                        "duplicate external visited key".into(),
+                    ));
+                }
+                if av.0 < bv.0 {
+                    out.push(av.0, av.1, checkpoint)?;
+                    a = left_reader.next()?;
+                } else {
+                    out.push(bv.0, bv.1, checkpoint)?;
+                    right_idx += 1;
+                }
+            }
+            (Some(av), None) => {
+                out.push(av.0, av.1, checkpoint)?;
+                a = left_reader.next()?;
+            }
+            (None, Some(bv)) => {
+                out.push(bv.0, bv.1, checkpoint)?;
+                right_idx += 1;
+            }
+            (None, None) => break,
+        }
+    }
+    out.flush()?;
+    writer.finish()?;
+    checkpoint()?;
+    Ok(SortedRun {
+        run,
+        count: left.count + right.len() as u64,
+        first: left.first.min(right[0].0),
+        last: left.last.max(right[right.len() - 1].0),
+    })
+}
+
 fn merge(
     left: &SortedRun,
     right: &SortedRun,
     spill: &SpillBudgetTracker,
     checkpoint: &mut dyn FnMut() -> Result<()>,
 ) -> Result<SortedRun> {
-    let mut left_reader = left.run.random_reader()?;
-    let mut right_reader = right.run.random_reader()?;
+    let mut left_raw = left.run.random_reader()?;
+    let mut right_raw = right.run.random_reader()?;
+    let mut left_reader = BufferedRecordReader::new(&mut *left_raw, left.count);
+    let mut right_reader = BufferedRecordReader::new(&mut *right_raw, right.count);
     let (run, mut writer) = spill.create_run("graph-visited-merge")?;
-    let mut left_count = left.count;
-    let mut right_count = right.count;
-    let mut a = Some(read(&mut *left_reader)?);
-    let mut b = Some(read(&mut *right_reader)?);
+    let mut out = BufferedRecordWriter::new(&mut writer, spill);
+    let mut a = left_reader.next()?;
+    let mut b = right_reader.next()?;
     while a.is_some() || b.is_some() {
-        checkpoint()?;
         let take_left = match (a, b) {
             (Some(a), Some(b)) => {
                 if a.0 == b.0 {
@@ -185,18 +352,17 @@ fn merge(
             (Some(_), None) => true,
             _ => false,
         };
-        let (entry, count, reader) = if take_left {
-            (&mut a, &mut left_count, &mut left_reader)
+        if take_left {
+            let (node, value) = a.take().unwrap();
+            out.push(node, value, checkpoint)?;
+            a = left_reader.next()?;
         } else {
-            (&mut b, &mut right_count, &mut right_reader)
-        };
-        let (node, value) = entry.take().unwrap();
-        write(&mut writer, spill, node, value)?;
-        *count -= 1;
-        if *count != 0 {
-            *entry = Some(read(&mut **reader)?);
+            let (node, value) = b.take().unwrap();
+            out.push(node, value, checkpoint)?;
+            b = right_reader.next()?;
         }
     }
+    out.flush()?;
     writer.finish()?;
     checkpoint()?;
     Ok(SortedRun {
@@ -445,8 +611,9 @@ pub(super) mod tests {
         let next = NodeId(count as u64);
         let error = index
             .insert(next, count as u32, &mut || {
-                // The initial buffer and first merge have both finished.
-                if fixture.spill.run_count() == runs + 3 {
+                // The first direct merge (level 0 + buffer) finished and the
+                // second merge (level 1 + candidate) has started.
+                if fixture.spill.run_count() == runs + 2 {
                     return Err(HawDBError::RuntimeTaskStopped(
                         hawdb_core::RuntimeCancellationReason::Cancelled,
                     ));
@@ -478,7 +645,7 @@ pub(super) mod tests {
 
     #[test]
     fn merge_cancellation_and_quota_refusal_preserve_inputs_and_release_outputs() {
-        for cancel_at in [Some(300), Some(600), None] {
+        for cancel_at in [Some(100), Some(300), None] {
             let fixture = Fixture::new(if cancel_at.is_some() { 1 << 24 } else { 8000 });
             let mut tracker = OperatorMemoryTracker::new(NonZeroUsize::new(1 << 20).unwrap());
             let mut index = Index::new(fixture.spill.clone(), &mut tracker).unwrap();
@@ -514,7 +681,7 @@ pub(super) mod tests {
                 assert!(matches!(error, HawDBError::ResourceBudgetExceeded(_)));
             }
             assert!(
-                fixture.spill.run_count() >= 3,
+                fixture.spill.run_count() >= 2,
                 "failure must occur inside merge"
             );
             let after = fixture.memory.spill_pool_snapshot().unwrap();

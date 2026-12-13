@@ -7,6 +7,10 @@ use hawdb_core::RuntimeTaskContext;
 use hawdb_qos::unstable::{ElasticMemoryError, ElasticMemoryRequest, ElasticQueryMemory};
 use std::time::{Duration, Instant};
 
+/// Permit holding a bounded planning-gate slot.
+#[doc(hidden)]
+pub type ElasticPlanningPermit = tokio::sync::OwnedSemaphorePermit;
+
 /// Limits simultaneous retained planning work in an embedded instance.
 /// These permits only schedule work. The governor still charges every byte.
 #[doc(hidden)]
@@ -62,7 +66,9 @@ impl ElasticPlanningGate {
         let deadline = start
             .checked_add(timeout)
             .ok_or(ElasticMemoryError::InvalidPolicy)?;
-        let until = task.deadline().map_or(deadline, |d| d.min(deadline));
+        let task_deadline = task.deadline();
+        let task_first = task_deadline.is_some_and(|d| d <= deadline);
+        let until = task_deadline.map_or(deadline, |d| d.min(deadline));
         let mut timer = std::pin::pin!(tokio::time::sleep_until(until.into()));
         let mut cancelled = std::pin::pin!(task.cancellation().cancelled());
         let mut waiting = std::pin::pin!(self.permits.clone().acquire_many_owned(units));
@@ -70,8 +76,17 @@ impl ElasticPlanningGate {
             use std::task::Poll;
             let _ = cancelled.as_mut().poll(cx);
             task.checkpoint().map_err(ElasticMemoryError::Stopped)?;
-            if Instant::now() >= deadline || timer.as_mut().poll(cx).is_ready() {
+            let now = Instant::now();
+            if now >= deadline {
+                return Poll::Ready(Err(ElasticMemoryError::TimedOut));
+            }
+            if timer.as_mut().poll(cx).is_ready() {
                 task.checkpoint().map_err(ElasticMemoryError::Stopped)?;
+                if task_first {
+                    return Poll::Ready(Err(ElasticMemoryError::Stopped(
+                        hawdb_core::RuntimeCancellationReason::DeadlineExceeded,
+                    )));
+                }
                 return Poll::Ready(Err(ElasticMemoryError::TimedOut));
             }
             waiting.as_mut().poll(cx).map(|permit| {
@@ -98,32 +113,46 @@ pub async fn admit_elastic_memory(
         .checked_add(timeout)
         .ok_or(ElasticMemoryError::InvalidPolicy)?;
     let mut notification = request.admission_notification()?;
+    let mut cancelled = std::pin::pin!(task.cancellation().cancelled());
     let mut first = true;
     loop {
         task.checkpoint().map_err(ElasticMemoryError::Stopped)?;
-        if !first && Instant::now() >= deadline {
+        let now = Instant::now();
+        if !first && now >= deadline {
             return Err(ElasticMemoryError::TimedOut);
         }
         first = false;
-        match request.try_admit() {
+        let governor_refusal = match request.try_admit() {
             Ok(Some(owner)) => {
                 task.checkpoint().map_err(ElasticMemoryError::Stopped)?;
                 return Ok(owner);
             }
-            Ok(None) => {}
-            Err(ElasticMemoryError::Governor(error)) if error.retryable => {}
+            Ok(None) => false,
+            Err(ElasticMemoryError::Governor(error)) if error.retryable => true,
             Err(error) => return Err(error),
-        }
-        let remaining = deadline.saturating_duration_since(Instant::now());
+        };
+        let now = Instant::now();
+        let remaining = deadline.saturating_duration_since(now);
         if remaining.is_zero() {
             return Err(ElasticMemoryError::TimedOut);
         }
-        let remaining = task.deadline().map_or(remaining, |until| {
-            remaining.min(until.saturating_duration_since(Instant::now()))
-        });
-        let mut cancelled = std::pin::pin!(task.cancellation().cancelled());
+        let task_remaining = task
+            .deadline()
+            .map(|until| until.saturating_duration_since(now));
+        if task_remaining.is_some_and(|d| d.is_zero()) {
+            task.checkpoint().map_err(ElasticMemoryError::Stopped)?;
+            return Err(ElasticMemoryError::Stopped(
+                hawdb_core::RuntimeCancellationReason::DeadlineExceeded,
+            ));
+        }
+        let remaining = task_remaining.map_or(remaining, |d| remaining.min(d));
+        let wait_duration = if governor_refusal {
+            remaining.min(Duration::from_millis(5))
+        } else {
+            remaining
+        };
         let mut available = std::pin::pin!(notification.notified());
-        let mut sleep = std::pin::pin!(tokio::time::sleep(remaining.min(Duration::from_millis(5))));
+        let mut sleep = std::pin::pin!(tokio::time::sleep(wait_duration));
         std::future::poll_fn(|cx| {
             if cancelled.as_mut().poll(cx).is_ready()
                 || available.as_mut().poll(cx).is_ready()

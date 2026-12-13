@@ -41,6 +41,12 @@ impl Workspace {
         Self::metadata_bytes(readers).saturating_add(readers.saturating_add(1))
     }
 
+    /// Preferred I/O workspace giving at least 512 B per stream so merges do
+    /// not degenerate into 1-byte syscall storms when a narrower fan-in fits.
+    pub fn preferred_bytes(readers: usize) -> usize {
+        Self::metadata_bytes(readers).saturating_add(readers.saturating_add(1).saturating_mul(512))
+    }
+
     pub fn into_parts(self) -> (Buffers, SpillDescriptorReservation) {
         (self.buffers, self.descriptors)
     }

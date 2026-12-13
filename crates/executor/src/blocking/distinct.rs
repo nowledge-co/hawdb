@@ -379,12 +379,32 @@ impl<'a> DistinctOperator<'a> {
             self.spill_current_run()?;
         }
         if existing_schema_id.is_none() {
-            self.tracker.try_charge(schema_bytes)?;
+            if let Err(error) = self.tracker.try_charge(schema_bytes) {
+                if self.blocking_account.is_elastic()
+                    && !self.entries.is_empty()
+                    && matches!(error, HawDBError::ResourceBudgetExceeded(_))
+                {
+                    self.spill_current_run()?;
+                    self.tracker.try_charge(schema_bytes)?;
+                } else {
+                    return Err(error);
+                }
+            }
             let inserted_schema_id = self.schemas.insert(&binding, schema_bytes);
             self.last_schema_id = Some(inserted_schema_id);
             debug_assert_eq!(inserted_schema_id, schema_id);
         }
-        self.tracker.try_charge(entry_bytes)?;
+        if let Err(error) = self.tracker.try_charge(entry_bytes) {
+            if self.blocking_account.is_elastic()
+                && !self.entries.is_empty()
+                && matches!(error, HawDBError::ResourceBudgetExceeded(_))
+            {
+                self.spill_current_run()?;
+                self.tracker.try_charge(entry_bytes)?;
+            } else {
+                return Err(error);
+            }
+        }
         let index = self.entries.len();
         self.entries.push(DistinctEntry::from_binding(
             self.input_rows,
@@ -397,7 +417,7 @@ impl<'a> DistinctOperator<'a> {
     }
 
     fn spill_current_run(&mut self) -> Result<()> {
-        self.buckets.clear();
+        self.buckets = HashMap::with_hasher(IdentityBuildHasher::default());
         self.runs.push(spill_distinct_run(
             &mut self.entries,
             &self.schemas,
