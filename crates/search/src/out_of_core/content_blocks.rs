@@ -99,6 +99,16 @@ pub(super) fn written_content_encoding() -> ContentEncoding {
 }
 
 fn invalid(reason: impl std::fmt::Display) -> HawDBError {
+    HawDBError::SearchProjectionIntegrity {
+        detail: format!("search content blocks {reason}"),
+        artifact: None,
+    }
+}
+
+/// A refusal that is not evidence of damage (an admission limit, a size that
+/// cannot be encoded, an unreleased layout): the original error type, never
+/// `SearchProjectionIntegrity`, so it cannot trigger fallback or rebuild.
+fn refused(reason: impl std::fmt::Display) -> HawDBError {
     HawDBError::Storage(format!("search content blocks {reason}"))
 }
 
@@ -223,15 +233,23 @@ pub(super) struct WrittenBlock<'a> {
 }
 
 pub(super) fn entry_len(first: &str, last: &str) -> Result<usize> {
+    entry_len_of(first.len(), last.len())
+}
+
+fn entry_len_of(first: usize, last: usize) -> Result<usize> {
     ENTRY_FIXED_BYTES
-        .checked_add(first.len())
-        .and_then(|bytes| bytes.checked_add(last.len()))
-        .ok_or_else(|| invalid("index entry size overflow"))
+        .checked_add(first)
+        .and_then(|bytes| bytes.checked_add(last))
+        .ok_or_else(|| refused("index entry size overflow"))
+}
+
+fn id_length(length: usize) -> Result<u32> {
+    u32::try_from(length).map_err(|_| refused("document id is too long"))
 }
 
 pub(super) fn encode_entry(output: &mut Vec<u8>, block: &WrittenBlock<'_>) -> Result<()> {
-    let first = u32::try_from(block.first.len()).map_err(|_| invalid("document id is too long"))?;
-    let last = u32::try_from(block.last.len()).map_err(|_| invalid("document id is too long"))?;
+    let first = id_length(block.first.len())?;
+    let last = id_length(block.last.len())?;
     for value in [
         block.compressed_len,
         block.uncompressed_len,
@@ -288,7 +306,7 @@ impl<B: std::ops::Deref<Target = [u8]>> Index<B> {
             return Err(invalid("segment is empty"));
         }
         if header.uncompressed_len > expect.max_uncompressed_bytes {
-            return Err(invalid(format_args!(
+            return Err(refused(format_args!(
                 "uncompressed payload requires {} bytes, exceeding {}",
                 header.uncompressed_len, expect.max_uncompressed_bytes
             )));

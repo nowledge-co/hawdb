@@ -338,6 +338,84 @@ impl EmbeddedStoreHandle {
         )
     }
 
+    /// The previous search projection generation this store still retains:
+    /// whether it awaits the current generation's verification, and the bytes
+    /// only it owns (`None` without incremental search maintenance).
+    /// Read-only; no admission.
+    pub fn search_projection_previous_retention(
+        &self,
+    ) -> Result<Option<crate::search::projection_recovery::PreviousRetention>> {
+        let root = {
+            let store = self.read_store()?;
+            store
+                .out_of_core_search_projection()
+                .and_then(|projection| projection.maintenance.as_ref())
+                .map(|(root, _)| root.clone())
+        };
+        root.map(crate::search::projection_recovery::previous_generation_retention)
+            .transpose()
+    }
+
+    /// Fully verifies (sha256) the current search projection generation and,
+    /// only if it passes, releases the previous generation and the files only
+    /// it owns (see
+    /// [`crate::search::projection_recovery::verify_current_and_reclaim_previous`]).
+    /// Anything that is not a definitive pass keeps the previous generation.
+    ///
+    /// If the host never calls this, `.prev` is never reclaimed and is
+    /// retained indefinitely: a host (e.g. Mem) should call it after a
+    /// compaction or content publication. The engine does not schedule it.
+    ///
+    /// Admitted as `Background` maintenance (a foreground task can preempt
+    /// it) without holding the store lock, and the hashing does not hold the
+    /// publication lease: a concurrent publication proceeds, and the
+    /// verification then reports `Kept(SelectorChanged)` and reclaims
+    /// nothing. The lease is taken only for the final re-read and reclaim.
+    pub fn verify_search_projection_and_reclaim_previous(
+        &self,
+    ) -> Result<crate::search::projection_recovery::PreviousReclaim> {
+        self.verify_search_projection_and_reclaim_previous_with_context(
+            RuntimeTaskContext::default(),
+        )
+    }
+
+    /// [`Self::verify_search_projection_and_reclaim_previous`] under the
+    /// caller's task context: its cancellation token and deadline stop the
+    /// hashing between buffers (typed `RuntimeTaskStopped`, nothing changed).
+    ///
+    /// Admission asks for the governor's blocking-operator working memory
+    /// plus the 64 KiB hash buffer and one I/O slot: the closure is read
+    /// sequentially through one stream, so one slot is its real concurrency;
+    /// its total byte volume is bounded only by cancellation points
+    /// (about every MiB), not by admission.
+    pub fn verify_search_projection_and_reclaim_previous_with_context(
+        &self,
+        task: RuntimeTaskContext,
+    ) -> Result<crate::search::projection_recovery::PreviousReclaim> {
+        let root = {
+            let store = self.read_store()?;
+            store
+                .out_of_core_search_projection()
+                .and_then(|projection| projection.maintenance.as_ref())
+                .map(|(root, _)| root.clone())
+                .ok_or_else(|| {
+                    HawDBError::Semantic("incremental search maintenance is not configured".into())
+                })?
+        };
+        let task = task
+            .with_admission_priority(RuntimeWorkPriority::Background)
+            .with_admission_queue_priority(RuntimeWorkPriority::Background);
+        let _permit = self.admit_typed_maintenance_context(
+            RuntimeWorkPriority::Background,
+            64 << 10,
+            1,
+            &task,
+        )?;
+        crate::search::projection_recovery::verify_current_and_reclaim_previous_with_task(
+            root, &task,
+        )
+    }
+
     /// The live segments of this store's out-of-core search projection
     /// (#2140), or `None` when the store has no out-of-core search projection.
     /// See [`EmbeddedStore::search_projection_segment_counts`].

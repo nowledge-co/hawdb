@@ -2407,10 +2407,13 @@ impl LexicalProjectionReader {
             query_context::checkpoint(task)?;
         }
         if checksum(bytes) != block.checksum {
-            return Err(HawDBError::Storage(format!(
-                "lexical block {} checksum mismatch",
-                block.block_id
-            )));
+            return Err(HawDBError::SearchProjectionIntegrity {
+                detail: format!("lexical block {} checksum mismatch", block.block_id),
+                artifact: Some(hawdb_core::SearchProjectionArtifact {
+                    kind: "lexical_block".into(),
+                    path: String::new(),
+                }),
+            });
         }
         Ok(())
     }

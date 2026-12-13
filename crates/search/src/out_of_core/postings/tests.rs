@@ -545,8 +545,13 @@ fn corrupt_postings_ranges_fail_closed() {
 
     let error = candidates(&reader, &filter, None).unwrap_err();
     assert!(
-        matches!(&error, HawDBError::Storage(message) if message.contains("postings payload checksum mismatch")),
+        matches!(&error, HawDBError::SearchProjectionIntegrity { detail, .. } if detail.contains("postings payload checksum mismatch")),
         "{error:?}"
+    );
+    assert!(
+        matches!(&error, HawDBError::SearchProjectionIntegrity { artifact: Some(artifact), .. }
+            if artifact.path == reader.manifest.segments[0].metadata_payload_file),
+        "the damaged file is named: {error:?}"
     );
     let mut options = options(10, None);
     options.metadata_filters = filter.clone();
@@ -557,7 +562,7 @@ fn corrupt_postings_ranges_fail_closed() {
     }
     let error = query_candidates(&reader, &filter, None).unwrap_err();
     assert!(
-        matches!(&error, HawDBError::Storage(message) if message.contains("postings payload checksum mismatch")),
+        matches!(&error, HawDBError::SearchProjectionIntegrity { detail, .. } if detail.contains("postings payload checksum mismatch")),
         "{error:?}"
     );
     // The metadata scan never reads the postings range.
@@ -805,7 +810,7 @@ fn payload_validation_refuses_inconsistent_postings() {
         mutate(&mut corrupt);
         let result = select(&corrupt, &team);
         assert!(
-            matches!(&result, Err(HawDBError::Storage(message)) if message.contains("postings")),
+            matches!(&result, Err(HawDBError::SearchProjectionIntegrity { detail: message, .. }) if message.contains("postings")),
             "mutation {number}: {result:?}"
         );
     }

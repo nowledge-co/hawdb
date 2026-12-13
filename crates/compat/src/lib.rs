@@ -474,6 +474,7 @@ impl ExpectedErrorClass {
             | HawDBError::SearchProjectionRebuildRefused { .. }
             | HawDBError::SearchProjectionRebuildRequired { .. }
             | HawDBError::SearchProjectionOwnershipMarkerCorrupt { .. }
+            | HawDBError::SearchProjectionIntegrity { .. }
             | HawDBError::SearchProjectionOwnershipMismatch { .. }
             | HawDBError::SearchProjectionEpochAdvanceRefused { .. }
             | HawDBError::SearchProjectionPrefixBehindSource { .. }

@@ -119,6 +119,15 @@ pub(super) fn indexed_field(name: &str) -> bool {
 }
 
 fn invalid(segment_id: u64, reason: &str) -> HawDBError {
+    HawDBError::SearchProjectionIntegrity {
+        detail: format!("search segment {segment_id} metadata postings {reason}"),
+        artifact: None,
+    }
+}
+
+/// A refusal that is not evidence of damage (a byte budget, the platform
+/// address space): the original error type.
+fn refused(segment_id: u64, reason: &str) -> HawDBError {
     HawDBError::Storage(format!(
         "search segment {segment_id} metadata postings {reason}"
     ))
@@ -927,8 +936,20 @@ impl SearchOutOfCoreReader {
         metrics: &mut SearchOutOfCoreMetrics,
         context: Option<QueryContext<'_>>,
     ) -> Result<PostingsBytes> {
+        self.read_postings_range_unlocated(artifact, segment, range, metrics, context)
+            .map_err(|error| artifact.locate(super::SegmentFile::Metadata, error))
+    }
+
+    fn read_postings_range_unlocated(
+        &self,
+        artifact: &SearchOutOfCoreSegmentReader,
+        segment: &SearchSegmentDescriptorEntry,
+        range: SearchOutOfCoreRange,
+        metrics: &mut SearchOutOfCoreMetrics,
+        context: Option<QueryContext<'_>>,
+    ) -> Result<PostingsBytes> {
         if range.length > self.postings_byte_limit() {
-            return Err(invalid(
+            return Err(refused(
                 segment.segment_id,
                 "exceed the segment byte budget",
             ));
@@ -950,7 +971,7 @@ impl SearchOutOfCoreReader {
             });
         };
         let length = usize::try_from(range.length).map_err(|_| {
-            invalid(
+            refused(
                 segment.segment_id,
                 "length exceeds the platform address space",
             )
@@ -977,10 +998,13 @@ impl SearchOutOfCoreReader {
             .saturating_add(range.length);
         let checksum = checksum_bytes(&values);
         if checksum != range.checksum {
-            return Err(HawDBError::Storage(format!(
-                "search segment {} postings payload checksum mismatch: expected {}, got {checksum}",
-                segment.segment_id, range.checksum
-            )));
+            return Err(HawDBError::SearchProjectionIntegrity {
+                detail: format!(
+                    "search segment {} postings payload checksum mismatch: expected {}, got {checksum}",
+                    segment.segment_id, range.checksum
+                ),
+                artifact: None,
+            });
         }
         Ok(PostingsBytes {
             values,

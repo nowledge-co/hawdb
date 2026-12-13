@@ -609,7 +609,10 @@ fn public_lookup_reports_missing_ids_and_keeps_damage_a_storage_error() {
         vec!["document:missing-a".to_string(), document(3).id],
     ] {
         let error = reader.lookup_documents(&request).unwrap_err();
-        assert!(matches!(error, HawDBError::Storage(_)), "{error:?}");
+        assert!(
+            matches!(error, HawDBError::SearchProjectionIntegrity { .. }),
+            "{error:?}"
+        );
         assert!(error.to_string().contains("checksum mismatch"), "{error}");
     }
     // Absence is decided by the published routes, which are intact.
@@ -998,4 +1001,39 @@ fn document_line_summary_matches_the_decoded_document() {
     }
     assert!(summarize_document_line("doc\tzz").is_err());
     assert!(summarize_document_line("doc\t6\t\t\t\t").is_err());
+}
+
+/// A candidate with no visible route is a caller or routing fault, not stored
+/// damage: it keeps the original error type (no integrity fallback).
+#[test]
+fn a_candidate_without_a_visible_route_is_not_projection_integrity() {
+    let root = test_dir();
+    let mut writer = SearchOutOfCoreGenerationWriter::create(&root, Default::default()).unwrap();
+    for number in 0..4 {
+        writer.push(document(number)).unwrap();
+    }
+    writer.finish().unwrap();
+    let reader = SearchOutOfCoreReader::open(&root).unwrap();
+    let candidates = [SearchScoredCandidate {
+        id: "document:absent".to_string(),
+        score: 0.0,
+        vector_score: 0.0,
+        text_score: 0.0,
+        rrf_score: 0.0,
+        vector_rrf_score: 0.0,
+        text_rrf_score: 0.0,
+        vector_rank: None,
+        text_rank: None,
+    }];
+    let error = route_candidates(
+        &reader,
+        &candidates,
+        None,
+        &mut SearchOutOfCoreMetrics::default(),
+        |_, _, _| Ok(()),
+    )
+    .unwrap_err();
+    assert_eq!(error.code(), "storage", "{error:?}");
+    drop(reader);
+    fs::remove_dir_all(root).unwrap();
 }

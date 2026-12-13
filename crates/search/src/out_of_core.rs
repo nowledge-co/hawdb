@@ -348,6 +348,7 @@ pub(crate) fn open_stationary_candidate(
 pub(crate) mod artifact_key;
 mod epoch_advance;
 pub(crate) mod manifest_limit;
+pub(crate) mod recovery;
 pub use epoch_advance::SearchProjectionEpochAdvanceReport;
 mod content_blocks;
 pub use content_blocks::SearchContentVerificationReport;
@@ -394,6 +395,8 @@ use vector_serving::vector_projection_error;
 use vector_serving::VectorScoreScan;
 
 pub(crate) const OUT_OF_CORE_MANIFEST_FILE: &str = "search_projection.out_of_core.manifest.hawdb";
+/// The selector that preceded the active one, kept for open-time fallback.
+pub(crate) const PREVIOUS_MANIFEST_FILE: &str = "search_projection.out_of_core.manifest.prev.hawdb";
 const OUT_OF_CORE_FORMAT: &str = "HAWDB_SEARCH_OUT_OF_CORE_V4";
 /// V4 gives per-segment metadata value postings explicit field semantics for
 /// reserved scalar fields (`out_of_core::postings`).
@@ -656,6 +659,41 @@ pub(super) struct SearchOutOfCoreSegmentReader(
     crate::build_memory::shared::Shared<SegmentReaderContents>,
 );
 
+/// Which payload file of a segment a read came from.
+#[derive(Debug, Clone, Copy)]
+pub(super) enum SegmentFile {
+    Content,
+    Metadata,
+    Vector,
+}
+
+impl SearchOutOfCoreSegmentReader {
+    /// Names the artifact on an integrity error raised while reading `file`
+    /// (its kind and file name, where the reader had not set them). Any other
+    /// error passes through unchanged.
+    pub(super) fn locate(&self, file: SegmentFile, error: HawDBError) -> HawDBError {
+        let HawDBError::SearchProjectionIntegrity { detail, artifact } = error else {
+            return error;
+        };
+        let (kind, name) = match file {
+            SegmentFile::Content => ("segment_payload", &self.payload_file),
+            SegmentFile::Metadata => ("segment_metadata_payload", &self.metadata_payload_file),
+            SegmentFile::Vector => ("segment_vector_payload", &self.vector_payload_file),
+        };
+        let mut artifact = artifact.unwrap_or_default();
+        if artifact.kind.is_empty() {
+            artifact.kind = kind.to_string();
+        }
+        if artifact.path.is_empty() {
+            artifact.path = name.clone();
+        }
+        HawDBError::SearchProjectionIntegrity {
+            detail,
+            artifact: Some(artifact),
+        }
+    }
+}
+
 // Share one complete immutable payload. A future retained admission can live
 // beside these values and follow every snapshot/reuse clone, rather than being
 // detached from independently cloned descriptor/layout/lexical metadata.
@@ -665,6 +703,10 @@ pub(super) struct SegmentReaderContents {
     descriptor: crate::document_encoding::DecodedDescriptor,
     payload: File,
     payload_length: u64,
+    /// File names, so a damaged read can name the artifact it came from.
+    payload_file: String,
+    metadata_payload_file: String,
+    vector_payload_file: String,
     /// Selector-declared framing of `payload` (#1917).
     content_encoding: content_blocks::ContentEncoding,
     /// The payload's SHA-256 and generation: its content-cache identity.
@@ -2307,6 +2349,9 @@ impl SearchOutOfCoreSegmentReader {
                 descriptor,
                 payload,
                 payload_length: manifest.payload_len,
+                payload_file: manifest.payload_file.clone(),
+                metadata_payload_file: manifest.metadata_payload_file.clone(),
+                vector_payload_file: manifest.vector_payload_file.clone(),
                 content_encoding: manifest.content_encoding,
                 payload_sha256: manifest.objects.payload.sha256(),
                 payload_generation: manifest.generation,
@@ -4629,6 +4674,18 @@ impl SearchOutOfCoreReader {
         decode: impl FnOnce(&[u8], u64) -> Result<String>,
         keys: Option<&crate::MetadataKeys>,
     ) -> Result<Vec<SearchMetadataDocument>> {
+        self.read_metadata_segment_unlocated(artifact, segment, metrics, decode, keys)
+            .map_err(|error| artifact.locate(SegmentFile::Metadata, error))
+    }
+
+    fn read_metadata_segment_unlocated(
+        &self,
+        artifact: &SearchOutOfCoreSegmentReader,
+        segment: &SearchSegmentDescriptorEntry,
+        metrics: &mut SearchOutOfCoreMetrics,
+        decode: impl FnOnce(&[u8], u64) -> Result<String>,
+        keys: Option<&crate::MetadataKeys>,
+    ) -> Result<Vec<SearchMetadataDocument>> {
         let range = Self::artifact_layout_range(artifact, segment.segment_id)?.metadata;
         let payload = read_out_of_core_payload_range(
             &artifact.metadata_payload,
@@ -6190,6 +6247,7 @@ pub(crate) fn resident_checkpoint_fault(step: ResidentCheckpointStep) -> Result<
 /// and generations published by other writers keep their existing behavior.
 pub(super) fn recover_resident_aliases(root: &Path) -> Result<()> {
     sweep_resident_scratch(root);
+    sweep_dead_generation_stages(root);
     let manifest_path = root.join(OUT_OF_CORE_MANIFEST_FILE);
     if !fs::try_exists(&manifest_path)? {
         return Ok(());
@@ -6306,6 +6364,85 @@ fn sweep_resident_scratch(root: &Path) {
         {
             let _ = fs::remove_file(root.join(name));
         }
+    }
+}
+
+/// Owning process id of a generation-writer stage directory name
+/// (`.search-generation.<pid>.<sequence>.stage`), or `None` for any other name.
+fn generation_stage_owner_pid(name: &str) -> Option<u32> {
+    let rest = name
+        .strip_prefix(".search-generation.")?
+        .strip_suffix(".stage")?;
+    let (pid, sequence) = rest.split_once('.')?;
+    let digits = |value: &str| !value.is_empty() && value.bytes().all(|byte| byte.is_ascii_digit());
+    (digits(pid) && digits(sequence))
+        .then(|| pid.parse().ok())
+        .flatten()
+}
+
+/// Whether `pid` is certainly not a live process. Only Linux can say so
+/// without a platform dependency (`/proc`); elsewhere nothing is ever deemed
+/// dead, so the sweep does nothing there.
+fn process_is_certainly_dead(pid: u32) -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        Path::new("/proc/self").exists() && !Path::new("/proc").join(pid.to_string()).exists()
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = pid;
+        false
+    }
+}
+
+/// Removes `.search-generation.<pid>.<seq>.stage` directories left by a dead
+/// writer process. A stage is private build scratch: its artifacts are linked
+/// into the root before a selector names them, so no selector reads one.
+///
+/// Conservative by construction. A directory is kept when its owner pid is
+/// this process or any live process (a pid-reuse false negative only leaks the
+/// directory until a later open), when it is not a real directory (never
+/// follows a symlink), or when the active or previous selector mentions its
+/// name. Runs only under the root's publication lease, like
+/// [`sweep_resident_scratch`]. Best effort: failures are retried on the next
+/// open.
+fn sweep_dead_generation_stages(root: &Path) {
+    let Ok(entries) = fs::read_dir(root) else {
+        return;
+    };
+    let own_pid = std::process::id();
+    let mut selectors: Option<Vec<u8>> = None;
+    for entry in entries.flatten() {
+        let file_name = entry.file_name();
+        let Some(name) = file_name.to_str() else {
+            continue;
+        };
+        let Some(pid) = generation_stage_owner_pid(name) else {
+            continue;
+        };
+        if pid == own_pid || !process_is_certainly_dead(pid) {
+            continue;
+        }
+        let path = root.join(name);
+        if !fs::symlink_metadata(&path).is_ok_and(|metadata| metadata.is_dir()) {
+            continue;
+        }
+        let selectors = selectors.get_or_insert_with(|| {
+            let mut bytes = Vec::new();
+            for file in [OUT_OF_CORE_MANIFEST_FILE, PREVIOUS_MANIFEST_FILE] {
+                if let Ok(contents) = fs::read(root.join(file)) {
+                    bytes.extend_from_slice(&contents);
+                }
+            }
+            bytes
+        });
+        if selectors
+            .windows(name.len())
+            .any(|window| window == name.as_bytes())
+        {
+            continue;
+        }
+        let _ = fs::remove_dir_all(&path);
     }
 }
 
@@ -6663,10 +6800,16 @@ fn read_out_of_core_payload_range(
     metrics.segment_bytes_read = metrics.segment_bytes_read.saturating_add(range.length);
     let actual_checksum = checksum_bytes(&payload);
     if actual_checksum != range.checksum {
-        return Err(HawDBError::Storage(format!(
-            "search segment {segment_id} {kind} payload checksum mismatch: expected {}, got {actual_checksum}",
-            range.checksum
-        )));
+        return Err(HawDBError::SearchProjectionIntegrity {
+            detail: format!(
+                "search segment {segment_id} {kind} payload checksum mismatch: expected {}, got {actual_checksum}",
+                range.checksum
+            ),
+            artifact: Some(hawdb_core::SearchProjectionArtifact {
+                kind: format!("segment_{kind}_payload"),
+                path: String::new(),
+            }),
+        });
     }
     Ok(payload)
 }
@@ -6939,6 +7082,68 @@ pub(super) fn seal_resident_candidate(
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn stale_stage_sweep_removes_only_dead_owner_directories() {
+        let root = std::env::temp_dir().join(format!(
+            "hawdb-stage-sweep-{}-{}",
+            std::process::id(),
+            TEST_SEQUENCE.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::create_dir_all(&root).unwrap();
+        let dead = 4_194_303u32;
+        assert!(
+            !Path::new("/proc").join(dead.to_string()).exists(),
+            "test pid unexpectedly alive"
+        );
+        let own = std::process::id();
+        let names = [
+            format!(".search-generation.{dead}.1.stage"),
+            format!(".search-generation.{dead}.2.stage"),
+            format!(".search-generation.{own}.7.stage"),
+            ".search-generation.1.3.stage".to_string(),
+            ".search-generation.notapid.4.stage".to_string(),
+            format!(".search-generation.{dead}.5.stage.keep"),
+        ];
+        for name in &names {
+            fs::create_dir_all(root.join(name).join("inner")).unwrap();
+            fs::write(root.join(name).join("inner/f"), b"x").unwrap();
+        }
+        // A dead-owner stage that a selector (or the previous selector)
+        // mentions is kept.
+        fs::write(
+            root.join(PREVIOUS_MANIFEST_FILE),
+            format!(".search-generation.{dead}.2.stage"),
+        )
+        .unwrap();
+        // A symlink named like a dead stage is never followed or removed.
+        let outside = root.join("outside");
+        fs::create_dir_all(&outside).unwrap();
+        fs::write(outside.join("precious"), b"y").unwrap();
+        std::os::unix::fs::symlink(
+            &outside,
+            root.join(format!(".search-generation.{dead}.9.stage")),
+        )
+        .unwrap();
+
+        sweep_dead_generation_stages(&root);
+
+        assert!(!root.join(&names[0]).exists(), "dead stage removed");
+        assert!(root.join(&names[1]).exists(), "selector-referenced kept");
+        assert!(root.join(&names[2]).exists(), "own live stage kept");
+        assert!(root.join(&names[3]).exists(), "other live pid kept");
+        assert!(root.join(&names[4]).exists(), "malformed name kept");
+        assert!(root.join(&names[5]).exists(), "suffix mismatch kept");
+        assert!(
+            outside.join("precious").exists(),
+            "symlink target untouched"
+        );
+        // Idempotent.
+        sweep_dead_generation_stages(&root);
+        assert!(root.join(&names[2]).exists());
+        fs::remove_dir_all(root).unwrap();
+    }
     #[cfg(all(feature = "full-text-search", feature = "vector-search"))]
     mod admitted_working;
     #[cfg(feature = "full-text-search")]
@@ -7174,7 +7379,7 @@ mod tests {
         fs::remove_dir(directory).unwrap();
     }
 
-    fn document(number: usize, space: &str) -> SearchDocument {
+    pub(super) fn document(number: usize, space: &str) -> SearchDocument {
         SearchDocument {
             id: format!("memory:{number:03}"),
             title: std::iter::repeat_n("graph", number % 3 + 1)
@@ -10183,3 +10388,7 @@ mod tests {
         file.sync_all().unwrap();
     }
 }
+
+#[cfg(test)]
+#[path = "out_of_core/recovery_tests.rs"]
+mod recovery_tests;

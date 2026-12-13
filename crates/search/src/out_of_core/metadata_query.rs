@@ -51,6 +51,21 @@ impl SearchOutOfCoreReader {
         plan: MetadataVisit<'_>,
         visit: impl FnMut(&SearchMetadataDocument) -> Result<()>,
     ) -> Result<()> {
+        self.visit_query_metadata_segment_unlocated(
+            artifact, segment, metrics, context, plan, visit,
+        )
+        .map_err(|error| artifact.locate(super::SegmentFile::Metadata, error))
+    }
+
+    fn visit_query_metadata_segment_unlocated(
+        &self,
+        artifact: &SearchOutOfCoreSegmentReader,
+        segment: &SearchSegmentDescriptorEntry,
+        metrics: &mut SearchOutOfCoreMetrics,
+        context: QueryContext<'_>,
+        plan: MetadataVisit<'_>,
+        visit: impl FnMut(&SearchMetadataDocument) -> Result<()>,
+    ) -> Result<()> {
         let layout = Self::artifact_layout_range(artifact, segment.segment_id)?;
         let range = layout.metadata;
         let input = crate::build_memory::read::QueryFileRange {
@@ -96,7 +111,10 @@ impl SearchOutOfCoreReader {
 }
 
 fn invalid(reason: &str) -> HawDBError {
-    HawDBError::Storage(format!("search metadata {reason}"))
+    HawDBError::SearchProjectionIntegrity {
+        detail: format!("search metadata {reason}"),
+        artifact: None,
+    }
 }
 
 fn visit_records(

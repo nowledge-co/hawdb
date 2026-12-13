@@ -39,27 +39,30 @@ impl<'a> VerifiedRetention<'a> {
         let work = verified.work;
         let resident_vector_absence_verified = verified.resident_vector_absence_verified;
         let resident_vector_receipt_verified = verified.resident_vector_receipt_verified;
-        let generations =
-            verified
-                .generations
-                .map_or_else(SearchProjectionGenerations::default, |current| {
-                    let rabitq = current.rabitq_generations.last().copied();
-                    SearchProjectionGenerations {
-                        lexical: current.lexical_generations.last().copied(),
-                        out_of_core: Some(current.active_generation),
-                        retained_lexical: current.lexical_generations,
-                        retained_out_of_core: current.out_of_core_generations,
-                        retained_mutation_runs: current.mutation_run_generations,
-                        // Only the captured, verified closure can name retained
-                        // standalone vector generations.
-                        rabitq,
-                        retained_rabitq: current.rabitq_generations,
-                        rabitq_remove_all: resident_vector_absence_verified,
-                        out_of_core_discovery_failed: false,
-                        rabitq_discovery_failed: !resident_vector_absence_verified
-                            && (!resident_vector_receipt_verified || rabitq.is_none()),
-                    }
-                });
+        let generations = verified
+            .generations
+            .map(|mut current| {
+                crate::out_of_core::recovery::merge_previous_closure(root_label, &mut current);
+                current
+            })
+            .map_or_else(SearchProjectionGenerations::default, |current| {
+                let rabitq = current.rabitq_generations.last().copied();
+                SearchProjectionGenerations {
+                    lexical: current.lexical_generations.last().copied(),
+                    out_of_core: Some(current.active_generation),
+                    retained_lexical: current.lexical_generations,
+                    retained_out_of_core: current.out_of_core_generations,
+                    retained_mutation_runs: current.mutation_run_generations,
+                    // Only the captured, verified closure can name retained
+                    // standalone vector generations.
+                    rabitq,
+                    retained_rabitq: current.rabitq_generations,
+                    rabitq_remove_all: resident_vector_absence_verified,
+                    out_of_core_discovery_failed: false,
+                    rabitq_discovery_failed: !resident_vector_absence_verified
+                        && (!resident_vector_receipt_verified || rabitq.is_none()),
+                }
+            });
         Ok(Self {
             publication,
             identity: publication.source_identity(),

@@ -717,6 +717,7 @@ fn json_error_from_hawdb(error: HawDBError) -> serde_json::Value {
         error @ HawDBError::SearchProjectionOwnershipMarkerCorrupt { .. } => {
             json_error("execution", error)
         }
+        error @ HawDBError::SearchProjectionIntegrity { .. } => json_error("execution", error),
         error @ HawDBError::SearchProjectionOwnershipMismatch { .. } => {
             json_error("execution", error)
         }

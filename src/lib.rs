@@ -395,7 +395,7 @@ pub use error::{
     LiveOverlayKind, LiveOverlayLimitError, OutOfCoreDeltaLimitCause, OutOfCoreDeltaLimitError,
     ReadBudgetError, ReadBudgetResource, RelationalErrorKind, RelationalErrorSurface,
     ResourceBudgetError, ResourceBudgetKind, ResourceBudgetScope, Result, RuntimeAdmissionRefusal,
-    SearchProjectionBatchBudget, SearchProjectionEpochAdvanceRefusal,
+    SearchProjectionArtifact, SearchProjectionBatchBudget, SearchProjectionEpochAdvanceRefusal,
     SearchProjectionRebuildReason, SearchProjectionRebuildRefusal, StorageFormatError,
     StoragePermissionReason, StorageWritesFencedReason, TransactionRetryError,
     TransactionRetryReason, WalLimitCause, WalLimitError, WalRecordLimit, WalRecordLimitError,

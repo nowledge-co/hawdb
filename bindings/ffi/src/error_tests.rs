@@ -717,3 +717,24 @@ fn out_of_core_delta_and_wal_limits_carry_their_sizes() {
         "{storage}"
     );
 }
+
+#[test]
+fn search_projection_integrity_reports_its_kind_and_is_not_retryable() {
+    let error = HawDBError::SearchProjectionIntegrity {
+        detail: "search segment 3 vector payload checksum mismatch".into(),
+        artifact: Some(hawdb::SearchProjectionArtifact {
+            kind: "segment_vector_payload".into(),
+            path: "search_projection_vector_payloads.7.hawdb".into(),
+        }),
+    };
+    assert_eq!(error.code(), "search_projection_integrity");
+    assert!(!error.is_retryable());
+    let delivered_error = delivered(FfiError::open(&error));
+    assert_eq!(delivered_error["kind"], "search_projection_integrity");
+    assert!(
+        delivered_error["message"]
+            .as_str()
+            .unwrap()
+            .contains("search_projection_vector_payloads.7.hawdb")
+    );
+}

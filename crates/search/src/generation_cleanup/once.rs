@@ -95,14 +95,23 @@ impl PreparedCleanup {
             };
         }
         let rabitq = published.generations.rabitq_generations.last().copied();
+        // The previous selector's closure stays reachable for open-time fallback.
+        let mut retained = crate::out_of_core::PublishedArtifactGenerations {
+            active_generation: published.generations.active_generation,
+            lexical_generations: published.generations.lexical_generations.clone(),
+            out_of_core_generations: published.generations.out_of_core_generations.clone(),
+            mutation_run_generations: published.generations.mutation_run_generations.clone(),
+            rabitq_generations: published.generations.rabitq_generations.clone(),
+        };
+        crate::out_of_core::recovery::merge_previous_closure(root, &mut retained);
         let generations = SearchProjectionGenerations {
             lexical: published.generations.lexical_generations.last().copied(),
             out_of_core: Some(published.generations.active_generation),
-            retained_lexical: published.generations.lexical_generations.clone(),
-            retained_out_of_core: published.generations.out_of_core_generations.clone(),
-            retained_mutation_runs: published.generations.mutation_run_generations.clone(),
+            retained_lexical: retained.lexical_generations,
+            retained_out_of_core: retained.out_of_core_generations,
+            retained_mutation_runs: retained.mutation_run_generations,
             rabitq,
-            retained_rabitq: published.generations.rabitq_generations.clone(),
+            retained_rabitq: retained.rabitq_generations,
             rabitq_remove_all: published.resident_snapshot_absent,
             out_of_core_discovery_failed: false,
             rabitq_discovery_failed: !published.resident_snapshot_absent

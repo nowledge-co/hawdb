@@ -716,6 +716,7 @@ fn error_class(error: &crate::HawDBError) -> String {
         | crate::HawDBError::SearchProjectionRebuildRefused { .. }
         | crate::HawDBError::SearchProjectionRebuildRequired { .. }
         | crate::HawDBError::SearchProjectionOwnershipMarkerCorrupt { .. }
+        | crate::HawDBError::SearchProjectionIntegrity { .. }
         | crate::HawDBError::SearchProjectionOwnershipMismatch { .. }
         | crate::HawDBError::SearchProjectionEpochAdvanceRefused { .. }
         | crate::HawDBError::SearchProjectionPrefixBehindSource { .. }
