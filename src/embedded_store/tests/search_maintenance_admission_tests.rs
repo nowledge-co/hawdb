@@ -479,3 +479,44 @@ fn exhausted_blocking_slots_refuse_both_pools_retryably() {
     call(&SearchMaintenanceAdmission::new().foreground()).unwrap();
     assert!(has_document(&handle, next));
 }
+
+/// Critical memory pressure refuses Background maintenance, and selecting the
+/// Foreground pool must not let a publication (it reserves the search working
+/// memory) through: it is refused the same retryable way, and goes through
+/// again once the pressure is gone.
+#[test]
+#[cfg(feature = "background-maintenance")]
+fn critical_memory_pressure_refuses_foreground_maintenance_retryably() {
+    use crate::{RuntimeMemorySnapshot, RuntimeResourceBudget, RuntimeResourceSnapshot};
+    let (_root, handle, _) = four_segment_store("delta_critical_pressure");
+    let governor = governor(&handle);
+    let normal = governor.snapshot().resources;
+    let next = BOOTSTRAP_DOCUMENTS + 4;
+    let call = delta_call(&handle, next);
+
+    let limit = 8 * 1024 * 1024 * 1024;
+    governor.pin_resources();
+    governor.update_resources(RuntimeResourceSnapshot::from_parts(
+        RuntimeResourceBudget::from_limits(std::num::NonZeroUsize::new(4).unwrap(), None, None),
+        RuntimeMemorySnapshot::from_limits(
+            Some(16 * 1024 * 1024 * 1024),
+            Some(12 * 1024 * 1024 * 1024),
+            Some(limit),
+            Some(limit / 2),
+            Some(limit),
+        ),
+    ));
+    assert_eq!(
+        governor.snapshot().resources.memory.pressure,
+        crate::RuntimeMemoryPressure::Critical
+    );
+    let refused = call(&SearchMaintenanceAdmission::new().foreground()).unwrap_err();
+    assert_eq!(refusal_code(refused), "memory_pressure");
+    let refused = call(&SearchMaintenanceAdmission::default()).unwrap_err();
+    assert_eq!(refusal_code(refused), "memory_pressure");
+    assert!(!has_document(&handle, next));
+
+    governor.update_resources(normal);
+    call(&SearchMaintenanceAdmission::new().foreground()).unwrap();
+    assert!(has_document(&handle, next));
+}

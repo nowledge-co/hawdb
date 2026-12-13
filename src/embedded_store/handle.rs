@@ -1757,9 +1757,10 @@ impl EmbeddedStoreHandle {
     /// Background pool for up to its wait window instead of being refused at
     /// once, and its deadline and cancellation bound the admission wait, the
     /// store lock wait and the build. Stopping while queued returns
-    /// `RuntimeTaskStopped` and applies nothing. The pool is
-    /// Background unless the admission selects Foreground; pass a wait window at least as long as the longest single
-    /// Background hold. `SearchMaintenanceAdmission::default()` behaves like
+    /// `RuntimeTaskStopped` and applies nothing. The pool is Background
+    /// unless the admission selects Foreground; pass a wait window at least
+    /// as long as the longest single Background hold.
+    /// `SearchMaintenanceAdmission::default()` behaves like
     /// the plain entry point; `.foreground()` admits the call in the Foreground
     /// pool instead (see [`SearchMaintenancePriority`]).
     ///
@@ -2471,6 +2472,11 @@ impl EmbeddedStoreHandle {
     /// [`Self::apply_search_projection_delta_and_checkpoint_with_admission`]
     /// for the queueing, deadline and pool rules). The deadline and
     /// cancellation also stop the batch loop between batches.
+    ///
+    /// One permit covers the whole call: with `.foreground()` it holds a
+    /// Foreground slot, the store write lock and the working-memory
+    /// reservation for up to `max_batches` batches, so a Foreground caller
+    /// must keep `max_batches` small.
     pub fn catch_up_search_projection_with_batch_hydrator_and_admission<F>(
         &self,
         max_change_operations_per_batch: usize,

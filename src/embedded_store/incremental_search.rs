@@ -16,6 +16,7 @@ use super::*;
 use crate::search::{
     SearchGenerationAdmission, SearchLexicalSourcePolicy, SearchOutOfCoreGenerationBuildOptions,
 };
+use crate::{RuntimeAdmissionRefusal, RuntimeMemoryPressure};
 use hawdb_core::time::Instant;
 use std::num::NonZeroU64;
 
@@ -317,7 +318,12 @@ pub struct SearchMaintenanceAdmission {
 /// queues in the Foreground pool, first in first out with other Foreground
 /// requests, so it makes progress under read load. Choose `Foreground` only
 /// for work that is bounded and user-triggered; it competes with user reads for
-/// the same slots and memory.
+/// the same slots and memory. Like Background maintenance it is still refused
+/// (retryably, `memory_pressure`) under Critical memory pressure, because it
+/// reserves the search working memory (256 MiB by default). A catch-up holds
+/// one Foreground slot, the store write lock and that reservation for up to
+/// `max_batches` batches, so a Foreground caller must keep `max_batches`
+/// small.
 #[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum SearchMaintenancePriority {
@@ -982,6 +988,20 @@ impl EmbeddedStoreHandle {
             let store = self.read_store()?;
             store.search_maintenance_request(priority, input_bytes)
         };
+        // Critical memory pressure refuses Background requests in the
+        // governor. A search publication reserves the search working memory
+        // (256 MiB by default), so selecting the Foreground pool must not
+        // let it through a pressure that always refused it before: it is
+        // refused the same retryable way, and the caller retries or repairs
+        // later.
+        if priority == RuntimeWorkPriority::Foreground
+            && governor.snapshot().resources.memory.pressure == RuntimeMemoryPressure::Critical
+        {
+            return Err(HawDBError::RuntimeAdmissionRefused(
+                RuntimeAdmissionRefusal::new("memory_pressure", 1, 0, true)
+                    .with_context("foreground search maintenance under critical memory pressure"),
+            ));
+        }
         admit_runtime(&governor, request.with_label(label), task_context)
     }
 }
