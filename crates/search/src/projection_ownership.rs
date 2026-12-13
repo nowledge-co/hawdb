@@ -42,9 +42,9 @@
 use crate::SearchProjectionKind;
 use hawdb_core::{HawDBError, Result, Uuid};
 use std::collections::BTreeSet;
-use std::fs::{self, File};
 use std::io::{ErrorKind, Read, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 /// File name of the set record inside the projection directory.
 pub const MARKER: &str = ".externally_owned_search_kinds";
@@ -347,6 +347,28 @@ pub fn read_graph_binding(projection: &Path) -> Result<Option<String>> {
     Ok(Some(owner.to_string()))
 }
 
+/// Outcome of attempting to durably record `.search_projection.graph_binding`
+/// when absent.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GraphBindingRecordOutcome {
+    /// This call durably created `.search_projection.graph_binding` for the
+    /// requested owner.
+    Recorded,
+    /// `.search_projection.graph_binding` was already bound to the same owner.
+    AlreadyBoundToSameOwner,
+}
+
+fn unrelated_graph_binding_error(
+    projection: &Path,
+    recorded: &str,
+    expected_owner: &str,
+) -> HawDBError {
+    HawDBError::Execution(format!(
+        "search projection {} is bound to graph database `{recorded}` and cannot be migrated or adopted using unrelated graph lease `{expected_owner}`",
+        projection.display()
+    ))
+}
+
 /// Requires that `projection` has a durable graph binding matching
 /// `expected_owner`. Refuses both mismatched graph owners (unrelated lease A
 /// targeting projection B) and unverified legacy external projections with no
@@ -354,28 +376,83 @@ pub fn read_graph_binding(projection: &Path) -> Result<Option<String>> {
 pub fn require_verified_graph_binding(projection: &Path, expected_owner: &str) -> Result<()> {
     match read_graph_binding(projection)? {
         Some(recorded) if recorded == expected_owner => Ok(()),
-        Some(recorded) => Err(HawDBError::Execution(format!(
-            "search projection {} is bound to graph database `{recorded}` and cannot be migrated using unrelated graph lease `{expected_owner}`",
-            projection.display()
-        ))),
+        Some(recorded) => Err(unrelated_graph_binding_error(
+            projection,
+            &recorded,
+            expected_owner,
+        )),
         None => Err(HawDBError::Execution(format!(
-            "search projection {} has no verified graph binding for `{expected_owner}`; open the projection with its owning writable database before running startup storage format migration",
+            "search projection {} has no verified graph binding for `{expected_owner}`; rebuild the projection from its owning graph or run explicit host-authorized legacy adoption (`adopt_legacy_search_projection_binding`) before startup storage format migration",
             projection.display()
         ))),
     }
 }
 
-/// Durably binds `projection` to `owner` when no binding exists yet.
-pub fn record_graph_binding_if_absent(projection: &Path, owner: &str) -> Result<()> {
-    if read_graph_binding(projection)?.is_some() {
-        return Ok(());
+/// Durably binds `projection` to `owner` when no binding exists yet, using
+/// atomic no-replace publication (`hard_link`) and verifying the winner.
+///
+/// Never overwrites an existing binding: returns
+/// [`GraphBindingRecordOutcome::AlreadyBoundToSameOwner`] if already bound to
+/// `owner`, and refuses with an error without modifying disk if bound to any
+/// different owner.
+pub fn record_graph_binding_if_absent(
+    projection: &Path,
+    owner: &str,
+) -> Result<GraphBindingRecordOutcome> {
+    if owner.is_empty() || owner.contains('\n') || owner.contains('\r') {
+        return Err(HawDBError::Semantic(
+            "search projection graph binding owner identity must be non-empty single-line text"
+                .into(),
+        ));
+    }
+    if let Some(existing) = read_graph_binding(projection)? {
+        return if existing == owner {
+            Ok(GraphBindingRecordOutcome::AlreadyBoundToSameOwner)
+        } else {
+            Err(unrelated_graph_binding_error(projection, &existing, owner))
+        };
     }
     let text = format!("{GRAPH_BINDING_HEADER}\nowner {owner}\n");
-    write_durably(projection, GRAPH_BINDING_MARKER, &text)
+    let owned = create_exclusive_temp(projection, GRAPH_BINDING_MARKER, &text)?;
+    let target = projection.join(GRAPH_BINDING_MARKER);
+    match hawdb_storage::file_io::hard_link(&owned.path, &target) {
+        Ok(()) => {
+            // Unlink only this call's temporary name while `target` retains
+            // the synced inode, then sync the directory so publication is durable.
+            drop(owned);
+            hawdb_storage::durability::sync_directory(projection)?;
+            match read_graph_binding(projection)? {
+                Some(winner) if winner == owner => Ok(GraphBindingRecordOutcome::Recorded),
+                Some(winner) => Err(unrelated_graph_binding_error(projection, &winner, owner)),
+                None => Err(malformed(
+                    projection,
+                    GRAPH_BINDING_MARKER,
+                    "disappeared immediately after publication",
+                )),
+            }
+        }
+        Err(error) if error.kind() == ErrorKind::AlreadyExists => {
+            // Another writer won the no-replace race; remove only our own
+            // temporary and verify the winning owner.
+            drop(owned);
+            match read_graph_binding(projection)? {
+                Some(winner) if winner == owner => {
+                    Ok(GraphBindingRecordOutcome::AlreadyBoundToSameOwner)
+                }
+                Some(winner) => Err(unrelated_graph_binding_error(projection, &winner, owner)),
+                None => Err(malformed(
+                    projection,
+                    GRAPH_BINDING_MARKER,
+                    "absent after concurrent publication race",
+                )),
+            }
+        }
+        Err(error) => Err(error.into()),
+    }
 }
 
 fn read_bounded(projection: &Path, name: &str) -> Result<Option<String>> {
-    let file = match File::open(projection.join(name)) {
+    let file = match hawdb_storage::file_io::File::open(projection.join(name)) {
         Ok(file) => file,
         Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(error.into()),
@@ -388,21 +465,128 @@ fn read_bounded(projection: &Path, name: &str) -> Result<Option<String>> {
     Ok(Some(text))
 }
 
+const MAX_TEMP_ATTEMPTS: usize = 64;
+
+static TEMP_SEQUENCE: AtomicU64 = AtomicU64::new(0);
+
+#[cfg(test)]
+thread_local! {
+    static TEMP_SUBDIR_OVERRIDE: std::cell::RefCell<Option<String>> =
+        const { std::cell::RefCell::new(None) };
+    static TEMP_SEQUENCE_OVERRIDE: std::cell::Cell<Option<u64>> =
+        const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+pub(crate) struct TempSubdirOverrideGuard;
+
+#[cfg(test)]
+impl TempSubdirOverrideGuard {
+    pub(crate) fn set(subdir: String) -> Self {
+        TEMP_SUBDIR_OVERRIDE.with(|cell| {
+            *cell.borrow_mut() = Some(subdir);
+        });
+        Self
+    }
+}
+
+#[cfg(test)]
+impl Drop for TempSubdirOverrideGuard {
+    fn drop(&mut self) {
+        TEMP_SUBDIR_OVERRIDE.with(|cell| {
+            *cell.borrow_mut() = None;
+        });
+    }
+}
+
+/// Owned temporary file created exclusively by this call. Only removes the path
+/// on drop while still armed, never deleting pre-existing files on `AlreadyExists`.
+struct OwnedTempFile {
+    path: PathBuf,
+    active: bool,
+}
+
+impl OwnedTempFile {
+    fn disarm(&mut self) {
+        self.active = false;
+    }
+}
+
+impl Drop for OwnedTempFile {
+    fn drop(&mut self) {
+        if self.active {
+            let _ = hawdb_storage::file_io::remove_file(&self.path);
+        }
+    }
+}
+
+fn next_temp_sequence() -> u64 {
+    #[cfg(test)]
+    if let Some(sequence) = TEMP_SEQUENCE_OVERRIDE.with(|cell| {
+        cell.get().inspect(|current| {
+            cell.set(Some(current.wrapping_add(1)));
+        })
+    }) {
+        return sequence;
+    }
+    TEMP_SEQUENCE.fetch_add(1, Ordering::Relaxed)
+}
+
+fn temp_path(projection: &Path, name: &str, pid: u32, sequence: u64) -> PathBuf {
+    #[cfg(test)]
+    if let Some(parent) = TEMP_SUBDIR_OVERRIDE.with(|cell| cell.borrow().clone()) {
+        return projection
+            .join(parent)
+            .join(format!("{name}.tmp.{pid}.{sequence}"));
+    }
+    projection.join(format!("{name}.tmp.{pid}.{sequence}"))
+}
+
+fn create_exclusive_temp(projection: &Path, name: &str, text: &str) -> Result<OwnedTempFile> {
+    let pid = std::process::id();
+    let mut last_exists: Option<std::io::Error> = None;
+    for _ in 0..MAX_TEMP_ATTEMPTS {
+        let sequence = next_temp_sequence();
+        let temporary = temp_path(projection, name, pid, sequence);
+        match hawdb_storage::file_io::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&temporary)
+        {
+            Ok(mut file) => {
+                let owned = OwnedTempFile {
+                    path: temporary,
+                    active: true,
+                };
+                file.write_all(text.as_bytes())?;
+                file.sync_all()?;
+                drop(file);
+                return Ok(owned);
+            }
+            Err(error) if error.kind() == ErrorKind::AlreadyExists => {
+                // Never delete or truncate a pre-existing temporary not created
+                // by this call; allocate a fresh sequence instead.
+                last_exists = Some(error);
+            }
+            Err(error) => return Err(error.into()),
+        }
+    }
+    Err(last_exists
+        .unwrap_or_else(|| {
+            std::io::Error::new(
+                ErrorKind::AlreadyExists,
+                format!("exhausted exclusive temporary names for marker {name}"),
+            )
+        })
+        .into())
+}
+
 fn write_durably(projection: &Path, name: &str, text: &str) -> Result<()> {
     let target = projection.join(name);
-    let temporary = projection.join(format!("{name}.tmp.{}", std::process::id()));
-    let written = (|| -> std::io::Result<()> {
-        {
-            let mut file = File::create(&temporary)?;
-            file.write_all(text.as_bytes())?;
-            file.sync_all()?;
-        }
-        hawdb_storage::durability::durable_replace_file(&temporary, &target)
-    })();
-    if written.is_err() {
-        let _ = fs::remove_file(&temporary);
-    }
-    Ok(written?)
+    let mut owned = create_exclusive_temp(projection, name, text)?;
+    hawdb_storage::durability::durable_replace_file(&owned.path, &target)?;
+    owned.disarm();
+    Ok(())
 }
 
 fn names(kinds: &BTreeSet<SearchProjectionKind>) -> Vec<String> {
@@ -420,6 +604,22 @@ fn malformed(projection: &Path, name: &str, problem: &str) -> HawDBError {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
+
+    struct TempSequenceOverrideGuard;
+
+    impl TempSequenceOverrideGuard {
+        fn set(start: u64) -> Self {
+            TEMP_SEQUENCE_OVERRIDE.with(|cell| cell.set(Some(start)));
+            Self
+        }
+    }
+
+    impl Drop for TempSequenceOverrideGuard {
+        fn drop(&mut self) {
+            TEMP_SEQUENCE_OVERRIDE.with(|cell| cell.set(None));
+        }
+    }
 
     fn directory(name: &str) -> std::path::PathBuf {
         let path = std::env::temp_dir().join(format!(
@@ -632,6 +832,178 @@ mod tests {
                 Err(HawDBError::SearchProjectionOwnershipMarkerCorrupt { .. })
             ));
         }
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn concurrent_graph_binding_adoption_with_different_owners_elects_one_winner() {
+        use std::sync::{Arc, Barrier};
+
+        let root = Arc::new(directory("concurrent-graph-binding"));
+        let owner_a = "branch:proj-a:main";
+        let owner_b = "branch:proj-b:main";
+        let threads_per_owner = 4usize;
+        let barrier = Arc::new(Barrier::new(threads_per_owner * 2));
+
+        let mut handles = Vec::with_capacity(threads_per_owner * 2);
+        for idx in 0..(threads_per_owner * 2) {
+            let root = Arc::clone(&root);
+            let barrier = Arc::clone(&barrier);
+            let owner = if idx % 2 == 0 { owner_a } else { owner_b };
+            handles.push(std::thread::spawn(move || {
+                barrier.wait();
+                (owner, record_graph_binding_if_absent(&root, owner))
+            }));
+        }
+
+        let results: Vec<(&str, Result<GraphBindingRecordOutcome>)> = handles
+            .into_iter()
+            .map(|handle| handle.join().unwrap())
+            .collect();
+
+        let winner = read_graph_binding(&root)
+            .unwrap()
+            .expect("exactly one winner must publish .search_projection.graph_binding");
+        assert!(
+            winner == owner_a || winner == owner_b,
+            "unexpected winner identity: {winner}"
+        );
+
+        let mut recorded_count = 0usize;
+        let mut same_owner_count = 0usize;
+        let mut refused_count = 0usize;
+        for (owner, outcome) in results {
+            if owner == winner {
+                match outcome.expect("winning owner calls must succeed") {
+                    GraphBindingRecordOutcome::Recorded => recorded_count += 1,
+                    GraphBindingRecordOutcome::AlreadyBoundToSameOwner => same_owner_count += 1,
+                }
+            } else {
+                let err = outcome.expect_err("losing owner calls must be refused");
+                assert!(
+                    err.to_string().contains("unrelated graph lease"),
+                    "expected unrelated graph lease refusal for losing owner {owner}, got: {err:?}"
+                );
+                refused_count += 1;
+            }
+        }
+        assert_eq!(recorded_count, 1, "exactly one call must win publication");
+        assert_eq!(same_owner_count, threads_per_owner - 1);
+        assert_eq!(refused_count, threads_per_owner);
+
+        // No temporary files may remain behind after the concurrent race.
+        let mut entries: Vec<String> = fs::read_dir(&*root)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        entries.sort();
+        assert_eq!(entries, vec![GRAPH_BINDING_MARKER.to_string()]);
+        fs::remove_dir_all(&*root).unwrap();
+    }
+
+    #[test]
+    fn pre_existing_temp_sentinel_is_preserved_and_never_deleted_on_success_or_failure() {
+        let root = directory("temp-sentinel");
+        let pid = std::process::id();
+        let sentinel_bytes = b"pre-existing-sentinel-owned-by-another-caller";
+
+        // 1. A pre-existing sentinel at the first candidate temp name for
+        //    both kinds-marker writes (`write_durably`) and graph-binding
+        //    publication (`record_graph_binding_if_absent`) must never be
+        //    truncated or deleted; the call advances to a fresh exclusive temp.
+        {
+            let _seq = TempSequenceOverrideGuard::set(100);
+            let kinds_sentinel = root.join(format!("{MARKER}.tmp.{pid}.100"));
+            fs::write(&kinds_sentinel, sentinel_bytes).unwrap();
+
+            let owned = BTreeSet::from([SearchProjectionKind::Memory]);
+            write_record(&root, &owned).unwrap();
+            assert_eq!(read_recorded_kinds(&root).unwrap(), Some(owned));
+            assert_eq!(
+                fs::read(&kinds_sentinel).unwrap(),
+                sentinel_bytes,
+                "pre-existing sentinel for kinds marker must stay intact"
+            );
+        }
+
+        {
+            let _seq = TempSequenceOverrideGuard::set(200);
+            let binding_sentinel = root.join(format!("{GRAPH_BINDING_MARKER}.tmp.{pid}.200"));
+            fs::write(&binding_sentinel, sentinel_bytes).unwrap();
+
+            assert_eq!(
+                record_graph_binding_if_absent(&root, "branch:proj-a:main").unwrap(),
+                GraphBindingRecordOutcome::Recorded
+            );
+            assert_eq!(
+                read_graph_binding(&root).unwrap().as_deref(),
+                Some("branch:proj-a:main")
+            );
+            assert_eq!(
+                fs::read(&binding_sentinel).unwrap(),
+                sentinel_bytes,
+                "pre-existing sentinel for graph binding marker must stay intact"
+            );
+        }
+
+        // 2. When every candidate temp path is occupied by pre-existing
+        //    sentinels, the write fails with AlreadyExists and deletes NONE of
+        //    the pre-existing sentinels.
+        {
+            let exhaust_root = directory("temp-sentinel-exhaust");
+            let _seq = TempSequenceOverrideGuard::set(500);
+            let mut sentinels = Vec::with_capacity(MAX_TEMP_ATTEMPTS);
+            for offset in 0..MAX_TEMP_ATTEMPTS {
+                let path = exhaust_root.join(format!("{MARKER}.tmp.{pid}.{}", 500 + offset as u64));
+                fs::write(&path, sentinel_bytes).unwrap();
+                sentinels.push(path);
+            }
+            let err = write_record(
+                &exhaust_root,
+                &BTreeSet::from([SearchProjectionKind::Memory]),
+            )
+            .unwrap_err();
+            assert!(
+                matches!(err, HawDBError::Storage(_))
+                    && err.to_string().to_lowercase().contains("exists"),
+                "expected AlreadyExists storage error when all candidate temp names are taken, got: {err:?}"
+            );
+            for sentinel in &sentinels {
+                assert_eq!(
+                    fs::read(sentinel).unwrap(),
+                    sentinel_bytes,
+                    "failed write must never remove pre-existing sentinel {}",
+                    sentinel.display()
+                );
+            }
+            fs::remove_dir_all(exhaust_root).unwrap();
+        }
+
+        // 3. When publication fails AFTER creating this call's own temporary
+        //    (target blocked by a directory), ONLY this call's created
+        //    temporary is removed while a pre-existing sentinel remains intact.
+        {
+            let fail_root = directory("temp-sentinel-publish-fail");
+            let _seq = TempSequenceOverrideGuard::set(700);
+            fs::create_dir(fail_root.join(MARKER)).unwrap();
+            let sentinel = fail_root.join(format!("{MARKER}.tmp.{pid}.700"));
+            fs::write(&sentinel, sentinel_bytes).unwrap();
+
+            assert!(
+                write_record(&fail_root, &BTreeSet::from([SearchProjectionKind::Memory])).is_err()
+            );
+            assert_eq!(
+                fs::read(&sentinel).unwrap(),
+                sentinel_bytes,
+                "pre-existing sentinel must survive publish failure"
+            );
+            assert!(
+                !fail_root.join(format!("{MARKER}.tmp.{pid}.701")).exists(),
+                "owned temporary created by this failing call must be cleaned up"
+            );
+            fs::remove_dir_all(fail_root).unwrap();
+        }
+
         fs::remove_dir_all(root).unwrap();
     }
 }

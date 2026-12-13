@@ -359,13 +359,14 @@ mod metadata_blocks;
 mod metadata_query;
 mod migration;
 use migration::VectorStorageMode;
+#[doc(hidden)]
+pub use migration::{
+    adopt_legacy_graph_binding, preflight_startup_storage_migration, StartupMigrationOwnership,
+    StartupSearchStorageMigration,
+};
 #[cfg(feature = "test-support")]
 pub use migration::{
     inject_migration_fail_before_publish_for_tests, set_migration_before_publish_hook_for_tests,
-};
-#[doc(hidden)]
-pub use migration::{
-    preflight_startup_storage_migration, StartupMigrationOwnership, StartupSearchStorageMigration,
 };
 pub use migration::{
     SearchOutOfCoreStorageFormat, SearchStorageMigrationOptions, SearchStorageMigrationReport,

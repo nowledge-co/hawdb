@@ -293,6 +293,32 @@ impl StartupMigrationOwnership {
     }
 }
 
+/// Explicitly adopts an existing legacy external search projection directory
+/// (lacking `.search_projection.graph_binding`) under `ownership`, serialized
+/// through the projection's publish lease and atomic no-replace publication.
+///
+/// Returns `Ok(true)` when `.search_projection.graph_binding` was newly
+/// created, `Ok(false)` when it was already bound to the same owner, and an
+/// error without modifying disk when bound to a different graph database or
+/// when another publisher/migration holds the projection lease.
+#[doc(hidden)]
+pub fn adopt_legacy_graph_binding(
+    root: impl AsRef<Path>,
+    ownership: &StartupMigrationOwnership,
+) -> Result<bool> {
+    let root = root.as_ref();
+    let _publish_lease = publish_lease::SearchProjectionPublishLease::acquire(root)?;
+    match crate::projection_ownership::record_graph_binding_if_absent(
+        root,
+        ownership.binding_identity(),
+    )? {
+        crate::projection_ownership::GraphBindingRecordOutcome::Recorded => Ok(true),
+        crate::projection_ownership::GraphBindingRecordOutcome::AlreadyBoundToSameOwner => {
+            Ok(false)
+        }
+    }
+}
+
 /// Opaque preflighted pre-ready startup search storage migration holding
 /// exclusive cross-process reader and publication ownership until
 /// [`Self::execute`] commits and verifies or `Drop` releases ownership cleanly.

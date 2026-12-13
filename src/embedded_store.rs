@@ -2945,7 +2945,6 @@ impl EmbeddedStore {
         let Some(path) = options.search_projection_path.as_ref() else {
             return Ok((Self::new(graph, None), report));
         };
-        let may_record_graph_binding = options.may_record_externally_owned_search_kinds();
         match &options.search_projection_open_mode {
             SearchProjectionOpenMode::FullResidencyMaintenance => {
                 let mut projection = SearchProjection::open(path)?;
@@ -2954,14 +2953,6 @@ impl EmbeddedStore {
                         .search_range_read_config
                         .unwrap_or(default_search_range_read_config),
                 );
-                if may_record_graph_binding
-                    && let Ok(lease) = graph.database().exclusive_directory_lease()
-                    && let Some(binding) = lease.graph_binding_identity()?
-                {
-                    crate::search::projection_ownership::record_graph_binding_if_absent(
-                        path, &binding,
-                    )?;
-                }
                 report.search_projection_opened = true;
                 Ok((Self::new(graph, Some(projection)), report))
             }
@@ -2971,17 +2962,7 @@ impl EmbeddedStore {
                         let (projection, migration_report) = preflighted.execute()?;
                         (projection, Some(migration_report))
                     }
-                    PreflightedIncrementalSearch::Opened(projection) => {
-                        if may_record_graph_binding
-                            && let Ok(lease) = graph.database().exclusive_directory_lease()
-                            && let Some(binding) = lease.graph_binding_identity()?
-                        {
-                            crate::search::projection_ownership::record_graph_binding_if_absent(
-                                path, &binding,
-                            )?;
-                        }
-                        (*projection, None)
-                    }
+                    PreflightedIncrementalSearch::Opened(projection) => (*projection, None),
                     PreflightedIncrementalSearch::None => {
                         unreachable!("incremental maintenance was preflighted above")
                     }
@@ -3083,6 +3064,48 @@ impl EmbeddedStore {
         &self,
     ) -> Option<&crate::SearchStorageMigrationReport> {
         self.startup_search_storage_migration_report.as_ref()
+    }
+
+    /// Explicitly adopts an existing legacy external out-of-core search
+    /// projection (created before `.search_projection.graph_binding` existed)
+    /// under this writable store's graph database identity.
+    ///
+    /// Ordinary opens never claim unbound legacy projections automatically.
+    /// Hosts upgrading a pre-existing external projection with
+    /// [`EmbeddedStoreOpenOptions::with_search_storage_format_migration`] must
+    /// either rebuild the projection from the owning graph or invoke this
+    /// explicit host-authorized adoption step once on the owning writable
+    /// store.
+    ///
+    /// Returns `Ok(true)` when `.search_projection.graph_binding` was newly
+    /// created, `Ok(false)` when it was already bound to this same graph, and
+    /// an error without modifying disk when the store is read-only, has no
+    /// writable incremental out-of-core projection, or the projection is
+    /// already bound to a different graph database.
+    pub fn adopt_legacy_search_projection_binding(&self) -> Result<bool> {
+        if matches!(self.graph.mode(), GraphMode::ShadowReadOnly) {
+            return Err(HawDBError::Semantic(
+                "legacy search projection binding adoption requires a writable graph mode".into(),
+            ));
+        }
+        let projection_path = self
+            .out_of_core_search_projection()
+            .and_then(|projection| projection.maintenance.as_ref().map(|(path, _)| path.as_path()))
+            .ok_or_else(|| {
+                HawDBError::Semantic(
+                    "legacy search projection binding adoption requires a writable incremental out-of-core search projection"
+                        .into(),
+                )
+            })?;
+        let lease = self.graph.database().exclusive_directory_lease()?;
+        let ownership =
+            crate::search::__startup_migration_internal::StartupMigrationOwnership::from_database_lease(
+                &lease,
+            )?;
+        crate::search::__startup_migration_internal::adopt_legacy_graph_binding(
+            projection_path,
+            &ownership,
+        )
     }
 
     /// Applies a projection delta and checkpoints it before acknowledging

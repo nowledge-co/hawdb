@@ -714,6 +714,14 @@ impl EmbeddedStoreHandle {
             .cloned())
     }
 
+    /// Explicitly adopts an existing legacy external out-of-core search
+    /// projection under this writable store's graph database identity.
+    ///
+    /// See [`EmbeddedStore::adopt_legacy_search_projection_binding`].
+    pub fn adopt_legacy_search_projection_binding(&self) -> Result<bool> {
+        self.read_store()?.adopt_legacy_search_projection_binding()
+    }
+
     /// Effective read ceilings this handle enforces after configuration
     /// defaults are applied.
     ///

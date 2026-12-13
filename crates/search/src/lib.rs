@@ -116,7 +116,7 @@ pub use out_of_core::{
 #[doc(hidden)]
 pub mod __startup_migration_internal {
     pub use crate::out_of_core::{
-        preflight_startup_storage_migration, StartupMigrationOwnership,
+        adopt_legacy_graph_binding, preflight_startup_storage_migration, StartupMigrationOwnership,
         StartupSearchStorageMigration,
     };
 }

@@ -188,7 +188,11 @@ fn startup_default_preserves_compatible_format_and_authorized_upgrade_is_idempot
         "fixture must start as Compatible v3"
     );
 
-    // 1. Default startup (no migration option) preserves Compatible v3 unchanged.
+    // 1. Default startup (no migration option) preserves Compatible v3 unchanged
+    //    and does NOT silently claim an unbound legacy projection.
+    let binding_marker = fixture
+        .search
+        .join(crate::search::projection_ownership::GRAPH_BINDING_MARKER);
     {
         let (handle, open_report) = EmbeddedStoreHandle::open_with_options(incremental_options(
             &fixture,
@@ -203,6 +207,16 @@ fn startup_default_preserves_compatible_format_and_authorized_upgrade_is_idempot
             .unwrap()
             .is_none());
         assert_eq!(std::fs::read(&selector_path).unwrap(), initial_selector);
+        assert!(
+            !binding_marker.exists(),
+            "ordinary writable open must not silently mint .search_projection.graph_binding"
+        );
+
+        // Explicit host-authorized legacy adoption binds the projection once
+        // and is idempotent on repeat calls.
+        assert!(handle.adopt_legacy_search_projection_binding().unwrap());
+        assert!(!handle.adopt_legacy_search_projection_binding().unwrap());
+        assert!(binding_marker.exists());
     }
 
     // 2. Authorized startup upgrade (`v3 -> v6 CompactDeduplicated`) runs before
@@ -967,8 +981,15 @@ fn startup_migration_rejects_unrelated_and_unverified_legacy_pairings() {
     seed_compatible_projection(&fixture_b.search, &docs);
 
     let selector_path = fixture_b.search.join(SELECTOR_FILE);
+    let binding_marker_path = fixture_b
+        .search
+        .join(crate::search::projection_ownership::GRAPH_BINDING_MARKER);
     let before_selector = std::fs::read(&selector_path).unwrap();
     let before_entries = non_lock_entries(&fixture_b.search);
+    assert!(
+        !binding_marker_path.exists(),
+        "legacy fixture must start without .search_projection.graph_binding"
+    );
 
     let fixture_a = StartupFixture::new("startup_search_mig_pairing_a");
     seed_graph_with_uncheckpointed_writes(&fixture_a.graph);
@@ -978,9 +999,10 @@ fn startup_migration_rejects_unrelated_and_unverified_legacy_pairings() {
 
     // 1. Hold graph B open in graph-only mode while projection B is an
     //    unverified legacy external projection (no `.search_projection.graph_binding`).
-    //    Submitting unrelated lease A with projection B — via either the hidden
-    //    internal preflight OR EmbeddedStoreHandle — must be refused before
-    //    creating any stage or modifying the selector.
+    //    Submitting unrelated lease A with projection B — directly, OR via the
+    //    two-open sequence (ordinary writable open without migration followed
+    //    by retrying with migration) — must never silently mint graph A's
+    //    binding and must be refused before staging or modifying the selector.
     {
         let mut cfg_b = DatabaseConfig::default();
         cfg_b.runtime_capabilities.background_maintenance = false;
@@ -989,6 +1011,11 @@ fn startup_migration_rejects_unrelated_and_unverified_legacy_pairings() {
                 .with_database_config(cfg_b),
         )
         .unwrap();
+        // Graph-only handle cannot adopt a search projection binding.
+        assert!(matches!(
+            graph_only_b.adopt_legacy_search_projection_binding(),
+            Err(HawDBError::Semantic(_))
+        ));
 
         let mut cfg_a = DatabaseConfig::default();
         cfg_a.runtime_capabilities.background_maintenance = false;
@@ -1026,13 +1053,47 @@ fn startup_migration_rejects_unrelated_and_unverified_legacy_pairings() {
             GraphMode::WritableCutover,
         )
         .with_incremental_search_maintenance(IncrementalSearchMaintenanceOptions::default())
-        .with_database_config(cfg_a)
+        .with_database_config(cfg_a.clone())
         .with_search_storage_format_migration(mig_options.clone());
-        let store_err = EmbeddedStoreHandle::open_with_options(mismatched_store_options)
+        let store_err = EmbeddedStoreHandle::open_with_options(mismatched_store_options.clone())
             .expect_err("EmbeddedStore startup migration on unverified legacy external projection must be refused");
         assert!(
             store_err.to_string().contains("no verified graph binding"),
             "expected unverified graph binding refusal, got: {store_err:?}"
+        );
+        assert!(!binding_marker_path.exists());
+        assert_eq!(std::fs::read(&selector_path).unwrap(), before_selector);
+        assert_eq!(non_lock_entries(&fixture_b.search), before_entries);
+
+        // Two-open sequence while graph B stays open graph-only:
+        // Open graph A with legacy projection B using ordinary incremental
+        // options WITHOUT migration, close it, then retry A+B WITH migration.
+        // The ordinary open must NOT mint graph A's binding, and the retry
+        // must still be refused with marker absent and selector unchanged.
+        {
+            let plain_a_b = EmbeddedStoreOpenOptions::with_search_projection(
+                &fixture_a.graph,
+                &fixture_b.search,
+                GraphMode::WritableCutover,
+            )
+            .with_incremental_search_maintenance(IncrementalSearchMaintenanceOptions::default())
+            .with_database_config(cfg_a);
+            let (plain_handle, _) = EmbeddedStoreHandle::open_with_options(plain_a_b).unwrap();
+            drop(plain_handle);
+        }
+        assert!(
+            !binding_marker_path.exists(),
+            "ordinary writable open on (graph A, legacy projection B) must NOT write .search_projection.graph_binding"
+        );
+        let retry_err = EmbeddedStoreHandle::open_with_options(mismatched_store_options)
+            .expect_err("retrying A+B with migration after ordinary open must still be refused");
+        assert!(
+            retry_err.to_string().contains("no verified graph binding"),
+            "expected unverified graph binding refusal after two-open sequence, got: {retry_err:?}"
+        );
+        assert!(
+            !binding_marker_path.exists(),
+            "marker must remain absent after refused two-open sequence"
         );
         assert_eq!(std::fs::read(&selector_path).unwrap(), before_selector);
         assert_eq!(non_lock_entries(&fixture_b.search), before_entries);
@@ -1043,20 +1104,26 @@ fn startup_migration_rejects_unrelated_and_unverified_legacy_pairings() {
         assert_eq!(rows.output.rows[0].get("n"), Some(&Value::Int(8)));
     }
 
-    // 2. Normal writable open on the real (graph B, projection B) pair durably
-    //    records `.search_projection.graph_binding` for graph B.
-    {
-        let (_handle_b, _) = EmbeddedStoreHandle::open_with_options(incremental_options(
+    // 2. Explicit host-authorized legacy adoption on the true (graph B,
+    //    projection B) pair durably records `.search_projection.graph_binding`
+    //    for graph B (ordinary open alone still leaves it absent).
+    let bound_marker_bytes = {
+        let (handle_b, _) = EmbeddedStoreHandle::open_with_options(incremental_options(
             &fixture_b,
             IncrementalSearchMaintenanceOptions::default(),
             None,
         ))
         .unwrap();
-    }
+        assert!(!binding_marker_path.exists());
+        assert!(handle_b.adopt_legacy_search_projection_binding().unwrap());
+        assert!(!handle_b.adopt_legacy_search_projection_binding().unwrap());
+        std::fs::read(&binding_marker_path).unwrap()
+    };
 
     // 3. Hold graph B open in graph-only mode again; submitting unrelated
     //    lease A against now-bound projection B must be refused before staging
-    //    or selector changes via both low-level preflight and EmbeddedStore.
+    //    or selector changes via low-level preflight, EmbeddedStore migration,
+    //    AND attempted adoption from graph A.
     {
         let mut cfg_b = DatabaseConfig::default();
         cfg_b.runtime_capabilities.background_maintenance = false;
@@ -1100,13 +1167,39 @@ fn startup_migration_rejects_unrelated_and_unverified_legacy_pairings() {
             GraphMode::WritableCutover,
         )
         .with_incremental_search_maintenance(IncrementalSearchMaintenanceOptions::default())
-        .with_database_config(cfg_a)
+        .with_database_config(cfg_a.clone())
         .with_search_storage_format_migration(mig_options.clone());
         let store_err = EmbeddedStoreHandle::open_with_options(mismatched_store_options)
             .expect_err("EmbeddedStore with graph A must be refused against bound projection B");
         assert!(
             store_err.to_string().contains("unrelated graph lease"),
             "expected unrelated graph lease refusal, got: {store_err:?}"
+        );
+
+        // Even explicit adoption from unrelated graph A must refuse without
+        // modifying graph B's binding marker or selector.
+        {
+            let plain_a_b = EmbeddedStoreOpenOptions::with_search_projection(
+                &fixture_a.graph,
+                &fixture_b.search,
+                GraphMode::WritableCutover,
+            )
+            .with_incremental_search_maintenance(IncrementalSearchMaintenanceOptions::default())
+            .with_database_config(cfg_a);
+            let (plain_handle, _) = EmbeddedStoreHandle::open_with_options(plain_a_b).unwrap();
+            let adopt_err = plain_handle
+                .adopt_legacy_search_projection_binding()
+                .expect_err("adoption from unrelated graph A must fail");
+            assert!(
+                adopt_err.to_string().contains("unrelated graph lease"),
+                "expected unrelated graph lease refusal on adoption, got: {adopt_err:?}"
+            );
+        }
+
+        assert_eq!(
+            std::fs::read(&binding_marker_path).unwrap(),
+            bound_marker_bytes,
+            "bound marker must remain byte-identical after all refused A+B attempts"
         );
         assert_eq!(std::fs::read(&selector_path).unwrap(), before_selector);
         assert_eq!(non_lock_entries(&fixture_b.search), before_entries);
