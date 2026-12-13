@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 # Copyright 2026 Nowledge
 # SPDX-License-Identifier: Apache-2.0
+
 """Every generated root unit partition target must be run by somebody.
 
 A `hawdb_unit_<partition>_tests` target that is not part of the
@@ -45,7 +46,7 @@ for partition in partitions:
     if target in in_suite:
         continue
     if not any(
-        f"//:{target}" in line and ("ci/skein-" in line or "Prow" in line) for line in index.splitlines()
+        f"//:{target}" in line and "ci/skein-" in line for line in index.splitlines()
     ):
         missing.append(target)
 if missing:
