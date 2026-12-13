@@ -145,7 +145,12 @@ overlapping old and new buffers. TopN remains capped by its cutoff.
 For encoded keys, an elastic final merge of up to eight known runs may
 stream directly to output. The decision reserves reader descriptors and
 workspace with head and output headroom before skipping a pass. Reservations
-survive into replay. Missing bounds or a capacity refusal keep the normal
+survive into replay. Between completed waves the same check covers flushed
+outputs and untouched inputs together. This optional shortcut also caps
+workspace at the projected grant less other live query charges, so it cannot
+use the full query limit to bypass competing demand. Ordinals order ties across
+the boundary. A partial level counts once when it reaches direct replay.
+Missing bounds or a capacity refusal keep the normal
 compaction path. Partial final groups can use their exact width under the
 same checks, avoiding an extra level for a seven-run remainder. Expression
 keys and the fixed path retain their existing merge strategy.

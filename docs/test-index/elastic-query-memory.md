@@ -150,6 +150,9 @@ The elastic encoded merge fixture checks a seven-run tail with enough
 workspace for a single compaction pass, exact rows and cleanup on cancellation.
 Final replay tests require zero rewrite with eight admitted readers, bounded
 compaction with only three descriptors, exact SKIP/LIMIT and full release.
+With nine descriptors and twelve tied runs, a single eight-way merge must
+leave the other four inputs untouched. Check cumulative runs, logical writes,
+all twelve ordinals and release of every reader and charge.
 The spill codec control copies an interned fixed-mode record to an elastic
 run, verifies exact re-encoding and cleanup, and checks the elastic writer's
 inline-key representation.

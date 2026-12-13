@@ -1940,7 +1940,8 @@ fn elastic_encoded_merge_preserves_wide_rows_under_competing_grants() {
 fn elastic_final_replay_holds_descriptors_or_compacts_before_output() {
     use hawdb_qos::unstable::{ElasticMemoryPolicy, ElasticMemoryPool};
 
-    for descriptors in [3, 8] {
+    for (descriptors, count) in [(3, 8), (8, 8), (9, 12)] {
+        let partial_wave = count == 12;
         let directory = Directory::new();
         let files = crate::spill::pool::test_descriptors::TestSpillDescriptors::new(
             &directory.0,
@@ -1974,14 +1975,25 @@ fn elastic_final_replay_holds_descriptors_or_compacts_before_output() {
             key: SortKey::Column("key".into()),
             direction: SortDirection::Asc,
         }];
-        let row = |key| Binding::scalar("key", Value::Int(key));
+        // The partial wave splits one tie group across the output and tail.
+        let sort_key = |ordinal| if partial_wave { 0 } else { ordinal };
+        let row = |ordinal| {
+            if partial_wave {
+                Binding::values(BTreeMap::from([
+                    ("key".into(), Value::Int(sort_key(ordinal))),
+                    ("id".into(), Value::Int(ordinal)),
+                ]))
+            } else {
+                Binding::scalar("key", Value::Int(ordinal))
+            }
+        };
         let mut runs = Vec::new();
-        for key in (0..8).rev() {
+        for key in (0..count).rev() {
             runs.push(
                 spill_sort_run(
                     &mut vec![SortRunRow {
                         ordinal: key as u64,
-                        sort_values: vec![(Value::Int(key), SortDirection::Asc)],
+                        sort_values: vec![(Value::Int(sort_key(key)), SortDirection::Asc)],
                         binding: row(key),
                     }],
                     &mut spill,
@@ -2000,6 +2012,15 @@ fn elastic_final_replay_holds_descriptors_or_compacts_before_output() {
             assert_eq!(runs.len(), 8);
             assert_eq!(spill.used_bytes(), before);
             assert_eq!(owner.memory_events().completed_compaction_passes, 0);
+        } else if partial_wave {
+            // One eight-way merge leaves four original runs. They can
+            // replay alongside its output without a second write.
+            assert!(replay.is_some());
+            assert_eq!(runs.len(), 5);
+            assert_eq!(spill.run_count(), 13);
+            assert_eq!(owner.memory_events().completed_compaction_passes, 1);
+            assert!(spill.used_bytes() > before);
+            assert!(spill.used_bytes() < before * 2);
         } else {
             assert!(runs.len() <= 3);
             assert!(spill.used_bytes() > before);
@@ -2019,7 +2040,7 @@ fn elastic_final_replay_holds_descriptors_or_compacts_before_output() {
                     memory.batch_payload_bytes,
                     &ledger,
                 ),
-                (1, 5),
+                if partial_wave { (0, 12) } else { (1, 5) },
                 replay,
                 &mut |batch| {
                     rows.extend(batch);
@@ -2027,7 +2048,8 @@ fn elastic_final_replay_holds_descriptors_or_compacts_before_output() {
                 },
             )
             .unwrap();
-        assert_eq!(rows, (1..6).map(row).collect::<Vec<_>>());
+        let expected = if partial_wave { 0..12 } else { 1..6 };
+        assert_eq!(rows, expected.map(row).collect::<Vec<_>>());
         assert!(files.metrics().high_water <= descriptors);
         drop(runs);
         assert_eq!(ledger.snapshot().used_bytes, 0);

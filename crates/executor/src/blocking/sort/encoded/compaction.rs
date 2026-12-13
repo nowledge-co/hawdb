@@ -27,7 +27,7 @@ pub(super) fn compact(
     while runs.len() > 2 {
         if direct_output && elastic && runs.len() <= MAX_DIRECT_RUNS {
             runtime_checkpoint(merge.task)?;
-            if let Some(replay) = merge.try_replay(&runs, budget.get())? {
+            if let Some(replay) = merge.try_replay(runs.iter(), budget.get())? {
                 return Ok((runs, Some(replay)));
             }
         }
@@ -40,15 +40,7 @@ pub(super) fn compact(
                 &runs,
                 direct_output,
                 budget.get(),
-                task.memory_benefit_target(account.query_budget_bytes().get() as u64)
-                    .saturating_sub(
-                        account
-                            .query_budget_bytes()
-                            .get()
-                            .saturating_sub(account.query_available_bytes())
-                            as u64,
-                    )
-                    .min(budget.get() as u64),
+                projected_workspace(task, account, budget) as u64,
             )?;
             task.observe_memory_benefit(benefit)
         });
@@ -56,6 +48,23 @@ pub(super) fn compact(
         let mut merged = Vec::new();
         while pending.len() > 1 {
             runtime_checkpoint(merge.task)?;
+            // Completed outputs and untouched inputs share the same ordinal
+            // space. Stop rewriting the tail when all remaining heads fit.
+            // Keep both inventories intact until replay admission succeeds.
+            if direct_output
+                && elastic
+                && !merged.is_empty()
+                && merged.len() + pending.len() <= MAX_DIRECT_RUNS
+                && let Some(task) = merge.task
+                && let Some(replay) = merge.try_replay(
+                    merged.iter().chain(pending.as_slice()),
+                    projected_workspace(task, account, budget),
+                )?
+            {
+                merged.extend(pending);
+                pass.complete();
+                return Ok((merged, Some(replay)));
+            }
             let mut wave = Vec::with_capacity(workers.get());
             // Descriptor guards stay on the admitting thread. Each worker gets
             // its own captured inventory; all guards outlive the joined wave.
@@ -198,6 +207,19 @@ pub(super) fn compact(
         pass.complete();
     }
     Ok((runs, None))
+}
+
+// Optional work must fit after accounting for other live query charges
+// and outstanding demand from peers. Actual reservations still arbitrate.
+fn projected_workspace(
+    task: &RuntimeTaskContext,
+    account: &QueryMemoryAccount,
+    budget: NonZeroUsize,
+) -> usize {
+    let hard = account.query_budget_bytes().get();
+    let target = task.memory_benefit_target(hard as u64) as usize;
+    let used = hard.saturating_sub(account.query_available_bytes());
+    target.saturating_sub(used).min(budget.get())
 }
 
 fn merge_benefit(

@@ -237,21 +237,26 @@ impl<'a> Merge<'a> {
         compaction::compact(self, runs, budget, account, true)
     }
 
-    fn try_replay(&self, runs: &[spill::SpillRun], budget: usize) -> Result<Option<Replay>> {
-        if runs.iter().any(|run| {
+    fn try_replay<'r>(
+        &self,
+        runs: impl Iterator<Item = &'r spill::SpillRun> + Clone,
+        budget: usize,
+    ) -> Result<Option<Replay>> {
+        if runs.clone().any(|run| {
             run.sort_key_bytes() == 0 || run.staging_bytes() == 0 || run.merge_record_bytes() == 0
         }) {
             return Ok(None);
         }
+        let readers = runs.clone().count();
         let headroom = replay_headroom(runs);
         let available = budget.saturating_sub(headroom);
-        if available < Workspace::minimum_bytes(runs.len()) {
+        if available < Workspace::minimum_bytes(readers) {
             return Ok(None);
         }
         match Workspace::new(
             self.spill,
             self.io_account.as_ref(),
-            runs.len(),
+            readers,
             headroom,
             false,
             Some(available),
@@ -280,7 +285,7 @@ impl<'a> Merge<'a> {
                 self.spill,
                 self.io_account.as_ref(),
                 runs.len(),
-                replay_headroom(runs),
+                replay_headroom(runs.iter()),
                 false,
                 None,
             )?,
@@ -351,10 +356,9 @@ fn retained_bytes<'a>(runs: impl Iterator<Item = &'a spill::SpillRun>) -> usize 
     })
 }
 
-fn replay_headroom(runs: &[spill::SpillRun]) -> usize {
-    let retained = retained_bytes(runs.iter());
+fn replay_headroom<'r>(runs: impl Iterator<Item = &'r spill::SpillRun> + Clone) -> usize {
+    let retained = retained_bytes(runs.clone());
     let output_headroom = runs
-        .iter()
         .map(spill::SpillRun::merge_record_bytes)
         .max()
         .unwrap_or(0);
