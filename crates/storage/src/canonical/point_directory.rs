@@ -177,14 +177,20 @@ impl CanonicalSegmentReader {
         if let Some(lease) = cache.get_verified(&key, tag) {
             return Ok(lease.into_bytes());
         }
+        let mut memory = cache
+            .reserve_read_buffer(directory_bytes(segment)?)
+            .map_err(|error| CanonicalSegmentError::Source(error.to_string()))?;
         let directory = build_point_directory(bytes, self.manifest.generation, segment, records)?;
-        match cache.insert_verified(key, tag, directory) {
+        match cache.insert_verified_admitted(key, tag, directory, &mut memory) {
             Ok(lease) => Ok(lease.into_bytes()),
             Err(error) => {
                 let (reason, directory) = error.into_parts();
                 match reason {
                     SegmentCacheError::EntryTooLarge { .. }
-                    | SegmentCacheError::PinnedCapacity { .. } => Ok(directory.into()),
+                    | SegmentCacheError::PinnedCapacity { .. } => {
+                        SegmentBytes::from_admitted(directory, memory.take())
+                            .map_err(|error| CanonicalSegmentError::Source(error.to_string()))
+                    }
                     reason => Err(CanonicalSegmentError::Corrupt(format!(
                         "canonical point directory cache rejected segment {}: {reason}",
                         segment.segment_id
@@ -285,6 +291,12 @@ fn directory_entries(segment: &CanonicalSegmentDescriptor, stride: u32) -> usize
 }
 
 /// Walks and validates the complete segment framing and every record once.
+fn directory_bytes(segment: &CanonicalSegmentDescriptor) -> Result<usize, CanonicalSegmentError> {
+    directory_entries(segment, directory_stride(segment))
+        .checked_mul(ENTRY_BYTES)
+        .ok_or_else(|| CanonicalSegmentError::Corrupt("point directory size overflow".into()))
+}
+
 fn build_point_directory(
     bytes: &[u8],
     generation: ManifestGeneration,
@@ -292,9 +304,7 @@ fn build_point_directory(
     records: RecordValidation<'_>,
 ) -> Result<Vec<u8>, CanonicalSegmentError> {
     let stride = directory_stride(segment);
-    let length = directory_entries(segment, stride)
-        .checked_mul(ENTRY_BYTES)
-        .ok_or_else(|| CanonicalSegmentError::Corrupt("point directory size overflow".into()))?;
+    let length = directory_bytes(segment)?;
     let mut directory = Vec::new();
     directory.try_reserve_exact(length).map_err(|_| {
         CanonicalSegmentError::Source("canonical point directory allocation failed".into())

@@ -118,6 +118,9 @@ pub struct QueryMemoryLedger {
 struct QueryMemoryLedgerInner {
     budget_bytes: usize,
     budget_option: &'static str,
+    elastic_quantum: usize,
+    elastic_closed: Option<Arc<std::sync::atomic::AtomicBool>>,
+    reclaiming_local: std::sync::atomic::AtomicUsize,
     state: Mutex<QueryMemoryLedgerState>,
     next_reclaimer_id: AtomicU64,
     reclaimers: Mutex<Vec<(u64, Weak<dyn QueryMemoryReclaimer>)>>,
@@ -138,6 +141,40 @@ impl std::fmt::Debug for QueryMemoryLedgerInner {
 /// reallocating the table under the ledger lock.
 const INITIAL_ACCOUNT_CAPACITY: usize = 16;
 
+#[derive(Debug)]
+struct ElasticLedgerAdmission {
+    controller: Arc<dyn hawdb_core::RuntimeMemoryController>,
+    quantum: usize,
+    closed: Option<Arc<std::sync::atomic::AtomicBool>>,
+    admitted: Option<Box<dyn hawdb_core::RuntimeMemoryPermit>>,
+    admitted_bytes: usize,
+    in_flight_bytes: usize,
+}
+
+impl ElasticLedgerAdmission {
+    fn sync_admitted_bytes(&mut self) {
+        self.admitted_bytes = self
+            .admitted
+            .as_ref()
+            .map_or(0, |lease| lease.bytes() as usize)
+            .saturating_add(self.in_flight_bytes);
+    }
+
+    fn merge_permit(&mut self, permit: Box<dyn hawdb_core::RuntimeMemoryPermit>) -> Result<()> {
+        if let Some(existing) = &mut self.admitted {
+            existing.merge(permit).map_err(|_| {
+                HawDBError::Execution(
+                    "query memory controller does not support compatible credit merging".into(),
+                )
+            })?;
+        } else {
+            self.admitted = Some(permit);
+        }
+        self.sync_admitted_bytes();
+        Ok(())
+    }
+}
+
 // Accounts are never deregistered, so an account id is its dense index.
 // Classes are a closed enum indexed by discriminant; a class appears in
 // snapshots once it has been charged, exactly as an ordered map would show it.
@@ -146,8 +183,51 @@ const INITIAL_ACCOUNT_CAPACITY: usize = 16;
 struct QueryMemoryLedgerState {
     used_bytes: usize,
     peak_bytes: usize,
+    elastic: Option<Box<ElasticLedgerAdmission>>,
     accounts: Vec<QueryMemoryAccountState>,
     classes: [Option<QueryMemoryClassState>; QueryMemoryClass::ALL.len()],
+}
+
+fn elastic_admission_error(
+    error: hawdb_core::RuntimeMemoryError,
+    requested: usize,
+    used: usize,
+) -> HawDBError {
+    match error {
+        hawdb_core::RuntimeMemoryError::Stopped(reason) => {
+            return HawDBError::RuntimeTaskStopped(reason)
+        }
+        hawdb_core::RuntimeMemoryError::Closed => {
+            return HawDBError::Execution("elastic query memory owner is closed".into())
+        }
+        _ => {}
+    }
+    HawDBError::from(ResourceBudgetError {
+        scope: ResourceBudgetScope::SharedPool,
+        resource: ResourceBudgetKind::MemoryBytes,
+        owner: "elastic query memory".into(),
+        memory_class: None,
+        requested: requested as u64,
+        used: used as u64,
+        budget: (used as u64).saturating_add(match error {
+            hawdb_core::RuntimeMemoryError::AdmissionDenied {
+                available_bytes, ..
+            }
+            | hawdb_core::RuntimeMemoryError::ReservationExceeded {
+                available_bytes, ..
+            } => available_bytes,
+            _ => 0,
+        }),
+        budget_option: "ElasticMemoryPool.available_query_capacity",
+        message: error.to_string(),
+        retryable: matches!(
+            error,
+            hawdb_core::RuntimeMemoryError::AdmissionDenied {
+                retryable: true,
+                ..
+            }
+        ),
+    })
 }
 
 impl QueryMemoryLedgerState {
@@ -234,23 +314,77 @@ impl QueryMemoryAccountState {
 }
 
 impl QueryMemoryLedger {
+    pub(crate) fn spill_observer(&self) -> Option<Arc<dyn hawdb_core::RuntimeMemoryController>> {
+        if self.inner.elastic_quantum == 0 {
+            return None;
+        }
+        lock_recover(&self.inner.state)
+            .elastic
+            .as_ref()
+            .map(|elastic| elastic.controller.clone())
+    }
+
+    pub(crate) fn elastic_batch_policy(
+        &self,
+    ) -> Option<(usize, Arc<std::sync::atomic::AtomicBool>)> {
+        self.inner
+            .elastic_closed
+            .as_ref()
+            .map(|closed| (self.inner.elastic_quantum, closed.clone()))
+    }
+
     /// Creates a query root with the effective host or runtime-granted limit.
     #[doc(hidden)]
     pub fn for_query(
         memory: &crate::ExecutionMemoryConfig,
         task_context: Option<&hawdb_core::RuntimeTaskContext>,
     ) -> Result<Self> {
-        Ok(Self::new_with_budget_option(
+        let mut ledger = Self::new_with_budget_option(
             crate::memory::enforced_query_memory_budget(memory, task_context)?,
             if task_context
                 .and_then(hawdb_core::RuntimeTaskContext::memory_reservation)
                 .is_some()
             {
                 "RuntimeTaskContext.memory_reservation.memory_bytes"
+            } else if task_context
+                .and_then(hawdb_core::RuntimeTaskContext::query_memory_controller)
+                .and_then(|(controller, _)| controller.query_memory_hard_limit())
+                .is_some_and(|hard| hard < memory.query_memory_bytes.get() as u64)
+            {
+                "ElasticMemoryPolicy.hard_limit"
             } else {
                 "ExecutionMemoryConfig.query_memory_bytes"
             },
-        ))
+        );
+        if let Some((controller, quantum)) =
+            task_context.and_then(hawdb_core::RuntimeTaskContext::query_memory_controller)
+        {
+            if task_context.is_some_and(|task| {
+                task.memory_controller()
+                    .is_some_and(|other| !Arc::ptr_eq(other, controller))
+                    || task.memory_reservation().is_some()
+            }) {
+                return Err(HawDBError::Execution(
+                    "elastic query memory cannot replace a governor admission".into(),
+                ));
+            }
+            let inner = Arc::get_mut(&mut ledger.inner).expect("new ledger is unique");
+            inner.elastic_quantum = quantum.get();
+            inner.elastic_closed = controller.query_memory_closed_signal();
+            inner
+                .state
+                .get_mut()
+                .expect("new ledger is not poisoned")
+                .elastic = Some(Box::new(ElasticLedgerAdmission {
+                controller: controller.clone(),
+                quantum: quantum.get(),
+                closed: inner.elastic_closed.clone(),
+                admitted: None,
+                admitted_bytes: 0,
+                in_flight_bytes: 0,
+            }));
+        }
+        Ok(ledger)
     }
 
     pub(crate) fn budget_bytes(&self) -> NonZeroUsize {
@@ -290,6 +424,9 @@ impl QueryMemoryLedger {
             inner: Arc::new(QueryMemoryLedgerInner {
                 budget_bytes: budget_bytes.get(),
                 budget_option,
+                elastic_quantum: 0,
+                elastic_closed: None,
+                reclaiming_local: std::sync::atomic::AtomicUsize::new(0),
                 state: Mutex::new(QueryMemoryLedgerState {
                     accounts: Vec::with_capacity(INITIAL_ACCOUNT_CAPACITY),
                     ..QueryMemoryLedgerState::default()
@@ -434,6 +571,15 @@ impl QueryMemoryLedgerInner {
             active
         };
         let mut reclaimed = 0usize;
+        struct LocalReclaimGuard<'a>(&'a std::sync::atomic::AtomicUsize);
+        impl Drop for LocalReclaimGuard<'_> {
+            fn drop(&mut self) {
+                self.0.fetch_sub(1, std::sync::atomic::Ordering::Release);
+            }
+        }
+        self.reclaiming_local
+            .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        let _reclaiming = LocalReclaimGuard(&self.reclaiming_local);
         for reclaimer in live {
             if reclaimed >= needed_bytes {
                 break;
@@ -442,6 +588,177 @@ impl QueryMemoryLedgerInner {
             reclaimed = reclaimed.saturating_add(reclaimer.reclaim(remaining));
         }
         reclaimed
+    }
+
+    #[inline]
+    fn elastic_needs_refill(&self, state: &QueryMemoryLedgerState, next: usize) -> Result<bool> {
+        if next > state.used_bytes
+            && self
+                .elastic_closed
+                .as_ref()
+                .is_some_and(|closed| closed.load(std::sync::atomic::Ordering::Acquire))
+        {
+            return Err(HawDBError::Execution(
+                "elastic query memory owner is closed".into(),
+            ));
+        }
+        let Some(elastic) = &state.elastic else {
+            return Ok(false);
+        };
+        if next > state.used_bytes
+            && elastic.closed.is_none()
+            && elastic.controller.pooled_admission().is_none()
+        {
+            return Err(HawDBError::Execution(
+                "elastic query memory owner is closed".into(),
+            ));
+        }
+        Ok(next > elastic.admitted_bytes)
+    }
+
+    /// Refills elastic credit outside `self.state` so external donor callbacks
+    /// never execute while the query memory ledger lock is held. Returns the
+    /// re-acquired ledger lock so callers can retry without an extra lock cycle.
+    #[cold]
+    fn refill_elastic_unlocked<'a>(
+        &'a self,
+        mut state: std::sync::MutexGuard<'a, QueryMemoryLedgerState>,
+        next: usize,
+    ) -> Result<std::sync::MutexGuard<'a, QueryMemoryLedgerState>> {
+        let (controller, quantum, held, taken, taken_bytes) = {
+            let elastic = state
+                .elastic
+                .as_mut()
+                .expect("elastic refill requires a controller");
+            if next <= elastic.admitted_bytes {
+                return Ok(state);
+            }
+            let held = elastic.admitted_bytes;
+            let taken = elastic.admitted.take();
+            let taken_bytes = taken.as_ref().map_or(0, |lease| lease.bytes() as usize);
+            elastic.in_flight_bytes = elastic.in_flight_bytes.saturating_add(taken_bytes);
+            (
+                elastic.controller.clone(),
+                elastic.quantum,
+                held,
+                taken,
+                taken_bytes,
+            )
+        };
+        drop(state);
+
+        struct RestorePermit<'a> {
+            ledger: &'a QueryMemoryLedgerInner,
+            taken: Option<Box<dyn hawdb_core::RuntimeMemoryPermit>>,
+            taken_bytes: usize,
+        }
+        impl Drop for RestorePermit<'_> {
+            fn drop(&mut self) {
+                let mut state = lock_recover(&self.ledger.state);
+                if let Some(elastic) = &mut state.elastic {
+                    elastic.in_flight_bytes =
+                        elastic.in_flight_bytes.saturating_sub(self.taken_bytes);
+                    if let Some(permit) = self.taken.take() {
+                        let _ = elastic.merge_permit(permit);
+                    } else {
+                        elastic.sync_admitted_bytes();
+                    }
+                }
+            }
+        }
+
+        let mut restore = RestorePermit {
+            ledger: self,
+            taken,
+            taken_bytes,
+        };
+        let rounding_bound = next.saturating_add(quantum - 1);
+        let desired = if quantum.is_power_of_two() {
+            rounding_bound & !(quantum - 1)
+        } else {
+            rounding_bound / quantum * quantum
+        };
+        let desired = desired.max(next).min(self.budget_bytes);
+        let budget = self.budget_bytes as u64;
+        let try_reserve = |taken: &mut Option<Box<dyn hawdb_core::RuntimeMemoryPermit>>,
+                           delta: u64| {
+            if let Some(lease) = taken.as_mut()
+                && let Some(result) = lease.try_grow(delta, budget)
+            {
+                return result.map(|()| None);
+            }
+            controller.reserve(delta, budget).map(Some)
+        };
+        // A speculative refill must not reject an otherwise viable exact draw.
+        let extra = try_reserve(&mut restore.taken, (desired - held) as u64)
+            .or_else(|error| {
+                if desired > next {
+                    try_reserve(&mut restore.taken, (next - held) as u64)
+                } else {
+                    Err(error)
+                }
+            })
+            .map_err(|error| elastic_admission_error(error, next - held, held))?;
+        let mut state = lock_recover(&self.state);
+        if let Some(elastic) = &mut state.elastic {
+            elastic.in_flight_bytes = elastic.in_flight_bytes.saturating_sub(restore.taken_bytes);
+            restore.taken_bytes = 0;
+            if let Some(permit) = restore.taken.take() {
+                elastic.merge_permit(permit)?;
+            }
+            if let Some(permit) = extra {
+                elastic.merge_permit(permit)?;
+            }
+            elastic.sync_admitted_bytes();
+        }
+        std::mem::forget(restore);
+        Ok(state)
+    }
+
+    #[inline]
+    fn trim_elastic(&self, state: &mut QueryMemoryLedgerState) {
+        let Some(elastic) = &mut state.elastic else {
+            return;
+        };
+        if elastic.in_flight_bytes != 0
+            || self
+                .reclaiming_local
+                .load(std::sync::atomic::Ordering::Acquire)
+                != 0
+        {
+            return;
+        }
+        let Some(lease) = &mut elastic.admitted else {
+            return;
+        };
+        let held = elastic.admitted_bytes;
+        if state.used_bytes == 0 {
+            // Keep live bytes charged even if the backend cannot shrink.
+            if lease.shrink_to(0) {
+                elastic.admitted_bytes = 0;
+            }
+        } else {
+            // Retain hysteresis above a single quantum when quantum > 1 to
+            // avoid shrink/refill lock ping-pong across batch boundaries.
+            let quantum = elastic.quantum;
+            let threshold = if quantum <= 1 {
+                1
+            } else {
+                quantum.saturating_mul(2)
+            };
+            if held.saturating_sub(state.used_bytes) >= threshold {
+                let rounding_bound = state.used_bytes.saturating_add(quantum - 1);
+                let target = if quantum.is_power_of_two() {
+                    rounding_bound & !(quantum - 1)
+                } else {
+                    rounding_bound / quantum * quantum
+                };
+                let target = target.max(state.used_bytes).min(held);
+                if target < held && lease.shrink_to(target as u64) {
+                    elastic.admitted_bytes = target;
+                }
+            }
+        }
     }
 
     fn reserve(&self, account_id: u64, bytes: usize) -> Result<()> {
@@ -468,83 +785,109 @@ impl QueryMemoryLedgerInner {
             return Ok(());
         }
         let mut state = lock_recover(&self.state);
-        let account = state.account(account_id).ok_or_else(|| {
-            (
-                HawDBError::Execution("query memory account is no longer registered".to_string()),
-                None,
-            )
-        })?;
-        let class = account.class;
-        let owner = &account.owner;
-        let account_budget = account.budget_bytes;
-        let account_next = account.used_bytes.checked_add(bytes).ok_or_else(|| {
-            (
-                account.account_budget_error(
-                    bytes,
-                    format!(
-                        "query memory account {owner} ({}) byte accounting overflow",
-                        class.as_str()
+        loop {
+            let account = state.account(account_id).ok_or_else(|| {
+                (
+                    HawDBError::Execution(
+                        "query memory account is no longer registered".to_string(),
                     ),
-                ),
-                None,
-            )
-        })?;
-        if account_next > account_budget {
-            let shortfall = account_next.saturating_sub(account_budget);
-            return Err((
-                account.account_budget_error(
-                    bytes,
-                    format!(
-                        "query memory account {owner} ({}) would use {account_next} bytes, exceeding its {account_budget}-byte budget",
-                        class.as_str()
+                    None,
+                )
+            })?;
+            let class = account.class;
+            let owner = &account.owner;
+            let account_budget = account.budget_bytes;
+            let account_next = account.used_bytes.checked_add(bytes).ok_or_else(|| {
+                (
+                    account.account_budget_error(
+                        bytes,
+                        format!(
+                            "query memory account {owner} ({}) byte accounting overflow",
+                            class.as_str()
+                        ),
                     ),
-                ),
-                Some(shortfall),
-            ));
-        }
-        let query_error = |message| {
-            account.budget_error(
-                ResourceBudgetScope::Query,
-                bytes,
-                state.used_bytes,
-                self.budget_bytes,
-                self.budget_option,
-                message,
-            )
-        };
-        let root_next = state.used_bytes.checked_add(bytes).ok_or_else(|| {
-            (
-                query_error(format!(
-                    "query memory ledger byte accounting overflow while charging {owner} ({})",
-                    class.as_str()
-                )),
-                None,
-            )
-        })?;
-        if root_next > self.budget_bytes {
-            let shortfall = root_next.saturating_sub(self.budget_bytes);
-            return Err((
-                query_error(format!(
-                    "query memory ledger would use {root_next} bytes while charging {owner} ({}), exceeding query_memory_bytes {}",
-                    class.as_str(),
-                    self.budget_bytes
-                )),
-                Some(shortfall),
-            ));
-        }
+                    None,
+                )
+            })?;
+            if account_next > account_budget {
+                let shortfall = account_next.saturating_sub(account_budget);
+                return Err((
+                    account.account_budget_error(
+                        bytes,
+                        format!(
+                            "query memory account {owner} ({}) would use {account_next} bytes, exceeding its {account_budget}-byte budget",
+                            class.as_str()
+                        ),
+                    ),
+                    Some(shortfall),
+                ));
+            }
+            let query_error = |message| {
+                account.budget_error(
+                    ResourceBudgetScope::Query,
+                    bytes,
+                    state.used_bytes,
+                    self.budget_bytes,
+                    self.budget_option,
+                    message,
+                )
+            };
+            let root_next = state.used_bytes.checked_add(bytes).ok_or_else(|| {
+                (
+                    query_error(format!(
+                        "query memory ledger byte accounting overflow while charging {owner} ({})",
+                        class.as_str()
+                    )),
+                    None,
+                )
+            })?;
+            if root_next > self.budget_bytes {
+                let shortfall = root_next.saturating_sub(self.budget_bytes);
+                return Err((
+                    query_error(format!(
+                        "query memory ledger would use {root_next} bytes while charging {owner} ({}), exceeding query_memory_bytes {}",
+                        class.as_str(),
+                        self.budget_bytes
+                    )),
+                    Some(shortfall),
+                ));
+            }
 
-        // All checks precede the hierarchical counter updates.
-        let account = state
-            .account_mut(account_id)
-            .expect("validated query memory account remains registered");
-        account.used_bytes = account_next;
-        account.peak_bytes = account.peak_bytes.max(account_next);
-        state.used_bytes = root_next;
-        state.peak_bytes = state.peak_bytes.max(root_next);
-        let class_state = state.class_mut(class);
-        class_state.used_bytes = class_state.used_bytes.saturating_add(bytes);
-        class_state.peak_bytes = class_state.peak_bytes.max(class_state.used_bytes);
-        Ok(())
+            let needs_refill = self
+                .elastic_needs_refill(&state, root_next)
+                .map_err(|error| (error, None))?;
+            if needs_refill {
+                state = self
+                    .refill_elastic_unlocked(state, root_next)
+                    .map_err(|error| {
+                        let shortfall = match &error {
+                            HawDBError::ResourceBudgetExceeded(cause)
+                                if cause.resource == ResourceBudgetKind::MemoryBytes =>
+                            {
+                                usize::try_from(cause.requested)
+                                    .ok()
+                                    .filter(|bytes| *bytes > 0)
+                            }
+                            _ => None,
+                        };
+                        (error, shortfall)
+                    })?;
+                continue;
+            }
+
+            // All checks precede the hierarchical counter updates.
+            let account = state
+                .account_mut(account_id)
+                .expect("validated query memory account remains registered");
+            account.used_bytes = account_next;
+            account.peak_bytes = account.peak_bytes.max(account_next);
+            state.used_bytes = root_next;
+            state.peak_bytes = state.peak_bytes.max(root_next);
+            let class_state = state.class_mut(class);
+            class_state.used_bytes = class_state.used_bytes.saturating_add(bytes);
+            class_state.peak_bytes = class_state.peak_bytes.max(class_state.used_bytes);
+            return Ok(());
+        }
     }
 
     fn can_reserve(&self, account_id: u64, bytes: usize) -> bool {
@@ -567,38 +910,66 @@ impl QueryMemoryLedgerInner {
         max_units: usize,
         unit_bytes: usize,
         reserve_headroom_bytes: usize,
+        cached_only: bool,
     ) -> usize {
         if max_units == 0 || unit_bytes == 0 {
             return 0;
         }
+        let mut target_units = max_units;
         let mut state = lock_recover(&self.state);
-        let Some(account) = state.account(account_id) else {
-            return 0;
-        };
-        let account_avail = account.budget_bytes.saturating_sub(account.used_bytes);
-        let root_avail = self
-            .budget_bytes
-            .saturating_sub(state.used_bytes)
-            .saturating_sub(reserve_headroom_bytes);
-        let granted_units = max_units.min(account_avail.min(root_avail) / unit_bytes);
-        if granted_units == 0 {
-            return 0;
+        loop {
+            let Some(account) = state.account(account_id) else {
+                return 0;
+            };
+            let account_avail = account.budget_bytes.saturating_sub(account.used_bytes);
+            let ceiling = if cached_only {
+                let Some(elastic) = &state.elastic else {
+                    return 0;
+                };
+                self.budget_bytes.min(elastic.admitted_bytes)
+            } else {
+                self.budget_bytes
+            };
+            let root_avail = ceiling
+                .saturating_sub(state.used_bytes)
+                .saturating_sub(reserve_headroom_bytes);
+            let granted_units = target_units.min(account_avail.min(root_avail) / unit_bytes);
+            if granted_units == 0 {
+                return 0;
+            }
+            let bytes = granted_units * unit_bytes;
+            let root_next = state.used_bytes + bytes;
+            match self.elastic_needs_refill(&state, root_next) {
+                Err(_) => return 0,
+                Ok(true) => {
+                    if let Ok(reacquired) = self.refill_elastic_unlocked(state, root_next) {
+                        state = reacquired;
+                        target_units = granted_units;
+                        continue;
+                    }
+                    target_units = granted_units / 2;
+                    if target_units == 0 {
+                        return 0;
+                    }
+                    state = lock_recover(&self.state);
+                    continue;
+                }
+                Ok(false) => {}
+            }
+            let class = account.class;
+            let account_next = account.used_bytes + bytes;
+            let account = state
+                .account_mut(account_id)
+                .expect("validated query memory account remains registered");
+            account.used_bytes = account_next;
+            account.peak_bytes = account.peak_bytes.max(account_next);
+            state.used_bytes = root_next;
+            state.peak_bytes = state.peak_bytes.max(root_next);
+            let class_state = state.class_mut(class);
+            class_state.used_bytes = class_state.used_bytes.saturating_add(bytes);
+            class_state.peak_bytes = class_state.peak_bytes.max(class_state.used_bytes);
+            return granted_units;
         }
-        let bytes = granted_units.saturating_mul(unit_bytes);
-        let class = account.class;
-        let account_next = account.used_bytes.saturating_add(bytes);
-        let root_next = state.used_bytes.saturating_add(bytes);
-        let account = state
-            .account_mut(account_id)
-            .expect("validated query memory account remains registered");
-        account.used_bytes = account_next;
-        account.peak_bytes = account.peak_bytes.max(account_next);
-        state.used_bytes = root_next;
-        state.peak_bytes = state.peak_bytes.max(root_next);
-        let class_state = state.class_mut(class);
-        class_state.used_bytes = class_state.used_bytes.saturating_add(bytes);
-        class_state.peak_bytes = class_state.peak_bytes.max(class_state.used_bytes);
-        granted_units
     }
 
     fn release(&self, account_id: u64, bytes: usize) {
@@ -616,6 +987,7 @@ impl QueryMemoryLedgerInner {
         if let Some(class_state) = &mut state.classes[class.index()] {
             class_state.used_bytes = class_state.used_bytes.saturating_sub(released);
         }
+        self.trim_elastic(&mut state);
     }
 
     fn transfer(
@@ -631,88 +1003,99 @@ impl QueryMemoryLedgerInner {
             ));
         }
         let mut state = lock_recover(&self.state);
-        let (source_class, source_used) = state
-            .account(source_account_id)
-            .map(|account| (account.class, account.used_bytes))
-            .ok_or_else(|| {
+        loop {
+            let (source_class, source_used) = state
+                .account(source_account_id)
+                .map(|account| (account.class, account.used_bytes))
+                .ok_or_else(|| {
+                    HawDBError::Execution(
+                        "source query memory account is no longer registered".to_string(),
+                    )
+                })?;
+            if source_bytes > source_used {
+                return Err(HawDBError::Execution(format!(
+                    "query memory transfer tried to release {source_bytes} bytes from a source account using {source_used} bytes"
+                )));
+            }
+            let target_account = state.account(target_account_id).ok_or_else(|| {
                 HawDBError::Execution(
-                    "source query memory account is no longer registered".to_string(),
+                    "target query memory account is no longer registered".to_string(),
                 )
             })?;
-        if source_bytes > source_used {
-            return Err(HawDBError::Execution(format!(
-                "query memory transfer tried to release {source_bytes} bytes from a source account using {source_used} bytes"
-            )));
-        }
-        let target_account = state.account(target_account_id).ok_or_else(|| {
-            HawDBError::Execution("target query memory account is no longer registered".to_string())
-        })?;
-        let target_class = target_account.class;
-        let target_owner = &target_account.owner;
-        let target_budget = target_account.budget_bytes;
-        let target_used = target_account.used_bytes;
-        let target_next = target_used.checked_add(target_bytes).ok_or_else(|| {
-            target_account.account_budget_error(
-                target_bytes,
-                format!(
-                    "query memory account {target_owner} ({}) byte accounting overflow",
+            let target_class = target_account.class;
+            let target_owner = &target_account.owner;
+            let target_budget = target_account.budget_bytes;
+            let target_used = target_account.used_bytes;
+            let target_next = target_used.checked_add(target_bytes).ok_or_else(|| {
+                target_account.account_budget_error(
+                    target_bytes,
+                    format!(
+                        "query memory account {target_owner} ({}) byte accounting overflow",
+                        target_class.as_str()
+                    ),
+                )
+            })?;
+            if target_next > target_budget {
+                return Err(target_account.account_budget_error(target_bytes, format!(
+                    "query memory account {target_owner} ({}) would use {target_next} bytes, exceeding its {target_budget}-byte budget",
                     target_class.as_str()
-                ),
-            )
-        })?;
-        if target_next > target_budget {
-            return Err(target_account.account_budget_error(target_bytes, format!(
-                "query memory account {target_owner} ({}) would use {target_next} bytes, exceeding its {target_budget}-byte budget",
-                target_class.as_str()
-            )));
-        }
-        let root_after_release = state.used_bytes.checked_sub(source_bytes).ok_or_else(|| {
-            HawDBError::Execution(
-                "query memory ledger underflow during ownership transfer".to_string(),
-            )
-        })?;
-        let query_error = |message| {
-            target_account.budget_error(
-                ResourceBudgetScope::Query,
-                target_bytes.saturating_sub(source_bytes),
-                state.used_bytes,
-                self.budget_bytes,
-                self.budget_option,
-                message,
-            )
-        };
-        let root_next = root_after_release.checked_add(target_bytes).ok_or_else(|| {
-            query_error(format!(
-                "query memory ledger byte accounting overflow while transferring ownership to {target_owner} ({})",
-                target_class.as_str()
-            ))
-        })?;
-        if root_next > self.budget_bytes {
-            return Err(query_error(format!(
-                "query memory ledger would use {root_next} bytes while transferring ownership to {target_owner} ({}), exceeding query_memory_bytes {}",
-                target_class.as_str(),
-                self.budget_bytes
-            )));
-        }
+                )));
+            }
+            let root_after_release =
+                state.used_bytes.checked_sub(source_bytes).ok_or_else(|| {
+                    HawDBError::Execution(
+                        "query memory ledger underflow during ownership transfer".to_string(),
+                    )
+                })?;
+            let query_error = |message| {
+                target_account.budget_error(
+                    ResourceBudgetScope::Query,
+                    target_bytes.saturating_sub(source_bytes),
+                    state.used_bytes,
+                    self.budget_bytes,
+                    self.budget_option,
+                    message,
+                )
+            };
+            let root_next = root_after_release.checked_add(target_bytes).ok_or_else(|| {
+                query_error(format!(
+                    "query memory ledger byte accounting overflow while transferring ownership to {target_owner} ({})",
+                    target_class.as_str()
+                ))
+            })?;
+            if root_next > self.budget_bytes {
+                return Err(query_error(format!(
+                    "query memory ledger would use {root_next} bytes while transferring ownership to {target_owner} ({}), exceeding query_memory_bytes {}",
+                    target_class.as_str(),
+                    self.budget_bytes
+                )));
+            }
 
-        let source = state
-            .account_mut(source_account_id)
-            .expect("validated source query memory account remains registered");
-        source.used_bytes -= source_bytes;
-        let target = state
-            .account_mut(target_account_id)
-            .expect("validated target query memory account remains registered");
-        target.used_bytes = target_next;
-        target.peak_bytes = target.peak_bytes.max(target_next);
-        state.used_bytes = root_next;
-        state.peak_bytes = state.peak_bytes.max(root_next);
-        if let Some(class_state) = &mut state.classes[source_class.index()] {
-            class_state.used_bytes = class_state.used_bytes.saturating_sub(source_bytes);
+            if self.elastic_needs_refill(&state, root_next)? {
+                state = self.refill_elastic_unlocked(state, root_next)?;
+                continue;
+            }
+
+            let source = state
+                .account_mut(source_account_id)
+                .expect("validated source query memory account remains registered");
+            source.used_bytes -= source_bytes;
+            let target = state
+                .account_mut(target_account_id)
+                .expect("validated target query memory account remains registered");
+            target.used_bytes = target_next;
+            target.peak_bytes = target.peak_bytes.max(target_next);
+            state.used_bytes = root_next;
+            state.peak_bytes = state.peak_bytes.max(root_next);
+            if let Some(class_state) = &mut state.classes[source_class.index()] {
+                class_state.used_bytes = class_state.used_bytes.saturating_sub(source_bytes);
+            }
+            let class_state = state.class_mut(target_class);
+            class_state.used_bytes = class_state.used_bytes.saturating_add(target_bytes);
+            class_state.peak_bytes = class_state.peak_bytes.max(class_state.used_bytes);
+            self.trim_elastic(&mut state);
+            return Ok(());
         }
-        let class_state = state.class_mut(target_class);
-        class_state.used_bytes = class_state.used_bytes.saturating_add(target_bytes);
-        class_state.peak_bytes = class_state.peak_bytes.max(class_state.used_bytes);
-        Ok(())
     }
 }
 
@@ -727,6 +1110,42 @@ pub struct QueryMemoryAccount {
 }
 
 impl QueryMemoryAccount {
+    pub(crate) fn is_prepaid(&self) -> bool {
+        self.backing.is_some()
+    }
+
+    pub(crate) fn elastic_batch_policy(
+        &self,
+    ) -> Option<(usize, Arc<std::sync::atomic::AtomicBool>)> {
+        self.ledger.elastic_batch_policy()
+    }
+
+    pub(crate) fn is_elastic(&self) -> bool {
+        self.ledger.inner.elastic_quantum != 0
+    }
+
+    /// Protect phase capacity without charging the workspace twice. The
+    /// controller is called after releasing the root ledger lock.
+    pub(crate) fn enter_phase(
+        &self,
+        bytes: NonZeroUsize,
+    ) -> Result<Option<Box<dyn hawdb_core::RuntimeMemoryPhase>>> {
+        let controller = {
+            let state = lock_recover(&self.ledger.inner.state);
+            state
+                .elastic
+                .as_ref()
+                .map(|elastic| elastic.controller.clone())
+        };
+        let Some(controller) = controller else {
+            return Ok(None);
+        };
+        controller
+            .enter_query_phase(bytes)
+            .transpose()
+            .map_err(|error| elastic_admission_error(error, bytes.get(), 0))
+    }
+
     pub(crate) fn query_budget_bytes(&self) -> NonZeroUsize {
         self.ledger.budget_bytes()
     }
@@ -756,8 +1175,13 @@ impl QueryMemoryAccount {
             (account.class, Arc::clone(&account.owner))
         };
         let origin = "QueryMemoryAccount::sub_account(budget)";
-        let mut child = QueryMemoryLedger::new_with_budget_option(budget, origin)
-            .account_with_budget_option(class, owner, budget, origin);
+        let mut child_ledger = QueryMemoryLedger::new_with_budget_option(budget, origin);
+        // Prepayment replaces admission, not task lifetime. Propagate only the
+        // close signal; injecting the parent's controller would charge twice.
+        Arc::get_mut(&mut child_ledger.inner)
+            .expect("new child ledger is unique")
+            .elastic_closed = self.ledger.inner.elastic_closed.clone();
+        let mut child = child_ledger.account_with_budget_option(class, owner, budget, origin);
         child.backing = Some(backing);
         Ok(child)
     }
@@ -901,6 +1325,19 @@ pub struct QueryMemoryLease {
 }
 
 impl QueryMemoryLease {
+    pub(crate) fn has_elastic_owner(&self) -> bool {
+        let ledger = &self.owner.ledger;
+        ledger.elastic_quantum != 0 || ledger.elastic_closed.is_some()
+    }
+
+    pub(crate) fn reserve_related(&self, bytes: usize) -> Result<Self> {
+        self.owner.ledger.reserve(self.owner.account_id, bytes)?;
+        Ok(Self {
+            owner: self.owner.clone(),
+            bytes,
+        })
+    }
+
     pub(crate) fn operator_budget_error(
         &self,
         requested: usize,
@@ -962,6 +1399,24 @@ impl QueryMemoryLease {
         Ok(())
     }
 
+    /// Try one exact charge without refilling the root or starting reclamation.
+    /// The admission check and debit share the ledger lock.
+    pub(crate) fn try_grow_from_credit(&mut self, bytes: usize) -> bool {
+        if bytes == 0 {
+            return true;
+        }
+        if self
+            .owner
+            .ledger
+            .reserve_up_to_units(self.owner.account_id, 1, bytes, 0, true)
+            == 0
+        {
+            return false;
+        }
+        self.bytes += bytes;
+        true
+    }
+
     pub(crate) fn grow_up_to_units(
         &mut self,
         max_units: usize,
@@ -973,6 +1428,7 @@ impl QueryMemoryLease {
             max_units,
             unit_bytes,
             reserve_headroom_bytes,
+            false,
         );
         self.bytes = self
             .bytes
@@ -1376,3 +1832,7 @@ mod tests {
         assert_eq!(ledger.snapshot().used_bytes, 0);
     }
 }
+
+#[cfg(test)]
+#[path = "memory_ledger_elastic_tests.rs"]
+mod elastic_tests;

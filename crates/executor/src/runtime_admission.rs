@@ -79,33 +79,52 @@ impl RuntimeAdmissionPlan {
         available_cpu_slots: usize,
         available_memory_bytes: u64,
     ) -> RuntimeWorkRequest {
-        let priority = match self.work_request.priority {
-            WorkPriority::Foreground => RuntimeWorkPriority::Foreground,
-            WorkPriority::Background => RuntimeWorkPriority::Background,
-        };
         if self.is_mutation {
-            return RuntimeWorkRequest::mutation(priority, self.estimated_memory_bytes);
+            return RuntimeWorkRequest::mutation(
+                self.runtime_priority(),
+                self.estimated_memory_bytes,
+            );
         }
-        let kind = match self.work_request.class {
-            WorkClass::Query | WorkClass::Mutation | WorkClass::Analytics => RuntimeWorkKind::Query,
-            WorkClass::Projection | WorkClass::Import => RuntimeWorkKind::Maintenance,
-            WorkClass::Shadow => RuntimeWorkKind::Control,
-        };
         let cpu_slots = self.admitted_cpu_slots(
             result_budget_bytes,
             limits,
             available_cpu_slots,
             available_memory_bytes,
         );
-        RuntimeWorkRequest::query(
-            priority,
-            self.estimated_memory_bytes
-                .saturating_mul(u64::try_from(cpu_slots).unwrap_or(u64::MAX)),
-            result_budget_bytes,
-        )
-        .with_cpu_slots(cpu_slots)
-        .with_kind(kind)
-        .with_io_wave_slots(self.required_io_slots)
+        let bytes = self
+            .estimated_memory_bytes
+            .saturating_mul(u64::try_from(cpu_slots).unwrap_or(u64::MAX));
+        self.read_request(cpu_slots, bytes, result_budget_bytes)
+    }
+
+    /// Elastic reads already own their query grant. Preserve scheduling class,
+    /// priority and I/O scope without sampling parallel capacity for one slot.
+    pub fn elastic_read_request(&self) -> Option<RuntimeWorkRequest> {
+        (!self.is_mutation).then(|| self.read_request(1, 0, 0))
+    }
+
+    fn runtime_priority(&self) -> RuntimeWorkPriority {
+        match self.work_request.priority {
+            WorkPriority::Foreground => RuntimeWorkPriority::Foreground,
+            WorkPriority::Background => RuntimeWorkPriority::Background,
+        }
+    }
+
+    fn read_request(
+        &self,
+        cpu_slots: usize,
+        memory_bytes: u64,
+        result_budget_bytes: u64,
+    ) -> RuntimeWorkRequest {
+        let kind = match self.work_request.class {
+            WorkClass::Query | WorkClass::Mutation | WorkClass::Analytics => RuntimeWorkKind::Query,
+            WorkClass::Projection | WorkClass::Import => RuntimeWorkKind::Maintenance,
+            WorkClass::Shadow => RuntimeWorkKind::Control,
+        };
+        RuntimeWorkRequest::query(self.runtime_priority(), memory_bytes, result_budget_bytes)
+            .with_cpu_slots(cpu_slots)
+            .with_kind(kind)
+            .with_io_wave_slots(self.required_io_slots)
     }
 
     fn admitted_cpu_slots(
@@ -156,7 +175,7 @@ mod tests {
     use crate::numeric::MAX_MORSEL_PARALLELISM;
     use hawdb_qos::{
         RuntimeGovernorLimits, RuntimeIoReservationScope, RuntimeWorkKind, RuntimeWorkPriority,
-        WorkClass, WorkRequest,
+        WorkClass, WorkPriority, WorkRequest,
     };
     use std::num::NonZeroUsize;
 
@@ -198,6 +217,58 @@ mod tests {
 
         assert_eq!(request.cpu_slots, 4);
         assert_eq!(request.memory_bytes, 4 * 1024);
+    }
+
+    #[test]
+    fn elastic_read_preserves_scheduling_without_charging_the_grant_twice() {
+        for class in [
+            WorkClass::Query,
+            WorkClass::Import,
+            WorkClass::Shadow,
+            WorkClass::Analytics,
+            WorkClass::Projection,
+            WorkClass::Mutation,
+        ] {
+            for priority in [WorkPriority::Foreground, WorkPriority::Background] {
+                let mut plan = admission(true);
+                plan.work_request.class = class;
+                plan.work_request.priority = priority;
+                plan.required_io_slots = 2;
+                let request = plan.elastic_read_request().unwrap();
+                assert_eq!(request.cpu_slots, 1);
+                assert_eq!(
+                    (
+                        request.memory_bytes,
+                        request.result_bytes,
+                        request.retained_memory_bytes
+                    ),
+                    (0, 0, 0)
+                );
+                assert_eq!(request.io_slots, 2);
+                assert_eq!(
+                    request.io_reservation_scope,
+                    RuntimeIoReservationScope::Wave
+                );
+                assert_eq!(
+                    request.priority == RuntimeWorkPriority::Foreground,
+                    priority == WorkPriority::Foreground
+                );
+                let expected = match class {
+                    WorkClass::Import | WorkClass::Projection => RuntimeWorkKind::Maintenance,
+                    WorkClass::Shadow => RuntimeWorkKind::Control,
+                    _ => RuntimeWorkKind::Query,
+                };
+                assert_eq!(request.kind, expected);
+                assert_eq!(
+                    request,
+                    plan.runtime_work_request(0, limits(16, 1 << 20))
+                        .with_cpu_slots(1)
+                        .with_memory_bytes(0)
+                );
+                plan.is_mutation = true;
+                assert_eq!(plan.elastic_read_request(), None);
+            }
+        }
     }
 
     #[test]

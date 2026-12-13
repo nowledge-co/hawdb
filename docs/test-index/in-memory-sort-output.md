@@ -1,0 +1,30 @@
+# In-memory sort and TopN output ownership
+
+Owner: `blocking::sort::tests` and `pipeline::tests` in `hawdb-executor`
+Lane: existing `//crates/executor:hawdb_executor_unit_tests`; no new lane or profile
+Replay: `cargo test --locked -p hawdb-executor --lib blocking::sort::tests -- --test-threads=1`
+
+Also replay `cargo test --locked -p hawdb-executor --lib pipeline::tests -- --test-threads=1`.
+
+The single-batch elastic sort/TopN case holds a competing peer demand during
+row transfer. It requires exact stable order, offset and limit, a positive
+spill staging peak and full cleanup. The paired producer-handoff case uses the
+[native portable facade](elastic-query-memory.md).
+
+Resident sort/TopN output computes each binding's payload size once, then reuses
+it for source-charge release and pipeline admission. The sized transfer accepts
+an owned, unchanged binding; checked builds independently verify the supplied
+size. No row-size cache or larger resident row layout is introduced.
+
+The nested-row regression includes lists, maps, strings, binary data and NULL.
+It compares exact output and tie order, tests TopN offset/limit, independently
+checks emitted batch payload limits, and exercises completion, consumer stop,
+consumer error and cancellation. Every path releases the ledger and spill
+resources, and the resident fixture asserts no spill-staging allocation.
+Existing scalar, NULL-ordering, pressure, spill, early-exit and parent-limit
+coverage remains registered without weakened assertions or changed fixtures.
+
+The 24-row fixture belongs in the ordinary unit lane. Performance comparisons
+use the manual [elastic-memory probe](../benchmarks/elastic-query-memory/README.md),
+not timing assertions in CI. Retained output, ledger bytes, allocator heap and
+RSS remain distinct contracts.

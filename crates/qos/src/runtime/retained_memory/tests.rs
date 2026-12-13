@@ -332,6 +332,38 @@ fn resident_charge_never_refuses_and_holds_admission_until_released() {
 }
 
 #[test]
+fn retained_growth_without_process_policy_charges_and_refunds_once() {
+    let governor = governor(None);
+    let competing = governor
+        .try_admit(RuntimeWorkRequest::foreground_query(60, 0))
+        .unwrap();
+    let mut retained = governor
+        .reserve_retained_memory(RuntimeWorkPriority::Foreground, 30)
+        .unwrap();
+    let retryable = retained
+        .try_grow(RuntimeWorkPriority::Foreground, 11)
+        .unwrap_err();
+    assert_eq!(retryable.code, RuntimeAdmissionCode::MemorySaturated);
+    assert!(retryable.is_retryable());
+    let hard_limit = retained
+        .try_grow(RuntimeWorkPriority::Foreground, 71)
+        .unwrap_err();
+    assert_eq!(hard_limit.code, RuntimeAdmissionCode::MemorySaturated);
+    assert!(!hard_limit.is_retryable());
+    assert_eq!(retained.bytes(), 30);
+    assert_eq!(governor.snapshot().admitted_memory_bytes, 90);
+    retained
+        .try_grow(RuntimeWorkPriority::Foreground, 10)
+        .unwrap();
+    assert_eq!(retained.bytes(), 40);
+    assert_eq!(governor.snapshot().admitted_memory_bytes, 100);
+    drop(retained);
+    assert_eq!(governor.snapshot().admitted_memory_bytes, 60);
+    drop(competing);
+    assert_eq!(governor.snapshot().admitted_memory_bytes, 0);
+}
+
+#[test]
 fn retained_memory_grows_and_shrinks_dynamically_with_process_policy() {
     let policy =
         ProcessMemoryPolicy::new(ProcessMemoryPolicyConfig::new(NonZeroU64::new(90).unwrap()));

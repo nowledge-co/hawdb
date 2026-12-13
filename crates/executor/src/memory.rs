@@ -23,18 +23,26 @@ use std::num::{NonZeroU64, NonZeroUsize};
 use std::path::PathBuf;
 use std::time::Duration;
 
+mod progress;
+pub use progress::{execution_memory_requirements, ExecutionMemoryRequirements};
+
 #[doc(hidden)]
 pub fn enforced_query_memory_budget(
     memory: &ExecutionMemoryConfig,
     task_context: Option<&RuntimeTaskContext>,
 ) -> Result<NonZeroUsize> {
-    let Some(reservation) = task_context.and_then(RuntimeTaskContext::memory_reservation) else {
-        return Ok(memory.query_memory_bytes);
+    let fixed = match task_context.and_then(RuntimeTaskContext::memory_reservation) {
+        Some(reservation) => runtime_memory_budget("query memory", reservation.memory_bytes())?,
+        None => memory.query_memory_bytes,
     };
-    // Never widen an undersized admission to an operator-configured floor.
-    // The shared root remains the admitted reservation and the operator fails
-    // closed when its first charge cannot fit.
-    runtime_memory_budget("query memory", reservation.memory_bytes())
+    // Elasticity never widens the existing configuration or runtime hard cap.
+    match task_context
+        .and_then(RuntimeTaskContext::query_memory_controller)
+        .and_then(|(controller, _)| controller.query_memory_hard_limit())
+    {
+        Some(limit) => Ok(fixed.min(runtime_memory_budget("elastic query memory", limit)?)),
+        None => Ok(fixed),
+    }
 }
 
 #[doc(hidden)]

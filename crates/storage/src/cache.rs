@@ -22,6 +22,8 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 mod bytes;
+mod control;
+mod elastic;
 pub use bytes::SegmentBytes;
 use bytes::SegmentPayload;
 
@@ -351,6 +353,7 @@ pub struct SegmentCache {
     shard_hasher: IdentityBuildHasher,
     // Immutable copy of the admission capacity, readable without its lock.
     capacity_bytes: u64,
+    elastic: std::sync::OnceLock<elastic::ElasticCacheMemory>,
     #[cfg(test)]
     after_shard_pin_read: PinReadHook,
 }
@@ -361,6 +364,7 @@ const CACHE_SHARD_COUNT: usize = 16;
 struct SegmentCacheAdmission {
     capacity_bytes: u64,
     resident_bytes: u64,
+    entry_count: usize,
     eviction_cursor: usize,
     insertion_count: u64,
     eviction_count: u64,
@@ -372,6 +376,7 @@ struct SegmentCacheAdmission {
 struct SegmentCacheShard {
     entries: HashMap<SegmentCacheIdentity, SegmentCacheEntry, IdentityBuildHasher>,
     clock: VecDeque<SegmentCacheIdentity>,
+    control: Option<Box<control::ShardControl>>,
 }
 
 impl SegmentCacheShard {
@@ -379,6 +384,7 @@ impl SegmentCacheShard {
         Self {
             entries: HashMap::with_hasher(hasher),
             clock: VecDeque::new(),
+            control: None,
         }
     }
 }
@@ -393,6 +399,29 @@ struct SegmentCacheEntry {
 }
 
 impl SegmentCacheEntry {
+    fn reuse(
+        &mut self,
+        key: SegmentCacheKey,
+        bytes: &[u8],
+        verification_tag: Option<[u8; 32]>,
+        page_integrity_verified: bool,
+    ) -> Result<SegmentCacheLease, SegmentCacheError> {
+        if self.key.content_digest != key.content_digest {
+            return Err(SegmentCacheError::IdentityCollision {
+                requested_key: key,
+                resident_digest: self.key.content_digest,
+            });
+        }
+        if self.verification_tag != verification_tag || self.payload.data() != bytes {
+            return Err(SegmentCacheError::DigestCollision { key });
+        }
+        self.referenced.store(true, Ordering::Relaxed);
+        // Promotion requires exact byte equality; raw reinsertion cannot
+        // downgrade an existing integrity proof.
+        self.page_integrity_verified |= page_integrity_verified;
+        Ok(self.lease())
+    }
+
     fn lease(&self) -> SegmentCacheLease {
         SegmentCacheLease {
             bytes: self.payload.lease(),
@@ -408,6 +437,7 @@ impl SegmentCache {
             admission: Mutex::new(SegmentCacheAdmission {
                 capacity_bytes,
                 resident_bytes: 0,
+                entry_count: 0,
                 eviction_cursor: 0,
                 insertion_count: 0,
                 eviction_count: 0,
@@ -422,6 +452,7 @@ impl SegmentCache {
             }),
             shard_hasher,
             capacity_bytes,
+            elastic: std::sync::OnceLock::new(),
             #[cfg(test)]
             after_shard_pin_read: PinReadHook(Mutex::new(None)),
         }
@@ -545,6 +576,7 @@ impl SegmentCache {
     ///
     /// Skips a redundant full-buffer CRC32C pass; callers must only call this
     /// after verifying `content_digest(&bytes) == key.content_digest`.
+    #[cfg(test)]
     pub(crate) fn insert_prehashed(
         &self,
         key: SegmentCacheKey,
@@ -559,6 +591,7 @@ impl SegmentCache {
     /// The page codec has already verified CRC32C and SHA-256. This variant
     /// skips the cache's second full-buffer digest pass; callers must not use
     /// it with a key obtained from a different buffer.
+    #[cfg(test)]
     pub(crate) fn insert_page_verified_prehashed(
         &self,
         key: SegmentCacheKey,
@@ -605,46 +638,74 @@ impl SegmentCache {
         verification_tag: Option<[u8; 32]>,
         page_integrity_verified: bool,
     ) -> Result<SegmentCacheLease, SegmentCacheAdmissionError> {
-        // Declared before locking `admission` so evicted payload deallocations
-        // always run after both shard and admission locks are released.
-        let mut evicted = Vec::new();
-        let mut admission = self.lock_admission();
-        let identity = key.identity();
-        let shard_idx = self.shard_index(&identity);
-        let slot = &self.shards[shard_idx];
-        let mut inner = write_unpoisoned(&slot.inner);
-        if let Some(entry) = inner.entries.get_mut(&identity) {
-            let resident_digest = entry.key.content_digest;
-            if resident_digest != key.content_digest {
-                admission.digest_mismatch_count = admission.digest_mismatch_count.saturating_add(1);
-                return Err(SegmentCacheAdmissionError {
-                    error: SegmentCacheError::IdentityCollision {
-                        requested_key: key,
-                        resident_digest,
-                    },
-                    bytes,
-                });
-            }
-            if entry.verification_tag != verification_tag
-                || entry.payload.data() != bytes.as_slice()
-            {
-                admission.digest_mismatch_count = admission.digest_mismatch_count.saturating_add(1);
-                return Err(SegmentCacheAdmissionError {
-                    error: SegmentCacheError::DigestCollision { key },
-                    bytes,
-                });
-            }
-            entry.referenced.store(true, Ordering::Relaxed);
-            // Promotion is safe only after the exact resident bytes matched.
-            // Re-inserting raw bytes must not downgrade an existing proof.
-            entry.page_integrity_verified |= page_integrity_verified;
-            let lease = entry.lease();
-            slot.hit_count.fetch_add(1, Ordering::Relaxed);
-            return Ok(lease);
-        }
+        self.insert_inner_admitted(
+            key,
+            bytes,
+            verification_tag,
+            page_integrity_verified,
+            &mut None,
+        )
+    }
 
+    /// Insert a verified page using a reservation from this cache's
+    /// `reserve_read_buffer`. Refusal leaves custody with the caller.
+    pub(crate) fn insert_page_admitted(
+        &self,
+        key: SegmentCacheKey,
+        bytes: Vec<u8>,
+        memory: &mut Option<hawdb_qos::unstable::ElasticMemoryLease>,
+    ) -> Result<SegmentCacheLease, SegmentCacheAdmissionError> {
+        self.insert_inner_admitted(key, bytes, None, true, memory)
+    }
+
+    fn insert_inner_admitted(
+        &self,
+        key: SegmentCacheKey,
+        bytes: Vec<u8>,
+        verification_tag: Option<[u8; 32]>,
+        page_integrity_verified: bool,
+        memory: &mut Option<hawdb_qos::unstable::ElasticMemoryLease>,
+    ) -> Result<SegmentCacheLease, SegmentCacheAdmissionError> {
+        assert!(memory
+            .as_ref()
+            .is_none_or(|lease| lease.bytes() >= bytes.len() as u64));
+        let elastic = self.elastic.get().is_some();
         let entry_bytes = bytes.len() as u64;
-        if entry_bytes > admission.capacity_bytes {
+        if elastic && memory.is_none() {
+            // Reusing an existing pinned payload needs no new domain charge.
+            // Recheck after reservation too: insertion races remain serialized.
+            let mut admission = self.lock_admission();
+            let identity = key.identity();
+            let slot = &self.shards[self.shard_index(&identity)];
+            let mut shard = write_unpoisoned(&slot.inner);
+            if let Some(entry) = shard.entries.get_mut(&identity) {
+                let result = entry.reuse(key, &bytes, verification_tag, page_integrity_verified);
+                if result.is_ok() {
+                    slot.hit_count.fetch_add(1, Ordering::Relaxed);
+                } else {
+                    admission.digest_mismatch_count =
+                        admission.digest_mismatch_count.saturating_add(1);
+                }
+                return result.map_err(|error| SegmentCacheAdmissionError { error, bytes });
+            }
+        }
+        // Preserve the existing oversized-entry error before growing payload
+        // capacity or charging control metadata.
+        if entry_bytes > self.capacity_bytes {
+            let mut admission = self.lock_admission();
+            let identity = key.identity();
+            let slot = &self.shards[self.shard_index(&identity)];
+            let mut inner = write_unpoisoned(&slot.inner);
+            if let Some(entry) = inner.entries.get_mut(&identity) {
+                let result = entry.reuse(key, &bytes, verification_tag, page_integrity_verified);
+                if result.is_ok() {
+                    slot.hit_count.fetch_add(1, Ordering::Relaxed);
+                } else {
+                    admission.digest_mismatch_count =
+                        admission.digest_mismatch_count.saturating_add(1);
+                }
+                return result.map_err(|error| SegmentCacheAdmissionError { error, bytes });
+            }
             admission.admission_rejection_count =
                 admission.admission_rejection_count.saturating_add(1);
             return Err(SegmentCacheAdmissionError {
@@ -655,40 +716,155 @@ impl SegmentCache {
                 bytes,
             });
         }
-        // Eviction can visit this shard too. Admission keeps identities stable
-        // while the shard lock is released, without blocking unrelated hits.
-        drop(inner);
-        if !self.evict_for(&mut admission, entry_bytes, &mut evicted) {
-            admission.admission_rejection_count =
-                admission.admission_rejection_count.saturating_add(1);
-            let shards = self.lock_shards();
-            let pinned_bytes = self.coherent_pinned_bytes(&shards);
-            return Err(SegmentCacheAdmissionError {
-                error: SegmentCacheError::PinnedCapacity {
-                    requested_bytes: entry_bytes,
-                    resident_bytes: admission.resident_bytes,
-                    pinned_bytes,
-                    capacity_bytes: admission.capacity_bytes,
-                },
-                bytes,
-            });
+        // Domain callbacks may acquire cache locks. Reserve before taking any
+        // cache lock, and keep the lease outside all lock-guard drop scopes.
+        if elastic {
+            match if memory.is_some() {
+                self.admit_payload_capacity_with_reclaim(bytes.capacity(), memory)
+                    .map(|()| None)
+            } else {
+                self.reserve_elastic_payload(entry_bytes, bytes.capacity() as u64)
+            } {
+                Ok(Some(reserved)) => *memory = Some(reserved),
+                Ok(None) => {}
+                Err(()) => return Err(self.control_refusal(bytes)),
+            }
         }
+        let identity = key.identity();
+        let shard_idx = self.shard_index(&identity);
+        // Retry once if a concurrent insertion or shard retirement races our
+        // outside-lock preflight for shard control or retirement storage.
+        for attempt in 0..2 {
+            // Declared before locking `admission` so evicted payload deallocations
+            // always run after both shard and admission locks are released.
+            let mut prepared = if elastic {
+                match self.prepare_control(&identity) {
+                    Ok(prepared) => prepared,
+                    Err(()) => return Err(self.control_refusal(bytes)),
+                }
+            } else {
+                None
+            };
+            let (_retirement_memory, mut evicted) = if elastic {
+                match self.prepare_retirement(bytes.len()) {
+                    Ok(retirement) => retirement,
+                    Err(()) => return Err(self.control_refusal(bytes)),
+                }
+            } else {
+                (None, Vec::new())
+            };
+            let mut admission = self.lock_admission();
+            if !elastic && self.elastic.get().is_some() {
+                // The host attached the domain after this insert's preflight.
+                // Retry outside locks so no uncharged entry crosses activation.
+                drop(admission);
+                return self.insert_inner_admitted(
+                    key,
+                    bytes,
+                    verification_tag,
+                    page_integrity_verified,
+                    memory,
+                );
+            }
+            let slot = &self.shards[shard_idx];
+            let mut inner = write_unpoisoned(&slot.inner);
+            if let Some(entry) = inner.entries.get_mut(&identity) {
+                let result = entry.reuse(key, &bytes, verification_tag, page_integrity_verified);
+                if result.is_ok() {
+                    slot.hit_count.fetch_add(1, Ordering::Relaxed);
+                } else {
+                    admission.digest_mismatch_count =
+                        admission.digest_mismatch_count.saturating_add(1);
+                }
+                return result.map_err(|error| SegmentCacheAdmissionError { error, bytes });
+            }
+            // Apply pre-admitted shard control capacity BEFORE evicting entries
+            // so a stale preflight never evicts valid resident entries and then
+            // fails; retry once outside locks on a race.
+            if prepared
+                .as_mut()
+                .is_some_and(|prepared| prepared.apply(&mut inner).is_err())
+            {
+                drop(inner);
+                drop(admission);
+                if attempt == 0 {
+                    continue;
+                }
+                return Err(self.control_refusal(bytes));
+            }
+            // Eviction can visit this shard too. Admission keeps identities stable
+            // while the shard lock is released, without blocking unrelated hits.
+            drop(inner);
+            let allowed_resident = admission.capacity_bytes - entry_bytes;
+            if elastic
+                && admission.resident_bytes > allowed_resident
+                && admission.entry_count > evicted.capacity()
+            {
+                // A concurrent insertion grew entry_count since prepare_retirement.
+                // Retry once outside locks instead of spuriously failing.
+                drop(admission);
+                if attempt == 0 {
+                    continue;
+                }
+                return Err(self.control_refusal(bytes));
+            }
+            if !self.evict_for(&mut admission, entry_bytes, &mut evicted) {
+                admission.admission_rejection_count =
+                    admission.admission_rejection_count.saturating_add(1);
+                let shards = self.lock_shards();
+                let pinned_bytes = self.coherent_pinned_bytes(&shards);
+                return Err(SegmentCacheAdmissionError {
+                    error: SegmentCacheError::PinnedCapacity {
+                        requested_bytes: entry_bytes,
+                        resident_bytes: admission.resident_bytes,
+                        pinned_bytes,
+                        capacity_bytes: admission.capacity_bytes,
+                    },
+                    bytes,
+                });
+            }
 
-        let slot = &self.shards[shard_idx];
-        let mut inner = write_unpoisoned(&slot.inner);
-        admission.resident_bytes = admission.resident_bytes.saturating_add(entry_bytes);
-        admission.insertion_count = admission.insertion_count.saturating_add(1);
-        inner.clock.push_back(identity);
-        let entry = SegmentCacheEntry {
-            key,
-            payload: SegmentPayload::cached(bytes, Arc::clone(&slot.pinned_bytes)),
-            verification_tag,
-            page_integrity_verified,
-            referenced: AtomicBool::new(true),
-        };
-        let lease = entry.lease();
-        inner.entries.insert(identity, entry);
-        Ok(lease)
+            let slot = &self.shards[shard_idx];
+            let mut inner = write_unpoisoned(&slot.inner);
+            admission.resident_bytes = admission.resident_bytes.saturating_add(entry_bytes);
+            admission.entry_count = admission.entry_count.saturating_add(1);
+            admission.insertion_count = admission.insertion_count.saturating_add(1);
+            inner.clock.push_back(identity);
+            let entry = SegmentCacheEntry {
+                key,
+                payload: SegmentPayload::cached(
+                    bytes,
+                    Arc::clone(&slot.pinned_bytes),
+                    memory.take(),
+                ),
+                verification_tag,
+                page_integrity_verified,
+                referenced: AtomicBool::new(true),
+            };
+            let lease = entry.lease();
+            inner.entries.insert(identity, entry);
+            return Ok(lease);
+        }
+        unreachable!("insert retry loop always returns on attempt 0 or 1")
+    }
+
+    pub(crate) fn insert_prehashed_admitted(
+        &self,
+        key: SegmentCacheKey,
+        bytes: Vec<u8>,
+        memory: &mut Option<hawdb_qos::unstable::ElasticMemoryLease>,
+    ) -> Result<SegmentCacheLease, SegmentCacheAdmissionError> {
+        self.insert_inner_admitted(key, bytes, None, false, memory)
+    }
+
+    pub(crate) fn insert_verified_admitted(
+        &self,
+        key: SegmentCacheKey,
+        verification_tag: [u8; 32],
+        bytes: Vec<u8>,
+        memory: &mut Option<hawdb_qos::unstable::ElasticMemoryLease>,
+    ) -> Result<SegmentCacheLease, SegmentCacheAdmissionError> {
+        self.insert_inner_admitted(key, bytes, Some(verification_tag), false, memory)
     }
 
     pub fn snapshot(&self) -> SegmentCacheSnapshot {
@@ -792,19 +968,40 @@ impl SegmentCache {
         evicted: &mut Vec<Arc<SegmentPayload>>,
     ) -> bool {
         let allowed_resident = admission.capacity_bytes - requested_bytes;
-        let start = admission.eviction_cursor;
-        for offset in 0..CACHE_SHARD_COUNT {
+        if admission.resident_bytes <= allowed_resident {
+            return true;
+        }
+        if self.elastic.get().is_some() && admission.entry_count > evicted.capacity() {
+            // An insertion raced the outside-lock preflight. Preserve all
+            // resident entries instead of growing retirement storage here.
+            return false;
+        }
+        // Global multi-pass CLOCK across shards so hot entries keep their
+        // second chance before any shard evicts referenced entries:
+        // pass 0: evict unreferenced entries and clear `referenced` across all shards
+        // pass 1: evict entries cleared in pass 0 across all shards
+        // pass 2: fallback two-pass per shard if concurrent hits re-armed bits
+        for pass in 0..3 {
+            let start = admission.eviction_cursor;
+            for offset in 0..CACHE_SHARD_COUNT {
+                if admission.resident_bytes <= allowed_resident {
+                    return true;
+                }
+                let index = (start + offset) % CACHE_SHARD_COUNT;
+                let mut shard = write_unpoisoned(&self.shards[index].inner);
+                if !shard.clock.is_empty() {
+                    shard.evict_bytes_pass(
+                        admission.resident_bytes - allowed_resident,
+                        admission,
+                        evicted,
+                        pass,
+                    );
+                }
+                admission.eviction_cursor = (index + 1) % CACHE_SHARD_COUNT;
+            }
             if admission.resident_bytes <= allowed_resident {
                 return true;
             }
-            let index = (start + offset) % CACHE_SHARD_COUNT;
-            let mut shard = write_unpoisoned(&self.shards[index].inner);
-            shard.evict_bytes(
-                admission.resident_bytes - allowed_resident,
-                admission,
-                evicted,
-            );
-            admission.eviction_cursor = (index + 1) % CACHE_SHARD_COUNT;
         }
         admission.resident_bytes <= allowed_resident
     }
@@ -826,16 +1023,31 @@ fn write_unpoisoned<T>(lock: &RwLock<T>) -> RwLockWriteGuard<'_, T> {
 }
 
 impl SegmentCacheShard {
+    #[cfg(test)]
     fn evict_bytes(
         &mut self,
         requested_bytes: u64,
         admission: &mut SegmentCacheAdmission,
         evicted: &mut Vec<Arc<SegmentPayload>>,
     ) {
+        self.evict_bytes_pass(requested_bytes, admission, evicted, 2);
+    }
+
+    fn evict_bytes_pass(
+        &mut self,
+        requested_bytes: u64,
+        admission: &mut SegmentCacheAdmission,
+        evicted: &mut Vec<Arc<SegmentPayload>>,
+        pass: u8,
+    ) {
         let mut reclaimed_bytes = 0u64;
-        // Both CLOCK passes stay under this shard lock: concurrent hits cannot
-        // continually re-arm the reference bits and cause a false rejection.
-        let max_scans = self.clock.len().saturating_mul(2).saturating_add(1);
+        let max_scans = if pass < 2 {
+            self.clock.len()
+        } else {
+            // Fallback pass stays under this shard lock so concurrent hits
+            // cannot continually re-arm reference bits and cause false rejection.
+            self.clock.len().saturating_mul(2).saturating_add(1)
+        };
         for _ in 0..max_scans {
             if reclaimed_bytes >= requested_bytes {
                 return;
@@ -851,7 +1063,9 @@ impl SegmentCacheShard {
                 continue;
             }
             if entry.referenced.load(Ordering::Relaxed) {
-                entry.referenced.store(false, Ordering::Relaxed);
+                if pass != 1 {
+                    entry.referenced.store(false, Ordering::Relaxed);
+                }
                 self.clock.push_back(key);
                 continue;
             }
@@ -862,6 +1076,7 @@ impl SegmentCacheShard {
             let entry_bytes = entry.payload.data().len() as u64;
             reclaimed_bytes = reclaimed_bytes.saturating_add(entry_bytes);
             admission.resident_bytes = admission.resident_bytes.saturating_sub(entry_bytes);
+            admission.entry_count = admission.entry_count.saturating_sub(1);
             admission.eviction_count = admission.eviction_count.saturating_add(1);
             evicted.push(entry.payload);
         }

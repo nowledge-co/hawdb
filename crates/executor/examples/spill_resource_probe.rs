@@ -1,7 +1,9 @@
 // Copyright 2026 Nowledge
 // SPDX-License-Identifier: Apache-2.0
 
-//! Manual resource probe. Run identical source on both revisions in release mode.
+//! Manual resource probe. Run identical compatible source on both revisions in release mode.
+//! `--elastic` compares the candidate prototype with its own fixed mode; it
+//! requires the new API and is not an old-revision performance qualification.
 //! Heap counters include all worker threads; obtain process peak RSS externally.
 
 use hawdb_core::{Catalog, Result, RuntimeTaskContext, Value};
@@ -13,6 +15,7 @@ use hawdb_executor::pipeline::{
 };
 use hawdb_executor::{ExecutionLimit, ExecutionMemoryConfig, QueryMemoryLedger};
 use hawdb_plan_cypher::{PhysicalPlan, SortDirection, SortItem, SortKey};
+use hawdb_qos::unstable::{ElasticMemoryPolicy, ElasticMemoryPool, ElasticQueryMemory};
 use hawdb_qos::{
     IoConcurrencyBudget, ProcessMemoryCapabilities, ProcessMemoryPolicy, ProcessMemoryPolicyConfig,
     ProcessMemorySnapshot, RuntimeGovernor, RuntimeGovernorConfig, RuntimeMemorySnapshot,
@@ -105,6 +108,7 @@ impl BindingBatchSource for Rows {
 
 #[derive(Default)]
 struct Measurement {
+    worker_elapsed_us: u128,
     rows: usize,
     spill_bytes: u64,
     runs: usize,
@@ -119,6 +123,7 @@ fn query(
     blocking: usize,
     barrier: &Barrier,
     governor: Option<&RuntimeGovernor>,
+    elastic_owner: Option<ElasticQueryMemory>,
 ) -> Result<Measurement> {
     let directory =
         std::env::temp_dir().join(format!("hawdb-spill-probe-{}-{index}", std::process::id()));
@@ -138,9 +143,16 @@ fn query(
             .try_admit(RuntimeWorkRequest::foreground_query(16 * 1024 * 1024, 0))
             .unwrap()
     });
-    let task = permit
+    let mut task = permit
         .as_ref()
         .map(|permit| permit.bind_task_context(RuntimeTaskContext::default()));
+    if let Some(owner) = &elastic_owner {
+        task = Some(
+            owner
+                .bind_task_context(RuntimeTaskContext::default())
+                .unwrap(),
+        );
+    }
     let ledger = QueryMemoryLedger::for_query(&memory, task.as_ref())?;
     let observer = QueryExecutionObserver::default();
     let catalog = Catalog::default();
@@ -153,6 +165,7 @@ fn query(
     let mut previous = None;
     barrier.wait();
     barrier.wait();
+    let worker_start = Instant::now();
     stream_sort_batches(
         &PhysicalPlan::EmptyExec,
         &items,
@@ -195,6 +208,7 @@ fn query(
             Ok(BatchControl::Continue)
         },
     )?;
+    measurement.worker_elapsed_us = worker_start.elapsed().as_micros();
     assert_eq!(measurement.rows, rows);
     assert_eq!(measurement.checksum, (rows as u64) * (rows as u64 - 1) / 2);
     assert_eq!(ledger.snapshot().used_bytes, 0);
@@ -245,23 +259,52 @@ fn main() {
     let scenario = std::env::args().nth(1).unwrap_or_else(|| "wide".into());
     let (workers, rows, width, blocking) = match scenario.as_str() {
         "small" => (1, 32, 64, 128 * 1024),
+        "in-memory" => (1, 8192, 128, 16 * 1024 * 1024),
         "wide" => (1, 2048, 4096, 128 * 1024),
         "many" => (1, 8192, 128, 8 * 1024),
         "concurrent" => (4, 2048, 4096, 128 * 1024),
-        _ => panic!("use small, wide, many, or concurrent"),
+        _ => panic!("use small, in-memory, wide, many, or concurrent"),
     };
-    let governed = std::env::args().nth(2).is_some_and(|option| {
-        assert_eq!(option, "--governed");
-        true
-    });
+    let mode = std::env::args().nth(2);
+    assert!(mode
+        .as_deref()
+        .is_none_or(|option| matches!(option, "--governed" | "--elastic")));
+    let governed = mode.as_deref() == Some("--governed");
     let governor = governed.then(shared_governor);
+    let elastic = (mode.as_deref() == Some("--elastic")).then(|| {
+        ElasticMemoryPool::new(
+            NonZeroU64::new(16 * 1024 * 1024 * workers as u64).unwrap(),
+            NonZeroU64::new(64 * 1024).unwrap(),
+            NonZeroUsize::new(workers).unwrap(),
+        )
+        .unwrap()
+    });
     let barrier = Barrier::new(workers + 1);
     std::thread::scope(|scope| {
         let handles: Vec<_> = (0..workers)
             .map(|worker| {
                 let barrier = &barrier;
                 let governor = governor.as_ref();
-                scope.spawn(move || query(worker, rows, width, blocking, barrier, governor))
+                let elastic_owner = elastic.as_ref().map(|pool| {
+                    let policy = ElasticMemoryPolicy::new(
+                        NonZeroU64::new(64 * 1024).unwrap(),
+                        NonZeroU64::new(64 * 1024).unwrap(),
+                        NonZeroU64::new(16 * 1024 * 1024).unwrap(),
+                    )
+                    .unwrap();
+                    pool.request(policy).unwrap().try_admit().unwrap().unwrap()
+                });
+                scope.spawn(move || {
+                    query(
+                        worker,
+                        rows,
+                        width,
+                        blocking,
+                        barrier,
+                        governor,
+                        elastic_owner,
+                    )
+                })
             })
             .collect();
         barrier.wait();
@@ -275,14 +318,27 @@ fn main() {
             .into_iter()
             .map(|handle| handle.join().unwrap().unwrap())
             .collect();
-        println!("scenario={scenario} governed={} workers={workers} rows={} width={width} blocking_bytes={blocking} elapsed_us={} heap_peak_bytes={} heap_growth_bytes={} allocations={} allocated_bytes={} spill_bytes={} spill_runs={} ledger_peak_bytes={} checksum={}",
-            usize::from(governed), rows * workers, start.elapsed().as_micros(), PEAK.load(Ordering::Relaxed),
+        println!("scenario={scenario} elastic={} governed={} workers={workers} rows={} width={width} blocking_bytes={blocking} elapsed_us={} heap_peak_bytes={} heap_growth_bytes={} allocations={} allocated_bytes={} spill_bytes={} spill_runs={} ledger_peak_bytes={} checksum={}",
+            usize::from(elastic.is_some()), usize::from(governed), rows * workers, start.elapsed().as_micros(), PEAK.load(Ordering::Relaxed),
             PEAK.load(Ordering::Relaxed).saturating_sub(baseline_live), ALLOCATIONS.load(Ordering::Relaxed) - allocations,
             ALLOCATED_BYTES.load(Ordering::Relaxed) - allocated_bytes,
             results.iter().map(|result| result.spill_bytes).sum::<u64>(), results.iter().map(|result| result.runs).sum::<usize>(),
             results.iter().map(|result| result.ledger_peak).max().unwrap(), results.iter().map(|result| result.checksum).sum::<u64>(),
         );
+        println!(
+            "worker_elapsed_us={}",
+            results
+                .iter()
+                .map(|result| result.worker_elapsed_us)
+                .max()
+                .unwrap()
+        );
     });
+    if let Some(elastic) = elastic {
+        let snapshot = elastic.snapshot();
+        assert_eq!(snapshot.granted_bytes, 0);
+        println!("elastic_grant_changes={}", snapshot.grant_changes);
+    }
     if let Some(governor) = governor {
         let snapshot = governor.snapshot();
         assert_eq!(snapshot.admissions, workers as u64);

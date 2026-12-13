@@ -35,6 +35,7 @@ use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 
 #[cfg(test)]
 mod concurrency_tests;
+pub(crate) mod elastic;
 use crate::embedded_concurrent::owner::{ConcurrentRuntime, EmbeddedOwner};
 
 const DEFAULT_STREAM_CHANNEL_CAPACITY: usize = 2;
@@ -92,6 +93,15 @@ impl RuntimeQueryInput {
                 planning.prepare(self.request.as_request().with_task_context(context))?
             }
         };
+        Self::validate_admission(&prepared, admitted, scheduling_fast)?;
+        Ok(prepared)
+    }
+
+    fn validate_admission(
+        prepared: &crate::api::PreparedRuntimeQuery,
+        admitted: &crate::api::RuntimeAdmissionPlan,
+        scheduling_fast: Option<bool>,
+    ) -> Result<(), HawDBError> {
         if prepared.admission() != admitted
             || scheduling_fast.is_some_and(|fast| prepared.scheduling_fast() != fast)
         {
@@ -99,7 +109,7 @@ impl RuntimeQueryInput {
                 "query admission changed during preparation; retry the query".to_string(),
             ));
         }
-        Ok(prepared)
+        Ok(())
     }
 }
 
@@ -108,6 +118,7 @@ pub struct HawDBTokioEmbedded {
     embedded: Arc<EmbeddedOwner>,
     concurrent: Arc<Mutex<Option<ConcurrentRuntime>>>,
     runtime: TokioRuntimeAdapter,
+    elastic_planning: hawdb_runtime_tokio::ElasticPlanningGate,
 }
 
 #[derive(Debug)]
@@ -294,6 +305,9 @@ impl HawDBTokioEmbedded {
         Ok(Self {
             embedded: Arc::new(EmbeddedOwner::new(embedded)),
             concurrent: Arc::new(Mutex::new(None)),
+            elastic_planning: hawdb_runtime_tokio::ElasticPlanningGate::for_governor(
+                &runtime.governor_snapshot().limits,
+            ),
             runtime,
         })
     }
@@ -308,6 +322,9 @@ impl HawDBTokioEmbedded {
         Self {
             embedded: Arc::new(EmbeddedOwner::new(embedded)),
             concurrent: Arc::new(Mutex::new(None)),
+            elastic_planning: hawdb_runtime_tokio::ElasticPlanningGate::for_governor(
+                &runtime.governor_snapshot().limits,
+            ),
             runtime,
         }
     }
@@ -782,6 +799,18 @@ impl HawDBTokioEmbedded {
         priority: RuntimeWorkPriority,
         task_context: RuntimeTaskContext,
     ) -> Result<crate::api::PreparedRuntimeQuery, HawDBTokioEmbeddedError> {
+        self.prepare_query_mapped(input, priority, task_context, std::convert::identity)
+            .await
+            .map(|(prepared, memory)| prepared.with_planning_memory(memory))
+    }
+
+    async fn prepare_query_mapped<T: Send + 'static>(
+        &self,
+        input: Arc<RuntimeQueryInput>,
+        priority: RuntimeWorkPriority,
+        task_context: RuntimeTaskContext,
+        map: impl FnOnce(crate::api::PreparedRuntimeQuery) -> T + Send + 'static,
+    ) -> Result<(T, hawdb_qos::RuntimeRetainedMemory), HawDBTokioEmbeddedError> {
         let embedded = Arc::clone(&self.embedded);
         self.runtime
             .prepare_blocking(
@@ -794,11 +823,12 @@ impl HawDBTokioEmbedded {
                     context
                         .checkpoint()
                         .map_err(HawDBError::RuntimeTaskStopped)?;
-                    planning.prepare(input.request.as_request().with_task_context(context))
+                    planning
+                        .prepare(input.request.as_request().with_task_context(context))
+                        .map(map)
                 },
             )
             .await
-            .map(|(prepared, memory)| prepared.with_planning_memory(memory))
             .map_err(HawDBTokioEmbeddedError::Task)
     }
 

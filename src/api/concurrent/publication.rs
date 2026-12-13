@@ -141,7 +141,7 @@ impl PublishedConcurrentRead {
             )
     }
 
-    pub(super) fn query_prepared_request(
+    pub(crate) fn query_prepared_request(
         &self,
         prepared: PreparedRuntimeQuery,
         request: crate::QueryRequest<'_>,
@@ -160,8 +160,11 @@ impl PublishedConcurrentRead {
                     .expect("read execution supplies a profile"),
             });
         }
-        self.begin_read_transaction()?
-            .query_prepared_request(prepared, request)
+        let mut read = match request.task_context {
+            Some(context) => self.begin_read_transaction_with_context(context)?,
+            None => self.begin_read_transaction()?,
+        };
+        read.query_prepared_request(prepared, request)
     }
 
     pub(crate) fn accepts_prepared(&self, prepared: &PreparedRuntimeQuery) -> bool {

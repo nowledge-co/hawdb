@@ -238,8 +238,13 @@ impl PreparedRuntimeQuery {
     }
 
     pub(crate) fn with_planning_memory(mut self, memory: hawdb_qos::RuntimeRetainedMemory) -> Self {
-        self.planning_memory = Some(memory);
+        self.attach_planning_memory(memory);
         self
+    }
+
+    pub(crate) fn attach_planning_memory(&mut self, memory: hawdb_qos::RuntimeRetainedMemory) {
+        debug_assert!(self.planning_memory.is_none());
+        self.planning_memory = Some(memory);
     }
 
     pub(crate) fn planning_memory_bytes(&self) -> u64 {
@@ -250,6 +255,17 @@ impl PreparedRuntimeQuery {
 
     pub(crate) fn admission(&self) -> &RuntimeAdmissionPlan {
         &self.admission
+    }
+
+    pub(crate) fn elastic_memory_requirements(
+        &self,
+    ) -> Option<hawdb_executor::memory::ExecutionMemoryRequirements> {
+        self.physical_plan().map(|plan| {
+            hawdb_executor::memory::execution_memory_requirements(
+                plan,
+                &self.config.execution_memory,
+            )
+        })
     }
 
     #[cfg(feature = "tokio-runtime")]
@@ -804,6 +820,15 @@ impl Database {
         prepared: PreparedRuntimeQuery,
         request: QueryRequest<'_>,
     ) -> Result<QueryOutput> {
+        self.query_prepared_request_profile(prepared, request)
+            .map(|(output, _)| output)
+    }
+
+    pub(crate) fn query_prepared_request_profile(
+        &mut self,
+        prepared: PreparedRuntimeQuery,
+        request: QueryRequest<'_>,
+    ) -> Result<(QueryOutput, QueryExecutionTrace)> {
         self.validate_prepared_request(&prepared, request)?;
         let runtime = self.runtime.get()?;
         let (cypher_text, prepared) = prepared.into_execution(&runtime.catalog, &runtime.store);
@@ -817,7 +842,6 @@ impl Database {
             QueryExecutionOptions::for_request(request, None)
                 .with_process_memory_sampling(self.telemetry.is_some()),
         )
-        .map(|(output, _)| output)
     }
 
     pub fn query_with_context(

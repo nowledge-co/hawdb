@@ -645,9 +645,16 @@ impl PersistentPropertyProjectionReader {
                 Ok(())
             },
         )?;
+        let mut view_memory = self
+            .ordered_cache
+            .reserve_read_buffer(view_len)
+            .map_err(|error| PersistentPropertyProjectionError::Source(error.to_string()))?;
+        // Shared cache custody replaces only the view's byte extent. Key
+        // decoding remains query-owned, exactly as on a cache hit.
+        let query_view_bytes = if view_memory.is_some() { 0 } else { view_len };
         let workspace = admit(
             workspace_bytes(max_key)?
-                .checked_add(view_len)
+                .checked_add(query_view_bytes)
                 .ok_or_else(overflow)?,
         )?;
         // Validate full ordering, arity and descriptor bounds before any row or
@@ -672,21 +679,31 @@ impl PersistentPropertyProjectionReader {
         )?;
         view.extend_from_slice(&block.length.get().to_le_bytes());
         view.extend_from_slice(&(max_key as u64).to_le_bytes());
-        let view = match self.ordered_cache.insert_verified(key, tag, view) {
-            Ok(lease) => lease.into_bytes(),
-            Err(error) => {
-                let (reason, bytes) = error.into_parts();
-                match reason {
-                    SegmentCacheError::EntryTooLarge { .. }
-                    | SegmentCacheError::PinnedCapacity { .. } => bytes.into(),
-                    error => {
-                        return Err(PersistentPropertyProjectionError::Corrupt(format!(
-                            "ordered view cache identity refused: {error}"
-                        )))
+        let view =
+            match self
+                .ordered_cache
+                .insert_verified_admitted(key, tag, view, &mut view_memory)
+            {
+                Ok(lease) => lease.into_bytes(),
+                Err(error) => {
+                    let (reason, bytes) = error.into_parts();
+                    match reason {
+                        SegmentCacheError::EntryTooLarge { .. }
+                        | SegmentCacheError::PinnedCapacity { .. } => {
+                            SegmentBytes::from_admitted(bytes, view_memory.take()).map_err(
+                                |error| {
+                                    PersistentPropertyProjectionError::Source(error.to_string())
+                                },
+                            )?
+                        }
+                        error => {
+                            return Err(PersistentPropertyProjectionError::Corrupt(format!(
+                                "ordered view cache identity refused: {error}"
+                            )))
+                        }
                     }
                 }
-            }
-        };
+            };
         Ok((view, workspace))
     }
 }

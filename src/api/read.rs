@@ -175,11 +175,13 @@ impl<S: crate::executor::ExecutionStore> DatabaseReadTransaction<S> {
             ..request
         };
         let (cypher_text, prepared) = prepared.into_execution(&self.catalog, &self.store);
+        let mut options = query_runtime::QueryExecutionOptions::for_request(request, None);
+        options.capture_process_memory = false;
         self.query_prepared_request_profiled(
             &cypher_text,
             prepared,
             request.parameters.unwrap_or(&BTreeMap::new()),
-            query_runtime::QueryExecutionOptions::for_request(request, None),
+            options,
             &mut executor::NoExternalReadOperator,
         )
     }

@@ -48,6 +48,21 @@ impl<K> HashedKey<K> {
     }
 }
 
+/// Outcome of a fallible hash-group insertion that hands ownership of the
+/// rejected payload back to the caller without boxing or inflating a `Result`
+/// error variant.
+pub(super) enum InsertAttempt<V> {
+    Inserted,
+    Rejected(hawdb_core::HawDBError, V),
+}
+
+/// Outcome of a fallible prepared hash-group insertion returning both the key
+/// and payload on rejection without inflating a `Result` error variant.
+pub(super) enum PreparedInsertAttempt<K, V> {
+    Inserted,
+    Rejected(hawdb_core::HawDBError, HashedKey<K>, V),
+}
+
 struct GroupEntry<K, V> {
     key: HashedKey<K>,
     value: V,
@@ -171,6 +186,67 @@ impl<K: Eq, V> HashGroups<K, V> {
         }
     }
 
+    pub(super) fn try_insert(
+        &mut self,
+        key: HashedKey<K>,
+        value: V,
+        payload_bytes: usize,
+        tracker: &mut OperatorMemoryTracker,
+    ) -> InsertAttempt<V> {
+        match self.try_insert_prepared(key, value, payload_bytes, tracker, None) {
+            PreparedInsertAttempt::Inserted => InsertAttempt::Inserted,
+            PreparedInsertAttempt::Rejected(error, _, value) => {
+                InsertAttempt::Rejected(error, value)
+            }
+        }
+    }
+
+    pub(super) fn try_insert_prepared(
+        &mut self,
+        key: HashedKey<K>,
+        value: V,
+        payload_bytes: usize,
+        tracker: &mut OperatorMemoryTracker,
+        key_allocation: Option<&mut crate::QueryMemoryLease>,
+    ) -> PreparedInsertAttempt<K, V> {
+        debug_assert!(self.find(&key).is_none());
+        let bytes = self.insertion_bytes(payload_bytes);
+        let charged = if let Some(allocation) = key_allocation {
+            tracker.try_charge_from(allocation, bytes)
+        } else {
+            tracker.try_charge(bytes)
+        };
+        if let Err(error) = charged {
+            return PreparedInsertAttempt::Rejected(error, key, value);
+        }
+        if self.entries.len() == self.buckets.len() {
+            let capacity = self.next_capacity();
+            let old_bytes = Self::array_bytes(self.buckets.len());
+            let mut entries = Vec::with_capacity(capacity);
+            let mut buckets = vec![None; capacity];
+            let mut bucket_tails: Vec<Option<NonZeroUsize>> = vec![None; capacity];
+            entries.append(&mut self.entries);
+            for index in 0..entries.len() {
+                entries[index].next = None;
+                let bucket = entries[index].key.hash as usize & (capacity - 1);
+                let next = NonZeroUsize::new(index + 1);
+                if let Some(tail) = bucket_tails[bucket] {
+                    entries[tail.get() - 1].next = next;
+                } else {
+                    buckets[bucket] = next;
+                }
+                bucket_tails[bucket] = next;
+            }
+            self.entries = entries;
+            self.buckets = buckets;
+            self.bucket_tails = bucket_tails;
+            tracker.release(old_bytes);
+        }
+        self.insert_charged(key, value);
+        PreparedInsertAttempt::Inserted
+    }
+
+    #[cfg(test)]
     pub(super) fn insert(
         &mut self,
         key: HashedKey<K>,
@@ -219,6 +295,17 @@ impl<K: Eq, V> HashGroups<K, V> {
             self.bucket_tails = bucket_tails;
             tracker.release(old_bytes);
         }
+        self.insert_charged(key, value);
+        Ok(())
+    }
+
+    pub(super) fn spare_slots(&self) -> usize {
+        self.buckets.len() - self.entries.len()
+    }
+
+    /// The caller has charged the payload and the existing arrays have room.
+    pub(super) fn insert_charged(&mut self, key: HashedKey<K>, value: V) {
+        assert!(self.spare_slots() > 0);
         let bucket = key.hash as usize & (self.buckets.len() - 1);
         let next = NonZeroUsize::new(self.entries.len() + 1);
         self.entries.push(GroupEntry {
@@ -232,7 +319,6 @@ impl<K: Eq, V> HashGroups<K, V> {
             self.buckets[bucket] = next;
         }
         self.bucket_tails[bucket] = next;
-        Ok(())
     }
 }
 

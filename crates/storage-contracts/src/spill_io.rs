@@ -22,7 +22,7 @@
 use std::any::Any;
 use std::ffi::OsString;
 use std::fmt;
-use std::io::{self, Read, Write};
+use std::io::{self, Read, Seek, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::SystemTime;
@@ -62,6 +62,11 @@ pub struct SpillDirEntry {
     pub modified: Option<SystemTime>,
 }
 
+/// Random-access reader whose lifetime retains backend descriptor ownership.
+pub trait SpillRandomRead: Read + Seek + Send {}
+
+impl<T: Read + Seek + Send> SpillRandomRead for T {}
+
 /// Backend contract for temporary operator spill files and descriptor budgets.
 pub trait SpillIoBackend:
     fmt::Debug + Send + Sync + std::panic::UnwindSafe + std::panic::RefUnwindSafe
@@ -73,6 +78,25 @@ pub trait SpillIoBackend:
     fn open_create_new_write(&self, path: &Path) -> io::Result<Box<dyn Write + Send>>;
 
     fn open_read(&self, path: &Path) -> io::Result<Box<dyn Read + Send>>;
+
+    /// Optional capability for exact external graph indexes. Existing custom
+    /// sequential backends retain their behavior without implementing it.
+    fn supports_random_read(&self) -> bool {
+        false
+    }
+
+    /// Heap owned by the returned reader, excluding shared backend state.
+    /// An unreported footprint cannot participate in elastic graph admission.
+    fn random_reader_heap_bytes(&self) -> Option<usize> {
+        None
+    }
+
+    fn open_random_read(&self, _path: &Path) -> io::Result<Box<dyn SpillRandomRead>> {
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "random spill reads unavailable",
+        ))
+    }
 
     fn read_dir(&self, path: &Path) -> io::Result<Vec<io::Result<SpillDirEntry>>>;
 
@@ -111,6 +135,18 @@ impl SpillIoContext {
 
     pub fn open_read(&self, path: &Path) -> io::Result<Box<dyn Read + Send>> {
         self.backend.open_read(path)
+    }
+
+    pub fn supports_random_read(&self) -> bool {
+        self.backend.supports_random_read()
+    }
+
+    pub fn random_reader_heap_bytes(&self) -> Option<usize> {
+        self.backend.random_reader_heap_bytes()
+    }
+
+    pub fn open_random_read(&self, path: &Path) -> io::Result<Box<dyn SpillRandomRead>> {
+        self.backend.open_random_read(path)
     }
 
     pub fn read_dir(&self, path: &Path) -> io::Result<Vec<io::Result<SpillDirEntry>>> {

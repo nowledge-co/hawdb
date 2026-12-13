@@ -78,9 +78,15 @@ impl BlockSegmentSource {
                 cache_miss: false,
             });
         }
+        let mut read_memory = reserve_buffer(
+            cache_key.map(|(cache, _)| cache.as_ref()),
+            descriptor.length.get(),
+            artifact_id,
+            descriptor,
+        )?;
         let bytes = self.read_segment_bytes(artifact_id, descriptor, cache_key.map(|(c, _)| c))?;
         if let Some((cache, key)) = cache_key {
-            match cache.insert_prehashed(key, bytes) {
+            match cache.insert_prehashed_admitted(key, bytes, &mut read_memory) {
                 Ok(lease) => {
                     return Ok(SegmentRangeRead {
                         payload: lease.into_bytes(),
@@ -94,7 +100,18 @@ impl BlockSegmentSource {
                         SegmentCacheError::EntryTooLarge { .. }
                         | SegmentCacheError::PinnedCapacity { .. } => {
                             return Ok(SegmentRangeRead {
-                                payload: payload.into(),
+                                payload: crate::cache::SegmentBytes::from_admitted(
+                                    payload,
+                                    read_memory.take(),
+                                )
+                                .map_err(|error| {
+                                    SegmentReadError::Io {
+                                        artifact_id,
+                                        offset: descriptor.offset,
+                                        length: descriptor.length.get(),
+                                        source: io::Error::other(error),
+                                    }
+                                })?,
                                 cache_hit: false,
                                 cache_miss: true,
                             });
@@ -146,6 +163,12 @@ impl BlockSegmentSource {
             .ok_or(SegmentReadError::ArtifactNotFound {
                 artifact_id: descriptor.segment_id,
             })?;
+        let _encoded_memory = reserve_buffer(
+            cache.map(Arc::as_ref),
+            reference.byte_length,
+            artifact_id,
+            descriptor,
+        )?;
         let encoded = self
             .store
             .read(reference)
@@ -195,6 +218,29 @@ impl BlockSegmentSource {
         }
         Ok(bytes)
     }
+}
+
+fn reserve_buffer(
+    cache: Option<&SegmentCache>,
+    bytes: u64,
+    artifact_id: u64,
+    descriptor: &CanonicalSegmentDescriptor,
+) -> Result<Option<hawdb_qos::unstable::ElasticMemoryLease>, SegmentReadError> {
+    let Some(cache) = cache else {
+        return Ok(None);
+    };
+    let length = usize::try_from(bytes).map_err(|_| SegmentReadError::RangeTooLarge {
+        artifact_id,
+        length: bytes,
+    })?;
+    cache
+        .reserve_read_buffer(length)
+        .map_err(|error| SegmentReadError::Io {
+            artifact_id,
+            offset: descriptor.offset,
+            length: bytes,
+            source: io::Error::other(error),
+        })
 }
 
 fn block_kind(kind: CanonicalSegmentKind) -> CheckpointBlockKind {

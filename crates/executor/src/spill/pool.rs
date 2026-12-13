@@ -139,6 +139,21 @@ impl SpillSpaceProbe for FileSystemSpillSpaceProbe {
 struct StdSpillIoBackend;
 
 impl SpillIoBackend for StdSpillIoBackend {
+    fn random_reader_heap_bytes(&self) -> Option<usize> {
+        Some(std::mem::size_of::<std::fs::File>())
+    }
+
+    fn supports_random_read(&self) -> bool {
+        true
+    }
+
+    fn open_random_read(
+        &self,
+        path: &Path,
+    ) -> std::io::Result<Box<dyn hawdb_storage_contracts::spill_io::SpillRandomRead>> {
+        Ok(Box::new(std::fs::File::open(path)?))
+    }
+
     fn create_dir_all(&self, path: &Path) -> std::io::Result<()> {
         std::fs::create_dir_all(path)
     }
@@ -197,6 +212,9 @@ impl SpillIoBackend for StdSpillIoBackend {
         ))
     }
 }
+
+#[cfg(test)]
+pub(crate) mod fault_io;
 
 #[cfg(test)]
 pub(crate) mod test_descriptors {
@@ -763,15 +781,17 @@ pub(super) struct RunLease {
     pool: SpillPool,
     reserved_bytes: AtomicU64,
     pending_write_bytes: AtomicU64,
+    _memory: Arc<super::RunMemory>,
 }
 
 impl RunLease {
-    pub(super) fn new(path: PathBuf, pool: SpillPool) -> Self {
+    pub(super) fn new(path: PathBuf, pool: SpillPool, memory: Arc<super::RunMemory>) -> Self {
         Self {
             path,
             pool,
             reserved_bytes: AtomicU64::new(0),
             pending_write_bytes: AtomicU64::new(0),
+            _memory: memory,
         }
     }
 
@@ -786,6 +806,12 @@ impl RunLease {
     pub(super) fn mark_flushed(&self) {
         let pending_bytes = self.pending_write_bytes.swap(0, Ordering::Relaxed);
         self.pool.commit_write(pending_bytes);
+    }
+
+    pub(super) fn flushed_bytes(&self) -> u64 {
+        self.reserved_bytes
+            .load(Ordering::Relaxed)
+            .saturating_sub(self.pending_write_bytes.load(Ordering::Relaxed))
     }
 }
 

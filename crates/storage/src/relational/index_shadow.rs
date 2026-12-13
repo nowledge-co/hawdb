@@ -1759,6 +1759,13 @@ impl RelationalIndexShadowReader {
             .ok_or_else(|| {
                 RelationalIndexShadowError::Corrupt("index page offset overflow".to_string())
             })?;
+        let mut read_memory = self
+            .page_cache
+            .as_ref()
+            .map(|cache| cache.reserve_read_buffer(page_bytes))
+            .transpose()
+            .map_err(|error| RelationalIndexShadowError::Admission(error.to_string()))?
+            .flatten();
         let mut slot = vec![0; page_bytes];
         let validation_bytes = crate::io::read_exact_at_admitted(
             self.artifact()?,
@@ -1812,7 +1819,7 @@ impl RelationalIndexShadowReader {
                 content_digest: content_digest(&slot),
                 representation: cache_identity.representation,
             };
-            match cache.insert_page_verified_prehashed(key, slot) {
+            match cache.insert_page_admitted(key, slot, &mut read_memory) {
                 Ok(lease) => {
                     let dir_key = (page_id, directory.page_crc32c, directory.page_sha256);
                     self.page_directories
@@ -1829,7 +1836,11 @@ impl RelationalIndexShadowReader {
                     ) =>
                 {
                     cache_admission_rejected = true;
-                    error.into_parts().1.into()
+                    crate::cache::SegmentBytes::from_admitted(
+                        error.into_parts().1,
+                        read_memory.take(),
+                    )
+                    .map_err(|error| RelationalIndexShadowError::Admission(error.to_string()))?
                 }
                 Err(error) => {
                     return Err(RelationalIndexShadowError::Corrupt(format!(

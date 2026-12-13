@@ -2242,6 +2242,22 @@ impl GraphStore {
     }
 
     pub fn segment_cache_snapshot(&self) -> Option<SegmentCacheSnapshot> {
+        self.segment_cache_handle().map(|cache| cache.snapshot())
+    }
+
+    /// Experimental host attachment; existing cache capacity remains unchanged.
+    pub fn attach_elastic_segment_cache(
+        &self,
+        pool: &hawdb_qos::unstable::ElasticMemoryPool,
+        floor: std::num::NonZeroU64,
+        reclaim_batch: std::num::NonZeroU64,
+    ) -> std::result::Result<(), hawdb_qos::unstable::ElasticMemoryError> {
+        self.segment_cache_handle()
+            .ok_or(hawdb_qos::unstable::ElasticMemoryError::InvalidPolicy)?
+            .attach_elastic(pool, floor, reclaim_batch)
+    }
+
+    fn segment_cache_handle(&self) -> Option<&Arc<crate::cache::SegmentCache>> {
         self.durable
             .as_ref()
             .map(|durable| &durable.segment_cache)
@@ -2250,7 +2266,6 @@ impl GraphStore {
                     .as_ref()
                     .map(|observer| &observer.segment_cache)
             })
-            .map(|cache| cache.snapshot())
     }
 
     pub(super) fn residency_observer(&self) -> Option<SnapshotResidencyObserver> {

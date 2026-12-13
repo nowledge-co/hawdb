@@ -230,7 +230,18 @@ pub(super) fn stream_partial_aggregate_batches(
                             .saturating_sub(partial_group_base_memory_bytes(&key.key))
                             .saturating_add(partial_key_payload_bytes(&key.key)),
                     );
-                    if tracker.would_exceed(delta.added_bytes) {
+                    let needs_spill = tracker.should_spill(delta.added_bytes, context.task_context)
+                        || (delta.added_bytes > 0
+                            && match tracker.try_charge(delta.added_bytes) {
+                                Ok(()) => false,
+                                Err(HawDBError::ResourceBudgetExceeded(_))
+                                    if !groups.is_empty() && blocking_account.is_elastic() =>
+                                {
+                                    true
+                                }
+                                Err(error) => return Err(error),
+                            });
+                    if needs_spill {
                         runs.push(spill_partial_group_run(
                             &mut groups,
                             &mut spill_budget,
@@ -250,7 +261,6 @@ pub(super) fn stream_partial_aggregate_batches(
                     } else {
                         // Reserve growth before replacing retained Min/Max values;
                         // release shrinkage only after the in-place merge.
-                        tracker.try_charge(delta.added_bytes)?;
                         merge_partial_states_drain(
                             &mut groups.value_mut(group_index).states,
                             scratch_states.drain(..),
@@ -273,10 +283,9 @@ pub(super) fn stream_partial_aggregate_batches(
                         partial_item_limit,
                     ));
                 }
-                if tracker.would_exceed(
-                    groups.insertion_bytes(partial_group_payload_bytes(&key.key, &incoming)),
-                ) && !groups.is_empty()
-                {
+                let payload_bytes = partial_group_payload_bytes(&key.key, &incoming);
+                let insert_bytes = groups.insertion_bytes(payload_bytes);
+                if tracker.should_spill(insert_bytes, context.task_context) && !groups.is_empty() {
                     runs.push(spill_partial_group_run(
                         &mut groups,
                         &mut spill_budget,
@@ -284,15 +293,43 @@ pub(super) fn stream_partial_aggregate_batches(
                     )?);
                     tracker.reset();
                 }
-                insert_partial_group(
-                    &mut groups,
+                if let super::super::hash_key::PreparedInsertAttempt::Rejected(
+                    error,
                     key,
-                    ordinal,
-                    incoming,
+                    partial,
+                ) = groups.try_insert_prepared(
+                    key,
+                    PartialGroup {
+                        ordinal,
+                        states: incoming,
+                    },
+                    payload_bytes,
                     &mut tracker,
-                    &mut allocation,
-                    partial_item_limit,
-                )?;
+                    Some(&mut allocation),
+                ) {
+                    if blocking_account.is_elastic()
+                        && !groups.is_empty()
+                        && matches!(error, HawDBError::ResourceBudgetExceeded(_))
+                    {
+                        runs.push(spill_partial_group_run(
+                            &mut groups,
+                            &mut spill_budget,
+                            context.task_context,
+                        )?);
+                        tracker.reset();
+                        insert_partial_group(
+                            &mut groups,
+                            key,
+                            partial.ordinal,
+                            partial.states,
+                            &mut tracker,
+                            &mut allocation,
+                            partial_item_limit,
+                        )?;
+                    } else {
+                        return Err(error);
+                    }
+                }
             }
             ordinal = ordinal.saturating_add(1);
         }
@@ -638,8 +675,10 @@ fn merge_partial_run_pair(
     blocking_account: &QueryMemoryAccount,
     task_context: Option<&RuntimeTaskContext>,
 ) -> Result<spill::SpillRun> {
-    let mut left_reader = left.reader()?;
-    let mut right_reader = right.reader()?;
+    let workspace =
+        spill::workspace::MergeWorkspace::new(spill_budget, [left, right].into_iter(), true)?;
+    let mut left_reader = workspace.reader(left)?;
+    let mut right_reader = workspace.reader(right)?;
     let mut tracker =
         OperatorMemoryTracker::with_blocking_account(memory_budget, blocking_account.clone());
     let mut left_row = read_partial_row(
@@ -656,7 +695,7 @@ fn merge_partial_run_pair(
         spill_budget,
         &mut tracker,
     )?;
-    let (run, mut writer) = spill_budget.create_run("aggregate-partial-merge")?;
+    let (run, mut writer) = workspace.create_run(spill_budget, "aggregate-partial-merge")?;
     while left_row.is_some() || right_row.is_some() {
         runtime_checkpoint(task_context)?;
         let Some(selection) = take_next_partial_row(&mut left_row, &mut right_row)? else {
@@ -702,9 +741,10 @@ fn merge_partial_runs(
     context: AggregateExecutionContext<'_>,
     emit: &mut dyn FnMut(BindingBatch) -> Result<BatchControl>,
 ) -> Result<BatchControl> {
+    let workspace = spill::workspace::MergeWorkspace::new(spill_budget, runs.iter(), false)?;
     let mut readers = runs
         .iter()
-        .map(spill::SpillRun::reader)
+        .map(|run| workspace.reader(run))
         .collect::<Result<Vec<_>>>()?;
     if readers.len() > 2 {
         return Err(HawDBError::Execution(

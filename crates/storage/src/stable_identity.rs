@@ -755,6 +755,13 @@ impl StableIdentityMappingReader {
         }
         report.storage_bytes_read = next_storage_bytes;
         let offset = page_offset(page_id, self.header)?;
+        let mut read_memory = self
+            .page_cache
+            .as_ref()
+            .map(|cache| cache.reserve_read_buffer(page_bytes))
+            .transpose()
+            .map_err(|error| StableIdentityMappingError::Admission(error.to_string()))?
+            .flatten();
         let mut bytes = vec![0; page_bytes];
         read_exact_at(self.file()?, &mut bytes, offset)
             .map_err(read_error("read stable identity page"))?;
@@ -773,7 +780,7 @@ impl StableIdentityMappingReader {
                 content_digest: content_digest(&bytes),
                 representation: identity.representation,
             };
-            match cache.insert_page_verified_prehashed(key, bytes) {
+            match cache.insert_page_admitted(key, bytes, &mut read_memory) {
                 Ok(_) => {}
                 Err(error)
                     if matches!(

@@ -29,7 +29,36 @@ pub(crate) fn encode_verified_view(
     epoch: u64,
     mut encoded: Vec<u8>,
     limits: GraphDescriptorPageLimits,
-) -> Result<Vec<u8>, GraphDescriptorPageError> {
+    cache: &crate::cache::SegmentCache,
+) -> Result<(Vec<u8>, Option<hawdb_qos::unstable::ElasticMemoryLease>), GraphDescriptorPageError> {
+    // Invalid headers still go through decode_bound's original integrity/error
+    // ordering. The decoder rejects excessive counts before allocating entries.
+    let count = encoded.get(36..40).map(read_u32).unwrap_or(0) as usize;
+    let count = count.min(limits.max_entries.get());
+    let overflow = || GraphDescriptorPageError::Admission("verified view memory overflow".into());
+    let offsets_bytes = count.checked_mul(OFFSET_BYTES).ok_or_else(overflow)?;
+    let extra = offsets_bytes
+        .checked_add(MAXIMA_BYTES)
+        .ok_or_else(overflow)?;
+    let output_bytes = encoded.len().checked_add(extra).ok_or_else(overflow)?;
+    // The decoded entry vector has exact declared capacity; overdeclared fields
+    // are rejected before pushing. Nested key/value bytes are disjoint ranges
+    // of the encoded image. Offset construction has a separate exact capacity.
+    let decoded_bytes = count
+        .checked_mul(
+            std::mem::size_of::<GraphDescriptorInteriorEntry>()
+                .max(std::mem::size_of::<GraphDescriptorLeafEntry>()),
+        )
+        .and_then(|bytes| bytes.checked_add(encoded.len()))
+        .and_then(|bytes| bytes.checked_add(offsets_bytes))
+        .ok_or_else(overflow)?;
+    let reserve = |bytes| {
+        cache
+            .reserve_read_buffer(bytes)
+            .map_err(|error| GraphDescriptorPageError::Admission(error.to_string()))
+    };
+    let _decoded_memory = reserve(decoded_bytes)?;
+    let output_memory = reserve(output_bytes)?;
     let page =
         ImmutableGraphDescriptorPage::decode_bound(reference, kind, epoch, &encoded, limits)?;
     let (tag, max_key, max_value, max_child_bytes) = match &page.body {
@@ -69,6 +98,9 @@ pub(crate) fn encode_verified_view(
         ),
     };
     let mut offsets = Vec::new();
+    offsets.try_reserve_exact(offsets_bytes).map_err(|_| {
+        GraphDescriptorPageError::Admission("verified view offset allocation failed".into())
+    })?;
     let mut offset = PAGE_HEADER_BYTES;
     for field in Fields::new(&encoded[PAGE_HEADER_BYTES..]) {
         let (field_tag, payload) = field?;
@@ -79,11 +111,14 @@ pub(crate) fn encode_verified_view(
     }
     // Keep opaque extension fields in the authenticated image, but index only
     // the declared entries, just like the full page codec.
+    encoded.try_reserve_exact(extra).map_err(|_| {
+        GraphDescriptorPageError::Admission("verified view allocation failed".into())
+    })?;
     encoded.extend_from_slice(&offsets);
     encoded.extend_from_slice(&(max_key as u64).to_le_bytes());
     encoded.extend_from_slice(&(max_value as u64).to_le_bytes());
     encoded.extend_from_slice(&max_child_bytes.to_le_bytes());
-    Ok(encoded)
+    Ok((encoded, output_memory))
 }
 
 #[derive(Clone)]
