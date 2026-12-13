@@ -103,6 +103,8 @@ struct Pool {
 #[derive(Debug)]
 struct PoolState {
     entries: Vec<Option<Entry>>,
+    occupied_end: usize,
+    first_free_hint: usize,
     next_id: u64,
     granted: u64,
     paused: bool,
@@ -110,6 +112,15 @@ struct PoolState {
     grant_changes: u64,
     active_benefit_count: usize,
     pending_count: usize,
+    // Maintained in lockstep with `retarget` and O(1) uncontended fast paths.
+    // When `all_demands_fit` is true, `paused == false`, `pending_count == 0`,
+    // `active_benefit_count == 0`, every Active entry's target equals
+    // `demand.max(floor)`, and every Retained/Admitting entry's target equals
+    // its grant.
+    all_demands_fit: bool,
+    sum_retained_granted: u64,
+    sum_active_floors: u64,
+    sum_active_desired: u128,
     spare: Arc<AtomicU64>,
     wake: Arc<Condvar>,
     benefit_policy: Option<ElasticBenefitPolicy>,
@@ -313,6 +324,8 @@ impl ElasticMemoryPool {
                 wake: wake.clone(),
                 state: Mutex::new(PoolState {
                     entries,
+                    occupied_end: 0,
+                    first_free_hint: 0,
                     next_id: 0,
                     granted: 0,
                     paused: false,
@@ -320,6 +333,10 @@ impl ElasticMemoryPool {
                     grant_changes: 0,
                     active_benefit_count: 0,
                     pending_count: 0,
+                    all_demands_fit: true,
+                    sum_retained_granted: 0,
+                    sum_active_floors: 0,
+                    sum_active_desired: 0,
                     benefit_policy: None,
                     spare,
                     wake,
@@ -364,11 +381,7 @@ impl ElasticMemoryPool {
             closed: Arc::new(AtomicBool::new(false)),
         });
         let mut state = lock(&self.inner.state);
-        let slot = state
-            .entries
-            .iter()
-            .position(Option::is_none)
-            .ok_or(ElasticMemoryError::Capacity)?;
+        let slot = state.alloc_slot().ok_or(ElasticMemoryError::Capacity)?;
         let id = state
             .next_id
             .checked_add(1)
@@ -378,20 +391,23 @@ impl ElasticMemoryPool {
         identity.id = id;
         state.next_id = id;
         state.pending_count += 1;
-        state.entries[slot] = Some(Entry {
-            id,
-            policy,
-            demand: policy.initial,
-            granted: 0,
-            phase: Phase::Pending,
-            async_signal: None,
-            target,
-            bypasses: 0,
-            reclaimer: None,
-            created_at: query.requested_at,
-            benefit_epoch: 0,
-            benefit: None,
-        });
+        state.insert_entry(
+            slot,
+            Entry {
+                id,
+                policy,
+                demand: policy.initial,
+                granted: 0,
+                phase: Phase::Pending,
+                async_signal: None,
+                target,
+                bypasses: 0,
+                reclaimer: None,
+                created_at: query.requested_at,
+                benefit_epoch: 0,
+                benefit: None,
+            },
+        );
         state.retarget(self.inner.limit);
         Ok(ElasticMemoryRequest { query: Some(query) })
     }
@@ -423,11 +439,7 @@ impl ElasticMemoryPool {
         });
         let (slot, id, tentative_grant, governed) = {
             let mut state = lock(&self.inner.state);
-            let slot = state
-                .entries
-                .iter()
-                .position(Option::is_none)
-                .ok_or(ElasticMemoryError::Capacity)?;
+            let slot = state.alloc_slot().ok_or(ElasticMemoryError::Capacity)?;
             let id = state
                 .next_id
                 .checked_add(1)
@@ -442,44 +454,92 @@ impl ElasticMemoryPool {
                 let governed = self.inner.governor.is_some();
                 state.granted += grant;
                 state.grant_changes = state.grant_changes.saturating_add(1);
-                state.entries[slot] = Some(Entry {
-                    id,
-                    policy,
-                    demand: policy.initial,
-                    granted: grant,
-                    phase: if governed {
-                        Phase::Admitting
-                    } else {
-                        Phase::Active
+                if governed {
+                    target.store(grant, Ordering::Relaxed);
+                } else {
+                    target.store(policy.initial.max(policy.floor), Ordering::Relaxed);
+                }
+                state.insert_entry(
+                    slot,
+                    Entry {
+                        id,
+                        policy,
+                        demand: policy.initial,
+                        granted: grant,
+                        phase: if governed {
+                            Phase::Admitting
+                        } else {
+                            Phase::Active
+                        },
+                        async_signal: None,
+                        target,
+                        bypasses: 0,
+                        reclaimer: None,
+                        created_at: requested_at,
+                        benefit_epoch: 0,
+                        benefit: None,
                     },
-                    async_signal: None,
-                    target,
-                    bypasses: 0,
-                    reclaimer: None,
-                    created_at: requested_at,
-                    benefit_epoch: 0,
-                    benefit: None,
-                });
-                if !governed {
-                    state.retarget(self.inner.limit);
+                );
+                if governed {
+                    let next_retained = state.sum_retained_granted.saturating_add(grant);
+                    let extra = self
+                        .inner
+                        .limit
+                        .saturating_sub(next_retained)
+                        .saturating_sub(state.sum_active_floors);
+                    if state.all_demands_fit
+                        && state.active_benefit_count == 0
+                        && state.sum_active_desired <= u128::from(extra)
+                    {
+                        state.sum_retained_granted = next_retained;
+                        state.publish_spare(self.inner.limit - state.granted);
+                        state.debug_assert_accounting(self.inner.limit);
+                    } else {
+                        state.all_demands_fit = false;
+                        state.retarget(self.inner.limit);
+                    }
+                } else {
+                    let next_floors = state.sum_active_floors.saturating_add(policy.floor);
+                    let next_desired = state
+                        .sum_active_desired
+                        .saturating_add(u128::from(policy.initial.saturating_sub(policy.floor)));
+                    let extra = self
+                        .inner
+                        .limit
+                        .saturating_sub(state.sum_retained_granted)
+                        .saturating_sub(next_floors);
+                    if state.all_demands_fit
+                        && state.active_benefit_count == 0
+                        && next_desired <= u128::from(extra)
+                    {
+                        state.sum_active_floors = next_floors;
+                        state.sum_active_desired = next_desired;
+                        state.publish_spare(self.inner.limit - state.granted);
+                        state.debug_assert_accounting(self.inner.limit);
+                    } else {
+                        state.retarget(self.inner.limit);
+                    }
                 }
                 (slot, id, Some(grant), governed)
             } else {
                 state.pending_count += 1;
-                state.entries[slot] = Some(Entry {
-                    id,
-                    policy,
-                    demand: policy.initial,
-                    granted: 0,
-                    phase: Phase::Pending,
-                    async_signal: None,
-                    target,
-                    bypasses: 0,
-                    reclaimer: None,
-                    created_at: requested_at,
-                    benefit_epoch: 0,
-                    benefit: None,
-                });
+                state.insert_entry(
+                    slot,
+                    Entry {
+                        id,
+                        policy,
+                        demand: policy.initial,
+                        granted: 0,
+                        phase: Phase::Pending,
+                        async_signal: None,
+                        target,
+                        bypasses: 0,
+                        reclaimer: None,
+                        created_at: requested_at,
+                        benefit_epoch: 0,
+                        benefit: None,
+                    },
+                );
                 state.retarget(self.inner.limit);
                 (slot, id, None, false)
             }
@@ -501,9 +561,41 @@ impl ElasticMemoryPool {
             Ok(grant) => {
                 let signal = {
                     let mut state = lock(&self.inner.state);
-                    let entry = state.entry_mut(slot, id)?;
-                    entry.phase = Phase::Active;
-                    state.retarget(self.inner.limit);
+                    let (old_granted, floor, demand) = {
+                        let entry = state.entry_mut(slot, id)?;
+                        entry.phase = Phase::Active;
+                        (entry.granted, entry.policy.floor, entry.demand)
+                    };
+                    if state.all_demands_fit
+                        && !state.paused
+                        && state.pending_count == 0
+                        && state.active_benefit_count == 0
+                    {
+                        let next_retained = state.sum_retained_granted - old_granted;
+                        let next_floors = state.sum_active_floors + floor;
+                        let next_desired =
+                            state.sum_active_desired + u128::from(demand.saturating_sub(floor));
+                        let extra = self
+                            .inner
+                            .limit
+                            .saturating_sub(next_retained)
+                            .saturating_sub(next_floors);
+                        if next_desired <= u128::from(extra) {
+                            state.sum_retained_granted = next_retained;
+                            state.sum_active_floors = next_floors;
+                            state.sum_active_desired = next_desired;
+                            let target = demand.max(floor);
+                            if query.target.load(Ordering::Relaxed) != target {
+                                query.target.store(target, Ordering::Release);
+                            }
+                            state.publish_spare(self.inner.limit - state.granted);
+                            state.debug_assert_accounting(self.inner.limit);
+                        } else {
+                            state.retarget(self.inner.limit);
+                        }
+                    } else {
+                        state.retarget(self.inner.limit);
+                    }
                     self.inner.take_selected_async(&state)
                 };
                 local.granted = grant;
@@ -538,7 +630,7 @@ impl ElasticMemoryPool {
                 let signal = {
                     let mut state = lock(&self.inner.state);
                     state.change_grant(slot, id, 0)?;
-                    state.entries[slot] = None;
+                    let _ = state.remove_entry(slot, &self.inner);
                     state.retarget(self.inner.limit);
                     state.wake_sync_waiters();
                     self.inner.take_selected_async(&state)
@@ -582,7 +674,7 @@ impl ElasticMemoryPool {
         let mut active_queries = 0;
         let mut pending_queries = 0;
         let mut retained_owners = 0;
-        for entry in state.entries.iter().flatten() {
+        for entry in state.live_entries() {
             match entry.phase {
                 Phase::Active => active_queries += 1,
                 Phase::Pending | Phase::Admitting => pending_queries += 1,
@@ -643,22 +735,22 @@ impl Pool {
                     .is_some_and(|entry| {
                         entry.phase == Phase::Pending
                             && (pool.oldest_pending() != Some(entry.id)
-                                || pool.entries.iter().flatten().fold(
-                                    entry.policy.floor,
-                                    |total, owner| {
+                                || pool
+                                    .live_entries()
+                                    .fold(entry.policy.floor, |total, owner| {
                                         total.saturating_add(match owner.phase {
                                             Phase::Active => owner.policy.floor,
                                             Phase::Retained | Phase::Admitting => owner.granted,
                                             Phase::Pending => 0,
                                         })
-                                    },
-                                ) > self.limit)
+                                    })
+                                    > self.limit)
                     })
             {
                 return None;
             }
             let mut donors = Vec::new();
-            for (slot, entry) in pool.entries.iter().enumerate() {
+            for (slot, entry) in pool.entries[..pool.occupied_end].iter().enumerate() {
                 if slot == requester {
                     continue;
                 }
@@ -715,16 +807,99 @@ impl Pool {
         }
         state.selected_pending(self.limit).and_then(|id| {
             state
-                .entries
-                .iter()
-                .flatten()
+                .live_entries()
                 .find(|entry| entry.id == id)
                 .and_then(|entry| entry.async_signal.clone())
         })
     }
 }
 
+#[derive(Debug, Clone, Copy)]
+struct DistributeSummary {
+    retained: u64,
+    floors: u64,
+    desired: u128,
+    all_demands_fit: bool,
+}
+
 impl PoolState {
+    #[inline]
+    pub(super) fn live_entries(&self) -> impl Iterator<Item = &Entry> {
+        self.entries[..self.occupied_end].iter().flatten()
+    }
+
+    fn alloc_slot(&mut self) -> Option<usize> {
+        let start = self.first_free_hint.min(self.entries.len());
+        let slot = self.entries[start..]
+            .iter()
+            .position(Option::is_none)
+            .map(|offset| start + offset)
+            .or_else(|| self.entries[..start].iter().position(Option::is_none))?;
+        self.first_free_hint = slot + 1;
+        Some(slot)
+    }
+
+    fn insert_entry(&mut self, slot: usize, entry: Entry) {
+        self.entries[slot] = Some(entry);
+        if slot + 1 > self.occupied_end {
+            self.occupied_end = slot + 1;
+        }
+    }
+
+    #[inline]
+    fn publish_spare(&self, new_spare: u64) {
+        if self.spare.load(Ordering::Relaxed) != new_spare {
+            self.spare.store(new_spare, Ordering::Release);
+        }
+    }
+
+    fn debug_assert_accounting(&self, limit: u64) {
+        #[cfg(debug_assertions)]
+        {
+            debug_assert!(self.entries[self.occupied_end..]
+                .iter()
+                .all(Option::is_none));
+            if self.occupied_end > 0 {
+                debug_assert!(self.entries[self.occupied_end - 1].is_some());
+            }
+            if self.all_demands_fit {
+                debug_assert!(!self.paused);
+                debug_assert_eq!(self.pending_count, 0);
+                debug_assert_eq!(self.active_benefit_count, 0);
+                let mut retained = 0u64;
+                let mut floors = 0u64;
+                let mut desired = 0u128;
+                for entry in self.live_entries() {
+                    match entry.phase {
+                        Phase::Retained | Phase::Admitting => {
+                            retained += entry.granted;
+                            debug_assert_eq!(entry.target.load(Ordering::Relaxed), entry.granted);
+                        }
+                        Phase::Active => {
+                            floors += entry.policy.floor;
+                            desired += u128::from(entry.demand.saturating_sub(entry.policy.floor));
+                            debug_assert_eq!(
+                                entry.target.load(Ordering::Relaxed),
+                                entry.demand.max(entry.policy.floor)
+                            );
+                        }
+                        Phase::Pending => unreachable!("pending_count is 0"),
+                    }
+                }
+                debug_assert_eq!(self.sum_retained_granted, retained);
+                debug_assert_eq!(self.sum_active_floors, floors);
+                debug_assert_eq!(self.sum_active_desired, desired);
+                debug_assert!(desired <= u128::from(limit - retained - floors));
+                debug_assert_eq!(
+                    self.spare.load(Ordering::Relaxed),
+                    limit.saturating_sub(self.granted)
+                );
+            }
+        }
+        #[cfg(not(debug_assertions))]
+        let _ = limit;
+    }
+
     fn wake_sync_waiters(&self) {
         if self.pending_count > 0 {
             self.wake.notify_all();
@@ -733,6 +908,12 @@ impl PoolState {
 
     fn remove_entry(&mut self, slot: usize, pool: &Pool) -> Option<Entry> {
         let removed = self.entries[slot].take()?;
+        if slot < self.first_free_hint {
+            self.first_free_hint = slot;
+        }
+        while self.occupied_end > 0 && self.entries[self.occupied_end - 1].is_none() {
+            self.occupied_end -= 1;
+        }
         if removed.phase == Phase::Pending {
             self.pending_count = self.pending_count.saturating_sub(1);
         }
@@ -760,9 +941,7 @@ impl PoolState {
         if self.pending_count == 0 {
             return None;
         }
-        self.entries
-            .iter()
-            .flatten()
+        self.live_entries()
             .filter(|e| e.phase == Phase::Pending)
             .map(|e| e.id)
             .min()
@@ -777,7 +956,7 @@ impl PoolState {
         let available = limit - self.granted;
         let mut head: Option<&Entry> = None;
         let mut smallest_fit: Option<u64> = None;
-        for entry in self.entries.iter().flatten() {
+        for entry in self.live_entries() {
             if entry.phase != Phase::Pending {
                 continue;
             }
@@ -800,17 +979,27 @@ impl PoolState {
 
     /// Equal max-min targets above progress floors, capped by declared demand.
     /// No allocation or callbacks: bounded by owner count and 64 search steps.
-    fn retarget(&self, limit: u64) {
-        self.distribute(limit, None, |entry, target| {
+    fn retarget(&mut self, limit: u64) {
+        let summary = self.distribute(limit, None, |entry, target| {
             if entry.target.load(Ordering::Relaxed) != target {
                 entry.target.store(target, Ordering::Release);
             }
         });
+        self.sum_retained_granted = summary.retained;
+        self.sum_active_floors = summary.floors;
+        self.sum_active_desired = summary.desired;
+        self.all_demands_fit = summary.all_demands_fit;
+        self.debug_assert_accounting(limit);
     }
 
     // Projecting one owner's maximum demand gives the fair ceiling for its
     // next draw. A projection must never publish targets, spare or wakeups.
-    fn distribute(&self, limit: u64, projected: Option<u64>, mut visit: impl FnMut(&Entry, u64)) {
+    fn distribute(
+        &self,
+        limit: u64,
+        projected: Option<u64>,
+        mut visit: impl FnMut(&Entry, u64),
+    ) -> DistributeSummary {
         // Use one freshness decision for the fit check and every water level.
         let active_benefits = benefit::active_policy(self);
         let demand_for = |entry: &Entry| {
@@ -823,15 +1012,17 @@ impl PoolState {
         let mut retained = 0u64;
         let mut floors = 0u64;
         let mut total_demand = Some(0u64);
+        let mut total_desired_u128 = 0u128;
         let mut oldest: Option<&Entry> = None;
         let mut active_count = 0usize;
-        for entry in self.entries.iter().flatten() {
+        for entry in self.live_entries() {
             match entry.phase {
                 Phase::Retained | Phase::Admitting => retained += entry.granted,
                 Phase::Active => {
                     active_count += 1;
                     floors += entry.policy.floor;
                     let desired = demand_for(entry).saturating_sub(entry.policy.floor);
+                    total_desired_u128 += u128::from(desired);
                     total_demand = total_demand.and_then(|sum| sum.checked_add(desired));
                 }
                 Phase::Pending => {
@@ -858,19 +1049,27 @@ impl PoolState {
                     .saturating_sub(self.granted)
                     .saturating_sub(pending_floor)
             };
-            if self.spare.load(Ordering::Relaxed) != new_spare {
-                self.spare.store(new_spare, Ordering::Release);
-            }
+            self.publish_spare(new_spare);
         }
         let extra = if self.paused {
             0
         } else {
             available - pending_floor
         };
+        let all_fit = total_demand.is_some_and(|demand| demand <= extra);
+        let summary = DistributeSummary {
+            retained,
+            floors,
+            desired: total_desired_u128,
+            all_demands_fit: all_fit
+                && !self.paused
+                && self.pending_count == 0
+                && self.active_benefit_count == 0,
+        };
         // With enough capacity, weights cannot alter any owner's target.
         // Skip the water-level search when all effective demands fit.
-        if total_demand.is_some_and(|demand| demand <= extra) {
-            for entry in self.entries.iter().flatten() {
+        if all_fit {
+            for entry in self.live_entries() {
                 let target = match entry.phase {
                     Phase::Active => demand_for(entry).max(entry.policy.floor),
                     Phase::Pending => entry.policy.floor,
@@ -878,7 +1077,7 @@ impl PoolState {
                 };
                 visit(entry, target);
             }
-            return;
+            return summary;
         }
         // Pre-collect active (slot, desired, weight) once so the water-level
         // binary search touches a compact slice without scanning None slots or
@@ -888,7 +1087,7 @@ impl PoolState {
         let mut heap_buf: Vec<(usize, u64, u64)> = Vec::new();
         let active_slice: &mut [(usize, u64, u64)] = if active_count <= STACK_CAP {
             let mut len = 0;
-            for (slot, entry) in self.entries.iter().enumerate() {
+            for (slot, entry) in self.entries[..self.occupied_end].iter().enumerate() {
                 if let Some(entry) = entry
                     && entry.phase == Phase::Active
                 {
@@ -901,7 +1100,7 @@ impl PoolState {
             &mut stack_buf[..len]
         } else {
             heap_buf.reserve(active_count);
-            for (slot, entry) in self.entries.iter().enumerate() {
+            for (slot, entry) in self.entries[..self.occupied_end].iter().enumerate() {
                 if let Some(entry) = entry
                     && entry.phase == Phase::Active
                 {
@@ -961,7 +1160,7 @@ impl PoolState {
         }
         let mut remainder = extra - assigned;
         let mut active_idx = 0usize;
-        for (slot, entry) in self.entries.iter().enumerate() {
+        for (slot, entry) in self.entries[..self.occupied_end].iter().enumerate() {
             let Some(e) = entry else {
                 continue;
             };
@@ -983,6 +1182,7 @@ impl PoolState {
             };
             visit(e, target);
         }
+        summary
     }
 
     fn change_grant(&mut self, slot: usize, id: u64, bytes: u64) -> Result<(), ElasticMemoryError> {
@@ -1663,16 +1863,53 @@ impl Query {
                     local.diagnostics.growth_refusals.saturating_add(1);
                 return Err(ElasticMemoryError::Capacity);
             }
-            let desired =
-                next.saturating_add(self.pool.quantum - 1) / self.pool.quantum * self.pool.quantum;
+            let quantum = self.pool.quantum;
+            let rounding_bound = next.saturating_add(quantum - 1);
+            let desired = if quantum.is_power_of_two() {
+                rounding_bound & !(quantum - 1)
+            } else {
+                rounding_bound / quantum * quantum
+            };
             let desired = desired.max(next).min(hard);
-            let entry = pool.entry_mut(self.slot, self.id)?;
-            let previous_demand = entry.demand;
-            let demand_changed = desired > previous_demand;
-            if demand_changed {
-                entry.demand = desired;
+            let (previous_demand, demand_changed, entry_floor) = {
+                let entry = pool.entry_mut(self.slot, self.id)?;
+                let previous_demand = entry.demand;
+                let demand_changed = desired > previous_demand;
+                if demand_changed {
+                    entry.demand = desired;
+                }
+                (previous_demand, demand_changed, entry.policy.floor)
+            };
+            if !demand_changed && pool.active_benefit_count == 0 {
+                // No entry demand or active benefit observation changed; cached
+                // target and spare capacity remain exact under the pool lock.
+            } else if demand_changed
+                && pool.all_demands_fit
+                && !pool.paused
+                && pool.pending_count == 0
+                && pool.active_benefit_count == 0
+            {
+                let prev_desired = u128::from(previous_demand.saturating_sub(entry_floor));
+                let next_desired = u128::from(desired.saturating_sub(entry_floor));
+                let next_sum = pool.sum_active_desired - prev_desired + next_desired;
+                let extra = self
+                    .pool
+                    .limit
+                    .saturating_sub(pool.sum_retained_granted)
+                    .saturating_sub(pool.sum_active_floors);
+                if next_sum <= u128::from(extra) {
+                    pool.sum_active_desired = next_sum;
+                    let next_target = desired.max(entry_floor);
+                    if self.target.load(Ordering::Relaxed) != next_target {
+                        self.target.store(next_target, Ordering::Release);
+                    }
+                    pool.debug_assert_accounting(self.pool.limit);
+                } else {
+                    pool.retarget(self.pool.limit);
+                }
+            } else {
+                pool.retarget(self.pool.limit);
             }
-            pool.retarget(self.pool.limit);
             let target = self.target.load(Ordering::Acquire);
             // Respect capacity protected for the oldest pending waiter (`spare`).
             let available = pool.spare.load(Ordering::Relaxed);
@@ -1773,6 +2010,9 @@ impl Query {
         let Ok(entry) = pool.entry_mut(self.slot, self.id) else {
             return (0, None, None);
         };
+        let was_active = entry.phase == Phase::Active;
+        let old_floor = entry.policy.floor;
+        let old_desired = u128::from(entry.demand.saturating_sub(old_floor));
         let mut benefit_delta = 0usize;
         update_entry(entry, &mut benefit_delta, used, closed);
         if benefit_delta > 0 {
@@ -1790,8 +2030,22 @@ impl Query {
         }
         if closed && next == 0 {
             let _ = pool.remove_entry(self.slot, &self.pool);
+            if was_active
+                && pool.all_demands_fit
+                && !pool.paused
+                && pool.pending_count == 0
+                && pool.active_benefit_count == 0
+            {
+                pool.sum_active_floors -= old_floor;
+                pool.sum_active_desired -= old_desired;
+                pool.publish_spare(self.pool.limit.saturating_sub(pool.granted));
+                pool.debug_assert_accounting(self.pool.limit);
+            } else {
+                pool.retarget(self.pool.limit);
+            }
+        } else {
+            pool.retarget(self.pool.limit);
         }
-        pool.retarget(self.pool.limit);
         let signal = if released > 0 || (closed && next == 0) {
             pool.wake_sync_waiters();
             self.pool.take_selected_async(&pool)
@@ -2094,8 +2348,35 @@ impl RuntimeMemoryTarget for QueryTarget {
         // Host feedback may invoke user code. Sample it outside the pool lock.
         let ceiling = query.host_target(hard_limit);
         let pool = lock(&query.pool.state);
+        if pool.all_demands_fit
+            && !pool.paused
+            && pool.pending_count == 0
+            && pool.active_benefit_count == 0
+            && let Some(entry) = pool
+                .entries
+                .get(query.slot)
+                .and_then(Option::as_ref)
+                .filter(|entry| entry.id == query.id && entry.phase == Phase::Active)
+        {
+            let current = u128::from(entry.demand.saturating_sub(entry.policy.floor));
+            let projected = u128::from(entry.policy.hard.saturating_sub(entry.policy.floor));
+            let extra = query
+                .pool
+                .limit
+                .saturating_sub(pool.sum_retained_granted)
+                .saturating_sub(pool.sum_active_floors);
+            if pool.sum_active_desired - current + projected <= u128::from(extra) {
+                let spare = pool.spare.load(Ordering::Relaxed);
+                let attainable = entry
+                    .policy
+                    .hard
+                    .max(entry.policy.floor)
+                    .clamp(entry.granted, entry.granted.saturating_add(spare));
+                return ceiling.min(attainable);
+            }
+        }
         let mut attainable = 0;
-        pool.distribute(query.pool.limit, Some(query.id), |entry, target| {
+        let _ = pool.distribute(query.pool.limit, Some(query.id), |entry, target| {
             if entry.id == query.id && entry.phase == Phase::Active {
                 // Already granted bytes remain available even above the fair
                 // share. A higher target still needs physically free credits.

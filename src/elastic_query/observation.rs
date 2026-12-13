@@ -130,6 +130,7 @@ struct State {
     memory: Option<ElasticMemoryObservation>,
     caller_abandoned: bool,
     worker_panicked: bool,
+    completion_dropped: bool,
     execution: Option<Arc<ElasticQueryExecutionReport>>,
 }
 
@@ -244,24 +245,35 @@ fn record_execution(
 
 impl Drop for ObservationGuard {
     fn drop(&mut self) {
-        if !self.finished {
-            if let Some(observation) = &self.observation {
-                lock(&observation.state).caller_abandoned = true;
+        if !self.finished
+            && let Some(observation) = &self.observation
+        {
+            let mut state = lock(&observation.state);
+            state.caller_abandoned = true;
+            if !self.dispatched {
+                let outcome = if std::thread::panicking() {
+                    ElasticQueryOutcome::Panicked
+                } else {
+                    ElasticQueryOutcome::Abandoned
+                };
+                finish_locked(&mut state, outcome);
+            } else if state.completion_dropped {
+                if std::thread::panicking() {
+                    finish_locked(&mut state, ElasticQueryOutcome::Panicked);
+                } else if state.phase != ElasticQueryPhase::Finished {
+                    finish_locked(&mut state, ElasticQueryOutcome::Abandoned);
+                }
             }
-            if self.dispatched {
-                return;
-            }
-            self.finish(if std::thread::panicking() {
-                ElasticQueryOutcome::Panicked
-            } else {
-                ElasticQueryOutcome::Abandoned
-            });
         }
     }
 }
 
 fn finish(observation: &ElasticQueryObservation, outcome: ElasticQueryOutcome) {
     let mut state = lock(&observation.state);
+    finish_locked(&mut state, outcome);
+}
+
+fn finish_locked(state: &mut State, outcome: ElasticQueryOutcome) {
     state.outcome = Some(
         if state.worker_panicked || state.outcome == Some(ElasticQueryOutcome::Panicked) {
             ElasticQueryOutcome::Panicked
@@ -313,16 +325,23 @@ impl Drop for ExecutionObservation {
         if !self.finished
             && let Some(observation) = &self.observation
         {
-            let stopped = self
+            let outcome = self
                 .context
                 .as_ref()
-                .and_then(|context| context.checkpoint().err());
-            let caller_abandoned = lock(&observation.state).caller_abandoned;
-            if let Some(reason) = stopped {
-                finish(observation, ElasticQueryOutcome::Stopped(reason));
-            } else if caller_abandoned {
-                finish(observation, ElasticQueryOutcome::Abandoned);
-            }
+                .and_then(|context| context.checkpoint().err())
+                .map_or_else(
+                    || {
+                        if std::thread::panicking() {
+                            ElasticQueryOutcome::Panicked
+                        } else {
+                            ElasticQueryOutcome::Abandoned
+                        }
+                    },
+                    ElasticQueryOutcome::Stopped,
+                );
+            let mut state = lock(&observation.state);
+            state.completion_dropped = true;
+            finish_locked(&mut state, outcome);
         }
     }
 }
@@ -447,6 +466,46 @@ mod tests {
             Some(ElasticQueryOutcome::Memory(ElasticMemoryError::HardLimit))
         );
         assert!(!observation.report().caller_abandoned);
+    }
+
+    #[cfg(feature = "tokio-runtime")]
+    #[test]
+    fn undispatched_completion_and_caller_drop_finish_in_both_orders() {
+        // Order 1: completion drops while caller is alive, then caller drops without finish().
+        let observation = ElasticQueryObservation::default();
+        let mut caller = ObservationGuard::begin(Some(&observation)).unwrap();
+        let completion = caller.dispatch(&RuntimeTaskContext::default());
+        drop(completion);
+        let after_completion = observation.report();
+        assert_eq!(after_completion.phase, ElasticQueryPhase::Finished);
+        assert_eq!(
+            after_completion.outcome,
+            Some(ElasticQueryOutcome::Abandoned)
+        );
+        assert!(!after_completion.caller_abandoned);
+        drop(caller);
+        let after_caller = observation.report();
+        assert_eq!(after_caller.phase, ElasticQueryPhase::Finished);
+        assert_eq!(after_caller.outcome, Some(ElasticQueryOutcome::Abandoned));
+        assert!(after_caller.caller_abandoned);
+
+        // Order 2: caller drops first, then undispatched completion drops.
+        let observation = ElasticQueryObservation::default();
+        let mut caller = ObservationGuard::begin(Some(&observation)).unwrap();
+        let completion = caller.dispatch(&RuntimeTaskContext::default());
+        drop(caller);
+        let after_caller = observation.report();
+        assert_eq!(after_caller.phase, ElasticQueryPhase::Preparing);
+        assert_eq!(after_caller.outcome, None);
+        assert!(after_caller.caller_abandoned);
+        drop(completion);
+        let after_completion = observation.report();
+        assert_eq!(after_completion.phase, ElasticQueryPhase::Finished);
+        assert_eq!(
+            after_completion.outcome,
+            Some(ElasticQueryOutcome::Abandoned)
+        );
+        assert!(after_completion.caller_abandoned);
     }
 
     #[test]

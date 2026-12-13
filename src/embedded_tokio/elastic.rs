@@ -224,18 +224,7 @@ async fn run_prepared(
     let request_owner = owner.clone();
     let bind_owner = owner.clone();
     let embedded = engine.embedded.clone();
-    let (max_rows, max_payload_bytes) = {
-        let metadata = embedded
-            .sql_planning()
-            .map_err(|error| ElasticTokioQueryError::Query(ElasticQueryError::Query(error)))?;
-        (
-            metadata.config.read_result_row_limit(),
-            crate::api::runtime_result_memory_budget(
-                &metadata.config,
-                engine.runtime.governor().result_budget_bytes(),
-            ),
-        )
-    };
+    let governor_result_budget = engine.runtime.governor().result_budget_bytes();
     let completion = observation.dispatch(&context);
     let activity = completion.activity();
     engine
@@ -320,6 +309,11 @@ async fn run_prepared(
                     (prepared, Some((memory, phase)))
                 };
                 drop(planning_slot);
+                let max_rows = planning.sql_planning.config.read_result_row_limit();
+                let max_payload_bytes = crate::api::runtime_result_memory_budget(
+                    &planning.sql_planning.config,
+                    governor_result_budget,
+                );
                 let request = input
                     .request
                     .as_request()

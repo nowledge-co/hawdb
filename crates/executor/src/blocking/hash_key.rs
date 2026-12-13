@@ -48,6 +48,21 @@ impl<K> HashedKey<K> {
     }
 }
 
+/// Outcome of a fallible hash-group insertion that hands ownership of the
+/// rejected payload back to the caller without boxing or inflating a `Result`
+/// error variant.
+pub(super) enum InsertAttempt<V> {
+    Inserted,
+    Rejected(hawdb_core::HawDBError, V),
+}
+
+/// Outcome of a fallible prepared hash-group insertion returning both the key
+/// and payload on rejection without inflating a `Result` error variant.
+pub(super) enum PreparedInsertAttempt<K, V> {
+    Inserted,
+    Rejected(hawdb_core::HawDBError, HashedKey<K>, V),
+}
+
 struct GroupEntry<K, V> {
     key: HashedKey<K>,
     value: V,
@@ -177,9 +192,13 @@ impl<K: Eq, V> HashGroups<K, V> {
         value: V,
         payload_bytes: usize,
         tracker: &mut OperatorMemoryTracker,
-    ) -> std::result::Result<(), (hawdb_core::HawDBError, V)> {
-        self.try_insert_prepared(key, value, payload_bytes, tracker, None)
-            .map_err(|(error, _, value)| (error, value))
+    ) -> InsertAttempt<V> {
+        match self.try_insert_prepared(key, value, payload_bytes, tracker, None) {
+            PreparedInsertAttempt::Inserted => InsertAttempt::Inserted,
+            PreparedInsertAttempt::Rejected(error, _, value) => {
+                InsertAttempt::Rejected(error, value)
+            }
+        }
     }
 
     pub(super) fn try_insert_prepared(
@@ -189,7 +208,7 @@ impl<K: Eq, V> HashGroups<K, V> {
         payload_bytes: usize,
         tracker: &mut OperatorMemoryTracker,
         key_allocation: Option<&mut crate::QueryMemoryLease>,
-    ) -> std::result::Result<(), (hawdb_core::HawDBError, HashedKey<K>, V)> {
+    ) -> PreparedInsertAttempt<K, V> {
         debug_assert!(self.find(&key).is_none());
         let bytes = self.insertion_bytes(payload_bytes);
         let charged = if let Some(allocation) = key_allocation {
@@ -198,7 +217,7 @@ impl<K: Eq, V> HashGroups<K, V> {
             tracker.try_charge(bytes)
         };
         if let Err(error) = charged {
-            return Err((error, key, value));
+            return PreparedInsertAttempt::Rejected(error, key, value);
         }
         if self.entries.len() == self.buckets.len() {
             let capacity = self.next_capacity();
@@ -224,7 +243,7 @@ impl<K: Eq, V> HashGroups<K, V> {
             tracker.release(old_bytes);
         }
         self.insert_charged(key, value);
-        Ok(())
+        PreparedInsertAttempt::Inserted
     }
 
     #[cfg(test)]

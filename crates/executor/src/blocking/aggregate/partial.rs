@@ -293,7 +293,11 @@ pub(super) fn stream_partial_aggregate_batches(
                     )?);
                     tracker.reset();
                 }
-                if let Err((error, key, partial)) = groups.try_insert_prepared(
+                if let super::super::hash_key::PreparedInsertAttempt::Rejected(
+                    error,
+                    key,
+                    partial,
+                ) = groups.try_insert_prepared(
                     key,
                     PartialGroup {
                         ordinal,

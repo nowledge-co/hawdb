@@ -18,6 +18,7 @@
 //! their key semantics, row hydration, residual predicates, and output shape in
 //! an adapter, while both graph and relational joins use one bounded lifecycle.
 
+use super::hash_key::InsertAttempt;
 use super::{HashGroups, HashedKey};
 use crate::binding::{binding_memory_bytes, Binding};
 use crate::kernel::{OperatorMemoryTracker, SpillBudgetTracker};
@@ -281,21 +282,34 @@ impl<'a> AdmittedHashJoin<'a> {
         let mut rows = batch.into_iter();
         let mut grouped = 0;
         while !rows.as_slice().is_empty() {
+            if self.build_writer.is_some() {
+                for binding in rows {
+                    if let Some(hash) = hash_key(&binding) {
+                        self.push_build(AdmittedHashJoinRecord { hash, binding })?;
+                    }
+                }
+                break;
+            }
             let remaining_checks = self.tracker.cached_checks_remaining();
             let count = rows
                 .len()
                 .min(self.table.spare_slots())
                 .min(remaining_checks)
                 .min(WIDTH);
-            if self.build_writer.is_none() && count >= 2 {
+            if count >= 2 {
+                runtime_checkpoint(self.task_context)?;
                 let mut hashes = [0; WIDTH];
                 let mut bytes = 0usize;
+                let mut first_row_bytes = 0usize;
                 let mut n = 0;
                 for row in &rows.as_slice()[..count] {
                     let Some(hash) = hash_key(row) else { break };
-                    runtime_checkpoint(self.task_context)?;
+                    let row_bytes = binding_memory_bytes(row);
+                    if n == 0 {
+                        first_row_bytes = row_bytes;
+                    }
                     hashes[n] = hash;
-                    bytes = bytes.saturating_add(binding_memory_bytes(row));
+                    bytes = bytes.saturating_add(row_bytes);
                     n += 1;
                 }
                 if n >= 2 {
@@ -307,9 +321,16 @@ impl<'a> AdmittedHashJoin<'a> {
                         }
                         grouped += n;
                     } else {
-                        for (hash, binding) in hashes.into_iter().zip(rows.by_ref().take(n)) {
-                            self.push_build(AdmittedHashJoinRecord { hash, binding })?;
-                        }
+                        // Fall back for only the first row so its single refill
+                        // or spill transition lets the remaining rows batch.
+                        let binding = rows.next().expect("nonempty fallback prefix");
+                        self.push_build_sized(
+                            AdmittedHashJoinRecord {
+                                hash: hashes[0],
+                                binding,
+                            },
+                            first_row_bytes,
+                        )?;
                     }
                     continue;
                 }
@@ -323,6 +344,11 @@ impl<'a> AdmittedHashJoin<'a> {
     }
 
     pub fn push_build(&mut self, record: AdmittedHashJoinRecord) -> Result<()> {
+        let row_bytes = binding_memory_bytes(&record.binding);
+        self.push_build_sized(record, row_bytes)
+    }
+
+    fn push_build_sized(&mut self, record: AdmittedHashJoinRecord, row_bytes: usize) -> Result<()> {
         if self.build_finished {
             return Err(HawDBError::Execution(
                 "cannot add a hash-join build record after finishing the build".to_string(),
@@ -330,7 +356,6 @@ impl<'a> AdmittedHashJoin<'a> {
         }
         runtime_checkpoint(self.task_context)?;
         self.work.input_rows = self.work.input_rows.saturating_add(1);
-        let row_bytes = binding_memory_bytes(&record.binding);
         if self.build_writer.is_none() && !self.can_insert_sized(row_bytes) {
             let mut writer = self.writer(AdmittedHashJoinSide::Build)?;
             self.spill_table(&mut writer)?;
@@ -342,7 +367,9 @@ impl<'a> AdmittedHashJoin<'a> {
             result?;
         } else {
             let AdmittedHashJoinRecord { hash, binding } = record;
-            if let Err((error, binding)) = self.try_insert_sized(hash, binding, row_bytes) {
+            if let InsertAttempt::Rejected(error, binding) =
+                self.try_insert_sized(hash, binding, row_bytes)
+            {
                 if self.account.is_elastic()
                     && !self.table.is_empty()
                     && matches!(error, HawDBError::ResourceBudgetExceeded(_))
@@ -590,8 +617,10 @@ impl<'a> AdmittedHashJoin<'a> {
 
     fn insert(&mut self, hash: u64, binding: Binding) -> Result<()> {
         let bytes = binding_memory_bytes(&binding);
-        self.try_insert_sized(hash, binding, bytes)
-            .map_err(|(error, _)| error)
+        match self.try_insert_sized(hash, binding, bytes) {
+            InsertAttempt::Inserted => Ok(()),
+            InsertAttempt::Rejected(error, _) => Err(error),
+        }
     }
 
     fn try_insert_sized(
@@ -599,15 +628,15 @@ impl<'a> AdmittedHashJoin<'a> {
         hash: u64,
         binding: Binding,
         bytes: usize,
-    ) -> std::result::Result<(), (HawDBError, Binding)> {
-        self.table
-            .try_insert(
-                HashedKey::with_hash(self.table.len(), hash),
-                binding,
-                bytes,
-                &mut self.tracker,
-            )
-            .map_err(|(error, binding)| {
+    ) -> InsertAttempt<Binding> {
+        match self.table.try_insert(
+            HashedKey::with_hash(self.table.len(), hash),
+            binding,
+            bytes,
+            &mut self.tracker,
+        ) {
+            InsertAttempt::Inserted => InsertAttempt::Inserted,
+            InsertAttempt::Rejected(error, binding) => {
                 // Capacity can change after can_insert. Preserve the elastic
                 // refusal so callers can distinguish contention from a hard cap.
                 let error = if self.account.is_elastic()
@@ -622,8 +651,9 @@ impl<'a> AdmittedHashJoin<'a> {
                         ))
                     })
                 };
-                (error, binding)
-            })
+                InsertAttempt::Rejected(error, binding)
+            }
+        }
     }
 
     fn clear(&mut self) {

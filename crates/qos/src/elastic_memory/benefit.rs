@@ -198,9 +198,7 @@ pub(super) fn active_policy(pool: &PoolState) -> Option<(ElasticBenefitPolicy, I
     }
     let policy = pool.benefit_policy?;
     let now = Instant::now();
-    pool.entries
-        .iter()
-        .flatten()
+    pool.live_entries()
         .any(|entry| {
             entry.phase == Phase::Active
                 && entry.reclaimer.is_none()

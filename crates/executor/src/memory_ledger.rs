@@ -617,20 +617,21 @@ impl QueryMemoryLedgerInner {
     }
 
     /// Refills elastic credit outside `self.state` so external donor callbacks
-    /// never execute while the query memory ledger lock is held.
+    /// never execute while the query memory ledger lock is held. Returns the
+    /// re-acquired ledger lock so callers can retry without an extra lock cycle.
     #[cold]
-    fn refill_elastic_unlocked(
-        &self,
-        mut state: std::sync::MutexGuard<'_, QueryMemoryLedgerState>,
+    fn refill_elastic_unlocked<'a>(
+        &'a self,
+        mut state: std::sync::MutexGuard<'a, QueryMemoryLedgerState>,
         next: usize,
-    ) -> Result<()> {
+    ) -> Result<std::sync::MutexGuard<'a, QueryMemoryLedgerState>> {
         let (controller, quantum, held, taken, taken_bytes) = {
             let elastic = state
                 .elastic
                 .as_mut()
                 .expect("elastic refill requires a controller");
             if next <= elastic.admitted_bytes {
-                return Ok(());
+                return Ok(state);
             }
             let held = elastic.admitted_bytes;
             let taken = elastic.admitted.take();
@@ -671,7 +672,12 @@ impl QueryMemoryLedgerInner {
             taken,
             taken_bytes,
         };
-        let desired = next.saturating_add(quantum - 1) / quantum * quantum;
+        let rounding_bound = next.saturating_add(quantum - 1);
+        let desired = if quantum.is_power_of_two() {
+            rounding_bound & !(quantum - 1)
+        } else {
+            rounding_bound / quantum * quantum
+        };
         let desired = desired.max(next).min(self.budget_bytes);
         let budget = self.budget_bytes as u64;
         let try_reserve = |taken: &mut Option<Box<dyn hawdb_core::RuntimeMemoryPermit>>,
@@ -705,24 +711,21 @@ impl QueryMemoryLedgerInner {
             }
             elastic.sync_admitted_bytes();
         }
-        drop(state);
         std::mem::forget(restore);
-        Ok(())
+        Ok(state)
     }
 
     #[inline]
     fn trim_elastic(&self, state: &mut QueryMemoryLedgerState) {
-        if self
-            .reclaiming_local
-            .load(std::sync::atomic::Ordering::Acquire)
-            != 0
-        {
-            return;
-        }
         let Some(elastic) = &mut state.elastic else {
             return;
         };
-        if elastic.in_flight_bytes != 0 {
+        if elastic.in_flight_bytes != 0
+            || self
+                .reclaiming_local
+                .load(std::sync::atomic::Ordering::Acquire)
+                != 0
+        {
             return;
         }
         let Some(lease) = &mut elastic.admitted else {
@@ -737,14 +740,19 @@ impl QueryMemoryLedgerInner {
         } else {
             // Retain hysteresis above a single quantum when quantum > 1 to
             // avoid shrink/refill lock ping-pong across batch boundaries.
-            let threshold = if elastic.quantum <= 1 {
+            let quantum = elastic.quantum;
+            let threshold = if quantum <= 1 {
                 1
             } else {
-                elastic.quantum.saturating_mul(2)
+                quantum.saturating_mul(2)
             };
             if held.saturating_sub(state.used_bytes) >= threshold {
-                let target = state.used_bytes.saturating_add(elastic.quantum - 1) / elastic.quantum
-                    * elastic.quantum;
+                let rounding_bound = state.used_bytes.saturating_add(quantum - 1);
+                let target = if quantum.is_power_of_two() {
+                    rounding_bound & !(quantum - 1)
+                } else {
+                    rounding_bound / quantum * quantum
+                };
                 let target = target.max(state.used_bytes).min(held);
                 if target < held && lease.shrink_to(target as u64) {
                     elastic.admitted_bytes = target;
@@ -776,8 +784,8 @@ impl QueryMemoryLedgerInner {
         if bytes == 0 {
             return Ok(());
         }
+        let mut state = lock_recover(&self.state);
         loop {
-            let mut state = lock_recover(&self.state);
             let account = state.account(account_id).ok_or_else(|| {
                 (
                     HawDBError::Execution(
@@ -849,7 +857,8 @@ impl QueryMemoryLedgerInner {
                 .elastic_needs_refill(&state, root_next)
                 .map_err(|error| (error, None))?;
             if needs_refill {
-                self.refill_elastic_unlocked(state, root_next)
+                state = self
+                    .refill_elastic_unlocked(state, root_next)
                     .map_err(|error| {
                         let shortfall = match &error {
                             HawDBError::ResourceBudgetExceeded(cause)
@@ -907,8 +916,8 @@ impl QueryMemoryLedgerInner {
             return 0;
         }
         let mut target_units = max_units;
+        let mut state = lock_recover(&self.state);
         loop {
-            let mut state = lock_recover(&self.state);
             let Some(account) = state.account(account_id) else {
                 return 0;
             };
@@ -933,7 +942,8 @@ impl QueryMemoryLedgerInner {
             match self.elastic_needs_refill(&state, root_next) {
                 Err(_) => return 0,
                 Ok(true) => {
-                    if self.refill_elastic_unlocked(state, root_next).is_ok() {
+                    if let Ok(reacquired) = self.refill_elastic_unlocked(state, root_next) {
+                        state = reacquired;
                         target_units = granted_units;
                         continue;
                     }
@@ -941,6 +951,7 @@ impl QueryMemoryLedgerInner {
                     if target_units == 0 {
                         return 0;
                     }
+                    state = lock_recover(&self.state);
                     continue;
                 }
                 Ok(false) => {}
@@ -991,8 +1002,8 @@ impl QueryMemoryLedgerInner {
                 "query memory transfer requires distinct accounts".to_string(),
             ));
         }
+        let mut state = lock_recover(&self.state);
         loop {
-            let mut state = lock_recover(&self.state);
             let (source_class, source_used) = state
                 .account(source_account_id)
                 .map(|account| (account.class, account.used_bytes))
@@ -1061,7 +1072,7 @@ impl QueryMemoryLedgerInner {
             }
 
             if self.elastic_needs_refill(&state, root_next)? {
-                self.refill_elastic_unlocked(state, root_next)?;
+                state = self.refill_elastic_unlocked(state, root_next)?;
                 continue;
             }
 

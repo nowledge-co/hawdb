@@ -1252,3 +1252,37 @@ fn take_pending_workspace_phase_releases_floor_on_drop() {
     drop(owner);
     assert_eq!(pool.snapshot().granted_bytes, 0);
 }
+
+#[test]
+fn uncontended_fast_paths_maintain_exact_slot_bounds_and_projections() {
+    let pool = ElasticMemoryPool::new(nz(1024), nz(16), NonZeroUsize::new(64).unwrap()).unwrap();
+    let p = policy(16, 32, 256);
+    let a = pool.try_admit_or_request(p).unwrap().unwrap();
+    let b = pool.try_admit_or_request(p).unwrap().unwrap();
+    let c = pool.try_admit_or_request(p).unwrap().unwrap();
+    assert_eq!(lock(&pool.inner.state).occupied_end, 3);
+    assert!(lock(&pool.inner.state).all_demands_fit);
+    // Grow through O(1) demand-change and no-demand-change paths.
+    let lease_b = b.reserve(80).unwrap();
+    assert_eq!(b.target_bytes(), 80);
+    assert!(lock(&pool.inner.state).all_demands_fit);
+    let task_a = a.bind_task_context(RuntimeTaskContext::default()).unwrap();
+    // Uncontended O(1) projection matches full hard cap.
+    assert_eq!(task_a.memory_benefit_target(256), 256);
+    // Drop middle owner and verify slot reuse via first_free_hint and high-water shrink.
+    drop(lease_b);
+    drop(b);
+    assert_eq!(lock(&pool.inner.state).occupied_end, 3);
+    let reused = pool.try_admit_or_request(p).unwrap().unwrap();
+    assert_eq!(reused.inner.slot, 1);
+    drop(c);
+    assert_eq!(lock(&pool.inner.state).occupied_end, 2);
+    // Transition into contended projection (`32 + 32 + 992 > 1024`) and back.
+    let big = policy(16, 32, 992);
+    let d = pool.try_admit_or_request(big).unwrap().unwrap();
+    let task_d = d.bind_task_context(RuntimeTaskContext::default()).unwrap();
+    assert_eq!(task_d.memory_benefit_target(992), 960);
+    drop((task_d, d, reused, task_a, a));
+    assert_eq!(lock(&pool.inner.state).occupied_end, 0);
+    assert_eq!(pool.snapshot().granted_bytes, 0);
+}
