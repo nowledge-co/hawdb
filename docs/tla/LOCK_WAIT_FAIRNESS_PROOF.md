@@ -29,7 +29,8 @@ All checks, queue changes and granted-lock changes use the same manager mutex.
 Thus checking an older waiter and publishing a new grant cannot race. Grant
 removes the pending entry and installs ownership within that critical section.
 Timeout, budget rejection and deadlock rejection remove pending priority before
-unlocking; the caller then notifies the condition variable. This prevents both
+unlocking. The manager signals the affected per-transaction condition variables
+under that same mutex. This prevents both
 stale queue blockers and a second waiter selecting another victim from a cycle
 that has already been rejected. Release and statement-lock restoration also
 remove any pending entry and wake waiters.
@@ -43,16 +44,17 @@ through other transactions, via granted locks or via older queue entries, it
 waits for `t` indirectly. Queueing `t` behind such a `q` closes a cycle
 (`t -> q -> t`, or `t -> v -> w -> t` for a third waiter `v` that queued behind
 a maintenance exclusive `w` that waits for `t`). So `Older(t,r)` excludes every
-`q` that reaches `t` in the plain wait-for graph (`LockWaitQueue::blockers_for_holder`,
-used by the grant gate and by cycle detection). The reachability is computed
+`q` that reaches `t` in the plain wait-for graph. The indexed grant gate and
+cycle detector implement the same rule as
+`LockWaitQueue::blockers_for_holder`. The reachability is computed
 over at most `MAX_INDIRECT_WAITERS` (64) queued entries; with a longer queue
 only direct waiters are excepted and the rest queue by the ordinary rule and
 are left to deadlock detection, never passed on a guess.
 
 This does not weaken the no-bypass argument for arrivals: only transactions
 that `q` (transitively) waits for are excepted, and a transaction that `q` does
-not wait for is still blocked by `q`. The set of owners an older waiter waits
-for therefore never grows, so the progress argument is unchanged. The TLA+ model
+not wait for is still blocked by `q`. An indirect predecessor can become a direct
+owner. Progress assumes these predecessors eventually release their locks. The TLA+ model
 (`HawDBLockWaitFairness`) gives each transaction one request and has no
 holder that requests again, so `Older(t)` there is identical and the model and
 its mutants are unaffected.
@@ -85,35 +87,42 @@ qualification remain #232 acceptance work.
 
 ## Current dependency graph and cycle detection
 
-Each queued transaction has outgoing edges to `Blockers(t,r)` computed from the
-current `H` and `Q`. A nonwaiting owner has no outgoing edges. `check_deadlock`
-performs breadth-first traversal starting at the current requester and rejects
-exactly when an edge returns to it. The requester is the deterministic victim;
-sorted blocker sets give a reproducible path for the same state.
+The coordinator owns a `LockScheduler`. Its lock table and FIFO are the
+authority. The index records two sets per queued transaction, conflicting
+owners and older conflicting requests, **before** applying the holder exception.
+Its reverse map contains a pair while either set contains the dependency.
+A nonwaiting owner has no outgoing edges. No transitive result survives a
+mutation. For up to 64 waiters, the grant gate traverses reverse edges and
+the BFS computes a single word-per-row transitive closure lazily when it
+first needs a FIFO decision. Hard-only chains skip that work.
 
-The traversal invariant is that every visited queued node is reachable from
-the requester, and each parent edge is an actual dependency in the immutable
-manager-locked state. A return edge therefore reconstructs a real cycle
-(soundness). Each reachable queued node is enqueued once and all its blockers
-are examined. A path cannot continue through a nonwaiting owner; thus any path
-back to the requester is discovered (completeness). At most `|Q|` queued nodes
-are visited, so the traversal terminates. The request lookup, visited/parent
-maps and frontier occupy linear space in `|Q|`; only one blocker set is live
-at a time, bounded by granted-owner plus waiter counts. No quadratic edge table
-is retained. Worst-case traversal and target comparison work can still be
-large and is not a latency budget.
+- Enqueue derives the new row from the table and FIFO. A repeated request
+  retains its row and position. A newly queued request can complete an
+  indirect path that lets an existing holder proceed without a lock release.
+- Grant removes the pending row and its incoming FIFO edges, then adds
+  conflicts against the new grant. Locks subsumed by escalation were already
+  covered by the broader grant. Cancellation removes only the queued request,
+  preserving dependencies on locks the transaction still owns.
+- Release removes the owner's incoming hard edges. Savepoint restoration
+  rebuilds that owner's conflicts from the saved requests. Both operations
+  run under the mutex, so no waiter can observe a partial transition.
 
-Queue-only edges strictly decrease queue position and cannot cycle alone.
-Adding a new waiter appends it, so only its new outgoing dependencies can close
-a cycle in a previously acyclic state. A grant transfers dependency from queue
-priority to a conflicting held lock: older conflicting waiters prevent that
-grant, and younger conflicting waiters already depended on its queue entry.
-Release, cancellation and restoration to a previously owned lock savepoint
-remove or weaken dependencies. Under these caller invariants, rejecting the
-requester and removing its pending entry before unlocking preserves an acyclic
-wait relation. No cached wait-for edges can survive a timeout or change of
-request. The standalone `WaitForGraph` utility remains available, but the live
-coordinator now derives this graph from its queue and lock table.
+A FIFO exception can change when a plain path changes. For a changed outgoing
+row, any waiter whose FIFO decision changes must reach that row through an
+older conflicting request. Wake those reverse-reachable FIFO waiters, including
+direct successors. Above the indirect limit only direct notifications are
+needed. Crossing the limit rechecks the entire queue. Owner retirement signals
+its direct dependents. Signals are hints: every woken waiter rechecks admission
+under the same mutex used to register its condition variable and sleep.
+
+The indexed and scan paths share a breadth-first traversal. It visits each
+reachable queued vertex once, in sorted blocker order, and reports a cycle
+only on an edge back to the requester. The requester is the deterministic
+victim. A nonwaiting owner cannot continue a path. Removing the rejected
+request before unlocking prevents a stale pending edge. The scan path remains
+the differential reference for dependency derivation. This argument covers a
+single locked snapshot. It does not bound scheduling latency or claim that a
+cycle elsewhere in the queue will be selected by this particular request.
 
 ## Resource scope
 
@@ -123,6 +132,14 @@ estimated bytes before cloning/inserting a new request. A repeated identical
 entry does not consume another credit; changing a still-pending request fails.
 Removal refunds its exact recorded estimate. Granted locks retain their own
 separate admission limits.
+
+The auxiliary index stops retaining edges once the combined hard and FIFO
+edge count exceeds the queue entry limit (65,536 by default). It then uses
+the original scan path and conservative notifications until the queue drains.
+This bounds retained graph growth without rejecting a legal wait. Index
+nodes, reverse sets and one signal per pending transaction are additional
+memory outside the queue's byte estimate. A dense admission can transiently
+construct one additional row before falling back.
 
 These are metadata admission bounds, not process RSS bounds. Allocator capacity,
 caller-owned request arrays, transaction state and temporary graph traversal

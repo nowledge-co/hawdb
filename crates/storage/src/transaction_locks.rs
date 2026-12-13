@@ -26,6 +26,8 @@ use std::ops::Bound;
 
 #[cfg(test)]
 mod differential;
+mod scheduler;
+pub use scheduler::LockScheduler;
 
 pub const DEFAULT_LOCK_ESCALATION_ENTRIES_PER_TABLE: usize = 64;
 pub(crate) const DEFAULT_MAX_LOCK_TABLE_ENTRIES: usize = 65_536;
@@ -759,56 +761,69 @@ impl LockWaitQueue {
             .map(|pending| (pending.transaction_id, &pending.request))
             .collect::<BTreeMap<_, _>>();
         let mut edges: Option<PlainEdges> = None;
-        let mut reaching: BTreeMap<u64, BTreeSet<u64>> = BTreeMap::new();
-        let mut parents = BTreeMap::from([(transaction_id, None)]);
-        let mut pending = VecDeque::from([transaction_id]);
-        while let Some(waiter) = pending.pop_front() {
-            let Some(request) = requests.get(&waiter) else {
-                continue; // An active owner that is not waiting cannot close a cycle.
-            };
-            let mut blockers = locks.blockers(waiter, request);
-            let older = self
-                .requests
-                .iter()
-                .take_while(|r| r.transaction_id != waiter)
-                .filter(|r| requests_conflict(&r.request, request))
-                .map(|r| r.transaction_id)
-                .collect::<Vec<_>>();
-            if !older.is_empty() {
-                let waits_for_waiter = reaching.entry(waiter).or_insert_with(|| {
-                    edges
+        check_cycle(
+            transaction_id,
+            |id| requests.contains_key(&id),
+            |waiter| {
+                let request = requests[&waiter];
+                let mut blockers = locks.blockers(waiter, request);
+                let older = self
+                    .requests
+                    .iter()
+                    .take_while(|r| r.transaction_id != waiter)
+                    .filter(|r| requests_conflict(&r.request, request))
+                    .map(|r| r.transaction_id)
+                    .collect::<Vec<_>>();
+                if !older.is_empty() {
+                    let waits_for_waiter = edges
                         .get_or_insert_with(|| self.plain_edges(locks))
-                        .reaching(waiter)
-                });
-                blockers.extend(
-                    older
-                        .into_iter()
-                        .filter(|id| !waits_for_waiter.contains(id)),
-                );
+                        .reaching(waiter);
+                    blockers.extend(
+                        older
+                            .into_iter()
+                            .filter(|id| !waits_for_waiter.contains(id)),
+                    );
+                }
+                blockers
+            },
+        )
+    }
+}
+
+// Both the incremental scheduler and the full-scan fallback must report the
+// same deterministic shortest cycle. Each queued vertex is visited once.
+fn check_cycle(
+    transaction_id: u64,
+    waiting: impl Fn(u64) -> bool,
+    mut blockers_for: impl FnMut(u64) -> BTreeSet<u64>,
+) -> Result<()> {
+    if !waiting(transaction_id) {
+        return Ok(());
+    }
+    let mut parents = BTreeMap::from([(transaction_id, None)]);
+    let mut pending = VecDeque::from([transaction_id]);
+    while let Some(waiter) = pending.pop_front() {
+        for blocker in blockers_for(waiter) {
+            if blocker == transaction_id {
+                let mut path = vec![waiter];
+                let mut cursor = waiter;
+                while let Some(parent) = parents[&cursor] {
+                    path.push(parent);
+                    cursor = parent;
+                }
+                path.reverse();
+                path.push(transaction_id);
+                return Err(deadlock_error(transaction_id, &path));
             }
-            for blocker in blockers {
-                if blocker == transaction_id {
-                    let mut path = vec![waiter];
-                    let mut cursor = waiter;
-                    while let Some(parent) = parents[&cursor] {
-                        path.push(parent);
-                        cursor = parent;
-                    }
-                    path.reverse();
-                    path.push(transaction_id);
-                    return Err(deadlock_error(transaction_id, &path));
-                }
-                if requests.contains_key(&blocker)
-                    && let std::collections::btree_map::Entry::Vacant(entry) =
-                        parents.entry(blocker)
-                {
-                    entry.insert(Some(waiter));
-                    pending.push_back(blocker);
-                }
+            if waiting(blocker)
+                && let std::collections::btree_map::Entry::Vacant(entry) = parents.entry(blocker)
+            {
+                entry.insert(Some(waiter));
+                pending.push_back(blocker);
             }
         }
-        Ok(())
     }
+    Ok(())
 }
 
 /// Plain wait-for edges between queued requests, by index into the queue.

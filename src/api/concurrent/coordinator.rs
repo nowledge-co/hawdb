@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use super::super::transaction_locks::{LockRequest, LockTable, LockWaitQueue};
+use super::super::transaction_locks::{LockRequest, LockScheduler};
 use super::metrics::{Metrics, PhaseTimer};
 use super::owner::{DatabaseOwner, DatabaseOwnerGuard, SharedDatabaseOwner};
 use super::publication::PublishedConcurrentRead;
@@ -22,7 +22,7 @@ use super::{
 };
 use crate::error::{HawDBError, Result};
 use hawdb_core::time::{Duration, Instant};
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 use std::fmt::{self, Debug, Formatter};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -1179,7 +1179,6 @@ fn duration_micros(duration: Duration) -> u64 {
 #[derive(Debug, Default)]
 pub(super) struct LockManager {
     state: Mutex<LockManagerState>,
-    available: Condvar,
 }
 
 #[derive(Debug, Clone)]
@@ -1195,8 +1194,25 @@ impl LockSavepoint {
 
 #[derive(Debug, Default)]
 struct LockManagerState {
-    locks: LockTable,
-    waiters: LockWaitQueue,
+    scheduler: LockScheduler,
+    signals: BTreeMap<u64, Arc<Condvar>>,
+}
+
+impl LockManagerState {
+    fn cancel(&mut self, id: u64) {
+        self.signals.remove(&id);
+        self.scheduler.cancel(id, notifier(&self.signals));
+    }
+}
+
+// One pending request per transaction. Registration, predicate checks and
+// retirement share the mutex passed to wait_timeout, so wakes cannot be lost.
+fn notifier(signals: &BTreeMap<u64, Arc<Condvar>>) -> impl FnMut(u64) + '_ {
+    |id| {
+        if let Some(signal) = signals.get(&id) {
+            signal.notify_one();
+        }
+    }
 }
 
 /// A lock wait timeout leaves a graph statement retryable, while deadlocks and
@@ -1228,7 +1244,11 @@ const TASK_BOUND_LOCK_WAIT_SLICE: Duration = Duration::from_millis(10);
 impl LockManager {
     pub(super) fn savepoint(&self, transaction_id: u64) -> Result<LockSavepoint> {
         Ok(LockSavepoint {
-            requests: self.lock_state()?.locks.savepoint(transaction_id),
+            requests: self
+                .lock_state()?
+                .scheduler
+                .table()
+                .savepoint(transaction_id),
         })
     }
 
@@ -1237,28 +1257,21 @@ impl LockManager {
             .state
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        state
-            .locks
-            .restore_transaction(transaction_id, savepoint.requests);
-        state.waiters.remove(transaction_id);
-        drop(state);
-        self.available.notify_all();
+        let LockManagerState { scheduler, signals } = &mut *state;
+        scheduler.restore(transaction_id, savepoint.requests, notifier(signals));
     }
 
     pub(super) fn covers_all(&self, transaction_id: u64, requests: &[LockRequest]) -> Result<bool> {
         Ok(self
             .lock_state()?
-            .locks
+            .scheduler
+            .table()
             .covers_all(transaction_id, requests))
     }
 
     #[cfg(test)]
     pub(super) fn is_waiting(&self, transaction_id: u64) -> bool {
-        self.lock_state()
-            .unwrap()
-            .waiters
-            .blockers(u64::MAX, &LockRequest::database(super::LockMode::Exclusive))
-            .contains(&transaction_id)
+        self.lock_state().unwrap().scheduler.waiting(transaction_id)
     }
 
     pub(super) fn acquire(
@@ -1282,23 +1295,6 @@ impl LockManager {
         timeout: Duration,
         task: Option<&hawdb_core::RuntimeTaskContext>,
     ) -> std::result::Result<(), LockAcquireError> {
-        let result = self.acquire_inner(transaction_id, requests, started, timeout, task);
-        if result.is_err() {
-            // acquire_inner retires queue priority under the state mutex on
-            // every fallible exit. Wake successors after publishing removal.
-            self.available.notify_all();
-        }
-        result
-    }
-
-    fn acquire_inner(
-        &self,
-        transaction_id: u64,
-        requests: &[LockRequest],
-        started: Instant,
-        timeout: Duration,
-        task: Option<&hawdb_core::RuntimeTaskContext>,
-    ) -> std::result::Result<(), LockAcquireError> {
         let mut state = self
             .lock_state()
             .map_err(LockAcquireError::AbortTransaction)?;
@@ -1307,46 +1303,40 @@ impl LockManager {
         unique_requests.dedup();
         for request in unique_requests {
             if state
-                .locks
+                .scheduler
+                .table()
                 .covers_all(transaction_id, std::slice::from_ref(&request))
             {
                 continue;
             }
-            let request = state.locks.normalized_request(transaction_id, request);
+            let mut request = state
+                .scheduler
+                .table()
+                .normalized_request(transaction_id, request);
             if state
-                .locks
+                .scheduler
+                .table()
                 .covers_all(transaction_id, std::slice::from_ref(&request))
             {
                 continue;
             }
             loop {
-                let mut blockers = state.locks.blockers(transaction_id, &request);
-                let queued =
-                    state
-                        .waiters
-                        .blockers_for_holder(transaction_id, &request, &state.locks);
-                blockers.extend(queued);
-                if blockers.is_empty() {
-                    state.waiters.remove(transaction_id);
-                    state
-                        .locks
-                        .grant(transaction_id, request)
-                        .map_err(LockAcquireError::AbortTransaction)?;
-                    break;
+                let LockManagerState { scheduler, signals } = &mut *state;
+                match scheduler.acquire_or_wait(transaction_id, request, notifier(signals)) {
+                    Ok(None) => {
+                        signals.remove(&transaction_id);
+                        break;
+                    }
+                    Ok(Some(pending)) => request = pending,
+                    Err(error) => {
+                        state.cancel(transaction_id);
+                        return Err(LockAcquireError::AbortTransaction(error));
+                    }
                 }
-                let admission = state
-                    .waiters
-                    .enqueue(transaction_id, &request)
-                    .and_then(|()| state.waiters.check_deadlock(transaction_id, &state.locks));
-                if let Err(error) = admission {
-                    // Remove the closing dependency before another waiter can
-                    // inspect the graph and select a second victim.
-                    state.waiters.remove(transaction_id);
-                    return Err(LockAcquireError::AbortTransaction(error));
-                }
+                let signal = Arc::clone(signals.entry(transaction_id).or_default());
                 let remaining = timeout.saturating_sub(started.elapsed());
                 if remaining.is_zero() {
-                    state.waiters.remove(transaction_id);
+                    state.cancel(transaction_id);
                     return Err(LockAcquireError::Retryable(lock_timeout_error(timeout)));
                 }
                 // A caller's deadline or cancellation also ends the wait.
@@ -1355,7 +1345,7 @@ impl LockManager {
                 let wait_for = match task {
                     Some(task) => {
                         if let Err(reason) = task.checkpoint() {
-                            state.waiters.remove(transaction_id);
+                            state.cancel(transaction_id);
                             return Err(LockAcquireError::AbortTransaction(reason.into()));
                         }
                         remaining
@@ -1364,12 +1354,12 @@ impl LockManager {
                     }
                     None => remaining,
                 };
-                let waited = self.available.wait_timeout(state, wait_for);
+                let waited = signal.wait_timeout(state, wait_for);
                 let (next, wait) = match waited {
                     Ok(waited) => waited,
                     Err(poisoned) => {
                         let (mut recovered, _) = poisoned.into_inner();
-                        recovered.waiters.remove(transaction_id);
+                        recovered.cancel(transaction_id);
                         return Err(LockAcquireError::AbortTransaction(
                             lock_manager_poisoned_error(),
                         ));
@@ -1377,7 +1367,7 @@ impl LockManager {
                 };
                 state = next;
                 if wait.timed_out() && started.elapsed() >= timeout {
-                    state.waiters.remove(transaction_id);
+                    state.cancel(transaction_id);
                     return Err(LockAcquireError::Retryable(lock_timeout_error(timeout)));
                 }
             }
@@ -1390,10 +1380,8 @@ impl LockManager {
             .state
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        state.locks.release_transaction(transaction_id);
-        state.waiters.remove(transaction_id);
-        drop(state);
-        self.available.notify_all();
+        let LockManagerState { scheduler, signals } = &mut *state;
+        scheduler.release(transaction_id, notifier(signals));
     }
 
     fn lock_state(&self) -> Result<MutexGuard<'_, LockManagerState>> {
@@ -1816,18 +1804,95 @@ mod lock_wait_tests {
 
     fn wait_until_queued(manager: &LockManager, id: u64) {
         let deadline = Instant::now() + Duration::from_secs(2);
-        while !manager
-            .lock_state()
-            .unwrap()
-            .waiters
-            .blockers(u64::MAX, &LockRequest::database(LockMode::Exclusive))
-            .contains(&id)
-        {
+        while !manager.is_waiting(id) {
             assert!(Instant::now() < deadline, "waiter did not enter queue");
             std::thread::sleep(Duration::from_millis(1));
         }
     }
 
+    #[test]
+    fn lock_wait_queue_new_edge_wakes_indirectly_blocked_holder() {
+        // W waits on A's node. B waits behind W with no conflicting owner.
+        // When A queues behind B's relationship, B must be woken to pass W
+        // even though nobody has yet released a lock.
+        let manager = Arc::new(LockManager::default());
+        let timeout = Duration::from_secs(10);
+        let relationship = LockRequest::graph_relationship(LockMode::Exclusive, 1);
+        acquire(
+            &manager,
+            1,
+            LockRequest::graph_node(LockMode::Exclusive, 1),
+            Duration::ZERO,
+        )
+        .unwrap();
+        acquire(&manager, 2, relationship.clone(), Duration::ZERO).unwrap();
+        let spawn = |id, request| {
+            let other = Arc::clone(&manager);
+            std::thread::spawn(move || {
+                let result = acquire(&other, id, request, timeout);
+                other.release(id);
+                result
+            })
+        };
+        let w = spawn(3, LockRequest::graph_all_nodes(LockMode::Exclusive));
+        wait_until_queued(&manager, 3);
+        let b = spawn(2, LockRequest::graph_node(LockMode::Exclusive, 2));
+        wait_until_queued(&manager, 2);
+        let a = spawn(1, relationship);
+        for worker in [b, a, w] {
+            worker.join().unwrap().unwrap();
+        }
+        assert!(manager.lock_state().unwrap().signals.is_empty());
+    }
+
+    #[test]
+    #[ignore = "manual independent lock handoff measurement"]
+    fn measure_wait_queue_handoff() {
+        for n in [8_u64, 32, 64, 128, 512] {
+            let manager = Arc::new(LockManager::default());
+            let (sent, received) = mpsc::channel();
+            let mut threads = Vec::new();
+            for key in 1..=n {
+                let request = LockRequest::graph_node(LockMode::Exclusive, key);
+                acquire(&manager, key, request.clone(), Duration::ZERO).unwrap();
+                let other = Arc::clone(&manager);
+                let sent = sent.clone();
+                threads.push(
+                    std::thread::Builder::new()
+                        .stack_size(512 * 1024)
+                        .spawn(move || {
+                            acquire(&other, n + key, request, Duration::from_secs(120)).unwrap();
+                            sent.send(key).unwrap();
+                        })
+                        .unwrap(),
+                );
+            }
+            for key in 1..=n {
+                wait_until_queued(&manager, n + key);
+            }
+            let mut samples = Vec::with_capacity(n as usize);
+            let start = Instant::now();
+            for key in 1..=n {
+                let before = Instant::now();
+                manager.release(key);
+                assert_eq!(received.recv_timeout(Duration::from_secs(30)).unwrap(), key);
+                samples.push(before.elapsed().as_nanos());
+            }
+            let rate = n as f64 / start.elapsed().as_secs_f64();
+            samples.sort_unstable();
+            println!(
+                "waiters={n} handoffs_per_sec={rate:.0} p50_ns={} p99_ns={}",
+                samples[samples.len() / 2],
+                samples[(samples.len() * 99).div_ceil(100) - 1]
+            );
+            for t in threads {
+                t.join().unwrap();
+            }
+            for key in 1..=n {
+                manager.release(n + key);
+            }
+        }
+    }
     #[test]
     fn lock_wait_queue_stops_optimistic_arrivals_from_bypassing_older_owner() {
         let manager = Arc::new(LockManager::default());

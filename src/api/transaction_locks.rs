@@ -15,12 +15,12 @@
 //! Crate-private facade for storage-owned transaction lock metadata.
 
 pub(crate) use hawdb_storage::transaction_locks::{
-    GraphAdjacencyDirection, GraphAllocationKind, LockMode, LockRequest, LockTable, LockTarget,
-    LockWaitQueue, DEFAULT_LOCK_ESCALATION_ENTRIES_PER_TABLE,
+    GraphAdjacencyDirection, GraphAllocationKind, LockMode, LockRequest, LockScheduler, LockTarget,
+    DEFAULT_LOCK_ESCALATION_ENTRIES_PER_TABLE,
 };
 
 #[cfg(test)]
-pub(crate) use hawdb_storage::transaction_locks::WaitForGraph;
+pub(crate) use hawdb_storage::transaction_locks::{LockTable, WaitForGraph};
 
 #[cfg(test)]
 mod tests {
