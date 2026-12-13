@@ -194,6 +194,53 @@ waiters; append it as an invariant to a temporary cfg to exhibit that path.
 The evidence verifier requires full-state-space temporal evidence for this
 model, including TLC's multi-branch log form, and rejects missing/partial logs.
 
+## Bounded holder and wait graph model
+
+[HawDBLockWaitGraph](HawDBLockWaitGraph.tla) checks a separate finite system.
+Each action is atomic at the coordinator mutex. Four transaction IDs share
+two keys. A database-exclusive request spans both. Each actor can hold an
+initial lock and issue at most one additional request. TLC interleaves
+requests, notified retries, cancellation (including timeout), release and
+restoration of the original grants after a successful request.
+
+| Initial scenario | Behavior exercised |
+| --- | --- |
+| Reader | T1 holds X1, T2 holds S2, T3 requests database X, T4 requests S2 and T1 requests X2. A FIFO-only path must never promote T4. |
+| ScanReader | Same workload with three edge credits to force scan fallback until drain. |
+| Boundary | Same workload with the indirect limit reduced to two, so the third waiter changes the rule. |
+| Cycle | T1 and T2 request each other's keys while maintenance can queue. |
+| Bridge | T1 holds S1 and T2 holds X2. A new request by T1 for X2 can enable T2 to pass an older X1 waiter without a release. |
+
+The index preserves edges between unchanged actors and updates incident
+edges. Admission uses the queue length before appending. Cycle detection
+uses the trial queue including the requester. The reverse traversal starts
+from hard predecessors. An independent forward traversal derives blockers
+from FIFO positions and grants, with a mandatory final ownership conflict.
+It compares grant and requester-cycle decisions, including needless denial
+of a valid holder exception. Three hops suffice between distinct vertices
+and four for a simple cycle. The awake set records outstanding retry rights
+and permits conservative signals. A newly eligible waiter cannot remain
+asleep.
+
+Under weak fairness of attempts and release, every queued request eventually
+gets its requested grant or is explicitly withdrawn by cancellation or
+requester deadlock rejection. Neither cancellation nor restoration is assumed
+fair. This result is scoped to the five initial scenarios. It does not cover
+unbounded transactions, arbitrary lock targets, exact BFS tie breaking,
+thread scheduling latency, memory allocation or the Rust implementation
+itself. The older recurring-arrivals model and executable tests remain
+separate checks.
+
+TLC 1.7.4 generated 4,452 states, found 1,296 distinct states at depth nine
+and completed four temporal branches. Eight negative controls cover a
+FIFO-only final hop, disabled indirect bypass, indirect bypass past the
+limit, ignored grants, missed cycles, missed enqueue wakeups and stale
+edges after cancellation or restoration. To check reachability, append
+one of `NoScanWitness`, `NoCrossingWitness` or `NoBridgeWitness` as an
+invariant to a temporary copy of the positive configuration. All three
+deliberately fail. See the [test index](../test-index/api-lock-queue-holder-bypass.md)
+for replay commands.
+
 ## Executable evidence
 
 The storage tests check ordering, compatible passage, repeated wakeup position,

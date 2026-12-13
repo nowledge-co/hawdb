@@ -16,7 +16,7 @@ timeout) when the grant gate uses the old queue blockers. The real-cycle tests
 keep deadlock victims for genuine ownership cycles, and the independent
 oracle (4,096 random cases) encodes the pass-through rule.
 
-Scope: the TLA+ model `HawDBLockWaitFairness` has one lock request per
+Scope: the original TLA+ model `HawDBLockWaitFairness` has one lock request per
 transaction and no holders that request again, so the rule does not change it
 (`Older(t)` is unchanged when `t` holds nothing); see
 `docs/tla/LOCK_WAIT_FAIRNESS_PROOF.md`.
@@ -45,3 +45,15 @@ an older database-exclusive waiter. After the competing reader releases,
 the holder proceeds first, maintenance second and the new reader last.
 The independent matrix oracle restricts incoming edges to the requester
 to granted conflicts before computing each forward closure.
+
+## Holder wait graph model
+
+Owner: `HawDBLockWaitGraph` and its eight controls in `docs/tla/mutants/mutants.txt`
+Lane: `//docs/tla:storage_models` after merge. Verify the positive target and manual controls locally before review.
+Replay: `bazel build --jobs=1 //docs/tla:HawDBLockWaitGraph_check.run //docs/tla:HawDBLockWaitGraph{QueueOnly,DirectOnly,OverLimit,IgnoreHard,SkipCycle,MissWake,StaleCancel,StaleRestore}_check.run`; `scripts/check-storage-tla.sh --check-mutants`; `bash scripts/check-storage-tla.test.sh`
+
+The [bounded model](../tla/LOCK_WAIT_FAIRNESS_PROOF.md#bounded-holder-and-wait-graph-model)
+compares reverse traversal against forward reachability from granted locks
+and queue order. It checks notification and grant or withdrawal under weak
+fairness. Evidence collection requires a complete temporal check. A full
+mutant replay also checks unrelated model families and is the slower path.
