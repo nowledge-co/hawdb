@@ -186,7 +186,7 @@ type DecodedSelector =
 fn read_selector(root: &Path, name: &str) -> Result<Option<DecodedSelector>> {
     use std::io::Read;
     let path = root.join(name);
-    let mut file = match std::fs::File::open(&path) {
+    let mut file = match File::open(&path) {
         Ok(file) => file,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(error.into()),
@@ -212,7 +212,7 @@ fn verify_closure(
     let files = closure_files(manifest);
     // Cheap pass first: existence and exact length of every artifact.
     for file in &files {
-        match std::fs::metadata(root.join(&file.name)) {
+        match fs::metadata(root.join(&file.name)) {
             Ok(metadata) if metadata.len() == file.object.byte_length => {}
             Ok(_) => return Ok(Err(defect(&file.name, "length"))),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
@@ -272,7 +272,7 @@ fn hash_file(
     use hawdb_storage::immutable_object::ObjectReferenceWriter;
     use std::io::Read;
     let expected = object.reference();
-    let mut file = match std::fs::File::open(path) {
+    let mut file = match File::open(path) {
         Ok(file) => file,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(FileHash::Missing),
         Err(error) => return Err(error.into()),
@@ -370,7 +370,7 @@ fn quarantine_unselected_newer_artifacts(
         .max()
         .unwrap_or(restored.generation);
     let mut candidates: BTreeSet<String> = failed.map(closure_names).unwrap_or_default();
-    for entry in std::fs::read_dir(root)? {
+    for entry in fs::read_dir(root)? {
         let entry = entry?;
         let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
             continue;
@@ -392,7 +392,7 @@ fn quarantine_unselected_newer_artifacts(
             continue;
         }
         let to = root.join(format!("{name}.corrupt.{stamp}"));
-        if std::fs::rename(&from, &to).is_ok() {
+        if fs::rename(&from, &to).is_ok() {
             moved += 1;
         }
     }
@@ -456,8 +456,8 @@ pub fn recover_out_of_core_projection(
                     "{OUT_OF_CORE_MANIFEST_FILE}.corrupt.{}",
                     unix_millis()
                 ));
-                if std::fs::hard_link(&selector, &evidence).is_err() {
-                    let _ = std::fs::copy(&selector, &evidence);
+                if fs::hard_link(&selector, &evidence).is_err() {
+                    let _ = fs::copy(&selector, &evidence);
                 }
             }
             let temporary = root.join(format!(
@@ -465,7 +465,7 @@ pub fn recover_out_of_core_projection(
                 std::process::id()
             ));
             {
-                let mut file = std::fs::File::create(&temporary)?;
+                let mut file = File::create(&temporary)?;
                 file.write_all(&bytes)?;
                 file.sync_all()?;
             }
@@ -515,11 +515,11 @@ pub(super) fn retain_previous_selector(root: &Path, next_selector: &[u8]) {
         "{PREVIOUS_MANIFEST_FILE}.link.{}.tmp",
         std::process::id()
     ));
-    let _ = std::fs::remove_file(&temporary);
-    let linked = std::fs::hard_link(&selector, &temporary).is_ok()
-        || std::fs::write(&temporary, &current_bytes).is_ok();
-    if linked && std::fs::rename(&temporary, root.join(PREVIOUS_MANIFEST_FILE)).is_err() {
-        let _ = std::fs::remove_file(&temporary);
+    let _ = fs::remove_file(&temporary);
+    let linked = fs::hard_link(&selector, &temporary).is_ok()
+        || fs::write(&temporary, &current_bytes).is_ok();
+    if linked && fs::rename(&temporary, root.join(PREVIOUS_MANIFEST_FILE)).is_err() {
+        let _ = fs::remove_file(&temporary);
     }
 }
 
@@ -765,7 +765,7 @@ pub fn verify_current_and_reclaim_previous_with_task(
     // files, which ordinary cleanup reclaims. A removal that is not durable
     // leaves a previous selector whose files are gone; recovery reports it as
     // unrecoverable and a repeat of this call finishes the job.
-    match std::fs::remove_file(root.join(PREVIOUS_MANIFEST_FILE)) {
+    match fs::remove_file(root.join(PREVIOUS_MANIFEST_FILE)) {
         Ok(()) => {}
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
         Err(error) => return Err(error.into()),
@@ -780,7 +780,7 @@ pub fn verify_current_and_reclaim_previous_with_task(
         if keep.contains(&name) {
             continue;
         }
-        match std::fs::remove_file(root.join(&name)) {
+        match fs::remove_file(root.join(&name)) {
             Ok(()) => {
                 deleted_files += 1;
                 reclaimed_bytes = reclaimed_bytes.saturating_add(bytes);
@@ -808,14 +808,14 @@ pub fn mark_clean_shutdown(root: impl AsRef<Path>) -> std::io::Result<()> {
         std::process::id()
     ));
     {
-        let mut file = std::fs::File::create(&temporary)?;
+        let mut file = File::create(&temporary)?;
         file.write_all(b"clean\n")?;
         file.sync_all()?;
     }
-    std::fs::rename(&temporary, marker)
+    fs::rename(&temporary, marker)
 }
 
 /// Reads and removes the clean-shutdown marker. `true` only when it existed.
 pub fn take_clean_shutdown_marker(root: impl AsRef<Path>) -> bool {
-    std::fs::remove_file(root.as_ref().join(CLEAN_SHUTDOWN_MARKER_FILE)).is_ok()
+    fs::remove_file(root.as_ref().join(CLEAN_SHUTDOWN_MARKER_FILE)).is_ok()
 }

@@ -964,3 +964,29 @@ fn partitioned_append_publication_cuts_select_the_complete_batch() {
 fn partitioned_mutation_publication_cuts_preserve_prior_runs_and_the_complete_batch() {
     qualify_publication(Publication::PartitionedMutation);
 }
+
+/// The previous-selector link a content publication keeps for open-time
+/// fallback goes through the modeled file layer: the power-loss image knows
+/// the `.prev` entry. Capturing validates the model against native IO, so a
+/// namespace change made behind the model's back (and on Windows, whose
+/// captured-directory operations resolve children only through the model)
+/// is refused.
+#[test]
+fn previous_selector_link_is_visible_to_the_power_loss_image() {
+    let mut fixture = Fixture::new();
+    let root = fixture.root.join("search");
+    let reader = bootstrap(&root);
+    mutate(&reader);
+    drop(reader);
+    let previous = root.join("search_projection.out_of_core.manifest.prev.hawdb");
+    assert!(
+        previous.exists(),
+        "the publication retained a previous selector"
+    );
+    let snapshot = fixture.model.capture().unwrap();
+    let plan = snapshot.persist_all_plan();
+    let image = fixture.image(&snapshot, &plan);
+    assert!(image
+        .join("search/search_projection.out_of_core.manifest.prev.hawdb")
+        .exists());
+}
