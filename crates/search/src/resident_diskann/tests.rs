@@ -1518,6 +1518,57 @@ fn a_spill_left_by_a_killed_checkpoint_is_swept_and_the_graph_is_correct() {
     std::fs::remove_dir_all(root).unwrap();
 }
 
+/// The out-of-core writer spills DiskANN source vectors to
+/// `search_diskann_source.N.hawdb` inside its private
+/// `.search-generation.<pid>.<seq>.stage/`; a killed writer leaves that
+/// directory. The next open sweeps it (the dead-process stage sweep) and the
+/// projection keeps serving from its published generation.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_diskann_source_spill_of_a_killed_out_of_core_writer_is_swept_at_open() {
+    let root = std::env::temp_dir().join(format!(
+        "hawdb-oc-spill-crash-{}",
+        hawdb_core::generate_uuidv7().unwrap()
+    ));
+    let mut index = SearchIndex::open(&root).unwrap();
+    for id in 0..40 {
+        index
+            .upsert(document(id, Some(vec![1.0, id as f32])))
+            .unwrap();
+    }
+    index.checkpoint().unwrap();
+    drop(index);
+    // A real writer process, killed: its pid is dead once it is reaped.
+    let mut child = std::process::Command::new("sleep")
+        .arg("60")
+        .spawn()
+        .unwrap();
+    let dead = child.id();
+    child.kill().unwrap();
+    child.wait().unwrap();
+    let stage = root.join(format!(".search-generation.{dead}.1.stage"));
+    std::fs::create_dir_all(&stage).unwrap();
+    std::fs::write(
+        stage.join("search_diskann_source.9.hawdb"),
+        b"partial spill",
+    )
+    .unwrap();
+    // A live process's stage (this test process) is never touched.
+    let live = root.join(format!(".search-generation.{}.1.stage", std::process::id()));
+    std::fs::create_dir_all(&live).unwrap();
+    std::fs::write(live.join("search_diskann_source.9.hawdb"), b"in use").unwrap();
+
+    let index = SearchIndex::open(&root).unwrap();
+    assert!(!stage.exists(), "the dead writer's stage must be swept");
+    assert!(live.join("search_diskann_source.9.hawdb").exists());
+    let result = index
+        .try_search_with_options("", Some(&[1.0, 3.0]), SearchMode::Vector, options())
+        .unwrap();
+    assert!(!result.hits.is_empty());
+    drop(index);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
 #[test]
 fn a_truncated_vector_artifact_counts_as_graphless_not_as_an_error() {
     let root = std::env::temp_dir().join(format!(
