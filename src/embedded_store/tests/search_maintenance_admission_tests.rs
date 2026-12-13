@@ -40,14 +40,15 @@ fn governor(handle: &EmbeddedStoreHandle) -> RuntimeGovernor {
         .clone()
 }
 
-/// Occupies every Background slot the maintenance request needs.
+/// Fills the Background task pool with non-blocking requests, so the shared
+/// blocking-task slots stay free (see `hold_foreground`).
 fn hold_background(governor: &RuntimeGovernor) -> Vec<RuntimePermit> {
     let mut held = Vec::new();
     loop {
         match governor.try_admit(
             RuntimeWorkRequest::background_maintenance(0)
-                .with_io_slots(1)
-                .with_blocking(true),
+                .with_blocking(false)
+                .with_cpu_slots(0),
         ) {
             Ok(permit) => held.push(permit),
             Err(error) => {
@@ -346,14 +347,17 @@ fn issue_2140_handle_reports_live_segment_counts_without_admission() {
     std::fs::remove_dir_all(root).unwrap();
 }
 
-/// Occupies every Foreground slot a blocking foreground request needs.
+/// Fills the Foreground task pool with non-blocking requests, so the global
+/// blocking-task slots (shared by both pools and sized from the host's CPU
+/// count) stay free: the next Foreground request is refused for the pool
+/// itself, whatever the machine.
 fn hold_foreground(governor: &RuntimeGovernor) -> Vec<RuntimePermit> {
     let mut held = Vec::new();
     loop {
         match governor.try_admit(
             RuntimeWorkRequest::foreground_query(0, 0)
-                .with_io_slots(1)
-                .with_blocking(true),
+                .with_blocking(false)
+                .with_cpu_slots(0),
         ) {
             Ok(permit) => held.push(permit),
             Err(error) => {
@@ -365,6 +369,17 @@ fn hold_foreground(governor: &RuntimeGovernor) -> Vec<RuntimePermit> {
     }
     assert!(!held.is_empty());
     held
+}
+
+/// The code a Foreground publication admission is refused with.
+fn refusal_code(error: HawDBError) -> &'static str {
+    match error {
+        HawDBError::RuntimeAdmissionRefused(refusal) => {
+            assert!(refusal.retryable, "{refusal:?}");
+            refusal.code
+        }
+        other => panic!("not an admission refusal: {other:?}"),
+    }
 }
 
 /// `SearchMaintenanceAdmission::foreground()` admits the publication in the
@@ -396,10 +411,7 @@ fn foreground_admission_uses_the_foreground_pool() {
     let held_foreground = hold_foreground(&governor);
     let call = delta_call(&handle, next + 1);
     let refused = call(&SearchMaintenanceAdmission::new().foreground()).unwrap_err();
-    assert!(
-        matches!(refused, HawDBError::RuntimeAdmissionRefused(ref refusal) if refusal.retryable),
-        "{refused:?}"
-    );
+    assert_eq!(refusal_code(refused), "foreground_task_saturated");
     // (Reading a document is a Foreground request itself, so check after
     // the pool is released.)
     call(&SearchMaintenanceAdmission::default()).unwrap();
@@ -424,4 +436,46 @@ fn foreground_admission_uses_the_foreground_pool() {
     });
     assert!(has_document(&handle, next + 2));
     assert_eq!(governor.snapshot().queued_admission_waiters, 0);
+}
+
+/// The blocking-task slots are one hard cap shared by both pools (bounded
+/// threads on an edge host): once they are used up, a Foreground publication
+/// is refused with `blocking_task_saturated` (retryable), and so is the
+/// default Background one. Nothing here depends on the host's CPU count.
+#[test]
+#[cfg(feature = "background-maintenance")]
+fn exhausted_blocking_slots_refuse_both_pools_retryably() {
+    let (_root, handle, _) = four_segment_store("delta_blocking_slots");
+    let governor = governor(&handle);
+    let next = BOOTSTRAP_DOCUMENTS + 4;
+    let call = delta_call(&handle, next);
+
+    // Use the blocking slots up with blocking requests of both priorities
+    // until a Foreground one is refused by the shared cap itself.
+    let mut held = Vec::new();
+    let last = loop {
+        let background =
+            governor.try_admit(RuntimeWorkRequest::background_maintenance(0).with_blocking(true));
+        if let Ok(permit) = background {
+            held.push(permit);
+        }
+        match governor.try_admit(RuntimeWorkRequest::foreground_query(0, 0).with_blocking(true)) {
+            Ok(permit) => held.push(permit),
+            Err(error) => break error,
+        }
+        assert!(held.len() < 2048, "blocking slots never filled");
+    };
+    assert!(
+        last.to_string().contains("blocking_task_saturated"),
+        "the shared blocking cap did not refuse first: {last:?}"
+    );
+
+    let refused = call(&SearchMaintenanceAdmission::new().foreground()).unwrap_err();
+    assert_eq!(refusal_code(refused), "blocking_task_saturated");
+    let refused = call(&SearchMaintenanceAdmission::default()).unwrap_err();
+    refusal_code(refused);
+    drop(held);
+    assert!(!has_document(&handle, next));
+    call(&SearchMaintenanceAdmission::new().foreground()).unwrap();
+    assert!(has_document(&handle, next));
 }
