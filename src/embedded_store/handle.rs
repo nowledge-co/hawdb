@@ -2473,10 +2473,11 @@ impl EmbeddedStoreHandle {
     /// for the queueing, deadline and pool rules). The deadline and
     /// cancellation also stop the batch loop between batches.
     ///
-    /// One permit covers the whole call: with `.foreground()` it holds a
+    /// One permit covers the whole call, so with `.foreground()` it holds a
     /// Foreground slot, the store write lock and the working-memory
-    /// reservation for up to `max_batches` batches, so a Foreground caller
-    /// must keep `max_batches` small.
+    /// reservation for all its batches: more than
+    /// [`SearchMaintenanceAdmission::MAX_FOREGROUND_CATCH_UP_BATCHES`] batches
+    /// is refused with `HawDBError::Semantic` before admission.
     pub fn catch_up_search_projection_with_batch_hydrator_and_admission<F>(
         &self,
         max_change_operations_per_batch: usize,
@@ -2491,6 +2492,7 @@ impl EmbeddedStoreHandle {
             &SearchProjectionChangeBatch,
         ) -> Result<SearchProjectionRelationalDelta>,
     {
+        admission.check_catch_up_batches(max_batches)?;
         self.catch_up_search_projection_with_batch_hydrator_admitted(
             admission.priority.work_priority(),
             (
@@ -2522,6 +2524,7 @@ impl EmbeddedStoreHandle {
             &SearchProjectionChangeBatch,
         ) -> Result<SearchProjectionRelationalDelta>,
     {
+        admission.check_catch_up_batches(max_batches)?;
         self.catch_up_search_projection_with_batch_hydrator_admitted(
             admission.priority.work_priority(),
             (

@@ -520,3 +520,75 @@ fn critical_memory_pressure_refuses_foreground_maintenance_retryably() {
     call(&SearchMaintenanceAdmission::new().foreground()).unwrap();
     assert!(has_document(&handle, next));
 }
+
+/// A Foreground catch-up holds one slot, the write lock and the working
+/// memory for all its batches, so asking for more than the cap is refused in
+/// code before anything is admitted; Background keeps the caller's limit.
+#[test]
+#[cfg(feature = "background-maintenance")]
+fn foreground_catch_up_batches_are_capped_in_code() {
+    let (_root, handle, _) = four_segment_store("catch_up_foreground_cap");
+    let cap = SearchMaintenanceAdmission::MAX_FOREGROUND_CATCH_UP_BATCHES;
+    let catch_up = |admission: &SearchMaintenanceAdmission, batches: usize| {
+        handle.catch_up_search_projection_with_batch_hydrator_and_admission(
+            64,
+            64,
+            batches,
+            admission,
+            |_, _| Ok(SearchProjectionRelationalDelta::default()),
+        )
+    };
+    let before = handle.runtime_governor_snapshot().unwrap().admissions;
+    let refused = catch_up(&SearchMaintenanceAdmission::new().foreground(), cap + 1).unwrap_err();
+    assert!(matches!(refused, HawDBError::Semantic(_)), "{refused:?}");
+    assert_eq!(
+        handle.runtime_governor_snapshot().unwrap().admissions,
+        before,
+        "the refusal came after admission"
+    );
+    catch_up(&SearchMaintenanceAdmission::new().foreground(), cap).unwrap();
+    catch_up(&SearchMaintenanceAdmission::default(), 1000).unwrap();
+}
+
+/// A Foreground call that queued while the pressure was normal is refused if
+/// the pressure turned Critical before it was admitted, and its permit is
+/// returned.
+#[test]
+#[cfg(feature = "background-maintenance")]
+fn pressure_turning_critical_while_queued_refuses_and_returns_the_permit() {
+    let (_root, handle, _) = four_segment_store("delta_pressure_while_queued");
+    let governor = governor(&handle);
+    governor.pin_resources();
+    let normal = governor.snapshot().resources;
+    let next = BOOTSTRAP_DOCUMENTS + 4;
+    let call = delta_call(&handle, next);
+    let held_foreground = hold_foreground(&governor);
+    let mut critical = normal;
+    critical.memory.pressure = crate::RuntimeMemoryPressure::Critical;
+    std::thread::scope(|scope| {
+        let queued = scope.spawn(|| {
+            call(
+                &SearchMaintenanceAdmission::new()
+                    .foreground()
+                    .with_wait(PROMPT),
+            )
+        });
+        wait_for_waiters(&governor, 1);
+        // The pressure turns Critical while the call is queued; the holders
+        // then leave and the call is admitted into the Critical pressure.
+        governor.update_resources(critical);
+        drop(held_foreground);
+        let refused = queued.join().unwrap().unwrap_err();
+        assert_eq!(refusal_code(refused), "memory_pressure");
+    });
+    assert!(!has_document(&handle, next));
+    let after = governor.snapshot();
+    assert_eq!(after.queued_admission_waiters, 0);
+    assert_eq!(
+        after.active_foreground_tasks, 0,
+        "the refused call kept its permit"
+    );
+    governor.update_resources(normal);
+    call(&SearchMaintenanceAdmission::new().foreground()).unwrap();
+    assert!(has_document(&handle, next));
+}

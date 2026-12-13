@@ -320,10 +320,12 @@ pub struct SearchMaintenanceAdmission {
 /// for work that is bounded and user-triggered; it competes with user reads for
 /// the same slots and memory. Like Background maintenance it is still refused
 /// (retryably, `memory_pressure`) under Critical memory pressure, because it
-/// reserves the search working memory (256 MiB by default). A catch-up holds
-/// one Foreground slot, the store write lock and that reservation for up to
-/// `max_batches` batches, so a Foreground caller must keep `max_batches`
-/// small.
+/// reserves the search working memory (256 MiB by default); the pressure is
+/// checked before queueing and again once admitted. A catch-up holds one
+/// Foreground slot, the store write lock and that reservation for all its
+/// batches, so a Foreground catch-up with more than
+/// [`SearchMaintenanceAdmission::MAX_FOREGROUND_CATCH_UP_BATCHES`] batches is
+/// refused with `HawDBError::Semantic`.
 #[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum SearchMaintenancePriority {
@@ -389,6 +391,29 @@ impl SearchMaintenanceAdmission {
     pub fn with_cancellation(mut self, cancellation: hawdb_core::RuntimeCancellationToken) -> Self {
         self.cancellation = Some(cancellation);
         self
+    }
+
+    /// The most batches one catch-up call may run in the Foreground pool.
+    /// One permit covers the whole call, so a Foreground catch-up holds a
+    /// Foreground slot, the store write lock and the working-memory
+    /// reservation for every batch. A Foreground call asking for more is
+    /// refused with `HawDBError::Semantic` before anything is admitted (a
+    /// catch-up that cannot cover the backlog is refused as a prefix anyway,
+    /// so cutting the batches would only turn into that error later); replay a
+    /// long backlog with a Background admission.
+    pub const MAX_FOREGROUND_CATCH_UP_BATCHES: usize = 4;
+
+    /// Checks `max_batches` against this admission's pool.
+    pub(super) fn check_catch_up_batches(&self, max_batches: usize) -> Result<()> {
+        if self.priority == SearchMaintenancePriority::Foreground
+            && max_batches > Self::MAX_FOREGROUND_CATCH_UP_BATCHES
+        {
+            return Err(HawDBError::Semantic(format!(
+                "a Foreground search catch-up runs at most {} batches per call (asked for {max_batches}); replay a long backlog with a Background admission",
+                Self::MAX_FOREGROUND_CATCH_UP_BATCHES
+            )));
+        }
+        Ok(())
     }
 
     /// The task context the admission and the maintenance run under. Its
@@ -993,16 +1018,29 @@ impl EmbeddedStoreHandle {
         // (256 MiB by default), so selecting the Foreground pool must not
         // let it through a pressure that always refused it before: it is
         // refused the same retryable way, and the caller retries or repairs
-        // later.
-        if priority == RuntimeWorkPriority::Foreground
-            && governor.snapshot().resources.memory.pressure == RuntimeMemoryPressure::Critical
-        {
-            return Err(HawDBError::RuntimeAdmissionRefused(
+        // later. The pressure is checked before queueing and again once the
+        // permit is held (a call that queued while the pressure was normal
+        // is refused if it turned Critical meanwhile; the permit is
+        // released on the refusal).
+        let critical = || {
+            priority == RuntimeWorkPriority::Foreground
+                && governor.snapshot().resources.memory.pressure == RuntimeMemoryPressure::Critical
+        };
+        let refusal = || {
+            HawDBError::RuntimeAdmissionRefused(
                 RuntimeAdmissionRefusal::new("memory_pressure", 1, 0, true)
                     .with_context("foreground search maintenance under critical memory pressure"),
-            ));
+            )
+        };
+        if critical() {
+            return Err(refusal());
         }
-        admit_runtime(&governor, request.with_label(label), task_context)
+        let permit = admit_runtime(&governor, request.with_label(label), task_context)?;
+        if critical() {
+            drop(permit);
+            return Err(refusal());
+        }
+        Ok(permit)
     }
 }
 
