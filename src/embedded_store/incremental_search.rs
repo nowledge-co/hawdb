@@ -47,6 +47,15 @@ const CHECKPOINT_ADMISSION_WAIT: std::time::Duration = std::time::Duration::from
 /// in the Foreground pool.
 pub const CHECKPOINT_STARVATION_REFUSALS: u64 = 3;
 
+/// Admission refusal codes that mean another task holds the capacity a
+/// checkpoint needs; `memory_pressure` is deliberately not one of them.
+const CHECKPOINT_STARVATION_CODES: [&str; 4] = [
+    "io_saturated",
+    "background_task_saturated",
+    "cpu_saturated",
+    "blocking_task_saturated",
+];
+
 /// What one [`EmbeddedStoreHandle::checkpoint_search_projection`] made durable.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct SearchProjectionCheckpoint {
@@ -662,16 +671,47 @@ impl EmbeddedStoreHandle {
             .with_admission_priority(priority)
             .with_admission_queue_priority(priority)
             .with_admission_wait(CHECKPOINT_ADMISSION_WAIT);
-        let _permit = match self.admit_typed_maintenance_context(priority, 64 << 10, 1, &task) {
+        // The escalated request must not get through a Critical pressure that
+        // always refused it as Background work (the same guard as #2391's
+        // Foreground search maintenance): checked before queueing and again
+        // once the permit is held. Not counted as starvation.
+        let governor = self.read_store()?.graph.runtime_governor().clone();
+        let critical = || {
+            priority == RuntimeWorkPriority::Foreground
+                && governor.snapshot().resources.memory.pressure == RuntimeMemoryPressure::Critical
+        };
+        let critical_refusal = || {
+            HawDBError::RuntimeAdmissionRefused(
+                RuntimeAdmissionRefusal::new("memory_pressure", 1, 0, true)
+                    .with_context("foreground search checkpoint under critical memory pressure"),
+            )
+        };
+        if critical() {
+            return Err(critical_refusal());
+        }
+        let permit = match self.admit_typed_maintenance_context(priority, 64 << 10, 1, &task) {
             Ok(permit) => permit,
             Err(error) => {
-                if matches!(error, HawDBError::RuntimeAdmissionRefused(_)) {
+                // Only a held slot counts as starvation. Memory pressure is
+                // not: Foreground admission does not apply the Critical
+                // refusal, so escalating on it would bypass it. It neither
+                // counts nor resets.
+                if matches!(
+                    &error,
+                    HawDBError::RuntimeAdmissionRefused(refusal)
+                        if CHECKPOINT_STARVATION_CODES.contains(&refusal.code)
+                ) {
                     sync.consecutive_admission_refusals
                         .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
                 }
                 return Err(error);
             }
         };
+        if critical() {
+            drop(permit);
+            return Err(critical_refusal());
+        }
+        let _permit = permit;
         sync.consecutive_admission_refusals
             .store(0, std::sync::atomic::Ordering::Release);
         sync.checkpoint(covered_epoch)

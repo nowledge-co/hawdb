@@ -237,8 +237,11 @@ never run under the store's write lock), when `max_unsynced_publications` (256) 
 A checkpoint queues for Background admission for 200 ms; after
 `CHECKPOINT_STARVATION_REFUSALS` (3) admission refusals in a row (see
 `search_projection_checkpoint_admission_refusals()`) the next one is admitted in
-the Foreground pool, so another Background task holding the only Background
+the Foreground pool (only slot or task saturation counts: `memory_pressure` neither counts nor resets, and a checkpoint is never admitted under Critical pressure), so another Background task holding the only Background
 I/O slot of a slow device cannot keep the projection from ever becoming durable.
+On a starved device whose count is still below three, the shutdown checkpoint
+of `mark_search_projection_clean_shutdown` can be refused: no clean marker is
+written and the next open verifies the whole tree.
 A failed checkpoint records nothing, is reported by
 `search_projection_unsynced()` (`last error`) and is retried by the next
 publication. The host should still call it periodically. **Clean shutdown:** a clean marker

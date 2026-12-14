@@ -821,3 +821,67 @@ fn the_refusal_count_returns_to_zero_when_a_checkpoint_is_admitted() {
         Some(0)
     );
 }
+
+/// Critical memory pressure refuses every Background request, but Foreground
+/// admission does not apply that check: it must not count as starvation, or
+/// the escalation would admit the checkpoint under Critical pressure.
+#[test]
+#[cfg(feature = "background-maintenance")]
+fn critical_memory_pressure_is_not_starvation_and_never_escalates() {
+    use crate::{
+        RuntimeMemoryPressure, RuntimeMemorySnapshot, RuntimeResourceBudget,
+        RuntimeResourceSnapshot,
+    };
+    let (root, handle) = fresh_store(
+        "ckpt_critical",
+        SearchProjectionDurability::AtCheckpoint,
+        None,
+    );
+    let search = root.join("search");
+    publish(&handle, BOOTSTRAP_DOCUMENTS + 1);
+    let governor = handle
+        .read_store()
+        .unwrap()
+        .graph
+        .runtime_governor()
+        .clone();
+    let normal = governor.snapshot().resources;
+    let limit = 8 * 1024 * 1024 * 1024;
+    governor.pin_resources();
+    governor.update_resources(RuntimeResourceSnapshot::from_parts(
+        RuntimeResourceBudget::from_limits(std::num::NonZeroUsize::new(4).unwrap(), None, None),
+        RuntimeMemorySnapshot::from_limits(
+            Some(16 * 1024 * 1024 * 1024),
+            Some(12 * 1024 * 1024 * 1024),
+            Some(limit),
+            Some(limit / 2),
+            Some(limit),
+        ),
+    ));
+    assert_eq!(
+        governor.snapshot().resources.memory.pressure,
+        RuntimeMemoryPressure::Critical
+    );
+    let before = std::fs::read(search.join(SYNCED_SELECTOR_FILE)).unwrap();
+    for _ in 0..=super::super::incremental_search::CHECKPOINT_STARVATION_REFUSALS + 2 {
+        match handle.checkpoint_search_projection() {
+            Err(HawDBError::RuntimeAdmissionRefused(refusal)) => {
+                assert_eq!(refusal.code, "memory_pressure", "{refusal:?}");
+                assert!(refusal.retryable);
+            }
+            other => panic!("expected a memory_pressure refusal, got {other:?}"),
+        }
+    }
+    assert_eq!(
+        handle
+            .search_projection_checkpoint_admission_refusals()
+            .unwrap(),
+        Some(0)
+    );
+    assert_eq!(
+        std::fs::read(search.join(SYNCED_SELECTOR_FILE)).unwrap(),
+        before
+    );
+    governor.update_resources(normal);
+    handle.checkpoint_search_projection().unwrap();
+}
