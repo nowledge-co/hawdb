@@ -453,10 +453,12 @@ impl SpillRun {
                         .as_ref()
                         .map(|lease| lease.reserve_related(0))
                         .transpose()?;
-                    let shared_dict = shared_key_dict
-                        .lock()
-                        .unwrap_or_else(|poisoned| poisoned.into_inner())
-                        .upgrade();
+                    let shared_dict = metadata.as_ref().and_then(|_| {
+                        shared_key_dict
+                            .lock()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner())
+                            .upgrade()
+                    });
                     let memory = Arc::new(RunMemory {
                         _metadata: metadata,
                         ..RunMemory::default()
@@ -617,7 +619,9 @@ impl SpillWriter {
                         self.key_dict_builder.intern_binding(binding);
                     }
                 } else if !self.written_any {
-                    self.key_dict_builder.adopt(shared.as_slice());
+                    // Nothing has been emitted yet, so a fresh incompatible run
+                    // must start with its own keys rather than inheriting the
+                    // previous run's dictionary entries.
                     self.key_dict_builder.intern_binding(binding);
                     self.uses_key_dict = !self.key_dict_builder.strings.is_empty()
                         || !self.key_dict_builder.admission_exhausted;
@@ -804,7 +808,7 @@ impl SpillWriter {
                 shared
             } else {
                 let frozen = self.key_dict_builder.freeze();
-                if !frozen.strings.is_empty() {
+                if self.memory._metadata.is_some() && !frozen.strings.is_empty() {
                     let mut slot = self
                         .shared_key_dict_slot
                         .lock()
@@ -2816,6 +2820,142 @@ mod tests {
         assert_eq!(ledger.snapshot().used_bytes, 0);
         assert_eq!(memory.spill_pool_snapshot().unwrap().active_runs, 0);
         std::fs::remove_dir(&memory.spill_directory).unwrap();
+    }
+
+    #[test]
+    fn fixed_and_elastic_disjoint_runs_keep_run_local_dictionaries_without_exceeding_exact_spill_budget(
+    ) {
+        use hawdb_qos::unstable::{ElasticMemoryPolicy, ElasticMemoryPool};
+
+        let probe_key = "disjoint_probe_key_32_bytes_0001";
+        assert_eq!(probe_key.len(), 32);
+        let probe_binding = Binding::scalar(probe_key, Value::Int(7));
+        let probe_rows = 1_000usize;
+
+        // Compute the exact encoded byte size for the 4,096-key build run plus
+        // 1,000 probe rows whose single disjoint 32-byte key is interned (5 B
+        // dict ID per occurrence rather than 41 B inline).
+        let mut probe_dict = SpillKeyDictBuilder::default();
+        probe_dict.intern_binding(&probe_binding);
+        let probe_record_bytes = (binding_record_encoded_len_with_dict(
+            &probe_binding,
+            Some(SpillKeyLookup::Map(&probe_dict.ids)),
+        )
+        .unwrap()
+            + 8) as u64;
+
+        let mut build_dict = SpillKeyDictBuilder::default();
+        let mut build_total_bytes = 0u64;
+        for idx in 0..MAX_SPILL_KEY_DICT_ENTRIES {
+            let b = Binding::scalar(format!("k{idx}"), Value::Int(idx as i64));
+            build_dict.intern_binding(&b);
+            build_total_bytes += (binding_record_encoded_len_with_dict(
+                &b,
+                Some(SpillKeyLookup::Map(&build_dict.ids)),
+            )
+            .unwrap()
+                + 8) as u64;
+        }
+        let exact_budget = build_total_bytes + probe_record_bytes * probe_rows as u64;
+
+        // Fixed mode: build run keeps 4,096 short keys alive while probe run
+        // writes 1,000 rows with a disjoint 32-byte key on the same tracker
+        // under the exact run-local spill byte budget.
+        let mut fixed_mem = test_memory("fixed-disjoint-dict");
+        fixed_mem.max_spill_bytes = NonZeroU64::new(exact_budget).unwrap();
+        let fixed = SpillBudgetTracker::new("FixedJoin", &fixed_mem);
+        let (build_run, mut build_writer) = fixed.create_run("build").unwrap();
+        for idx in 0..MAX_SPILL_KEY_DICT_ENTRIES {
+            let b = Binding::scalar(format!("k{idx}"), Value::Int(idx as i64));
+            build_writer.write(idx as u64, &b, &fixed).unwrap();
+        }
+        build_writer.finish().unwrap();
+        assert_eq!(build_run.flushed_bytes(), build_total_bytes);
+
+        let (probe_run, mut probe_writer) = fixed.create_run("probe").unwrap();
+        for idx in 0..probe_rows {
+            probe_writer
+                .write(idx as u64, &probe_binding, &fixed)
+                .unwrap();
+        }
+        probe_writer.finish().unwrap();
+        assert_eq!(
+            probe_run.flushed_bytes(),
+            probe_record_bytes * probe_rows as u64
+        );
+        assert_eq!(
+            probe_run.memory.key_dict.get().unwrap().as_slice(),
+            &[probe_key]
+        );
+        let mut build_reader = build_run.reader().unwrap();
+        assert_eq!(
+            build_reader.read(4096).unwrap(),
+            Some((0, Binding::scalar("k0", Value::Int(0))))
+        );
+        drop(build_reader);
+        let mut probe_reader = probe_run.reader().unwrap();
+        for idx in 0..probe_rows {
+            assert_eq!(
+                probe_reader.read(4096).unwrap(),
+                Some((idx as u64, probe_binding.clone()))
+            );
+        }
+        assert_eq!(probe_reader.read(4096).unwrap(), None);
+        drop((probe_reader, probe_run, build_run));
+        assert_eq!(fixed_mem.spill_pool_snapshot().unwrap().active_runs, 0);
+        assert_eq!(fixed_mem.spill_pool_snapshot().unwrap().active_bytes, 0);
+        std::fs::remove_dir(&fixed_mem.spill_directory).unwrap();
+
+        // Elastic mode: a fresh writer whose first row misses the previous
+        // run's full 4,096-key shared dictionary must start its own dictionary
+        // rather than inheriting the previous run's keys.
+        let mut elastic_mem = test_memory("elastic-disjoint-dict");
+        elastic_mem.max_spill_bytes = NonZeroU64::new(exact_budget).unwrap();
+        let capacity = NonZeroU64::new(4 * 1024 * 1024).unwrap();
+        let pool = ElasticMemoryPool::new(capacity, NonZeroU64::MIN, NonZeroUsize::MIN).unwrap();
+        let policy = ElasticMemoryPolicy::new(NonZeroU64::MIN, NonZeroU64::MIN, capacity).unwrap();
+        let owner = pool.request(policy).unwrap().try_admit().unwrap().unwrap();
+        let task = owner
+            .bind_task_context(hawdb_core::RuntimeTaskContext::default())
+            .unwrap();
+        let ledger = QueryMemoryLedger::for_query(&elastic_mem, Some(&task)).unwrap();
+        let elastic = SpillBudgetTracker::with_ledger("ElasticJoin", &elastic_mem, &ledger);
+
+        let (e_build, mut e_build_writer) = elastic.create_run("build").unwrap();
+        for idx in 0..MAX_SPILL_KEY_DICT_ENTRIES {
+            let b = Binding::scalar(format!("k{idx}"), Value::Int(idx as i64));
+            e_build_writer.write(idx as u64, &b, &elastic).unwrap();
+        }
+        e_build_writer.finish().unwrap();
+
+        let (e_probe, mut e_probe_writer) = elastic.create_run("probe").unwrap();
+        for idx in 0..probe_rows {
+            e_probe_writer
+                .write(idx as u64, &probe_binding, &elastic)
+                .unwrap();
+        }
+        e_probe_writer.finish().unwrap();
+        assert_eq!(
+            e_probe.flushed_bytes(),
+            probe_record_bytes * probe_rows as u64
+        );
+        assert_eq!(
+            e_probe.memory.key_dict.get().unwrap().as_slice(),
+            &[probe_key]
+        );
+        let mut e_probe_reader = e_probe.reader().unwrap();
+        for idx in 0..probe_rows {
+            assert_eq!(
+                e_probe_reader.read(4096).unwrap(),
+                Some((idx as u64, probe_binding.clone()))
+            );
+        }
+        assert_eq!(e_probe_reader.read(4096).unwrap(), None);
+        drop((e_probe_reader, e_probe, e_build));
+        assert_eq!(ledger.snapshot().used_bytes, 0);
+        assert_eq!(elastic_mem.spill_pool_snapshot().unwrap().active_runs, 0);
+        assert_eq!(elastic_mem.spill_pool_snapshot().unwrap().active_bytes, 0);
+        std::fs::remove_dir(&elastic_mem.spill_directory).unwrap();
     }
 
     #[test]

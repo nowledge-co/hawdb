@@ -92,9 +92,13 @@ Replay: `cargo test --locked -p hawdb --lib elastic_query::observation::tests --
 - `cargo test --locked -p hawdb-executor --lib memory::progress -- --test-threads=1`
 - `cargo test --locked -p hawdb --test in_memory_portable experimental_elastic -- --test-threads=1`
 
-The pool tests cover credit growth, fair targets, confirmed reclaim, bounded FIFO
-requests, cancellation by dropping a request, retained owners, pressure pause,
-identity exhaustion, stale zero-byte handles, overflow and concurrent ownership.
+The pool tests cover credit growth, adaptive quantum-aligned geometric grant
+stepping (`adaptive_geometric_growth_reduces_grant_changes_and_stays_quantum_aligned`,
+verifying both power-of-two and non-power-of-two quanta plus immediate reversion
+to `1 * quantum` under pending waiters), fair targets, confirmed reclaim,
+bounded FIFO requests, cancellation by dropping a request, retained owners,
+pressure pause, identity exhaustion, stale zero-byte handles, overflow and
+concurrent ownership.
 Native synchronous wait tests cover cancellation, immediate timeout and wakeup
 after release. Tokio tests cover pending-future drop, cancellation both before
 and after queuing, immediate timeout and admission after capacity returns.
@@ -117,7 +121,9 @@ Small-state enumeration independently compares live leases with pool capacity.
 
 The existing executor unit lane owns `traversal::shortest_path_bfs`, including
 external visited/index and state-array tests. They cover exact membership across
-multiple merge levels, resident-tail mutation, immutable-index refusal, disk
+multiple merge levels, budget-scaled compact SoA resident buffers and tight-budget
+degradation (`budget_scaled_soa_buffer_reduces_flushes_and_degrades_under_tight_budget`),
+resident-tail mutation, immutable-index refusal, disk
 quota/cancellation cleanup, and ordered path equivalence with cycles and parallel
 relationships. A 1,024-wide fixture compares a 64 KiB external search against a
 larger fixed reference; the same fixed search refuses at 64 KiB. The native
@@ -153,10 +159,17 @@ compaction with only three descriptors, exact SKIP/LIMIT and full release.
 With nine descriptors and twelve tied runs, a single eight-way merge must
 leave the other four inputs untouched. Check cumulative runs, logical writes,
 all twelve ordinals and release of every reader and charge.
-The spill codec control copies an interned fixed-mode record to an elastic
-run, verifies exact re-encoding and cleanup, and checks the elastic writer's
-inline-key representation.
-Replay: `cargo test --locked -p hawdb-executor elastic_spill_remaps_interned_keys -- --test-threads=1`.
+The spill codec controls cover admitted and operator-shared elastic spill key
+dictionaries, graceful inline fallback under tight budgets, and run-local
+dictionaries for fixed runs and fresh incompatible elastic writers
+(`elastic_spill_admits_key_dictionary_and_falls_back_inline_under_tight_budget`,
+`fixed_and_elastic_disjoint_runs_keep_run_local_dictionaries_without_exceeding_exact_spill_budget`).
+Storage's cache control lane additionally covers the 64-entry stack-backed
+eviction retirement buffer and overflow admission
+(`inline_retirement_avoids_heap_allocation_for_small_caches_and_admits_overflow`).
+Replay: `cargo test --locked -p hawdb-executor elastic_spill_admits_key_dictionary -- --test-threads=1`.
+Replay: `cargo test --locked -p hawdb-executor fixed_and_elastic_disjoint_runs -- --test-threads=1`.
+Replay: `cargo test --locked -p hawdb-storage inline_retirement_avoids_heap_allocation -- --test-threads=1`.
 Replay: `cargo test --locked -p hawdb-executor blocking::sort -- --test-threads=1`.
 
 In-place permit growth preserves capacity and
