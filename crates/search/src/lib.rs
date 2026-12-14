@@ -12,6 +12,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+#![cfg_attr(not(test), warn(clippy::print_stdout, clippy::print_stderr))]
+
 mod projection_scan;
 pub use projection_scan::{SearchProjectionScanBudget, SearchProjectionScanReport};
 mod projection_id_page;
@@ -7825,10 +7827,9 @@ fn bm25_score(
         if document_frequency == 0 {
             continue;
         }
-        let idf = (1.0
-            + (corpus.document_count as f64 - document_frequency as f64 + 0.5)
-                / (document_frequency as f64 + 0.5))
-            .ln();
+        let idf = ((corpus.document_count as f64 - document_frequency as f64 + 0.5)
+            / (document_frequency as f64 + 0.5))
+            .ln_1p();
         let frequency = frequency as f64;
         let denominator =
             frequency + BM25_K1 * (1.0 - BM25_B + BM25_B * document_len / average_document_len);

@@ -12,6 +12,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+#![cfg_attr(not(test), warn(clippy::print_stdout, clippy::print_stderr))]
+
 use crc32c::crc32c_append;
 use sha2::{Digest, Sha256};
 use std::fmt::{self, Display, Formatter};

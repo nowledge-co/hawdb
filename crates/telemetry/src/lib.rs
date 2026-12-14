@@ -12,6 +12,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+#![cfg_attr(not(test), warn(clippy::print_stdout, clippy::print_stderr))]
+
 #[cfg(feature = "opentelemetry")]
 use hawdb_qos::RuntimeTelemetryEventKind;
 use hawdb_qos::{QosTelemetryEvent, QosTelemetrySink, RuntimeTelemetryEvent, RuntimeTelemetrySink};

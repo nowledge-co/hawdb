@@ -15,3 +15,6 @@ hawdb-qos = { path = "../qos", version = "0.50.0" }
 [features]
 default = []
 opentelemetry = ["dep:opentelemetry"]
+
+[lints]
+workspace = true

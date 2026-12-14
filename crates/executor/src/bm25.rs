@@ -35,8 +35,8 @@ pub const BM25_UPPER_BOUND_MARGIN: f64 = 1e-12;
 
 /// Lucene's non-negative IDF, `ln(1 + (N - n + 0.5) / (n + 0.5))`.
 pub fn idf(documents: u64, document_frequency: u64) -> f64 {
-    (1.0 + (documents as f64 - document_frequency as f64 + 0.5) / (document_frequency as f64 + 0.5))
-        .ln()
+    ((documents as f64 - document_frequency as f64 + 0.5) / (document_frequency as f64 + 0.5))
+        .ln_1p()
 }
 
 /// One term's contribution to a document's score.

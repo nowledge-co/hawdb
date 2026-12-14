@@ -17,6 +17,7 @@
 //! help the business pool.
 
 #![forbid(unsafe_code)]
+#![cfg_attr(not(test), warn(clippy::print_stdout, clippy::print_stderr))]
 
 use std::collections::{HashMap, VecDeque};
 use std::error::Error;

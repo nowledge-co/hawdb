@@ -29,3 +29,6 @@ harness = false
 [[bench]]
 name = "rabitq_simd_and_artifact_io"
 harness = false
+
+[lints]
+workspace = true

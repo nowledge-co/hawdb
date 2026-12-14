@@ -39,6 +39,8 @@
 //! for [issue #228](https://github.com/nowledge-co/hawdb/issues/228).
 //! This is not approval to wire them into production or auto-apply advice.
 
+#![cfg_attr(not(test), warn(clippy::print_stdout, clippy::print_stderr))]
+
 mod advisor;
 mod artifact;
 mod build;

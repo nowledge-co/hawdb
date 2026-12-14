@@ -13,3 +13,6 @@ homepage.workspace = true
 [[bench]]
 name = "frontend"
 harness = false
+
+[lints]
+workspace = true

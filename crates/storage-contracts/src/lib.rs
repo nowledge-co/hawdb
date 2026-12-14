@@ -22,6 +22,8 @@
 //! relational, scan, mutation, predicate, read-admission, and immutable-object
 //! value types without pulling in the embedded filesystem storage engine.
 
+#![cfg_attr(not(test), warn(clippy::print_stdout, clippy::print_stderr))]
+
 pub mod adjacency;
 pub mod mutation;
 pub mod object;

@@ -368,7 +368,7 @@ fn rejects_table_entries_with_no_published_block() {
         records(&[(0, b"a")]),
         config(4),
     );
-    let entries = CheckpointBlockEntries::from_entries(plan.entries().cloned().collect()).unwrap();
+    let entries = CheckpointBlockEntries::from_entries(plan.entries().copied().collect()).unwrap();
 
     let error = publish_checkpoint_block_table(&mut store, entries).unwrap_err();
     assert!(matches!(error, CheckpointBlockPublicationError::Object(_)));

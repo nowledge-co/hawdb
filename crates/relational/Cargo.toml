@@ -31,3 +31,6 @@ harness = false
 [[bench]]
 name = "relational_bound_fast_paths"
 harness = false
+
+[lints]
+workspace = true

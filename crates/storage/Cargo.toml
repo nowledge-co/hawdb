@@ -78,3 +78,6 @@ harness = false
 [[bench]]
 name = "relational_index_shadow_read"
 harness = false
+
+[lints]
+workspace = true

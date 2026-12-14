@@ -12,6 +12,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+#![cfg_attr(not(test), warn(clippy::print_stdout, clippy::print_stderr))]
+
 use hawdb_core::ids::{NodeId, NodeRecord, RelRecord};
 use hawdb_core::{HawDBError, LabelId, RelTypeId, Result, RuntimeTaskContext};
 use std::collections::{BTreeMap, BTreeSet};

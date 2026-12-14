@@ -18,6 +18,8 @@
 //! Core catalog types remain behind the explicit conversions in [`convert`];
 //! this crate does not own catalog execution or persistent encoding.
 
+#![cfg_attr(not(test), warn(clippy::print_stdout, clippy::print_stderr))]
+
 pub mod convert;
 pub mod types;
 

@@ -14,6 +14,8 @@
 
 //! Shared vector plan IR and bounded vector planning.
 
+#![cfg_attr(not(test), warn(clippy::print_stdout, clippy::print_stderr))]
+
 pub mod optimizer;
 pub mod vector;
 pub use hawdb_cascades::{OptimizerContext, QueryFamily, ResourceHints, VectorPrecision};

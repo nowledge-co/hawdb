@@ -17,6 +17,8 @@
 //! Hosts continue to use the embedded `hawdb` facade. Database execution is
 //! supplied by the facade; this crate cannot open or activate a database.
 
+#![cfg_attr(not(test), warn(clippy::print_stdout, clippy::print_stderr))]
+
 use hawdb_analytics::ProjectedGraph;
 use hawdb_core::{HawDBError, RelationalErrorSurface, Result, Value};
 use hawdb_executor::{QueryOutput, Row};

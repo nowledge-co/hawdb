@@ -532,7 +532,7 @@ fn block_max_wand_visits_a_small_fraction_for_one_row_on_a_large_corpus() {
 #[test]
 fn shared_scorer_matches_the_reference_formula() {
     let idf = idf(10, 3);
-    assert_eq!(idf.to_bits(), (1.0f64 + 7.5 / 3.5).ln().to_bits());
+    assert_eq!(idf.to_bits(), (7.5f64 / 3.5).ln_1p().to_bits());
     let score = term_score(idf, 2.0, 7.0, 5.0);
     let reference =
         idf * (2.0 * (BM25_K1 + 1.0)) / (2.0 + BM25_K1 * (1.0 - BM25_B + BM25_B * 7.0 / 5.0));

@@ -175,7 +175,6 @@ trait SegmentReader: Sync {
     /// in-memory) that do not materialize a transient per-read buffer.
     fn max_segment_payload_bytes(&self) -> usize;
 
-    #[allow(clippy::too_many_arguments)]
     fn scan_segment(
         &self,
         segment_index: usize,

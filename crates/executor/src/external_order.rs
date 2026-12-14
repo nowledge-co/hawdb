@@ -134,7 +134,6 @@ pub struct ExternalTopN<'runtime, R: ExternalOrderRecord> {
 }
 
 impl<'runtime, R: ExternalOrderRecord> ExternalTopN<'runtime, R> {
-    #[allow(clippy::too_many_arguments)]
     pub fn new(
         operator: &'static str,
         file_operator: &'static str,

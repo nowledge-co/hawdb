@@ -1,6 +1,8 @@
 // Copyright 2026 Nowledge
 // SPDX-License-Identifier: Apache-2.0
 
+#![cfg_attr(not(test), warn(clippy::print_stdout, clippy::print_stderr))]
+
 mod graph_match;
 mod predicate_variables;
 pub mod sql;

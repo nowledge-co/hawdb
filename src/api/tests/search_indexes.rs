@@ -94,7 +94,7 @@ fn ranked_oracle(db: &mut Database, query: &str, stream: Option<&str>) -> Vec<(i
         if containing == 0.0 {
             continue;
         }
-        let idf = (1.0 + (n - containing + 0.5) / (containing + 0.5)).ln();
+        let idf = ((n - containing + 0.5) / (containing + 0.5)).ln_1p();
         for (id, tokens) in &documents {
             let tf = tokens.iter().filter(|token| *token == term).count() as f64;
             if tf > 0.0 {

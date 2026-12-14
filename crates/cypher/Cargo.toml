@@ -22,3 +22,6 @@ serde_json = "1"
 [[bench]]
 name = "cypher_parser"
 harness = false
+
+[lints]
+workspace = true

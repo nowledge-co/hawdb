@@ -859,7 +859,6 @@ impl GraphStore {
     /// automatic checkpoint suspension: both admissions may wait under
     /// `task`'s policy.
     #[doc(hidden)]
-    #[allow(clippy::too_many_arguments)]
     pub fn admit_explicit_checkpoint(
         &self,
         governor: &hawdb_qos::RuntimeGovernor,

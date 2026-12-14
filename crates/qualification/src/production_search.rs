@@ -735,7 +735,6 @@ fn coverage_from_evidence(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 fn qualification_metrics(
     config: &ProductionSearchOutOfCoreQualificationConfig,
     projection_payload_bytes: u64,

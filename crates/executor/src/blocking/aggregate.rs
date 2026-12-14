@@ -1494,7 +1494,6 @@ fn compact_group_runs(
     )
 }
 
-#[allow(clippy::too_many_arguments)]
 fn merge_group_run_pair(
     left: &spill::SpillRun,
     right: &spill::SpillRun,
@@ -1772,7 +1771,6 @@ fn merge_group_runs(
     Ok(BatchControl::Continue)
 }
 
-#[allow(clippy::too_many_arguments)]
 fn read_group_merge_entry(
     reader: &mut spill::SpillReader,
     run_index: usize,

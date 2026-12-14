@@ -14,6 +14,8 @@
 
 //! Compatibility facade over the framework and domain-owned optimizer families.
 
+#![cfg_attr(not(test), warn(clippy::print_stdout, clippy::print_stderr))]
+
 pub use hawdb_cascades::{context, cost, memo, properties, rule, stage};
 pub use hawdb_optimizer_graph::{graph, logical, operator, search, trace};
 pub use hawdb_optimizer_predicate::predicate;

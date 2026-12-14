@@ -33,3 +33,6 @@ loom-tests = []
 [[bench]]
 name = "governor_hotpath"
 harness = false
+
+[lints]
+workspace = true

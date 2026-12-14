@@ -14,6 +14,8 @@
 
 //! Portable contracts for deterministic Nowledge query fuzz harnesses.
 
+#![cfg_attr(not(test), warn(clippy::print_stdout, clippy::print_stderr))]
+
 use hawdb_core::{HawDBError, RelationalErrorSurface, Value};
 use std::collections::BTreeMap;
 

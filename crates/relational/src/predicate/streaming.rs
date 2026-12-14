@@ -100,17 +100,12 @@ impl BoundStreamingPredicate {
         memory_account: Option<&QueryMemoryAccount>,
     ) -> Result<Self> {
         let mut slots = Vec::<(usize, usize)>::new();
-        let mut slot_meta = Vec::<(&str, RelationalScalarType)>::new();
         let root = {
             let mut resolve_column = |column: &SqlColumnRef| {
                 let (binding_idx, ordinal, scalar_type) =
                     bind_multi_streaming_column(column, relations)?;
                 let slot = slots.len();
                 slots.push((binding_idx, ordinal));
-                slot_meta.push((
-                    relations[binding_idx].0.columns[ordinal].name.as_str(),
-                    scalar_type,
-                ));
                 Ok((slot, scalar_type))
             };
             let mut root_res = StreamingPredicate::bind_with(
@@ -123,7 +118,6 @@ impl BoundStreamingPredicate {
             // Re-validate comparison/like messages using actual multi-relation metadata if needed.
             if root_res.is_err() {
                 slots.clear();
-                slot_meta.clear();
                 root_res = StreamingPredicate::bind_multi_exact(
                     predicate,
                     parameters,

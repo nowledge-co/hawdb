@@ -22,3 +22,6 @@ web-time = "1.1"
 
 [target.'cfg(all(target_arch = "wasm32", target_os = "unknown"))'.dev-dependencies]
 wasm-bindgen-test = "0.3"
+
+[lints]
+workspace = true

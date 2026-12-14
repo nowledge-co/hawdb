@@ -19,3 +19,6 @@ hawdb-plan-cypher = { path = "../plan-cypher", version = "0.50.0" }
 [dev-dependencies]
 # The unchanged cardinality campaign also checks relational fallback costing.
 hawdb-optimizer-relational = { path = "../optimizer-relational", version = "0.50.0" }
+
+[lints]
+workspace = true

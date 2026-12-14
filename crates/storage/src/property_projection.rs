@@ -1412,7 +1412,6 @@ impl PersistentPropertyProjectionWriter {
         })
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn emit(
         &self,
         entry: EntryKey,
