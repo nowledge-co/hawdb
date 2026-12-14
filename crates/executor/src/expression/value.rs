@@ -20,6 +20,7 @@ mod borrowed;
 pub(crate) use borrowed::{
     evaluate_projection_borrowed, evaluate_projection_in_graph, ExpressionGraph, ProjectedValue,
 };
+pub(super) use borrowed::{evaluate_projection_in_graph_with_work, ListWork};
 
 pub fn insert_projected_value<V>(values: &mut BTreeMap<String, V>, name: &str, value: V) {
     let mut candidate = name.to_string();

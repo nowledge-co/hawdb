@@ -8,6 +8,7 @@
 #[cfg(test)]
 use super::evaluate_projection_borrowed;
 use super::list_lookup::{build_list_lookups, ListLookupCandidate, ListLookupDispatch};
+use super::value::{evaluate_projection_in_graph_with_work, ListWork};
 use super::{
     evaluate_projection_in_graph, Binding, Catalog, ExpressionGraph, ProjectedValue, Projection,
     ProjectionExpression,
@@ -273,11 +274,38 @@ impl<'plan> PreparedProjectionExpressions<'plan> {
         observer: &dyn ExecutionObserver,
         graph: Option<&ExpressionGraph<'_>>,
     ) -> Result<ProjectedValue<'a>> {
-        let evaluate =
-            |expression| evaluate_projection_in_graph(expression, catalog, binding, account, graph);
         if self.cases.is_empty() && self.list_lookups.is_empty() {
-            return evaluate(expression);
+            return evaluate_projection_in_graph(expression, catalog, binding, account, graph);
         }
+        let work = ListWork::default();
+        self.evaluate_with_context(
+            expression,
+            PreparedEvalContext {
+                catalog,
+                binding,
+                account,
+                observer,
+                work: &work,
+                graph,
+            },
+        )
+    }
+
+    fn evaluate_with_context<'a>(
+        &'a self,
+        expression: &'a ProjectionExpression,
+        ctx: PreparedEvalContext<'a, '_>,
+    ) -> Result<ProjectedValue<'a>> {
+        let evaluate = |expression| {
+            evaluate_projection_in_graph_with_work(
+                expression,
+                ctx.catalog,
+                ctx.binding,
+                ctx.account,
+                ctx.work,
+                ctx.graph,
+            )
+        };
         if let Some(dispatch) = self
             .cases
             .iter()
@@ -294,7 +322,7 @@ impl<'plan> PreparedProjectionExpressions<'plan> {
                 (_, Value::Null) => dispatch.otherwise,
                 _ => return evaluate(expression),
             };
-            observer.record_simple_case_dispatch(0, 1);
+            ctx.observer.record_simple_case_dispatch(0, 1);
             return match result {
                 Some(result) => evaluate(result),
                 None => Ok(ProjectedValue::scalar(Value::Null)),
@@ -305,12 +333,11 @@ impl<'plan> PreparedProjectionExpressions<'plan> {
             .iter()
             .find(|lookup| std::ptr::eq(lookup.expression, expression))
         {
-            return dispatch.evaluate(catalog, binding, account, graph);
+            return dispatch.evaluate(ctx.catalog, ctx.binding, ctx.account, ctx.work, ctx.graph);
         }
         if let ProjectionExpression::Coalesce(children) = expression {
             for child in children {
-                let value =
-                    self.evaluate_in_graph(child, catalog, binding, account, observer, graph)?;
+                let value = self.evaluate_with_context(child, ctx)?;
                 if value.as_ref() != &Value::Null {
                     return Ok(value);
                 }
@@ -319,6 +346,16 @@ impl<'plan> PreparedProjectionExpressions<'plan> {
         }
         evaluate(expression)
     }
+}
+
+#[derive(Clone, Copy)]
+struct PreparedEvalContext<'a, 'b> {
+    catalog: &'a Catalog,
+    binding: &'a Binding,
+    account: Option<&'b QueryMemoryAccount>,
+    observer: &'b dyn ExecutionObserver,
+    work: &'b ListWork,
+    graph: Option<&'b ExpressionGraph<'b>>,
 }
 
 fn build_simple_cases<'plan>(
@@ -638,6 +675,116 @@ mod tests {
         assert_eq!(report.simple_case_dispatch_lookups, 5);
         drop(prepared);
         assert_eq!(ledger.snapshot().used_bytes, 0);
+    }
+
+    #[test]
+    fn prepared_coalesce_shares_list_work_and_stays_lazy_with_or_without_dispatch() {
+        use hawdb_core::ListFunction;
+        use hawdb_plan_cypher::ScalarBinaryOp;
+
+        let size_s = || ProjectionExpression::ListFunction {
+            function: ListFunction::Size,
+            arguments: vec![ProjectionExpression::Column("s".into())],
+        };
+        // coalesce(CASE WHEN size(s) > 0 THEN null ELSE 0 END, size(s))
+        // Each size(s) charges 5,000,001 units -> 10,000,002 > MAX_LIST_EXPRESSION_WORK.
+        let work_limit_coalesce = ProjectionExpression::Coalesce(vec![
+            ProjectionExpression::Case {
+                operand: None,
+                branches: vec![(
+                    ProjectionExpression::Binary {
+                        left: Box::new(size_s()),
+                        op: ScalarBinaryOp::Gt,
+                        right: Box::new(ProjectionExpression::Literal(Value::Int(0))),
+                    },
+                    ProjectionExpression::Literal(Value::Null),
+                )],
+                otherwise: Some(Box::new(ProjectionExpression::Literal(Value::Int(0)))),
+            },
+            size_s(),
+        ]);
+        // Lazy COALESCE stops after the first non-null dispatched child.
+        let lazy_coalesce = ProjectionExpression::Coalesce(vec![
+            projection(8).expression,
+            ProjectionExpression::Lower(Box::new(ProjectionExpression::Literal(Value::Int(1)))),
+        ]);
+        let items = [
+            projection(8),
+            Projection {
+                name: "work_limit".into(),
+                expression: work_limit_coalesce,
+            },
+            Projection {
+                name: "lazy".into(),
+                expression: lazy_coalesce,
+            },
+        ];
+
+        let catalog = Catalog::default();
+        let binding = Binding::values(std::collections::BTreeMap::from([
+            ("key".into(), Value::String("key-0".into())),
+            ("s".into(), Value::String("a".repeat(5_000_001))),
+        ]));
+
+        let generic_budget = NonZeroUsize::new(1024 * 1024).unwrap();
+        let generic_ledger = QueryMemoryLedger::new(generic_budget);
+        let generic_account = generic_ledger.account(
+            QueryMemoryClass::PipelineBatch,
+            "generic coalesce",
+            generic_budget,
+        );
+        let expected_err = evaluate_projection_borrowed(
+            &items[1].expression,
+            &catalog,
+            &binding,
+            Some(&generic_account),
+        )
+        .err()
+        .expect("generic COALESCE must exceed MAX_LIST_EXPRESSION_WORK")
+        .to_string();
+        assert!(
+            expected_err.contains("exceed the work limit"),
+            "{expected_err}"
+        );
+
+        for (budget_bytes, expect_tables) in [(1024 * 1024, 2usize), (128, 0usize)] {
+            let budget = NonZeroUsize::new(budget_bytes).unwrap();
+            let ledger = QueryMemoryLedger::new(budget);
+            let account = ledger.account(QueryMemoryClass::PipelineBatch, "coalesce test", budget);
+            let observer = QueryExecutionObserver::default();
+            let prepared =
+                PreparedProjectionExpressions::new(&items, &account, None, &observer).unwrap();
+
+            let actual_err = prepared
+                .evaluate(
+                    &items[1].expression,
+                    &catalog,
+                    &binding,
+                    Some(&account),
+                    &observer,
+                )
+                .err()
+                .expect("dispatched COALESCE must enforce the same work limit")
+                .to_string();
+            assert_eq!(actual_err, expected_err);
+
+            // Non-null first child must not evaluate the failing second child.
+            let lazy_value = prepared
+                .evaluate(
+                    &items[2].expression,
+                    &catalog,
+                    &binding,
+                    Some(&account),
+                    &observer,
+                )
+                .unwrap();
+            assert_eq!(lazy_value.as_ref(), &Value::Int(0));
+
+            let report = observer.into_reports().pipeline_memory;
+            assert_eq!(report.simple_case_dispatch_tables, expect_tables);
+            drop(prepared);
+            assert_eq!(ledger.snapshot().used_bytes, 0);
+        }
     }
 
     #[test]

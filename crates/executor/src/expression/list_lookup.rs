@@ -12,10 +12,8 @@
 //! visible via fallback to eager comprehension evaluation.
 
 use super::simple_case::{hash_map_table_bytes, SeededFxBuildHasher, MIN_DISPATCH_BRANCHES};
-use super::{
-    evaluate_projection_in_graph, Binding, Catalog, ExpressionGraph, ProjectedValue,
-    ProjectionExpression,
-};
+use super::value::{evaluate_projection_in_graph_with_work, ListWork};
+use super::{Binding, Catalog, ExpressionGraph, ProjectedValue, ProjectionExpression};
 use crate::pipeline::runtime_checkpoint;
 use crate::{QueryMemoryAccount, QueryMemoryLease};
 use hawdb_core::{ListFunction, Result, RuntimeTaskContext, Value, MAX_LIST_EXPRESSION_WORK};
@@ -48,6 +46,7 @@ pub(super) struct ListLookupDispatch<'plan> {
     operand: &'plan ProjectionExpression,
     table: ListLookupTable<'plan>,
     result: ListLookupResult<'plan>,
+    source_len: usize,
 }
 
 pub(super) struct ListLookupCandidate<'plan> {
@@ -268,19 +267,33 @@ impl<'plan> ListLookupCandidate<'plan> {
             operand: self.operand,
             table,
             result: self.result,
+            source_len: self.values.len(),
         })
     }
 }
 
-impl<'plan> ListLookupDispatch<'plan> {
+impl ListLookupDispatch<'_> {
     pub(super) fn evaluate<'a>(
         &'a self,
         catalog: &'a Catalog,
         binding: &'a Binding,
         account: Option<&QueryMemoryAccount>,
+        work: &ListWork,
         graph: Option<&ExpressionGraph<'_>>,
     ) -> Result<ProjectedValue<'a>> {
-        let operand = evaluate_projection_in_graph(self.operand, catalog, binding, account, graph)?;
+        // Mirror eager comprehension work accounting: element 0 charges 1 unit
+        // before evaluating the predicate operand, and the remaining elements
+        // charge the rest of the source list.
+        work.charge(1)?;
+        let operand = evaluate_projection_in_graph_with_work(
+            self.operand,
+            catalog,
+            binding,
+            account,
+            work,
+            graph,
+        )?;
+        work.charge(self.source_len.saturating_sub(1))?;
         let matched = match (&self.table, operand.as_ref()) {
             (ListLookupTable::String(map), Value::String(key)) => map.get(key.as_str()).copied(),
             (ListLookupTable::Int(map), Value::Int(key)) => map.get(key).copied(),
@@ -735,6 +748,126 @@ mod tests {
         assert!(
             evaluate_projection_borrowed(&failing_proj, &catalog, &empty, Some(&account)).is_err()
         );
+    }
+
+    #[test]
+    fn list_lookup_coalesce_shares_list_work_and_stays_lazy_with_or_without_table() {
+        let catalog = Catalog::default();
+        // 16 candidates + 4 extras = 20 work units. Pair with a string whose
+        // size() uses MAX_LIST_EXPRESSION_WORK - 10 so combined work exceeds
+        // MAX_LIST_EXPRESSION_WORK only when ListWork is shared across COALESCE.
+        let candidates = string_candidates(16);
+        let size_s = ProjectionExpression::ListFunction {
+            function: ListFunction::Size,
+            arguments: vec![ProjectionExpression::Column("s".into())],
+        };
+        let work_limit_expr = ProjectionExpression::Coalesce(vec![
+            list_index_zero(comprehension(
+                candidates.clone(),
+                false,
+                Some(ProjectionExpression::LocalVariable {
+                    name: "c".into(),
+                    property: Some("score".into()),
+                }),
+            )),
+            size_s,
+        ]);
+        let lazy_expr = ProjectionExpression::Coalesce(vec![
+            list_index_zero(comprehension(
+                candidates,
+                false,
+                Some(ProjectionExpression::LocalVariable {
+                    name: "c".into(),
+                    property: Some("ordinal".into()),
+                }),
+            )),
+            ProjectionExpression::Lower(Box::new(ProjectionExpression::Literal(Value::Int(1)))),
+        ]);
+        let items = [
+            Projection {
+                name: "work_limit".into(),
+                expression: work_limit_expr,
+            },
+            Projection {
+                name: "lazy".into(),
+                expression: lazy_expr,
+            },
+        ];
+
+        let miss_binding = Binding::values(BTreeMap::from([
+            ("key".into(), Value::String("absent".into())),
+            (
+                "s".into(),
+                Value::String("a".repeat(MAX_LIST_EXPRESSION_WORK - 10)),
+            ),
+        ]));
+        let hit_binding = Binding::values(BTreeMap::from([
+            ("key".into(), Value::String("memory-00000000".into())),
+            ("s".into(), Value::String("ok".into())),
+        ]));
+
+        let generic_budget = NonZeroUsize::new(1024 * 1024).unwrap();
+        let generic_ledger = QueryMemoryLedger::new(generic_budget);
+        let generic_account = generic_ledger.account(
+            QueryMemoryClass::PipelineBatch,
+            "generic list coalesce",
+            generic_budget,
+        );
+        let expected_err = evaluate_projection_borrowed(
+            &items[0].expression,
+            &catalog,
+            &miss_binding,
+            Some(&generic_account),
+        )
+        .err()
+        .expect("generic list lookup COALESCE must exceed MAX_LIST_EXPRESSION_WORK")
+        .to_string();
+        assert!(
+            expected_err.contains("exceed the work limit"),
+            "{expected_err}"
+        );
+
+        for (budget_bytes, expect_tables) in [(1024 * 1024, 2usize), (128, 0usize)] {
+            let budget = NonZeroUsize::new(budget_bytes).unwrap();
+            let ledger = QueryMemoryLedger::new(budget);
+            let account = ledger.account(
+                QueryMemoryClass::PipelineBatch,
+                "list coalesce test",
+                budget,
+            );
+            let observer = QueryExecutionObserver::default();
+            let prepared =
+                PreparedProjectionExpressions::new(&items, &account, None, &observer).unwrap();
+            assert_eq!(prepared.list_lookup_table_count(), expect_tables);
+
+            let actual_err = prepared
+                .evaluate(
+                    &items[0].expression,
+                    &catalog,
+                    &miss_binding,
+                    Some(&account),
+                    &observer,
+                )
+                .err()
+                .expect("dispatched list lookup COALESCE must enforce the same work limit")
+                .to_string();
+            assert_eq!(actual_err, expected_err);
+
+            // First matching child returns non-null and skips failing fallback.
+            let hit = prepared
+                .evaluate(
+                    &items[1].expression,
+                    &catalog,
+                    &hit_binding,
+                    Some(&account),
+                    &observer,
+                )
+                .unwrap();
+            assert_eq!(hit.as_ref(), &Value::Int(0));
+
+            drop(prepared);
+            assert_eq!(ledger.snapshot().used_bytes, 0);
+        }
     }
 
     #[test]

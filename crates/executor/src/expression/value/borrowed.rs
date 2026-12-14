@@ -200,21 +200,33 @@ pub(crate) fn evaluate_projection_in_graph<'a>(
     account: Option<&QueryMemoryAccount>,
     graph: Option<&ExpressionGraph<'_>>,
 ) -> Result<ProjectedValue<'a>> {
-    evaluate_scoped(
+    evaluate_projection_in_graph_with_work(
         expression,
         catalog,
         binding,
-        None,
         account,
         &ListWork::default(),
         graph,
     )
 }
 
+/// Evaluates `expression` sharing a caller-owned [`ListWork`] counter across
+/// nested dispatched and generic subexpressions (such as `COALESCE` children).
+pub(in crate::expression) fn evaluate_projection_in_graph_with_work<'a>(
+    expression: &'a ProjectionExpression,
+    catalog: &'a Catalog,
+    binding: &'a Binding,
+    account: Option<&QueryMemoryAccount>,
+    work: &ListWork,
+    graph: Option<&ExpressionGraph<'_>>,
+) -> Result<ProjectedValue<'a>> {
+    evaluate_scoped(expression, catalog, binding, None, account, work, graph)
+}
+
 /// Work and unaccounted memory spent by list expressions in one evaluation,
 /// bounded by [`MAX_LIST_EXPRESSION_WORK`] and [`MAX_UNACCOUNTED_LIST_BYTES`].
 #[derive(Default)]
-pub(super) struct ListWork {
+pub(in crate::expression) struct ListWork {
     units: std::cell::Cell<usize>,
     unaccounted_bytes: std::cell::Cell<usize>,
 }
@@ -224,7 +236,7 @@ impl ListWork {
         MAX_LIST_EXPRESSION_WORK.saturating_sub(self.units.get())
     }
 
-    pub(super) fn charge(&self, units: usize) -> Result<()> {
+    pub(in crate::expression) fn charge(&self, units: usize) -> Result<()> {
         let total = self
             .units
             .get()
@@ -1039,7 +1051,7 @@ fn evaluate_list_comprehension_first<'a>(
     match list_value {
         Cow::Borrowed(Value::List(values)) => {
             let mut first: Option<ProjectedValue<'a>> = None;
-            for value in values {
+            for (index, value) in values.iter().enumerate() {
                 work.charge(1)?;
                 let frame = ListLocals {
                     name: &comprehension.variable,
@@ -1088,6 +1100,7 @@ fn evaluate_list_comprehension_first<'a>(
                     };
                     first = Some(matched);
                     if can_short_circuit {
+                        work.charge(list_len.saturating_sub(index + 1))?;
                         break;
                     }
                 } else if let Some(projection) = &comprehension.projection
@@ -1157,6 +1170,7 @@ fn evaluate_list_comprehension_first<'a>(
                         }
                     }
                     if can_short_circuit {
+                        work.charge(list_len.saturating_sub(index + 1))?;
                         break;
                     }
                 } else if let Some(projection) = &comprehension.projection
