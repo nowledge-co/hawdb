@@ -45,6 +45,7 @@ fn account(bytes: usize) {
 // Counters neither allocate nor alter allocation ownership or alignment.
 unsafe impl GlobalAlloc for CountingAllocator {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        // SAFETY: forwards caller's validated `GlobalAlloc::alloc` contract unchanged to `System`.
         let pointer = unsafe { System.alloc(layout) };
         if !pointer.is_null() {
             account(layout.size());
@@ -52,6 +53,7 @@ unsafe impl GlobalAlloc for CountingAllocator {
         pointer
     }
     unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
+        // SAFETY: forwards caller's validated `GlobalAlloc::alloc_zeroed` contract unchanged to `System`.
         let pointer = unsafe { System.alloc_zeroed(layout) };
         if !pointer.is_null() {
             account(layout.size());
@@ -60,9 +62,11 @@ unsafe impl GlobalAlloc for CountingAllocator {
     }
     unsafe fn dealloc(&self, pointer: *mut u8, layout: Layout) {
         LIVE.fetch_sub(layout.size(), Ordering::Relaxed);
+        // SAFETY: forwards caller's validated `GlobalAlloc::dealloc` contract unchanged to `System`.
         unsafe { System.dealloc(pointer, layout) };
     }
     unsafe fn realloc(&self, pointer: *mut u8, layout: Layout, bytes: usize) -> *mut u8 {
+        // SAFETY: forwards caller's validated `GlobalAlloc::realloc` contract unchanged to `System`.
         let next = unsafe { System.realloc(pointer, layout, bytes) };
         if !next.is_null() {
             LIVE.fetch_sub(layout.size(), Ordering::Relaxed);

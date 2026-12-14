@@ -36,6 +36,7 @@ struct CountingAllocator;
 // allocations on the test's thread are counted, excluding harness activity.
 unsafe impl GlobalAlloc for CountingAllocator {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        // SAFETY: forwards caller's validated `GlobalAlloc::alloc` contract unchanged to `System`.
         let pointer = unsafe { System.alloc(layout) };
         if !pointer.is_null() {
             allocated(layout.size());
@@ -44,6 +45,7 @@ unsafe impl GlobalAlloc for CountingAllocator {
     }
 
     unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
+        // SAFETY: forwards caller's validated `GlobalAlloc::alloc_zeroed` contract unchanged to `System`.
         let pointer = unsafe { System.alloc_zeroed(layout) };
         if !pointer.is_null() {
             allocated(layout.size());
@@ -52,11 +54,13 @@ unsafe impl GlobalAlloc for CountingAllocator {
     }
 
     unsafe fn dealloc(&self, pointer: *mut u8, layout: Layout) {
+        // SAFETY: forwards caller's validated `GlobalAlloc::dealloc` contract unchanged to `System`.
         unsafe { System.dealloc(pointer, layout) };
         deallocated(layout.size());
     }
 
     unsafe fn realloc(&self, pointer: *mut u8, layout: Layout, size: usize) -> *mut u8 {
+        // SAFETY: forwards caller's validated `GlobalAlloc::realloc` contract unchanged to `System`.
         let result = unsafe { System.realloc(pointer, layout, size) };
         if !result.is_null() {
             deallocated(layout.size());

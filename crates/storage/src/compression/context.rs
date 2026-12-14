@@ -151,10 +151,12 @@ unsafe fn free_inner(address: *mut c_void) {
     }
     // SAFETY: Zstd returns only live pointers from allocate, once each.
     let header = unsafe { address.cast::<AllocationHeader>().sub(1) };
+    // SAFETY: `allocate_inner` initialized the aligned `AllocationHeader` prefix and frees each once.
     let ownership = unsafe { header.read() };
     let size = ownership.size;
     // SAFETY: allocate validated this exact size and alignment before storing it.
     let layout = unsafe { Layout::from_size_align_unchecked(size, align_of::<AllocationHeader>()) };
+    // SAFETY: `header` was allocated with `alloc(layout)` in `allocate_inner` and has not been freed.
     unsafe { dealloc(header.cast(), layout) };
     #[cfg(test)]
     super::tests::record_allocation(size, false);
@@ -449,8 +451,11 @@ impl Drop for DecompressionContext {
 // access only reads context size. The optional owned memory controller/permits
 // are Send + Sync. Neither context borrows a dictionary or host owner.
 unsafe impl Send for CompressionContext {}
+// SAFETY: shared references only read immutable context size; mutable operations require `&mut self`.
 unsafe impl Sync for CompressionContext {}
+// SAFETY: callbacks use the thread-safe host global allocator and owned permits are `Send + Sync`.
 unsafe impl Send for DecompressionContext {}
+// SAFETY: shared references only read immutable context size; mutable operations require `&mut self`.
 unsafe impl Sync for DecompressionContext {}
 
 #[cfg(test)]

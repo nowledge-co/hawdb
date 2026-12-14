@@ -116,13 +116,13 @@ impl RowPageReaderCache {
         physical_generation: u64,
         path: &Path,
     ) -> Result<Arc<File>, RelationalRowPagePublicationError> {
-        if let Some(file) = self
+        let cached = self
             .immutable_pages
             .lock()
             .unwrap_or_else(|error| error.into_inner())
             .get(&physical_generation)
-            .cloned()
-        {
+            .cloned();
+        if let Some(file) = cached {
             return Ok(file);
         }
         let opened = File::open(path).map_err(durability("open row-page generation artifact"))?;
@@ -442,13 +442,13 @@ impl RelationalRowPageRootReader {
                     "row-page descriptor ordinal overflow".to_string(),
                 )
             })?;
-        if let Some(cached) = self
+        let cached = self
             .cache
             .descriptors
             .read()
             .unwrap_or_else(|error| error.into_inner())
-            .get(descriptor_ordinal)
-        {
+            .get(descriptor_ordinal);
+        if let Some(cached) = cached {
             if cached.logical_page_id.get() >= table_root.next_page_id.get() {
                 return Err(RelationalRowPagePublicationError::Corrupt(format!(
                     "table {table} descriptor page id {} is not below next page id {}",

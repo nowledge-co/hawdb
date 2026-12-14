@@ -973,83 +973,81 @@ impl HawDBTokioEmbedded {
                     )
             };
         if request.kind == RuntimeWorkKind::Mutation {
-            self.runtime
-                .execute_scheduled_with_reusable_state(
-                    prepared,
-                    request_for_snapshot,
-                    task_context,
-                    (key, priority),
-                    HawDBError::Execution,
-                    move |prepared, task_context| {
-                        execute_live_query(
-                            &embedded,
-                            &concurrent,
-                            &input,
-                            prepared,
-                            &admission,
-                            Some(prepared_fast),
-                            task_context,
-                        )
-                    },
-                )
-                .await
-                .map_err(HawDBTokioEmbeddedError::Task)
+            Box::pin(self.runtime.execute_scheduled_with_reusable_state(
+                prepared,
+                request_for_snapshot,
+                task_context,
+                (key, priority),
+                HawDBError::Execution,
+                move |prepared, task_context| {
+                    execute_live_query(
+                        &embedded,
+                        &concurrent,
+                        &input,
+                        prepared,
+                        &admission,
+                        Some(prepared_fast),
+                        task_context,
+                    )
+                },
+            ))
+            .await
+            .map_err(HawDBTokioEmbeddedError::Task)
         } else {
             let max_rows = self.embedded.sql_planning()?.config.read_result_row_limit();
             let max_payload_bytes = usize::try_from(request.result_bytes).unwrap_or(usize::MAX);
-            self.runtime
-                .execute_scheduled_with_reusable_state(
-                    prepared,
-                    request_for_snapshot,
-                    task_context,
-                    (key, priority),
-                    HawDBError::Execution,
-                    move |prepared, task_context| {
-                        let planning = embedded.view()?;
-                        input.validate_source(&planning.sql_planning.identity)?;
-                        let mut read_transaction =
-                            planning.begin_read_transaction_with_context(task_context)?;
-                        let prepared = input.prepare_for_execution(
-                            &planning,
-                            prepared,
+            Box::pin(self.runtime.execute_scheduled_with_reusable_state(
+                prepared,
+                request_for_snapshot,
+                task_context,
+                (key, priority),
+                HawDBError::Execution,
+                move |prepared, task_context| {
+                    let planning = embedded.view()?;
+                    input.validate_source(&planning.sql_planning.identity)?;
+                    let mut read_transaction =
+                        planning.begin_read_transaction_with_context(task_context)?;
+                    let prepared = input.prepare_for_execution(
+                        &planning,
+                        prepared,
+                        &admission,
+                        Some(prepared_fast),
+                        task_context,
+                    )?;
+                    drop(planning);
+                    if !prepared.uses_read_snapshot() {
+                        // Procedures such as project_graph return rows but
+                        // append WAL. Use the guarded live runtime while
+                        // retaining their query admission/result budget.
+                        drop(read_transaction);
+                        return execute_live_query(
+                            &embedded,
+                            &concurrent,
+                            &input,
+                            Some(prepared),
                             &admission,
                             Some(prepared_fast),
                             task_context,
-                        )?;
-                        drop(planning);
-                        if !prepared.uses_read_snapshot() {
-                            // Procedures such as project_graph return rows but
-                            // append WAL. Use the guarded live runtime while
-                            // retaining their query admission/result budget.
-                            drop(read_transaction);
-                            return execute_live_query(
-                                &embedded,
-                                &concurrent,
-                                &input,
-                                Some(prepared),
-                                &admission,
-                                Some(prepared_fast),
-                                task_context,
-                            );
-                        }
-                        let result = read_transaction
-                            .query_prepared_request(
-                                prepared,
-                                input
-                                    .request
-                                    .as_request()
-                                    .with_task_context(task_context)
-                                    .with_restrictive_output_limits(QueryStreamOptions {
-                                        max_rows,
-                                        max_payload_bytes: Some(max_payload_bytes),
-                                    }),
-                            )
-                            .map(|profiled| profiled.output);
-                        embedded.finish_read(result)
-                    },
-                )
-                .await
-                .map_err(HawDBTokioEmbeddedError::Task)
+                        );
+                    }
+                    let result = read_transaction
+                        .query_prepared_request(
+                            prepared,
+                            input
+                                .request
+                                .as_request()
+                                .with_task_context(task_context)
+                                .with_restrictive_output_limits(QueryStreamOptions {
+                                    max_rows,
+                                    max_payload_bytes: Some(max_payload_bytes),
+                                }),
+                        )
+                        .map(|profiled| profiled.output);
+                    embedded.finish_read(result)
+                },
+            ))
+            .await
+            .map_err(HawDBTokioEmbeddedError::Task)
         }
     }
 }

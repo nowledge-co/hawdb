@@ -955,8 +955,11 @@ impl Pool {
 
     fn request_stop(&self) {
         #[cfg(test)]
-        if let Some(probe) = lock(&self.stop_probe).take() {
-            let _ = probe.send(());
+        {
+            let probe = lock(&self.stop_probe).take();
+            if let Some(probe) = probe {
+                let _ = probe.send(());
+            }
         }
         {
             // Set the stop predicate under the same mutex used by the worker's
@@ -995,8 +998,11 @@ impl Pool {
                         }
                     }
                     #[cfg(test)]
-                    if let Some(probe) = lock(&self.wait_probe).take() {
-                        probe.pause();
+                    {
+                        let probe = lock(&self.wait_probe).take();
+                        if let Some(probe) = probe {
+                            probe.pause();
+                        }
                     }
                     state = if state.queued == 0 {
                         // When no tasks are queued, park indefinitely until a

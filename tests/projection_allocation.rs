@@ -170,22 +170,26 @@ fn observe(layout: Layout) {
     });
 }
 
-// This isolated integration binary forwards every allocation unchanged.
+// SAFETY: this isolated integration binary forwards every allocation unchanged.
 // Thread-local observation is enabled only around the actual transform callback.
 unsafe impl GlobalAlloc for ProjectionAllocator {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
         observe(layout);
+        // SAFETY: forwards caller's validated `GlobalAlloc::alloc` contract unchanged to `System`.
         unsafe { System.alloc(layout) }
     }
     unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
         observe(layout);
+        // SAFETY: forwards caller's validated `GlobalAlloc::alloc_zeroed` contract unchanged to `System`.
         unsafe { System.alloc_zeroed(layout) }
     }
     unsafe fn realloc(&self, pointer: *mut u8, old: Layout, size: usize) -> *mut u8 {
         observe(Layout::from_size_align(size, old.align()).unwrap());
+        // SAFETY: forwards caller's validated `GlobalAlloc::realloc` contract unchanged to `System`.
         unsafe { System.realloc(pointer, old, size) }
     }
     unsafe fn dealloc(&self, pointer: *mut u8, layout: Layout) {
+        // SAFETY: forwards caller's validated `GlobalAlloc::dealloc` contract unchanged to `System`.
         unsafe { System.dealloc(pointer, layout) }
     }
 }

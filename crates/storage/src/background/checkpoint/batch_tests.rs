@@ -775,7 +775,8 @@ impl RuntimeIoWaveController for BlockingIoWaves {
         _: NonZeroUsize,
         _: &RuntimeTaskContext,
     ) -> Result<Box<dyn RuntimeIoWavePermit>, RuntimeIoWaveError> {
-        if let Some(entered) = self.entered.lock().unwrap().take() {
+        let entered = self.entered.lock().unwrap().take();
+        if let Some(entered) = entered {
             entered.send(()).unwrap();
             let release = self.release.lock().unwrap().take().unwrap();
             release.recv().unwrap();

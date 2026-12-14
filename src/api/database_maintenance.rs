@@ -1036,12 +1036,12 @@ impl Database {
     }
 
     fn record_checkpoint_adopt(&mut self) -> Result<()> {
-        if let Some(peak) = self
+        let peak = self
             .runtime
             .get_mut()?
             .store
-            .take_checkpoint_adopt_peak_bytes()
-        {
+            .take_checkpoint_adopt_peak_bytes();
+        if let Some(peak) = peak {
             self.synchronous_schema_checkpoint_memory.record_adopt(peak);
         }
         Ok(())
@@ -2399,14 +2399,14 @@ impl Database {
         &self,
         max_estimated_operations: usize,
     ) -> Result<usize> {
+        let items = self
+            .runtime
+            .get()?
+            .store
+            .plan_schema_maintenance(&self.runtime.get()?.catalog);
         Ok({
             let mut used_estimated_operations = 0usize;
-            for item in self
-                .runtime
-                .get()?
-                .store
-                .plan_schema_maintenance(&self.runtime.get()?.catalog)
-            {
+            for item in items {
                 let Some(next) = used_estimated_operations.checked_add(item.estimated_operations)
                 else {
                     continue;

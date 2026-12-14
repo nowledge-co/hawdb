@@ -110,8 +110,9 @@ mod neon {
         vecs: WindowVectors,
     ) -> bool {
         let hptr = haystack.as_ptr();
-        // SAFETY: caller guarantees `start + last_off + 16 <= haystack.len()`.
+        // SAFETY: caller guarantees `start + last_off + 16 <= haystack.len()` and NEON is enabled.
         let first_blk = unsafe { vorrq_u8(vld1q_u8(hptr.add(start)), vecs.vfirst_mask) };
+        // SAFETY: caller guarantees `start + last_off + 16 <= haystack.len()` and NEON is enabled.
         let last_blk = unsafe { vorrq_u8(vld1q_u8(hptr.add(start + last_off)), vecs.vlast_mask) };
         let both = vandq_u8(
             vceqq_u8(first_blk, vecs.vfirst),

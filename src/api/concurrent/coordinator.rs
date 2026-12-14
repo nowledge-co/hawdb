@@ -589,13 +589,15 @@ impl CommitSequencer {
         Ok(match flush {
             Ok(flush) => {
                 #[cfg(test)]
-                if let Some(token) = self
-                    .cancel_after_group_flush
-                    .lock()
-                    .unwrap_or_else(|error| error.into_inner())
-                    .take()
                 {
-                    token.cancel();
+                    let token = self
+                        .cancel_after_group_flush
+                        .lock()
+                        .unwrap_or_else(|error| error.into_inner())
+                        .take();
+                    if let Some(token) = token {
+                        token.cancel();
+                    }
                 }
                 if let Err(error) =
                     database.complete_required_relational_row_checkpoint("group commit durability")

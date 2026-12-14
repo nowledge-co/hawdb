@@ -16,7 +16,7 @@ struct LimitArrowStream(hawdb::ArrowArrayStream);
 impl Drop for LimitArrowStream {
     fn drop(&mut self) {
         if let Some(release) = self.0.release {
-            // This guard owns the sole raw stream release obligation.
+            // SAFETY: this guard owns the sole raw stream release obligation.
             unsafe { release(&mut self.0) };
         }
     }
@@ -27,7 +27,7 @@ struct LimitArrowArray(hawdb::ArrowArray);
 impl Drop for LimitArrowArray {
     fn drop(&mut self) {
         if let Some(release) = self.0.release {
-            // Each successful pull transfers this array's release obligation.
+            // SAFETY: each successful pull transfers this array's release obligation.
             unsafe { release(&mut self.0) };
         }
     }
@@ -38,17 +38,20 @@ fn consume_limit_arrow(cursor: hawdb::RetainedQueryCursor) -> Result<usize, (usi
     let mut rows = 0usize;
     loop {
         let mut array = LimitArrowArray(hawdb::ArrowArray::default());
-        // Descriptors remain owned by their guards through callbacks and reads.
+        // SAFETY: descriptors remain owned by their guards through callbacks and reads.
         let code = unsafe { stream.0.get_next.unwrap()(&mut stream.0, &mut array.0) };
         if code != 0 {
             assert!(array.0.release.is_none());
+            // SAFETY: `stream.0` is a live unreleased Arrow C stream owned by this function.
             let error = unsafe { stream.0.get_last_error.unwrap()(&mut stream.0) };
             assert!(!error.is_null());
+            // SAFETY: `get_last_error` returns a valid NUL-terminated C string tied to `stream.0`.
             let message = unsafe { std::ffi::CStr::from_ptr(error) }
                 .to_str()
                 .unwrap()
                 .to_owned();
             assert!(!message.is_empty());
+            // SAFETY: `stream.0` and `array.0` remain valid writable descriptors owned by this function.
             let repeated = unsafe { stream.0.get_next.unwrap()(&mut stream.0, &mut array.0) };
             assert_eq!(repeated, code, "terminal refusal must not turn into EOF");
             assert!(array.0.release.is_none());
@@ -59,10 +62,11 @@ fn consume_limit_arrow(cursor: hawdb::RetainedQueryCursor) -> Result<usize, (usi
         }
         assert_eq!(array.0.n_children, 1);
         let count = usize::try_from(array.0.length).unwrap();
-        // The fixture exports one non-null signed-int column in insertion order.
+        // SAFETY: the fixture exports one non-null signed-int column in insertion order.
         let child = unsafe { &**array.0.children };
         assert_eq!(child.null_count, 0);
         let offset = usize::try_from(child.offset).unwrap();
+        // SAFETY: `child.buffers[1]` holds at least `offset + count` valid `i64` values while `array` is live.
         let values = unsafe {
             std::slice::from_raw_parts((*child.buffers.add(1)).cast::<i64>(), offset + count)
         };

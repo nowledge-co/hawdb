@@ -467,9 +467,6 @@ impl FileProjection {
             checksum.finish()
         });
 
-        // SAFETY: the artifact is published via atomic rename and never mutated in
-        // place after that point, so external truncation/mutation racing this map is
-        // not part of HawDB's supported artifact lifecycle.
         #[cfg(test)]
         if let Some(callback) = BEFORE_PROJECTION_MAP.with(|slot| slot.replace(None)) {
             callback();
@@ -477,8 +474,14 @@ impl FileProjection {
         let mmap = {
             admission.checkpoint()?;
             let _io = admission.acquire_io()?;
+            // SAFETY: the artifact is published via atomic rename and never mutated in
+            // place after that point, so external truncation/mutation racing this map is
+            // not part of HawDB's supported artifact lifecycle.
             #[cfg(feature = "storage-io")]
             let mapped = unsafe { file.map_read_only()? };
+            // SAFETY: the artifact is published via atomic rename and never mutated in
+            // place after that point, so external truncation/mutation racing this map is
+            // not part of HawDB's supported artifact lifecycle.
             #[cfg(not(feature = "storage-io"))]
             let mapped = unsafe { Mmap::map(&file)? };
             mapped
