@@ -689,9 +689,10 @@ impl EmbeddedStoreHandle {
         // The wait is for the Background attempts only. A queued Foreground
         // waiter does not pass a Background waiter selected ahead of it (and
         // would come back `queued_ahead` again), whereas an immediate
-        // Foreground-ranked request may take free Foreground capacity ahead of
-        // a Background waiter that has not aged, so the escalated attempt
-        // does not queue.
+        // Foreground-ranked request is blocked only by a waiter it contends
+        // with (`contends_with_waiter`): Foreground I/O is not the Background
+        // waiter's I/O, whether or not that waiter has aged. So the escalated
+        // attempt does not queue.
         let mut task = RuntimeTaskContext::default()
             .with_admission_priority(priority)
             .with_admission_queue_priority(priority);
