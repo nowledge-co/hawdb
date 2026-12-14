@@ -799,3 +799,49 @@ fn per_publish_projection_is_durable_at_its_own_generation() {
         Some(generation)
     );
 }
+
+/// Generations are only comparable within one process lifetime: after a power
+/// loss the fallback restores the synced generation and the next publications
+/// are numbered from there again, so a generation that was lost is issued a
+/// second time. A host must replay what it still had waiting at open instead
+/// of comparing it with the new run's generations (documented contract).
+#[test]
+#[cfg(feature = "background-maintenance")]
+fn a_generation_lost_to_a_power_loss_is_issued_again_after_the_fallback() {
+    let (root, handle) = fresh_store(
+        "ckpt_sync_serial_reuse",
+        SearchProjectionDurability::AtCheckpoint,
+        None,
+    );
+    let search = root.join("search");
+    publish(&handle, BOOTSTRAP_DOCUMENTS + 1);
+    handle.checkpoint_search_projection().unwrap();
+    let synced = handle
+        .search_projection_synced_generation()
+        .unwrap()
+        .unwrap();
+    publish(&handle, BOOTSTRAP_DOCUMENTS + 2);
+    let lost = handle.search_projection_generation().unwrap().unwrap();
+    assert!(lost > synced);
+
+    let image = unique_embedded_store_test_dir("ckpt_sync_serial_reuse_image");
+    power_loss_image(&search, synced, &image);
+    recover_out_of_core_projection(&image, ProjectionRecoveryOptions::default()).unwrap();
+    drop(handle);
+    let restored_root = unique_embedded_store_test_dir("ckpt_sync_serial_reuse_open");
+    std::fs::create_dir_all(&restored_root).unwrap();
+    copy_tree(&root.join("graph"), &restored_root.join("graph"));
+    copy_tree(&image, &restored_root.join("search"));
+    let reopened = open(
+        &restored_root,
+        SearchProjectionDurability::AtCheckpoint,
+        None,
+    );
+    publish(&reopened, BOOTSTRAP_DOCUMENTS + 3);
+    // A different document now carries the number the lost publication had.
+    assert_eq!(
+        reopened.search_projection_generation().unwrap().unwrap(),
+        lost
+    );
+    assert!(!has_document(&reopened, BOOTSTRAP_DOCUMENTS + 2));
+}

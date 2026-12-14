@@ -665,8 +665,14 @@ impl EmbeddedStoreHandle {
     /// (delta, catch-up batch, compaction) that has returned is covered by it,
     /// so a host that reads it after its own publication returns holds a
     /// serial at or above that publication's (a concurrent publication can
-    /// only raise it, which only delays whatever is gated on it). Generations
-    /// increase monotonically and persist across restarts. `None` without an
+    /// only raise it, which only delays whatever is gated on it).
+    ///
+    /// Generations are only comparable within one open of the store: after a
+    /// power loss the projection falls back to a durable generation and the next
+    /// publications are numbered from there again, so a generation lost with
+    /// the unsynced tail is issued a second time. Work still waiting for a
+    /// checkpoint when the host opens the store must be replayed and given a
+    /// new generation, never compared with this run's. `None` without an
     /// out-of-core projection.
     pub fn search_projection_generation(&self) -> Result<Option<u64>> {
         let store = self.read_store()?;
@@ -683,8 +689,9 @@ impl EmbeddedStoreHandle {
     /// the projection can replay (for example a repair entry for a document the
     /// graph change log does not carry) must not retire it until this is at or
     /// above [`Self::search_projection_generation`] read after the
-    /// publication. `None` without an out-of-core projection, or before any
-    /// generation is durable.
+    /// publication, within the same open of the store (see
+    /// [`Self::search_projection_generation`]). `None` without an out-of-core
+    /// projection, or before any generation is durable.
     pub fn search_projection_synced_generation(&self) -> Result<Option<u64>> {
         let store = self.read_store()?;
         let Some(projection) = store.out_of_core_search_projection() else {

@@ -252,8 +252,13 @@ must not be retired when its publication returns. Read
 returned (a concurrent publication can only raise it, which only delays the
 retirement) and retire the entry once
 `search_projection_synced_generation()` is at or above it; recover entries still
-waiting by replaying them. Generations only increase and persist across
-restarts. With `PerPublish` the synced generation is the served one, so the
+waiting by replaying them. Generations are only comparable within one
+process lifetime: after a power loss the projection falls back to the synced
+generation and the next publications are numbered from there again, so a
+generation lost with the unsynced tail is issued a second time. A host must
+therefore treat every entry still waiting for a checkpoint when it opens the
+store as unfinished and replay it, never compare it with the new run's
+generations. With `PerPublish` the synced generation is the served one, so the
 condition holds at once.
 
 **Retention.** The synced selector's closure is protected like the previous
