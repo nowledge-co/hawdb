@@ -2399,9 +2399,45 @@ mod tests {
         );
         assert!(old.disable_elastic_v2().is_some());
         assert!(old.elastic_v2_pool().is_none());
-        drop((rebound_out, old_out, old, toggle_engine));
+        drop((rebound_out, old_out, old));
         assert_eq!(rebound_pool.snapshot().granted_bytes, 0);
         assert_eq!(old_pool.snapshot().granted_bytes, 0);
+
+        // Overlapping Tokio disable_elastic_v2 vs with_embedded_mut replacement +
+        // immediate enable_elastic_v2 on the returned outgoing handle.
+        for _ in 0..32 {
+            let _ = toggle_engine.enable_elastic_v2(no_cache_elastic).unwrap();
+            let barrier = Arc::new(Barrier::new(2));
+            let b1 = Arc::clone(&barrier);
+            let e1 = toggle_engine.clone();
+            let disabler = std::thread::spawn(move || {
+                b1.wait();
+                e1.disable_elastic_v2()
+            });
+
+            let b2 = Arc::clone(&barrier);
+            let e2 = toggle_engine.clone();
+            let replacer = std::thread::spawn(move || {
+                b2.wait();
+                let mut detached = e2
+                    .with_embedded_mut(|db| std::mem::replace(db, HawDBEmbedded::open_in_memory()));
+                let detached_pool = detached.enable_elastic_v2(no_cache_elastic).unwrap();
+                (detached, detached_pool)
+            });
+
+            let _removed = disabler.join().unwrap();
+            let (mut detached, detached_pool) = replacer.join().unwrap();
+            assert!(
+                detached.elastic_v2_pool().is_some(),
+                "concurrent Tokio disable must never clear a domain installed on the detached handle"
+            );
+            assert!(toggle_engine.elastic_v2_pool().is_none());
+            assert!(detached.disable_elastic_v2().is_some());
+            drop(detached);
+            assert_eq!(detached_pool.snapshot().granted_bytes, 0);
+        }
+
+        drop(toggle_engine);
         let _ = std::fs::remove_dir_all(&path);
     }
 

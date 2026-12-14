@@ -338,13 +338,10 @@ impl ElasticV2SlotBinding {
 
     #[cfg(feature = "tokio-runtime")]
     pub(crate) fn clear(&self) -> Option<Arc<ElasticV2Domain>> {
-        let slot = Arc::clone(
-            &self
-                .slot
-                .read()
-                .unwrap_or_else(|poisoned| poisoned.into_inner()),
-        );
-        slot.clear()
+        self.slot
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clear()
     }
 
     pub(crate) fn follow_replacement(&self, replacement: Arc<ElasticV2Slot>) {
@@ -364,10 +361,11 @@ impl ElasticV2SlotBinding {
         if Arc::ptr_eq(&*guard, &replacement) {
             return;
         }
-        replacement.clear();
+        let retired_replacement = replacement.clear();
         let previous = std::mem::replace(&mut *guard, replacement);
+        let retired_previous = previous.clear();
         drop(guard);
-        previous.clear();
+        drop((retired_replacement, retired_previous));
     }
 }
 
@@ -715,6 +713,160 @@ mod tests {
                 enabled, active,
                 "ElasticV2Slot enabled flag diverged from stored domain after concurrent install/clear"
             );
+        }
+    }
+
+    #[cfg(feature = "tokio-runtime")]
+    #[test]
+    fn elastic_v2_slot_binding_clear_holds_read_guard_across_replacement() {
+        use std::sync::TryLockError;
+
+        let make_domain = |limit_kib: u64| {
+            let pool = ElasticMemoryPool::new(
+                NonZeroU64::new(limit_kib << 10).unwrap(),
+                NonZeroU64::new(4 << 10).unwrap(),
+                NonZeroUsize::new(4).unwrap(),
+            )
+            .unwrap();
+            let options = ElasticQueryOptions::new(
+                NonZeroU64::new(4 << 10).unwrap(),
+                NonZeroU64::new(32 << 10).unwrap(),
+                Duration::from_secs(1),
+            )
+            .unwrap();
+            Arc::new(ElasticV2Domain { pool, options })
+        };
+
+        let domain_initial = make_domain(64);
+        let domain_detached = make_domain(128);
+
+        // Deterministic interleaving: pause `slot_a.clear()` via `slot_a.domain.write()`
+        // and verify `binding.clear()` retains `binding.slot.read()` across the inner
+        // clear so `follow_replacement` cannot detach `slot_a` mid-operation.
+        {
+            let slot_a = Arc::new(ElasticV2Slot::default());
+            slot_a.install(Arc::clone(&domain_initial));
+            let slot_b = Arc::new(ElasticV2Slot::default());
+            let binding = Arc::new(ElasticV2SlotBinding::new(Arc::clone(&slot_a)));
+
+            let pause_slot_a = slot_a.domain.write().unwrap();
+
+            let clear_binding = Arc::clone(&binding);
+            let clearer_started = Arc::new(AtomicBool::new(false));
+            let clearer_started_flag = Arc::clone(&clearer_started);
+            let clearer = std::thread::spawn(move || {
+                clearer_started_flag.store(true, Ordering::Release);
+                clear_binding.clear()
+            });
+
+            while !clearer_started.load(Ordering::Acquire) {
+                std::thread::yield_now();
+            }
+            let deadline = Instant::now() + Duration::from_secs(2);
+            let mut observed_read_guard_held = false;
+            while Instant::now() < deadline {
+                match binding.slot.try_write() {
+                    Err(TryLockError::WouldBlock) => {
+                        observed_read_guard_held = true;
+                        break;
+                    }
+                    Ok(guard) => {
+                        drop(guard);
+                        std::thread::yield_now();
+                    }
+                    Err(TryLockError::Poisoned(_)) => panic!("binding lock poisoned"),
+                }
+            }
+            assert!(
+                observed_read_guard_held,
+                "ElasticV2SlotBinding::clear must hold the binding read guard across slot.clear()"
+            );
+
+            let replace_binding = Arc::clone(&binding);
+            let replace_slot_b = Arc::clone(&slot_b);
+            let detached_slot_a = Arc::clone(&slot_a);
+            let detached_domain = Arc::clone(&domain_detached);
+            let replace_completed = Arc::new(AtomicBool::new(false));
+            let replace_completed_flag = Arc::clone(&replace_completed);
+            let replacer = std::thread::spawn(move || {
+                replace_binding.follow_replacement(replace_slot_b);
+                detached_slot_a.install(detached_domain);
+                replace_completed_flag.store(true, Ordering::Release);
+            });
+
+            for _ in 0..32 {
+                std::thread::yield_now();
+            }
+            assert!(
+                !replace_completed.load(Ordering::Acquire),
+                "follow_replacement must wait until in-flight binding.clear() finishes"
+            );
+
+            drop(pause_slot_a);
+            let removed = clearer.join().unwrap();
+            replacer.join().unwrap();
+
+            assert!(
+                removed
+                    .as_ref()
+                    .is_some_and(|domain| Arc::ptr_eq(domain, &domain_initial)),
+                "concurrent binding.clear() must remove only the original domain, never the detached handle's new domain"
+            );
+            assert!(
+                slot_a
+                    .active()
+                    .as_ref()
+                    .is_some_and(|domain| Arc::ptr_eq(domain, &domain_detached)),
+                "detached slot must retain its freshly installed domain"
+            );
+            assert!(!binding.is_enabled());
+            assert!(binding.active().is_none());
+        }
+
+        // High-contention overlapping clear vs follow_replacement + detached install.
+        for _ in 0..256 {
+            let slot_a = Arc::new(ElasticV2Slot::default());
+            slot_a.install(Arc::clone(&domain_initial));
+            let slot_b = Arc::new(ElasticV2Slot::default());
+            let binding = Arc::new(ElasticV2SlotBinding::new(Arc::clone(&slot_a)));
+            let barrier = Arc::new(Barrier::new(2));
+
+            let b1 = Arc::clone(&barrier);
+            let clear_binding = Arc::clone(&binding);
+            let clearer = std::thread::spawn(move || {
+                b1.wait();
+                clear_binding.clear()
+            });
+
+            let b2 = Arc::clone(&barrier);
+            let replace_binding = Arc::clone(&binding);
+            let replace_slot_b = Arc::clone(&slot_b);
+            let detached_slot_a = Arc::clone(&slot_a);
+            let detached_domain = Arc::clone(&domain_detached);
+            let replacer = std::thread::spawn(move || {
+                b2.wait();
+                replace_binding.follow_replacement(replace_slot_b);
+                detached_slot_a.install(detached_domain);
+            });
+
+            let removed = clearer.join().unwrap();
+            replacer.join().unwrap();
+
+            assert!(
+                removed
+                    .as_ref()
+                    .is_none_or(|domain| !Arc::ptr_eq(domain, &domain_detached)),
+                "Tokio disable must never remove a domain installed on the detached handle"
+            );
+            assert!(
+                slot_a
+                    .active()
+                    .as_ref()
+                    .is_some_and(|domain| Arc::ptr_eq(domain, &domain_detached)),
+                "detached handle's freshly installed domain must remain active"
+            );
+            assert_eq!(binding.is_enabled(), binding.active().is_some());
+            assert!(binding.active().is_none());
         }
     }
 }

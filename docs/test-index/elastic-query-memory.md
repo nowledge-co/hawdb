@@ -590,6 +590,7 @@ changed source during verification and missing inputs.
 
 Unified V2 embedded activation and transparent routing are owned by
 `elastic_query::tests::elastic_v2_slot_concurrent_install_and_clear_keeps_enabled_flag_consistent`,
+`elastic_query::tests::elastic_v2_slot_binding_clear_holds_read_guard_across_replacement`,
 `embedded::tests::unified_elastic_v2_routes_reads_and_mutations_transparently_and_rolls_back_cleanly`,
 `embedded::tests::unified_elastic_v2_persistent_cache_cooperation_serves_cold_and_warm_out_of_core_reads`,
 `embedded::tests::unified_elastic_v2_persistent_single_owner_rejects_cache_cooperation_and_preserves_prior_state`,
@@ -609,5 +610,7 @@ refusal vs `without_cache_cooperation()` re-enable, typed cancellation and
 `TokioTaskError::Operation(HawDBError::ResourceBudgetExceeded)` parity, live
 non-blocking rollback via `disable_elastic_v2`, concurrent `enable`/`disable`
 slot flag serialization, `with_embedded_mut` handle-replacement slot isolation
-in both directions, and final zero-byte settlement.
+in both directions (including overlapping concurrent `disable_elastic_v2` vs
+replacement and immediate re-enable on the detached handle), and final
+zero-byte settlement.
 Replay: `cargo test --locked -p hawdb --features tokio-runtime --lib -- elastic_v2_slot unified_elastic_v2 tokio_unified_elastic_v2 --test-threads=1`.
