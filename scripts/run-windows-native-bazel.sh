@@ -65,7 +65,13 @@ rust_case() {
     "--build_event_json_file=$(native_path "$results/$name.bep.json")")
   command+=("--//:windows_native_profile=$profile")
   if [[ "$profile" != bindings ]]; then command+=(--//:compression_test_support=true); fi
-  for argument in "$@" --nocapture; do command+=("--test_arg=$argument"); done
+  for argument in "$@"; do command+=("--test_arg=$argument"); done
+  # Keep caught panic output and long passing names off the Windows launcher
+  # stream. Libtest still reports failures and the full count summary.
+  case "$name" in
+    retained-ffi|retained-node) command+=(--test_arg=--quiet) ;;
+    *) command+=(--test_arg=--nocapture) ;;
+  esac
   if [[ "$threads" != default ]]; then command+=("--test_arg=--test-threads=$threads"); fi
   command+=("$target")
   printf '%q ' "${command[@]}" >"$results/$name.command.txt"

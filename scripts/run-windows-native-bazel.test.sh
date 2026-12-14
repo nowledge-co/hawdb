@@ -53,7 +53,7 @@ exec 3>&1 >"$log.body"
 trap 'cat "$log.body" >>"$log"; cat "$log.body" >&3; rm -f "$log.body"' EXIT
 if [[ "$name" == go ]]; then echo '--- PASS: TestNative (0.00s)'; exit 0; fi
 if [[ "${FAKE_NATIVE_MODE:-}" == incomplete ]]; then echo 'running 19 tests'; exit 0; fi
-if [[ "${FAKE_NATIVE_MODE:-}" == incomplete-node && "$name" == retained-node ]]; then echo 'running 26 tests'; exit 0; fi
+if [[ "${FAKE_NATIVE_MODE:-}" == incomplete-node && "$name" == retained-node ]]; then printf 'running 26 tests\n....'; exit 0; fi
 if [[ "${FAKE_NATIVE_MODE:-}" == truncated ]]; then
   printf 'running 26 tests\ntest a ... ok\ntest b ... '
   exit 0
@@ -73,6 +73,7 @@ if [[ "${FAKE_NATIVE_MODE:-}" == short-summary ]]; then
 else
   printf '\nrunning %s tests\n' "$count"
 fi
+if [[ " $* " == *" --test_arg=--quiet "* ]]; then printf '.\n'; fi
 printf 'test result: ok. %s passed; 0 failed; 0 ignored; 0 measured; 0 filtered out;\n' "$count"
 if [[ "$name" == recovery-* ]]; then
   python3 - "$FAKE_NATIVE_SELECTOR" "$name" <<'PY'
@@ -100,6 +101,17 @@ for shard in transactions storage search consumers identities snapshots bindings
   export WINDOWS_NATIVE_RESULTS="$fixture/$shard"
   bash "$root/scripts/run-windows-native-bazel.sh" "$shard" >"$fixture/$shard.log" 2>&1
 done
+for selection in retained-ffi retained-node; do
+  command_file="$fixture/bindings/$selection.command.txt"
+  grep -q -- '--test_arg=--quiet' "$command_file"
+  if grep -Eq -- '--test_arg=--(nocapture|test-threads)' "$command_file"; then
+    echo "$selection must keep libtest capture and default concurrency" >&2
+    exit 1
+  fi
+done
+grep -q -- '--test_arg=api::retained_query::node::tests ' "$fixture/bindings/retained-node.command.txt"
+grep -q -- '--test_arg=retained:: ' "$fixture/bindings/retained-ffi.command.txt"
+grep -q -- '--test_arg=--nocapture' "$fixture/bindings/retained-arrow.command.txt"
 # Repeated filtered invocations must retain their own XML before overwrite.
 grep -qx instance-identity-default-views "$fixture/snapshots/testlogs/instance-identity-default-views/test.xml"
 grep -qx instance-identity-minimal-views "$fixture/snapshots/testlogs/instance-identity-minimal-views/test.xml"

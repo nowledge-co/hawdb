@@ -44,6 +44,12 @@ commands preserve their status and partial evidence. Test results are never
 reused. The two-hour Rust/job ceiling and ten-minute Go ceiling are retained;
 these ceilings are not run durations.
 
+The retained FFI and retained-node selections use libtest `--quiet` with
+default capture and concurrency. This reduces output through the Windows
+launcher after incomplete logs (job 151526231840). Failures still include
+captured output. The original log must contain a complete passing summary.
+Direct diagnostics retain `--nocapture` for detailed evidence.
+
 If retained FFI or retained-node output lacks a complete Rust summary, the
 bindings shard remains failed and captures bounded direct-process diagnostics
 for the same selector in parallel and serial modes. These records expose exit
