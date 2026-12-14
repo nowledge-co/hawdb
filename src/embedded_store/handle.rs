@@ -3163,6 +3163,13 @@ pub(super) fn admit_runtime(
     request: RuntimeWorkRequest,
     task_context: &RuntimeTaskContext,
 ) -> Result<RuntimePermit> {
+    // A request larger than the governor's whole capacity (a small cgroup
+    // limit under the default per-request reservations) can never be admitted
+    // and would be refused as non-retryable `memory_saturated` (#2003): shrink
+    // it to the capacity so it is admitted when idle and refused retryably
+    // when busy.
+    let request =
+        request.fitted_to_memory_capacity(governor.snapshot().limits.memory_capacity_bytes);
     let request = prioritized_request(request, task_context);
     let wait_until = match task_context.admission_wait() {
         RuntimeAdmissionWait::Refuse => {
