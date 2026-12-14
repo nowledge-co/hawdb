@@ -152,7 +152,7 @@ impl GraphDescriptorTreeDemandReader {
         );
         Ok(Self {
             root,
-            page_artifact: root_reader.paths.page_artifact.clone(),
+            page_artifact: root_reader.paths.page_artifact,
             config,
             cache,
             store_id,

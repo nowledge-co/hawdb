@@ -515,20 +515,19 @@ pub(super) fn visit_prepared_physical_join_plan_node<'a>(
                     ));
             }
 
-            let expected_bindings: Vec<_> = left
-                .output_schema()
-                .bindings
-                .iter()
-                .chain(right.output_schema().bindings.iter())
-                .map(
-                    |binding| crate::physical_plan::RelationalPhysicalOutputBindingRef {
-                        binding: binding.binding,
-                        table: binding.table.as_str(),
-                        qualifier: binding.qualifier.as_str(),
-                    },
-                )
-                .collect();
-            output_schema.ensure_matches(expected_bindings.into_iter())?;
+            output_schema.ensure_matches(
+                left.output_schema()
+                    .bindings
+                    .iter()
+                    .chain(right.output_schema().bindings.iter())
+                    .map(
+                        |binding| crate::physical_plan::RelationalPhysicalOutputBindingRef {
+                            binding: binding.binding,
+                            table: binding.table.as_str(),
+                            qualifier: binding.qualifier.as_str(),
+                        },
+                    ),
+            )?;
             let predicate_account = execution.memory_ledger.account(
                 QueryMemoryClass::BlockingState,
                 "StreamingPredicate IN set",

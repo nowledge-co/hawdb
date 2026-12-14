@@ -151,7 +151,7 @@ impl SearchGenerationAdmission {
     ) -> Result<super::SearchOutOfCoreMutationWriter<'reader>> {
         let task = self.permit.bind_task_context(task);
         let mut memory = crate::build_memory::BuildMemory::new(&task)?;
-        memory.host_admission = Some(self.permit.clone());
+        memory.host_admission = Some(self.permit);
         super::mutations::SearchOutOfCoreMutationWriter::create(reader, options, task, memory)
     }
 
@@ -165,7 +165,7 @@ impl SearchGenerationAdmission {
     ) -> Result<super::SearchOutOfCoreUnorderedMutationWriter<'reader>> {
         let task = self.permit.bind_task_context(task);
         let mut memory = crate::build_memory::BuildMemory::new(&task)?;
-        memory.host_admission = Some(self.permit.clone());
+        memory.host_admission = Some(self.permit);
         let inner =
             super::mutations::SearchOutOfCoreMutationWriter::create(reader, options, task, memory)?;
         super::unordered::from_inner(
@@ -186,7 +186,7 @@ impl SearchGenerationAdmission {
         let source_epoch = options.source_graph_commit_epoch;
         let task = self.permit.bind_task_context(task);
         let mut memory = crate::build_memory::BuildMemory::new(&task)?;
-        memory.host_admission = Some(self.permit.clone());
+        memory.host_admission = Some(self.permit);
         let inner = super::mutations::SearchOutOfCoreMutationWriter::create_replacement(
             reader, options, task, memory,
         )?;
@@ -208,14 +208,7 @@ impl SearchGenerationAdmission {
         task: RuntimeTaskContext,
     ) -> Result<Option<super::SearchOutOfCoreSegmentCompactionReport>> {
         let task = self.permit.bind_task_context(task);
-        super::compaction::compact(
-            reader,
-            policy,
-            options,
-            task,
-            Some(self.permit.clone()),
-            None,
-        )
+        super::compaction::compact(reader, policy, options, task, Some(self.permit), None)
     }
 
     /// Runs one host-scheduled segment compaction under this admission
@@ -241,7 +234,7 @@ impl SearchGenerationAdmission {
             hint,
             options,
             task,
-            Some(self.permit.clone()),
+            Some(self.permit),
         )
     }
 

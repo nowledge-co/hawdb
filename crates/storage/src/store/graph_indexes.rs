@@ -267,11 +267,11 @@ impl GraphStore {
             .map(|table| table.id)
             .collect::<BTreeSet<_>>();
 
-        for property in catalog.property_descriptors().cloned().collect::<Vec<_>>() {
+        for property in catalog.property_descriptors() {
             if gc_table_ids.contains(&property.table_id) {
                 continue;
             }
-            let Some(table) = catalog.table_descriptor(property.table_id).cloned() else {
+            let Some(table) = catalog.table_descriptor(property.table_id) else {
                 continue;
             };
             match property.state {
@@ -293,7 +293,7 @@ impl GraphStore {
                     let (fills, complete) = property_backfill_ops(
                         catalog,
                         self,
-                        &table,
+                        table,
                         &property.name,
                         &backfill_value,
                         remaining_budget,
@@ -324,7 +324,7 @@ impl GraphStore {
                 }
                 SchemaObjectState::Backfill => {
                     let estimated_operations =
-                        self.schema_table_record_count(catalog, &table).max(1);
+                        self.schema_table_record_count(catalog, table).max(1);
                     if !reserve_schema_maintenance_budget(
                         &mut used_estimated_operations,
                         max_estimated_operations,
@@ -356,7 +356,7 @@ impl GraphStore {
                 }
                 SchemaObjectState::Validating => {
                     let estimated_operations =
-                        self.schema_table_record_count(catalog, &table).max(1);
+                        self.schema_table_record_count(catalog, table).max(1);
                     if !reserve_schema_maintenance_budget(
                         &mut used_estimated_operations,
                         max_estimated_operations,
@@ -413,11 +413,11 @@ impl GraphStore {
             }
         }
 
-        for table in catalog.table_descriptors().cloned().collect::<Vec<_>>() {
+        for table in catalog.table_descriptors() {
             match table.state {
                 SchemaObjectState::Backfill => {
                     let estimated_operations =
-                        self.schema_table_record_count(catalog, &table).max(1);
+                        self.schema_table_record_count(catalog, table).max(1);
                     if !reserve_schema_maintenance_budget(
                         &mut used_estimated_operations,
                         max_estimated_operations,
@@ -447,7 +447,7 @@ impl GraphStore {
                         .count()
                         .max(1);
                     let estimated_operations = self
-                        .schema_table_record_count(catalog, &table)
+                        .schema_table_record_count(catalog, table)
                         .max(1)
                         .saturating_mul(active_property_count);
                     if !reserve_schema_maintenance_budget(
@@ -780,11 +780,7 @@ impl GraphStore {
         let mut actions = Vec::new();
         let mut used_estimated_operations = 0usize;
 
-        for index in catalog
-            .composite_property_indexes()
-            .cloned()
-            .collect::<Vec<_>>()
-        {
+        for index in catalog.composite_property_indexes() {
             let estimated_operations = self.index_label_record_count(index.label_id).max(1);
             if !reserve_schema_maintenance_budget(
                 &mut used_estimated_operations,
@@ -814,13 +810,13 @@ impl GraphStore {
                     .label_name(index.label_id)
                     .unwrap_or("<unknown>")
                     .to_string(),
-                properties: index.properties,
+                properties: index.properties.clone(),
                 estimated_operations,
                 indexed_entries,
             });
         }
 
-        for index in catalog.property_indexes().cloned().collect::<Vec<_>>() {
+        for index in catalog.property_indexes() {
             if index.kind != IndexKind::FullText {
                 continue;
             }
@@ -840,7 +836,7 @@ impl GraphStore {
                     .label_name(index.label_id)
                     .unwrap_or("<unknown>")
                     .to_string(),
-                properties: vec![index.property],
+                properties: vec![index.property.clone()],
                 estimated_operations,
                 indexed_entries,
             });

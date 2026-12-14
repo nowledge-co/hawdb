@@ -421,7 +421,7 @@ pub fn parameterize_logical_plan(
     }
 
     let logical = if slot_count == 0 && template_parameters.len() == parameters.len() {
-        actual.clone()
+        actual
     } else {
         let candidate = plan_parameter_bindings(statement, &template_parameters)
             .ok()
@@ -443,7 +443,7 @@ pub fn parameterize_logical_plan(
                 .map(|(name, value)| (name.clone(), ParameterCacheValue::Exact(value.clone())))
                 .collect();
             slot_count = 0;
-            actual.clone()
+            actual
         }
     };
     Ok(ParameterizedLogicalPlan {

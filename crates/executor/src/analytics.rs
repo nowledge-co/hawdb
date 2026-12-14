@@ -174,7 +174,7 @@ impl GraphAlgorithmSpec<'_> {
             Some(std::cell::RefCell::new(
                 OperatorMemoryTracker::with_account(
                     context.memory.blocking_operator_bytes,
-                    retained_account.clone(),
+                    retained_account,
                 ),
             )),
         );

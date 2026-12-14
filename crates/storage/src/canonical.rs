@@ -1893,7 +1893,7 @@ impl CanonicalSegmentReader {
             ));
         }
         let descriptor_reader = GraphDescriptorTreeDemandReader::open(
-            descriptor_root.clone(),
+            descriptor_root,
             descriptor_config,
             Arc::clone(&cache),
             store_id,
@@ -1982,7 +1982,7 @@ impl CanonicalSegmentReader {
             ));
         }
         let descriptor_reader = GraphDescriptorTreeDemandReader::open(
-            descriptor_root.clone(),
+            descriptor_root,
             descriptor_config,
             Arc::clone(&cache),
             store_id,
