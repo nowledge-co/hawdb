@@ -430,8 +430,7 @@ pub fn recover_out_of_core_projection(
     // published after the last checkpoint. This does not depend on the order in
     // which the host closed the handle and wrote the marker.
     if root.join(SYNCED_MANIFEST_FILE).exists()
-        && (!root.join(CLEAN_SHUTDOWN_MARKER_FILE).exists()
-            || !selector_matches_synced(root))
+        && (!root.join(CLEAN_SHUTDOWN_MARKER_FILE).exists() || !selector_matches_synced(root))
     {
         options.force_full_verify = true;
     }

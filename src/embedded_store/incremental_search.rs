@@ -41,6 +41,12 @@ pub enum SearchProjectionDurability {
     AtCheckpoint,
 }
 
+/// How long a checkpoint queues for admission before it is refused.
+const CHECKPOINT_ADMISSION_WAIT: std::time::Duration = std::time::Duration::from_millis(200);
+/// Consecutive admission refusals after which the next checkpoint is admitted
+/// in the Foreground pool.
+pub const CHECKPOINT_STARVATION_REFUSALS: u64 = 3;
+
 /// What one [`EmbeddedStoreHandle::checkpoint_search_projection`] made durable.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct SearchProjectionCheckpoint {
@@ -75,6 +81,10 @@ pub(super) struct DeferredProjectionSync {
     /// The unsynced limits were reached during a publication: the next entry
     /// point runs the checkpoint before taking any store lock.
     inline_requested: std::sync::atomic::AtomicBool,
+    /// Checkpoints refused by admission since the last one that was admitted
+    /// (a host retrying every second would otherwise never know the Background
+    /// pool starves it).
+    consecutive_admission_refusals: std::sync::atomic::AtomicU64,
     last_error: std::sync::Mutex<Option<String>>,
 }
 
@@ -104,6 +114,7 @@ impl DeferredProjectionSync {
             synced_epoch: std::sync::atomic::AtomicU64::new(0),
             synced_epoch_known: std::sync::atomic::AtomicBool::new(false),
             inline_requested: std::sync::atomic::AtomicBool::new(false),
+            consecutive_admission_refusals: std::sync::atomic::AtomicU64::new(0),
             last_error: std::sync::Mutex::new(None),
         })))
     }
@@ -632,15 +643,37 @@ impl EmbeddedStoreHandle {
         let Some(sync) = sync else {
             return Ok(SearchProjectionCheckpoint::default());
         };
+        // A checkpoint queues briefly for the Background pool, and after
+        // `CHECKPOINT_STARVATION_REFUSALS` refusals in a row it is admitted in
+        // the Foreground pool: on a device with a Background I/O depth of one
+        // (a FUSE mount, some cloud disks) another Background task can hold the
+        // only slot for as long as it runs, and a deferred projection that
+        // never checkpoints never retires a repair entry.
+        let starved = sync
+            .consecutive_admission_refusals
+            .load(std::sync::atomic::Ordering::Acquire)
+            >= CHECKPOINT_STARVATION_REFUSALS;
+        let priority = if starved {
+            RuntimeWorkPriority::Foreground
+        } else {
+            RuntimeWorkPriority::Background
+        };
         let task = RuntimeTaskContext::default()
-            .with_admission_priority(RuntimeWorkPriority::Background)
-            .with_admission_queue_priority(RuntimeWorkPriority::Background);
-        let _permit = self.admit_typed_maintenance_context(
-            RuntimeWorkPriority::Background,
-            64 << 10,
-            1,
-            &task,
-        )?;
+            .with_admission_priority(priority)
+            .with_admission_queue_priority(priority)
+            .with_admission_wait(CHECKPOINT_ADMISSION_WAIT);
+        let _permit = match self.admit_typed_maintenance_context(priority, 64 << 10, 1, &task) {
+            Ok(permit) => permit,
+            Err(error) => {
+                if matches!(error, HawDBError::RuntimeAdmissionRefused(_)) {
+                    sync.consecutive_admission_refusals
+                        .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+                }
+                return Err(error);
+            }
+        };
+        sync.consecutive_admission_refusals
+            .store(0, std::sync::atomic::Ordering::Release);
         sync.checkpoint(covered_epoch)
     }
 
@@ -687,6 +720,21 @@ impl EmbeddedStoreHandle {
             })?;
         }
         Ok(())
+    }
+
+    /// How many checkpoints in a row admission refused, `None` for a
+    /// projection that syncs per publication. From
+    /// [`CHECKPOINT_STARVATION_REFUSALS`] on, the next checkpoint is admitted
+    /// in the Foreground pool; the count returns to zero once one is admitted.
+    pub fn search_projection_checkpoint_admission_refusals(&self) -> Result<Option<u64>> {
+        let store = self.read_store()?;
+        Ok(store
+            .out_of_core_search_projection()
+            .and_then(|projection| projection.deferred_sync.as_ref())
+            .map(|sync| {
+                sync.consecutive_admission_refusals
+                    .load(std::sync::atomic::Ordering::Acquire)
+            }))
     }
 
     /// Publications and file bytes whose syncs a projection opened with

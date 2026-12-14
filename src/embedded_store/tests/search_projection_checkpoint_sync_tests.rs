@@ -711,3 +711,113 @@ fn a_publication_after_the_clean_marker_does_not_skip_full_verification() {
         other => panic!("the torn generation was served: {other:?}"),
     }
 }
+
+/// Takes every Background I/O slot, as another Background task does on a device
+/// whose Background depth is one (a FUSE mount, some cloud disks).
+fn hold_background_io(handle: &EmbeddedStoreHandle) -> Vec<hawdb_qos::RuntimePermit> {
+    let governor = handle
+        .read_store()
+        .unwrap()
+        .graph
+        .runtime_governor()
+        .clone();
+    let mut held = Vec::new();
+    while let Ok(permit) = governor.try_admit(
+        hawdb_qos::RuntimeWorkRequest::background_maintenance(0)
+            .with_blocking(false)
+            .with_cpu_slots(0)
+            .with_io_slots(1),
+    ) {
+        held.push(permit);
+        assert!(held.len() < 1024, "background I/O never filled");
+    }
+    assert!(!held.is_empty());
+    held
+}
+
+/// Another Background task holds every Background I/O slot for as long as it
+/// runs: the checkpoint is refused (retryably, with the count visible) until
+/// it has been refused `CHECKPOINT_STARVATION_REFUSALS` times, then it is
+/// admitted in the Foreground pool and records the synced selector.
+#[test]
+#[cfg(feature = "background-maintenance")]
+fn a_starved_checkpoint_is_admitted_in_the_foreground_after_repeated_refusals() {
+    let (root, handle) = fresh_store(
+        "ckpt_starved",
+        SearchProjectionDurability::AtCheckpoint,
+        None,
+    );
+    let search = root.join("search");
+    publish(&handle, BOOTSTRAP_DOCUMENTS + 1);
+    let held = hold_background_io(&handle);
+    assert_eq!(
+        handle
+            .search_projection_checkpoint_admission_refusals()
+            .unwrap(),
+        Some(0)
+    );
+    for refusals in 1..=super::super::incremental_search::CHECKPOINT_STARVATION_REFUSALS {
+        match handle.checkpoint_search_projection() {
+            Err(HawDBError::RuntimeAdmissionRefused(refusal)) => {
+                assert_eq!(refusal.code, "io_saturated", "{refusal:?}");
+                assert!(refusal.retryable);
+            }
+            other => panic!("expected an io_saturated refusal, got {other:?}"),
+        }
+        assert_eq!(
+            handle
+                .search_projection_checkpoint_admission_refusals()
+                .unwrap(),
+            Some(refusals)
+        );
+    }
+    let selector =
+        std::fs::read(search.join("search_projection.out_of_core.manifest.hawdb")).unwrap();
+    assert_ne!(
+        std::fs::read(search.join(SYNCED_SELECTOR_FILE)).unwrap(),
+        selector,
+        "nothing may be recorded while refused"
+    );
+    let report = handle.checkpoint_search_projection().unwrap();
+    assert!(report.publications >= 1, "{report:?}");
+    assert_eq!(
+        std::fs::read(search.join(SYNCED_SELECTOR_FILE)).unwrap(),
+        selector
+    );
+    assert_eq!(
+        handle
+            .search_projection_checkpoint_admission_refusals()
+            .unwrap(),
+        Some(0)
+    );
+    drop(held);
+}
+
+/// A refusal that is not followed by enough others does not escalate: the
+/// next checkpoint after the slots free is a plain Background one.
+#[test]
+#[cfg(feature = "background-maintenance")]
+fn the_refusal_count_returns_to_zero_when_a_checkpoint_is_admitted() {
+    let (_root, handle) = fresh_store(
+        "ckpt_starved_reset",
+        SearchProjectionDurability::AtCheckpoint,
+        None,
+    );
+    publish(&handle, BOOTSTRAP_DOCUMENTS + 1);
+    let held = hold_background_io(&handle);
+    assert!(handle.checkpoint_search_projection().is_err());
+    assert_eq!(
+        handle
+            .search_projection_checkpoint_admission_refusals()
+            .unwrap(),
+        Some(1)
+    );
+    drop(held);
+    handle.checkpoint_search_projection().unwrap();
+    assert_eq!(
+        handle
+            .search_projection_checkpoint_admission_refusals()
+            .unwrap(),
+        Some(0)
+    );
+}

@@ -5724,7 +5724,11 @@ compactions; the unsynced limits run a checkpoint inline; the change-log window 
 the last durable epoch under graph writes with a small window; a file or directory sync that fails during a
 checkpoint (injected through `DeferredSyncScope::inject_sync_fault`) leaves the synced selector, the pending
 counters and the covered epoch untouched, reports the error and leaves no temporary link, and the next
-successful checkpoint advances the synced selector. Replay with
+successful checkpoint advances the synced selector; with every Background I/O slot held by another
+Background task (a device whose Background depth is one) the checkpoint is refused retryably with
+`io_saturated` and the refusal count rises, and after `CHECKPOINT_STARVATION_REFUSALS` (3) refusals in a row
+the next one is admitted in the Foreground pool and records the synced selector, while a checkpoint admitted
+before that resets the count to zero. Replay with
 `cargo test --locked -p hawdb-storage --lib deferred_scope_tests`,
 `cargo test --locked -p hawdb-search --lib synced_selector_protects` and
 `cargo test --locked -p hawdb --all-features --lib search_projection_checkpoint_sync_tests`.
