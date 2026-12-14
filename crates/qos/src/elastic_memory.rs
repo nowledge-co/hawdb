@@ -266,6 +266,11 @@ impl ElasticMemoryPool {
             .store(enabled, Ordering::Release);
     }
 
+    /// Returns whether exact external state is enabled for supported graph plans.
+    pub fn external_graph_spill(&self) -> bool {
+        self.inner.external_graph_spill.load(Ordering::Acquire)
+    }
+
     /// The backing governor, if this pool participates in process admission.
     pub fn governor(&self) -> Option<&RuntimeGovernor> {
         self.inner.governor.as_ref()

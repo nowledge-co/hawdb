@@ -587,3 +587,30 @@ no source identity is inferred from a binary filename or matching Git revision.
 Replay: `python3 -B -m unittest discover -s docs/benchmarks/elastic-query-memory -p test_source_receipt.py`.
 Controls reject foreign roots at identical revisions, stale digests/revisions,
 changed source during verification and missing inputs.
+
+Unified V2 embedded activation and transparent routing are owned by
+`elastic_query::tests::elastic_v2_slot_concurrent_install_and_clear_keeps_enabled_flag_consistent`,
+`elastic_query::tests::elastic_v2_slot_binding_clear_holds_read_guard_across_replacement`,
+`embedded::tests::unified_elastic_v2_routes_reads_and_mutations_transparently_and_rolls_back_cleanly`,
+`embedded::tests::unified_elastic_v2_persistent_cache_cooperation_serves_cold_and_warm_out_of_core_reads`,
+`embedded::tests::unified_elastic_v2_persistent_single_owner_rejects_cache_cooperation_and_preserves_prior_state`,
+`embedded_tokio::tests::tokio_unified_elastic_v2_handles_mixed_reads_mutations_and_nonblocking_rollback`,
+and `embedded_tokio::tests::tokio_unified_elastic_v2_persistent_single_owner_concurrent_toggle_and_replacement`
+in the existing `//:hawdb_unit_general_tests` lane (native, `tokio-runtime`).
+They cover explicit `ElasticV2Config` validation (including rejecting
+`cache_floor >= pool_bytes`, clamping default cache floors below `pool_bytes`,
+and fail-closed rejection of `max_owners < 2` before attaching persistent cache
+cooperation while preserving single-owner operation without cache cooperation
+and keeping prior routes/cache usable on rejection), single-call activation
+(`open_with_elastic_v2`, `open_owned_with_elastic_v2`,
+`open_borrowed_with_elastic_v2`, `enable_elastic_v2`), transparent read/mutation
+routing without double planning, foreign memory-reservation bypass, cold/warm
+out-of-core segment cache hits under V2, one-shot persistent cache re-attach
+refusal vs `without_cache_cooperation()` re-enable, typed cancellation and
+`TokioTaskError::Operation(HawDBError::ResourceBudgetExceeded)` parity, live
+non-blocking rollback via `disable_elastic_v2`, concurrent `enable`/`disable`
+slot flag serialization, `with_embedded_mut` handle-replacement slot isolation
+in both directions (including overlapping concurrent `disable_elastic_v2` vs
+replacement and immediate re-enable on the detached handle), and final
+zero-byte settlement.
+Replay: `cargo test --locked -p hawdb --features tokio-runtime --lib -- elastic_v2_slot unified_elastic_v2 tokio_unified_elastic_v2 --test-threads=1`.

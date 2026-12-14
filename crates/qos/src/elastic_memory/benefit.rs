@@ -8,7 +8,7 @@ use std::num::NonZeroU8;
 /// Optional bounded weighting above protected floors. No observation or stale
 /// observations reproduce V1; aged active queries converge to the same weight
 /// as the most valuable phase. Cache owners retain weight one.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ElasticBenefitPolicy {
     freshness: Duration,
     aging: Duration,

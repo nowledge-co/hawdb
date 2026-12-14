@@ -5,10 +5,15 @@
 
 use crate::{Database, HawDBError, QueryOutput, QueryRequest, RuntimeTaskContext};
 use hawdb_core::time::{Duration, Instant};
+use hawdb_core::{ResourceBudgetError, ResourceBudgetKind, ResourceBudgetScope};
 use hawdb_executor::memory::ExecutionMemoryRequirements;
-use hawdb_qos::unstable::{ElasticMemoryError, ElasticMemoryPool, ElasticQueryMemorySnapshot};
-use hawdb_qos::{RuntimeAdmissionWaitError, RuntimeWorkPriority};
-use std::num::NonZeroU64;
+use hawdb_qos::unstable::{
+    ElasticBenefitPolicy, ElasticMemoryError, ElasticMemoryPool, ElasticQueryMemorySnapshot,
+};
+use hawdb_qos::{RuntimeAdmissionWaitError, RuntimeGovernor, RuntimeWorkPriority};
+use std::num::{NonZeroU64, NonZeroU8, NonZeroUsize};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, RwLock};
 
 pub(crate) mod observation;
 use observation::ObservationGuard;
@@ -28,6 +33,382 @@ pub fn attach_elastic_cache(
     reclaim_batch: NonZeroU64,
 ) -> Result<(), ElasticQueryError> {
     database.attach_elastic_segment_cache(pool, floor, reclaim_batch)
+}
+
+/// Default elastic pool grant quantum (4 KiB, clamped to `pool_bytes`).
+pub const DEFAULT_ELASTIC_V2_QUANTUM_BYTES: u64 = 4 * 1024;
+/// Default bounded concurrent/retained owner inventory for a unified V2 domain.
+pub const DEFAULT_ELASTIC_V2_MAX_OWNERS: usize = 64;
+/// Default admission wait timeout for elastic read queries.
+pub const DEFAULT_ELASTIC_V2_ADMISSION_TIMEOUT: Duration = Duration::from_secs(30);
+/// Default protected clean-cache floor (4 KiB, clamped to cache and pool limits).
+pub const DEFAULT_ELASTIC_V2_CACHE_FLOOR_BYTES: u64 = 4 * 1024;
+/// Default clean-cache reclaim batch (64 KiB, clamped to cache and pool limits).
+pub const DEFAULT_ELASTIC_V2_CACHE_RECLAIM_BATCH_BYTES: u64 = 64 * 1024;
+
+/// Unified host configuration for the V2 elastic memory domain (governed query
+/// pool + clean segment cache cooperation + benefit-aware scheduling + external
+/// shortest-path graph state). All byte limits are explicit host choices; no
+/// fraction of installed physical RAM is inferred.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ElasticV2Config {
+    pool_bytes: NonZeroU64,
+    quantum_bytes: NonZeroU64,
+    max_owners: NonZeroUsize,
+    initial_bytes: NonZeroU64,
+    hard_bytes: NonZeroU64,
+    admission_timeout: Duration,
+    benefit_policy: Option<ElasticBenefitPolicy>,
+    external_graph_spill: bool,
+    cache_cooperation: Option<(NonZeroU64, NonZeroU64)>,
+}
+
+impl ElasticV2Config {
+    /// Creates a unified V2 configuration with explicit pool, initial target,
+    /// and per-query hard ceiling. Defaults enable benefit-aware scheduling
+    /// (1 s freshness, 5 s aging, max weight 4), external graph spill, and
+    /// clean segment cache cooperation (clamped automatically to cache capacity
+    /// on persistent databases and skipped on in-memory databases).
+    pub fn new(
+        pool_bytes: NonZeroU64,
+        initial_bytes: NonZeroU64,
+        hard_bytes: NonZeroU64,
+    ) -> Result<Self, ElasticMemoryError> {
+        if initial_bytes > hard_bytes || hard_bytes > pool_bytes {
+            return Err(ElasticMemoryError::InvalidPolicy);
+        }
+        let quantum_bytes = NonZeroU64::new(DEFAULT_ELASTIC_V2_QUANTUM_BYTES.min(pool_bytes.get()))
+            .expect("clamped quantum is non-zero");
+        let max_owners =
+            NonZeroUsize::new(DEFAULT_ELASTIC_V2_MAX_OWNERS).expect("default max owners > 0");
+        let benefit_policy = Some(
+            ElasticBenefitPolicy::new(
+                Duration::from_secs(1),
+                Duration::from_secs(5),
+                NonZeroU8::new(4).expect("weight 4 is non-zero"),
+            )
+            .expect("default V2 benefit policy is valid"),
+        );
+        let cache_cooperation = if pool_bytes.get() >= 2 {
+            let max_default_floor = (pool_bytes.get() / 4).max(1);
+            let cache_floor =
+                NonZeroU64::new(DEFAULT_ELASTIC_V2_CACHE_FLOOR_BYTES.min(max_default_floor))
+                    .expect("clamped cache floor is non-zero");
+            let cache_batch =
+                NonZeroU64::new(DEFAULT_ELASTIC_V2_CACHE_RECLAIM_BATCH_BYTES.min(pool_bytes.get()))
+                    .expect("clamped cache batch is non-zero");
+            Some((cache_floor, cache_batch))
+        } else {
+            None
+        };
+        Ok(Self {
+            pool_bytes,
+            quantum_bytes,
+            max_owners,
+            initial_bytes,
+            hard_bytes,
+            admission_timeout: DEFAULT_ELASTIC_V2_ADMISSION_TIMEOUT,
+            benefit_policy,
+            external_graph_spill: true,
+            cache_cooperation,
+        })
+    }
+
+    pub fn with_quantum_bytes(mut self, quantum_bytes: NonZeroU64) -> Self {
+        self.quantum_bytes = quantum_bytes;
+        self
+    }
+
+    pub fn with_max_owners(mut self, max_owners: NonZeroUsize) -> Self {
+        self.max_owners = max_owners;
+        self
+    }
+
+    pub fn with_admission_timeout(mut self, admission_timeout: Duration) -> Self {
+        self.admission_timeout = admission_timeout;
+        self
+    }
+
+    pub fn with_benefit_policy(mut self, benefit_policy: Option<ElasticBenefitPolicy>) -> Self {
+        self.benefit_policy = benefit_policy;
+        self
+    }
+
+    pub fn with_external_graph_spill(mut self, enabled: bool) -> Self {
+        self.external_graph_spill = enabled;
+        self
+    }
+
+    pub fn with_cache_cooperation(
+        mut self,
+        floor_bytes: NonZeroU64,
+        reclaim_batch_bytes: NonZeroU64,
+    ) -> Result<Self, ElasticMemoryError> {
+        if floor_bytes >= self.pool_bytes {
+            return Err(ElasticMemoryError::InvalidPolicy);
+        }
+        self.cache_cooperation = Some((floor_bytes, reclaim_batch_bytes));
+        Ok(self)
+    }
+
+    pub fn without_cache_cooperation(mut self) -> Self {
+        self.cache_cooperation = None;
+        self
+    }
+
+    pub const fn pool_bytes(&self) -> NonZeroU64 {
+        self.pool_bytes
+    }
+
+    pub const fn quantum_bytes(&self) -> NonZeroU64 {
+        self.quantum_bytes
+    }
+
+    pub const fn max_owners(&self) -> NonZeroUsize {
+        self.max_owners
+    }
+
+    pub const fn initial_bytes(&self) -> NonZeroU64 {
+        self.initial_bytes
+    }
+
+    pub const fn hard_bytes(&self) -> NonZeroU64 {
+        self.hard_bytes
+    }
+
+    pub const fn admission_timeout(&self) -> Duration {
+        self.admission_timeout
+    }
+
+    pub const fn benefit_policy(&self) -> Option<ElasticBenefitPolicy> {
+        self.benefit_policy
+    }
+
+    pub const fn external_graph_spill(&self) -> bool {
+        self.external_graph_spill
+    }
+
+    pub fn cache_floor_bytes(&self) -> Option<NonZeroU64> {
+        self.cache_cooperation.map(|(floor, _)| floor)
+    }
+
+    pub fn cache_reclaim_batch_bytes(&self) -> Option<NonZeroU64> {
+        self.cache_cooperation.map(|(_, batch)| batch)
+    }
+
+    pub fn query_options(&self) -> ElasticQueryOptions {
+        ElasticQueryOptions {
+            initial_bytes: self.initial_bytes,
+            hard_bytes: self.hard_bytes,
+            admission_timeout: self.admission_timeout,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct ElasticV2Domain {
+    pub(crate) pool: ElasticMemoryPool,
+    pub(crate) options: ElasticQueryOptions,
+}
+
+impl ElasticV2Domain {
+    pub(crate) fn activate(
+        database: &Database,
+        governor: RuntimeGovernor,
+        config: ElasticV2Config,
+    ) -> Result<Self, ElasticQueryError> {
+        let cache_attachment = if let Some((floor, reclaim_batch)) = config.cache_cooperation
+            && let Some(cache_snap) = database
+                .segment_cache_snapshot()
+                .map_err(ElasticQueryError::Query)?
+            && cache_snap.capacity_bytes > 0
+            && config.pool_bytes.get() >= 2
+        {
+            if config.max_owners.get() < 2 {
+                return Err(ElasticQueryError::Memory(ElasticMemoryError::InvalidPolicy));
+            }
+            let max_cache = cache_snap.capacity_bytes.min(config.pool_bytes.get());
+            let max_floor = max_cache.min(config.pool_bytes.get() - 1);
+            let eff_floor = NonZeroU64::new(floor.get().min(max_floor).max(1))
+                .expect("clamped cache floor is non-zero");
+            let eff_batch = NonZeroU64::new(reclaim_batch.get().min(max_cache).max(1))
+                .expect("clamped cache reclaim batch is non-zero");
+            Some((eff_floor, eff_batch))
+        } else {
+            None
+        };
+        let pool = ElasticMemoryPool::new_governed(
+            governor,
+            config.pool_bytes,
+            config.quantum_bytes,
+            config.max_owners,
+        )
+        .map_err(ElasticQueryError::Memory)?;
+        pool.set_benefit_policy(config.benefit_policy);
+        pool.set_external_graph_spill(config.external_graph_spill);
+        if let Some((eff_floor, eff_batch)) = cache_attachment {
+            database.attach_elastic_segment_cache(&pool, eff_floor, eff_batch)?;
+        }
+        Ok(Self {
+            pool,
+            options: config.query_options(),
+        })
+    }
+}
+
+/// Shared non-blocking handle for live V2 domain activation and rollback across
+/// [`crate::HawDBEmbedded`] and [`crate::HawDBTokioEmbedded`].
+#[derive(Debug, Default)]
+pub(crate) struct ElasticV2Slot {
+    enabled: AtomicBool,
+    domain: RwLock<Option<Arc<ElasticV2Domain>>>,
+}
+
+impl ElasticV2Slot {
+    #[inline]
+    pub(crate) fn is_enabled(&self) -> bool {
+        self.enabled.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn active(&self) -> Option<Arc<ElasticV2Domain>> {
+        if !self.is_enabled() {
+            return None;
+        }
+        self.domain
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+    }
+
+    pub(crate) fn install(&self, domain: Arc<ElasticV2Domain>) -> Option<Arc<ElasticV2Domain>> {
+        let mut guard = self
+            .domain
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let previous = guard.replace(domain);
+        self.enabled.store(true, Ordering::Release);
+        previous
+    }
+
+    /// Non-blocking rollback: routes all subsequent queries back to fixed
+    /// admission while allowing in-flight queries and retained result leases
+    /// to drain cleanly under their original grants.
+    pub(crate) fn clear(&self) -> Option<Arc<ElasticV2Domain>> {
+        let mut guard = self
+            .domain
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        self.enabled.store(false, Ordering::Release);
+        guard.take()
+    }
+}
+
+/// Indirection owned by [`crate::embedded_concurrent::owner::EmbeddedOwner`]
+/// and shared with [`crate::HawDBTokioEmbedded`] so full handle replacement via
+/// `with_embedded_mut` follows the replacement handle's distinct
+/// [`ElasticV2Slot`] while isolating any outgoing handle and preserving
+/// non-blocking rollback without taking the embedded mutex.
+#[derive(Debug)]
+pub(crate) struct ElasticV2SlotBinding {
+    slot: RwLock<Arc<ElasticV2Slot>>,
+}
+
+impl ElasticV2SlotBinding {
+    pub(crate) fn new(slot: Arc<ElasticV2Slot>) -> Self {
+        Self {
+            slot: RwLock::new(slot),
+        }
+    }
+
+    #[cfg(all(test, feature = "tokio-runtime"))]
+    pub(crate) fn is_enabled(&self) -> bool {
+        self.slot
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .is_enabled()
+    }
+
+    #[cfg(feature = "tokio-runtime")]
+    pub(crate) fn active(&self) -> Option<Arc<ElasticV2Domain>> {
+        self.slot
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .active()
+    }
+
+    #[cfg(feature = "tokio-runtime")]
+    pub(crate) fn clear(&self) -> Option<Arc<ElasticV2Domain>> {
+        self.slot
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clear()
+    }
+
+    pub(crate) fn follow_replacement(&self, replacement: Arc<ElasticV2Slot>) {
+        if Arc::ptr_eq(
+            &self
+                .slot
+                .read()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()),
+            &replacement,
+        ) {
+            return;
+        }
+        let mut guard = self
+            .slot
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if Arc::ptr_eq(&*guard, &replacement) {
+            return;
+        }
+        let retired_replacement = replacement.clear();
+        let previous = std::mem::replace(&mut *guard, replacement);
+        let retired_previous = previous.clear();
+        drop(guard);
+        drop((retired_replacement, retired_previous));
+    }
+}
+
+pub(crate) fn elastic_memory_error_to_hawdb_error(
+    error: ElasticMemoryError,
+    domain: &ElasticV2Domain,
+) -> HawDBError {
+    match error {
+        ElasticMemoryError::Stopped(reason) => HawDBError::RuntimeTaskStopped(reason),
+        ElasticMemoryError::Governor(error) => HawDBError::from(error),
+        ElasticMemoryError::HardLimit => HawDBError::from(ResourceBudgetError {
+            resource: ResourceBudgetKind::MemoryBytes,
+            scope: ResourceBudgetScope::Query,
+            owner: "elastic query memory".to_string(),
+            memory_class: None,
+            requested: 0,
+            used: 0,
+            budget: domain.options.hard_bytes.get(),
+            budget_option: "ElasticV2Config.hard_bytes",
+            message: format!("elastic query memory admission failed: {error}"),
+            retryable: false,
+        }),
+        ElasticMemoryError::Capacity | ElasticMemoryError::TimedOut => {
+            let snapshot = domain.pool.snapshot();
+            HawDBError::from(ResourceBudgetError {
+                resource: ResourceBudgetKind::MemoryBytes,
+                scope: ResourceBudgetScope::SharedPool,
+                owner: "elastic query memory".to_string(),
+                memory_class: None,
+                requested: 0,
+                used: snapshot.granted_bytes,
+                budget: snapshot.limit_bytes,
+                budget_option: "ElasticV2Config.pool_bytes",
+                message: format!("elastic query memory admission failed: {error}"),
+                retryable: true,
+            })
+        }
+        ElasticMemoryError::InvalidPolicy
+        | ElasticMemoryError::Closed
+        | ElasticMemoryError::IdentityExhausted => {
+            HawDBError::Execution(format!("elastic query memory error: {error}"))
+        }
+    }
 }
 
 /// Explicit host choices; no percentage of installed RAM is inferred.
@@ -172,6 +553,41 @@ fn query_elastic_inner(
             .ok_or(ElasticQueryError::Memory(ElasticMemoryError::InvalidPolicy))?;
         prepared = prepared.with_planning_memory(memory);
     }
+    execute_prepared_elastic_sync(
+        database,
+        prepared,
+        requirements,
+        request,
+        context,
+        ElasticSyncExecution {
+            pool,
+            options,
+            deadline,
+        },
+        observation,
+    )
+}
+
+pub(crate) struct ElasticSyncExecution<'a> {
+    pub(crate) pool: &'a ElasticMemoryPool,
+    pub(crate) options: ElasticQueryOptions,
+    pub(crate) deadline: Instant,
+}
+
+pub(crate) fn execute_prepared_elastic_sync(
+    database: &mut Database,
+    prepared: crate::api::PreparedRuntimeQuery,
+    requirements: ExecutionMemoryRequirements,
+    request: QueryRequest<'_>,
+    context: RuntimeTaskContext,
+    exec: ElasticSyncExecution<'_>,
+    observation: &mut ObservationGuard,
+) -> Result<ElasticQueryOutput, ElasticQueryError> {
+    let ElasticSyncExecution {
+        pool,
+        options,
+        deadline,
+    } = exec;
     let execution_request = pool.governor().map(|governor| {
         // One execution lane until simultaneous parallel floors are admitted.
         // Memory is owned by the query grant, not by the execution permit.
@@ -245,4 +661,212 @@ fn query_elastic_inner(
         requirements,
         memory,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Barrier;
+
+    #[test]
+    fn elastic_v2_slot_concurrent_install_and_clear_keeps_enabled_flag_consistent() {
+        let pool = ElasticMemoryPool::new(
+            NonZeroU64::new(64 << 10).unwrap(),
+            NonZeroU64::new(4 << 10).unwrap(),
+            NonZeroUsize::new(4).unwrap(),
+        )
+        .unwrap();
+        let options = ElasticQueryOptions::new(
+            NonZeroU64::new(4 << 10).unwrap(),
+            NonZeroU64::new(32 << 10).unwrap(),
+            Duration::from_secs(1),
+        )
+        .unwrap();
+        let domain = Arc::new(ElasticV2Domain { pool, options });
+        let slot = Arc::new(ElasticV2Slot::default());
+
+        for _ in 0..256 {
+            let start = Arc::new(Barrier::new(2));
+            let s1 = Arc::clone(&slot);
+            let d1 = Arc::clone(&domain);
+            let b1 = Arc::clone(&start);
+            let installer = std::thread::spawn(move || {
+                b1.wait();
+                for _ in 0..32 {
+                    s1.install(Arc::clone(&d1));
+                }
+            });
+            let s2 = Arc::clone(&slot);
+            let b2 = Arc::clone(&start);
+            let clearer = std::thread::spawn(move || {
+                b2.wait();
+                for _ in 0..32 {
+                    s2.clear();
+                }
+            });
+            installer.join().unwrap();
+            clearer.join().unwrap();
+
+            let enabled = slot.is_enabled();
+            let active = slot.active().is_some();
+            assert_eq!(
+                enabled, active,
+                "ElasticV2Slot enabled flag diverged from stored domain after concurrent install/clear"
+            );
+        }
+    }
+
+    #[cfg(feature = "tokio-runtime")]
+    #[test]
+    fn elastic_v2_slot_binding_clear_holds_read_guard_across_replacement() {
+        use std::sync::TryLockError;
+
+        let make_domain = |limit_kib: u64| {
+            let pool = ElasticMemoryPool::new(
+                NonZeroU64::new(limit_kib << 10).unwrap(),
+                NonZeroU64::new(4 << 10).unwrap(),
+                NonZeroUsize::new(4).unwrap(),
+            )
+            .unwrap();
+            let options = ElasticQueryOptions::new(
+                NonZeroU64::new(4 << 10).unwrap(),
+                NonZeroU64::new(32 << 10).unwrap(),
+                Duration::from_secs(1),
+            )
+            .unwrap();
+            Arc::new(ElasticV2Domain { pool, options })
+        };
+
+        let domain_initial = make_domain(64);
+        let domain_detached = make_domain(128);
+
+        // Deterministic interleaving: pause `slot_a.clear()` via `slot_a.domain.write()`
+        // and verify `binding.clear()` retains `binding.slot.read()` across the inner
+        // clear so `follow_replacement` cannot detach `slot_a` mid-operation.
+        {
+            let slot_a = Arc::new(ElasticV2Slot::default());
+            slot_a.install(Arc::clone(&domain_initial));
+            let slot_b = Arc::new(ElasticV2Slot::default());
+            let binding = Arc::new(ElasticV2SlotBinding::new(Arc::clone(&slot_a)));
+
+            let pause_slot_a = slot_a.domain.write().unwrap();
+
+            let clear_binding = Arc::clone(&binding);
+            let clearer_started = Arc::new(AtomicBool::new(false));
+            let clearer_started_flag = Arc::clone(&clearer_started);
+            let clearer = std::thread::spawn(move || {
+                clearer_started_flag.store(true, Ordering::Release);
+                clear_binding.clear()
+            });
+
+            while !clearer_started.load(Ordering::Acquire) {
+                std::thread::yield_now();
+            }
+            let deadline = Instant::now() + Duration::from_secs(2);
+            let mut observed_read_guard_held = false;
+            while Instant::now() < deadline {
+                match binding.slot.try_write() {
+                    Err(TryLockError::WouldBlock) => {
+                        observed_read_guard_held = true;
+                        break;
+                    }
+                    Ok(guard) => {
+                        drop(guard);
+                        std::thread::yield_now();
+                    }
+                    Err(TryLockError::Poisoned(_)) => panic!("binding lock poisoned"),
+                }
+            }
+            assert!(
+                observed_read_guard_held,
+                "ElasticV2SlotBinding::clear must hold the binding read guard across slot.clear()"
+            );
+
+            let replace_binding = Arc::clone(&binding);
+            let replace_slot_b = Arc::clone(&slot_b);
+            let detached_slot_a = Arc::clone(&slot_a);
+            let detached_domain = Arc::clone(&domain_detached);
+            let replace_completed = Arc::new(AtomicBool::new(false));
+            let replace_completed_flag = Arc::clone(&replace_completed);
+            let replacer = std::thread::spawn(move || {
+                replace_binding.follow_replacement(replace_slot_b);
+                detached_slot_a.install(detached_domain);
+                replace_completed_flag.store(true, Ordering::Release);
+            });
+
+            for _ in 0..32 {
+                std::thread::yield_now();
+            }
+            assert!(
+                !replace_completed.load(Ordering::Acquire),
+                "follow_replacement must wait until in-flight binding.clear() finishes"
+            );
+
+            drop(pause_slot_a);
+            let removed = clearer.join().unwrap();
+            replacer.join().unwrap();
+
+            assert!(
+                removed
+                    .as_ref()
+                    .is_some_and(|domain| Arc::ptr_eq(domain, &domain_initial)),
+                "concurrent binding.clear() must remove only the original domain, never the detached handle's new domain"
+            );
+            assert!(
+                slot_a
+                    .active()
+                    .as_ref()
+                    .is_some_and(|domain| Arc::ptr_eq(domain, &domain_detached)),
+                "detached slot must retain its freshly installed domain"
+            );
+            assert!(!binding.is_enabled());
+            assert!(binding.active().is_none());
+        }
+
+        // High-contention overlapping clear vs follow_replacement + detached install.
+        for _ in 0..256 {
+            let slot_a = Arc::new(ElasticV2Slot::default());
+            slot_a.install(Arc::clone(&domain_initial));
+            let slot_b = Arc::new(ElasticV2Slot::default());
+            let binding = Arc::new(ElasticV2SlotBinding::new(Arc::clone(&slot_a)));
+            let barrier = Arc::new(Barrier::new(2));
+
+            let b1 = Arc::clone(&barrier);
+            let clear_binding = Arc::clone(&binding);
+            let clearer = std::thread::spawn(move || {
+                b1.wait();
+                clear_binding.clear()
+            });
+
+            let b2 = Arc::clone(&barrier);
+            let replace_binding = Arc::clone(&binding);
+            let replace_slot_b = Arc::clone(&slot_b);
+            let detached_slot_a = Arc::clone(&slot_a);
+            let detached_domain = Arc::clone(&domain_detached);
+            let replacer = std::thread::spawn(move || {
+                b2.wait();
+                replace_binding.follow_replacement(replace_slot_b);
+                detached_slot_a.install(detached_domain);
+            });
+
+            let removed = clearer.join().unwrap();
+            replacer.join().unwrap();
+
+            assert!(
+                removed
+                    .as_ref()
+                    .is_none_or(|domain| !Arc::ptr_eq(domain, &domain_detached)),
+                "Tokio disable must never remove a domain installed on the detached handle"
+            );
+            assert!(
+                slot_a
+                    .active()
+                    .as_ref()
+                    .is_some_and(|domain| Arc::ptr_eq(domain, &domain_detached)),
+                "detached handle's freshly installed domain must remain active"
+            );
+            assert_eq!(binding.is_enabled(), binding.active().is_some());
+            assert!(binding.active().is_none());
+        }
+    }
 }
