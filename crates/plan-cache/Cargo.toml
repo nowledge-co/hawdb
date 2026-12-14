@@ -20,3 +20,6 @@ hawdb-optimizer-graph = { path = "../optimizer-graph", version = "0.50.0" }
 [features]
 default = []
 loom-tests = []
+
+[lints]
+workspace = true

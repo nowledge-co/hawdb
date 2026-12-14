@@ -13,6 +13,7 @@
 // limitations under the License.
 
 #![deny(unsafe_code)]
+#![cfg_attr(not(test), warn(clippy::print_stdout, clippy::print_stderr))]
 
 mod device;
 mod elastic_memory;

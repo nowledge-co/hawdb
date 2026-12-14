@@ -136,7 +136,7 @@ impl CheckpointBlockPlan {
     /// Builds the ordered block table for this plan. A mixed generation table
     /// is built from the entries of each plan in block-kind order.
     pub fn table(&self) -> Result<CheckpointBlockTable, CheckpointBlockPlanError> {
-        CheckpointBlockTable::new(self.entries().cloned().collect()).map_err(Into::into)
+        CheckpointBlockTable::new(self.entries().copied().collect()).map_err(Into::into)
     }
 }
 

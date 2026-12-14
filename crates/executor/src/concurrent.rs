@@ -1049,7 +1049,6 @@ where
     prefer_recorded_resource_error(result, resource_failure)
 }
 
-#[allow(clippy::too_many_arguments)]
 fn ingest_single_wave_message<R, C>(
     message: OrderedWorkerMessage<R>,
     reorder: &mut [Option<R>],
@@ -1131,7 +1130,6 @@ fn prefer_recorded_resource_error(
     result
 }
 
-#[allow(clippy::too_many_arguments)]
 fn drain_ready_prefix<R, C>(
     reorder: &mut [Option<R>],
     reorder_len: &mut usize,

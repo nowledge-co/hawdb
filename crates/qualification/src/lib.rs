@@ -15,6 +15,7 @@
 //! Typed revision-bound qualification workloads for CI and production replicas.
 
 #![forbid(unsafe_code)]
+#![cfg_attr(not(test), warn(clippy::print_stdout, clippy::print_stderr))]
 
 mod content_store_memory_profile;
 mod content_store_row_pages;

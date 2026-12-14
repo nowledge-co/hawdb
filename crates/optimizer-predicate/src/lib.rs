@@ -14,6 +14,8 @@
 
 //! Search predicate normalization and pushdown contracts.
 
+#![cfg_attr(not(test), warn(clippy::print_stdout, clippy::print_stderr))]
+
 pub mod predicate;
 pub use predicate::{
     normalize_search_enum_value, push_search_predicates, search_field_is_enum_like, SearchFieldRef,

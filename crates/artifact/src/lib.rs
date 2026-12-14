@@ -16,6 +16,8 @@
 
 //! Contracts between the embedded database and external artifact runtimes.
 
+#![cfg_attr(not(test), warn(clippy::print_stdout, clippy::print_stderr))]
+
 use hawdb_core::{Result, Value};
 use hawdb_executor::{QueryOutput, Row};
 use hawdb_qos::{WorkClass, WorkRequest};

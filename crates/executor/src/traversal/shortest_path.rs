@@ -333,7 +333,6 @@ pub(super) fn visit_shortest_paths(
     })
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(super) fn search_shortest_paths(
     store: &dyn GraphExecutionRead,
     search: ShortestPathSearch<'_>,

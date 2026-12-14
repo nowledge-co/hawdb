@@ -19,6 +19,8 @@
 //! Graph storage, transactions, and embedded runtime ownership remain with
 //! the root HawDB facade.
 
+#![cfg_attr(not(test), warn(clippy::print_stdout, clippy::print_stderr))]
+
 mod graph;
 mod maintenance;
 mod read_snapshot;

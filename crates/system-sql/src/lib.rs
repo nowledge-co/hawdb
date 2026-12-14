@@ -18,6 +18,8 @@
 //! The embedded facade supplies a snapshot of its live state and retains all
 //! database lifecycle and transaction coordination.
 
+#![cfg_attr(not(test), warn(clippy::print_stdout, clippy::print_stderr))]
+
 use hawdb_core::time::{SystemTime, UNIX_EPOCH};
 use hawdb_core::{
     Catalog, ConstraintKind, ConstraintSubject, GraphStatistics, HawDBError, IndexKind,

@@ -481,9 +481,8 @@ pub(super) fn assert_projection_scores(
             .iter()
             .filter(|(_, _, bag)| bag.contains_key(term))
             .count();
-        let inverse_frequency = (1.0
-            + (documents.len() as f64 - frequency as f64 + 0.5) / (frequency as f64 + 0.5))
-            .ln();
+        let inverse_frequency =
+            ((documents.len() as f64 - frequency as f64 + 0.5) / (frequency as f64 + 0.5)).ln_1p();
         let mut expected = BTreeMap::new();
         for (id, len, bag) in &bags {
             if let Some(frequency) = bag.get(term) {

@@ -14,6 +14,8 @@
 
 //! Storage-neutral relational statement compilation and execution contracts.
 
+#![cfg_attr(not(test), warn(clippy::print_stdout, clippy::print_stderr))]
+
 #[doc(hidden)]
 pub mod aggregate;
 mod append;

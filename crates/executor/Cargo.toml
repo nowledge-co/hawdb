@@ -32,3 +32,6 @@ harness = false
 [[bench]]
 name = "morsel_concurrent_hotpaths"
 harness = false
+
+[lints]
+workspace = true

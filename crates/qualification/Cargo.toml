@@ -58,3 +58,6 @@ path = "src/bin/graph_storage_qualification.rs"
 
 [dev-dependencies]
 hawdb-storage = { path = "../storage", version = "0.50.0", default-features = false, features = ["test-zstd"] }
+
+[lints]
+workspace = true

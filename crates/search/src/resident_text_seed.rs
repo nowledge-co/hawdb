@@ -307,9 +307,8 @@ impl SearchIndex {
                 if frequency == 0 || df == 0 {
                     continue;
                 }
-                let idf = (1.0
-                    + (corpus_document_count as f64 - df as f64 + 0.5) / (df as f64 + 0.5))
-                    .ln();
+                let idf =
+                    ((corpus_document_count as f64 - df as f64 + 0.5) / (df as f64 + 0.5)).ln_1p();
                 let frequency = frequency as f64;
                 let denominator = frequency
                     + BM25_K1

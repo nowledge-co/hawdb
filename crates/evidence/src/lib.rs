@@ -14,6 +14,8 @@
 
 //! Production qualification, recovery, and redacted diagnostic evidence.
 
+#![cfg_attr(not(test), warn(clippy::print_stdout, clippy::print_stderr))]
+
 mod access_control;
 #[doc(hidden)]
 pub mod background_maintenance_evidence;

@@ -24,6 +24,8 @@
 //! Zstd contexts also use that selection through explicit allocation callbacks.
 //! Mappings and independently linked native dependencies have separate ownership.
 
+#![cfg_attr(not(test), warn(clippy::print_stdout, clippy::print_stderr))]
+
 pub use hawdb_core::error::{DiskCapacityError, DiskCapacityErrorKind, DiskCapacityRecovery};
 pub use hawdb_storage::pressure::{
     DiskCapacityPolicy, DiskCapacitySnapshot, DiskCapacityState, DiskCapacityThresholds,

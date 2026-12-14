@@ -14,6 +14,8 @@
 
 //! Typed storage resource-profile evidence for embedded HawDB hosts.
 
+#![cfg_attr(not(test), warn(clippy::print_stdout, clippy::print_stderr))]
+
 use hawdb_core::{HawDBError, Result};
 use hawdb_evidence::{
     production_evidence_blocker_codes, ProductionEvidenceBinding, ProductionQualificationIdentity,

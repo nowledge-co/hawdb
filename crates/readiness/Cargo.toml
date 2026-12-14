@@ -24,3 +24,6 @@ hawdb-storage = { path = "../storage", version = "0.50.0", default-features = fa
 
 [dev-dependencies]
 hawdb-storage = { path = "../storage", version = "0.50.0", default-features = false, features = ["test-zstd"] }
+
+[lints]
+workspace = true

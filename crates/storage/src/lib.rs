@@ -14,6 +14,8 @@
 
 // Let the embedded graph kernel keep addressing this crate as `hawdb_storage`
 // after moving in: its sources predate the move and are kept verbatim.
+
+#![cfg_attr(not(test), warn(clippy::print_stdout, clippy::print_stderr))]
 extern crate self as hawdb_storage;
 
 #[cfg(all(test, not(target_arch = "wasm32")))]

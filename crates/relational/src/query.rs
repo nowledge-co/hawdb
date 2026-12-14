@@ -722,7 +722,6 @@ fn execute_select_statement<'a, R: RelationalQueryStoreReader>(
     )
 }
 
-#[allow(clippy::too_many_arguments)]
 fn execute_select_statement_with_filter<'a, R: RelationalQueryStoreReader>(
     mut select: SelectStatement,
     parameters: &[Value],

@@ -138,10 +138,9 @@ impl<'a> Scorer<'a> {
             if frequency == 0 || document_frequency == 0 {
                 continue;
             }
-            let idf = (1.0
-                + (self.document_count as f64 - document_frequency as f64 + 0.5)
-                    / (document_frequency as f64 + 0.5))
-                .ln();
+            let idf = ((self.document_count as f64 - document_frequency as f64 + 0.5)
+                / (document_frequency as f64 + 0.5))
+                .ln_1p();
             let frequency = frequency as f64;
             let denominator =
                 frequency + BM25_K1 * (1.0 - BM25_B + BM25_B * document_len / average_document_len);

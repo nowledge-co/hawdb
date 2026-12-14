@@ -470,7 +470,6 @@ fn prepare_existence_query(
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(super) fn execute_select_with_subqueries<'a, R: RelationalQueryStoreReader>(
     select: SelectStatement,
     parameters: &'a [Value],

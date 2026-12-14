@@ -539,7 +539,7 @@ impl OptimizerCatalog {
             Value::Int(_) => Some(PropertyType::Int),
             Value::String(_) => Some(PropertyType::String),
             Value::Bool(_) => Some(PropertyType::Bool),
-            _ => self.parameter_scalar_types.get(value).cloned(),
+            _ => self.parameter_scalar_types.get(value).copied(),
         }
     }
 

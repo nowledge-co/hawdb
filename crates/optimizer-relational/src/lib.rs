@@ -14,6 +14,8 @@
 
 //! Relational access costing, join enumeration, and sargability.
 
+#![cfg_attr(not(test), warn(clippy::print_stdout, clippy::print_stderr))]
+
 mod cardinality_defaults;
 pub mod relational;
 pub mod relational_join;

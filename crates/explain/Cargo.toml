@@ -16,3 +16,6 @@ hawdb-plan-cache = { path = "../plan-cache", version = "0.50.0" }
 hawdb-qos = { path = "../qos", version = "0.50.0" }
 hawdb-storage-contracts = { path = "../storage-contracts", version = "0.50.0" }
 unicode-width = "0.2"
+
+[lints]
+workspace = true

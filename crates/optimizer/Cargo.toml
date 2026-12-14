@@ -14,3 +14,6 @@ hawdb-optimizer-graph = { path = "../optimizer-graph", version = "0.50.0" }
 hawdb-optimizer-relational = { path = "../optimizer-relational", version = "0.50.0" }
 hawdb-optimizer-predicate = { path = "../optimizer-predicate", version = "0.50.0" }
 hawdb-vector-planning = { path = "../vector-planning", version = "0.50.0" }
+
+[lints]
+workspace = true

@@ -18,3 +18,6 @@ hawdb-storage = { path = "../storage", features = ["test-support"], default-feat
 [[test]]
 name = "checkpoint_contracts"
 path = "tests/checkpoint_contracts.rs"
+
+[lints]
+workspace = true

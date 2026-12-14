@@ -14,6 +14,8 @@
 
 //! Graph catalog, costing, rewrites, lowering, and typed trace ownership.
 
+#![cfg_attr(not(test), warn(clippy::print_stdout, clippy::print_stderr))]
+
 mod cardinality_defaults;
 pub mod context;
 pub mod cost {

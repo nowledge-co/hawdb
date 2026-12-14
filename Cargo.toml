@@ -153,6 +153,23 @@ description = "An embedded Rust graph database for local data-plane workloads"
 repository = "https://github.com/nowledge-co/hawdb"
 homepage = "https://hawdb.ai"
 
+[lints]
+workspace = true
+
+[workspace.lints.rust]
+unfulfilled_lint_expectations = "warn"
+
+[workspace.lints.clippy]
+await_holding_lock = "warn"
+await_holding_refcell_ref = "warn"
+cloned_instead_of_copied = "warn"
+dbg_macro = "warn"
+float_cmp_const = "warn"
+imprecise_flops = "warn"
+rc_mutex = "warn"
+todo = "warn"
+unimplemented = "warn"
+
 [[bench]]
 name = "optimizer_smoke"
 harness = false
