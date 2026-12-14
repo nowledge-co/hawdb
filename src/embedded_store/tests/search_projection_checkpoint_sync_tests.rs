@@ -711,3 +711,137 @@ fn a_publication_after_the_clean_marker_does_not_skip_full_verification() {
         other => panic!("the torn generation was served: {other:?}"),
     }
 }
+
+/// The retirement contract of a host that keeps replayable work only the
+/// projection can serve (a repair entry for a document the graph change log
+/// does not carry): a publication whose generation is at or below the synced
+/// generation survives a power loss, one above it does not.
+#[test]
+#[cfg(feature = "background-maintenance")]
+fn the_synced_generation_says_which_publications_survive_a_power_loss() {
+    let (root, handle) = fresh_store(
+        "ckpt_sync_serial",
+        SearchProjectionDurability::AtCheckpoint,
+        None,
+    );
+    let search = root.join("search");
+    // The generation opened is durable from the start (the open baseline).
+    let baseline = handle
+        .search_projection_synced_generation()
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        baseline,
+        handle.search_projection_generation().unwrap().unwrap()
+    );
+
+    publish(&handle, BOOTSTRAP_DOCUMENTS + 1);
+    let first = handle.search_projection_generation().unwrap().unwrap();
+    assert!(first > baseline);
+    assert!(
+        handle
+            .search_projection_synced_generation()
+            .unwrap()
+            .unwrap()
+            < first,
+        "an unsynced publication must not look durable"
+    );
+    handle.checkpoint_search_projection().unwrap();
+    let synced = handle
+        .search_projection_synced_generation()
+        .unwrap()
+        .unwrap();
+    assert!(synced >= first, "{synced} vs {first}");
+
+    publish(&handle, BOOTSTRAP_DOCUMENTS + 2);
+    let second = handle.search_projection_generation().unwrap().unwrap();
+    assert!(second > synced);
+    assert_eq!(
+        handle
+            .search_projection_synced_generation()
+            .unwrap()
+            .unwrap(),
+        synced,
+        "a publication does not move the synced generation"
+    );
+
+    let image = unique_embedded_store_test_dir("ckpt_sync_serial_image");
+    power_loss_image(&search, synced, &image);
+    recover_out_of_core_projection(&image, ProjectionRecoveryOptions::default()).unwrap();
+    drop(handle);
+    let restored_root = unique_embedded_store_test_dir("ckpt_sync_serial_open");
+    std::fs::create_dir_all(&restored_root).unwrap();
+    copy_tree(&root.join("graph"), &restored_root.join("graph"));
+    copy_tree(&image, &restored_root.join("search"));
+    let reopened = open(
+        &restored_root,
+        SearchProjectionDurability::AtCheckpoint,
+        None,
+    );
+    // Retirable (serial <= synced) survived; not retirable (serial > synced) lost.
+    assert!(has_document(&reopened, BOOTSTRAP_DOCUMENTS + 1));
+    assert!(!has_document(&reopened, BOOTSTRAP_DOCUMENTS + 2));
+    assert!(reopened.search_projection_generation().unwrap().unwrap() <= synced);
+}
+
+#[test]
+#[cfg(feature = "background-maintenance")]
+fn per_publish_projection_is_durable_at_its_own_generation() {
+    let (_root, handle) = fresh_store(
+        "ckpt_sync_serial_per_publish",
+        SearchProjectionDurability::PerPublish,
+        None,
+    );
+    publish(&handle, BOOTSTRAP_DOCUMENTS + 1);
+    let generation = handle.search_projection_generation().unwrap().unwrap();
+    assert_eq!(
+        handle.search_projection_synced_generation().unwrap(),
+        Some(generation)
+    );
+}
+
+/// Generations are only comparable within one process lifetime: after a power
+/// loss the fallback restores the synced generation and the next publications
+/// are numbered from there again, so a generation that was lost is issued a
+/// second time. A host must replay what it still had waiting at open instead
+/// of comparing it with the new run's generations (documented contract).
+#[test]
+#[cfg(feature = "background-maintenance")]
+fn a_generation_lost_to_a_power_loss_is_issued_again_after_the_fallback() {
+    let (root, handle) = fresh_store(
+        "ckpt_sync_serial_reuse",
+        SearchProjectionDurability::AtCheckpoint,
+        None,
+    );
+    let search = root.join("search");
+    publish(&handle, BOOTSTRAP_DOCUMENTS + 1);
+    handle.checkpoint_search_projection().unwrap();
+    let synced = handle
+        .search_projection_synced_generation()
+        .unwrap()
+        .unwrap();
+    publish(&handle, BOOTSTRAP_DOCUMENTS + 2);
+    let lost = handle.search_projection_generation().unwrap().unwrap();
+    assert!(lost > synced);
+
+    let image = unique_embedded_store_test_dir("ckpt_sync_serial_reuse_image");
+    power_loss_image(&search, synced, &image);
+    recover_out_of_core_projection(&image, ProjectionRecoveryOptions::default()).unwrap();
+    drop(handle);
+    let restored_root = unique_embedded_store_test_dir("ckpt_sync_serial_reuse_open");
+    std::fs::create_dir_all(&restored_root).unwrap();
+    copy_tree(&root.join("graph"), &restored_root.join("graph"));
+    copy_tree(&image, &restored_root.join("search"));
+    let reopened = open(
+        &restored_root,
+        SearchProjectionDurability::AtCheckpoint,
+        None,
+    );
+    publish(&reopened, BOOTSTRAP_DOCUMENTS + 3);
+    // A different document now carries the number the lost publication had.
+    assert_eq!(
+        reopened.search_projection_generation().unwrap().unwrap(),
+        lost
+    );
+    assert!(!has_document(&reopened, BOOTSTRAP_DOCUMENTS + 2));
+}
