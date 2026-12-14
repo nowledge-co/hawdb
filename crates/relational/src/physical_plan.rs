@@ -162,25 +162,30 @@ impl RelationalPhysicalOutputSchema {
 
     pub fn ensure_matches<'a>(
         &self,
-        bindings: impl ExactSizeIterator<Item = RelationalPhysicalOutputBindingRef<'a>>,
+        bindings: impl Iterator<Item = RelationalPhysicalOutputBindingRef<'a>>,
     ) -> Result<()> {
-        if self.bindings.len() != bindings.len() {
+        let mut expected = self.bindings.iter();
+        let mut actual_count = 0usize;
+        let mut first_mismatch = None;
+        for actual in bindings {
+            actual_count += 1;
+            if first_mismatch.is_none()
+                && let Some(expected_binding) = expected.next()
+                && (expected_binding.binding != actual.binding
+                    || expected_binding.table != actual.table
+                    || expected_binding.qualifier != actual.qualifier)
+            {
+                first_mismatch = Some((expected_binding, actual));
+            }
+        }
+        if self.bindings.len() != actual_count {
             return Err(HawDBError::Execution(format!(
                 "physical join output schema has {} bindings but executor produced {}",
                 self.bindings.len(),
-                bindings.len()
+                actual_count
             )));
         }
-        if let Some((expected, actual)) =
-            self.bindings
-                .iter()
-                .zip(bindings)
-                .find(|(expected, actual)| {
-                    expected.binding != actual.binding
-                        || expected.table != actual.table
-                        || expected.qualifier != actual.qualifier
-                })
-        {
+        if let Some((expected, actual)) = first_mismatch {
             return Err(HawDBError::Execution(format!(
                 "physical join output schema binding {} is {}, but executor produced {}",
                 expected.binding.get(),
@@ -1121,7 +1126,7 @@ impl PreparedRelationalAccessPlan {
                 BindingId::new(1),
                 join.table.name.clone(),
                 right_qualifier.to_string(),
-                RelationalPhysicalAccess::Base(right_access.clone()),
+                RelationalPhysicalAccess::Base(right_access),
             );
             let selectivity = materialized_equi_join_selectivity(
                 state,

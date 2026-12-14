@@ -704,7 +704,7 @@ impl QueryRuntimeReport {
             "scan_pruning_reports_present": !self.scan_pruning_reports.is_empty(),
             "scan_pruning_reports": self.scan_pruning_reports,
             "output_row_shape": self.output_row_shape.json(),
-            "plan_cache_lookup": self.plan_cache_lookup.clone(),
+            "plan_cache_lookup": self.plan_cache_lookup,
             "plan_cache": {
                 "lookup": self.plan_cache_lookup,
                 "cacheable": self.plan_cache_cacheable,

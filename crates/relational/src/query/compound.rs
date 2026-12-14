@@ -515,11 +515,7 @@ fn plan_values_rows(
             "VALUES rows require at least one expression".into(),
         ));
     }
-    let schema = QuerySchema::try_new(
-        (1..=arity)
-            .map(|index| format!("column{index}"))
-            .collect::<Vec<_>>(),
-    )?;
+    let schema = QuerySchema::try_new((1..=arity).map(|index| format!("column{index}")))?;
     let mut types = vec![None; arity];
     let mut coerced_rows = Vec::with_capacity(rows.len());
     for (row_index, row) in rows.iter().enumerate() {

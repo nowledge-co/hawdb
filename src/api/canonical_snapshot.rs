@@ -42,7 +42,7 @@ pub(super) fn try_export_canonical_graph_snapshot_for(
                     .filter_map(|label_id| catalog.label_name(*label_id))
                     .map(str::to_string)
                     .collect(),
-                properties: node.properties.clone(),
+                properties: node.properties,
             })
         })
         .collect::<Result<Vec<_>>>()?;
@@ -59,7 +59,7 @@ pub(super) fn try_export_canonical_graph_snapshot_for(
                     .rel_type_name(relationship.rel_type)
                     .unwrap_or_default()
                     .to_string(),
-                properties: relationship.properties.clone(),
+                properties: relationship.properties,
             })
         })
         .collect::<Result<Vec<_>>>()?;

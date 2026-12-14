@@ -294,7 +294,7 @@ impl Facts {
                 *target = root.clone();
             }
         }
-        self.equivalents.insert(other.clone(), root.clone());
+        self.equivalents.insert(other, root.clone());
         self.equivalents.insert(root.clone(), root.clone());
         let mut fact = self.scalar(&root, catalog).unwrap_or_default();
         fact.nonnull = true;

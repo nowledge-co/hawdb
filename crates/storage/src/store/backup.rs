@@ -348,7 +348,7 @@ pub(super) fn validate_backup_files(
             )
             .map_err(HawDBError::from_storage_error)?
         } else {
-            match property_spills.clone() {
+            match property_spills {
                 Some(property_spills) => CanonicalSegmentReader::open_with_property_spills(
                     root.join(&canonical_artifact_name),
                     canonical_manifest,

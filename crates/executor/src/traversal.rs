@@ -1675,7 +1675,7 @@ pub fn thread_repair_stats_rows(
     let property_account = memory_ledger.source_account_retaining(
         "ThreadRepairStatsExec properties",
         memory_ledger.budget_bytes(),
-        blocking_account.clone(),
+        blocking_account,
     );
     let mut identity_bytes = 0usize;
     // Identity counts and thread state have different property requirements.
@@ -1879,7 +1879,7 @@ pub(crate) fn stream_thread_repair_stats_batches(
     let property_account = memory_ledger.source_account_retaining(
         "ThreadRepairStatsExec properties",
         memory_ledger.budget_bytes(),
-        blocking_account.clone(),
+        blocking_account,
     );
     let mut identity_bytes = 0usize;
     let (identity_properties, identity_property_allocation) =

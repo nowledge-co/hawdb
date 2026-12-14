@@ -209,7 +209,7 @@ pub(super) fn visit_shortest_paths(
             "ShortestPathExec adjacency",
             memory_account.query_budget_bytes(),
         )
-        .with_retained_state(memory_account.clone());
+        .with_retained_state(memory_account);
     let mut visited_paths = 0usize;
     let mut control = ScanControl::Continue;
     let max_hops = search
@@ -351,7 +351,7 @@ pub(super) fn search_shortest_paths(
             "ShortestPathExec adjacency",
             memory_account.query_budget_bytes(),
         )
-        .with_retained_state(memory_account.clone());
+        .with_retained_state(memory_account);
     let mut paths = Vec::new();
     let mut visited_paths = 0usize;
     let max_hops = search

@@ -527,7 +527,6 @@ pub fn run_production_graph_storage_qualification(
             ));
         }
         let mut cancellation = cancellation_evidence
-            .clone()
             .expect("a persistent graph index requirement produces cancellation evidence");
         cancellation.subsequent_read_succeeded = post_cancellation_read_succeeded;
         if !cancellation.cancellation_observed {

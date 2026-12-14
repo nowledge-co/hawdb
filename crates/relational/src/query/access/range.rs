@@ -154,15 +154,15 @@ pub(super) fn primary_key_range_candidate(
     let range = match &bounds {
         Some(bounds) if bounds.empty => RelationalPrimaryKeyRange {
             lower: Bound::Excluded(prefix.clone()),
-            upper: Bound::Included(prefix.clone()),
+            upper: Bound::Included(prefix),
         },
         Some(bounds) => RelationalPrimaryKeyRange::from_prefix_bounds(
-            prefix.clone(),
+            prefix,
             bound_value(&bounds.lower, prefix_len),
             bound_value(&bounds.upper, prefix_len),
         )
         .map_err(HawDBError::from_execution_error)?,
-        None => RelationalPrimaryKeyRange::from_prefix_bounds(prefix.clone(), None, None)
+        None => RelationalPrimaryKeyRange::from_prefix_bounds(prefix, None, None)
             .map_err(HawDBError::from_execution_error)?,
     };
     let range_column = bounds.as_ref().map(|_| columns[prefix_len].as_str());

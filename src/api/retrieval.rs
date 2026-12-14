@@ -286,7 +286,7 @@ impl<S: crate::executor::ExecutionStore> KnowledgeRetrievalGraphContext<'_, S> {
                 graph_context_path_count: graph_context_paths.len(),
                 graph_context_node_count: knowledge_context_path_node_count(&graph_context_paths),
                 graph_context_relationship_count: graph_context_paths.len(),
-                graph_context_truncation_reasons: graph_context_search.truncation_reasons.clone(),
+                graph_context_truncation_reasons: graph_context_search.truncation_reasons,
                 fanout_reason_details: fanout_reason_details.clone(),
                 candidate_count: candidates.len(),
                 candidate_total_count,
