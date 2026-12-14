@@ -16,6 +16,7 @@ use super::*;
 use crate::search::{
     SearchGenerationAdmission, SearchLexicalSourcePolicy, SearchOutOfCoreGenerationBuildOptions,
 };
+use crate::{RuntimeAdmissionRefusal, RuntimeMemoryPressure};
 use hawdb_core::time::Instant;
 use std::num::NonZeroU64;
 
@@ -274,9 +275,10 @@ impl IncrementalSearchMaintenanceOptions {
 /// Admission for an explicit search projection maintenance call (a delta
 /// publication or a catch-up) that may queue for runtime capacity.
 ///
-/// The resource pool is always `Background`: the type has no channel field,
-/// so a caller cannot promote maintenance into the Foreground pool, matching
-/// the rule that task contexts never promote background maintenance. The
+/// The resource pool is `Background` unless the caller explicitly selects
+/// [`SearchMaintenancePriority::Foreground`] with [`Self::foreground`] for
+/// work a user is waiting on. Task contexts still never promote background
+/// maintenance: only this explicit field selects the Foreground pool. The
 /// request reserves the search working memory (`working_memory_bytes`,
 /// 256 MiB by default, or the larger blocking-operator budget) plus the
 /// estimated input bytes, one CPU slot and one I/O slot.
@@ -293,20 +295,58 @@ impl IncrementalSearchMaintenanceOptions {
 ///   queued returns `RuntimeTaskStopped` and applies nothing; the store lock
 ///   wait honours them too.
 ///
-/// The queue rank is also fixed at `Background`: the governor never ranks a
-/// request above its pool, so waiters for this call queue FIFO with other
-/// Background maintenance.
+/// The queue rank always matches the pool: the governor never ranks a request
+/// above its pool, so waiters for this call queue FIFO with other work of the
+/// same priority.
 #[non_exhaustive]
 #[derive(Debug, Clone)]
 pub struct SearchMaintenanceAdmission {
+    /// The admission pool and queue rank the call uses; `Background` by
+    /// default (see [`SearchMaintenancePriority`]).
+    pub priority: SearchMaintenancePriority,
     pub wait: RuntimeAdmissionWait,
     pub deadline: Option<Instant>,
     pub cancellation: Option<hawdb_core::RuntimeCancellationToken>,
 }
 
+/// The admission pool a search maintenance call runs in.
+///
+/// `Background` (the default) is for work nobody is waiting on, such as
+/// replay and compaction: it yields to Foreground work and, under sustained
+/// Foreground load, can be starved. `Foreground` is for work a user is waiting
+/// on, for example the search projection update that follows a user write: it
+/// queues in the Foreground pool, first in first out with other Foreground
+/// requests, so it makes progress under read load. Choose `Foreground` only
+/// for work that is bounded and user-triggered; it competes with user reads for
+/// the same slots and memory. Like Background maintenance it is still refused
+/// (retryably, `memory_pressure`) under Critical memory pressure, because it
+/// reserves the search working memory (256 MiB by default); the pressure is
+/// checked before queueing and again once admitted. A catch-up holds one
+/// Foreground slot, the store write lock and that reservation for all its
+/// batches, so a Foreground catch-up with more than
+/// [`SearchMaintenanceAdmission::MAX_FOREGROUND_CATCH_UP_BATCHES`] batches is
+/// refused with `HawDBError::Semantic`.
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SearchMaintenancePriority {
+    #[default]
+    Background,
+    Foreground,
+}
+
+impl SearchMaintenancePriority {
+    pub(super) fn work_priority(self) -> RuntimeWorkPriority {
+        match self {
+            Self::Background => RuntimeWorkPriority::Background,
+            Self::Foreground => RuntimeWorkPriority::Foreground,
+        }
+    }
+}
+
 impl Default for SearchMaintenanceAdmission {
     fn default() -> Self {
         Self {
+            priority: SearchMaintenancePriority::Background,
             wait: RuntimeAdmissionWait::Refuse,
             deadline: None,
             cancellation: None,
@@ -318,6 +358,16 @@ impl SearchMaintenanceAdmission {
     /// Refuses at once when capacity is short, like the plain entry points.
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Runs the call in the Foreground pool, for work a user is waiting on.
+    pub fn foreground(self) -> Self {
+        self.with_priority(SearchMaintenancePriority::Foreground)
+    }
+
+    pub fn with_priority(mut self, priority: SearchMaintenancePriority) -> Self {
+        self.priority = priority;
+        self
     }
 
     /// Waits up to `timeout` (from now) in the admission queue.
@@ -343,12 +393,36 @@ impl SearchMaintenanceAdmission {
         self
     }
 
+    /// The most batches one catch-up call may run in the Foreground pool.
+    /// One permit covers the whole call, so a Foreground catch-up holds a
+    /// Foreground slot, the store write lock and the working-memory
+    /// reservation for every batch. A Foreground call asking for more is
+    /// refused with `HawDBError::Semantic` before anything is admitted (a
+    /// catch-up that cannot cover the backlog is refused as a prefix anyway,
+    /// so cutting the batches would only turn into that error later); replay a
+    /// long backlog with a Background admission.
+    pub const MAX_FOREGROUND_CATCH_UP_BATCHES: usize = 4;
+
+    /// Checks `max_batches` against this admission's pool.
+    pub(super) fn check_catch_up_batches(&self, max_batches: usize) -> Result<()> {
+        if self.priority == SearchMaintenancePriority::Foreground
+            && max_batches > Self::MAX_FOREGROUND_CATCH_UP_BATCHES
+        {
+            return Err(HawDBError::Semantic(format!(
+                "a Foreground search catch-up runs at most {} batches per call (asked for {max_batches}); replay a long backlog with a Background admission",
+                Self::MAX_FOREGROUND_CATCH_UP_BATCHES
+            )));
+        }
+        Ok(())
+    }
+
     /// The task context the admission and the maintenance run under. Its
-    /// admission priority and queue rank are pinned to `Background`.
+    /// admission priority and queue rank follow [`Self::priority`].
     pub(super) fn task_context(&self) -> RuntimeTaskContext {
+        let priority = self.priority.work_priority();
         RuntimeTaskContext::new(self.cancellation.clone().unwrap_or_default(), self.deadline)
-            .with_admission_priority(RuntimeWorkPriority::Background)
-            .with_admission_queue_priority(RuntimeWorkPriority::Background)
+            .with_admission_priority(priority)
+            .with_admission_queue_priority(priority)
             .with_admission_wait_policy(self.wait)
     }
 }
@@ -606,10 +680,11 @@ impl EmbeddedStoreHandle {
                 .map(|(root, _)| root.clone())
         };
         if let Some(root) = root {
-            crate::search::projection_recovery::mark_clean_shutdown(root)
-                .map_err(|error| HawDBError::Semantic(format!(
+            crate::search::projection_recovery::mark_clean_shutdown(root).map_err(|error| {
+                HawDBError::Semantic(format!(
                     "the search projection could not be marked as cleanly shut down: {error}"
-                )))?;
+                ))
+            })?;
         }
         Ok(())
     }
@@ -939,7 +1014,34 @@ impl EmbeddedStoreHandle {
             let store = self.read_store()?;
             store.search_maintenance_request(priority, input_bytes)
         };
-        admit_runtime(&governor, request.with_label(label), task_context)
+        // Critical memory pressure refuses Background requests in the
+        // governor. A search publication reserves the search working memory
+        // (256 MiB by default), so selecting the Foreground pool must not
+        // let it through a pressure that always refused it before: it is
+        // refused the same retryable way, and the caller retries or repairs
+        // later. The pressure is checked before queueing and again once the
+        // permit is held (a call that queued while the pressure was normal
+        // is refused if it turned Critical meanwhile; the permit is
+        // released on the refusal).
+        let critical = || {
+            priority == RuntimeWorkPriority::Foreground
+                && governor.snapshot().resources.memory.pressure == RuntimeMemoryPressure::Critical
+        };
+        let refusal = || {
+            HawDBError::RuntimeAdmissionRefused(
+                RuntimeAdmissionRefusal::new("memory_pressure", 1, 0, true)
+                    .with_context("foreground search maintenance under critical memory pressure"),
+            )
+        };
+        if critical() {
+            return Err(refusal());
+        }
+        let permit = admit_runtime(&governor, request.with_label(label), task_context)?;
+        if critical() {
+            drop(permit);
+            return Err(refusal());
+        }
+        Ok(permit)
     }
 }
 

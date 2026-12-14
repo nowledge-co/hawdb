@@ -124,8 +124,8 @@ pub use hawdb_readiness::slow_query::{
 pub use hawdb_readiness::{ReadinessAreaMap, ReadinessAreaSummary};
 
 pub use incremental_search::{
-    IncrementalSearchMaintenanceOptions, SearchMaintenanceAdmission, SearchProjectionCheckpoint,
-    SearchProjectionDurability,
+    IncrementalSearchMaintenanceOptions, SearchMaintenanceAdmission, SearchMaintenancePriority,
+    SearchProjectionCheckpoint, SearchProjectionDurability,
 };
 pub use registered_search::{
     DefinedSearchProjectionConsumer, PreparedSearchProjectionConsumerUpdate,
