@@ -507,14 +507,6 @@ impl HawDBEmbedded {
         &self.elastic_v2
     }
 
-    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
-    pub(crate) fn rebind_elastic_v2_slot(
-        &mut self,
-        slot: std::sync::Arc<crate::elastic_query::ElasticV2Slot>,
-    ) {
-        self.elastic_v2 = slot;
-    }
-
     /// Returns the durable project path, or an empty path for an in-memory
     /// database opened with [`HawDBEmbedded::open_in_memory`].
     pub fn path(&self) -> &Path {

@@ -120,7 +120,7 @@ pub struct HawDBTokioEmbedded {
     runtime: TokioRuntimeAdapter,
     elastic_planning: hawdb_runtime_tokio::ElasticPlanningGate,
     #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
-    elastic_v2: Arc<crate::elastic_query::ElasticV2Slot>,
+    elastic_v2: Arc<crate::elastic_query::ElasticV2SlotBinding>,
 }
 
 #[derive(Debug)]
@@ -365,7 +365,7 @@ impl HawDBTokioEmbedded {
         let runtime = TokioRuntimeAdapter::owned(embedded.runtime_governor().clone(), config)?;
         let embedded = Arc::new(EmbeddedOwner::new(embedded));
         #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
-        let elastic_v2 = Arc::clone(embedded.elastic_v2_slot());
+        let elastic_v2 = Arc::clone(embedded.elastic_v2_binding());
         Ok(Self {
             embedded,
             concurrent: Arc::new(Mutex::new(None)),
@@ -387,7 +387,7 @@ impl HawDBTokioEmbedded {
             TokioRuntimeAdapter::borrowed(handle, embedded.runtime_governor().clone(), config);
         let embedded = Arc::new(EmbeddedOwner::new(embedded));
         #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
-        let elastic_v2 = Arc::clone(embedded.elastic_v2_slot());
+        let elastic_v2 = Arc::clone(embedded.elastic_v2_binding());
         Self {
             embedded,
             concurrent: Arc::new(Mutex::new(None)),
@@ -2319,19 +2319,40 @@ mod tests {
             );
         }
 
-        // Full handle replacement via with_embedded_mut clears stale V2 state and rebinds the shared slot.
+        // Full handle replacement via with_embedded_mut follows the replacement's
+        // distinct slot and isolates any retained outgoing handle in both directions.
         let _ = toggle_engine.enable_elastic_v2(no_cache_elastic).unwrap();
         assert!(toggle_engine.elastic_v2_pool().is_some());
-        toggle_engine.with_embedded_mut(|embedded| *embedded = HawDBEmbedded::open_in_memory());
+        let mut old = toggle_engine
+            .with_embedded_mut(|db| std::mem::replace(db, HawDBEmbedded::open_in_memory()));
         assert!(
             toggle_engine.elastic_v2_pool().is_none(),
             "replacing the embedded handle must clear the prior V2 domain"
         );
+        assert!(
+            old.elastic_v2_pool().is_none(),
+            "outgoing handle must not retain the previous Tokio V2 domain"
+        );
         let rebound_pool = toggle_engine.enable_elastic_v2(no_cache_elastic).unwrap();
         assert!(
             toggle_engine.elastic_v2_pool().is_some(),
-            "re-enabling V2 after handle replacement must update the shared Tokio slot"
+            "re-enabling V2 after handle replacement must follow the replacement slot"
         );
+        assert!(
+            old.elastic_v2_pool().is_none(),
+            "enabling V2 on the replacement engine must not mutate the outgoing handle"
+        );
+        old.disable_elastic_v2();
+        assert!(
+            toggle_engine.elastic_v2_pool().is_some(),
+            "disabling V2 through the outgoing handle must not clear the replacement engine"
+        );
+
+        // Reverse direction: enabling V2 on the outgoing handle must stay isolated
+        // from the active Tokio engine, and disabling on the Tokio engine must not
+        // affect the outgoing handle.
+        let old_pool = old.enable_elastic_v2(no_cache_elastic).unwrap();
+        assert!(old.elastic_v2_pool().is_some());
         toggle_engine
             .runtime()
             .block_on(
@@ -2340,6 +2361,7 @@ mod tests {
             .unwrap()
             .unwrap();
         let grants_before_rebound = rebound_pool.snapshot().grant_changes;
+        let old_grants_before_rebound = old_pool.snapshot().grant_changes;
         let rebound_out = toggle_engine
             .runtime()
             .block_on(toggle_engine.query(
@@ -2351,10 +2373,35 @@ mod tests {
         assert_eq!(rebound_out.rows[0].get("id"), Some(&Value::Int(7)));
         assert!(
             rebound_pool.snapshot().grant_changes > grants_before_rebound,
-            "queries after handle replacement must route through the rebound V2 pool"
+            "queries after handle replacement must route through the replacement V2 pool"
         );
-        drop((rebound_out, toggle_engine));
+        assert_eq!(
+            old_pool.snapshot().grant_changes,
+            old_grants_before_rebound,
+            "enabling V2 on the outgoing handle must not hijack the Tokio engine's pool"
+        );
+
+        let disabled_pool = toggle_engine.disable_elastic_v2();
+        assert!(disabled_pool.is_some());
+        assert!(toggle_engine.elastic_v2_pool().is_none());
+        assert!(
+            old.elastic_v2_pool().is_some(),
+            "disabling V2 on the Tokio engine must not affect the outgoing handle"
+        );
+        let old_grants_before_read = old_pool.snapshot().grant_changes;
+        let old_out = old
+            .query_admitted("MATCH (n:PageItem) RETURN count(n) AS total")
+            .unwrap();
+        assert_eq!(old_out.rows[0].get("total"), Some(&Value::Int(32)));
+        assert!(
+            old_pool.snapshot().grant_changes > old_grants_before_read,
+            "outgoing handle must continue routing through its own V2 pool independently"
+        );
+        assert!(old.disable_elastic_v2().is_some());
+        assert!(old.elastic_v2_pool().is_none());
+        drop((rebound_out, old_out, old, toggle_engine));
         assert_eq!(rebound_pool.snapshot().granted_bytes, 0);
+        assert_eq!(old_pool.snapshot().granted_bytes, 0);
         let _ = std::fs::remove_dir_all(&path);
     }
 

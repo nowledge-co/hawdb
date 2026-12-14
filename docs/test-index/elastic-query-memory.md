@@ -608,6 +608,6 @@ out-of-core segment cache hits under V2, one-shot persistent cache re-attach
 refusal vs `without_cache_cooperation()` re-enable, typed cancellation and
 `TokioTaskError::Operation(HawDBError::ResourceBudgetExceeded)` parity, live
 non-blocking rollback via `disable_elastic_v2`, concurrent `enable`/`disable`
-slot flag serialization, `with_embedded_mut` handle-replacement slot rebinding,
-and final zero-byte settlement.
+slot flag serialization, `with_embedded_mut` handle-replacement slot isolation
+in both directions, and final zero-byte settlement.
 Replay: `cargo test --locked -p hawdb --features tokio-runtime --lib -- elastic_v2_slot unified_elastic_v2 tokio_unified_elastic_v2 --test-threads=1`.

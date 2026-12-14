@@ -321,8 +321,9 @@ read queries through the V2 domain and fall through on the already-prepared plan
 to fixed admission for mutations, DDL, unsupported plans, or callers supplying
 their own memory reservation or resource controllers. `disable_elastic_v2`
 performs a non-blocking live rollback through a shared atomic slot (serializing
-the enabled flag with domain updates under the slot write guard, and rebinding
-the slot if `with_embedded_mut` replaces the underlying handle), routing new
+the enabled flag with domain updates under the slot write guard, and following
+the replacement handle's distinct slot if `with_embedded_mut` replaces the
+underlying handle so any retained outgoing handle stays isolated), routing new
 queries back to fixed admission while letting in-flight reads and retained
 results settle under their original grants. Persistent segment cache attachment
 remains one-shot per `Database` lifetime; re-enabling on the same persistent

@@ -14,7 +14,7 @@ pub(crate) struct EmbeddedOwner {
     metadata: RwLock<Arc<crate::api::RuntimeSqlPlanningSnapshot>>,
     runtime_binding: crate::api::EmbeddedRuntimeBinding,
     #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
-    elastic_v2: Arc<crate::elastic_query::ElasticV2Slot>,
+    elastic_v2: Arc<crate::elastic_query::ElasticV2SlotBinding>,
     published: RwLock<Option<Arc<PublishedConcurrentRead>>>,
     failed: AtomicBool,
     user_transaction: AtomicBool,
@@ -36,7 +36,9 @@ impl EmbeddedOwner {
         embedded.bind_runtime(&runtime_binding);
         let user_transaction = embedded.transaction_active();
         #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
-        let elastic_v2 = Arc::clone(embedded.elastic_v2_slot());
+        let elastic_v2 = Arc::new(crate::elastic_query::ElasticV2SlotBinding::new(Arc::clone(
+            embedded.elastic_v2_slot(),
+        )));
         Self {
             metadata: RwLock::new(Arc::new(
                 embedded.database().runtime_sql_planning_snapshot(),
@@ -56,7 +58,7 @@ impl EmbeddedOwner {
         feature = "tokio-runtime",
         not(all(target_arch = "wasm32", target_os = "unknown"))
     ))]
-    pub(crate) fn elastic_v2_slot(&self) -> &Arc<crate::elastic_query::ElasticV2Slot> {
+    pub(crate) fn elastic_v2_binding(&self) -> &Arc<crate::elastic_query::ElasticV2SlotBinding> {
         &self.elastic_v2
     }
 
@@ -283,13 +285,9 @@ impl Drop for EmbeddedGuard<'_> {
             // the stable governor also used by in-flight work and Tokio.
             self.state.bind_runtime(&self.owner.runtime_binding);
             #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
-            if !Arc::ptr_eq(self.state.elastic_v2_slot(), &self.owner.elastic_v2) {
-                // Full handle replacement invalidates any prior V2 domain and
-                // rebinds the replacement to the shared Tokio/owner slot.
-                self.owner.elastic_v2.clear();
-                self.state
-                    .rebind_elastic_v2_slot(Arc::clone(&self.owner.elastic_v2));
-            }
+            self.owner
+                .elastic_v2
+                .follow_replacement(Arc::clone(self.state.elastic_v2_slot()));
         }
         self.owner
             .user_transaction

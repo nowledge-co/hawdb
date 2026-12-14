@@ -303,6 +303,74 @@ impl ElasticV2Slot {
     }
 }
 
+/// Indirection owned by [`crate::embedded_concurrent::owner::EmbeddedOwner`]
+/// and shared with [`crate::HawDBTokioEmbedded`] so full handle replacement via
+/// `with_embedded_mut` follows the replacement handle's distinct
+/// [`ElasticV2Slot`] while isolating any outgoing handle and preserving
+/// non-blocking rollback without taking the embedded mutex.
+#[derive(Debug)]
+pub(crate) struct ElasticV2SlotBinding {
+    slot: RwLock<Arc<ElasticV2Slot>>,
+}
+
+impl ElasticV2SlotBinding {
+    pub(crate) fn new(slot: Arc<ElasticV2Slot>) -> Self {
+        Self {
+            slot: RwLock::new(slot),
+        }
+    }
+
+    #[cfg(all(test, feature = "tokio-runtime"))]
+    pub(crate) fn is_enabled(&self) -> bool {
+        self.slot
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .is_enabled()
+    }
+
+    #[cfg(feature = "tokio-runtime")]
+    pub(crate) fn active(&self) -> Option<Arc<ElasticV2Domain>> {
+        self.slot
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .active()
+    }
+
+    #[cfg(feature = "tokio-runtime")]
+    pub(crate) fn clear(&self) -> Option<Arc<ElasticV2Domain>> {
+        let slot = Arc::clone(
+            &self
+                .slot
+                .read()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()),
+        );
+        slot.clear()
+    }
+
+    pub(crate) fn follow_replacement(&self, replacement: Arc<ElasticV2Slot>) {
+        if Arc::ptr_eq(
+            &self
+                .slot
+                .read()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()),
+            &replacement,
+        ) {
+            return;
+        }
+        let mut guard = self
+            .slot
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if Arc::ptr_eq(&*guard, &replacement) {
+            return;
+        }
+        replacement.clear();
+        let previous = std::mem::replace(&mut *guard, replacement);
+        drop(guard);
+        previous.clear();
+    }
+}
+
 pub(crate) fn elastic_memory_error_to_hawdb_error(
     error: ElasticMemoryError,
     domain: &ElasticV2Domain,
