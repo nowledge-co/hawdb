@@ -2650,27 +2650,30 @@ fn admission_error(
     None
 }
 
-/// The progress floor (#2003): a governor with no active permit admits one
-/// Foreground request above the dynamic, availability-derived budget, as long
-/// as it fits both the memory capacity and the sensed available memory.
+/// The progress floor (#2003, #2388): a governor with no active permit admits
+/// one request, Foreground or Background, above the dynamic,
+/// availability-derived budget, as long as it fits both the memory capacity
+/// and the sensed available memory.
 ///
 /// The dynamic budget is a fraction of sensed host availability, so on a busy
-/// host it can fall below a single request's fixed reservation and refuse
-/// every request even though this governor runs nothing. Admitting one
-/// request then keeps a quiet store making progress; any concurrent request
-/// still sees the dynamic budget (now exhausted by the floor permit) and is
-/// refused retryably. The floor never admits more than the host reports
-/// available: sensed zero headroom, such as a saturated cgroup, stays
-/// authoritative. Background work, the capacity bound, retained memory
-/// already charged to this governor and the process-memory policy are
-/// unchanged.
+/// host or a small cgroup it can fall below a single request's fixed
+/// reservation and refuse every request even though this governor runs
+/// nothing. Admitting one request then keeps a quiet store making progress;
+/// any concurrent request still sees the dynamic budget (now exhausted by the
+/// floor permit) and is refused retryably. A Background request therefore
+/// never takes the floor while any other request is active, and a Foreground
+/// request arriving while a Background floor permit is held is refused
+/// retryably until it ends (the model in `HawDBRuntimeAdmission.tla` does not
+/// distinguish the priorities). The floor never admits more than the host
+/// reports available: sensed zero headroom, such as a saturated cgroup, stays
+/// authoritative. The capacity bound, retained memory already charged to this
+/// governor and the process-memory policy are unchanged.
 fn progress_floor_admits(state: &RuntimeGovernorState, request: RuntimeWorkRequest) -> bool {
     let reserved = request.reserved_memory_bytes();
     // Every admitted task is counted as either Foreground or Background;
     // blocking and IO-slot work are flags of those same requests, so these
     // two counters alone decide whether the governor is idle.
-    request.priority == RuntimeWorkPriority::Foreground
-        && state.active_foreground_tasks == 0
+    state.active_foreground_tasks == 0
         && state.active_background_tasks == 0
         && state
             .admitted_memory_bytes

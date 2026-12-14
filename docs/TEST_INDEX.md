@@ -708,8 +708,9 @@ an 8 GiB host snapshot: with 1 GiB available (256 MiB dynamic budget, 2 GiB
 capacity) an idle governor admits one 256 MiB + 64 MiB Foreground typed-read
 request and refuses a second concurrent one retryably (`memory_saturated`)
 until the first releases; any active Foreground or Background permit disables
-the floor; Background requests (including Foreground requests lowered into the
-Background pool) keep the dynamic budget; an over-capacity request stays
+the floor; an idle governor also admits one Background request (including a Foreground
+request lowered into the Background pool) above the dynamic budget (`nowledge-co/hawdb#2388`),
+and never while any other request is active; an over-capacity request stays
 non-retryable while exactly capacity is admitted; retained memory counts
 toward capacity; the floor never admits more than sensed available memory
 (64 MiB and zero headroom); a queued `admit_waiting` caller takes the floor
@@ -722,7 +723,8 @@ a bounded read snapshot, graph read snapshot, plain read transaction and
 statement transaction are admitted with 1 GiB available (the reservation stays
 `query_memory_bytes` plus the result limit); a concurrent read or transaction
 inside the first read is refused retryably and succeeds once it ends;
-Background reads stay refused until availability allows them; and a
+an idle Background read is admitted and a Background read behind a Foreground read is refused
+retryably; and a
 floor-admitted sort exceeding a 16 KiB `query_memory_bytes` fails with the
 same `ResourceBudgetExceeded` as within the budget. `HawDBRuntimeAdmission.tla`
 models the floor and checks `BudgetOvercommitOnlyFromIdle`. No new lane,
