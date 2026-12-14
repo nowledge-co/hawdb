@@ -16,7 +16,7 @@ use super::*;
 use crate::search::{
     SearchGenerationAdmission, SearchLexicalSourcePolicy, SearchOutOfCoreGenerationBuildOptions,
 };
-use crate::{RuntimeAdmissionRefusal, RuntimeMemoryPressure};
+use crate::{RuntimeAdmissionCode, RuntimeAdmissionRefusal, RuntimeMemoryPressure};
 use hawdb_core::time::Instant;
 use std::num::NonZeroU64;
 
@@ -47,13 +47,21 @@ const CHECKPOINT_ADMISSION_WAIT: std::time::Duration = std::time::Duration::from
 /// in the Foreground pool.
 pub const CHECKPOINT_STARVATION_REFUSALS: u64 = 3;
 
-/// Admission refusal codes that mean another task holds the capacity a
-/// checkpoint needs; `memory_pressure` is deliberately not one of them.
-const CHECKPOINT_STARVATION_CODES: [&str; 4] = [
-    "io_saturated",
-    "background_task_saturated",
-    "cpu_saturated",
-    "blocking_task_saturated",
+/// Admission refusal codes that mean another task holds or claims the capacity
+/// a checkpoint needs: a held slot, or another Background waiter selected ahead
+/// of it in the queue (`queued_ahead`, which is what a queued call returns when
+/// its wait ends while the slot is contended). `memory_pressure` is
+/// deliberately not one of them (Foreground admission would bypass it), and
+/// neither is `memory_saturated`: the shared memory budget is the same for both
+/// pools, so a Foreground request would be refused for the same reason and only
+/// compete with queries. `foreground_task_saturated` is not a Background
+/// refusal.
+const CHECKPOINT_STARVATION_CODES: [RuntimeAdmissionCode; 5] = [
+    RuntimeAdmissionCode::IoSaturated,
+    RuntimeAdmissionCode::QueuedAhead,
+    RuntimeAdmissionCode::BackgroundTaskSaturated,
+    RuntimeAdmissionCode::CpuSaturated,
+    RuntimeAdmissionCode::BlockingTaskSaturated,
 ];
 
 /// What one [`EmbeddedStoreHandle::checkpoint_search_projection`] made durable.
@@ -640,6 +648,16 @@ impl EmbeddedStoreHandle {
     /// It takes the publication lease: a publication in flight makes it fail
     /// with the usual retryable busy error and nothing is recorded.
     pub fn checkpoint_search_projection(&self) -> Result<SearchProjectionCheckpoint> {
+        self.checkpoint_search_projection_admitted(false)
+    }
+
+    /// The checkpoint, admitted in the Foreground pool from the start when
+    /// `foreground` is set (a clean shutdown must not wait for the Background
+    /// pool), or once the projection is starved.
+    fn checkpoint_search_projection_admitted(
+        &self,
+        foreground: bool,
+    ) -> Result<SearchProjectionCheckpoint> {
         let (sync, covered_epoch) = {
             let store = self.read_store()?;
             (
@@ -658,19 +676,28 @@ impl EmbeddedStoreHandle {
         // (a FUSE mount, some cloud disks) another Background task can hold the
         // only slot for as long as it runs, and a deferred projection that
         // never checkpoints never retires a repair entry.
-        let starved = sync
-            .consecutive_admission_refusals
-            .load(std::sync::atomic::Ordering::Acquire)
-            >= CHECKPOINT_STARVATION_REFUSALS;
+        let starved = foreground
+            || sync
+                .consecutive_admission_refusals
+                .load(std::sync::atomic::Ordering::Acquire)
+                >= CHECKPOINT_STARVATION_REFUSALS;
         let priority = if starved {
             RuntimeWorkPriority::Foreground
         } else {
             RuntimeWorkPriority::Background
         };
-        let task = RuntimeTaskContext::default()
+        // The wait is for the Background attempts only. A queued Foreground
+        // waiter does not pass a Background waiter selected ahead of it (and
+        // would come back `queued_ahead` again), whereas an immediate
+        // Foreground-ranked request may take free Foreground capacity ahead of
+        // a Background waiter that has not aged, so the escalated attempt
+        // does not queue.
+        let mut task = RuntimeTaskContext::default()
             .with_admission_priority(priority)
-            .with_admission_queue_priority(priority)
-            .with_admission_wait(CHECKPOINT_ADMISSION_WAIT);
+            .with_admission_queue_priority(priority);
+        if !starved {
+            task = task.with_admission_wait(CHECKPOINT_ADMISSION_WAIT);
+        }
         // The escalated request must not get through a Critical pressure that
         // always refused it as Background work (the same guard as #2391's
         // Foreground search maintenance): checked before queueing and again
@@ -699,7 +726,9 @@ impl EmbeddedStoreHandle {
                 if matches!(
                     &error,
                     HawDBError::RuntimeAdmissionRefused(refusal)
-                        if CHECKPOINT_STARVATION_CODES.contains(&refusal.code)
+                        if CHECKPOINT_STARVATION_CODES
+                            .iter()
+                            .any(|code| code.as_str() == refusal.code)
                 ) {
                     sync.consecutive_admission_refusals
                         .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
@@ -744,7 +773,7 @@ impl EmbeddedStoreHandle {
     /// the next open verifies every artifact. The bare `mark_clean_shutdown`
     /// refuses while publications are unsynced.
     pub fn mark_search_projection_clean_shutdown(&self) -> Result<()> {
-        self.checkpoint_search_projection()?;
+        self.checkpoint_search_projection_admitted(true)?;
         let root = {
             let store = self.read_store()?;
             store

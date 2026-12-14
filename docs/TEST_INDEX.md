@@ -5729,7 +5729,11 @@ Background task (a device whose Background depth is one) the checkpoint is refus
 `io_saturated` and the refusal count rises, and after `CHECKPOINT_STARVATION_REFUSALS` (3) refusals in a row
 the next one is admitted in the Foreground pool and records the synced selector, while a checkpoint admitted
 before that resets the count to zero; under Critical memory pressure every checkpoint is refused with
-`memory_pressure` (more times than the escalation threshold), the count stays zero and nothing is recorded. Replay with
+`memory_pressure` (more times than the escalation threshold), the count stays zero and nothing is recorded; an
+escalated checkpoint is refused with `memory_pressure` when Critical pressure arrives after the threshold and
+leaves the count unchanged; a checkpoint queued behind another Background waiter (`queued_ahead`) escalates
+after the same number of refusals; a clean shutdown checkpoints and writes the marker while every
+Background I/O slot is held and is refused under Critical pressure. Replay with
 `cargo test --locked -p hawdb-storage --lib deferred_scope_tests`,
 `cargo test --locked -p hawdb-search --lib synced_selector_protects` and
 `cargo test --locked -p hawdb --all-features --lib search_projection_checkpoint_sync_tests`.
