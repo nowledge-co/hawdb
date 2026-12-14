@@ -33,7 +33,7 @@ hawdb-vector-projection = { path = "../vector-projection", version = "0.49.0", o
 # every native feature set, including Mem's default-features = false build,
 # byte-for-byte unchanged.
 [target.'cfg(not(all(target_arch = "wasm32", target_os = "unknown")))'.dependencies]
-jieba-rs = { version = "=0.11.0", default-features = false }
+jieba-rs = { version = "=0.12.0", default-features = false }
 
 [features]
 test-zstd = ["hawdb-storage/test-zstd"]
