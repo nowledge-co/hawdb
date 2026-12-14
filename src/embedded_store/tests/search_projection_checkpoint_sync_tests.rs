@@ -845,3 +845,301 @@ fn a_generation_lost_to_a_power_loss_is_issued_again_after_the_fallback() {
     );
     assert!(!has_document(&reopened, BOOTSTRAP_DOCUMENTS + 2));
 }
+
+/// Takes every Background I/O slot, as another Background task does on a device
+/// whose Background depth is one (a FUSE mount, some cloud disks).
+fn hold_background_io(handle: &EmbeddedStoreHandle) -> Vec<hawdb_qos::RuntimePermit> {
+    let governor = handle
+        .read_store()
+        .unwrap()
+        .graph
+        .runtime_governor()
+        .clone();
+    let mut held = Vec::new();
+    while let Ok(permit) = governor.try_admit(
+        hawdb_qos::RuntimeWorkRequest::background_maintenance(0)
+            .with_blocking(false)
+            .with_cpu_slots(0)
+            .with_io_slots(1),
+    ) {
+        held.push(permit);
+        assert!(held.len() < 1024, "background I/O never filled");
+    }
+    assert!(!held.is_empty());
+    held
+}
+
+/// Another Background task holds every Background I/O slot for as long as it
+/// runs: the checkpoint is refused (retryably, with the count visible) until
+/// it has been refused `CHECKPOINT_STARVATION_REFUSALS` times, then it is
+/// admitted in the Foreground pool and records the synced selector.
+#[test]
+#[cfg(feature = "background-maintenance")]
+fn a_starved_checkpoint_is_admitted_in_the_foreground_after_repeated_refusals() {
+    let (root, handle) = fresh_store(
+        "ckpt_starved",
+        SearchProjectionDurability::AtCheckpoint,
+        None,
+    );
+    let search = root.join("search");
+    publish(&handle, BOOTSTRAP_DOCUMENTS + 1);
+    let held = hold_background_io(&handle);
+    assert_eq!(
+        handle
+            .search_projection_checkpoint_admission_refusals()
+            .unwrap(),
+        Some(0)
+    );
+    for refusals in 1..=super::super::incremental_search::CHECKPOINT_STARVATION_REFUSALS {
+        match handle.checkpoint_search_projection() {
+            Err(HawDBError::RuntimeAdmissionRefused(refusal)) => {
+                assert_eq!(refusal.code, "io_saturated", "{refusal:?}");
+                assert!(refusal.retryable);
+            }
+            other => panic!("expected an io_saturated refusal, got {other:?}"),
+        }
+        assert_eq!(
+            handle
+                .search_projection_checkpoint_admission_refusals()
+                .unwrap(),
+            Some(refusals)
+        );
+    }
+    let selector =
+        std::fs::read(search.join("search_projection.out_of_core.manifest.hawdb")).unwrap();
+    assert_ne!(
+        std::fs::read(search.join(SYNCED_SELECTOR_FILE)).unwrap(),
+        selector,
+        "nothing may be recorded while refused"
+    );
+    let report = handle.checkpoint_search_projection().unwrap();
+    assert!(report.publications >= 1, "{report:?}");
+    assert_eq!(
+        std::fs::read(search.join(SYNCED_SELECTOR_FILE)).unwrap(),
+        selector
+    );
+    assert_eq!(
+        handle
+            .search_projection_checkpoint_admission_refusals()
+            .unwrap(),
+        Some(0)
+    );
+    drop(held);
+}
+
+/// A refusal that is not followed by enough others does not escalate: the
+/// next checkpoint after the slots free is a plain Background one.
+#[test]
+#[cfg(feature = "background-maintenance")]
+fn the_refusal_count_returns_to_zero_when_a_checkpoint_is_admitted() {
+    let (_root, handle) = fresh_store(
+        "ckpt_starved_reset",
+        SearchProjectionDurability::AtCheckpoint,
+        None,
+    );
+    publish(&handle, BOOTSTRAP_DOCUMENTS + 1);
+    let held = hold_background_io(&handle);
+    assert!(handle.checkpoint_search_projection().is_err());
+    assert_eq!(
+        handle
+            .search_projection_checkpoint_admission_refusals()
+            .unwrap(),
+        Some(1)
+    );
+    drop(held);
+    handle.checkpoint_search_projection().unwrap();
+    assert_eq!(
+        handle
+            .search_projection_checkpoint_admission_refusals()
+            .unwrap(),
+        Some(0)
+    );
+}
+
+/// Pins the governor's resources at Critical memory pressure and returns the
+/// snapshot to restore.
+fn pin_critical(
+    handle: &EmbeddedStoreHandle,
+) -> (hawdb_qos::RuntimeGovernor, crate::RuntimeResourceSnapshot) {
+    use crate::{RuntimeMemorySnapshot, RuntimeResourceBudget, RuntimeResourceSnapshot};
+    let governor = handle
+        .read_store()
+        .unwrap()
+        .graph
+        .runtime_governor()
+        .clone();
+    let normal = governor.snapshot().resources;
+    let limit = 8 * 1024 * 1024 * 1024;
+    governor.pin_resources();
+    governor.update_resources(RuntimeResourceSnapshot::from_parts(
+        RuntimeResourceBudget::from_limits(std::num::NonZeroUsize::new(4).unwrap(), None, None),
+        RuntimeMemorySnapshot::from_limits(
+            Some(16 * 1024 * 1024 * 1024),
+            Some(12 * 1024 * 1024 * 1024),
+            Some(limit),
+            Some(limit / 2),
+            Some(limit),
+        ),
+    ));
+    assert_eq!(
+        governor.snapshot().resources.memory.pressure,
+        crate::RuntimeMemoryPressure::Critical
+    );
+    (governor, normal)
+}
+
+fn expect_refusal(result: crate::Result<crate::SearchProjectionCheckpoint>, code: &str) {
+    match result {
+        Err(HawDBError::RuntimeAdmissionRefused(refusal)) => {
+            assert_eq!(refusal.code, code, "{refusal:?}");
+            assert!(refusal.retryable);
+        }
+        other => panic!("expected a {code} refusal, got {other:?}"),
+    }
+}
+
+fn refusals(handle: &EmbeddedStoreHandle) -> Option<u64> {
+    handle
+        .search_projection_checkpoint_admission_refusals()
+        .unwrap()
+}
+
+/// Critical memory pressure refuses every Background request, but Foreground
+/// admission does not apply that check: it must not count as starvation, or
+/// the escalation would admit the checkpoint under Critical pressure.
+#[test]
+#[cfg(feature = "background-maintenance")]
+fn critical_memory_pressure_is_not_starvation_and_never_escalates() {
+    let (root, handle) = fresh_store(
+        "ckpt_critical",
+        SearchProjectionDurability::AtCheckpoint,
+        None,
+    );
+    let search = root.join("search");
+    publish(&handle, BOOTSTRAP_DOCUMENTS + 1);
+    let (governor, normal) = pin_critical(&handle);
+    let before = std::fs::read(search.join(SYNCED_SELECTOR_FILE)).unwrap();
+    for _ in 0..=super::super::incremental_search::CHECKPOINT_STARVATION_REFUSALS + 2 {
+        expect_refusal(handle.checkpoint_search_projection(), "memory_pressure");
+    }
+    assert_eq!(refusals(&handle), Some(0));
+    assert_eq!(
+        std::fs::read(search.join(SYNCED_SELECTOR_FILE)).unwrap(),
+        before
+    );
+    governor.update_resources(normal);
+    handle.checkpoint_search_projection().unwrap();
+}
+
+/// The escalated Foreground checkpoint has its own Critical guard: starve it
+/// to the threshold, then pin Critical. The next call is refused with
+/// `memory_pressure`, records nothing and leaves the count where it was.
+#[test]
+#[cfg(feature = "background-maintenance")]
+fn an_escalated_checkpoint_is_refused_under_critical_memory_pressure() {
+    let (root, handle) = fresh_store(
+        "ckpt_escalated_critical",
+        SearchProjectionDurability::AtCheckpoint,
+        None,
+    );
+    let search = root.join("search");
+    publish(&handle, BOOTSTRAP_DOCUMENTS + 1);
+    let held = hold_background_io(&handle);
+    let threshold = super::super::incremental_search::CHECKPOINT_STARVATION_REFUSALS;
+    for _ in 0..threshold {
+        expect_refusal(handle.checkpoint_search_projection(), "io_saturated");
+    }
+    assert_eq!(refusals(&handle), Some(threshold));
+    let (governor, normal) = pin_critical(&handle);
+    let before = std::fs::read(search.join(SYNCED_SELECTOR_FILE)).unwrap();
+    expect_refusal(handle.checkpoint_search_projection(), "memory_pressure");
+    assert_eq!(refusals(&handle), Some(threshold));
+    assert_eq!(
+        std::fs::read(search.join(SYNCED_SELECTOR_FILE)).unwrap(),
+        before
+    );
+    governor.update_resources(normal);
+    handle.checkpoint_search_projection().unwrap();
+    assert_eq!(refusals(&handle), Some(0));
+    drop(held);
+}
+
+/// A checkpoint that queues behind another Background waiter comes back from
+/// its wait with `queued_ahead`, not `io_saturated`; that is starvation too,
+/// and escalates after the same number of refusals.
+#[test]
+#[cfg(feature = "background-maintenance")]
+fn a_checkpoint_queued_behind_another_waiter_escalates_too() {
+    let (_root, handle) = fresh_store(
+        "ckpt_queued_ahead",
+        SearchProjectionDurability::AtCheckpoint,
+        None,
+    );
+    publish(&handle, BOOTSTRAP_DOCUMENTS + 1);
+    let held = hold_background_io(&handle);
+    let governor = handle
+        .read_store()
+        .unwrap()
+        .graph
+        .runtime_governor()
+        .clone();
+    let threshold = super::super::incremental_search::CHECKPOINT_STARVATION_REFUSALS;
+    // A real Background waiter ahead of the checkpoint: a search publication
+    // queued for the held I/O slot.
+    std::thread::scope(|scope| {
+        let queued = scope.spawn(|| {
+            handle.apply_search_projection_delta_and_checkpoint_with_admission(
+                delta(BOOTSTRAP_DOCUMENTS + 2),
+                &crate::SearchMaintenanceAdmission::new()
+                    .with_wait(std::time::Duration::from_secs(20)),
+            )
+        });
+        let started = std::time::Instant::now();
+        while governor.snapshot().queued_admission_waiters < 1 {
+            assert!(started.elapsed().as_secs() < 20, "publication never queued");
+            std::thread::yield_now();
+        }
+        for refusals_so_far in 1..=threshold {
+            expect_refusal(handle.checkpoint_search_projection(), "queued_ahead");
+            assert_eq!(refusals(&handle), Some(refusals_so_far));
+        }
+        handle.checkpoint_search_projection().unwrap();
+        assert_eq!(refusals(&handle), Some(0));
+        drop(held);
+        queued.join().unwrap().unwrap();
+    });
+}
+
+/// A clean shutdown is admitted in the Foreground pool from its first attempt:
+/// with every Background I/O slot held it still checkpoints and writes the
+/// marker, without needing three refusals first.
+#[test]
+#[cfg(feature = "background-maintenance")]
+fn a_clean_shutdown_checkpoints_while_the_background_slots_are_held() {
+    let (root, handle) = fresh_store(
+        "ckpt_shutdown_starved",
+        SearchProjectionDurability::AtCheckpoint,
+        None,
+    );
+    let search = root.join("search");
+    publish(&handle, BOOTSTRAP_DOCUMENTS + 1);
+    let held = hold_background_io(&handle);
+    expect_refusal(handle.checkpoint_search_projection(), "io_saturated");
+    handle.mark_search_projection_clean_shutdown().unwrap();
+    let selector =
+        std::fs::read(search.join("search_projection.out_of_core.manifest.hawdb")).unwrap();
+    assert_eq!(
+        std::fs::read(search.join(SYNCED_SELECTOR_FILE)).unwrap(),
+        selector
+    );
+    drop(held);
+    // Under Critical pressure the shutdown checkpoint is refused, not admitted.
+    let (governor, normal) = pin_critical(&handle);
+    match handle.mark_search_projection_clean_shutdown() {
+        Err(HawDBError::RuntimeAdmissionRefused(refusal)) => {
+            assert_eq!(refusal.code, "memory_pressure", "{refusal:?}");
+        }
+        other => panic!("expected a memory_pressure refusal, got {other:?}"),
+    }
+    governor.update_resources(normal);
+}

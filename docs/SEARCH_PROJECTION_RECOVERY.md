@@ -234,6 +234,17 @@ maintenance entry point of the handle, before it takes any lock (so the fsyncs
 never run under the store's write lock), when `max_unsynced_publications` (256) or `max_unsynced_bytes`
 (64 MiB) is reached, or when the graph commit epoch has advanced half of
 `max_search_projection_change_log_entries` past the last durable epoch (below).
+A checkpoint queues for Background admission for 200 ms; after
+`CHECKPOINT_STARVATION_REFUSALS` (3) admission refusals in a row (see
+`search_projection_checkpoint_admission_refusals()`) the next one is admitted in
+the Foreground pool (only slot, task or queue saturation counts: `memory_pressure` neither counts nor resets, and a checkpoint is never admitted under Critical pressure), so another Background task holding the only Background
+I/O slot of a slow device cannot keep the projection from ever becoming durable.
+The checkpoint of `mark_search_projection_clean_shutdown` is admitted in the
+Foreground pool from its first attempt, without waiting, with the same Critical
+memory-pressure refusal. `queued_ahead` counts as starvation like a held slot;
+`memory_saturated` does not (both pools share that budget). The escalated
+attempt does not queue, because a queued Foreground waiter does not pass a
+Background waiter selected ahead of it.
 A failed checkpoint records nothing, is reported by
 `search_projection_unsynced()` (`last error`) and is retried by the next
 publication. The host should still call it periodically. **Clean shutdown:** a clean marker

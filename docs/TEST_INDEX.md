@@ -5728,7 +5728,16 @@ successful checkpoint advances the synced selector. The synced-generation contra
 unsynced publication's generation is above the synced one, a checkpoint raises the synced generation to
 at least the generation read after the publication, and after a power loss the document published at or
 below the synced generation is present while the one above it is not; a `PerPublish` projection is
-durable at its own generation. Replay with
+durable at its own generation. Checkpoint admission: with every Background I/O slot held by another
+Background task (a device whose Background depth is one) the checkpoint is refused retryably with
+`io_saturated` and the refusal count rises, and after `CHECKPOINT_STARVATION_REFUSALS` (3) refusals in a row
+the next one is admitted in the Foreground pool and records the synced selector, while a checkpoint admitted
+before that resets the count to zero; under Critical memory pressure every checkpoint is refused with
+`memory_pressure` (more times than the escalation threshold), the count stays zero and nothing is recorded; an
+escalated checkpoint is refused with `memory_pressure` when Critical pressure arrives after the threshold and
+leaves the count unchanged; a checkpoint queued behind another Background waiter (`queued_ahead`) escalates
+after the same number of refusals; a clean shutdown checkpoints and writes the marker while every
+Background I/O slot is held and is refused under Critical pressure. Replay with
 `cargo test --locked -p hawdb-storage --lib deferred_scope_tests`,
 `cargo test --locked -p hawdb-search --lib synced_selector_protects` and
 `cargo test --locked -p hawdb --all-features --lib search_projection_checkpoint_sync_tests`.
