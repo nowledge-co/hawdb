@@ -220,6 +220,10 @@ pub(super) struct ListWork {
 }
 
 impl ListWork {
+    pub(super) fn remaining(&self) -> usize {
+        MAX_LIST_EXPRESSION_WORK.saturating_sub(self.units.get())
+    }
+
     pub(super) fn charge(&self, units: usize) -> Result<()> {
         let total = self
             .units
@@ -328,7 +332,23 @@ fn evaluate_scoped<'a>(
         ProjectionExpression::ListFunction {
             function,
             arguments,
-        } => list::function(*function, arguments, evaluate, account, work),
+        } => {
+            if *function == hawdb_core::ListFunction::Head
+                && let [ProjectionExpression::ListComprehension(comprehension)] =
+                    arguments.as_slice()
+            {
+                return evaluate_list_comprehension_first(
+                    comprehension,
+                    catalog,
+                    binding,
+                    locals,
+                    account,
+                    work,
+                    graph,
+                );
+            }
+            list::function(*function, arguments, evaluate, account, work)
+        }
         ProjectionExpression::StringFunction {
             function,
             arguments,
@@ -486,6 +506,19 @@ fn evaluate_scoped<'a>(
             }
         }
         ProjectionExpression::ListIndex { list, index } => {
+            if matches!(index.as_ref(), ProjectionExpression::Literal(Value::Int(0)))
+                && let ProjectionExpression::ListComprehension(comprehension) = list.as_ref()
+            {
+                return evaluate_list_comprehension_first(
+                    comprehension,
+                    catalog,
+                    binding,
+                    locals,
+                    account,
+                    work,
+                    graph,
+                );
+            }
             let list = evaluate(list)?;
             let index = evaluate(index)?;
             list::index(list, index.as_ref(), account)
@@ -896,6 +929,285 @@ fn evaluate_scoped<'a>(
             function,
             column: name,
         } => path_function(function, column(binding, name)?, account),
+    }
+}
+
+fn expr_cannot_fail_scalar(
+    expression: &ProjectionExpression,
+    local_var: &str,
+    binding: &Binding,
+) -> bool {
+    match expression {
+        ProjectionExpression::Literal(_) => true,
+        ProjectionExpression::LocalVariable {
+            name,
+            property: None,
+        } => name == local_var,
+        ProjectionExpression::Property { variable, .. } | ProjectionExpression::Id { variable } => {
+            binding_declares_variable(binding, variable)
+        }
+        ProjectionExpression::Column(name) => binding.values.contains_key(name),
+        _ => false,
+    }
+}
+
+fn expr_cannot_fail_boolean(
+    expression: &ProjectionExpression,
+    local_var: &str,
+    binding: &Binding,
+) -> bool {
+    match expression {
+        ProjectionExpression::IsNull { expression, .. } => {
+            expr_cannot_fail_scalar(expression, local_var, binding)
+        }
+        ProjectionExpression::Not(child) => expr_cannot_fail_boolean(child, local_var, binding),
+        ProjectionExpression::Binary {
+            left,
+            op: ScalarBinaryOp::And | ScalarBinaryOp::Or,
+            right,
+        } => {
+            expr_cannot_fail_boolean(left, local_var, binding)
+                && expr_cannot_fail_boolean(right, local_var, binding)
+        }
+        ProjectionExpression::Binary {
+            left,
+            op:
+                ScalarBinaryOp::Eq
+                | ScalarBinaryOp::NotEq
+                | ScalarBinaryOp::Lt
+                | ScalarBinaryOp::Lte
+                | ScalarBinaryOp::Gt
+                | ScalarBinaryOp::Gte
+                | ScalarBinaryOp::Contains
+                | ScalarBinaryOp::ListContains,
+            right,
+        } => {
+            expr_cannot_fail_scalar(left, local_var, binding)
+                && expr_cannot_fail_scalar(right, local_var, binding)
+        }
+        _ => false,
+    }
+}
+
+/// Evaluates `[x IN list WHERE pred | proj][0]` / `head([x IN list WHERE pred | proj])`
+/// without allocating a `ListBuilder` or cloning matches after the first.
+/// Short-circuits immediately on the first match whenever trailing elements are
+/// proven unable to raise predicate, projection, or list-work errors.
+fn evaluate_list_comprehension_first<'a>(
+    comprehension: &'a hawdb_plan_cypher::ListComprehensionProjection,
+    catalog: &'a Catalog,
+    binding: &'a Binding,
+    locals: Option<&'a ListLocals<'a>>,
+    account: Option<&QueryMemoryAccount>,
+    work: &ListWork,
+    graph: Option<&ExpressionGraph<'_>>,
+) -> Result<ProjectedValue<'a>> {
+    let list = evaluate_scoped(
+        &comprehension.list,
+        catalog,
+        binding,
+        locals,
+        account,
+        work,
+        graph,
+    )?;
+    let list_len = match list.as_ref() {
+        Value::Null => return Ok(ProjectedValue::scalar(Value::Null)),
+        Value::List(values) => values.len(),
+        value => {
+            return Err(HawDBError::Execution(format!(
+                "list comprehension requires a list, got {:?}",
+                description(value, account)
+            )))
+        }
+    };
+    if list_len == 0 {
+        return Ok(ProjectedValue::scalar(Value::Null));
+    }
+    let pred_cannot_fail = comprehension.predicate.as_ref().is_none_or(|predicate| {
+        expr_cannot_fail_boolean(predicate, &comprehension.variable, binding)
+    });
+    let proj_cannot_fail = comprehension.projection.as_ref().is_none_or(|projection| {
+        expr_cannot_fail_scalar(projection, &comprehension.variable, binding)
+    });
+    let can_short_circuit = pred_cannot_fail && proj_cannot_fail && list_len <= work.remaining();
+
+    let ProjectedValue {
+        value: list_value,
+        _allocation: list_allocation,
+    } = list;
+    match list_value {
+        Cow::Borrowed(Value::List(values)) => {
+            let mut first: Option<ProjectedValue<'a>> = None;
+            for value in values {
+                work.charge(1)?;
+                let frame = ListLocals {
+                    name: &comprehension.variable,
+                    value,
+                    parent: locals,
+                };
+                if let Some(predicate) = &comprehension.predicate {
+                    let truth = evaluate_scoped(
+                        predicate,
+                        catalog,
+                        binding,
+                        Some(&frame),
+                        account,
+                        work,
+                        graph,
+                    )?;
+                    let keep = match truth.as_ref() {
+                        Value::Bool(value) => *value,
+                        Value::Null => false,
+                        value => {
+                            return Err(HawDBError::Execution(format!(
+                                "list comprehension WHERE requires a boolean value, got {:?}",
+                                description(value, account)
+                            )))
+                        }
+                    };
+                    if !keep {
+                        continue;
+                    }
+                }
+                if first.is_none() {
+                    let matched = match &comprehension.projection {
+                        Some(projection) => {
+                            let projected = evaluate_scoped(
+                                projection,
+                                catalog,
+                                binding,
+                                Some(&frame),
+                                account,
+                                work,
+                                graph,
+                            )?;
+                            own_first_projected(projected, account, work)?
+                        }
+                        None => ProjectedValue::borrowed(value),
+                    };
+                    first = Some(matched);
+                    if can_short_circuit {
+                        break;
+                    }
+                } else if let Some(projection) = &comprehension.projection
+                    && !proj_cannot_fail
+                {
+                    let _ = evaluate_scoped(
+                        projection,
+                        catalog,
+                        binding,
+                        Some(&frame),
+                        account,
+                        work,
+                        graph,
+                    )?;
+                }
+            }
+            Ok(first.unwrap_or_else(|| ProjectedValue::scalar(Value::Null)))
+        }
+        Cow::Owned(Value::List(mut values)) => {
+            let mut first_index: Option<usize> = None;
+            let mut first_projected: Option<ProjectedValue<'static>> = None;
+            for (index, value) in values.iter().enumerate() {
+                work.charge(1)?;
+                let frame = ListLocals {
+                    name: &comprehension.variable,
+                    value,
+                    parent: locals,
+                };
+                if let Some(predicate) = &comprehension.predicate {
+                    let truth = evaluate_scoped(
+                        predicate,
+                        catalog,
+                        binding,
+                        Some(&frame),
+                        account,
+                        work,
+                        graph,
+                    )?;
+                    let keep = match truth.as_ref() {
+                        Value::Bool(value) => *value,
+                        Value::Null => false,
+                        value => {
+                            return Err(HawDBError::Execution(format!(
+                                "list comprehension WHERE requires a boolean value, got {:?}",
+                                description(value, account)
+                            )))
+                        }
+                    };
+                    if !keep {
+                        continue;
+                    }
+                }
+                if first_index.is_none() && first_projected.is_none() {
+                    match &comprehension.projection {
+                        None => first_index = Some(index),
+                        Some(projection) => {
+                            let projected = evaluate_scoped(
+                                projection,
+                                catalog,
+                                binding,
+                                Some(&frame),
+                                account,
+                                work,
+                                graph,
+                            )?;
+                            first_projected = Some(own_first_projected(projected, account, work)?);
+                        }
+                    }
+                    if can_short_circuit {
+                        break;
+                    }
+                } else if let Some(projection) = &comprehension.projection
+                    && !proj_cannot_fail
+                {
+                    let _ = evaluate_scoped(
+                        projection,
+                        catalog,
+                        binding,
+                        Some(&frame),
+                        account,
+                        work,
+                        graph,
+                    )?;
+                }
+            }
+            if let Some(projected) = first_projected {
+                return Ok(projected);
+            }
+            Ok(match first_index {
+                Some(index) => ProjectedValue {
+                    value: Cow::Owned(values.swap_remove(index)),
+                    _allocation: list_allocation,
+                },
+                None => ProjectedValue::scalar(Value::Null),
+            })
+        }
+        _ => unreachable!("list comprehension requires a list"),
+    }
+}
+
+fn own_first_projected(
+    projected: ProjectedValue<'_>,
+    account: Option<&QueryMemoryAccount>,
+    work: &ListWork,
+) -> Result<ProjectedValue<'static>> {
+    let needs_allocation = projected.requires_materialization_checkpoint();
+    let ProjectedValue { value, _allocation } = projected;
+    match value {
+        Cow::Owned(value) => Ok(ProjectedValue {
+            value: Cow::Owned(value),
+            _allocation,
+        }),
+        Cow::Borrowed(value) if !needs_allocation => Ok(ProjectedValue::scalar(value.clone())),
+        Cow::Borrowed(value) => {
+            let bytes = crate::binding::value_memory_bytes(value);
+            if account.is_none() {
+                work.charge_unaccounted(bytes)?;
+            }
+            allocated(bytes, account, || value.clone())
+        }
     }
 }
 
