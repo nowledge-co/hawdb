@@ -86,6 +86,8 @@ pub const THREAD_REPAIR_STATS_COLUMNS: [&str; 7] = [
 /// The attached read domain resolves the index and supplies canonical nodes.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VectorIndexScan<P> {
+    /// Only the attached read domain knows the metric. Cached templates stay unbound.
+    pub metric: Option<hawdb_core::VectorDistance>,
     pub index: String,
     pub embedding_parameter: String,
     pub candidate_limit: usize,
@@ -102,6 +104,7 @@ pub struct VectorIndexScan<P> {
 impl<P> VectorIndexScan<P> {
     pub fn map_input<Q>(self, lower: impl FnOnce(P) -> Q) -> VectorIndexScan<Q> {
         VectorIndexScan {
+            metric: self.metric,
             index: self.index,
             embedding_parameter: self.embedding_parameter,
             candidate_limit: self.candidate_limit,
@@ -991,6 +994,7 @@ hawdb_core::impl_retained_heap_for_struct!(GraphAlgorithmOutput {
 impl<P: hawdb_core::RetainedHeapBytes> hawdb_core::RetainedHeapBytes for VectorIndexScan<P> {
     fn retained_heap_bytes(&self) -> Option<usize> {
         let Self {
+            metric,
             index,
             embedding_parameter,
             candidate_limit,
@@ -1004,6 +1008,7 @@ impl<P: hawdb_core::RetainedHeapBytes> hawdb_core::RetainedHeapBytes for VectorI
             input,
         } = self;
         hawdb_core::checked_retained_heap_sum([
+            hawdb_core::RetainedHeapBytes::retained_heap_bytes(metric),
             hawdb_core::RetainedHeapBytes::retained_heap_bytes(index),
             hawdb_core::RetainedHeapBytes::retained_heap_bytes(embedding_parameter),
             hawdb_core::RetainedHeapBytes::retained_heap_bytes(candidate_limit),

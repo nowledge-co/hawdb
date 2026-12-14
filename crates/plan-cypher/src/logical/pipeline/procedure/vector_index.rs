@@ -104,6 +104,7 @@ pub(in super::super) fn bind_vector_index(
         ));
     }
     let plan = LogicalPlan::VectorIndexSearch(Box::new(crate::VectorIndexScan {
+        metric: None,
         index,
         embedding_parameter: parameter.clone(),
         candidate_limit,

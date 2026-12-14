@@ -204,6 +204,7 @@ pub(super) fn operators() -> Vec<(PhysicalPlan, bool)> {
         ),
         (
             PhysicalPlan::VectorIndexScan(Box::new(hawdb_plan_cypher::VectorIndexScan {
+                metric: None,
                 index: "docs".into(),
                 mode: hawdb_core::VectorIndexQueryMode::AnnWindow,
                 eligible_variable: None,

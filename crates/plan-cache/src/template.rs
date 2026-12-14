@@ -1317,6 +1317,7 @@ fn marker_use_in_projection_expression(
 #[derive(Clone, Copy)]
 enum BindingAction<'a> {
     Execute(&'a BTreeMap<String, Value>),
+    ExplainVector(&'a hawdb_core::VectorIndexDescriptor),
     PrepareRegex,
     RetainRegex(&'a std::cell::Cell<bool>),
 }
@@ -1337,9 +1338,26 @@ pub fn prepare_physical_regexes_for_execution(plan: &mut PhysicalPlan) -> Result
     bind_physical_plan(plan, BindingAction::PrepareRegex)
 }
 
+/// Annotate only the owned EXPLAIN copy, never the shared template.
+#[doc(hidden)]
+pub fn bind_vector_explain_metric(
+    plan: &mut PhysicalPlan,
+    definition: &hawdb_core::VectorIndexDescriptor,
+) -> Result<()> {
+    bind_physical_plan(plan, BindingAction::ExplainVector(definition))
+}
+
 fn bind_physical_plan(plan: &mut PhysicalPlan, parameters: BindingAction<'_>) -> Result<()> {
     match plan {
         PhysicalPlan::VectorIndexScan(scan) => {
+            if let BindingAction::ExplainVector(definition) = parameters {
+                if scan.index != definition.name() {
+                    return Err(HawDBError::Semantic(
+                        "query index differs from the bound index definition".into(),
+                    ));
+                }
+                scan.metric = Some(definition.distance());
+            }
             bind_optional_predicate(&mut scan.node_visibility_predicate, parameters)?;
             if let Some(input) = &mut scan.input {
                 bind_physical_plan(input, parameters)?;
@@ -1741,6 +1759,7 @@ fn bind_predicate(predicate: &mut Predicate, parameters: BindingAction<'_>) -> R
             BindingAction::Execute(_) | BindingAction::PrepareRegex => {
                 pattern.prepare_for_execution()?
             }
+            BindingAction::ExplainVector(_) => {}
             BindingAction::RetainRegex(found) => {
                 pattern.retain_source_only();
                 found.set(true);
@@ -1755,6 +1774,7 @@ fn bind_predicate(predicate: &mut Predicate, parameters: BindingAction<'_>) -> R
                 BindingAction::Execute(_) | BindingAction::PrepareRegex => {
                     pattern.prepare_for_execution()?
                 }
+                BindingAction::ExplainVector(_) => {}
                 BindingAction::RetainRegex(found) => {
                     pattern.retain_source_only();
                     found.set(true);
@@ -1831,6 +1851,7 @@ fn bind_projection_expression(
                 bind_projection_expression(argument, parameters)?;
             }
             match parameters {
+                BindingAction::ExplainVector(_) => {}
                 BindingAction::RetainRegex(found) => {
                     if let Some(pattern) = pattern {
                         pattern.retain_source_only();

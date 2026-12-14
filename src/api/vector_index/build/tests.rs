@@ -683,6 +683,66 @@ fn vector_index_rebuild_replaces_updates_deletes_and_nulls_without_mixing_old_pi
 }
 
 #[test]
+fn vector_index_cypher_explain_uses_the_pinned_metric() {
+    let query = "CALL vector_index_search('docs', $q, candidates := 8, topK := 1) YIELD node, distance RETURN distance";
+    let parameters =
+        BTreeMap::from([("q".into(), Value::Vector(Vector::new(&[1.0, 0.0]).unwrap()))]);
+    for (distance, label) in [
+        (VectorDistance::Cosine, "metric=cosine"),
+        (VectorDistance::Euclidean, "metric=euclidean"),
+    ] {
+        let fixture = Fixture::new();
+        let mut db = fixture.database();
+        db.query("CREATE NODE TABLE Document").unwrap();
+        db.query("CREATE PROPERTY ON NODE TABLE Document(embedding) TYPE VECTOR(2)")
+            .unwrap();
+        db.query_with_params("CREATE (:Document {embedding: $q})", &parameters)
+            .unwrap();
+        let consumer = db
+            .create_vector_index(
+                "docs",
+                &VectorIndexField::NodeProperty {
+                    table: "Document".into(),
+                    property: "embedding".into(),
+                },
+                fixture.0.join("index"),
+                registration(),
+                VectorIndexBuildOptions {
+                    distance,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let permit = db
+            .search_projection_consumer_read_permit(
+                RuntimeWorkRequest::foreground_query(128 << 20, 4 << 20).with_io_wave_slots(1),
+            )
+            .unwrap();
+        let read = db
+            .begin_read_transaction()
+            .unwrap()
+            .bind_vector_index(&consumer, &permit)
+            .unwrap();
+        let plan = read
+            .explain_query_with_params(query, &parameters)
+            .unwrap()
+            .physical_plan
+            .explain(0);
+        assert!(plan.contains(label), "{plan}");
+        assert!(read
+            .explain_query_with_params(&query.replace("docs", "other"), &parameters)
+            .is_err());
+        let unbound = read
+            .source
+            .explain_query_with_params(query, &parameters)
+            .unwrap()
+            .physical_plan
+            .explain(0);
+        assert!(unbound.contains("metric=unbound"), "{unbound}");
+    }
+}
+
+#[test]
 fn vector_index_cypher_pipeline_preserves_distance_window_and_canonical_traversal() {
     use crate::{QueryRequest, VectorIndexLanguageBudget};
     let fixture = Fixture::new();
