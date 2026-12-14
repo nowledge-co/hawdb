@@ -95,6 +95,8 @@ pub(super) struct DeferredProjectionSync {
     /// generation (usable to catch up from the change log) or only the
     /// graph's epoch at the checkpoint of a projection without one.
     synced_epoch_known: std::sync::atomic::AtomicBool,
+    /// The generation of the last durable selector plus one (0: none yet).
+    synced_generation_plus_one: std::sync::atomic::AtomicU64,
     /// The unsynced limits were reached during a publication: the next entry
     /// point runs the checkpoint before taking any store lock.
     inline_requested: std::sync::atomic::AtomicBool,
@@ -130,6 +132,7 @@ impl DeferredProjectionSync {
             max_bytes: options.max_unsynced_bytes.get(),
             synced_epoch: std::sync::atomic::AtomicU64::new(0),
             synced_epoch_known: std::sync::atomic::AtomicBool::new(false),
+            synced_generation_plus_one: std::sync::atomic::AtomicU64::new(0),
             inline_requested: std::sync::atomic::AtomicBool::new(false),
             consecutive_admission_refusals: std::sync::atomic::AtomicU64::new(0),
             last_error: std::sync::Mutex::new(None),
@@ -154,6 +157,12 @@ impl DeferredProjectionSync {
                         .store(epoch, std::sync::atomic::Ordering::Release);
                     self.synced_epoch_known
                         .store(known, std::sync::atomic::Ordering::Release);
+                }
+                if let Some(generation) = report.synced_generation {
+                    self.synced_generation_plus_one.store(
+                        generation.saturating_add(1),
+                        std::sync::atomic::Ordering::Release,
+                    );
                 }
                 Ok(SearchProjectionCheckpoint {
                     files: report.files,
@@ -842,6 +851,51 @@ impl EmbeddedStoreHandle {
                     .load(std::sync::atomic::Ordering::Acquire)
                     .then(|| sync.synced_epoch.load(std::sync::atomic::Ordering::Acquire))
             }))
+    }
+
+    /// The generation the search projection serves now. Every publication
+    /// (delta, catch-up batch, compaction) that has returned is covered by it,
+    /// so a host that reads it after its own publication returns holds a
+    /// serial at or above that publication's (a concurrent publication can
+    /// only raise it, which only delays whatever is gated on it).
+    ///
+    /// Generations are only comparable within one open of the store: after a
+    /// power loss the projection falls back to a durable generation and the next
+    /// publications are numbered from there again, so a generation lost with
+    /// the unsynced tail is issued a second time. Work still waiting for a
+    /// checkpoint when the host opens the store must be replayed and given a
+    /// new generation, never compared with this run's. `None` without an
+    /// out-of-core projection.
+    pub fn search_projection_generation(&self) -> Result<Option<u64>> {
+        let store = self.read_store()?;
+        Ok(store
+            .out_of_core_search_projection()
+            .map(|projection| projection.reader.generation()))
+    }
+
+    /// The newest generation that survives a power loss: with
+    /// [`SearchProjectionDurability::AtCheckpoint`] the generation of the last
+    /// successful checkpoint (or of the generation opened, before the first
+    /// one); with `PerPublish` the generation served now, because every
+    /// publication is durable when it returns. A host that keeps work only
+    /// the projection can replay (for example a repair entry for a document the
+    /// graph change log does not carry) must not retire it until this is at or
+    /// above [`Self::search_projection_generation`] read after the
+    /// publication, within the same open of the store (see
+    /// [`Self::search_projection_generation`]). `None` without an out-of-core
+    /// projection, or before any generation is durable.
+    pub fn search_projection_synced_generation(&self) -> Result<Option<u64>> {
+        let store = self.read_store()?;
+        let Some(projection) = store.out_of_core_search_projection() else {
+            return Ok(None);
+        };
+        Ok(match projection.deferred_sync.as_ref() {
+            None => Some(projection.reader.generation()),
+            Some(sync) => sync
+                .synced_generation_plus_one
+                .load(std::sync::atomic::Ordering::Acquire)
+                .checked_sub(1),
+        })
     }
 
     /// Attempts one bounded compaction on the host's background worker.

@@ -5724,7 +5724,11 @@ compactions; the unsynced limits run a checkpoint inline; the change-log window 
 the last durable epoch under graph writes with a small window; a file or directory sync that fails during a
 checkpoint (injected through `DeferredSyncScope::inject_sync_fault`) leaves the synced selector, the pending
 counters and the covered epoch untouched, reports the error and leaves no temporary link, and the next
-successful checkpoint advances the synced selector; with every Background I/O slot held by another
+successful checkpoint advances the synced selector. The synced-generation contract (hawdb#2392 follow-up): the generation opened is durable at open, an
+unsynced publication's generation is above the synced one, a checkpoint raises the synced generation to
+at least the generation read after the publication, and after a power loss the document published at or
+below the synced generation is present while the one above it is not; a `PerPublish` projection is
+durable at its own generation. Checkpoint admission: with every Background I/O slot held by another
 Background task (a device whose Background depth is one) the checkpoint is refused retryably with
 `io_saturated` and the refusal count rises, and after `CHECKPOINT_STARVATION_REFUSALS` (3) refusals in a row
 the next one is admitted in the Foreground pool and records the synced selector, while a checkpoint admitted
