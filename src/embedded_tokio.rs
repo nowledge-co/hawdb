@@ -119,6 +119,8 @@ pub struct HawDBTokioEmbedded {
     concurrent: Arc<Mutex<Option<ConcurrentRuntime>>>,
     runtime: TokioRuntimeAdapter,
     elastic_planning: hawdb_runtime_tokio::ElasticPlanningGate,
+    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+    elastic_v2: Arc<crate::elastic_query::ElasticV2Slot>,
 }
 
 #[derive(Debug)]
@@ -272,6 +274,63 @@ impl HawDBTokioEmbedded {
         Self::from_owned(embedded, config)
     }
 
+    /// Opens an owned Tokio embedded engine with the unified V2 elastic memory
+    /// domain active before any query executes (automatically attaching the
+    /// persistent segment cache, benefit policy, and external graph spill).
+    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+    pub fn open_owned_with_elastic_v2(
+        options: HawDBEmbeddedOpenOptions,
+        elastic: crate::elastic_query::ElasticV2Config,
+    ) -> Result<Self, crate::embedded_tokio::elastic::ElasticTokioQueryError> {
+        let embedded = HawDBEmbedded::open_with_elastic_v2(options, elastic)
+            .map_err(crate::embedded_tokio::elastic::ElasticTokioQueryError::Query)?;
+        let config = TokioRuntimeConfig::from_governor(embedded.runtime_governor());
+        Self::from_owned(embedded, config)
+            .map_err(crate::embedded_tokio::elastic::ElasticTokioQueryError::Preparation)
+    }
+
+    /// Opens a borrowed-runtime Tokio embedded engine with the unified V2
+    /// elastic memory domain active before any query executes.
+    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+    pub fn open_borrowed_with_elastic_v2(
+        options: HawDBEmbeddedOpenOptions,
+        handle: TokioHandle,
+        elastic: crate::elastic_query::ElasticV2Config,
+    ) -> Result<Self, crate::embedded_tokio::elastic::ElasticTokioQueryError> {
+        let embedded = HawDBEmbedded::open_with_elastic_v2(options, elastic)
+            .map_err(crate::embedded_tokio::elastic::ElasticTokioQueryError::Query)?;
+        let config = TokioRuntimeConfig::from_governor(embedded.runtime_governor());
+        Ok(Self::from_borrowed(embedded, handle, config))
+    }
+
+    /// Activates the unified V2 elastic memory domain at an exclusive
+    /// administration boundary. Subsequent eligible read queries through
+    /// [`Self::query`], [`Self::query_with_params`], and [`Self::query_request`]
+    /// transparently route through V2 while mutations and unsupported plans
+    /// retain fixed admission.
+    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+    pub fn enable_elastic_v2(
+        &self,
+        config: crate::elastic_query::ElasticV2Config,
+    ) -> Result<hawdb_qos::unstable::ElasticMemoryPool, crate::elastic_query::ElasticQueryError>
+    {
+        self.with_embedded_mut(|embedded| embedded.enable_elastic_v2(config))
+    }
+
+    /// Non-blocking live rollback to fixed admission: subsequent queries
+    /// immediately route through fixed admission while in-flight elastic
+    /// queries and retained results drain cleanly under their original grants.
+    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+    pub fn disable_elastic_v2(&self) -> Option<hawdb_qos::unstable::ElasticMemoryPool> {
+        self.elastic_v2.clear().map(|domain| domain.pool.clone())
+    }
+
+    /// Returns the active unified V2 elastic pool, if enabled.
+    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+    pub fn elastic_v2_pool(&self) -> Option<hawdb_qos::unstable::ElasticMemoryPool> {
+        self.elastic_v2.active().map(|domain| domain.pool.clone())
+    }
+
     pub fn open_owned_with_config(
         options: HawDBEmbeddedOpenOptions,
         config: TokioRuntimeConfig,
@@ -302,6 +361,8 @@ impl HawDBTokioEmbedded {
         config: TokioRuntimeConfig,
     ) -> Result<Self, HawDBTokioEmbeddedError> {
         let runtime = TokioRuntimeAdapter::owned(embedded.runtime_governor().clone(), config)?;
+        #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+        let elastic_v2 = Arc::clone(embedded.elastic_v2_slot());
         Ok(Self {
             embedded: Arc::new(EmbeddedOwner::new(embedded)),
             concurrent: Arc::new(Mutex::new(None)),
@@ -309,6 +370,8 @@ impl HawDBTokioEmbedded {
                 &runtime.governor_snapshot().limits,
             ),
             runtime,
+            #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+            elastic_v2,
         })
     }
 
@@ -319,6 +382,8 @@ impl HawDBTokioEmbedded {
     ) -> Self {
         let runtime =
             TokioRuntimeAdapter::borrowed(handle, embedded.runtime_governor().clone(), config);
+        #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+        let elastic_v2 = Arc::clone(embedded.elastic_v2_slot());
         Self {
             embedded: Arc::new(EmbeddedOwner::new(embedded)),
             concurrent: Arc::new(Mutex::new(None)),
@@ -326,6 +391,8 @@ impl HawDBTokioEmbedded {
                 &runtime.governor_snapshot().limits,
             ),
             runtime,
+            #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+            elastic_v2,
         }
     }
 
@@ -389,6 +456,31 @@ impl HawDBTokioEmbedded {
     ) -> Result<QueryOutput, HawDBTokioEmbeddedError> {
         let task_context = query.as_request().task_context.cloned().unwrap_or_default();
         let input = Arc::new(RuntimeQueryInput::new(query));
+        #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+        let prepared = if !task_context.has_resource_controllers()
+            && task_context.memory_reservation().is_none()
+            && let Some(domain) = self.elastic_v2.active()
+        {
+            match elastic::query_request_elastic_v2_or_fallback(
+                self,
+                Arc::clone(&input),
+                &domain,
+                task_context.clone(),
+            )
+            .await?
+            {
+                elastic::ElasticV2RouteOutcome::Executed(output) => return Ok(output),
+                elastic::ElasticV2RouteOutcome::Fallback(prepared) => *prepared,
+            }
+        } else {
+            self.prepare_query(
+                Arc::clone(&input),
+                RuntimeWorkPriority::Foreground,
+                task_context.clone(),
+            )
+            .await?
+        };
+        #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
         let prepared = self
             .prepare_query(
                 Arc::clone(&input),
@@ -1936,6 +2028,138 @@ mod tests {
         assert_eq!(embedded.runtime_snapshot().admissions, 1);
         assert_eq!(embedded.runtime_snapshot().completions, 1);
         assert_eq!(embedded.runtime_snapshot().admitted_memory_bytes, 0);
+    }
+
+    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+    #[test]
+    fn tokio_unified_elastic_v2_handles_mixed_reads_mutations_and_nonblocking_rollback() {
+        use crate::experimental::ElasticV2Config;
+        use std::num::NonZeroU64;
+
+        let nz = |bytes| NonZeroU64::new(bytes).unwrap();
+        let path = unique_test_path("elastic-v2-tokio");
+        let options = HawDBEmbeddedOpenOptions::new(&path).with_runtime_governor_config(
+            crate::RuntimeGovernorConfig {
+                memory_budget_bytes: Some(256 << 20),
+                ..crate::RuntimeGovernorConfig::shared_host()
+            },
+        );
+        let elastic = ElasticV2Config::new(nz(16 << 20), nz(64 << 10), nz(8 << 20)).unwrap();
+        let engine = HawDBTokioEmbedded::open_owned_with_elastic_v2(options, elastic).unwrap();
+        let pool = engine.elastic_v2_pool().expect("V2 pool active");
+        assert!(pool.external_graph_spill());
+
+        let (retained, fixed_count) = engine
+            .runtime()
+            .block_on(async {
+                // Mutations transparently use fixed admission.
+                for statement in [
+                    "CREATE (:Node {id: 1}), (:Node {id: 2}), (:Node {id: 3})",
+                    "MATCH (a:Node {id: 1}), (b:Node {id: 2}) CREATE (a)-[:LINK]->(b)",
+                    "MATCH (b:Node {id: 2}), (c:Node {id: 3}) CREATE (b)-[:LINK]->(c)",
+                ] {
+                    engine
+                        .query(statement, RuntimeTaskContext::default())
+                        .await
+                        .unwrap();
+                }
+
+                // Concurrent read + shortestPath transparently route through V2.
+                let grants_before = pool.snapshot().grant_changes;
+                let engine_a = engine.clone();
+                let engine_b = engine.clone();
+                let read_handle = engine.runtime().handle().spawn(async move {
+                    engine_a
+                        .query(
+                            "MATCH (n:Node) RETURN n.id AS id ORDER BY id DESC",
+                            RuntimeTaskContext::default(),
+                        )
+                        .await
+                });
+                let path_handle = engine.runtime().handle().spawn(async move {
+                    engine_b
+                        .query(
+                            "MATCH p = shortestPath((a:Node {id: 1})-[:LINK*..4]->(c:Node {id: 3})) RETURN length(p) AS hops",
+                            RuntimeTaskContext::default(),
+                        )
+                        .await
+                });
+                let retained = read_handle.await.unwrap().unwrap();
+                let path_out = path_handle.await.unwrap().unwrap();
+                assert_eq!(retained.rows.len(), 3);
+                assert_eq!(path_out.rows[0].get("hops"), Some(&Value::Int(2)));
+                assert!(pool.snapshot().grant_changes > grants_before);
+
+                // Cancelled request stays typed as TokioTaskError::Stopped.
+                let cancelled = RuntimeTaskContext::default();
+                cancelled.cancellation().cancel();
+                let cancel_err = engine
+                    .query("MATCH (n:Node) RETURN count(n) AS total", cancelled)
+                    .await
+                    .unwrap_err();
+                assert!(matches!(
+                    cancel_err,
+                    HawDBTokioEmbeddedError::Task(TokioTaskError::Stopped(
+                        hawdb_core::RuntimeCancellationReason::Cancelled
+                    ))
+                ));
+
+                // Live non-blocking rollback routes new queries to fixed while
+                // keeping already-returned results valid.
+                let old_pool = engine.disable_elastic_v2().expect("previous V2 pool");
+                assert!(engine.elastic_v2_pool().is_none());
+                let grants_after_disable = old_pool.snapshot().grant_changes;
+                let fixed_out = engine
+                    .query(
+                        "MATCH (n:Node) RETURN count(n) AS total",
+                        RuntimeTaskContext::default(),
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(old_pool.snapshot().grant_changes, grants_after_disable);
+                (retained, fixed_out)
+            })
+            .unwrap();
+
+        assert_eq!(retained.rows[0].get("id"), Some(&Value::Int(3)));
+        assert_eq!(fixed_count.rows[0].get("total"), Some(&Value::Int(3)));
+        drop((retained, fixed_count, engine));
+        assert_eq!(pool.snapshot().granted_bytes, 0);
+
+        // Verify borrowed Tokio runtime open_borrowed_with_elastic_v2 and
+        // Operation(ResourceBudget) error-variant parity under a tiny cap.
+        let runtime = tokio_runtime();
+        let borrowed_options = HawDBEmbeddedOpenOptions::new(&path).with_runtime_governor_config(
+            crate::RuntimeGovernorConfig {
+                memory_budget_bytes: Some(256 << 20),
+                ..crate::RuntimeGovernorConfig::shared_host()
+            },
+        );
+        let tiny_elastic = ElasticV2Config::new(nz(256), nz(64), nz(128))
+            .unwrap()
+            .with_admission_timeout(std::time::Duration::from_millis(100));
+        let borrowed = HawDBTokioEmbedded::open_borrowed_with_elastic_v2(
+            borrowed_options,
+            runtime.handle().clone(),
+            tiny_elastic,
+        )
+        .unwrap();
+        let borrowed_pool = borrowed.elastic_v2_pool().expect("borrowed V2 pool active");
+        let budget_err = runtime
+            .block_on(borrowed.query(
+                "MATCH (n:Node) RETURN n.id AS id ORDER BY id ASC",
+                RuntimeTaskContext::default(),
+            ))
+            .unwrap_err();
+        assert!(matches!(
+            budget_err,
+            HawDBTokioEmbeddedError::Task(TokioTaskError::Operation(
+                HawDBError::ResourceBudgetExceeded(_)
+            ))
+        ));
+        drop(borrowed);
+        assert_eq!(borrowed_pool.snapshot().granted_bytes, 0);
+        let _ = std::fs::remove_dir_all(&path);
     }
 
     fn tokio_runtime() -> hawdb_runtime_tokio::TokioRuntime {

@@ -37,6 +37,9 @@ pub mod experimental {
         attach_elastic_cache, query_elastic, query_elastic_observed, ElasticQueryError,
         ElasticQueryExecutionReport, ElasticQueryObservation, ElasticQueryOptions,
         ElasticQueryOutcome, ElasticQueryOutput, ElasticQueryPhase, ElasticQueryReport,
+        ElasticV2Config, DEFAULT_ELASTIC_V2_ADMISSION_TIMEOUT,
+        DEFAULT_ELASTIC_V2_CACHE_FLOOR_BYTES, DEFAULT_ELASTIC_V2_CACHE_RECLAIM_BATCH_BYTES,
+        DEFAULT_ELASTIC_V2_MAX_OWNERS, DEFAULT_ELASTIC_V2_QUANTUM_BYTES,
     };
     #[cfg(feature = "tokio-runtime")]
     pub use crate::embedded_tokio::elastic::{

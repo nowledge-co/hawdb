@@ -299,6 +299,30 @@ which operator caused the query's terminal error.
 Focused ownership, queue and completion regressions cover these boundaries;
 full contention and fault qualification remains required.
 
+Native hosts can activate the unified V2 domain (`ElasticV2Config`) in one call
+through `HawDBEmbedded::open_with_elastic_v2`,
+`HawDBTokioEmbedded::open_owned_with_elastic_v2`,
+`HawDBTokioEmbedded::open_borrowed_with_elastic_v2`, or `enable_elastic_v2`.
+`ElasticV2Config::new(pool_bytes, initial_bytes, hard_bytes)` requires explicit
+host byte ceilings (no installed-RAM sampling) and enables benefit-aware
+scheduling (1 s freshness, 5 s aging, max weight 4), external shortest-path
+graph state, and clean segment cache cooperation by default. Default cache
+floors are clamped strictly below `pool_bytes` (`min(4 KiB, max(1, pool_bytes / 4))`,
+disabled for 1-byte pools and in-memory databases) so cache residency cannot
+starve queries; explicit `with_cache_cooperation` rejects `floor_bytes >= pool_bytes`.
+When active, standard `HawDBEmbedded::query_request_admitted` and
+`HawDBTokioEmbedded::query_request` entry points transparently route eligible
+read queries through the V2 domain and fall through on the already-prepared plan
+to fixed admission for mutations, DDL, unsupported plans, or callers supplying
+their own memory reservation or resource controllers. `disable_elastic_v2`
+performs a non-blocking live rollback through a shared atomic slot, routing new
+queries back to fixed admission while letting in-flight reads and retained
+results settle under their original grants. Persistent segment cache attachment
+remains one-shot per `Database` lifetime; re-enabling on the same persistent
+instance requires `without_cache_cooperation()`. Fixed admission remains the
+default until full V2 performance, contention, fault, and cache qualification
+completes.
+
 Ending a phase lowers demand to the remaining protected floor even when its
 allocations are still live. Those leases retain their grants until destruction;
 the later release returns credit to the remaining floor instead of preserving

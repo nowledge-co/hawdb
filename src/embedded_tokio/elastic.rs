@@ -124,6 +124,135 @@ async fn query_elastic_tokio_inner(
     run_prepared(engine, input, pool, observation, context, options, guard).await
 }
 
+pub(super) enum ElasticV2RouteOutcome {
+    Executed(QueryOutput),
+    Fallback(Box<crate::api::PreparedRuntimeQuery>),
+}
+
+pub(super) async fn query_request_elastic_v2_or_fallback(
+    engine: &HawDBTokioEmbedded,
+    input: Arc<RuntimeQueryInput>,
+    domain: &crate::elastic_query::ElasticV2Domain,
+    context: RuntimeTaskContext,
+) -> Result<ElasticV2RouteOutcome, HawDBTokioEmbeddedError> {
+    let bytes = input
+        .planning_request(RuntimeWorkPriority::Foreground)
+        .memory_bytes;
+    let (guard, options) = if engine.elastic_planning.needs_queue(bytes) {
+        let (guard, remaining) = engine
+            .elastic_planning
+            .acquire(bytes, &context, domain.options.admission_timeout)
+            .await
+            .map_err(map_elastic_memory_error_to_tokio)?;
+        (
+            Some(guard),
+            ElasticQueryOptions {
+                admission_timeout: remaining,
+                ..domain.options
+            },
+        )
+    } else {
+        (None, domain.options)
+    };
+    let ((mut prepared, guard), memory) = engine
+        .prepare_query_mapped(
+            input.clone(),
+            RuntimeWorkPriority::Foreground,
+            context.clone(),
+            move |plan| (Box::new(plan), guard),
+        )
+        .await?;
+    prepared.attach_planning_memory(memory);
+    if !prepared.uses_read_snapshot()
+        || prepared.uses_external_seed()
+        || prepared.elastic_memory_requirements().is_none()
+        || prepared.admission().elastic_read_request().is_none()
+    {
+        drop(guard);
+        return Ok(ElasticV2RouteOutcome::Fallback(prepared));
+    }
+    let requirements = prepared
+        .elastic_memory_requirements()
+        .expect("checked above");
+    let elastic_request = prepared
+        .admission()
+        .elastic_read_request()
+        .expect("checked above");
+    let mut observation = ObservationGuard::begin(None)
+        .map_err(|error| map_elastic_tokio_error_to_tokio(ElasticTokioQueryError::Query(error)))?;
+    run_prepared_admitted(
+        engine,
+        input,
+        PreparedElasticTokio {
+            prepared,
+            guard,
+            requirements,
+            request: elastic_request,
+        },
+        &domain.pool,
+        &mut observation,
+        context,
+        options,
+    )
+    .await
+    .map(|output| ElasticV2RouteOutcome::Executed(output.output))
+    .map_err(map_elastic_tokio_error_to_tokio)
+}
+
+fn map_elastic_memory_error_to_tokio(error: ElasticMemoryError) -> HawDBTokioEmbeddedError {
+    match error {
+        ElasticMemoryError::Stopped(reason) => {
+            HawDBTokioEmbeddedError::Task(TokioTaskError::Stopped(reason))
+        }
+        ElasticMemoryError::Governor(error) => {
+            HawDBTokioEmbeddedError::Task(TokioTaskError::Admission(error))
+        }
+        other => HawDBTokioEmbeddedError::Task(TokioTaskError::Operation(
+            crate::elastic_query::elastic_memory_error_to_hawdb_error(other),
+        )),
+    }
+}
+
+fn map_elastic_query_error_to_tokio(error: ElasticQueryError) -> HawDBTokioEmbeddedError {
+    match error {
+        ElasticQueryError::Query(error) => {
+            HawDBTokioEmbeddedError::Task(TokioTaskError::Operation(error))
+        }
+        ElasticQueryError::Memory(error) => map_elastic_memory_error_to_tokio(error),
+        ElasticQueryError::Admission(hawdb_qos::RuntimeAdmissionWaitError::Stopped(reason)) => {
+            HawDBTokioEmbeddedError::Task(TokioTaskError::Stopped(reason))
+        }
+        ElasticQueryError::Admission(hawdb_qos::RuntimeAdmissionWaitError::Refused {
+            error,
+            ..
+        }) => HawDBTokioEmbeddedError::Task(TokioTaskError::Admission(error)),
+        ElasticQueryError::UnsupportedStatement => {
+            HawDBTokioEmbeddedError::Task(TokioTaskError::Operation(HawDBError::Execution(
+                "elastic prepared execution requires a read-only physical plan".into(),
+            )))
+        }
+    }
+}
+
+fn map_elastic_tokio_error_to_tokio(error: ElasticTokioQueryError) -> HawDBTokioEmbeddedError {
+    match error {
+        ElasticTokioQueryError::Preparation(error) => error,
+        ElasticTokioQueryError::Query(error) => map_elastic_query_error_to_tokio(error),
+        ElasticTokioQueryError::Task(TokioTaskError::Admission(error)) => {
+            HawDBTokioEmbeddedError::Task(TokioTaskError::Admission(error))
+        }
+        ElasticTokioQueryError::Task(TokioTaskError::Stopped(reason)) => {
+            HawDBTokioEmbeddedError::Task(TokioTaskError::Stopped(reason))
+        }
+        ElasticTokioQueryError::Task(TokioTaskError::Join(error)) => {
+            HawDBTokioEmbeddedError::Task(TokioTaskError::Join(error))
+        }
+        ElasticTokioQueryError::Task(TokioTaskError::Operation(error)) => {
+            map_elastic_query_error_to_tokio(error)
+        }
+    }
+}
+
 async fn run_prepared(
     engine: &HawDBTokioEmbedded,
     input: Arc<RuntimeQueryInput>,
@@ -156,6 +285,52 @@ async fn run_prepared(
             .ok_or(ElasticTokioQueryError::Query(
                 ElasticQueryError::UnsupportedStatement,
             ))?;
+    let request =
+        prepared
+            .admission()
+            .elastic_read_request()
+            .ok_or(ElasticTokioQueryError::Query(
+                ElasticQueryError::UnsupportedStatement,
+            ))?;
+    run_prepared_admitted(
+        engine,
+        input,
+        PreparedElasticTokio {
+            prepared,
+            guard,
+            requirements,
+            request,
+        },
+        pool,
+        observation,
+        context,
+        options,
+    )
+    .await
+}
+
+struct PreparedElasticTokio {
+    prepared: Box<crate::api::PreparedRuntimeQuery>,
+    guard: Option<hawdb_runtime_tokio::ElasticPlanningPermit>,
+    requirements: crate::experimental::ExecutionMemoryRequirements,
+    request: RuntimeWorkRequest,
+}
+
+async fn run_prepared_admitted(
+    engine: &HawDBTokioEmbedded,
+    input: Arc<RuntimeQueryInput>,
+    prepared_elastic: PreparedElasticTokio,
+    pool: &ElasticMemoryPool,
+    observation: &mut ObservationGuard,
+    context: RuntimeTaskContext,
+    options: ElasticQueryOptions,
+) -> Result<ElasticQueryOutput, ElasticTokioQueryError> {
+    let PreparedElasticTokio {
+        prepared,
+        guard,
+        requirements,
+        request,
+    } = prepared_elastic;
     let admission = prepared.admission().clone();
     let prepared_fast = prepared.scheduling_fast();
     let priority = if prepared_fast
@@ -171,11 +346,6 @@ async fn run_prepared(
     priority.hash(&mut hasher);
     input.request.as_request().cypher.hash(&mut hasher);
     let key = TaskKey::new(hasher.finish());
-    let request = admission
-        .elastic_read_request()
-        .ok_or(ElasticTokioQueryError::Query(
-            ElasticQueryError::UnsupportedStatement,
-        ))?;
     let policy = requirements
         .policy(options.initial_bytes, options.hard_bytes)?
         .with_priority(request.priority);

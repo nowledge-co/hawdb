@@ -5,10 +5,15 @@
 
 use crate::{Database, HawDBError, QueryOutput, QueryRequest, RuntimeTaskContext};
 use hawdb_core::time::{Duration, Instant};
+use hawdb_core::{ResourceBudgetError, ResourceBudgetKind, ResourceBudgetScope};
 use hawdb_executor::memory::ExecutionMemoryRequirements;
-use hawdb_qos::unstable::{ElasticMemoryError, ElasticMemoryPool, ElasticQueryMemorySnapshot};
-use hawdb_qos::{RuntimeAdmissionWaitError, RuntimeWorkPriority};
-use std::num::NonZeroU64;
+use hawdb_qos::unstable::{
+    ElasticBenefitPolicy, ElasticMemoryError, ElasticMemoryPool, ElasticQueryMemorySnapshot,
+};
+use hawdb_qos::{RuntimeAdmissionWaitError, RuntimeGovernor, RuntimeWorkPriority};
+use std::num::{NonZeroU64, NonZeroU8, NonZeroUsize};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, RwLock};
 
 pub(crate) mod observation;
 use observation::ObservationGuard;
@@ -28,6 +33,294 @@ pub fn attach_elastic_cache(
     reclaim_batch: NonZeroU64,
 ) -> Result<(), ElasticQueryError> {
     database.attach_elastic_segment_cache(pool, floor, reclaim_batch)
+}
+
+/// Default elastic pool grant quantum (4 KiB, clamped to `pool_bytes`).
+pub const DEFAULT_ELASTIC_V2_QUANTUM_BYTES: u64 = 4 * 1024;
+/// Default bounded concurrent/retained owner inventory for a unified V2 domain.
+pub const DEFAULT_ELASTIC_V2_MAX_OWNERS: usize = 64;
+/// Default admission wait timeout for elastic read queries.
+pub const DEFAULT_ELASTIC_V2_ADMISSION_TIMEOUT: Duration = Duration::from_secs(30);
+/// Default protected clean-cache floor (4 KiB, clamped to cache and pool limits).
+pub const DEFAULT_ELASTIC_V2_CACHE_FLOOR_BYTES: u64 = 4 * 1024;
+/// Default clean-cache reclaim batch (64 KiB, clamped to cache and pool limits).
+pub const DEFAULT_ELASTIC_V2_CACHE_RECLAIM_BATCH_BYTES: u64 = 64 * 1024;
+
+/// Unified host configuration for the V2 elastic memory domain (governed query
+/// pool + clean segment cache cooperation + benefit-aware scheduling + external
+/// shortest-path graph state). All byte limits are explicit host choices; no
+/// fraction of installed physical RAM is inferred.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ElasticV2Config {
+    pool_bytes: NonZeroU64,
+    quantum_bytes: NonZeroU64,
+    max_owners: NonZeroUsize,
+    initial_bytes: NonZeroU64,
+    hard_bytes: NonZeroU64,
+    admission_timeout: Duration,
+    benefit_policy: Option<ElasticBenefitPolicy>,
+    external_graph_spill: bool,
+    cache_cooperation: Option<(NonZeroU64, NonZeroU64)>,
+}
+
+impl ElasticV2Config {
+    /// Creates a unified V2 configuration with explicit pool, initial target,
+    /// and per-query hard ceiling. Defaults enable benefit-aware scheduling
+    /// (1 s freshness, 5 s aging, max weight 4), external graph spill, and
+    /// clean segment cache cooperation (clamped automatically to cache capacity
+    /// on persistent databases and skipped on in-memory databases).
+    pub fn new(
+        pool_bytes: NonZeroU64,
+        initial_bytes: NonZeroU64,
+        hard_bytes: NonZeroU64,
+    ) -> Result<Self, ElasticMemoryError> {
+        if initial_bytes > hard_bytes || hard_bytes > pool_bytes {
+            return Err(ElasticMemoryError::InvalidPolicy);
+        }
+        let quantum_bytes = NonZeroU64::new(DEFAULT_ELASTIC_V2_QUANTUM_BYTES.min(pool_bytes.get()))
+            .expect("clamped quantum is non-zero");
+        let max_owners =
+            NonZeroUsize::new(DEFAULT_ELASTIC_V2_MAX_OWNERS).expect("default max owners > 0");
+        let benefit_policy = Some(
+            ElasticBenefitPolicy::new(
+                Duration::from_secs(1),
+                Duration::from_secs(5),
+                NonZeroU8::new(4).expect("weight 4 is non-zero"),
+            )
+            .expect("default V2 benefit policy is valid"),
+        );
+        let cache_cooperation = if pool_bytes.get() >= 2 {
+            let max_default_floor = (pool_bytes.get() / 4).max(1);
+            let cache_floor =
+                NonZeroU64::new(DEFAULT_ELASTIC_V2_CACHE_FLOOR_BYTES.min(max_default_floor))
+                    .expect("clamped cache floor is non-zero");
+            let cache_batch =
+                NonZeroU64::new(DEFAULT_ELASTIC_V2_CACHE_RECLAIM_BATCH_BYTES.min(pool_bytes.get()))
+                    .expect("clamped cache batch is non-zero");
+            Some((cache_floor, cache_batch))
+        } else {
+            None
+        };
+        Ok(Self {
+            pool_bytes,
+            quantum_bytes,
+            max_owners,
+            initial_bytes,
+            hard_bytes,
+            admission_timeout: DEFAULT_ELASTIC_V2_ADMISSION_TIMEOUT,
+            benefit_policy,
+            external_graph_spill: true,
+            cache_cooperation,
+        })
+    }
+
+    pub fn with_quantum_bytes(mut self, quantum_bytes: NonZeroU64) -> Self {
+        self.quantum_bytes = quantum_bytes;
+        self
+    }
+
+    pub fn with_max_owners(mut self, max_owners: NonZeroUsize) -> Self {
+        self.max_owners = max_owners;
+        self
+    }
+
+    pub fn with_admission_timeout(mut self, admission_timeout: Duration) -> Self {
+        self.admission_timeout = admission_timeout;
+        self
+    }
+
+    pub fn with_benefit_policy(mut self, benefit_policy: Option<ElasticBenefitPolicy>) -> Self {
+        self.benefit_policy = benefit_policy;
+        self
+    }
+
+    pub fn with_external_graph_spill(mut self, enabled: bool) -> Self {
+        self.external_graph_spill = enabled;
+        self
+    }
+
+    pub fn with_cache_cooperation(
+        mut self,
+        floor_bytes: NonZeroU64,
+        reclaim_batch_bytes: NonZeroU64,
+    ) -> Result<Self, ElasticMemoryError> {
+        if floor_bytes >= self.pool_bytes {
+            return Err(ElasticMemoryError::InvalidPolicy);
+        }
+        self.cache_cooperation = Some((floor_bytes, reclaim_batch_bytes));
+        Ok(self)
+    }
+
+    pub fn without_cache_cooperation(mut self) -> Self {
+        self.cache_cooperation = None;
+        self
+    }
+
+    pub const fn pool_bytes(&self) -> NonZeroU64 {
+        self.pool_bytes
+    }
+
+    pub const fn quantum_bytes(&self) -> NonZeroU64 {
+        self.quantum_bytes
+    }
+
+    pub const fn max_owners(&self) -> NonZeroUsize {
+        self.max_owners
+    }
+
+    pub const fn initial_bytes(&self) -> NonZeroU64 {
+        self.initial_bytes
+    }
+
+    pub const fn hard_bytes(&self) -> NonZeroU64 {
+        self.hard_bytes
+    }
+
+    pub const fn admission_timeout(&self) -> Duration {
+        self.admission_timeout
+    }
+
+    pub const fn benefit_policy(&self) -> Option<ElasticBenefitPolicy> {
+        self.benefit_policy
+    }
+
+    pub const fn external_graph_spill(&self) -> bool {
+        self.external_graph_spill
+    }
+
+    pub fn cache_floor_bytes(&self) -> Option<NonZeroU64> {
+        self.cache_cooperation.map(|(floor, _)| floor)
+    }
+
+    pub fn cache_reclaim_batch_bytes(&self) -> Option<NonZeroU64> {
+        self.cache_cooperation.map(|(_, batch)| batch)
+    }
+
+    pub fn query_options(&self) -> ElasticQueryOptions {
+        ElasticQueryOptions {
+            initial_bytes: self.initial_bytes,
+            hard_bytes: self.hard_bytes,
+            admission_timeout: self.admission_timeout,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct ElasticV2Domain {
+    pub(crate) pool: ElasticMemoryPool,
+    pub(crate) options: ElasticQueryOptions,
+}
+
+impl ElasticV2Domain {
+    pub(crate) fn activate(
+        database: &Database,
+        governor: RuntimeGovernor,
+        config: ElasticV2Config,
+    ) -> Result<Self, ElasticQueryError> {
+        let pool = ElasticMemoryPool::new_governed(
+            governor,
+            config.pool_bytes,
+            config.quantum_bytes,
+            config.max_owners,
+        )
+        .map_err(ElasticQueryError::Memory)?;
+        pool.set_benefit_policy(config.benefit_policy);
+        pool.set_external_graph_spill(config.external_graph_spill);
+        if let Some((floor, reclaim_batch)) = config.cache_cooperation
+            && let Some(cache_snap) = database
+                .segment_cache_snapshot()
+                .map_err(ElasticQueryError::Query)?
+            && cache_snap.capacity_bytes > 0
+            && config.pool_bytes.get() >= 2
+        {
+            let max_cache = cache_snap.capacity_bytes.min(config.pool_bytes.get());
+            let max_floor = max_cache.min(config.pool_bytes.get() - 1);
+            let eff_floor = NonZeroU64::new(floor.get().min(max_floor).max(1))
+                .expect("clamped cache floor is non-zero");
+            let eff_batch = NonZeroU64::new(reclaim_batch.get().min(max_cache).max(1))
+                .expect("clamped cache reclaim batch is non-zero");
+            database.attach_elastic_segment_cache(&pool, eff_floor, eff_batch)?;
+        }
+        Ok(Self {
+            pool,
+            options: config.query_options(),
+        })
+    }
+}
+
+/// Shared non-blocking handle for live V2 domain activation and rollback across
+/// [`crate::HawDBEmbedded`] and [`crate::HawDBTokioEmbedded`].
+#[derive(Debug, Default)]
+pub(crate) struct ElasticV2Slot {
+    enabled: AtomicBool,
+    domain: RwLock<Option<Arc<ElasticV2Domain>>>,
+}
+
+impl ElasticV2Slot {
+    #[inline]
+    pub(crate) fn is_enabled(&self) -> bool {
+        self.enabled.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn active(&self) -> Option<Arc<ElasticV2Domain>> {
+        if !self.is_enabled() {
+            return None;
+        }
+        self.domain
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+    }
+
+    pub(crate) fn install(&self, domain: Arc<ElasticV2Domain>) -> Option<Arc<ElasticV2Domain>> {
+        let mut guard = self
+            .domain
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let previous = guard.replace(domain);
+        self.enabled.store(true, Ordering::Release);
+        previous
+    }
+
+    /// Non-blocking rollback: routes all subsequent queries back to fixed
+    /// admission while allowing in-flight queries and retained result leases
+    /// to drain cleanly under their original grants.
+    pub(crate) fn clear(&self) -> Option<Arc<ElasticV2Domain>> {
+        self.enabled.store(false, Ordering::Release);
+        self.domain
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take()
+    }
+}
+
+pub(crate) fn elastic_memory_error_to_hawdb_error(error: ElasticMemoryError) -> HawDBError {
+    match error {
+        ElasticMemoryError::Stopped(reason) => HawDBError::RuntimeTaskStopped(reason),
+        ElasticMemoryError::Governor(error) => HawDBError::from(error),
+        ElasticMemoryError::Capacity
+        | ElasticMemoryError::HardLimit
+        | ElasticMemoryError::TimedOut => HawDBError::from(ResourceBudgetError {
+            resource: ResourceBudgetKind::MemoryBytes,
+            scope: ResourceBudgetScope::SharedPool,
+            owner: "elastic query memory".to_string(),
+            memory_class: None,
+            requested: 0,
+            used: 0,
+            budget: 0,
+            budget_option: "ElasticV2Config.pool_bytes",
+            message: format!("elastic query memory admission failed: {error}"),
+            retryable: matches!(
+                error,
+                ElasticMemoryError::Capacity | ElasticMemoryError::TimedOut
+            ),
+        }),
+        ElasticMemoryError::InvalidPolicy
+        | ElasticMemoryError::Closed
+        | ElasticMemoryError::IdentityExhausted => {
+            HawDBError::Execution(format!("elastic query memory error: {error}"))
+        }
+    }
 }
 
 /// Explicit host choices; no percentage of installed RAM is inferred.
@@ -172,6 +465,41 @@ fn query_elastic_inner(
             .ok_or(ElasticQueryError::Memory(ElasticMemoryError::InvalidPolicy))?;
         prepared = prepared.with_planning_memory(memory);
     }
+    execute_prepared_elastic_sync(
+        database,
+        prepared,
+        requirements,
+        request,
+        context,
+        ElasticSyncExecution {
+            pool,
+            options,
+            deadline,
+        },
+        observation,
+    )
+}
+
+pub(crate) struct ElasticSyncExecution<'a> {
+    pub(crate) pool: &'a ElasticMemoryPool,
+    pub(crate) options: ElasticQueryOptions,
+    pub(crate) deadline: Instant,
+}
+
+pub(crate) fn execute_prepared_elastic_sync(
+    database: &mut Database,
+    prepared: crate::api::PreparedRuntimeQuery,
+    requirements: ExecutionMemoryRequirements,
+    request: QueryRequest<'_>,
+    context: RuntimeTaskContext,
+    exec: ElasticSyncExecution<'_>,
+    observation: &mut ObservationGuard,
+) -> Result<ElasticQueryOutput, ElasticQueryError> {
+    let ElasticSyncExecution {
+        pool,
+        options,
+        deadline,
+    } = exec;
     let execution_request = pool.governor().map(|governor| {
         // One execution lane until simultaneous parallel floors are admitted.
         // Memory is owned by the query grant, not by the execution permit.

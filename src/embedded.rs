@@ -87,6 +87,8 @@ pub struct HawDBEmbedded {
     runtime_resources: EmbeddedRuntimeResources,
     runtime_governor: RuntimeGovernor,
     transaction: Option<EmbeddedTransaction>,
+    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+    elastic_v2: std::sync::Arc<crate::elastic_query::ElasticV2Slot>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -125,6 +127,45 @@ impl From<HawDBError> for EmbeddedQueryError {
 impl From<RuntimeAdmissionError> for EmbeddedQueryError {
     fn from(error: RuntimeAdmissionError) -> Self {
         Self::Admission(error)
+    }
+}
+
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+fn map_elastic_query_error_to_embedded(
+    error: crate::elastic_query::ElasticQueryError,
+    governor: &RuntimeGovernor,
+) -> EmbeddedQueryError {
+    use crate::elastic_query::ElasticQueryError;
+    use hawdb_qos::unstable::ElasticMemoryError;
+    use hawdb_qos::RuntimeAdmissionWaitError;
+    match error {
+        ElasticQueryError::Query(HawDBError::RuntimeTaskStopped(reason)) => {
+            governor.record_cancellation(reason);
+            EmbeddedQueryError::Stopped(reason)
+        }
+        ElasticQueryError::Query(error) => EmbeddedQueryError::Database(error),
+        ElasticQueryError::Admission(RuntimeAdmissionWaitError::Stopped(reason)) => {
+            governor.record_cancellation(reason);
+            EmbeddedQueryError::Stopped(reason)
+        }
+        ElasticQueryError::Admission(RuntimeAdmissionWaitError::Refused { error, .. }) => {
+            EmbeddedQueryError::Admission(error)
+        }
+        ElasticQueryError::Memory(ElasticMemoryError::Stopped(reason)) => {
+            governor.record_cancellation(reason);
+            EmbeddedQueryError::Stopped(reason)
+        }
+        ElasticQueryError::Memory(ElasticMemoryError::Governor(error)) => {
+            EmbeddedQueryError::Admission(error)
+        }
+        ElasticQueryError::Memory(other) => EmbeddedQueryError::Database(
+            crate::elastic_query::elastic_memory_error_to_hawdb_error(other),
+        ),
+        ElasticQueryError::UnsupportedStatement => {
+            EmbeddedQueryError::Database(HawDBError::Execution(
+                "elastic prepared execution requires a read-only physical plan".into(),
+            ))
+        }
     }
 }
 
@@ -340,6 +381,8 @@ impl HawDBEmbedded {
             runtime_resources: setup.runtime_resources,
             runtime_governor: setup.runtime_governor,
             transaction: None,
+            #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+            elastic_v2: std::sync::Arc::new(crate::elastic_query::ElasticV2Slot::default()),
         })
     }
 
@@ -391,6 +434,8 @@ impl HawDBEmbedded {
             runtime_resources: setup.runtime_resources,
             runtime_governor: setup.runtime_governor,
             transaction: None,
+            #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+            elastic_v2: std::sync::Arc::new(crate::elastic_query::ElasticV2Slot::default()),
         }
     }
 
@@ -398,6 +443,65 @@ impl HawDBEmbedded {
         options: EmbeddedStoreOpenOptions,
     ) -> Result<(EmbeddedStore, EmbeddedStoreOpenReport)> {
         EmbeddedStore::open_with_options(options)
+    }
+
+    /// Opens a persistent database and activates the unified V2 elastic memory
+    /// domain (governed query pool, clean segment cache cooperation, benefit
+    /// scheduling, and external graph spill) before any query runs.
+    ///
+    /// Experimental: default query admission remains fixed unless explicitly
+    /// enabled here or via [`Self::enable_elastic_v2`].
+    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+    pub fn open_with_elastic_v2(
+        options: HawDBEmbeddedOpenOptions,
+        elastic: crate::elastic_query::ElasticV2Config,
+    ) -> std::result::Result<Self, crate::elastic_query::ElasticQueryError> {
+        let mut embedded = Self::open_with_options(options)
+            .map_err(crate::elastic_query::ElasticQueryError::Query)?;
+        embedded.enable_elastic_v2(elastic)?;
+        Ok(embedded)
+    }
+
+    /// Activates the unified V2 elastic memory domain on this handle.
+    /// Subsequent eligible read queries through [`Self::query_admitted`],
+    /// [`Self::query_with_params_admitted`], and [`Self::query_request_admitted`]
+    /// transparently route through the V2 domain while mutations and unsupported
+    /// statements retain fixed admission.
+    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+    pub fn enable_elastic_v2(
+        &mut self,
+        config: crate::elastic_query::ElasticV2Config,
+    ) -> std::result::Result<
+        hawdb_qos::unstable::ElasticMemoryPool,
+        crate::elastic_query::ElasticQueryError,
+    > {
+        let domain = std::sync::Arc::new(crate::elastic_query::ElasticV2Domain::activate(
+            &self.database,
+            self.runtime_governor.clone(),
+            config,
+        )?);
+        let pool = domain.pool.clone();
+        self.elastic_v2.install(domain);
+        Ok(pool)
+    }
+
+    /// Live rollback to fixed admission: subsequent queries route through the
+    /// fixed governor immediately while already-returned results retain their
+    /// original elastic grants until dropped.
+    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+    pub fn disable_elastic_v2(&mut self) -> Option<hawdb_qos::unstable::ElasticMemoryPool> {
+        self.elastic_v2.clear().map(|domain| domain.pool.clone())
+    }
+
+    /// Returns the active unified V2 elastic pool, if enabled.
+    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+    pub fn elastic_v2_pool(&self) -> Option<hawdb_qos::unstable::ElasticMemoryPool> {
+        self.elastic_v2.active().map(|domain| domain.pool.clone())
+    }
+
+    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+    pub(crate) fn elastic_v2_slot(&self) -> &std::sync::Arc<crate::elastic_query::ElasticV2Slot> {
+        &self.elastic_v2
     }
 
     /// Returns the durable project path, or an empty path for an in-memory
@@ -555,6 +659,42 @@ impl HawDBEmbedded {
                     .expect("control work owns a fixed memory reservation"),
             )
         };
+        #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+        if !task_context.has_resource_controllers()
+            && task_context.memory_reservation().is_none()
+            && let Some(domain) = self.elastic_v2.active()
+            && prepared.uses_read_snapshot()
+            && !prepared.uses_external_seed()
+            && let Some(requirements) = prepared.elastic_memory_requirements()
+        {
+            let deadline = hawdb_core::time::Instant::now()
+                .checked_add(domain.options.admission_timeout)
+                .ok_or_else(|| {
+                    EmbeddedQueryError::Database(HawDBError::Execution(
+                        "elastic admission timeout overflow".into(),
+                    ))
+                })?;
+            let mut observation = crate::elastic_query::observation::ObservationGuard::begin(None)
+                .map_err(|error| {
+                    map_elastic_query_error_to_embedded(error, &self.runtime_governor)
+                })?;
+            let output = crate::elastic_query::execute_prepared_elastic_sync(
+                &mut self.database,
+                prepared,
+                requirements,
+                query,
+                task_context.clone(),
+                crate::elastic_query::ElasticSyncExecution {
+                    pool: &domain.pool,
+                    options: domain.options,
+                    deadline,
+                },
+                &mut observation,
+            )
+            .map_err(|error| map_elastic_query_error_to_embedded(error, &self.runtime_governor))?;
+            self.check_admitted_query_context(task_context)?;
+            return Ok(output.output);
+        }
         let admission = prepared.admission().clone();
         self.check_admitted_query_context(task_context)?;
         // Logical payload limits do not estimate the compact result owner's
@@ -2628,6 +2768,220 @@ mod tests {
                 Some(Value::String("mobile".to_string())),
             ]
         );
+    }
+
+    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+    #[test]
+    fn unified_elastic_v2_routes_reads_and_mutations_transparently_and_rolls_back_cleanly() {
+        use crate::experimental::{ElasticMemoryError, ElasticV2Config};
+        use std::num::NonZeroU64;
+
+        let nz = |bytes| NonZeroU64::new(bytes).unwrap();
+        assert_eq!(
+            ElasticV2Config::new(nz(64 << 10), nz(128 << 10), nz(64 << 10)).unwrap_err(),
+            ElasticMemoryError::InvalidPolicy
+        );
+        assert_eq!(
+            ElasticV2Config::new(nz(64 << 10), nz(16 << 10), nz(128 << 10)).unwrap_err(),
+            ElasticMemoryError::InvalidPolicy
+        );
+        assert_eq!(
+            ElasticV2Config::new(nz(64 << 10), nz(16 << 10), nz(32 << 10))
+                .unwrap()
+                .with_cache_cooperation(nz(64 << 10), nz(4 << 10))
+                .unwrap_err(),
+            ElasticMemoryError::InvalidPolicy
+        );
+
+        let dir = unique_test_dir("elastic-v2-sync");
+        let options = HawDBEmbeddedOpenOptions::new(&dir).with_runtime_governor_config(
+            RuntimeGovernorConfig {
+                memory_budget_bytes: Some(256 << 20),
+                ..RuntimeGovernorConfig::shared_host()
+            },
+        );
+        let elastic = ElasticV2Config::new(nz(16 << 20), nz(64 << 10), nz(8 << 20)).unwrap();
+        let mut engine = HawDBEmbedded::open_with_elastic_v2(options, elastic).unwrap();
+        let pool = engine.elastic_v2_pool().expect("V2 pool is active");
+        assert!(pool.external_graph_spill());
+
+        // Mutations transparently fall back to fixed admission without
+        // returning UnsupportedStatement.
+        engine
+            .query_admitted("CREATE (:Item {id: 1, name: 'alpha'}), (:Item {id: 2, name: 'beta'})")
+            .unwrap();
+        engine
+            .query_admitted("MATCH (n:Item {id: 1}) SET n.name = 'alpha-v2'")
+            .unwrap();
+
+        // Eligible reads transparently execute through the unified V2 domain
+        // and retain their result charges until dropped.
+        let before_grants = pool.snapshot().grant_changes;
+        let output = engine
+            .query_admitted("MATCH (n:Item) RETURN n.id AS id, n.name AS name ORDER BY id ASC")
+            .unwrap();
+        assert_eq!(output.rows.len(), 2);
+        assert_eq!(
+            output.rows[0].get("name"),
+            Some(&Value::String("alpha-v2".into()))
+        );
+        assert!(
+            pool.snapshot().grant_changes > before_grants,
+            "read query must have executed through the unified V2 elastic pool"
+        );
+
+        // Callers providing their own memory reservation bypass elastic routing
+        // without having their reservation silently replaced.
+        let grants_before_foreign = pool.snapshot().grant_changes;
+        let foreign_ctx = RuntimeTaskContext::default().with_memory_reservation(
+            hawdb_core::RuntimeMemoryReservation::new(256 << 10, 64 << 10),
+        );
+        let foreign_out = engine
+            .query_with_params_admitted_context(
+                "MATCH (n:Item) RETURN count(n) AS total",
+                &BTreeMap::new(),
+                &foreign_ctx,
+            )
+            .unwrap();
+        assert_eq!(foreign_out.rows[0].get("total"), Some(&Value::Int(2)));
+        assert_eq!(
+            pool.snapshot().grant_changes,
+            grants_before_foreign,
+            "foreign memory reservations must bypass V2 routing"
+        );
+
+        // Live rollback to fixed admission keeps retained results valid while
+        // routing subsequent reads through fixed admission.
+        let rolled_back_pool = engine
+            .disable_elastic_v2()
+            .expect("rollback returns previous pool");
+        assert!(engine.elastic_v2_pool().is_none());
+        let grants_after_rollback = rolled_back_pool.snapshot().grant_changes;
+        let fixed_out = engine
+            .query_admitted("MATCH (n:Item) RETURN count(n) AS total")
+            .unwrap();
+        assert_eq!(fixed_out.rows[0].get("total"), Some(&Value::Int(2)));
+        assert_eq!(
+            rolled_back_pool.snapshot().grant_changes,
+            grants_after_rollback,
+            "queries after rollback must route through fixed admission"
+        );
+
+        // Persistent segment cache attachment is one-shot per Database
+        // lifetime: re-enabling with cache cooperation fails closed, while
+        // re-enabling without cache cooperation succeeds cleanly.
+        assert!(matches!(
+            engine.enable_elastic_v2(elastic),
+            Err(crate::experimental::ElasticQueryError::Memory(
+                ElasticMemoryError::InvalidPolicy
+            ))
+        ));
+        let second_pool = engine
+            .enable_elastic_v2(elastic.without_cache_cooperation())
+            .unwrap();
+        let before_second_grants = second_pool.snapshot().grant_changes;
+        let second_out = engine
+            .query_admitted("MATCH (n:Item) RETURN count(n) AS total")
+            .unwrap();
+        assert_eq!(second_out.rows[0].get("total"), Some(&Value::Int(2)));
+        assert!(second_pool.snapshot().grant_changes > before_second_grants);
+
+        // Cancelled task context stays typed (Stopped), never remapped to OOM.
+        let cancelled = RuntimeTaskContext::default();
+        cancelled.cancellation().cancel();
+        let mut mem_engine = HawDBEmbedded::open_in_memory_with_runtime_governor_config(
+            DatabaseConfig::default(),
+            Some(RuntimeGovernorConfig {
+                memory_budget_bytes: Some(256 << 20),
+                ..RuntimeGovernorConfig::shared_host()
+            }),
+        );
+        mem_engine
+            .enable_elastic_v2(
+                ElasticV2Config::new(nz(8 << 20), nz(64 << 10), nz(4 << 20)).unwrap(),
+            )
+            .unwrap();
+        let err = mem_engine
+            .query_with_params_admitted_context("RETURN 1 AS one", &BTreeMap::new(), &cancelled)
+            .unwrap_err();
+        assert!(matches!(
+            err,
+            EmbeddedQueryError::Stopped(RuntimeCancellationReason::Cancelled)
+        ));
+
+        drop((
+            output,
+            foreign_out,
+            fixed_out,
+            second_out,
+            engine,
+            mem_engine,
+        ));
+        assert_eq!(rolled_back_pool.snapshot().granted_bytes, 0);
+        assert_eq!(second_pool.snapshot().granted_bytes, 0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+    #[test]
+    fn unified_elastic_v2_persistent_cache_cooperation_serves_cold_and_warm_out_of_core_reads() {
+        use crate::experimental::ElasticV2Config;
+        use std::num::NonZeroU64;
+
+        let nz = |bytes| NonZeroU64::new(bytes).unwrap();
+        let dir = unique_test_dir("elastic-v2-cache");
+        {
+            let mut db = HawDBEmbedded::open(&dir).unwrap();
+            for id in 0..64 {
+                db.database_mut()
+                    .query(&format!(
+                        "CREATE (:PageItem {{id: {id}, body: '{body}'}})",
+                        body = "x".repeat(256)
+                    ))
+                    .unwrap();
+            }
+            db.database_mut().checkpoint().unwrap();
+        }
+
+        let config = DatabaseConfig {
+            storage_residency_mode: crate::StorageResidencyMode::OutOfCore,
+            ..DatabaseConfig::default()
+        };
+        let options = HawDBEmbeddedOpenOptions::new(&dir)
+            .with_config(config)
+            .with_runtime_governor_config(RuntimeGovernorConfig {
+                memory_budget_bytes: Some(256 << 20),
+                ..RuntimeGovernorConfig::shared_host()
+            });
+        let elastic = ElasticV2Config::new(nz(16 << 20), nz(64 << 10), nz(8 << 20)).unwrap();
+        let mut engine = HawDBEmbedded::open_with_elastic_v2(options, elastic).unwrap();
+        let pool = engine.elastic_v2_pool().expect("V2 pool active");
+
+        let cold = engine
+            .query_admitted("MATCH (n:PageItem) RETURN n.id AS id ORDER BY id ASC")
+            .unwrap();
+        assert_eq!(cold.rows.len(), 64);
+        assert_eq!(cold.rows[0].get("id"), Some(&Value::Int(0)));
+        assert_eq!(cold.rows[63].get("id"), Some(&Value::Int(63)));
+        let after_cold = engine.database().segment_cache_snapshot().unwrap().unwrap();
+        assert!(
+            after_cold.resident_bytes > 0,
+            "cold out-of-core read under V2 must populate the elastic segment cache"
+        );
+
+        let warm = engine
+            .query_admitted("MATCH (n:PageItem) RETURN n.id AS id ORDER BY id ASC")
+            .unwrap();
+        assert_eq!(warm.rows, cold.rows);
+        let after_warm = engine.database().segment_cache_snapshot().unwrap().unwrap();
+        assert!(
+            after_warm.hit_count > after_cold.hit_count,
+            "warm out-of-core read under V2 must hit the elastic segment cache"
+        );
+
+        drop((cold, warm, engine));
+        assert_eq!(pool.snapshot().granted_bytes, 0);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     fn unique_test_dir(prefix: &str) -> PathBuf {
