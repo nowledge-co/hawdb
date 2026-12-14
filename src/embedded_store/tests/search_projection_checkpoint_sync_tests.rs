@@ -1143,3 +1143,86 @@ fn a_clean_shutdown_checkpoints_while_the_background_slots_are_held() {
     }
     governor.update_resources(normal);
 }
+
+fn hold_foreground_tasks(handle: &EmbeddedStoreHandle) -> Vec<hawdb_qos::RuntimePermit> {
+    let governor = handle
+        .read_store()
+        .unwrap()
+        .graph
+        .runtime_governor()
+        .clone();
+    let mut held = Vec::new();
+    while let Ok(permit) = governor
+        .try_admit(hawdb_qos::RuntimeWorkRequest::foreground_query(0, 0).with_blocking(false))
+    {
+        held.push(permit);
+        assert!(held.len() < 1024, "foreground tasks never filled");
+    }
+    assert!(!held.is_empty());
+    held
+}
+
+/// A clean shutdown that meets a full Foreground pool waits for it (bounded)
+/// instead of leaving the whole unsynced tail to the next open.
+#[test]
+fn a_clean_shutdown_waits_for_a_full_foreground_pool() {
+    let (root, handle) = fresh_store(
+        "ckpt_shutdown_foreground_full",
+        SearchProjectionDurability::AtCheckpoint,
+        None,
+    );
+    let search = root.join("search");
+    publish(&handle, BOOTSTRAP_DOCUMENTS + 1);
+    let held = hold_foreground_tasks(&handle);
+    let releaser = std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        drop(held);
+    });
+    handle.mark_search_projection_clean_shutdown().unwrap();
+    releaser.join().unwrap();
+    let selector =
+        std::fs::read(search.join("search_projection.out_of_core.manifest.hawdb")).unwrap();
+    assert_eq!(
+        std::fs::read(search.join(SYNCED_SELECTOR_FILE)).unwrap(),
+        selector
+    );
+    assert_eq!(
+        handle
+            .search_projection_shutdown_checkpoint_refusals()
+            .unwrap(),
+        Some(0)
+    );
+}
+
+/// The wait is bounded, and a refusal is counted and recorded, never silent.
+/// Critical memory pressure is not waited on.
+#[test]
+fn a_refused_clean_shutdown_is_counted_and_memory_pressure_is_not_waited_on() {
+    let (_root, handle) = fresh_store(
+        "ckpt_shutdown_refusal_counted",
+        SearchProjectionDurability::AtCheckpoint,
+        None,
+    );
+    publish(&handle, BOOTSTRAP_DOCUMENTS + 1);
+    let (governor, normal) = pin_critical(&handle);
+    let started = std::time::Instant::now();
+    match handle.mark_search_projection_clean_shutdown() {
+        Err(HawDBError::RuntimeAdmissionRefused(refusal)) => {
+            assert_eq!(refusal.code, "memory_pressure", "{refusal:?}");
+        }
+        other => panic!("expected a memory_pressure refusal, got {other:?}"),
+    }
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(2),
+        "memory pressure must be refused at once"
+    );
+    governor.update_resources(normal);
+    assert_eq!(
+        handle
+            .search_projection_shutdown_checkpoint_refusals()
+            .unwrap(),
+        Some(1)
+    );
+    let (_, _, error) = handle.search_projection_unsynced().unwrap().unwrap();
+    assert!(error.unwrap().contains("shutdown checkpoint refused"));
+}
