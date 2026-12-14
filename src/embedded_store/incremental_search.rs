@@ -46,6 +46,28 @@ const CHECKPOINT_ADMISSION_WAIT: std::time::Duration = std::time::Duration::from
 /// Consecutive admission refusals after which the next checkpoint is admitted
 /// in the Foreground pool.
 pub const CHECKPOINT_STARVATION_REFUSALS: u64 = 3;
+/// How long a clean-shutdown checkpoint waits for a full Foreground pool. The
+/// pool is full only while other foreground work runs, which ends in
+/// milliseconds to seconds; refusing at once would leave the whole unsynced
+/// tail to the next open's replay. Bounded so a shutdown never hangs: after it
+/// the refusal is returned and counted. Memory pressure is not waited on.
+const SHUTDOWN_CHECKPOINT_FOREGROUND_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
+/// Refusals a clean-shutdown checkpoint retries: another task holds or claims
+/// the slot it needs (the request is an immediate Foreground one, so it can meet
+/// a full Foreground pool, a full I/O, CPU or blocking pool, or an aged
+/// Background waiter it contends with). All of them pass once that task ends.
+/// `memory_pressure` and `memory_saturated` are not slot refusals and are never
+/// retried.
+const SHUTDOWN_CHECKPOINT_RETRY_CODES: [RuntimeAdmissionCode; 6] = [
+    RuntimeAdmissionCode::ForegroundTaskSaturated,
+    RuntimeAdmissionCode::IoSaturated,
+    RuntimeAdmissionCode::QueuedAhead,
+    RuntimeAdmissionCode::BackgroundTaskSaturated,
+    RuntimeAdmissionCode::CpuSaturated,
+    RuntimeAdmissionCode::BlockingTaskSaturated,
+];
+const SHUTDOWN_CHECKPOINT_RETRY_INTERVAL: std::time::Duration =
+    std::time::Duration::from_millis(20);
 
 /// Admission refusal codes that mean another task holds or claims the capacity
 /// a checkpoint needs: a held slot, or another Background waiter selected ahead
@@ -104,6 +126,11 @@ pub(super) struct DeferredProjectionSync {
     /// (a host retrying every second would otherwise never know the Background
     /// pool starves it).
     consecutive_admission_refusals: std::sync::atomic::AtomicU64,
+    /// Clean-shutdown checkpoints refused for good (after the bounded
+    /// Foreground wait, or by Critical memory pressure). Never reset: a host
+    /// that does not retire repair work on a refused shutdown reads it to see
+    /// that the next open has to replay.
+    shutdown_refusals: std::sync::atomic::AtomicU64,
     last_error: std::sync::Mutex<Option<String>>,
 }
 
@@ -135,6 +162,7 @@ impl DeferredProjectionSync {
             synced_generation_plus_one: std::sync::atomic::AtomicU64::new(0),
             inline_requested: std::sync::atomic::AtomicBool::new(false),
             consecutive_admission_refusals: std::sync::atomic::AtomicU64::new(0),
+            shutdown_refusals: std::sync::atomic::AtomicU64::new(0),
             last_error: std::sync::Mutex::new(None),
         })))
     }
@@ -663,7 +691,7 @@ impl EmbeddedStoreHandle {
     /// The checkpoint, admitted in the Foreground pool from the start when
     /// `foreground` is set (a clean shutdown must not wait for the Background
     /// pool), or once the projection is starved.
-    fn checkpoint_search_projection_admitted(
+    pub(super) fn checkpoint_search_projection_admitted(
         &self,
         foreground: bool,
     ) -> Result<SearchProjectionCheckpoint> {
@@ -776,6 +804,67 @@ impl EmbeddedStoreHandle {
         }
     }
 
+    /// The clean-shutdown checkpoint: Foreground from the start, retried for up
+    /// to [`SHUTDOWN_CHECKPOINT_FOREGROUND_WAIT`] on a slot-saturation refusal
+    /// (see `SHUTDOWN_CHECKPOINT_RETRY_CODES`). Any other refusal (Critical
+    /// memory pressure included) is returned at once. **Blocks the calling
+    /// thread for up to 5 s** (polling sleep): call it off an async executor
+    /// thread (`spawn_blocking`). A final refusal is counted (see
+    /// [`Self::search_projection_shutdown_checkpoint_refusals`]) and recorded as
+    /// the projection's last error; the caller must then not retire anything
+    /// that only the projection can replay.
+    fn checkpoint_search_projection_for_shutdown(&self) -> Result<SearchProjectionCheckpoint> {
+        let deadline = std::time::Instant::now() + SHUTDOWN_CHECKPOINT_FOREGROUND_WAIT;
+        loop {
+            match self.checkpoint_search_projection_admitted(true) {
+                Err(HawDBError::RuntimeAdmissionRefused(refusal))
+                    if SHUTDOWN_CHECKPOINT_RETRY_CODES
+                        .iter()
+                        .any(|code| code.as_str() == refusal.code)
+                        && std::time::Instant::now() < deadline =>
+                {
+                    std::thread::sleep(SHUTDOWN_CHECKPOINT_RETRY_INTERVAL);
+                }
+                Err(error) => {
+                    if matches!(error, HawDBError::RuntimeAdmissionRefused(_))
+                        && let Ok(store) = self.read_store()
+                        && let Some(sync) = store
+                            .out_of_core_search_projection()
+                            .and_then(|projection| projection.deferred_sync.as_ref())
+                    {
+                        sync.shutdown_refusals
+                            .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+                        *sync
+                            .last_error
+                            .lock()
+                            .unwrap_or_else(|poison| poison.into_inner()) =
+                            Some(format!("shutdown checkpoint refused: {error}"));
+                    }
+                    return Err(error);
+                }
+                Ok(checkpoint) => return Ok(checkpoint),
+            }
+        }
+    }
+
+    /// Clean-shutdown checkpoints that admission refused for good since the
+    /// store opened (never reset), `None` for a projection that syncs per
+    /// publication. Non-zero means the last shutdown did not make the projection
+    /// durable: the host must keep every repair entry for the next open. Only
+    /// admission refusals are counted: a host must treat **any** `Err` from
+    /// [`Self::mark_search_projection_clean_shutdown`] (a tree-sync failure
+    /// included) as "retire nothing".
+    pub fn search_projection_shutdown_checkpoint_refusals(&self) -> Result<Option<u64>> {
+        let store = self.read_store()?;
+        Ok(store
+            .out_of_core_search_projection()
+            .and_then(|projection| projection.deferred_sync.as_ref())
+            .map(|sync| {
+                sync.shutdown_refusals
+                    .load(std::sync::atomic::Ordering::Acquire)
+            }))
+    }
+
     /// Checkpoints the projection and then records a clean shutdown (see
     /// [`mark_clean_shutdown`](crate::search::projection_recovery::mark_clean_shutdown)).
     /// For a projection that defers its syncs the marker is written only after
@@ -783,7 +872,7 @@ impl EmbeddedStoreHandle {
     /// the next open verifies every artifact. The bare `mark_clean_shutdown`
     /// refuses while publications are unsynced.
     pub fn mark_search_projection_clean_shutdown(&self) -> Result<()> {
-        self.checkpoint_search_projection_admitted(true)?;
+        self.checkpoint_search_projection_for_shutdown()?;
         let root = {
             let store = self.read_store()?;
             store

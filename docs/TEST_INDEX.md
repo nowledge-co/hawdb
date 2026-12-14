@@ -5740,7 +5740,7 @@ before that resets the count to zero; under Critical memory pressure every check
 escalated checkpoint is refused with `memory_pressure` when Critical pressure arrives after the threshold and
 leaves the count unchanged; a checkpoint queued behind another Background waiter (`queued_ahead`) escalates
 after the same number of refusals; a clean shutdown checkpoints and writes the marker while every
-Background I/O slot is held and is refused under Critical pressure. Replay with
+Background I/O slot is held and is refused under Critical pressure; a clean shutdown that meets a full Foreground pool (`foreground_task_saturated`) or held Foreground I/O (`io_saturated`) waits for it (bounded at 5 s) and checkpoints, and a final refusal (Critical memory pressure, returned at once) is counted by `search_projection_shutdown_checkpoint_refusals()` and recorded as the last error. Replay with
 `cargo test --locked -p hawdb-storage --lib deferred_scope_tests`,
 `cargo test --locked -p hawdb-search --lib synced_selector_protects` and
 `cargo test --locked -p hawdb --all-features --lib search_projection_checkpoint_sync_tests`.
