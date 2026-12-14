@@ -242,9 +242,13 @@ I/O slot of a slow device cannot keep the projection from ever becoming durable.
 The checkpoint of `mark_search_projection_clean_shutdown` is admitted in the
 Foreground pool from its first attempt, with the same Critical
 memory-pressure refusal (refused at once, never waited on). A full Foreground
-pool (`foreground_task_saturated`) is retried for up to 5 seconds
-(`SHUTDOWN_CHECKPOINT_FOREGROUND_WAIT`): it is full only while other foreground
-work runs. A refusal that remains is counted in the never-reset
+pool or any other slot saturation (`foreground_task_saturated`, `io_saturated`,
+`cpu_saturated`, `blocking_task_saturated`, `background_task_saturated`,
+`queued_ahead`; never `memory_pressure` or `memory_saturated`) is retried for up
+to 5 seconds (`SHUTDOWN_CHECKPOINT_FOREGROUND_WAIT`): it lasts only while other
+work holds the slot. The call blocks its thread for that long, so an async host
+calls it from `spawn_blocking`. Any `Err` from it, a tree-sync failure included,
+means "retire nothing". A refusal that remains is counted in the never-reset
 `search_projection_shutdown_checkpoint_refusals()` and recorded as the `last
 error` of `search_projection_unsynced()`; no marker is written, and a host must
 then retire none of the repair entries that only the projection can replay. `queued_ahead` counts as starvation like a held slot;

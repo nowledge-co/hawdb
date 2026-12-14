@@ -52,6 +52,20 @@ pub const CHECKPOINT_STARVATION_REFUSALS: u64 = 3;
 /// tail to the next open's replay. Bounded so a shutdown never hangs: after it
 /// the refusal is returned and counted. Memory pressure is not waited on.
 const SHUTDOWN_CHECKPOINT_FOREGROUND_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
+/// Refusals a clean-shutdown checkpoint retries: another task holds or claims
+/// the slot it needs (the request is an immediate Foreground one, so it can meet
+/// a full Foreground pool, a full I/O, CPU or blocking pool, or an aged
+/// Background waiter it contends with). All of them pass once that task ends.
+/// `memory_pressure` and `memory_saturated` are not slot refusals and are never
+/// retried.
+const SHUTDOWN_CHECKPOINT_RETRY_CODES: [RuntimeAdmissionCode; 6] = [
+    RuntimeAdmissionCode::ForegroundTaskSaturated,
+    RuntimeAdmissionCode::IoSaturated,
+    RuntimeAdmissionCode::QueuedAhead,
+    RuntimeAdmissionCode::BackgroundTaskSaturated,
+    RuntimeAdmissionCode::CpuSaturated,
+    RuntimeAdmissionCode::BlockingTaskSaturated,
+];
 const SHUTDOWN_CHECKPOINT_RETRY_INTERVAL: std::time::Duration =
     std::time::Duration::from_millis(20);
 
@@ -677,7 +691,7 @@ impl EmbeddedStoreHandle {
     /// The checkpoint, admitted in the Foreground pool from the start when
     /// `foreground` is set (a clean shutdown must not wait for the Background
     /// pool), or once the projection is starved.
-    fn checkpoint_search_projection_admitted(
+    pub(super) fn checkpoint_search_projection_admitted(
         &self,
         foreground: bool,
     ) -> Result<SearchProjectionCheckpoint> {
@@ -791,9 +805,11 @@ impl EmbeddedStoreHandle {
     }
 
     /// The clean-shutdown checkpoint: Foreground from the start, retried for up
-    /// to [`SHUTDOWN_CHECKPOINT_FOREGROUND_WAIT`] while the Foreground pool is
-    /// full. Any other refusal (Critical memory pressure included) is returned
-    /// at once. A final refusal is counted (see
+    /// to [`SHUTDOWN_CHECKPOINT_FOREGROUND_WAIT`] on a slot-saturation refusal
+    /// (see `SHUTDOWN_CHECKPOINT_RETRY_CODES`). Any other refusal (Critical
+    /// memory pressure included) is returned at once. **Blocks the calling
+    /// thread for up to 5 s** (polling sleep): call it off an async executor
+    /// thread (`spawn_blocking`). A final refusal is counted (see
     /// [`Self::search_projection_shutdown_checkpoint_refusals`]) and recorded as
     /// the projection's last error; the caller must then not retire anything
     /// that only the projection can replay.
@@ -802,7 +818,9 @@ impl EmbeddedStoreHandle {
         loop {
             match self.checkpoint_search_projection_admitted(true) {
                 Err(HawDBError::RuntimeAdmissionRefused(refusal))
-                    if refusal.code == RuntimeAdmissionCode::ForegroundTaskSaturated.as_str()
+                    if SHUTDOWN_CHECKPOINT_RETRY_CODES
+                        .iter()
+                        .any(|code| code.as_str() == refusal.code)
                         && std::time::Instant::now() < deadline =>
                 {
                     std::thread::sleep(SHUTDOWN_CHECKPOINT_RETRY_INTERVAL);
@@ -832,7 +850,10 @@ impl EmbeddedStoreHandle {
     /// Clean-shutdown checkpoints that admission refused for good since the
     /// store opened (never reset), `None` for a projection that syncs per
     /// publication. Non-zero means the last shutdown did not make the projection
-    /// durable: the host must keep every repair entry for the next open.
+    /// durable: the host must keep every repair entry for the next open. Only
+    /// admission refusals are counted: a host must treat **any** `Err` from
+    /// [`Self::mark_search_projection_clean_shutdown`] (a tree-sync failure
+    /// included) as "retire nothing".
     pub fn search_projection_shutdown_checkpoint_refusals(&self) -> Result<Option<u64>> {
         let store = self.read_store()?;
         Ok(store

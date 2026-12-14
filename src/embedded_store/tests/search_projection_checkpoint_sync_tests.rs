@@ -1226,3 +1226,51 @@ fn a_refused_clean_shutdown_is_counted_and_memory_pressure_is_not_waited_on() {
     let (_, _, error) = handle.search_projection_unsynced().unwrap().unwrap();
     assert!(error.unwrap().contains("shutdown checkpoint refused"));
 }
+
+/// Foreground I/O held by other work is as temporary as a full task pool: the
+/// shutdown checkpoint retries it too.
+#[test]
+fn a_clean_shutdown_waits_for_held_foreground_io() {
+    let (root, handle) = fresh_store(
+        "ckpt_shutdown_foreground_io",
+        SearchProjectionDurability::AtCheckpoint,
+        None,
+    );
+    publish(&handle, BOOTSTRAP_DOCUMENTS + 1);
+    let governor = handle
+        .read_store()
+        .unwrap()
+        .graph
+        .runtime_governor()
+        .clone();
+    let mut held = Vec::new();
+    while let Ok(permit) = governor.try_admit(
+        hawdb_qos::RuntimeWorkRequest::foreground_query(0, 0)
+            .with_blocking(false)
+            .with_cpu_slots(0)
+            .with_io_slots(1),
+    ) {
+        held.push(permit);
+        assert!(held.len() < 1024, "foreground I/O never filled");
+    }
+    assert!(!held.is_empty());
+    // The checkpoint is refused while it is held (a slot code, not memory).
+    match handle.checkpoint_search_projection_admitted(true) {
+        Err(HawDBError::RuntimeAdmissionRefused(refusal)) => {
+            assert_ne!(refusal.code, "memory_pressure", "{refusal:?}");
+            assert_ne!(refusal.code, "memory_saturated", "{refusal:?}");
+        }
+        other => panic!("expected a slot refusal while foreground I/O is held, got {other:?}"),
+    }
+    let releaser = std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        drop(held);
+    });
+    handle.mark_search_projection_clean_shutdown().unwrap();
+    releaser.join().unwrap();
+    let search = root.join("search");
+    assert_eq!(
+        std::fs::read(search.join(SYNCED_SELECTOR_FILE)).unwrap(),
+        std::fs::read(search.join("search_projection.out_of_core.manifest.hawdb")).unwrap()
+    );
+}
