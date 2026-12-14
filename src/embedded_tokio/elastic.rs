@@ -138,12 +138,13 @@ pub(super) async fn query_request_elastic_v2_or_fallback(
     let bytes = input
         .planning_request(RuntimeWorkPriority::Foreground)
         .memory_bytes;
+    let governor = engine.runtime.governor();
     let (guard, options) = if engine.elastic_planning.needs_queue(bytes) {
         let (guard, remaining) = engine
             .elastic_planning
             .acquire(bytes, &context, domain.options.admission_timeout)
             .await
-            .map_err(map_elastic_memory_error_to_tokio)?;
+            .map_err(|error| map_elastic_memory_error_to_tokio(error, domain, governor))?;
         (
             Some(guard),
             ElasticQueryOptions {
@@ -178,8 +179,9 @@ pub(super) async fn query_request_elastic_v2_or_fallback(
         .admission()
         .elastic_read_request()
         .expect("checked above");
-    let mut observation = ObservationGuard::begin(None)
-        .map_err(|error| map_elastic_tokio_error_to_tokio(ElasticTokioQueryError::Query(error)))?;
+    let mut observation = ObservationGuard::begin(None).map_err(|error| {
+        map_elastic_tokio_error_to_tokio(ElasticTokioQueryError::Query(error), domain, governor)
+    })?;
     run_prepared_admitted(
         engine,
         input,
@@ -196,30 +198,46 @@ pub(super) async fn query_request_elastic_v2_or_fallback(
     )
     .await
     .map(|output| ElasticV2RouteOutcome::Executed(output.output))
-    .map_err(map_elastic_tokio_error_to_tokio)
+    .map_err(|error| map_elastic_tokio_error_to_tokio(error, domain, governor))
 }
 
-fn map_elastic_memory_error_to_tokio(error: ElasticMemoryError) -> HawDBTokioEmbeddedError {
+fn map_elastic_memory_error_to_tokio(
+    error: ElasticMemoryError,
+    domain: &crate::elastic_query::ElasticV2Domain,
+    governor: &hawdb_qos::RuntimeGovernor,
+) -> HawDBTokioEmbeddedError {
     match error {
         ElasticMemoryError::Stopped(reason) => {
+            governor.record_cancellation(reason);
             HawDBTokioEmbeddedError::Task(TokioTaskError::Stopped(reason))
         }
         ElasticMemoryError::Governor(error) => {
             HawDBTokioEmbeddedError::Task(TokioTaskError::Admission(error))
         }
         other => HawDBTokioEmbeddedError::Task(TokioTaskError::Operation(
-            crate::elastic_query::elastic_memory_error_to_hawdb_error(other),
+            crate::elastic_query::elastic_memory_error_to_hawdb_error(other, domain),
         )),
     }
 }
 
-fn map_elastic_query_error_to_tokio(error: ElasticQueryError) -> HawDBTokioEmbeddedError {
+fn map_elastic_query_error_to_tokio(
+    error: ElasticQueryError,
+    domain: &crate::elastic_query::ElasticV2Domain,
+    governor: &hawdb_qos::RuntimeGovernor,
+) -> HawDBTokioEmbeddedError {
     match error {
+        ElasticQueryError::Query(HawDBError::RuntimeTaskStopped(reason)) => {
+            governor.record_cancellation(reason);
+            HawDBTokioEmbeddedError::Task(TokioTaskError::Stopped(reason))
+        }
         ElasticQueryError::Query(error) => {
             HawDBTokioEmbeddedError::Task(TokioTaskError::Operation(error))
         }
-        ElasticQueryError::Memory(error) => map_elastic_memory_error_to_tokio(error),
+        ElasticQueryError::Memory(error) => {
+            map_elastic_memory_error_to_tokio(error, domain, governor)
+        }
         ElasticQueryError::Admission(hawdb_qos::RuntimeAdmissionWaitError::Stopped(reason)) => {
+            governor.record_cancellation(reason);
             HawDBTokioEmbeddedError::Task(TokioTaskError::Stopped(reason))
         }
         ElasticQueryError::Admission(hawdb_qos::RuntimeAdmissionWaitError::Refused {
@@ -234,10 +252,16 @@ fn map_elastic_query_error_to_tokio(error: ElasticQueryError) -> HawDBTokioEmbed
     }
 }
 
-fn map_elastic_tokio_error_to_tokio(error: ElasticTokioQueryError) -> HawDBTokioEmbeddedError {
+fn map_elastic_tokio_error_to_tokio(
+    error: ElasticTokioQueryError,
+    domain: &crate::elastic_query::ElasticV2Domain,
+    governor: &hawdb_qos::RuntimeGovernor,
+) -> HawDBTokioEmbeddedError {
     match error {
         ElasticTokioQueryError::Preparation(error) => error,
-        ElasticTokioQueryError::Query(error) => map_elastic_query_error_to_tokio(error),
+        ElasticTokioQueryError::Query(error) => {
+            map_elastic_query_error_to_tokio(error, domain, governor)
+        }
         ElasticTokioQueryError::Task(TokioTaskError::Admission(error)) => {
             HawDBTokioEmbeddedError::Task(TokioTaskError::Admission(error))
         }
@@ -248,7 +272,7 @@ fn map_elastic_tokio_error_to_tokio(error: ElasticTokioQueryError) -> HawDBTokio
             HawDBTokioEmbeddedError::Task(TokioTaskError::Join(error))
         }
         ElasticTokioQueryError::Task(TokioTaskError::Operation(error)) => {
-            map_elastic_query_error_to_tokio(error)
+            map_elastic_query_error_to_tokio(error, domain, governor)
         }
     }
 }

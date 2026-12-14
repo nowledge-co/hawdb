@@ -310,12 +310,19 @@ graph state, and clean segment cache cooperation by default. Default cache
 floors are clamped strictly below `pool_bytes` (`min(4 KiB, max(1, pool_bytes / 4))`,
 disabled for 1-byte pools and in-memory databases) so cache residency cannot
 starve queries; explicit `with_cache_cooperation` rejects `floor_bytes >= pool_bytes`.
+Because attached persistent segment cache cooperation permanently reserves one
+pool owner slot, activation rejects `max_owners < 2` before attaching the cache
+or installing the domain when persistent cache cooperation would attach, while
+preserving single-owner operation without cache cooperation (`without_cache_cooperation()`,
+in-memory databases, or zero-capacity caches).
 When active, standard `HawDBEmbedded::query_request_admitted` and
 `HawDBTokioEmbedded::query_request` entry points transparently route eligible
 read queries through the V2 domain and fall through on the already-prepared plan
 to fixed admission for mutations, DDL, unsupported plans, or callers supplying
 their own memory reservation or resource controllers. `disable_elastic_v2`
-performs a non-blocking live rollback through a shared atomic slot, routing new
+performs a non-blocking live rollback through a shared atomic slot (serializing
+the enabled flag with domain updates under the slot write guard, and rebinding
+the slot if `with_embedded_mut` replaces the underlying handle), routing new
 queries back to fixed admission while letting in-flight reads and retained
 results settle under their original grants. Persistent segment cache attachment
 remains one-shot per `Database` lifetime; re-enabling on the same persistent

@@ -191,6 +191,7 @@ impl ObservationGuard {
         })
     }
 
+    #[cfg(feature = "tokio-runtime")]
     pub(crate) fn is_active(&self) -> bool {
         self.observation.is_some()
     }

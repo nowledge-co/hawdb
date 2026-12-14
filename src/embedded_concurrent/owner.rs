@@ -13,6 +13,8 @@ pub(crate) struct EmbeddedOwner {
     state: Mutex<HawDBEmbedded>,
     metadata: RwLock<Arc<crate::api::RuntimeSqlPlanningSnapshot>>,
     runtime_binding: crate::api::EmbeddedRuntimeBinding,
+    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+    elastic_v2: Arc<crate::elastic_query::ElasticV2Slot>,
     published: RwLock<Option<Arc<PublishedConcurrentRead>>>,
     failed: AtomicBool,
     user_transaction: AtomicBool,
@@ -33,17 +35,29 @@ impl EmbeddedOwner {
             crate::api::EmbeddedRuntimeBinding::new(embedded.runtime_governor().clone());
         embedded.bind_runtime(&runtime_binding);
         let user_transaction = embedded.transaction_active();
+        #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+        let elastic_v2 = Arc::clone(embedded.elastic_v2_slot());
         Self {
             metadata: RwLock::new(Arc::new(
                 embedded.database().runtime_sql_planning_snapshot(),
             )),
             runtime_binding,
+            #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+            elastic_v2,
             state: Mutex::new(embedded),
             published: RwLock::new(None),
             failed: AtomicBool::new(false),
             user_transaction: AtomicBool::new(user_transaction),
             administration: RwLock::new(()),
         }
+    }
+
+    #[cfg(all(
+        feature = "tokio-runtime",
+        not(all(target_arch = "wasm32", target_os = "unknown"))
+    ))]
+    pub(crate) fn elastic_v2_slot(&self) -> &Arc<crate::elastic_query::ElasticV2Slot> {
+        &self.elastic_v2
     }
 
     pub(crate) fn inspect(&self) -> MutexGuard<'_, HawDBEmbedded> {
@@ -268,6 +282,14 @@ impl Drop for EmbeddedGuard<'_> {
             // its database. Keep admission, storage and new retained work on
             // the stable governor also used by in-flight work and Tokio.
             self.state.bind_runtime(&self.owner.runtime_binding);
+            #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+            if !Arc::ptr_eq(self.state.elastic_v2_slot(), &self.owner.elastic_v2) {
+                // Full handle replacement invalidates any prior V2 domain and
+                // rebinds the replacement to the shared Tokio/owner slot.
+                self.owner.elastic_v2.clear();
+                self.state
+                    .rebind_elastic_v2_slot(Arc::clone(&self.owner.elastic_v2));
+            }
         }
         self.owner
             .user_transaction

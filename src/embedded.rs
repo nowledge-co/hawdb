@@ -133,6 +133,7 @@ impl From<RuntimeAdmissionError> for EmbeddedQueryError {
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 fn map_elastic_query_error_to_embedded(
     error: crate::elastic_query::ElasticQueryError,
+    domain: &crate::elastic_query::ElasticV2Domain,
     governor: &RuntimeGovernor,
 ) -> EmbeddedQueryError {
     use crate::elastic_query::ElasticQueryError;
@@ -159,7 +160,7 @@ fn map_elastic_query_error_to_embedded(
             EmbeddedQueryError::Admission(error)
         }
         ElasticQueryError::Memory(other) => EmbeddedQueryError::Database(
-            crate::elastic_query::elastic_memory_error_to_hawdb_error(other),
+            crate::elastic_query::elastic_memory_error_to_hawdb_error(other, domain),
         ),
         ElasticQueryError::UnsupportedStatement => {
             EmbeddedQueryError::Database(HawDBError::Execution(
@@ -487,7 +488,9 @@ impl HawDBEmbedded {
 
     /// Live rollback to fixed admission: subsequent queries route through the
     /// fixed governor immediately while already-returned results retain their
-    /// original elastic grants until dropped.
+    /// original elastic grants until dropped. Note: persistent segment cache
+    /// attachment is one-shot per `Database` lifetime and remains attached to
+    /// the retired pool until the database is closed.
     #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
     pub fn disable_elastic_v2(&mut self) -> Option<hawdb_qos::unstable::ElasticMemoryPool> {
         self.elastic_v2.clear().map(|domain| domain.pool.clone())
@@ -502,6 +505,14 @@ impl HawDBEmbedded {
     #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
     pub(crate) fn elastic_v2_slot(&self) -> &std::sync::Arc<crate::elastic_query::ElasticV2Slot> {
         &self.elastic_v2
+    }
+
+    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+    pub(crate) fn rebind_elastic_v2_slot(
+        &mut self,
+        slot: std::sync::Arc<crate::elastic_query::ElasticV2Slot>,
+    ) {
+        self.elastic_v2 = slot;
     }
 
     /// Returns the durable project path, or an empty path for an in-memory
@@ -665,6 +676,7 @@ impl HawDBEmbedded {
             && let Some(domain) = self.elastic_v2.active()
             && prepared.uses_read_snapshot()
             && !prepared.uses_external_seed()
+            && prepared.admission().elastic_read_request().is_some()
             && let Some(requirements) = prepared.elastic_memory_requirements()
         {
             let deadline = hawdb_core::time::Instant::now()
@@ -676,7 +688,7 @@ impl HawDBEmbedded {
                 })?;
             let mut observation = crate::elastic_query::observation::ObservationGuard::begin(None)
                 .map_err(|error| {
-                    map_elastic_query_error_to_embedded(error, &self.runtime_governor)
+                    map_elastic_query_error_to_embedded(error, &domain, &self.runtime_governor)
                 })?;
             let output = crate::elastic_query::execute_prepared_elastic_sync(
                 &mut self.database,
@@ -691,7 +703,9 @@ impl HawDBEmbedded {
                 },
                 &mut observation,
             )
-            .map_err(|error| map_elastic_query_error_to_embedded(error, &self.runtime_governor))?;
+            .map_err(|error| {
+                map_elastic_query_error_to_embedded(error, &domain, &self.runtime_governor)
+            })?;
             self.check_admitted_query_context(task_context)?;
             return Ok(output.output);
         }
@@ -2981,6 +2995,107 @@ mod tests {
 
         drop((cold, warm, engine));
         assert_eq!(pool.snapshot().granted_bytes, 0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+    #[test]
+    fn unified_elastic_v2_persistent_single_owner_rejects_cache_cooperation_and_preserves_prior_state(
+    ) {
+        use crate::experimental::{ElasticMemoryError, ElasticQueryError, ElasticV2Config};
+        use std::num::{NonZeroU64, NonZeroUsize};
+
+        let nz = |bytes| NonZeroU64::new(bytes).unwrap();
+        let dir = unique_test_dir("elastic-v2-single-owner-sync");
+        {
+            let mut db = HawDBEmbedded::open(&dir).unwrap();
+            for id in 0..32 {
+                db.database_mut()
+                    .query(&format!(
+                        "CREATE (:PageItem {{id: {id}, body: '{body}'}})",
+                        body = "y".repeat(256)
+                    ))
+                    .unwrap();
+            }
+            db.database_mut().checkpoint().unwrap();
+        }
+
+        let open_options = || {
+            HawDBEmbeddedOpenOptions::new(&dir)
+                .with_config(DatabaseConfig {
+                    storage_residency_mode: crate::StorageResidencyMode::OutOfCore,
+                    ..DatabaseConfig::default()
+                })
+                .with_runtime_governor_config(RuntimeGovernorConfig {
+                    memory_budget_bytes: Some(256 << 20),
+                    ..RuntimeGovernorConfig::shared_host()
+                })
+        };
+
+        let base_elastic = ElasticV2Config::new(nz(16 << 20), nz(64 << 10), nz(8 << 20)).unwrap();
+        let one_owner_with_cache = base_elastic.with_max_owners(NonZeroUsize::MIN);
+
+        let mut engine = HawDBEmbedded::open_with_options(open_options()).unwrap();
+        assert!(matches!(
+            engine.enable_elastic_v2(one_owner_with_cache),
+            Err(ElasticQueryError::Memory(ElasticMemoryError::InvalidPolicy))
+        ));
+        assert!(engine.elastic_v2_pool().is_none());
+
+        // Rejected activation leaves the prior fixed route and segment cache usable.
+        let prior_out = engine
+            .query_admitted("MATCH (n:PageItem) RETURN n.id AS id ORDER BY id ASC")
+            .unwrap();
+        assert_eq!(prior_out.rows.len(), 32);
+        let prior_cache = engine.database().segment_cache_snapshot().unwrap().unwrap();
+        assert!(prior_cache.resident_bytes > 0);
+
+        // Because rejection occurred before attaching the cache, a valid two-owner
+        // activation (1 cache owner + 1 query owner) still attaches cleanly and serves reads.
+        let two_owners = base_elastic.with_max_owners(NonZeroUsize::new(2).unwrap());
+        let pool = engine.enable_elastic_v2(two_owners).unwrap();
+        let cold = engine
+            .query_admitted("MATCH (n:PageItem) RETURN n.id AS id ORDER BY id ASC")
+            .unwrap();
+        assert_eq!(cold.rows.len(), 32);
+        let after_cold = engine.database().segment_cache_snapshot().unwrap().unwrap();
+        assert!(after_cold.resident_bytes > 0);
+        drop(cold);
+        let warm = engine
+            .query_admitted("MATCH (n:PageItem) RETURN n.id AS id ORDER BY id ASC")
+            .unwrap();
+        assert_eq!(warm.rows.len(), 32);
+        let after_warm = engine.database().segment_cache_snapshot().unwrap().unwrap();
+        assert!(after_warm.hit_count > after_cold.hit_count);
+        drop(warm);
+
+        // Rejecting another invalid activation while V2 is active preserves the prior V2 route.
+        assert!(matches!(
+            engine.enable_elastic_v2(one_owner_with_cache),
+            Err(ElasticQueryError::Memory(ElasticMemoryError::InvalidPolicy))
+        ));
+        let still_active = engine
+            .query_admitted("MATCH (n:PageItem) RETURN count(n) AS total")
+            .unwrap();
+        assert_eq!(still_active.rows[0].get("total"), Some(&Value::Int(32)));
+        drop((prior_out, still_active, engine));
+        assert_eq!(pool.snapshot().granted_bytes, 0);
+
+        // Single-owner persistent operation remains supported without cache cooperation.
+        let one_owner_no_cache = one_owner_with_cache.without_cache_cooperation();
+        let mut single =
+            HawDBEmbedded::open_with_elastic_v2(open_options(), one_owner_no_cache).unwrap();
+        let single_pool = single
+            .elastic_v2_pool()
+            .expect("single-owner V2 pool active");
+        let grants_before = single_pool.snapshot().grant_changes;
+        let single_out = single
+            .query_admitted("MATCH (n:PageItem) RETURN n.id AS id ORDER BY id ASC")
+            .unwrap();
+        assert_eq!(single_out.rows.len(), 32);
+        assert!(single_pool.snapshot().grant_changes > grants_before);
+        drop((single_out, single));
+        assert_eq!(single_pool.snapshot().granted_bytes, 0);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

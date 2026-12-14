@@ -217,6 +217,26 @@ impl ElasticV2Domain {
         governor: RuntimeGovernor,
         config: ElasticV2Config,
     ) -> Result<Self, ElasticQueryError> {
+        let cache_attachment = if let Some((floor, reclaim_batch)) = config.cache_cooperation
+            && let Some(cache_snap) = database
+                .segment_cache_snapshot()
+                .map_err(ElasticQueryError::Query)?
+            && cache_snap.capacity_bytes > 0
+            && config.pool_bytes.get() >= 2
+        {
+            if config.max_owners.get() < 2 {
+                return Err(ElasticQueryError::Memory(ElasticMemoryError::InvalidPolicy));
+            }
+            let max_cache = cache_snap.capacity_bytes.min(config.pool_bytes.get());
+            let max_floor = max_cache.min(config.pool_bytes.get() - 1);
+            let eff_floor = NonZeroU64::new(floor.get().min(max_floor).max(1))
+                .expect("clamped cache floor is non-zero");
+            let eff_batch = NonZeroU64::new(reclaim_batch.get().min(max_cache).max(1))
+                .expect("clamped cache reclaim batch is non-zero");
+            Some((eff_floor, eff_batch))
+        } else {
+            None
+        };
         let pool = ElasticMemoryPool::new_governed(
             governor,
             config.pool_bytes,
@@ -226,19 +246,7 @@ impl ElasticV2Domain {
         .map_err(ElasticQueryError::Memory)?;
         pool.set_benefit_policy(config.benefit_policy);
         pool.set_external_graph_spill(config.external_graph_spill);
-        if let Some((floor, reclaim_batch)) = config.cache_cooperation
-            && let Some(cache_snap) = database
-                .segment_cache_snapshot()
-                .map_err(ElasticQueryError::Query)?
-            && cache_snap.capacity_bytes > 0
-            && config.pool_bytes.get() >= 2
-        {
-            let max_cache = cache_snap.capacity_bytes.min(config.pool_bytes.get());
-            let max_floor = max_cache.min(config.pool_bytes.get() - 1);
-            let eff_floor = NonZeroU64::new(floor.get().min(max_floor).max(1))
-                .expect("clamped cache floor is non-zero");
-            let eff_batch = NonZeroU64::new(reclaim_batch.get().min(max_cache).max(1))
-                .expect("clamped cache reclaim batch is non-zero");
+        if let Some((eff_floor, eff_batch)) = cache_attachment {
             database.attach_elastic_segment_cache(&pool, eff_floor, eff_batch)?;
         }
         Ok(Self {
@@ -286,35 +294,49 @@ impl ElasticV2Slot {
     /// admission while allowing in-flight queries and retained result leases
     /// to drain cleanly under their original grants.
     pub(crate) fn clear(&self) -> Option<Arc<ElasticV2Domain>> {
-        self.enabled.store(false, Ordering::Release);
-        self.domain
+        let mut guard = self
+            .domain
             .write()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .take()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        self.enabled.store(false, Ordering::Release);
+        guard.take()
     }
 }
 
-pub(crate) fn elastic_memory_error_to_hawdb_error(error: ElasticMemoryError) -> HawDBError {
+pub(crate) fn elastic_memory_error_to_hawdb_error(
+    error: ElasticMemoryError,
+    domain: &ElasticV2Domain,
+) -> HawDBError {
     match error {
         ElasticMemoryError::Stopped(reason) => HawDBError::RuntimeTaskStopped(reason),
         ElasticMemoryError::Governor(error) => HawDBError::from(error),
-        ElasticMemoryError::Capacity
-        | ElasticMemoryError::HardLimit
-        | ElasticMemoryError::TimedOut => HawDBError::from(ResourceBudgetError {
+        ElasticMemoryError::HardLimit => HawDBError::from(ResourceBudgetError {
             resource: ResourceBudgetKind::MemoryBytes,
-            scope: ResourceBudgetScope::SharedPool,
+            scope: ResourceBudgetScope::Query,
             owner: "elastic query memory".to_string(),
             memory_class: None,
             requested: 0,
             used: 0,
-            budget: 0,
-            budget_option: "ElasticV2Config.pool_bytes",
+            budget: domain.options.hard_bytes.get(),
+            budget_option: "ElasticV2Config.hard_bytes",
             message: format!("elastic query memory admission failed: {error}"),
-            retryable: matches!(
-                error,
-                ElasticMemoryError::Capacity | ElasticMemoryError::TimedOut
-            ),
+            retryable: false,
         }),
+        ElasticMemoryError::Capacity | ElasticMemoryError::TimedOut => {
+            let snapshot = domain.pool.snapshot();
+            HawDBError::from(ResourceBudgetError {
+                resource: ResourceBudgetKind::MemoryBytes,
+                scope: ResourceBudgetScope::SharedPool,
+                owner: "elastic query memory".to_string(),
+                memory_class: None,
+                requested: 0,
+                used: snapshot.granted_bytes,
+                budget: snapshot.limit_bytes,
+                budget_option: "ElasticV2Config.pool_bytes",
+                message: format!("elastic query memory admission failed: {error}"),
+                retryable: true,
+            })
+        }
         ElasticMemoryError::InvalidPolicy
         | ElasticMemoryError::Closed
         | ElasticMemoryError::IdentityExhausted => {
@@ -573,4 +595,58 @@ pub(crate) fn execute_prepared_elastic_sync(
         requirements,
         memory,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Barrier;
+
+    #[test]
+    fn elastic_v2_slot_concurrent_install_and_clear_keeps_enabled_flag_consistent() {
+        let pool = ElasticMemoryPool::new(
+            NonZeroU64::new(64 << 10).unwrap(),
+            NonZeroU64::new(4 << 10).unwrap(),
+            NonZeroUsize::new(4).unwrap(),
+        )
+        .unwrap();
+        let options = ElasticQueryOptions::new(
+            NonZeroU64::new(4 << 10).unwrap(),
+            NonZeroU64::new(32 << 10).unwrap(),
+            Duration::from_secs(1),
+        )
+        .unwrap();
+        let domain = Arc::new(ElasticV2Domain { pool, options });
+        let slot = Arc::new(ElasticV2Slot::default());
+
+        for _ in 0..256 {
+            let start = Arc::new(Barrier::new(2));
+            let s1 = Arc::clone(&slot);
+            let d1 = Arc::clone(&domain);
+            let b1 = Arc::clone(&start);
+            let installer = std::thread::spawn(move || {
+                b1.wait();
+                for _ in 0..32 {
+                    s1.install(Arc::clone(&d1));
+                }
+            });
+            let s2 = Arc::clone(&slot);
+            let b2 = Arc::clone(&start);
+            let clearer = std::thread::spawn(move || {
+                b2.wait();
+                for _ in 0..32 {
+                    s2.clear();
+                }
+            });
+            installer.join().unwrap();
+            clearer.join().unwrap();
+
+            let enabled = slot.is_enabled();
+            let active = slot.active().is_some();
+            assert_eq!(
+                enabled, active,
+                "ElasticV2Slot enabled flag diverged from stored domain after concurrent install/clear"
+            );
+        }
+    }
 }

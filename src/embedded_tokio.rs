@@ -320,6 +320,8 @@ impl HawDBTokioEmbedded {
     /// Non-blocking live rollback to fixed admission: subsequent queries
     /// immediately route through fixed admission while in-flight elastic
     /// queries and retained results drain cleanly under their original grants.
+    /// Note: persistent segment cache attachment is one-shot per `Database`
+    /// lifetime and remains attached to the retired pool until closed.
     #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
     pub fn disable_elastic_v2(&self) -> Option<hawdb_qos::unstable::ElasticMemoryPool> {
         self.elastic_v2.clear().map(|domain| domain.pool.clone())
@@ -361,10 +363,11 @@ impl HawDBTokioEmbedded {
         config: TokioRuntimeConfig,
     ) -> Result<Self, HawDBTokioEmbeddedError> {
         let runtime = TokioRuntimeAdapter::owned(embedded.runtime_governor().clone(), config)?;
+        let embedded = Arc::new(EmbeddedOwner::new(embedded));
         #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
         let elastic_v2 = Arc::clone(embedded.elastic_v2_slot());
         Ok(Self {
-            embedded: Arc::new(EmbeddedOwner::new(embedded)),
+            embedded,
             concurrent: Arc::new(Mutex::new(None)),
             elastic_planning: hawdb_runtime_tokio::ElasticPlanningGate::for_governor(
                 &runtime.governor_snapshot().limits,
@@ -382,10 +385,11 @@ impl HawDBTokioEmbedded {
     ) -> Self {
         let runtime =
             TokioRuntimeAdapter::borrowed(handle, embedded.runtime_governor().clone(), config);
+        let embedded = Arc::new(EmbeddedOwner::new(embedded));
         #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
         let elastic_v2 = Arc::clone(embedded.elastic_v2_slot());
         Self {
-            embedded: Arc::new(EmbeddedOwner::new(embedded)),
+            embedded,
             concurrent: Arc::new(Mutex::new(None)),
             elastic_planning: hawdb_runtime_tokio::ElasticPlanningGate::for_governor(
                 &runtime.governor_snapshot().limits,
@@ -2151,14 +2155,206 @@ mod tests {
                 RuntimeTaskContext::default(),
             ))
             .unwrap_err();
-        assert!(matches!(
-            budget_err,
+        match budget_err {
             HawDBTokioEmbeddedError::Task(TokioTaskError::Operation(
-                HawDBError::ResourceBudgetExceeded(_)
-            ))
-        ));
+                HawDBError::ResourceBudgetExceeded(budget),
+            )) => {
+                assert!(
+                    budget.budget > 0,
+                    "elastic budget error must populate non-zero budget metadata"
+                );
+            }
+            other => panic!("expected ResourceBudgetExceeded, got {other:?}"),
+        }
         drop(borrowed);
         assert_eq!(borrowed_pool.snapshot().granted_bytes, 0);
+        let _ = std::fs::remove_dir_all(&path);
+    }
+
+    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+    #[test]
+    fn tokio_unified_elastic_v2_persistent_single_owner_concurrent_toggle_and_replacement() {
+        use crate::experimental::{ElasticMemoryError, ElasticQueryError, ElasticV2Config};
+        use std::num::{NonZeroU64, NonZeroUsize};
+        use std::sync::Barrier;
+
+        let nz = |bytes| NonZeroU64::new(bytes).unwrap();
+        let path = unique_test_path("elastic-v2-single-owner-tokio");
+        {
+            let mut db = HawDBEmbedded::open(&path).unwrap();
+            for id in 0..32 {
+                db.database_mut()
+                    .query(&format!(
+                        "CREATE (:PageItem {{id: {id}, body: '{body}'}})",
+                        body = "z".repeat(256)
+                    ))
+                    .unwrap();
+            }
+            db.database_mut().checkpoint().unwrap();
+        }
+
+        let open_options = || {
+            HawDBEmbeddedOpenOptions::new(&path)
+                .with_config(crate::DatabaseConfig {
+                    storage_residency_mode: crate::StorageResidencyMode::OutOfCore,
+                    ..crate::DatabaseConfig::default()
+                })
+                .with_runtime_governor_config(crate::RuntimeGovernorConfig {
+                    memory_budget_bytes: Some(256 << 20),
+                    ..crate::RuntimeGovernorConfig::shared_host()
+                })
+        };
+
+        let base_elastic = ElasticV2Config::new(nz(16 << 20), nz(64 << 10), nz(8 << 20)).unwrap();
+        let one_owner_with_cache = base_elastic.with_max_owners(NonZeroUsize::MIN);
+
+        // Rejecting max_owners = 1 with persistent cache cooperation preserves prior route and cache.
+        let engine = HawDBTokioEmbedded::open_owned(open_options()).unwrap();
+        assert!(matches!(
+            engine.enable_elastic_v2(one_owner_with_cache),
+            Err(ElasticQueryError::Memory(ElasticMemoryError::InvalidPolicy))
+        ));
+        assert!(engine.elastic_v2_pool().is_none());
+        let prior_out = engine
+            .runtime()
+            .block_on(engine.query(
+                "MATCH (n:PageItem) RETURN n.id AS id ORDER BY id ASC",
+                RuntimeTaskContext::default(),
+            ))
+            .unwrap()
+            .unwrap();
+        assert_eq!(prior_out.rows.len(), 32);
+
+        // Two-owner activation (1 cache + 1 query) still attaches cleanly and serves persistent reads.
+        let two_owners = base_elastic.with_max_owners(NonZeroUsize::new(2).unwrap());
+        let pool = engine.enable_elastic_v2(two_owners).unwrap();
+        let cold = engine
+            .runtime()
+            .block_on(engine.query(
+                "MATCH (n:PageItem) RETURN n.id AS id ORDER BY id ASC",
+                RuntimeTaskContext::default(),
+            ))
+            .unwrap()
+            .unwrap();
+        assert_eq!(cold.rows.len(), 32);
+        let after_cold = engine.with_embedded(|embedded| {
+            embedded
+                .database()
+                .segment_cache_snapshot()
+                .unwrap()
+                .unwrap()
+        });
+        assert!(after_cold.resident_bytes > 0);
+        drop(cold);
+        let warm = engine
+            .runtime()
+            .block_on(engine.query(
+                "MATCH (n:PageItem) RETURN n.id AS id ORDER BY id ASC",
+                RuntimeTaskContext::default(),
+            ))
+            .unwrap()
+            .unwrap();
+        assert_eq!(warm.rows.len(), 32);
+        let after_warm = engine.with_embedded(|embedded| {
+            embedded
+                .database()
+                .segment_cache_snapshot()
+                .unwrap()
+                .unwrap()
+        });
+        assert!(after_warm.hit_count > after_cold.hit_count);
+        drop((prior_out, warm, engine));
+        assert_eq!(pool.snapshot().granted_bytes, 0);
+
+        // Single-owner persistent operation succeeds without cache cooperation.
+        let single = HawDBTokioEmbedded::open_owned_with_elastic_v2(
+            open_options(),
+            one_owner_with_cache.without_cache_cooperation(),
+        )
+        .unwrap();
+        let single_pool = single
+            .elastic_v2_pool()
+            .expect("single-owner V2 pool active");
+        let grants_before = single_pool.snapshot().grant_changes;
+        let single_out = single
+            .runtime()
+            .block_on(single.query(
+                "MATCH (n:PageItem) RETURN n.id AS id ORDER BY id ASC",
+                RuntimeTaskContext::default(),
+            ))
+            .unwrap()
+            .unwrap();
+        assert_eq!(single_out.rows.len(), 32);
+        assert!(single_pool.snapshot().grant_changes > grants_before);
+        drop((single_out, single));
+        assert_eq!(single_pool.snapshot().granted_bytes, 0);
+
+        // Concurrent enable/disable transitions on Tokio never leave enabled=true with an empty slot.
+        let toggle_engine = HawDBTokioEmbedded::open_owned(open_options()).unwrap();
+        let no_cache_elastic = base_elastic.without_cache_cooperation();
+        for _ in 0..32 {
+            let barrier = Arc::new(Barrier::new(2));
+            let e1 = toggle_engine.clone();
+            let b1 = Arc::clone(&barrier);
+            let enabler = std::thread::spawn(move || {
+                b1.wait();
+                for _ in 0..8 {
+                    let _ = e1.enable_elastic_v2(no_cache_elastic);
+                }
+            });
+            let e2 = toggle_engine.clone();
+            let b2 = Arc::clone(&barrier);
+            let disabler = std::thread::spawn(move || {
+                b2.wait();
+                for _ in 0..8 {
+                    let _ = e2.disable_elastic_v2();
+                }
+            });
+            enabler.join().unwrap();
+            disabler.join().unwrap();
+            assert_eq!(
+                toggle_engine.elastic_v2.is_enabled(),
+                toggle_engine.elastic_v2.active().is_some(),
+                "concurrent Tokio enable/disable must preserve enabled == active invariant"
+            );
+        }
+
+        // Full handle replacement via with_embedded_mut clears stale V2 state and rebinds the shared slot.
+        let _ = toggle_engine.enable_elastic_v2(no_cache_elastic).unwrap();
+        assert!(toggle_engine.elastic_v2_pool().is_some());
+        toggle_engine.with_embedded_mut(|embedded| *embedded = HawDBEmbedded::open_in_memory());
+        assert!(
+            toggle_engine.elastic_v2_pool().is_none(),
+            "replacing the embedded handle must clear the prior V2 domain"
+        );
+        let rebound_pool = toggle_engine.enable_elastic_v2(no_cache_elastic).unwrap();
+        assert!(
+            toggle_engine.elastic_v2_pool().is_some(),
+            "re-enabling V2 after handle replacement must update the shared Tokio slot"
+        );
+        toggle_engine
+            .runtime()
+            .block_on(
+                toggle_engine.query("CREATE (:Rebound {id: 7})", RuntimeTaskContext::default()),
+            )
+            .unwrap()
+            .unwrap();
+        let grants_before_rebound = rebound_pool.snapshot().grant_changes;
+        let rebound_out = toggle_engine
+            .runtime()
+            .block_on(toggle_engine.query(
+                "MATCH (n:Rebound) RETURN n.id AS id",
+                RuntimeTaskContext::default(),
+            ))
+            .unwrap()
+            .unwrap();
+        assert_eq!(rebound_out.rows[0].get("id"), Some(&Value::Int(7)));
+        assert!(
+            rebound_pool.snapshot().grant_changes > grants_before_rebound,
+            "queries after handle replacement must route through the rebound V2 pool"
+        );
+        drop((rebound_out, toggle_engine));
+        assert_eq!(rebound_pool.snapshot().granted_bytes, 0);
         let _ = std::fs::remove_dir_all(&path);
     }
 
