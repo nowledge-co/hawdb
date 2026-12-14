@@ -497,3 +497,121 @@ fn resident_hint_requires_headroom_and_rejects_unknown_or_overflowing_counts() {
         usize::MAX
     ));
 }
+
+#[test]
+fn external_bfs_preserves_both_sides_startup_floor_under_large_budget() {
+    use hawdb_core::RuntimeTaskContext;
+    use hawdb_qos::unstable::{ElasticMemoryPolicy, ElasticMemoryPool};
+    use std::num::NonZeroU64;
+
+    let graph = chain(3);
+    let startup = ShortestPathBfs::external_startup_bytes();
+    let large_budget = NonZeroUsize::new(256 * 1024).unwrap();
+    let excluded = std::collections::BTreeSet::new();
+    let spec = ShortestPathBfsSpec {
+        source: NodeId(0),
+        target: NodeId(3),
+        min_hops: 1,
+        max_hops: 8,
+        bounded: true,
+        all: false,
+        direction: RelationshipDirection::Outgoing,
+        excluded: &excluded,
+    };
+
+    // Allow only small scratch for meeting/path enumeration (`1024` bytes,
+    // strictly below the `3072`-byte cost of even a single 256->512 SoA index
+    // widening): `forward` must not steal `backward`'s startup floor.
+    let scratch_headroom = 1024usize;
+    assert!(scratch_headroom < 256 * (size_of::<NodeId>() + size_of::<u32>()));
+    let available = startup + scratch_headroom;
+
+    // Fixed budget with prior usage leaving `startup + scratch_headroom`:
+    // `forward` must not steal `backward`'s startup floor by scaling its
+    // resident SoA index above `MIN_BUFFER_ENTRIES`.
+    let fixed_fixture = external_index::tests::Fixture::new(1 << 20);
+    let mut fixed_tracker = OperatorMemoryTracker::new(large_budget);
+    let prior = large_budget.get() - available;
+    charge(&mut fixed_tracker, prior).unwrap();
+    let mut fixed_adj =
+        |node: NodeId,
+         direction: AdjacencyDirection,
+         visit: &mut dyn FnMut(RelId, NodeId) -> Result<ScanControl>| {
+            graph.adjacency(node, direction, visit)
+        };
+    let mut checkpoint = || Ok(());
+    let outcome = ShortestPathBfs::search(
+        &spec,
+        &mut fixed_adj,
+        &mut fixed_tracker,
+        &mut checkpoint,
+        Some(fixed_fixture.spill.clone()),
+    )
+    .unwrap();
+    let ShortestPathBfsOutcome::Found(search) = outcome else {
+        panic!("expected path under exact fixed external_startup_bytes() headroom");
+    };
+    let mut paths = Vec::new();
+    search
+        .visit_paths(&mut fixed_tracker, &mut checkpoint, &mut |nodes, rels| {
+            paths.push((
+                nodes.iter().map(|n| n.0).collect::<Vec<_>>(),
+                rels.iter().map(|r| r.0).collect::<Vec<_>>(),
+            ));
+            Ok(ScanControl::Continue)
+        })
+        .unwrap();
+    assert_eq!(paths, vec![(vec![0, 1, 2, 3], vec![0, 1, 2])]);
+    (*search).release(&mut fixed_tracker);
+    fixed_tracker.release(prior);
+    assert_eq!(fixed_tracker.used_bytes, 0);
+    fixed_fixture.assert_empty();
+
+    // Elastic pool paused at `startup + scratch_headroom` under a 256 KiB
+    // operator budget: both sides must start cleanly without `forward`
+    // consuming `backward`'s protected floor.
+    let n = |bytes| NonZeroU64::new(bytes).unwrap();
+    let pool = ElasticMemoryPool::new(n(256 * 1024), n(1), NonZeroUsize::new(2).unwrap()).unwrap();
+    let policy =
+        ElasticMemoryPolicy::new(n(available as u64), n(available as u64), n(256 * 1024)).unwrap();
+    let owner = pool.request(policy).unwrap().try_admit().unwrap().unwrap();
+    let task = owner
+        .bind_task_context(RuntimeTaskContext::default())
+        .unwrap();
+    let ledger =
+        crate::QueryMemoryLedger::for_query(&crate::ExecutionMemoryConfig::default(), Some(&task))
+            .unwrap();
+    let account = ledger.account(
+        crate::QueryMemoryClass::BlockingState,
+        "shortestPath",
+        large_budget,
+    );
+    let _phase = account
+        .enter_phase(NonZeroUsize::new(startup).unwrap())
+        .unwrap();
+    pool.set_growth_paused(true);
+    let mut elastic_tracker = OperatorMemoryTracker::with_account(large_budget, account);
+    let elastic_fixture = external_index::tests::Fixture::new(1 << 20);
+    let mut elastic_adj =
+        |node: NodeId,
+         direction: AdjacencyDirection,
+         visit: &mut dyn FnMut(RelId, NodeId) -> Result<ScanControl>| {
+            graph.adjacency(node, direction, visit)
+        };
+    let outcome = ShortestPathBfs::search(
+        &spec,
+        &mut elastic_adj,
+        &mut elastic_tracker,
+        &mut checkpoint,
+        Some(elastic_fixture.spill.clone()),
+    )
+    .unwrap();
+    let ShortestPathBfsOutcome::Found(search) = outcome else {
+        panic!("expected path under exact elastic protected phase floor");
+    };
+    (*search).release(&mut elastic_tracker);
+    assert_eq!(elastic_tracker.used_bytes, 0);
+    drop((_phase, elastic_tracker, owner));
+    assert_eq!(pool.snapshot().granted_bytes, 0);
+    elastic_fixture.assert_empty();
+}

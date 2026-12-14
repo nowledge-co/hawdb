@@ -518,6 +518,13 @@ impl QueryMemoryLedger {
         }
     }
 
+    /// Returns speculative adaptive elastic credit above one quantum when
+    /// transitioning from active execution to retained-result ownership.
+    pub fn trim_elastic_to_quantum(&self) {
+        let mut state = lock_recover(&self.inner.state);
+        self.inner.trim_elastic_with_hysteresis(&mut state, false);
+    }
+
     pub fn snapshot(&self) -> QueryMemoryLedgerSnapshot {
         let state = lock_recover(&self.inner.state);
         QueryMemoryLedgerSnapshot {
@@ -753,6 +760,15 @@ impl QueryMemoryLedgerInner {
 
     #[inline]
     fn trim_elastic(&self, state: &mut QueryMemoryLedgerState) {
+        self.trim_elastic_with_hysteresis(state, true);
+    }
+
+    #[inline]
+    fn trim_elastic_with_hysteresis(
+        &self,
+        state: &mut QueryMemoryLedgerState,
+        allow_adaptive_hysteresis: bool,
+    ) {
         let Some(elastic) = &mut state.elastic else {
             return;
         };
@@ -776,14 +792,17 @@ impl QueryMemoryLedgerInner {
                 elastic.last_step = elastic.quantum;
             }
         } else {
-            // Retain hysteresis above the active refill step when quantum > 1
-            // to avoid shrink/refill lock ping-pong across batch boundaries.
             let quantum = elastic.quantum;
-            let step = elastic.last_step.max(quantum);
-            let threshold = if quantum <= 1 {
+            let closed = elastic
+                .closed
+                .as_ref()
+                .is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Acquire));
+            let threshold = if !allow_adaptive_hysteresis || closed || quantum <= 1 {
                 1
             } else {
-                step.saturating_mul(2)
+                // Retain hysteresis above the active refill step when quantum > 1
+                // to avoid shrink/refill lock ping-pong across batch boundaries.
+                elastic.last_step.max(quantum).saturating_mul(2)
             };
             if held.saturating_sub(state.used_bytes) >= threshold {
                 let rounding_bound = state.used_bytes.saturating_add(quantum - 1);

@@ -1993,7 +1993,7 @@ impl Query {
                 }
             };
             self.granted.store(local.granted, Ordering::Release);
-            local.growth_streak = if local.granted == grant {
+            local.growth_streak = if local.granted == desired {
                 local.growth_streak.saturating_add(1)
             } else {
                 0

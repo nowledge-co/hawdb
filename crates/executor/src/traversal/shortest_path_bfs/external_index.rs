@@ -36,26 +36,53 @@ struct SortedRun {
 }
 
 impl Index {
+    pub(super) fn new_min(
+        spill: Arc<SpillBudgetTracker>,
+        tracker: &mut OperatorMemoryTracker,
+    ) -> Result<Self> {
+        charge(tracker, Self::min_memory_bytes())?;
+        Self::allocate(spill, MIN_BUFFER_ENTRIES)
+    }
+
+    pub(super) fn try_grow_to_budget(&mut self, tracker: &mut OperatorMemoryTracker) {
+        debug_assert!(self.keys.is_empty() && self.values.is_empty());
+        let mut capacity = Self::target_capacity(tracker.budget_bytes);
+        while capacity > self.capacity {
+            let delta =
+                Self::memory_bytes_for_capacity(capacity).saturating_sub(self.memory_bytes());
+            if tracker.try_charge_opportunistic(delta) {
+                // Free the empty minimum buffers before allocating the wider
+                // replacement so peak heap bytes never exceed the charged bound.
+                let old_keys = std::mem::take(&mut self.keys);
+                let old_values = std::mem::take(&mut self.values);
+                drop((old_keys, old_values));
+                let mut new_keys = Vec::new();
+                let mut new_values = Vec::new();
+                if new_keys.try_reserve_exact(capacity).is_ok()
+                    && new_values.try_reserve_exact(capacity).is_ok()
+                {
+                    self.keys = new_keys;
+                    self.values = new_values;
+                    self.capacity = capacity;
+                    return;
+                }
+                tracker.release(delta);
+                self.keys.reserve_exact(self.capacity);
+                self.values.reserve_exact(self.capacity);
+                return;
+            }
+            capacity /= 2;
+        }
+    }
+
+    #[cfg(test)]
     pub(super) fn new(
         spill: Arc<SpillBudgetTracker>,
         tracker: &mut OperatorMemoryTracker,
     ) -> Result<Self> {
-        let mut capacity = Self::target_capacity(tracker.budget_bytes);
-        loop {
-            let bytes = Self::memory_bytes_for_capacity(capacity);
-            if capacity > MIN_BUFFER_ENTRIES && tracker.would_exceed(bytes) {
-                capacity /= 2;
-                continue;
-            }
-            match charge(tracker, bytes) {
-                Ok(()) => break,
-                Err(_) if capacity > MIN_BUFFER_ENTRIES => {
-                    capacity /= 2;
-                }
-                Err(error) => return Err(error),
-            }
-        }
-        Self::allocate(spill, capacity)
+        let mut index = Self::new_min(spill, tracker)?;
+        index.try_grow_to_budget(tracker);
+        Ok(index)
     }
 
     #[cfg(test)]

@@ -475,6 +475,7 @@ impl SpillRun {
                             memory,
                             key_dict_builder: SpillKeyDictBuilder::new(dict_lease),
                             shared_dict,
+                            shared_dict_frozen: false,
                             shared_key_dict_slot: shared_key_dict,
                             uses_key_dict: false,
                             written_any: false,
@@ -564,6 +565,7 @@ pub struct SpillWriter {
     memory: Arc<RunMemory>,
     key_dict_builder: SpillKeyDictBuilder,
     shared_dict: Option<Arc<SpillKeyDict>>,
+    shared_dict_frozen: bool,
     shared_key_dict_slot: Arc<std::sync::Mutex<std::sync::Weak<SpillKeyDict>>>,
     uses_key_dict: bool,
     written_any: bool,
@@ -599,7 +601,7 @@ impl SpillWriter {
     ) -> Result<u64> {
         if let Some(shared) = &self.shared_dict {
             if (!self.written_any || self.uses_key_dict)
-                && shared.contains_all_binding_keys(binding)
+                && (self.shared_dict_frozen || shared.contains_all_binding_keys(binding))
             {
                 self.uses_key_dict = true;
             } else {
@@ -609,12 +611,17 @@ impl SpillWriter {
                     // extending with new keys.
                     self.key_dict_builder.adopt(shared.as_slice());
                     if !self.key_dict_builder.matches_prefix(shared.as_slice()) {
-                        // Tight budget refused copying the shared prefix; keep
-                        // using the shared dict for existing keys and encode
-                        // any unknown keys inline.
-                        self.key_dict_builder =
-                            SpillKeyDictBuilder::new(self.key_dict_builder.lease.take());
+                        // Tight budget refused copying the shared prefix; release
+                        // any partial builder charge, keep using the shared dict
+                        // for existing keys, and encode unknown keys inline
+                        // without retrying prefix adoption on subsequent rows.
+                        let mut lease = self.key_dict_builder.lease.take();
+                        if let Some(lease) = &mut lease {
+                            lease.shrink(lease.bytes());
+                        }
+                        self.key_dict_builder = SpillKeyDictBuilder::new(lease);
                         self.shared_dict = Some(shared);
+                        self.shared_dict_frozen = true;
                     } else {
                         self.key_dict_builder.intern_binding(binding);
                     }
@@ -715,13 +722,17 @@ impl SpillWriter {
             }
             if !self.written_any {
                 self.shared_dict = None;
-            } else if self.uses_key_dict {
+            } else if self.uses_key_dict && !self.shared_dict_frozen {
                 let shared = self.shared_dict.take().expect("shared dict present");
                 self.key_dict_builder.adopt(shared.as_slice());
                 if !self.key_dict_builder.matches_prefix(shared.as_slice()) {
-                    self.key_dict_builder =
-                        SpillKeyDictBuilder::new(self.key_dict_builder.lease.take());
+                    let mut lease = self.key_dict_builder.lease.take();
+                    if let Some(lease) = &mut lease {
+                        lease.shrink(lease.bytes());
+                    }
+                    self.key_dict_builder = SpillKeyDictBuilder::new(lease);
                     self.shared_dict = Some(shared);
+                    self.shared_dict_frozen = true;
                 }
             }
         } else if !self.written_any && record.key_dict.is_none() {
@@ -2956,6 +2967,112 @@ mod tests {
         assert_eq!(elastic_mem.spill_pool_snapshot().unwrap().active_runs, 0);
         assert_eq!(elastic_mem.spill_pool_snapshot().unwrap().active_bytes, 0);
         std::fs::remove_dir(&elastic_mem.spill_directory).unwrap();
+    }
+
+    #[test]
+    fn elastic_spill_partial_shared_dict_adopt_releases_lease_and_freezes_inline_fallback() {
+        use hawdb_qos::unstable::{ElasticMemoryPolicy, ElasticMemoryPool};
+
+        let memory = test_memory("elastic-partial-adopt");
+        let capacity = NonZeroU64::new(64 * 1024).unwrap();
+        let pool = ElasticMemoryPool::new(capacity, NonZeroU64::MIN, NonZeroUsize::MIN).unwrap();
+        let policy = ElasticMemoryPolicy::new(NonZeroU64::MIN, NonZeroU64::MIN, capacity).unwrap();
+        let owner = pool.request(policy).unwrap().try_admit().unwrap().unwrap();
+        let task = owner
+            .bind_task_context(hawdb_core::RuntimeTaskContext::default())
+            .unwrap();
+        let ledger = QueryMemoryLedger::for_query(&memory, Some(&task)).unwrap();
+        let elastic = SpillBudgetTracker::with_ledger("PartialAdopt", &memory, &ledger);
+
+        // Run 1 populates and publishes a 6-key shared dictionary.
+        let (run1, mut writer1) = elastic.create_run("run1").unwrap();
+        let mut seed_binding = Binding::values(BTreeMap::new());
+        for idx in 0..6 {
+            seed_binding
+                .values
+                .insert(format!("shared_prefix_key_{idx:02}"), Value::Int(idx));
+        }
+        writer1.write(0, &seed_binding, &elastic).unwrap();
+        writer1.finish().unwrap();
+        let dict1 = run1
+            .memory
+            .key_dict
+            .get()
+            .expect("run1 published shared dict");
+        assert_eq!(dict1.as_slice().len(), 6);
+
+        // Run 2 emits row 1 through the shared dictionary, then encounters an
+        // unknown key while headroom can cover only a partial prefix copy.
+        let (run2, mut writer2) = elastic.create_run("run2").unwrap();
+        let row1 = Binding::scalar("shared_prefix_key_00", Value::Int(1));
+        writer2.write(1, &row1, &elastic).unwrap();
+        assert!(writer2.shared_dict.is_some());
+        assert_eq!(writer2.key_dict_builder.lease.as_ref().unwrap().bytes(), 0);
+
+        let full_probe = {
+            let mut probe = SpillKeyDictBuilder::default();
+            let mut single_key_bound = 0usize;
+            for (idx, key) in dict1.as_slice().iter().enumerate() {
+                if idx == 0 {
+                    single_key_bound = probe.builder_memory_bound(key.len());
+                }
+                probe.intern(key);
+            }
+            let full_bound = probe.builder_memory_bound(1);
+            (single_key_bound, full_bound)
+        };
+        assert!(full_probe.0 < full_probe.1);
+
+        let holder_account = ledger.account(
+            crate::QueryMemoryClass::BlockingState,
+            "partial-adopt-holder",
+            ledger.budget_bytes(),
+        );
+        let available = (capacity.get() as usize).saturating_sub(ledger.snapshot().used_bytes);
+        // Leave enough room to adopt at least key 0, but not the full 6-key prefix.
+        let allow_partial = full_probe.0 + 32;
+        assert!(allow_partial < full_probe.1);
+        let exhaust = holder_account
+            .reserve(available.saturating_sub(allow_partial))
+            .unwrap();
+
+        let row2 = Binding::scalar("unseen_extra_key_a", Value::Int(2));
+        writer2.write(2, &row2, &elastic).unwrap();
+        assert!(
+            writer2.shared_dict_frozen,
+            "failed partial adopt must freeze shared dict to avoid per-row retry storms"
+        );
+        assert_eq!(
+            writer2.key_dict_builder.lease.as_ref().unwrap().bytes(),
+            0,
+            "failed partial adopt must immediately shrink partial builder lease back to zero"
+        );
+
+        // Even after headroom returns, subsequent unknown keys stay frozen inline
+        // without re-attempting prefix adoption.
+        drop(exhaust);
+        let row3 = Binding::scalar("unseen_extra_key_b", Value::Int(3));
+        writer2.write(3, &row3, &elastic).unwrap();
+        assert!(writer2.shared_dict_frozen);
+        assert_eq!(writer2.key_dict_builder.lease.as_ref().unwrap().bytes(), 0);
+        writer2.finish().unwrap();
+        assert!(Arc::ptr_eq(
+            dict1,
+            run2.memory
+                .key_dict
+                .get()
+                .expect("run2 retains shared dict")
+        ));
+
+        let mut reader2 = run2.reader().unwrap();
+        assert_eq!(reader2.read(4096).unwrap(), Some((1, row1)));
+        assert_eq!(reader2.read(4096).unwrap(), Some((2, row2)));
+        assert_eq!(reader2.read(4096).unwrap(), Some((3, row3)));
+        assert_eq!(reader2.read(4096).unwrap(), None);
+        drop((reader2, run2, run1, owner));
+        assert_eq!(ledger.snapshot().used_bytes, 0);
+        assert_eq!(pool.snapshot().granted_bytes, 0);
+        std::fs::remove_dir(&memory.spill_directory).unwrap();
     }
 
     #[test]
