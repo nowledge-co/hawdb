@@ -125,6 +125,7 @@ pub(all) struct OpenOptions {
   max_read_result_payload_bytes : Int32?
   relational_monotonic_append_fast_path : Bool
   relational_only_v9_recovery : Bool
+  release_mapped_pages_after_search : Bool
 }
 
 ///|
@@ -137,6 +138,7 @@ pub fn OpenOptions::default() -> OpenOptions {
     max_read_result_payload_bytes: None,
     relational_monotonic_append_fast_path: false,
     relational_only_v9_recovery: false,
+    release_mapped_pages_after_search: false,
   }
 }
 
@@ -176,6 +178,9 @@ fn open_option_flags(options : OpenOptions) -> UInt32 {
   }
   if options.relational_only_v9_recovery {
     flags = flags | 8U
+  }
+  if options.release_mapped_pages_after_search {
+    flags = flags | 16U
   }
   flags
 }

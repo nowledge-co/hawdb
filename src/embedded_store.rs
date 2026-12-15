@@ -364,6 +364,10 @@ pub struct EmbeddedStoreOpenOptions {
     pub adaptive_vector_backend_policy: AdaptiveVectorBackendPolicy,
     pub retrieval_projection_advisor: RetrievalProjectionAdvisor,
     pub search_range_read_config: Option<SearchRangeReadConfig>,
+    /// Opt-in advisory release (`MADV_DONTNEED` on Unix) of clean resident pages
+    /// mapped from immutable read-only vector artifacts (`FileProjection`,
+    /// `FileDiskAnn`) after each vector search completes. Default `false`.
+    pub release_mapped_pages_after_search: bool,
     pub system_schema_registries: Vec<crate::SchemaMigrationRegistry>,
     /// Relational tables the host declares never feed its search projection.
     /// See [`Self::with_non_projection_relational_tables`].
@@ -436,6 +440,7 @@ impl EmbeddedStoreOpenOptions {
             adaptive_vector_backend_policy: AdaptiveVectorBackendPolicy::default(),
             retrieval_projection_advisor: RetrievalProjectionAdvisor::default(),
             search_range_read_config: None,
+            release_mapped_pages_after_search: false,
             system_schema_registries: Vec::new(),
             non_projection_relational_tables: Vec::new(),
             externally_owned_search_kinds: BTreeSet::new(),
@@ -480,6 +485,7 @@ impl EmbeddedStoreOpenOptions {
             adaptive_vector_backend_policy: AdaptiveVectorBackendPolicy::default(),
             retrieval_projection_advisor: RetrievalProjectionAdvisor::default(),
             search_range_read_config: None,
+            release_mapped_pages_after_search: false,
             system_schema_registries: Vec::new(),
             non_projection_relational_tables: Vec::new(),
             externally_owned_search_kinds: BTreeSet::new(),
@@ -507,6 +513,7 @@ impl EmbeddedStoreOpenOptions {
             adaptive_vector_backend_policy: AdaptiveVectorBackendPolicy::default(),
             retrieval_projection_advisor: RetrievalProjectionAdvisor::default(),
             search_range_read_config: None,
+            release_mapped_pages_after_search: false,
             system_schema_registries: Vec::new(),
             non_projection_relational_tables: Vec::new(),
             externally_owned_search_kinds: BTreeSet::new(),
@@ -716,6 +723,17 @@ impl EmbeddedStoreOpenOptions {
         self
     }
 
+    /// Opt-in advisory release (`MADV_DONTNEED` on Unix) of clean resident pages
+    /// mapped from immutable read-only vector artifacts after each vector search
+    /// completes. Default `false`.
+    pub fn with_release_mapped_pages_after_search(
+        mut self,
+        release_mapped_pages_after_search: bool,
+    ) -> Self {
+        self.release_mapped_pages_after_search = release_mapped_pages_after_search;
+        self
+    }
+
     fn effective_compressed_vector_search_mode(&self) -> CompressedVectorSearchMode {
         advised_compressed_vector_search_mode(
             self.compressed_vector_search_mode,
@@ -747,6 +765,7 @@ impl EmbeddedStoreOpenOptions {
         }
         config.compressed_vector_search_mode = self.effective_compressed_vector_search_mode();
         config.adaptive_vector_backend_policy = self.adaptive_vector_backend_policy;
+        config.release_mapped_pages_after_search |= self.release_mapped_pages_after_search;
         config
     }
 
@@ -2907,6 +2926,7 @@ impl EmbeddedStore {
         let mut report = options.sanitized_report();
         let graph_config = options.effective_database_config();
         let namespace_anchor = graph_config.namespace_durability_anchor.clone();
+        let release_mapped_pages = graph_config.release_mapped_pages_after_search;
         let mut graph = EmbeddedGraph::open_with_config_and_runtime_governor(
             &options.graph_path,
             graph_config,
@@ -2974,17 +2994,23 @@ impl EmbeddedStore {
                 Some(path),
                 SearchProjectionOpenMode::IncrementalMaintenance(maintenance),
                 Some(migration),
-            ) => PreflightedIncrementalSearch::Migration(Box::new(
-                OutOfCoreSearchProjection::preflight_incremental_with_storage_migration(
-                    path,
-                    (**maintenance).clone(),
-                    migration,
-                    &graph,
-                )?,
-            )),
+            ) => {
+                let mut maintenance = (**maintenance).clone();
+                maintenance.reader_config.release_mapped_pages_after_search |= release_mapped_pages;
+                PreflightedIncrementalSearch::Migration(Box::new(
+                    OutOfCoreSearchProjection::preflight_incremental_with_storage_migration(
+                        path,
+                        maintenance,
+                        migration,
+                        &graph,
+                    )?,
+                ))
+            }
             (Some(path), SearchProjectionOpenMode::IncrementalMaintenance(maintenance), None) => {
+                let mut maintenance = (**maintenance).clone();
+                maintenance.reader_config.release_mapped_pages_after_search |= release_mapped_pages;
                 PreflightedIncrementalSearch::Opened(Box::new(
-                    OutOfCoreSearchProjection::open_incremental(path, (**maintenance).clone())?,
+                    OutOfCoreSearchProjection::open_incremental(path, maintenance)?,
                 ))
             }
             _ => PreflightedIncrementalSearch::None,
@@ -3059,9 +3085,11 @@ impl EmbeddedStore {
                         },
                     );
                 }
+                let mut ooc_config = qualified.config.clone();
+                ooc_config.release_mapped_pages_after_search |= release_mapped_pages;
                 let projection = OutOfCoreSearchProjection::open_production_with_config(
                     path,
-                    qualified.config.clone(),
+                    ooc_config,
                     &qualified.qualification,
                     &qualified.expected_identity,
                 )?;

@@ -99,7 +99,8 @@ trusted-publisher setup are described in
     means no row ceiling);
   - `maxReadResultPayloadBytes?: number | bigint` (default 64 MiB; must be
     positive);
-  - `relationalMonotonicAppendFastPath?: boolean` (default `false`).
+  - `relationalMonotonicAppendFastPath?: boolean` (default `false`);
+  - `releaseMappedPagesAfterSearch?: boolean` (default `false`).
 
   Unknown keys throw `HawDBError` with kind `invalid_argument`; the native
   library validates values with the same kind. Reads over a budget throw

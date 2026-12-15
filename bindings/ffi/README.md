@@ -298,6 +298,7 @@ before the database path is touched.
 | `max_read_intermediate_rows` | integer >= 0, or `null` | `null` (inherit `max_read_result_rows`) | `DatabaseConfig::max_read_intermediate_rows` |
 | `max_read_result_payload_bytes` | integer > 0 | `67108864` (64 MiB) | `DatabaseConfig::max_read_result_payload_bytes` |
 | `relational_monotonic_append_fast_path` | bool | `false` | `DatabaseConfig::relational_monotonic_append_fast_path` |
+| `release_mapped_pages_after_search` | bool | `false` | `DatabaseConfig::release_mapped_pages_after_search` |
 
 ```json
 {"durability": "sync_on_checkpoint", "relational_monotonic_append_fast_path": true,

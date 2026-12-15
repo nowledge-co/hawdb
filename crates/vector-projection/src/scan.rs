@@ -68,6 +68,7 @@ pub struct ProjectionSearchOptions<'a> {
     pub kernel: KernelPreference,
     pub candidates: Option<CandidateSet<'a>>,
     pub task_context: Option<&'a RuntimeTaskContext>,
+    pub release_mapped_pages: bool,
 }
 
 impl<'a> ProjectionSearchOptions<'a> {
@@ -78,6 +79,7 @@ impl<'a> ProjectionSearchOptions<'a> {
             kernel: KernelPreference::Auto,
             candidates: None,
             task_context: None,
+            release_mapped_pages: false,
         }
     }
 
@@ -109,6 +111,13 @@ impl<'a> ProjectionSearchOptions<'a> {
 
     pub fn with_task_context(mut self, task_context: &'a RuntimeTaskContext) -> Self {
         self.task_context = Some(task_context);
+        self
+    }
+
+    /// Advise the OS to drop clean mapped artifact pages once a file-backed
+    /// projection search finishes (`MADV_DONTNEED` on Unix). Default `false`.
+    pub fn with_release_mapped_pages(mut self, release_mapped_pages: bool) -> Self {
+        self.release_mapped_pages = release_mapped_pages;
         self
     }
 }
@@ -301,6 +310,15 @@ impl<Memory: Send + Sync> FileProjection<Memory> {
         top_k: usize,
         options: ProjectionSearchOptions<'_>,
     ) -> Result<ProjectionSearchOutput> {
+        struct ReleaseGuard<'a, Memory>(&'a FileProjection<Memory>, bool);
+        impl<Memory> Drop for ReleaseGuard<'_, Memory> {
+            fn drop(&mut self) {
+                if self.1 {
+                    self.0.release_pages();
+                }
+            }
+        }
+        let _release_guard = ReleaseGuard(self, options.release_mapped_pages);
         search_projection(self, query, top_k, options)
     }
 }
@@ -1273,5 +1291,134 @@ mod tests {
     fn assert_file_projection_is_send_sync(_: &FileProjection) {
         fn assert_send_sync<T: Send + Sync>() {}
         assert_send_sync::<FileProjection>();
+    }
+
+    #[cfg(target_os = "linux")]
+    fn smaps_mapping_stats(range: (usize, usize)) -> (Vec<String>, u64) {
+        let content = fs::read_to_string("/proc/self/smaps").expect("read /proc/self/smaps");
+        let mut perms = Vec::new();
+        let mut rss_kib = 0u64;
+        let mut active = false;
+        for line in content.lines() {
+            if let Some((addr_range, rest)) = line.split_once(' ')
+                && let Some((start_hex, end_hex)) = addr_range.split_once('-')
+                && let (Ok(start), Ok(end)) = (
+                    usize::from_str_radix(start_hex, 16),
+                    usize::from_str_radix(end_hex, 16),
+                )
+            {
+                active = start < range.1 && end > range.0;
+                if active && let Some(perm) = rest.split_whitespace().next() {
+                    perms.push(perm.to_string());
+                }
+                continue;
+            }
+            if active
+                && let Some(value) = line.strip_prefix("Rss:")
+                && let Some(kib_str) = value.split_whitespace().next()
+                && let Ok(kib) = kib_str.parse::<u64>()
+            {
+                rss_kib = rss_kib.saturating_add(kib);
+            }
+        }
+        (perms, rss_kib)
+    }
+
+    #[test]
+    fn file_projection_release_mapped_pages_preserves_concurrent_search_and_drops_rss() {
+        let dimension = 64;
+        let rows = 4096usize;
+        let config = ProjectionBuildConfig::new(dimension, ProjectionIdentity::new(7))
+            .with_segment_rows(1024);
+        let root = unique_test_dir("release-mapped-pages");
+        fs::create_dir_all(&root).unwrap();
+        let artifact = root.join("search_rabitq.release.hawdb");
+        let mut writer = ProjectionWriter::create(&artifact, config).unwrap();
+        for id in 0..rows as u64 {
+            let vector = (0..dimension)
+                .map(|coordinate| ((id * 17 + coordinate as u64 * 13) as f32).sin())
+                .collect::<Vec<_>>();
+            writer.push(id, &vector).unwrap();
+        }
+        let file = writer.finish().unwrap();
+
+        let queries: Vec<Vec<f32>> = (0..4)
+            .map(|q| {
+                (0..dimension)
+                    .map(|c| ((c + q * 7) as f32 * 0.29).cos())
+                    .collect()
+            })
+            .collect();
+
+        let baselines: Vec<_> = queries
+            .iter()
+            .map(|q| {
+                file.search(
+                    q,
+                    10,
+                    ProjectionSearchOptions::new().with_kernel(KernelPreference::Scalar),
+                )
+                .unwrap()
+                .hits
+            })
+            .collect();
+
+        #[cfg(target_os = "linux")]
+        {
+            let (perms, rss_before) = smaps_mapping_stats(file.mapped_range());
+            assert!(!perms.is_empty(), "expected FileProjection mmap in smaps");
+            for perm in &perms {
+                assert!(
+                    perm.starts_with("r-") && !perm.contains('w') && perm.ends_with('s'),
+                    "DONTNEED safety invariant requires read-only shared mapping, got {perm}"
+                );
+            }
+            assert!(
+                rss_before > 0,
+                "expected faulted FileProjection RSS before release, got {rss_before} KiB"
+            );
+
+            let released = file
+                .search(
+                    &queries[0],
+                    10,
+                    ProjectionSearchOptions::new()
+                        .with_kernel(KernelPreference::Scalar)
+                        .with_release_mapped_pages(true),
+                )
+                .unwrap();
+            assert_eq!(released.hits, baselines[0]);
+
+            let (_, rss_after) = smaps_mapping_stats(file.mapped_range());
+            assert!(
+                rss_after < rss_before / 2,
+                "expected FileProjection RSS drop after release_mapped_pages=true: before={rss_before} KiB after={rss_after} KiB"
+            );
+        }
+
+        std::thread::scope(|scope| {
+            for worker in 0..4 {
+                let file_ref = &file;
+                let queries_ref = &queries;
+                let baselines_ref = &baselines;
+                scope.spawn(move || {
+                    for round in 0..8 {
+                        let q_idx = (worker + round) % queries_ref.len();
+                        let result = file_ref
+                            .search(
+                                &queries_ref[q_idx],
+                                10,
+                                ProjectionSearchOptions::new()
+                                    .with_kernel(KernelPreference::Scalar)
+                                    .with_release_mapped_pages(true),
+                            )
+                            .unwrap();
+                        assert_eq!(result.hits, baselines_ref[q_idx]);
+                    }
+                });
+            }
+        });
+
+        fs::remove_dir_all(root).unwrap();
     }
 }

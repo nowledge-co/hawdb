@@ -1522,6 +1522,7 @@ impl<S: crate::executor::ExecutionStore> DatabaseReadTransaction<S> {
             store: &self.store,
             compressed_vector_search_mode: self.config.compressed_vector_search_mode,
             adaptive_vector_backend_policy: self.config.adaptive_vector_backend_policy,
+            release_mapped_pages_after_search: self.config.release_mapped_pages_after_search,
             query_memory_budget: self.config.execution_memory.query_memory_bytes,
             result_payload_budget: self
                 .config
@@ -1541,6 +1542,7 @@ impl<S: crate::executor::ExecutionStore> DatabaseReadTransaction<S> {
             store: &self.store,
             compressed_vector_search_mode: self.config.compressed_vector_search_mode,
             adaptive_vector_backend_policy: self.config.adaptive_vector_backend_policy,
+            release_mapped_pages_after_search: self.config.release_mapped_pages_after_search,
             query_memory_budget: self.config.execution_memory.query_memory_bytes,
             result_payload_budget: self
                 .config
@@ -1586,6 +1588,7 @@ impl<S: crate::executor::ExecutionStore> DatabaseReadTransaction<S> {
             store: &self.store,
             compressed_vector_search_mode: self.config.compressed_vector_search_mode,
             adaptive_vector_backend_policy: self.config.adaptive_vector_backend_policy,
+            release_mapped_pages_after_search: self.config.release_mapped_pages_after_search,
             query_memory_budget,
             result_payload_budget: result,
         }

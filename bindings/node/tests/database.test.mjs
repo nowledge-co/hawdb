@@ -244,6 +244,7 @@ test("configured result budgets refuse atomically and preserve error kinds", (t)
   const db = fixture.open("bounded", {
     maxReadResultRows: 1,
     maxReadResultPayloadBytes: 1024,
+    releaseMappedPagesAfterSearch: true,
   });
   assert.throws(
     () => db.query("UNWIND [1, 2] AS n RETURN n"),

@@ -552,6 +552,21 @@ impl<Memory> FileProjection<Memory> {
         }
     }
 
+    /// Advises the OS to drop clean resident page-table entries for this
+    /// immutable read-only artifact mapping (`MADV_DONTNEED` on Unix).
+    ///
+    /// Never applied to writable or private dirty mappings; `self.contents.mmap`
+    /// is an immutable shared read-only `memmap2::Mmap`.
+    pub fn release_pages(&self) {
+        crate::release_read_only_mapped_pages(&self.contents.mmap);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn mapped_range(&self) -> (usize, usize) {
+        let ptr = self.contents.mmap.as_ptr() as usize;
+        (ptr, ptr + self.contents.mmap.len())
+    }
+
     /// Revalidates the mapped payload against the manifest and segment checksums.
     ///
     /// Normal searches trust the immutable artifact established by [`Self::open`]

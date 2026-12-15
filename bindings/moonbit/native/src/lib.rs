@@ -1428,7 +1428,7 @@ mod lifecycle_tests {
         let options = build_open_options(
             PathBuf::from("fixture"),
             RawOpenOptions {
-                flags: 0b1111,
+                flags: 0b1_1111,
                 max_read_result_rows: 500,
                 max_read_intermediate_rows: 2000,
                 max_read_result_payload_bytes: 1_048_576,
@@ -1446,6 +1446,7 @@ mod lifecycle_tests {
         assert_eq!(options.config.max_read_result_payload_bytes, Some(1048576));
         assert!(options.config.relational_monotonic_append_fast_path);
         assert!(options.config.relational_only_v9_recovery);
+        assert!(options.config.release_mapped_pages_after_search);
 
         // v9 recovery without read_only must fail closed.
         let err = build_open_options(

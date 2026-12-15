@@ -214,16 +214,21 @@ impl CandidateView {
         )
     }
 
-    pub(crate) fn vector_index_query(
+    pub(crate) fn vector_index_query_with_options(
         &self,
         request: crate::VectorIndexQuery<'_>,
         publication_generation: u64,
         permit: &hawdb_qos::RuntimePermit,
         task: &hawdb_core::RuntimeTaskContext,
+        release_mapped_pages: bool,
     ) -> SearchQueryResult<crate::VectorIndexRetainedOutput> {
-        self.0
-            .opened
-            .vector_index_query(request, publication_generation, permit, task)
+        self.0.opened.vector_index_query_with_options(
+            request,
+            publication_generation,
+            permit,
+            task,
+            release_mapped_pages,
+        )
     }
 
     pub(crate) fn prepare_consumer_update(
@@ -494,6 +499,10 @@ pub struct SearchOutOfCoreConfig {
     /// reader. Zero disables it. Cached bytes are owned by the cache, not by
     /// a query: a query charges only its transient read and decode buffers.
     pub content_cache_bytes: u64,
+    /// Opt-in advisory release (`MADV_DONTNEED` on Unix) of clean resident pages
+    /// mapped from immutable read-only vector artifacts (`FileProjection`,
+    /// `FileDiskAnn`) after each vector search completes. Default `false`.
+    pub release_mapped_pages_after_search: bool,
     pub spill_directory: PathBuf,
 }
 
@@ -531,6 +540,7 @@ impl Default for SearchOutOfCoreConfig {
             max_matched_spans: NonZeroUsize::new(4096).unwrap(),
             max_matched_span_bytes: NonZeroU64::new(8 * 1024 * 1024).unwrap(),
             content_cache_bytes: DEFAULT_CONTENT_CACHE_BYTES,
+            release_mapped_pages_after_search: false,
             spill_directory: std::env::temp_dir().join("hawdb-search"),
         }
     }

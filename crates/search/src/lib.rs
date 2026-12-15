@@ -1084,6 +1084,7 @@ pub struct VectorSearchExecutionOptions<'a> {
     exact: bool,
     navigation_beam: Option<NonZeroUsize>,
     candidate_window: Option<NonZeroUsize>,
+    release_mapped_pages: bool,
 }
 
 impl<'a> VectorSearchExecutionOptions<'a> {
@@ -1101,6 +1102,7 @@ impl<'a> VectorSearchExecutionOptions<'a> {
             exact: false,
             navigation_beam: None,
             candidate_window: None,
+            release_mapped_pages: false,
         }
     }
 
@@ -1181,6 +1183,17 @@ impl<'a> VectorSearchExecutionOptions<'a> {
         self.candidate_window()
             .unwrap_or(hawdb_vector_projection::diskann::DiskAnnSearchOptions::default().beam_width)
     }
+
+    /// Advise the OS to drop clean read-only mapped vector artifact pages after
+    /// query completion (`MADV_DONTNEED` on Unix). Default `false`.
+    pub fn with_release_mapped_pages(mut self, release_mapped_pages: bool) -> Self {
+        self.release_mapped_pages = release_mapped_pages;
+        self
+    }
+
+    pub(crate) fn releases_mapped_pages(&self) -> bool {
+        self.release_mapped_pages
+    }
 }
 
 impl Default for VectorSearchExecutionOptions<'_> {
@@ -1194,6 +1207,7 @@ impl Default for VectorSearchExecutionOptions<'_> {
             exact: false,
             navigation_beam: None,
             candidate_window: None,
+            release_mapped_pages: false,
         }
     }
 }
@@ -1203,6 +1217,7 @@ pub struct AdaptiveVectorSearchOptions {
     pub compression_mode: CompressedVectorSearchMode,
     pub backend_policy: AdaptiveVectorBackendPolicy,
     pub recall_validation_probe: bool,
+    pub release_mapped_pages_after_search: bool,
 }
 
 impl AdaptiveVectorSearchOptions {
@@ -1211,6 +1226,7 @@ impl AdaptiveVectorSearchOptions {
             compression_mode,
             backend_policy: AdaptiveVectorBackendPolicy::default(),
             recall_validation_probe: false,
+            release_mapped_pages_after_search: false,
         }
     }
 
@@ -1221,6 +1237,16 @@ impl AdaptiveVectorSearchOptions {
 
     pub fn as_recall_validation_probe(mut self) -> Self {
         self.recall_validation_probe = true;
+        self
+    }
+
+    /// Advise the OS to drop clean read-only mapped vector artifact pages after
+    /// query completion (`MADV_DONTNEED` on Unix). Default `false`.
+    pub fn with_release_mapped_pages_after_search(
+        mut self,
+        release_mapped_pages_after_search: bool,
+    ) -> Self {
+        self.release_mapped_pages_after_search = release_mapped_pages_after_search;
         self
     }
 }
@@ -1338,6 +1364,7 @@ impl<'a> AdaptiveVectorExecutionControls<'a> {
             exact: false,
             navigation_beam: None,
             candidate_window: None,
+            release_mapped_pages: false,
         },
     };
     const PERSISTED: Self = Self {
@@ -1352,6 +1379,7 @@ impl<'a> AdaptiveVectorExecutionControls<'a> {
             exact: false,
             navigation_beam: None,
             candidate_window: None,
+            release_mapped_pages: false,
         },
     };
     const RECALL_CANDIDATES: Self = Self {
@@ -1366,6 +1394,7 @@ impl<'a> AdaptiveVectorExecutionControls<'a> {
             exact: false,
             navigation_beam: None,
             candidate_window: None,
+            release_mapped_pages: false,
         },
     };
 
@@ -3920,8 +3949,13 @@ impl SearchIndex {
         mode: SearchMode,
         options: SearchQueryOptions,
         adaptive_options: AdaptiveVectorSearchOptions,
-        controls: AdaptiveVectorExecutionControls,
+        mut controls: AdaptiveVectorExecutionControls,
     ) -> Result<SearchResultSet> {
+        if adaptive_options.release_mapped_pages_after_search {
+            controls.vector_execution_options = controls
+                .vector_execution_options
+                .with_release_mapped_pages(true);
+        }
         self.try_search_with_options_using_vector_backend(
             query_text,
             query_embedding,

@@ -268,6 +268,21 @@ impl FileDiskAnn<()> {
 }
 
 impl<R> FileDiskAnn<R> {
+    /// Advises the OS to drop clean resident page-table entries for this
+    /// immutable read-only DiskANN artifact mapping (`MADV_DONTNEED` on Unix).
+    ///
+    /// Never applied to writable or private dirty mappings; `self.contents` is
+    /// an immutable shared read-only `memmap2::Mmap`.
+    pub fn release_pages(&self) {
+        crate::release_read_only_mapped_pages(&self.contents);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn mapped_range(&self) -> (usize, usize) {
+        let ptr = self.contents.as_ptr() as usize;
+        (ptr, ptr + self.contents.len())
+    }
+
     pub fn metadata(&self) -> &DiskAnnArtifactMetadata {
         &self.metadata
     }

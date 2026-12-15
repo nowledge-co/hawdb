@@ -45,9 +45,9 @@ adapter against the current local HawDB source with Cargo.
   `Database::close()`. `OpenOptions` exposes `read_only`, `durability`
   (`SyncOnEveryWrite` / `SyncOnCheckpoint`), `max_read_result_rows`,
   `max_read_intermediate_rows`, `max_read_result_payload_bytes`,
-  `relational_monotonic_append_fast_path`, and
+  `relational_monotonic_append_fast_path`,
   `relational_only_v9_recovery` (strictly read-only relational migration helper
-  for pre-v10 databases).
+  for pre-v10 databases), and `release_mapped_pages_after_search`.
 - Typed queries & batch execution: `Database::query(statement, named_params)`
   for Cypher, `Database::query_sql(statement, positional_params)` for SQL,
   `query_or_raise` / `query_sql_or_raise`, metadata-returning

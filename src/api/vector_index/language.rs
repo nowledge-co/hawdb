@@ -152,6 +152,7 @@ impl VectorIndexReadTransaction {
             definition: &self.definition,
             permit,
             task: index_task,
+            release_mapped_pages: self.source.config.release_mapped_pages_after_search,
             output: None,
             error: None,
         };
@@ -176,6 +177,7 @@ struct IndexProvider<'a> {
     definition: &'a VectorIndexDescriptor,
     permit: &'a RuntimePermit,
     task: RuntimeTaskContext,
+    release_mapped_pages: bool,
     output: Option<Arc<VectorIndexRetainedOutput>>,
     error: Option<SearchQueryError>,
 }
@@ -271,7 +273,7 @@ impl IndexProvider<'_> {
                 retryable: false,
             })?;
         let embedding = request.embedding.coordinates().collect::<Vec<_>>();
-        let output = match self.pin.query_vector_index(
+        let output = match self.pin.query_vector_index_with_release_mapped_pages(
             self.permit,
             self.task
                 .clone()
@@ -284,6 +286,7 @@ impl IndexProvider<'_> {
                 mode: request.mode,
                 eligible: request.eligible,
             },
+            self.release_mapped_pages,
         ) {
             Ok(output) => Arc::new(output),
             Err(error) => {

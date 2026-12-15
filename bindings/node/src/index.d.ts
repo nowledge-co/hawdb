@@ -42,6 +42,7 @@ export interface OpenOptions {
   maxReadIntermediateRows?: number | bigint | null;
   maxReadResultPayloadBytes?: number | bigint;
   relationalMonotonicAppendFastPath?: boolean;
+  releaseMappedPagesAfterSearch?: boolean;
 }
 export class HawDBError extends Error {
   readonly kind: string;
