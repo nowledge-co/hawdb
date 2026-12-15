@@ -43,7 +43,9 @@ fn spaces(number: usize) -> &'static str {
 }
 
 fn build(root: &Path, body_bytes: usize) {
-    let mut writer = SearchOutOfCoreGenerationWriter::create(root, Default::default()).unwrap();
+    let mut writer = SearchOutOfCoreGenerationWriter::create(root, Default::default())
+        .unwrap()
+        .with_storage_format(crate::out_of_core::SearchOutOfCoreStorageFormat::Compatible);
     for number in 0..6 {
         writer
             .push(memory(number, spaces(number), body_bytes))
@@ -301,7 +303,8 @@ fn build_bodies(root: &Path, bodies: &[usize], max_content_documents: usize) {
             ..Default::default()
         },
     )
-    .unwrap();
+    .unwrap()
+    .with_storage_format(crate::out_of_core::SearchOutOfCoreStorageFormat::Compatible);
     for (number, body_bytes) in bodies.iter().enumerate() {
         writer.push(memory(number, "team", *body_bytes)).unwrap();
     }

@@ -130,6 +130,9 @@ pub(in super::super) struct SpoolRecord {
     checksum: u64,
     body_offset: u64,
     body_bytes: u64,
+    body_is_raw: bool,
+    digest_bytes: u64,
+    digest_checksum: u64,
     memory: BuildMemory,
     task: RuntimeTaskContext,
     _memory: QueryMemoryLease,
@@ -159,7 +162,7 @@ impl SpoolRecord {
     }
 
     pub(in super::super) fn add_digest(&self, digest: &mut DocumentsDigest) {
-        digest.add_record(self.checksum, self.encoded_bytes);
+        digest.add_record(self.digest_checksum, self.digest_bytes);
     }
 
     pub(in super::super) fn write_to(
@@ -248,6 +251,9 @@ impl SpoolRecord {
         task: &RuntimeTaskContext,
     ) -> Result<()> {
         let _io = self.source.io()?;
+        if self.body_is_raw {
+            return self.require_binary_source(expected, memory, task);
+        }
         if expected.encoded_len(Some(task))? as u64 != self.encoded_bytes {
             return Err(HawDBError::Execution(
                 "staged document differs from expected document".into(),
@@ -279,14 +285,79 @@ impl SpoolRecord {
         Ok(())
     }
 
+    fn require_binary_source(
+        &self,
+        expected: &impl crate::document_encoding::RecordSource,
+        memory: &BuildMemory,
+        task: &RuntimeTaskContext,
+    ) -> Result<()> {
+        let actual_header = self.header.header();
+        let expected_header = expected.header();
+        let embeddings_match = match (actual_header.embedding, expected_header.embedding) {
+            (None, None) => true,
+            (Some(left), Some(right)) => {
+                left.len() == right.len()
+                    && left
+                        .iter()
+                        .zip(right.iter())
+                        .all(|(a, b)| a.to_bits() == b.to_bits())
+            }
+            _ => false,
+        };
+        if actual_header.id != expected_header.id
+            || actual_header.title != expected_header.title
+            || actual_header.metadata != expected_header.metadata
+            || !embeddings_match
+            || expected.raw_content_len(Some(task))? != Some(self.body_bytes)
+        {
+            return Err(HawDBError::Execution(
+                "staged document differs from expected document".into(),
+            ));
+        }
+        let _scratch = memory.spool.reserve(2 * SPOOL_BUFFER_BYTES)?;
+        let mut compare = EncodedComparison {
+            input: RangeReader {
+                file: &self.source.file,
+                offset: self.body_offset,
+                remaining: self.body_bytes,
+            },
+            task,
+            buffer: [0; SPOOL_BUFFER_BYTES],
+            digest: Crc32cHasher::new(),
+            equal: true,
+        };
+        if let Some(result) = expected.write_raw_content(&mut compare) {
+            result?;
+        } else {
+            return Err(HawDBError::Execution(
+                "staged document differs from expected document".into(),
+            ));
+        }
+        if compare.input.remaining != 0 {
+            return Err(HawDBError::Storage(
+                "immutable spool record body truncated".into(),
+            ));
+        }
+        if !compare.equal {
+            return Err(HawDBError::Execution(
+                "staged document differs from expected document".into(),
+            ));
+        }
+        Ok(())
+    }
+
     fn body(&self) -> Result<RangeReader<'_>> {
+        let remaining = if self.body_is_raw {
+            self.body_bytes
+        } else {
+            self.body_bytes
+                .checked_mul(2)
+                .ok_or_else(|| HawDBError::Storage("spool body extent overflow".into()))?
+        };
         Ok(RangeReader {
             file: &self.source.file,
             offset: self.body_offset,
-            remaining: self
-                .body_bytes
-                .checked_mul(2)
-                .ok_or_else(|| HawDBError::Storage("spool body extent overflow".into()))?,
+            remaining,
         })
     }
 }
@@ -332,6 +403,17 @@ impl DocumentSource for SpoolRecord {
         control: Control<'_>,
         emit: &mut dyn FnMut(u8, usize, Term, TokenOccurrence) -> Result<()>,
     ) -> Result<()> {
+        if self.body_is_raw {
+            let mut input = self.body()?;
+            return crate::lexical_projection::source::visit_streamed_source(
+                self.header(),
+                &mut input,
+                self.body_bytes,
+                analyzer,
+                control,
+                emit,
+            );
+        }
         let memory = control.memory.ok_or_else(|| {
             HawDBError::Execution("streamed analysis requires memory admission".into())
         })?;
@@ -419,8 +501,34 @@ impl Read for BodyRange {
     }
 }
 
+#[allow(clippy::large_enum_variant)]
+enum BodyReader {
+    Raw(BodyRange),
+    Hex(HexReader<BodyRange>),
+}
+
+impl Read for BodyReader {
+    fn read(&mut self, output: &mut [u8]) -> io::Result<usize> {
+        match self {
+            Self::Raw(reader) => reader.read(output),
+            Self::Hex(reader) => reader.read(output),
+        }
+    }
+}
+
 impl SpoolRecord {
     pub(in super::super) fn into_body(self) -> Result<(AdmittedHeader, impl Read, u64)> {
+        if self.body_is_raw {
+            return Ok((
+                self.header,
+                BodyReader::Raw(BodyRange {
+                    source: self.source,
+                    offset: self.body_offset,
+                    remaining: self.body_bytes,
+                }),
+                self.body_bytes,
+            ));
+        }
         let scratch = self.memory.spool.reserve(SPOOL_BUFFER_BYTES)?;
         let remaining = self
             .body_bytes
@@ -428,7 +536,7 @@ impl SpoolRecord {
             .ok_or_else(|| HawDBError::Storage("spool body extent overflow".into()))?;
         Ok((
             self.header,
-            HexReader {
+            BodyReader::Hex(HexReader {
                 input: BodyRange {
                     source: self.source,
                     offset: self.body_offset,
@@ -438,7 +546,7 @@ impl SpoolRecord {
                 position: 0,
                 filled: 0,
                 _memory: scratch,
-            },
+            }),
             self.body_bytes,
         ))
     }
@@ -544,7 +652,7 @@ impl SpoolCursor {
             .ok_or_else(|| {
                 HawDBError::Storage("spool record is truncated or its extent overflows".into())
             })?;
-        let (header, body_offset, body_bytes) = decoding::read_record_admitted(
+        let decoded = decoding::read_record_admitted(
             &mut input,
             size,
             checksum,
@@ -553,6 +661,7 @@ impl SpoolCursor {
             self.max_metadata_fields,
             &self.task,
         )?;
+        let header = decoded.header;
         if self
             .previous
             .as_ref()
@@ -566,7 +675,7 @@ impl SpoolCursor {
         self.previous = Some((header.id.clone(), id_memory));
         let record_memory = self.memory.retained.reserve(size_of::<SpoolRecord>())?;
         let body_offset = offset
-            .checked_add(body_offset)
+            .checked_add(decoded.body_offset)
             .ok_or_else(|| HawDBError::Storage("spool body offset overflow".into()))?;
         self.offset = end;
         self.ordinal += 1;
@@ -577,7 +686,10 @@ impl SpoolCursor {
             encoded_bytes: length,
             checksum,
             body_offset,
-            body_bytes,
+            body_bytes: decoded.body_bytes,
+            body_is_raw: decoded.body_is_raw,
+            digest_bytes: decoded.digest_bytes,
+            digest_checksum: decoded.digest_checksum,
             memory: self.memory.clone(),
             task: self.task.clone(),
             _memory: record_memory,
@@ -676,11 +788,93 @@ impl crate::document_encoding::HeaderSource for SpoolRecord {
 
 impl crate::document_encoding::RecordSource for SpoolRecord {
     fn encoded_len(&self, _: Option<&RuntimeTaskContext>) -> Result<usize> {
-        usize::try_from(self.encoded_bytes)
+        usize::try_from(self.digest_bytes)
             .map_err(|_| HawDBError::Storage("spool record exceeds usize".into()))
     }
     fn write_encoded(&self, output: &mut impl Write) -> io::Result<()> {
-        self.write_to(output, &self.memory, &self.task)
-            .map_err(io::Error::other)
+        if !self.body_is_raw {
+            return self
+                .write_to(output, &self.memory, &self.task)
+                .map_err(io::Error::other);
+        }
+        let _io = self.source.io().map_err(io::Error::other)?;
+        let mut body = RangeReader {
+            file: &self.source.file,
+            offset: self.body_offset,
+            remaining: self.body_bytes,
+        };
+        crate::document_encoding::streamed::write_record(
+            output,
+            self.header.header(),
+            &mut body,
+            crate::SearchDocumentBody {
+                bytes: self.body_bytes,
+                expected_checksum: None,
+            },
+            crate::analyzer_stream::Control {
+                memory: Some(crate::analyzer_memory::Memory::Build(&self.memory)),
+                task: Some(&self.task),
+                ..Default::default()
+            },
+        )
+        .map(|_| ())
+        .map_err(io::Error::other)
+    }
+    fn raw_content_len(&self, _: Option<&RuntimeTaskContext>) -> Result<Option<u64>> {
+        Ok(Some(self.body_bytes))
+    }
+    fn write_raw_content(&self, output: &mut impl Write) -> Option<io::Result<()>> {
+        Some((|| {
+            let _io = self.source.io().map_err(io::Error::other)?;
+            let mut buffer = [0u8; SPOOL_BUFFER_BYTES];
+            if self.body_is_raw {
+                let mut reader = RangeReader {
+                    file: &self.source.file,
+                    offset: self.body_offset,
+                    remaining: self.body_bytes,
+                };
+                while reader.remaining > 0 {
+                    checkpoint(&self.task).map_err(io::Error::other)?;
+                    let count = reader.read(&mut buffer)?;
+                    if count == 0 {
+                        return Err(io::Error::new(
+                            io::ErrorKind::UnexpectedEof,
+                            "spool raw body is truncated",
+                        ));
+                    }
+                    output.write_all(&buffer[..count])?;
+                }
+            } else {
+                let remaining = self
+                    .body_bytes
+                    .checked_mul(2)
+                    .ok_or_else(|| io::Error::other("spool body extent overflow"))?;
+                let _scratch = self
+                    .memory
+                    .spool
+                    .reserve(SPOOL_BUFFER_BYTES)
+                    .map_err(io::Error::other)?;
+                let mut reader = HexReader {
+                    input: RangeReader {
+                        file: &self.source.file,
+                        offset: self.body_offset,
+                        remaining,
+                    },
+                    buffer: [0; SPOOL_BUFFER_BYTES],
+                    position: 0,
+                    filled: 0,
+                    _memory: self.memory.spool.reserve(0).map_err(io::Error::other)?,
+                };
+                loop {
+                    checkpoint(&self.task).map_err(io::Error::other)?;
+                    let count = reader.read(&mut buffer)?;
+                    if count == 0 {
+                        break;
+                    }
+                    output.write_all(&buffer[..count])?;
+                }
+            }
+            Ok(())
+        })())
     }
 }

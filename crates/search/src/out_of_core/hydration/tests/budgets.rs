@@ -11,7 +11,9 @@ fn hydration_byte_refusal_preserves_the_complete_operation_budget() {
         source.content = "body ".repeat(10 * (number + 1));
     }
     documents[1].content = "unselected ".repeat(4096);
-    let mut writer = SearchOutOfCoreGenerationWriter::create(&root, Default::default()).unwrap();
+    let mut writer = SearchOutOfCoreGenerationWriter::create(&root, Default::default())
+        .unwrap()
+        .with_storage_format(crate::out_of_core::SearchOutOfCoreStorageFormat::Compatible);
     for source in &documents {
         writer.push(source.clone()).unwrap();
     }

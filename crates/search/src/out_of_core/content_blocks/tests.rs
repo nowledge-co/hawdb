@@ -80,7 +80,9 @@ fn build_sized(stream1: bool, size: usize) -> PathBuf {
     ));
     fs::create_dir(&root).unwrap();
     WRITE_STREAM1.set(stream1);
-    let mut writer = SearchOutOfCoreGenerationWriter::create(&root, Default::default()).unwrap();
+    let mut writer = SearchOutOfCoreGenerationWriter::create(&root, Default::default())
+        .unwrap()
+        .with_storage_format(crate::out_of_core::SearchOutOfCoreStorageFormat::Compatible);
     for number in 0..DOCUMENTS {
         writer.push(document_sized(number, size)).unwrap();
     }

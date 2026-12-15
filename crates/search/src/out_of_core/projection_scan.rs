@@ -78,6 +78,16 @@ impl SearchOutOfCoreReader {
         for artifact in &self.segments {
             for segment in &artifact.descriptor.segments {
                 checkpoint(task)?;
+                let external_vectors = if artifact.vector_storage.is_deduplicated() {
+                    Some(artifact.open_external_vector_index(
+                        segment,
+                        self.manifest.embedding_dimension,
+                        memory,
+                        task,
+                    )?)
+                } else {
+                    None
+                };
                 let range = segment
                     .payload_range
                     .ok_or_else(|| invalid("missing payload range"))?;
@@ -115,7 +125,7 @@ impl SearchOutOfCoreReader {
                             if record.is_empty() || record == "HAWDB_SEARCH_SEGMENT_V1" {
                                 continue;
                             }
-                            let (raw_id, logical_bytes, metadata_count) =
+                            let (raw_id, mut logical_bytes, metadata_count) =
                                 encoded_record_size(record)?;
                             physical_rows = add(physical_rows, 1)?;
                             if physical_rows > segment.document_count {
@@ -167,7 +177,31 @@ impl SearchOutOfCoreReader {
                                 }
                             }
                             let _decode_memory = memory.input.reserve(decode_bytes)?;
-                            let document = crate::decode_search_document_line(record)?;
+                            let mut document = crate::decode_search_document_line(record)?;
+                            let mut _embedding_lease = None;
+                            if document.embedding.is_none()
+                                && let Some((ref vector_index, payload_offset)) = external_vectors
+                                && let Some((embedding, lease)) = artifact
+                                    .lookup_external_embedding(
+                                        vector_index,
+                                        payload_offset,
+                                        &document.id,
+                                        memory,
+                                        task,
+                                    )?
+                            {
+                                let vector_bytes = embedding
+                                    .len()
+                                    .checked_mul(size_of::<f32>())
+                                    .ok_or_else(|| invalid("embedding size overflow"))?;
+                                logical_bytes = add(logical_bytes, vector_bytes)?;
+                                if visible {
+                                    bytes = add(bytes, vector_bytes)?;
+                                    budget.check(rows, bytes)?;
+                                }
+                                document.embedding = Some(embedding);
+                                _embedding_lease = Some(lease);
+                            }
                             if payload_bytes(&document)? != logical_bytes {
                                 return Err(invalid("decoded record size differs"));
                             }

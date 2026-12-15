@@ -199,7 +199,8 @@ fn startup_migration_keeps_the_model_that_produced_the_vectors() {
             ..Default::default()
         },
     )
-    .unwrap();
+    .unwrap()
+    .with_storage_format(SearchOutOfCoreStorageFormat::Compatible);
     let docs = sample_documents(1, 4);
     writer.push(docs[0].clone()).unwrap();
     writer.finish().unwrap();
@@ -234,7 +235,8 @@ fn startup_migration_keeps_host_lexical_source_limits() {
         Default::default(),
         policy,
     )
-    .unwrap();
+    .unwrap()
+    .with_storage_format(SearchOutOfCoreStorageFormat::Compatible);
     writer.push(docs[0].clone()).unwrap();
     writer.finish().unwrap();
 
@@ -2260,6 +2262,92 @@ fn compact_deduplicated_diskann_mutations_reclaim_superseded_generations() {
     drop(reader4);
     let cleanup3 = build3.cleanup_outcome();
     assert!(!cleanup3.closure_unverified, "{cleanup3:?}");
+}
+
+#[test]
+fn compact_deduplicated_migration_retires_legacy_resident_snapshot() {
+    let docs = sample_documents(24, 64);
+    let ids: Vec<String> = docs.iter().map(|d| d.id.clone()).collect();
+    let dir = TempDir::new("compact-dedup-retire-snapshot");
+    let mut index = crate::SearchIndex::open(&dir.0).unwrap();
+    for doc in &docs {
+        index.upsert(doc.clone()).unwrap();
+    }
+    index.checkpoint().unwrap();
+    drop(index);
+
+    let before_reader = SearchOutOfCoreReader::open(&dir.0).unwrap();
+    let _before_snapshot = before_reader
+        .manifest
+        .resident_snapshot
+        .expect("checkpointed search projection must carry a legacy resident_snapshot");
+    let before_snapshot_file = crate::resident_snapshot_file(before_reader.manifest.generation);
+    assert!(!before_reader.manifest.resident_snapshot_absent);
+    assert!(dir.0.join(crate::SEARCH_SNAPSHOT_FILE).exists());
+    assert!(dir.0.join(&before_snapshot_file).exists());
+    drop(before_reader);
+
+    let dir_bytes = |path: &Path| -> u64 {
+        std::fs::read_dir(path)
+            .unwrap()
+            .filter_map(|entry| entry.ok())
+            .filter_map(|entry| entry.metadata().ok())
+            .filter(|meta| meta.is_file())
+            .map(|meta| meta.len())
+            .sum()
+    };
+    let before_bytes = dir_bytes(&dir.0);
+
+    // Pre-publish failure leaves the legacy snapshot and selector intact.
+    inject_fail_before_publish(true);
+    let failed = open_migrated(
+        &dir.0,
+        &SearchStorageMigrationOptions::new(
+            SearchOutOfCoreStorageFormat::CompactDeduplicated,
+            true,
+        ),
+    );
+    assert!(failed.is_err());
+    assert!(dir.0.join(crate::SEARCH_SNAPSHOT_FILE).exists());
+    assert!(dir.0.join(&before_snapshot_file).exists());
+
+    // Migration to CompactDeduplicated drops resident_snapshot and reclaims both
+    // the unsuffixed alias and generation-scoped snapshot file on disk.
+    let (after_reader, report) = open_migrated(
+        &dir.0,
+        &SearchStorageMigrationOptions::new(
+            SearchOutOfCoreStorageFormat::CompactDeduplicated,
+            true,
+        ),
+    )
+    .unwrap();
+    assert!(report.migrated);
+    assert_eq!(report.document_count, docs.len());
+    assert!(after_reader.manifest.resident_snapshot.is_none());
+    assert!(after_reader.manifest.resident_snapshot_absent);
+    assert!(!dir.0.join(crate::SEARCH_SNAPSHOT_FILE).exists());
+    assert!(!dir.0.join(&before_snapshot_file).exists());
+    let after_bytes = dir_bytes(&dir.0);
+    assert!(
+        after_bytes < before_bytes,
+        "migrated directory must shrink on disk after retiring resident_snapshot: before={before_bytes}, after={after_bytes}"
+    );
+    assert_documents_bit_exact(
+        &after_reader.hydrate_documents(&ids).unwrap().documents,
+        &docs,
+    );
+    drop(after_reader);
+
+    // Re-running migration is now an idempotent no-op.
+    let (_, noop) = open_migrated(
+        &dir.0,
+        &SearchStorageMigrationOptions::new(
+            SearchOutOfCoreStorageFormat::CompactDeduplicated,
+            true,
+        ),
+    )
+    .unwrap();
+    assert!(!noop.migrated);
 }
 
 #[test]

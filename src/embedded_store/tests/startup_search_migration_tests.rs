@@ -90,7 +90,8 @@ fn seed_compatible_projection(path: &Path, docs: &[SearchDocument]) {
             ..Default::default()
         },
     )
-    .unwrap();
+    .unwrap()
+    .with_storage_format(SearchOutOfCoreStorageFormat::Compatible);
     for doc in docs {
         writer.push(doc.clone()).unwrap();
     }
@@ -1896,4 +1897,67 @@ fn startup_migration_refuses_legacy_without_branch_head_and_same_directory_graph
     assert_eq!(report.new_min_reader_version, 6);
     drop(handle_a);
     assert!(table_exists(&fixture.graph));
+}
+
+#[test]
+fn startup_migration_retires_legacy_resident_snapshot_and_reclaims_files() {
+    let fixture = StartupFixture::new("startup_search_mig_retire_resident_snapshot");
+    let docs = sample_docs(24);
+    seed_graph_with_uncheckpointed_writes(&fixture.graph);
+    {
+        let mut index = crate::SearchIndex::open(&fixture.search).unwrap();
+        for doc in &docs {
+            index.upsert(doc.clone()).unwrap();
+        }
+        index.checkpoint().unwrap();
+    }
+    bind_fixture_projection(&fixture);
+
+    let before_reader = SearchOutOfCoreReader::open(&fixture.search).unwrap();
+    let before_selector =
+        std::fs::read_to_string(fixture.search.join(SELECTOR_FILE)).expect("selector exists");
+    assert!(before_selector.contains("\"resident_snapshot\":{"));
+    assert!(!before_selector.contains("\"resident_snapshot_absent\":true"));
+    let snapshot_alias = fixture.search.join("search_projection.hawdb");
+    let snapshot_gen = fixture.search.join(format!(
+        "search_projection.{}.hawdb",
+        before_reader.generation()
+    ));
+    assert!(snapshot_alias.exists());
+    assert!(snapshot_gen.exists());
+    drop(before_reader);
+
+    let options = incremental_options(
+        &fixture,
+        IncrementalSearchMaintenanceOptions::default(),
+        None,
+    )
+    .with_search_storage_format_migration(SearchStorageMigrationOptions::new(
+        SearchOutOfCoreStorageFormat::CompactDeduplicated,
+        true,
+    ));
+    let (handle, _) = EmbeddedStoreHandle::open_with_options(options).unwrap();
+    let report = handle
+        .startup_search_storage_migration_report()
+        .unwrap()
+        .expect("startup migration must run");
+    assert!(report.migrated);
+    assert_eq!(report.new_min_reader_version, 6);
+    assert_eq!(report.document_count, docs.len());
+
+    assert!(!snapshot_alias.exists());
+    assert!(!snapshot_gen.exists());
+    let selector_text =
+        std::fs::read_to_string(fixture.search.join(SELECTOR_FILE)).expect("selector exists");
+    assert!(selector_text.contains("\"resident_snapshot_absent\":true"));
+
+    let ids: Vec<String> = docs.iter().map(|doc| doc.id.clone()).collect();
+    let hydrated = handle
+        .read_store()
+        .unwrap()
+        .out_of_core_search_projection()
+        .unwrap()
+        .hydrate_documents(&ids)
+        .unwrap();
+    assert_eq!(hydrated.documents, docs);
 }

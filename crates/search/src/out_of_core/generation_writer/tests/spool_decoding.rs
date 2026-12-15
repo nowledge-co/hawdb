@@ -89,8 +89,9 @@ fn streamed_spool_syntax_failures_never_emit_bad_rows_or_publish() {
     drop(crate::SearchOutOfCoreReader::open(&root).unwrap());
     let before = published_files(&root);
     for field in 0..7 {
-        let mut replacement =
-            SearchOutOfCoreGenerationWriter::create(&root, Default::default()).unwrap();
+        let mut replacement = SearchOutOfCoreGenerationWriter::create(&root, Default::default())
+            .unwrap()
+            .with_storage_format(crate::out_of_core::SearchOutOfCoreStorageFormat::Compatible);
         replacement.push(document(1)).unwrap();
         replacement.push(document(2)).unwrap();
         let error = replacement

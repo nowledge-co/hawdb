@@ -28,7 +28,9 @@ fn public_generation_spools_without_record_materialization_and_reopens() {
             document
         })
         .collect::<Vec<_>>();
-    let mut writer = SearchOutOfCoreGenerationWriter::create(&root, Default::default()).unwrap();
+    let mut writer = SearchOutOfCoreGenerationWriter::create(&root, Default::default())
+        .unwrap()
+        .with_storage_format(crate::out_of_core::SearchOutOfCoreStorageFormat::Compatible);
     let mut expected = SPOOL_HEADER.to_vec();
     let mut digest = DocumentsDigest::default();
     let mut largest_record = 0;

@@ -26,15 +26,37 @@ pub(super) use descriptor::{write_segment_to, DescriptorEncoding};
 
 pub(crate) const HEX_BUFFER_BYTES: usize = 8192;
 
+const SINK_BUFFER_BYTES: usize = 4096;
+
 struct IoSink<'a, W> {
     writer: &'a mut W,
     error: Option<io::Error>,
     remaining: usize,
+    buffer: [u8; SINK_BUFFER_BYTES],
+    buffered: usize,
 }
 
-impl<W: io::Write> IoSink<'_, W> {
+impl<'a, W: io::Write> IoSink<'a, W> {
+    fn new(writer: &'a mut W, remaining: usize) -> Self {
+        Self {
+            writer,
+            error: None,
+            remaining,
+            buffer: [0; SINK_BUFFER_BYTES],
+            buffered: 0,
+        }
+    }
+
     fn write_checked(mut self, encode: impl FnOnce(&mut Self) -> fmt::Result) -> io::Result<()> {
         encode(&mut self).map_err(|_| {
+            self.error.take().unwrap_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "search document formatting failed",
+                )
+            })
+        })?;
+        self.flush_buffer().map_err(|_| {
             self.error.take().unwrap_or_else(|| {
                 io::Error::new(
                     io::ErrorKind::InvalidData,
@@ -51,6 +73,20 @@ impl<W: io::Write> IoSink<'_, W> {
         Ok(())
     }
 
+    fn flush_buffer(&mut self) -> fmt::Result {
+        if self.buffered == 0 {
+            return Ok(());
+        }
+        self.writer
+            .write_all(&self.buffer[..self.buffered])
+            .map_err(|error| {
+                self.error = Some(error);
+                fmt::Error
+            })?;
+        self.buffered = 0;
+        Ok(())
+    }
+
     fn bytes(&mut self, bytes: &[u8]) -> fmt::Result {
         if bytes.len() > self.remaining {
             self.error = Some(io::Error::new(
@@ -59,10 +95,21 @@ impl<W: io::Write> IoSink<'_, W> {
             ));
             return Err(fmt::Error);
         }
-        self.writer.write_all(bytes).map_err(|error| {
-            self.error = Some(error);
-            fmt::Error
-        })?;
+        if bytes.len() <= self.buffer.len() - self.buffered {
+            self.buffer[self.buffered..self.buffered + bytes.len()].copy_from_slice(bytes);
+            self.buffered += bytes.len();
+        } else {
+            self.flush_buffer()?;
+            if bytes.len() >= self.buffer.len() {
+                self.writer.write_all(bytes).map_err(|error| {
+                    self.error = Some(error);
+                    fmt::Error
+                })?;
+            } else {
+                self.buffer[..bytes.len()].copy_from_slice(bytes);
+                self.buffered = bytes.len();
+            }
+        }
         self.remaining -= bytes.len();
         Ok(())
     }
@@ -98,10 +145,24 @@ trait DocumentSink: Write {
 struct CheckedSink<'a, S> {
     sink: &'a mut S,
     task: Option<&'a hawdb_core::RuntimeTaskContext>,
+    checkpoint_budget: usize,
 }
 
-impl<S> CheckedSink<'_, S> {
-    fn checkpoint(&self) -> fmt::Result {
+impl<'a, S> CheckedSink<'a, S> {
+    fn new(sink: &'a mut S, task: Option<&'a hawdb_core::RuntimeTaskContext>) -> Self {
+        Self {
+            sink,
+            task,
+            checkpoint_budget: 0,
+        }
+    }
+
+    fn checkpoint(&mut self, bytes: usize) -> fmt::Result {
+        if self.checkpoint_budget > bytes {
+            self.checkpoint_budget -= bytes;
+            return Ok(());
+        }
+        self.checkpoint_budget = SINK_BUFFER_BYTES;
         self.task
             .map_or(Ok(()), crate::build_control::checkpoint)
             .map_err(|_| fmt::Error)
@@ -110,15 +171,81 @@ impl<S> CheckedSink<'_, S> {
 
 impl<S: Write> Write for CheckedSink<'_, S> {
     fn write_str(&mut self, value: &str) -> fmt::Result {
-        self.checkpoint()?;
+        self.checkpoint(value.len())?;
         self.sink.write_str(value)
     }
 }
 
 impl<S: DocumentSink> DocumentSink for CheckedSink<'_, S> {
     fn write_hex(&mut self, value: &str) -> fmt::Result {
-        self.checkpoint()?;
+        self.checkpoint(value.len().saturating_mul(2))?;
         self.sink.write_hex(value)
+    }
+}
+
+struct DigestSink {
+    digest: hawdb_integrity::Crc32cHasher,
+    bytes: u64,
+    buffer: [u8; SINK_BUFFER_BYTES],
+    buffered: usize,
+}
+
+impl DigestSink {
+    fn new() -> Self {
+        Self {
+            digest: hawdb_integrity::Crc32cHasher::new(),
+            bytes: 0,
+            buffer: [0; SINK_BUFFER_BYTES],
+            buffered: 0,
+        }
+    }
+
+    fn push_bytes(&mut self, bytes: &[u8]) {
+        self.bytes += bytes.len() as u64;
+        if bytes.len() <= self.buffer.len() - self.buffered {
+            self.buffer[self.buffered..self.buffered + bytes.len()].copy_from_slice(bytes);
+            self.buffered += bytes.len();
+            return;
+        }
+        if self.buffered > 0 {
+            self.digest.update(&self.buffer[..self.buffered]);
+            self.buffered = 0;
+        }
+        if bytes.len() >= self.buffer.len() {
+            self.digest.update(bytes);
+        } else {
+            self.buffer[..bytes.len()].copy_from_slice(bytes);
+            self.buffered = bytes.len();
+        }
+    }
+
+    fn finish(mut self) -> (u64, u64) {
+        if self.buffered > 0 {
+            self.digest.update(&self.buffer[..self.buffered]);
+        }
+        (self.bytes, self.digest.finish())
+    }
+}
+
+impl Write for DigestSink {
+    fn write_str(&mut self, value: &str) -> fmt::Result {
+        self.push_bytes(value.as_bytes());
+        Ok(())
+    }
+}
+
+impl DocumentSink for DigestSink {
+    fn write_hex(&mut self, value: &str) -> fmt::Result {
+        const HEX: &[u8; 16] = b"0123456789abcdef";
+        let mut buffer = [0u8; HEX_BUFFER_BYTES];
+        for input in value.as_bytes().chunks(HEX_BUFFER_BYTES / 2) {
+            for (byte, output) in input.iter().zip(buffer.as_chunks_mut::<2>().0.iter_mut()) {
+                output[0] = HEX[usize::from(byte >> 4)];
+                output[1] = HEX[usize::from(byte & 15)];
+            }
+            self.push_bytes(&buffer[..input.len() * 2]);
+        }
+        Ok(())
     }
 }
 
@@ -152,9 +279,17 @@ impl DocumentSink for EncodedLength {
 }
 
 fn write_document(sink: &mut impl DocumentSink, document: &SearchDocument) -> fmt::Result {
-    write_document_prefix(sink, &document.id, &document.title)?;
-    sink.write_hex(&document.content)?;
-    write_document_suffix(sink, document.embedding.as_deref(), &document.metadata)
+    write_document_parts(sink, document.header(), &document.content)
+}
+
+fn write_document_parts(
+    sink: &mut impl DocumentSink,
+    header: Header<'_>,
+    content: &str,
+) -> fmt::Result {
+    write_document_prefix(sink, header.id, header.title)?;
+    sink.write_hex(content)?;
+    write_document_suffix(sink, header.embedding, header.metadata)
 }
 
 fn write_document_prefix(sink: &mut impl DocumentSink, id: &str, title: &str) -> fmt::Result {
@@ -218,14 +353,7 @@ impl<'a> DocumentEncoding<'a> {
         task: Option<&hawdb_core::RuntimeTaskContext>,
     ) -> Result<Self> {
         let mut length = EncodedLength::default();
-        write_document(
-            &mut CheckedSink {
-                sink: &mut length,
-                task,
-            },
-            document,
-        )
-        .map_err(|_| {
+        write_document(&mut CheckedSink::new(&mut length, task), document).map_err(|_| {
             if let Some(error) = task.and_then(|task| crate::build_control::checkpoint(task).err())
             {
                 return error;
@@ -238,6 +366,25 @@ impl<'a> DocumentEncoding<'a> {
         })
     }
 
+    pub(crate) fn digest_parts(
+        header: Header<'_>,
+        content: &str,
+        task: Option<&hawdb_core::RuntimeTaskContext>,
+    ) -> Result<(u64, u64)> {
+        let mut sink = DigestSink::new();
+        write_document_parts(&mut CheckedSink::new(&mut sink, task), header, content).map_err(
+            |_| {
+                if let Some(error) =
+                    task.and_then(|task| crate::build_control::checkpoint(task).err())
+                {
+                    return error;
+                }
+                HawDBError::Storage("search document digest formatting failed".to_string())
+            },
+        )?;
+        Ok(sink.finish())
+    }
+
     pub(super) fn len(&self) -> usize {
         self.bytes
     }
@@ -245,12 +392,7 @@ impl<'a> DocumentEncoding<'a> {
     pub(super) fn write_to(&self, writer: &mut impl io::Write) -> io::Result<()> {
         #[cfg(test)]
         STREAMING_ATTEMPTS.set(STREAMING_ATTEMPTS.get() + 1);
-        IoSink {
-            writer,
-            error: None,
-            remaining: self.bytes,
-        }
-        .write_checked(|sink| write_document(sink, self.document))
+        IoSink::new(writer, self.bytes).write_checked(|sink| write_document(sink, self.document))
     }
 
     #[cfg(test)]

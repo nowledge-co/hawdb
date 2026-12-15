@@ -259,7 +259,9 @@ fn filtered_text_seed_reserves_large_external_id_before_copying_on_refusal() {
 
     let _serial = crate::test_allocation::serial();
     let root = OwnedRoot::new("large-external-id-refusal");
-    let mut writer = SearchOutOfCoreGenerationWriter::create(&root.0, Default::default()).unwrap();
+    let mut writer = SearchOutOfCoreGenerationWriter::create(&root.0, Default::default())
+        .unwrap()
+        .with_storage_format(crate::out_of_core::SearchOutOfCoreStorageFormat::Compatible);
     let mut large_doc = document(0, "team");
     let large_doc_id = large_doc.id.clone();
     large_doc.title = "graph".into();

@@ -168,23 +168,28 @@ impl SearchOutOfCorePreparedGeneration {
         };
         lease.prepare_cleanup_resources(&self.writer.memory, &self.writer.task_context)?;
         let mut actual = self.base.validate(&self.writer)?;
-        self.writer.resident_snapshot = actual
-            .as_ref()
-            .and_then(|active| active.identity.resident_snapshot);
-        let initial = actual.is_none() && self.base.damaged.is_none();
-        let parent_absence = actual
-            .as_ref()
-            .is_some_and(|active| active.identity.resident_snapshot_absent);
-        self.writer.resident_snapshot_absent = if initial || parent_absence {
-            lease.prove_resident_absence(
-                &self.writer.root,
-                initial,
-                &self.writer.memory,
-                &self.writer.task_context,
-            )?
+        if self.writer.drop_resident_snapshot {
+            self.writer.resident_snapshot = None;
+            self.writer.resident_snapshot_absent = true;
         } else {
-            false
-        };
+            self.writer.resident_snapshot = actual
+                .as_ref()
+                .and_then(|active| active.identity.resident_snapshot);
+            let initial = actual.is_none() && self.base.damaged.is_none();
+            let parent_absence = actual
+                .as_ref()
+                .is_some_and(|active| active.identity.resident_snapshot_absent);
+            self.writer.resident_snapshot_absent = if initial || parent_absence {
+                lease.prove_resident_absence(
+                    &self.writer.root,
+                    initial,
+                    &self.writer.memory,
+                    &self.writer.task_context,
+                )?
+            } else {
+                false
+            };
+        }
         let post_publish_read = if read_published_manifest {
             Some((
                 context_memory::OwnedPath::copy(
