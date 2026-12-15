@@ -1034,6 +1034,8 @@ pub(super) fn validate_targets_with_admission<'a>(
         segment_manifests,
         cache_mode,
     } = context;
+    #[cfg(not(feature = "vector-search"))]
+    let _ = active_manifest;
     let mut runs = runs.peekable();
     if runs.peek().is_none() {
         return Ok(());

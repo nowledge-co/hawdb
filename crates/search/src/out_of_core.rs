@@ -700,22 +700,6 @@ pub(super) enum SegmentFile {
     Vector,
 }
 
-#[cfg(not(feature = "vector-search"))]
-#[allow(clippy::too_many_arguments)]
-pub(in crate::out_of_core) fn open_segment_vector_projection(
-    _root: &Path,
-    _capture: Option<&root_registry::PendingCapture<'_, '_>>,
-    _cleanup_source: Option<&captured_cleanup::Source<'_>>,
-    _active_manifest: &SearchOutOfCoreManifestBody,
-    _manifest: &SearchOutOfCoreSegmentManifest,
-    _max_working_bytes: usize,
-    _admission: Option<&crate::build_memory::read::ReadAdmission<'_>>,
-    _max_artifact_read_bytes: u64,
-    _verify_vector_only: bool,
-) -> Result<Option<SegmentVectorProjection>> {
-    Ok(None)
-}
-
 impl SearchOutOfCoreSegmentReader {
     /// Names the artifact on an integrity error raised while reading `file`
     /// (its kind and file name, where the reader had not set them). Any other
@@ -1790,22 +1774,6 @@ impl SearchOutOfCoreLayoutBody {
         }
         Ok(())
     }
-}
-
-#[cfg(not(feature = "vector-search"))]
-#[allow(clippy::too_many_arguments)]
-pub(in crate::out_of_core) fn open_segment_vector_projection(
-    _root: &Path,
-    _capture: Option<&root_registry::PendingCapture<'_, '_>>,
-    _cleanup_source: Option<&captured_cleanup::Source<'_>>,
-    _active_manifest: &SearchOutOfCoreManifestBody,
-    _manifest: &SearchOutOfCoreSegmentManifest,
-    _max_working_bytes: usize,
-    _admission: Option<&crate::build_memory::read::ReadAdmission<'_>>,
-    _max_artifact_read_bytes: u64,
-    _verify_vector_only: bool,
-) -> Result<Option<SegmentVectorProjection>> {
-    Ok(None)
 }
 
 impl SearchOutOfCoreSegmentReader {
