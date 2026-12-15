@@ -66,6 +66,7 @@ impl Index {
                     self.capacity = capacity;
                     return;
                 }
+                drop((new_keys, new_values));
                 tracker.release(delta);
                 self.keys.reserve_exact(self.capacity);
                 self.values.reserve_exact(self.capacity);
