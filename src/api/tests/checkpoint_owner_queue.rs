@@ -14,7 +14,7 @@ use crate::DatabaseConfig;
 use hawdb_core::RuntimeTaskContext;
 use hawdb_qos::{
     IoConcurrencyBudget, RuntimeGovernor, RuntimeGovernorConfig, RuntimeMemorySnapshot,
-    RuntimeResourceBudget, RuntimeResourceSnapshot, RuntimeWorkRequest,
+    RuntimePermit, RuntimeResourceBudget, RuntimeResourceSnapshot, RuntimeWorkRequest,
 };
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -156,15 +156,13 @@ fn checkpoint_owner_wins_the_slot_from_back_to_back_immediate_maintenance() {
     assert_eq!(governor.snapshot().queued_admission_waiters, 0);
 }
 
-#[test]
-fn checkpoint_owner_queues_fifo_behind_background_waiters() {
-    let directory = directory("fifo");
-    let governor = governor();
-    let mut db = database(&directory, &governor);
-    let mut id = 0;
-    // Hold the owner off while the waiters queue: an owner queued to plan the
-    // setup writes would be counted as one of them and let the second waiter
-    // start before the first had queued.
+/// Suspends the automatic checkpoint owner and claims the single Background
+/// slot once any in-flight attempt drains so slow setup before holding the slot
+/// cannot race with `try_admit`.
+fn acquire_idle_maintenance_holder(
+    db: &mut Database,
+    governor: &RuntimeGovernor,
+) -> (RuntimePermit, Option<impl std::fmt::Debug + use<>>) {
     // Suspension cancels an attempt in flight without waiting for it, so its
     // permit or queue entry can outlive this call briefly.
     let suspended = db.suspend_automatic_checkpoint_for_test().unwrap();
@@ -178,6 +176,19 @@ fn checkpoint_owner_queues_fifo_behind_background_waiters() {
         assert!(started.elapsed() < BOUND, "{:?}", governor.snapshot());
         std::thread::sleep(Duration::from_millis(1));
     };
+    (holder, suspended)
+}
+
+#[test]
+fn checkpoint_owner_queues_fifo_behind_background_waiters() {
+    let directory = directory("fifo");
+    let governor = governor();
+    let mut db = database(&directory, &governor);
+    let mut id = 0;
+    // Hold the owner off while the waiters queue: an owner queued to plan the
+    // setup writes would be counted as one of them and let the second waiter
+    // start before the first had queued.
+    let (holder, suspended) = acquire_idle_maintenance_holder(&mut db, &governor);
     let order = Arc::new(Mutex::new(Vec::new()));
     // Replay-like callers queued for the slot before the checkpoint.
     let waiters = (0..2)
@@ -219,7 +230,8 @@ fn closing_the_database_while_the_owner_is_queued_leaks_no_waiter_or_permit() {
     let directory = directory("stop");
     let governor = governor();
     let mut db = database(&directory, &governor);
-    let holder = governor.try_admit(maintenance()).unwrap();
+    let (holder, suspended) = acquire_idle_maintenance_holder(&mut db, &governor);
+    drop(suspended);
     let mut id = 0;
     wait_for_waiters(&governor, &mut db, &mut id, 1);
     let started = Instant::now();
