@@ -4,6 +4,7 @@
 [![License](https://img.shields.io/github/license/nowledge-co/hawdb?style=flat)](LICENSE)
 [![Release](https://img.shields.io/github/v/release/nowledge-co/hawdb?style=flat)](https://github.com/nowledge-co/hawdb/releases/latest)
 [![crates.io](https://img.shields.io/crates/v/hawdb?style=flat&logo=rust)](https://crates.io/crates/hawdb)
+[![docs.rs](https://img.shields.io/docsrs/hawdb?style=flat&logo=docs.rs)](https://docs.rs/hawdb)
 [![PyPI](https://img.shields.io/pypi/v/hawdb?style=flat&logo=pypi&logoColor=white)](https://pypi.org/project/hawdb/)
 [![npm (Bun)](https://img.shields.io/npm/v/%40nowledge%2Fhawdb-bun?style=flat&logo=bun&label=npm%20%28Bun%29)](https://www.npmjs.com/package/@nowledge/hawdb-bun)
 [![Rust](https://img.shields.io/badge/rust-1.99.1-dea584?style=flat&logo=rust&logoColor=white)](rust-toolchain.toml)
@@ -16,20 +17,13 @@ HawDB is an AI-native embedded database for agents. It keeps the facts an agent 
 
 HawDB is written in Rust and licensed under Apache-2.0. It is built for Nowledge Mem, currently in nightly integration. The library is the product: any host that needs a durable context layer opens it the same way.
 
-The site and in-browser playground are at [hawdb.ai](https://hawdb.ai). Their source is [nowledge-co/hawdb-website](https://github.com/nowledge-co/hawdb-website).
-
-For synchronous SQL materialized views, see [the materialized view guide](docs/MATERIALIZED_VIEWS.md).
-For BM25 full-text search over SQL rows, see [the SQL search index guide](docs/SQL_SEARCH_INDEXES.md).
-
-Embed HawDB from Rust, Python, Go, JavaScript/TypeScript, Swift, C/C++, or
-MoonBit. See [Language bindings](#language-bindings) for packages, source builds,
-and the experimental browser runtime.
+The site and in-browser playground are at [hawdb.ai](https://hawdb.ai) (source: [nowledge-co/hawdb-website](https://github.com/nowledge-co/hawdb-website)). Embed HawDB from Rust, Python, Go, JavaScript/TypeScript, Swift, C/C++, or MoonBit — see [Language bindings](#language-bindings) for packages, source builds, and the experimental browser runtime.
 
 ## Install
 
 The Rust library is published as [`hawdb` on crates.io](https://crates.io/crates/hawdb).
-The repository pins Rust 1.99.1. Other languages have their own installation
-paths in [Language bindings](#language-bindings).
+The crate targets Rust 1.97.1+ (MSRV); this repository pins Rust 1.99.1 for development.
+Other languages have their own installation paths in [Language bindings](#language-bindings).
 
 ```toml
 [dependencies]
@@ -42,13 +36,7 @@ To follow the repository tip instead of a release:
 hawdb = { git = "https://github.com/nowledge-co/hawdb" }
 ```
 
-Or build the default library from a checkout:
-
-```console
-cargo build --locked -p hawdb
-```
-
-The default build includes full-text search, vector search, graph analytics, background maintenance, and the Tokio adapter. Starting with the next release after `0.46.0` (and on the repository tip), Rust hosts must [install a compression backend](#host-provided-compression) before compressed operations; language bindings supply their own adapter. A capability left out of the build cannot be turned back on at runtime. See [Build](#build).
+The default build includes full-text search, vector search, graph analytics, background maintenance, and the Tokio adapter. Since `0.47.0`, Rust hosts must [install a compression backend](#host-provided-compression) before compressed operations; language bindings supply their own adapter. A capability left out of the build cannot be turned back on at runtime. See [Build](#build).
 
 ## Language bindings
 
@@ -63,7 +51,7 @@ documented in each guide.
 | JavaScript / TypeScript — Bun | [`@nowledge/hawdb-bun`](https://www.npmjs.com/package/@nowledge/hawdb-bun) on npm: `bun add @nowledge/hawdb-bun`; includes the matching platform library | [Bun binding](bindings/bun/README.md) |
 | JavaScript / TypeScript — Node.js / Electron | Source build of `@nowledge/hawdb-node` (Node-API 8, Node.js 22.16+); not yet published on npm | [Node.js / Electron binding](bindings/node/README.md) |
 | Go | Module `github.com/nowledge-co/hawdb/bindings/go`; load a matching C ABI library with `LoadLibrary(path)`, with cgo disabled | [Go binding](bindings/go/README.md) · [Native libraries](docs/PREBUILT_LIBRARIES.md) |
-| Swift | SwiftPM `HawDB` product plus a matching C ABI library; build the static XCFramework package for iOS/iPadOS | [Swift binding](bindings/swift/README.md) |
+| Swift | SwiftPM `HawDB` product (Swift 6, macOS / iOS / iPadOS / Linux) plus a matching C ABI library; build the static XCFramework package for iOS/iPadOS | [Swift binding](bindings/swift/README.md) |
 | C / C++ | [Release archives](https://github.com/nowledge-co/hawdb/releases/latest) with `hawdb_ffi.h` and native libraries, or build from source | [C ABI](bindings/ffi/README.md) · [Platforms and linking](docs/PREBUILT_LIBRARIES.md) |
 | MoonBit | In-tree native binding built from the checkout; no separately published SDK | [MoonBit binding](bindings/moonbit/README.md) |
 | WebAssembly / browser | Experimental in-memory Rust/WASM runtime with a wasm-bindgen example; no persistent browser storage or published browser SDK | [Browser runtime](docs/WASM.md) · [Playground](https://hawdb.ai) |
@@ -111,7 +99,7 @@ fn main() -> hawdb::Result<()> {
 }
 ```
 
-The same program is [`examples/open_database.rs`](examples/open_database.rs). The relationship is created in that statement together with both endpoints.
+The same program is [`examples/open_database.rs`](examples/open_database.rs). The relationship is created in that statement together with both endpoints. This quickstart writes only uncompressed WAL entries; Rust hosts running checkpoints or compressed reads/writes must register a backend first (see [Host-provided compression](#host-provided-compression)).
 
 `Database::new` opens an in-memory database with the same query API. Parameterized statements are the application interface. `EXPLAIN` returns the physical plan chosen by the Cascades-style optimizer.
 
@@ -134,6 +122,24 @@ db.query_sql(
 
 Strict-append tables accept parameterized `INSERT` only. Reads name the partition, walk the order key, and set `LIMIT`. Generated `commit_sequence` keys are assigned at the durable commit boundary. The contract is in [`docs/specs/QUERY_FIRST_PUBLIC_API_SPEC.md`](docs/specs/QUERY_FIRST_PUBLIC_API_SPEC.md).
 
+### Python
+
+Install from PyPI with `python -m pip install hawdb` (CPython 3.11+). Native wheels and a source distribution are published with each GitHub Release; see [Python binding](bindings/python/README.md) and its [publishing workflow](bindings/python/README.md#publishing).
+
+```python
+import hawdb
+
+db = hawdb.open("./knowledge")
+db.execute("CREATE (s:Stock {code: $code})", {"code": "603122"})
+
+result = db.execute("MATCH (s:Stock) RETURN s.code")
+print(result.columns)     # ['s.code']
+print(result.fetchall())  # [{'s.code': '603122'}]
+
+db.execute_sql("SELECT 1")
+db.close()
+```
+
 ## Context, in one pipeline
 
 Search hits enter the pipeline as candidates.
@@ -142,7 +148,7 @@ Search hits enter the pipeline as candidates.
 
 1. `search_candidate` — lexical or vector hits from the published search projection
 2. `metadata_filter` — relevance predicates on projection metadata
-3. `authorized_graph_expand` — neighborhood expansion that rechecks scope on canonical nodes
+3. `authorized_graph_expand` — rebinds hits to canonical IDs, rechecks authorization scope on canonical nodes, and expands bounded neighborhoods
 4. `rerank` — `Max`, a weighted sum, or a host-supplied `ScoringSpec`
 5. `top_k` — truncate before any output entity is built
 6. `canonical_hydration` — load identity, properties, and graph context from the snapshot
@@ -151,19 +157,19 @@ A projection epoch is reported beside the graph commit epoch. A stale search hit
 
 `ScoringSpec` is a weighted sum of features, each optionally decayed. Features are the search score, the graph-seed score, hop distance, a numeric node property, and a timestamp aged against the request clock. Changing weights does not invalidate a cached plan.
 
-The stage order, snapshot binding, and fail-closed budgets are specified in [`docs/specs/KNOWLEDGE_RETRIEVAL_PIPELINE_SPEC.md`](docs/specs/KNOWLEDGE_RETRIEVAL_PIPELINE_SPEC.md) and modeled in `docs/tla/HawDBKnowledgeRetrievalPipeline.tla`.
+The stage order, snapshot binding, and fail-closed budgets are specified in [`docs/specs/KNOWLEDGE_RETRIEVAL_PIPELINE_SPEC.md`](docs/specs/KNOWLEDGE_RETRIEVAL_PIPELINE_SPEC.md) and modeled in [`docs/tla/HawDBKnowledgeRetrievalPipeline.tla`](docs/tla/HawDBKnowledgeRetrievalPipeline.tla).
 
 ```text
-host process
-│
-├─ Cypher ────────────── canonical graph   (WAL, MVCC, checkpoints)
-├─ PostgreSQL SQL ────── canonical rows    (tables, strict-append logs)
-│
-└─ retrieve_knowledge
-     search projection ──► filter ──► authorized expand
-                                      │
-                                      ▼
-                              rerank ──► top-k ──► hydrate from the snapshot
+derived search projection (lexical · DiskANN/RaBitQ)
+  │
+  ▼
+1. search_candidate ──► 2. metadata_filter ──► 3. authorized_graph_expand
+                                                        │           ▲
+                                                        ▼           │ rebind IDs, recheck scope,
+6. canonical_hydration ◄── 5. top_k ◄────────── 4. rerank           │ read ScoringSpec props,
+           ▲                                        ▲               │ hydrate entities/context
+           └────────────────────────────────────────┴───────────────┘
+                                  pinned canonical snapshot
 ```
 
 ## Branches for agents
@@ -190,6 +196,20 @@ DROP BRANCH ID $1 AT REVISION $2;
 
 ## What the engine stores
 
+```text
+host process (embedded library · single writer lease · local QoS & memory budgets)
+  │
+  ├── Cypher & PostgreSQL SQL ──► Cascades optimizer ──┐
+  │                                                    ▼
+  │                                       canonical store (graph + rows)
+  │                                       shared WAL · MVCC · checkpoints · CoW branches
+  │                                                    │
+  │                                  derived/rebuildable projections
+  │                                  (lexical · DiskANN/RaBitQ · CSR/CSC analytics)
+  │                                                    │
+  └── retrieve_knowledge (pinned snapshot) ◄───────────┘
+```
+
 | Surface | Role |
 | --- | --- |
 | Canonical graph | Nodes, relationships, properties, schema, and adjacency. Cypher reads and mutations. Crash recovery replays the WAL onto this state. |
@@ -213,9 +233,9 @@ Within those clauses:
 - `count`, `sum`, `min`, `max`, `avg`, and `collect` accept a scalar-expression argument, with optional `DISTINCT`.
 - List comprehensions, `size`, `head`, `last`, `tail`, `reverse`, `range`, indexing, slicing, and three-valued `IN` are supported. [`docs/CYPHER_LIST_FUNCTIONS.md`](docs/CYPHER_LIST_FUNCTIONS.md) lists their semantics and the remaining differences from openCypher.
 
-Application relational work is PostgreSQL-dialect SQL through `query_sql` and `query_sql_with_params`. Idempotent ingestion uses `INSERT ... ON CONFLICT (...) DO NOTHING RETURNING ...`; column-only mutation `RETURNING` and top-level data-modifying CTEs compose bounded writes with a containing query. Provisional row counts are available before commit; `commit_with_result` recomputes them at the durable boundary. The SQL/PGQ binder in `hawdb-sql` (`CREATE PROPERTY GRAPH`, `GRAPH_TABLE`) is specified in [`docs/specs/POSTGRES_SQL_PGQ_SPEC.md`](docs/specs/POSTGRES_SQL_PGQ_SPEC.md).
+Application relational work is PostgreSQL-dialect SQL through `query_sql` and `query_sql_with_params`. Idempotent ingestion uses `INSERT ... ON CONFLICT (...) DO NOTHING RETURNING ...`; column-only mutation `RETURNING` and top-level data-modifying CTEs compose bounded writes with a containing query. Provisional row counts are available before commit; `commit_with_result` recomputes them at the durable boundary. Synchronous SQL materialized views are documented in [`docs/MATERIALIZED_VIEWS.md`](docs/MATERIALIZED_VIEWS.md), BM25 full-text search over SQL rows in [`docs/SQL_SEARCH_INDEXES.md`](docs/SQL_SEARCH_INDEXES.md), and the SQL/PGQ binder in `hawdb-sql` (`CREATE PROPERTY GRAPH`, `GRAPH_TABLE`) in [`docs/specs/POSTGRES_SQL_PGQ_SPEC.md`](docs/specs/POSTGRES_SQL_PGQ_SPEC.md).
 
-`Database::sql_session()` runs parameterized SQL with native rows and mutation counts, and `session.transaction(|transaction| ...)` makes several statements atomic. A statement failure aborts the whole callback, even if its error is caught. See [the SQL session contract](docs/SQL_SESSION.md) for examples, result provenance, and the supported PostgreSQL subset.
+`Database::sql_session()` runs parameterized SQL with native rows and mutation counts, and `session.transaction(|transaction| ...)` makes several statements atomic. A statement failure aborts the whole callback, even if its error is caught. See [the SQL session contract](docs/SQL_SESSION.md) for examples, result provenance, and the supported PostgreSQL subset. For zero-copy columnar export over the Arrow C Data and C Stream interfaces, see [`docs/RETAINED_ARROW.md`](docs/RETAINED_ARROW.md).
 
 Both languages go through one Cascades-style optimizer. Plans are fingerprinted, cached when the statement shape allows it, and explainable. Costing, join enumeration, and predicate pushdown are separate rule families over a shared memo.
 
@@ -240,28 +260,11 @@ Direct `Database` users can select the same policy with `Database::open_with_dur
 
 Checkpoints write an immutable generation, and `manifest.hawdb` is the only pointer to that generation. Recovery replays complete committed transactions under the selected recovery policy. The file format is HawDB's own: ordered immutable segments, a demand-paged descriptor tree, and copy-on-write pages, described in [`docs/STORAGE.md`](docs/STORAGE.md).
 
-Every read carries an explicit row budget and payload budget. Planning, execution, search builds, and background maintenance take admission permits from a local QoS scheduler. Background work — schema, indexes, projection catch-up, compaction — runs only when the host enables it and the scheduler admits it. Exceeding a budget fails the request.
+Every read carries an explicit row budget and payload budget. Planning, execution, search builds, and background maintenance take admission permits from a local QoS scheduler. Background work — schema, indexes, projection catch-up, compaction — runs only when the host enables it and the scheduler admits it. When selected read results exceed a row or payload limit, HawDB fails closed with `HawDBError::ReadBudgetExceeded(ReadBudgetError)` carrying `ReadBudgetResource::Rows` or `ReadBudgetResource::PayloadBytes` and the configured `limit` (see [`docs/READ_RESULT_LIMITS.md`](docs/READ_RESULT_LIMITS.md)); execution-memory, cancellation, deadline, and mutation admission failures retain separate error variants.
 
 Two deployment profiles select defaults: `SharedHost` for a desktop or server process, and `MobileEmbedded` for a phone-style process. The profile does not change the file format or query semantics. The runtime contract is [`docs/specs/EMBEDDED_RUNTIME_SPEC.md`](docs/specs/EMBEDDED_RUNTIME_SPEC.md).
 
 Optional OpenTelemetry metrics are host-injected. HawDB records low-cardinality counters through a supplied meter. It does not install a global provider, open an OTLP endpoint, or export query text, parameters, document identifiers, or database paths.
-
-### Result budget errors
-
-When selected read results exceed a row or payload limit, HawDB returns
-`HawDBError::ReadBudgetExceeded(ReadBudgetError)`. The cause retains
-`ReadBudgetResource::Rows` or `ReadBudgetResource::PayloadBytes`, the selected
-`limit`, and the existing diagnostic `message`. Hosts can classify the resource
-without parsing diagnostic text. Bounded snapshots preserve this cause for
-cumulative result limits, and branch SQL rejects budget failures before
-publishing a create or delete operation.
-
-The error's display text and execution-category reports remain compatible.
-Rust consumers with exhaustive `HawDBError` matches must handle the additional
-variant. Execution-memory admission, invalid configuration, cancellation,
-deadline, append-storage, and `MutationLimits`/DML `RETURNING` admission failures
-retain their separate error contracts.
-Limits, read authority, and persistent formats are unchanged.
 
 ## Build
 
@@ -286,7 +289,6 @@ cargo build --locked -p hawdb --no-default-features \
 
 | Feature | Default | What it compiles |
 | --- | --- | --- |
-| `test-zstd` | no | Test/developer Zstd fixture. Production hosts supply their own backend. |
 | `full-text-search` | yes | Lexical indexing and search, gated again by the runtime capability matrix. |
 | `vector-search` | yes | Scalar vector search and the bounded 1-bit or 4-bit RaBitQ candidate projection. Final ranking reads canonical raw vectors. |
 | `graph-analytics` | yes | Bounded graph projection and analytics operators. |
@@ -295,6 +297,8 @@ cargo build --locked -p hawdb --no-default-features \
 | `acl` | no | Access-control types. The host still supplies fresh policy and enables the capability at runtime. The feature alone is not an authorization boundary. |
 | `opentelemetry` | no | Host-injected metrics adapter. Nightly, non-production monitoring builds only. |
 | `qualification` | no | Offline qualification ingress. Not a serving capability. |
+| `test-zstd` | no | Test/developer Zstd fixture. Production hosts supply their own backend. |
+| `test-support` | no | Internal test/fault-injection hooks for storage and search verification. Not a production capability. |
 | `loom-tests` | no | Loom concurrency-model tests. Not an application capability. |
 
 Build-time features are an upper bound. A capability omitted from the binary fails at runtime with `HawDBError::CapabilityUnavailable`.
@@ -327,7 +331,7 @@ before compressed reads, writes or dictionary loading. All databases share that
 implementation; replacement is refused. Missing-provider operations fail clearly
 and leave installation possible. The stored Zstd frame format is unchanged.
 
-Python, MoonBit and C/Node/Go/Swift bindings install their independent adapter from
+Python, MoonBit, and C/Node/Bun/Go/Swift bindings install their independent adapter from
 `bindings/compression-zstd`. It uses the native Zstd allocator; an existing host
 provider takes precedence. Rust hosts supply their own implementation through
 the facade. `test-zstd` supplies a fixture for tests and developer examples only.
@@ -346,7 +350,7 @@ bazel test --//:compression_test_support=true --test_output=errors //...
 
 `//:hawdb_graph_text` matches `cargo build -p hawdb --no-default-features --features full-text-search`: graph and SQL plus full-text search, without vector search. Bazel uses a hermetic JDK 21, so `JAVA_HOME` is unnecessary for the TLA+ rules. On macOS the repository keeps Rust proc-macros unstripped to avoid a Mach-O alignment bug observed with Rust 1.97.1.
 
-The experimental in-memory browser build is documented in [`docs/WASM.md`](docs/WASM.md). The public playground is built from [nowledge-co/hawdb-website](https://github.com/nowledge-co/hawdb-website).
+The experimental in-memory browser build is documented in [`docs/WASM.md`](docs/WASM.md).
 
 ### Fuzzing
 
@@ -359,40 +363,6 @@ make fuzz-test
 
 `make mvcc-fuzz` runs the standalone MVCC CLI locally for about 30 seconds; `make shiro-fuzz` continuously runs SQL/Cypher multi-oracle checks until Ctrl+C. Override `MVCC_SECONDS`, `MVCC_SEED`, `SHIRO_SECONDS` and `SHIRO_SEED` as needed. `make fuzz` runs all native campaigns and writes JSON reports under `target/fuzz-logs/`. `make fuzz-test` runs the deterministic regression and CLI contracts through Bazel. Campaign details are in [`tools/shiro/README.md`](tools/shiro/README.md).
 
-## Python
-
-The Python package is a thin binding over the same embedded engine. Install a
-published release with `python -m pip install hawdb` (CPython 3.11+), then import
-`hawdb`. Native wheels and a source distribution are built from each published
-GitHub Release; see the [Python release workflow](bindings/python/README.md#publishing).
-
-```python
-import hawdb
-
-db = hawdb.open("./knowledge")
-db.execute("CREATE (s:Stock {code: $code})", {"code": "603122"})
-
-result = db.execute("MATCH (s:Stock) RETURN s.code")
-print(result.columns)     # ['s.code']
-print(result.fetchall())  # [{'s.code': '603122'}]
-
-db.execute_sql("SELECT 1")
-db.close()
-```
-
-Build and test instructions are in [`bindings/python/README.md`](bindings/python/README.md).
-
-## Swift
-
-The repository-root Swift package exports `HawDB` for Swift 6 hosts on macOS,
-iOS/iPadOS and Linux, using the same embedded C ABI. It supports in-memory and persistent
-databases, parameterized SQL/Cypher, transactions, typed values and read budgets.
-The host supplies a matching native library; iOS hosts can build a static
-XCFramework and self-contained Swift package. See
-[`bindings/swift/README.md`](bindings/swift/README.md) for SwiftPM linking,
-examples, platform scope and verification. The on-disk format carries no
-compatibility promise until HawDB declares one.
-
 ## Production hosts
 
 Link HawDB as a library. Production read routing, migration gates, and readiness checks use the typed Rust API. They do not shell out to the `hawdb` binary.
@@ -403,7 +373,7 @@ The binary's compatibility commands compare an external previous engine or a sha
 
 Storage publication, MVCC validation, lock fairness, append assignment, and the knowledge-retrieval stage machine have executable TLA+ models under [`docs/tla`](docs/tla/README.md). CI checks them with a pinned TLA+ Tools jar, each over a bounded state space.
 
-Alongside the models, the repository keeps differential fuzzing, crash-recovery evidence, search-generation qualification, and resource-profile gates. Those suites are separate from `cargo test` because they need different features, platforms, or runtime budgets.
+Alongside the models, the repository keeps differential fuzzing, crash-recovery evidence, search-generation qualification, and resource-profile gates. Those suites are separate from `cargo test` because they need different features, platforms, or runtime budgets. Test ownership and replay commands are indexed in [`docs/TEST_INDEX.md`](docs/TEST_INDEX.md).
 
 ## Documentation
 
@@ -414,12 +384,21 @@ Alongside the models, the repository keeps differential fuzzing, crash-recovery 
 | [`docs/specs/KNOWLEDGE_RETRIEVAL_PIPELINE_SPEC.md`](docs/specs/KNOWLEDGE_RETRIEVAL_PIPELINE_SPEC.md) | Retrieval stages, scoring, and budgets |
 | [`docs/specs/EMBEDDED_RUNTIME_SPEC.md`](docs/specs/EMBEDDED_RUNTIME_SPEC.md) | Concurrency, durability, resources, telemetry |
 | [`docs/STORAGE.md`](docs/STORAGE.md) | On-disk generations, WAL, and checkpoints |
-| [`docs/ALLOCATORS.md`](docs/ALLOCATORS.md) | Host-owned global allocator contract |
-| [`docs/FILE_DESCRIPTOR_CAPACITY.md`](docs/FILE_DESCRIPTOR_CAPACITY.md) | Descriptor capacity, pins, internal progress and Windows probe isolation |
-| [`docs/specs/README.md`](docs/specs/README.md) | Index of normative contracts |
-| [`docs/WASM.md`](docs/WASM.md) | In-tree experimental browser runtime |
+| [`docs/LOGICAL_DUMP.md`](docs/LOGICAL_DUMP.md) | Logical export/import across format changes |
+| [`docs/SQL_SESSION.md`](docs/SQL_SESSION.md) | Parameterized SQL sessions, transactions, and supported subset |
+| [`docs/MATERIALIZED_VIEWS.md`](docs/MATERIALIZED_VIEWS.md) | Synchronous SQL materialized views |
+| [`docs/SQL_SEARCH_INDEXES.md`](docs/SQL_SEARCH_INDEXES.md) | BM25 full-text search over SQL rows |
+| [`docs/CYPHER_LIST_FUNCTIONS.md`](docs/CYPHER_LIST_FUNCTIONS.md) | Cypher list comprehensions, functions, and openCypher differences |
+| [`docs/SHORTEST_PATH_EXECUTION.md`](docs/SHORTEST_PATH_EXECUTION.md) | Bounded bidirectional shortest-path execution |
+| [`docs/RETAINED_ARROW.md`](docs/RETAINED_ARROW.md) | Zero-copy Arrow C Data and C Stream result export |
+| [`docs/READ_RESULT_LIMITS.md`](docs/READ_RESULT_LIMITS.md) | Read row/payload budgets and `ReadBudgetExceeded` semantics |
+| [`docs/ALLOCATORS.md`](docs/ALLOCATORS.md) | Host-owned global allocator and compression backend contracts |
+| [`docs/FILE_DESCRIPTOR_CAPACITY.md`](docs/FILE_DESCRIPTOR_CAPACITY.md) | Descriptor capacity, pins, internal progress, and Windows probe isolation |
 | [`docs/PREBUILT_LIBRARIES.md`](docs/PREBUILT_LIBRARIES.md) | Prebuilt C ABI release archives and the Bun npm packages |
-| [hawdb.ai](https://hawdb.ai) | Public site and playground. Source: [hawdb-website](https://github.com/nowledge-co/hawdb-website) |
+| [`docs/WASM.md`](docs/WASM.md) | In-tree experimental browser runtime |
+| [`docs/TEST_INDEX.md`](docs/TEST_INDEX.md) | Test-family ownership, CI lanes, and local replay commands |
+| [`docs/specs/README.md`](docs/specs/README.md) | Index of normative contracts |
+| [hawdb.ai](https://hawdb.ai) | Public site and playground (source: [hawdb-website](https://github.com/nowledge-co/hawdb-website)) |
 | [`CONTRIBUTING.md`](CONTRIBUTING.md) | Issues, pull requests, and validation expectations |
 
 ## Scope
@@ -436,10 +415,6 @@ HawDB is a single-process embedded engine.
 
 Issues and pull requests follow [`CONTRIBUTING.md`](CONTRIBUTING.md). Architecture constraints for changes, including changes written with an assistant, are in [`AGENTS.md`](AGENTS.md). Open work is tracked in [`TODO.md`](TODO.md).
 
-## License
-
-Apache License 2.0. See [`LICENSE`](LICENSE).
-
 Source files carry a full Apache-2.0 header or the canonical Nowledge SPDX
 short header. Check both forms with the pinned, read-only HawkEye hook:
 
@@ -447,8 +422,12 @@ short header. Check both forms with the pinned, read-only HawkEye hook:
 prek run hawkeye-format --all-files
 ```
 
-[`licenserc.toml`](licenserc.toml) includes Go and MoonBit source, interfaces and
+[`licenserc.toml`](licenserc.toml) includes Go and MoonBit source, interfaces, and
 manifests, while excluding generated output and historical benchmark evidence.
 See [the contribution guide](CONTRIBUTING.md#validation-and-evidence) for the
 accepted forms and scope. Use `hawkeye format path/to/file` for explicit repair;
 retain existing copyright notices and review the resulting diff.
+
+## License
+
+Apache License 2.0. See [`LICENSE`](LICENSE).
