@@ -455,3 +455,101 @@ fn concurrent_reader_eviction_and_compaction_cleanup_never_races() {
     drop(writer_reader);
     std::fs::remove_dir_all(root).unwrap();
 }
+
+#[test]
+fn multi_segment_burst_cleanup_succeeds_under_tight_working_memory() {
+    use crate::SearchOutOfCoreGenerationWriter;
+    use std::num::NonZeroUsize;
+
+    const SEGMENTS: usize = 16;
+    const DOCS_PER_SEG: usize = 80;
+    const DIM: usize = 16;
+
+    let root = unique_embedded_store_test_dir("search_multi_seg_tight_mem");
+    let search_path = root.join("search");
+    {
+        let opts = SearchOutOfCoreGenerationBuildOptions {
+            max_content_documents: NonZeroUsize::new(DOCS_PER_SEG).unwrap(),
+            ..Default::default()
+        };
+        let mut writer = SearchOutOfCoreGenerationWriter::create(&search_path, opts).unwrap();
+        for seg in 0..SEGMENTS {
+            for i in 0..DOCS_PER_SEG {
+                let id = seg * DOCS_PER_SEG + i;
+                let mut row = make_row(id, 0, DIM);
+                let extra = (0..120)
+                    .map(|w| format!("seg{seg}doc{i}w{w}"))
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                row.body = format!("{} {extra}", row.body);
+                writer.push(row.into_document()).unwrap();
+            }
+        }
+        writer.finish().unwrap();
+    }
+
+    // Reserve only 12 MiB total working memory — enough for a single delta
+    // build (~8.5 MiB blocking_state) while remaining tight across 16+ segments
+    // for O(1) streaming closure verification.
+    let build_options = SearchOutOfCoreGenerationBuildOptions {
+        lexical_build_memory_bytes: NonZeroU64::new(2 * 1024 * 1024).unwrap(),
+        rabitq_build_memory_bytes: NonZeroUsize::new(2 * 1024 * 1024).unwrap(),
+        ..Default::default()
+    };
+    let maintenance = super::super::IncrementalSearchMaintenanceOptions {
+        working_memory_bytes: NonZeroU64::new(12 * 1024 * 1024).unwrap(),
+        build_options,
+        ..Default::default()
+    };
+    let options = EmbeddedStoreOpenOptions::with_search_projection(
+        root.join("graph"),
+        search_path.clone(),
+        GraphMode::WritableCutover,
+    )
+    .with_incremental_search_maintenance(maintenance);
+    let (handle, _) = EmbeddedStoreHandle::open_with_options(options).unwrap();
+    assert_eq!(
+        handle
+            .search_projection_segment_counts()
+            .unwrap()
+            .unwrap()
+            .segment_count(),
+        SEGMENTS
+    );
+
+    let mut total_deleted = 0usize;
+    for step in 0..24usize {
+        let doc_id = if step % 2 == 0 {
+            SEGMENTS * DOCS_PER_SEG + step
+        } else {
+            (step * DOCS_PER_SEG) % (SEGMENTS * DOCS_PER_SEG)
+        };
+        let report = handle
+            .apply_search_projection_delta_and_checkpoint(SearchProjectionDelta {
+                upserts: vec![make_row(doc_id, step + 1, DIM)],
+                max_operations: Some(1),
+                ..Default::default()
+            })
+            .unwrap();
+        let cleanup = report.projection_cleanup.unwrap();
+        assert!(
+            !cleanup.closure_unverified,
+            "step {step} cleanup failed verification under 12 MiB budget: {cleanup:?}"
+        );
+        total_deleted += cleanup.deleted_files;
+    }
+
+    assert!(
+        total_deleted > 0,
+        "expected superseded segments from micro-compaction to be reclaimed"
+    );
+    let counts = handle.search_projection_segment_counts().unwrap().unwrap();
+    assert!(
+        counts.segment_count() <= SEGMENTS + 8,
+        "segment count leaked: {:?}",
+        counts
+    );
+
+    drop(handle);
+    std::fs::remove_dir_all(root).unwrap();
+}

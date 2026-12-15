@@ -1144,3 +1144,165 @@ fn governed_cleanup_spills_reopens_and_removes_only_in_its_captured_scratch_name
     assert_eq!(memory.ledger.snapshot().used_bytes, 0);
     assert_eq!(governor.snapshot().active_background_io_slots, 0);
 }
+
+#[test]
+fn captured_cleanup_verification_stays_within_single_segment_memory_across_many_segments() {
+    use crate::out_of_core::generation_writer::{
+        SearchOutOfCoreGenerationBuildOptions, SearchOutOfCoreGenerationWriter,
+    };
+
+    struct Cleanup(PathBuf);
+    impl Drop for Cleanup {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    const SEGMENTS: usize = 8;
+    const DOCS_PER_SEG: usize = 40;
+    let dir = crate::test_temp_dir().join(format!(
+        "hawdb-streaming-cleanup-{}",
+        hawdb_core::generate_uuidv7().unwrap()
+    ));
+    let _cleanup = Cleanup(dir.clone());
+    let root = dir.join("search");
+    let _project = ProjectFileDescriptors::acquire(
+        &root,
+        hawdb_storage::file_descriptors::DEFAULT_MAX_OPEN_FILES,
+    )
+    .unwrap();
+    let opts = SearchOutOfCoreGenerationBuildOptions {
+        max_content_documents: std::num::NonZeroUsize::new(DOCS_PER_SEG).unwrap(),
+        ..Default::default()
+    };
+    let mut writer = SearchOutOfCoreGenerationWriter::create(&root, opts).unwrap();
+    for seg in 0..SEGMENTS {
+        for i in 0..DOCS_PER_SEG {
+            let id = seg * DOCS_PER_SEG + i;
+            let body = (0..120)
+                .map(|w| format!("seg{seg}doc{i}term{w}"))
+                .collect::<Vec<_>>()
+                .join(" ");
+            writer
+                .push(
+                    crate::SearchProjectionRow {
+                        kind: crate::SearchProjectionKind::Memory,
+                        external_id: format!("d{id:05}"),
+                        title: format!("title {id}"),
+                        body,
+                        embedding: Some(vec![1.0, 0.0, 0.0, 0.0]),
+                        metadata: std::collections::BTreeMap::new(),
+                        source_id: None,
+                    }
+                    .into_document(),
+                )
+                .unwrap();
+        }
+    }
+    writer.finish().unwrap();
+
+    // Update documents across distinct base segments to create mutation runs.
+    let mut reader = SearchOutOfCoreReader::open(&root).unwrap();
+    for target in [0usize, SEGMENTS / 2] {
+        let id = target * DOCS_PER_SEG;
+        let row = crate::SearchProjectionRow {
+            kind: crate::SearchProjectionKind::Memory,
+            external_id: format!("d{id:05}"),
+            title: format!("updated {id}"),
+            body: format!("updated body {id}"),
+            embedding: Some(vec![0.0, 1.0, 0.0, 0.0]),
+            metadata: std::collections::BTreeMap::new(),
+            source_id: None,
+        };
+        SearchOutOfCoreGenerationWriter::prepare_delta(
+            &reader,
+            crate::SearchProjectionDelta {
+                upserts: vec![row],
+                ..Default::default()
+            },
+            Default::default(),
+        )
+        .unwrap()
+        .finish()
+        .unwrap();
+        reader.refresh().unwrap();
+    }
+
+    let manifest_bytes = std::fs::read(root.join(OUT_OF_CORE_MANIFEST_FILE)).unwrap();
+    let manifest = SearchOutOfCoreManifestBody::decode(&manifest_bytes).unwrap();
+    let config = SearchOutOfCoreConfig::default();
+
+    // Measure peak ledger bytes needed when all segments are held at once.
+    let full_gov = governor();
+    let full_permit = full_gov
+        .try_admit(RuntimeWorkRequest::background_maintenance(32 << 20).with_io_wave_slots(1))
+        .unwrap();
+    let full_task = full_permit.bind_task_context(Default::default());
+    let full_mem = BuildMemory::new(&full_task).unwrap();
+    let full_admission = ReadAdmission {
+        memory: &full_mem,
+        task: &full_task,
+        permit: crate::build_memory::read::ReadPermit::Governed(&full_permit),
+    };
+    let mut full_pub = SearchProjectionPublishLease::acquire_for_cleanup(&root).unwrap();
+    full_pub.admit_cleanup_resources(&full_admission).unwrap();
+    let full_capture = full_pub.cleanup_capture(&full_admission).unwrap();
+    let full_closure = load_artifact_closure_with_context(
+        ClosureLoadContext {
+            cleanup_source: None,
+            validation_source: None,
+            capture: Some(&full_capture),
+            root: &root,
+            config: &config,
+            analyzer_lexicon: &reader.analyzer_lexicon,
+            lexical_term_policy: Default::default(),
+            lexical_source_policy: Default::default(),
+            previous: None,
+            admission: Some(&full_admission),
+            fd_pool: None,
+            max_artifact_read_bytes: u64::MAX,
+        },
+        manifest,
+    )
+    .unwrap();
+    let full_peak = full_mem.ledger.snapshot().peak_bytes;
+    drop(full_closure);
+    drop(full_capture);
+    drop(full_pub);
+    assert_eq!(full_mem.ledger.snapshot().used_bytes, 0);
+
+    // Budget strictly smaller than full-closure peak must still succeed via
+    // streaming per-segment cleanup validation.
+    let tight_budget = ((full_peak as u64) * 3) / 4;
+    let tight_gov = governor();
+    let tight_permit = tight_gov
+        .try_admit(RuntimeWorkRequest::background_maintenance(tight_budget).with_io_wave_slots(1))
+        .unwrap();
+    let tight_task = tight_permit.bind_task_context(Default::default());
+    let tight_mem = BuildMemory::new(&tight_task).unwrap();
+    let tight_admission = ReadAdmission {
+        memory: &tight_mem,
+        task: &tight_task,
+        permit: crate::build_memory::read::ReadPermit::Governed(&tight_permit),
+    };
+    let mut tight_pub = SearchProjectionPublishLease::acquire_for_cleanup(&root).unwrap();
+    tight_pub.admit_cleanup_resources(&tight_admission).unwrap();
+    let verified = captured_artifact_generations(
+        &root,
+        &tight_pub,
+        &reader.analyzer_lexicon,
+        &tight_task,
+        Default::default(),
+        Some(&tight_admission),
+    )
+    .unwrap();
+    let streaming_peak = tight_mem.ledger.snapshot().peak_bytes;
+    assert!(verified.generations.is_some());
+    assert!(
+        streaming_peak < full_peak / 2,
+        "streaming cleanup peak ({streaming_peak}) should be well below full-closure peak ({full_peak})"
+    );
+    drop(verified);
+    drop(tight_pub);
+    assert_eq!(tight_mem.ledger.snapshot().used_bytes, 0);
+}

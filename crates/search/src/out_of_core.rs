@@ -5275,10 +5275,352 @@ fn load_artifact_closure_for_manifest(
     )
 }
 
+fn validate_closure_context(context: &ClosureLoadContext<'_, '_>) -> Result<()> {
+    if let (Some(source), Some(capture)) = (context.validation_source, context.capture) {
+        source.validate_capture(capture)?;
+    }
+    if context.cleanup_source.is_some()
+        && (context.capture.is_some()
+            || context.previous.is_some()
+            || context
+                .admission
+                .is_some_and(|admission| !admission.is_synchronous()))
+    {
+        return Err(HawDBError::Execution(
+            "captured cleanup cannot use path-based reader reuse".into(),
+        ));
+    }
+    if context
+        .admission
+        .is_some_and(|admission| admission.is_synchronous())
+        && context.cleanup_source.is_none()
+    {
+        return Err(HawDBError::Execution(
+            "synchronous closure requires captured publication custody".into(),
+        ));
+    }
+    closure_checkpoint(context.admission)?;
+    if context.admission.is_some() && context.previous.is_some() {
+        return Err(HawDBError::Execution(
+            "governed reuse requires source-root custody".into(),
+        ));
+    }
+    Ok(())
+}
+
+fn closure_checkpoint(
+    admission: Option<&crate::build_memory::read::ReadAdmission<'_>>,
+) -> Result<()> {
+    admission.map_or(Ok(()), |admission| {
+        crate::build_control::checkpoint(admission.task)
+    })
+}
+
+fn open_closure_segment(
+    context: &ClosureLoadContext<'_, '_>,
+    manifest: &SearchOutOfCoreManifestBody,
+    segment: &SearchOutOfCoreSegmentManifest,
+) -> Result<SearchOutOfCoreSegmentReader> {
+    let verify_vector_only =
+        context.validation_source.is_some() || context.cleanup_source.is_some();
+    match context.admission {
+        Some(_) => SearchOutOfCoreSegmentReader::open_with_read_admission(
+            SegmentOpenContext {
+                cleanup_source: context.cleanup_source,
+                capture: context.capture,
+                root: context.root,
+                config: context.config,
+                analyzer_lexicon: context.analyzer_lexicon,
+                lexical_source_policy: context.lexical_source_policy,
+                lexical_term_policy: context.lexical_term_policy,
+                active_manifest: manifest,
+                admission: context.admission,
+                fd_pool: None,
+                verify_vector_only,
+                max_artifact_read_bytes: context.max_artifact_read_bytes,
+            },
+            segment,
+        ),
+        None => SearchOutOfCoreSegmentReader::open_with_read_admission(
+            SegmentOpenContext {
+                cleanup_source: context.cleanup_source,
+                capture: None,
+                root: context.root,
+                config: context.config,
+                analyzer_lexicon: context.analyzer_lexicon,
+                lexical_source_policy: context.lexical_source_policy,
+                lexical_term_policy: context.lexical_term_policy,
+                active_manifest: manifest,
+                admission: None,
+                fd_pool: context
+                    .cleanup_source
+                    .is_none()
+                    .then_some(context.fd_pool)
+                    .flatten(),
+                verify_vector_only,
+                max_artifact_read_bytes: context.max_artifact_read_bytes,
+            },
+            segment,
+        ),
+    }
+}
+
+fn open_closure_mutation_run(
+    context: &ClosureLoadContext<'_, '_>,
+    run: &SearchOutOfCoreMutationRunManifest,
+    analyzer_digest: u64,
+    mutation_budget: &mut mutation_run::MutationRunBudget,
+) -> Result<mutation_run::SearchMutationRun> {
+    match (context.admission, context.capture) {
+        (Some(_), Some(capture)) => mutation_run::SearchMutationRun::open_for_capture(
+            context.root,
+            run,
+            context.config.max_mutation_run_bytes.get(),
+            analyzer_digest,
+            mutation_budget,
+            capture,
+            context.max_artifact_read_bytes,
+        ),
+        (Some(admission), None) if context.cleanup_source.is_some() => {
+            mutation_run::SearchMutationRun::open_for_cleanup(
+                context.root,
+                run,
+                mutation_budget,
+                context.cleanup_source.unwrap(),
+                admission,
+                (
+                    context.config.max_mutation_run_bytes.get(),
+                    context.max_artifact_read_bytes,
+                ),
+                analyzer_digest,
+            )
+        }
+        (Some(_), None) => mutation_run::SearchMutationRun::open_with_read_admission(
+            context.root,
+            run,
+            context.config.max_mutation_run_bytes.get(),
+            analyzer_digest,
+            mutation_budget,
+            context.admission,
+            context.max_artifact_read_bytes,
+        ),
+        (None, _) if context.cleanup_source.is_some() => {
+            if run.len > context.config.max_mutation_run_bytes.get() {
+                return Err(HawDBError::Execution(
+                    "captured cleanup mutation exceeds read ceiling".into(),
+                ));
+            }
+            mutation_run::SearchMutationRun::open_ordinary_file(
+                context
+                    .cleanup_source
+                    .unwrap()
+                    .open(&run.file, run.object)?,
+                run,
+                context.config.max_mutation_run_bytes.get(),
+                analyzer_digest,
+                mutation_budget,
+            )
+        }
+        (None, _) => mutation_run::SearchMutationRun::open_pooled(
+            context.root,
+            run,
+            context.config.max_mutation_run_bytes.get(),
+            analyzer_digest,
+            mutation_budget,
+            context.fd_pool.map(|(pool, identity)| {
+                (
+                    pool,
+                    identity.map(|id| {
+                        root_registry::OrdinaryReaderPin::eviction_pin_factory(
+                            id,
+                            artifact_key::ArtifactKey::MutationRun(run.generation),
+                        )
+                    }),
+                )
+            }),
+        ),
+    }
+}
+
+fn validate_closure_mutation_metadata(
+    context: &ClosureLoadContext<'_, '_>,
+    manifest: &SearchOutOfCoreManifestBody,
+    mutation_runs: &[mutation_run::SearchMutationRun],
+) -> Result<Option<hawdb_executor::QueryMemoryLease>> {
+    let validation_memory = context
+        .admission
+        .map(|admission| {
+            use crate::build_memory::{checked_add, checked_mul, SET_ENTRY_BYTES};
+            let entries = manifest
+                .mutation_runs
+                .iter()
+                .try_fold(0usize, |count, run| {
+                    closure_checkpoint(context.admission)?;
+                    checked_add(count, run.entry_count)
+                })?;
+            admission.scratch(checked_mul(
+                checked_add(manifest.segments.len(), entries)?,
+                SET_ENTRY_BYTES,
+            )?)
+        })
+        .transpose()?;
+    match context.admission {
+        Some(admission) => mutation_run::validate_closure_with_context(
+            manifest,
+            mutation_runs,
+            Some(admission.task),
+        )?,
+        None => mutation_run::validate_closure(manifest, mutation_runs)?,
+    }
+    Ok(validation_memory)
+}
+
+fn closure_analyzer_digest(
+    context: &ClosureLoadContext<'_, '_>,
+    manifest: &SearchOutOfCoreManifestBody,
+) -> Result<u64> {
+    if manifest.mutation_runs.is_empty() {
+        return Ok(0);
+    }
+    match context.admission {
+        Some(admission) => crate::lexical_projection::analyzer_digest_with_context(
+            context.analyzer_lexicon,
+            admission.task,
+        ),
+        None => Ok(lexical_analyzer_digest(context.analyzer_lexicon)),
+    }
+}
+
+fn allocate_mutation_budget(
+    config: &SearchOutOfCoreConfig,
+    manifest: &SearchOutOfCoreManifestBody,
+    admission: Option<&crate::build_memory::read::ReadAdmission<'_>>,
+) -> Result<mutation_run::MutationRunBudget> {
+    mutation_run::MutationRunBudget::new(
+        config.max_mutation_working_bytes.get(),
+        manifest.mutation_runs.len(),
+        manifest.segments.len(),
+    )
+    .map_err(|error| match (admission.is_some(), error) {
+        (true, HawDBError::Storage(message)) => HawDBError::Execution(message),
+        (_, error) => error,
+    })
+}
+
+/// Validates every segment and mutation run in `manifest` while retaining at
+/// most one `SearchOutOfCoreSegmentReader` at a time, keeping cleanup
+/// verification `O(1)` in segment `blocking_state` memory regardless of
+/// corpus segment count.
+fn verify_artifact_closure_with_context(
+    context: ClosureLoadContext<'_, '_>,
+    manifest: &SearchOutOfCoreManifestBody,
+) -> Result<()> {
+    validate_closure_context(&context)?;
+    let has_mutations = !manifest.mutation_runs.is_empty();
+    let cache_enabled = context.validation_source.is_some() || context.cleanup_source.is_some();
+    let mut target_keys = BTreeMap::new();
+    for segment_manifest in &manifest.segments {
+        closure_checkpoint(context.admission)?;
+        let opened = open_closure_segment(&context, manifest, segment_manifest)?;
+        if has_mutations && cache_enabled {
+            target_keys.insert(
+                segment_manifest.segment_id,
+                mutation_run::verified_target_segment_key(
+                    &opened,
+                    segment_manifest,
+                    context.max_artifact_read_bytes,
+                ),
+            );
+        }
+    }
+    let mut mutation_budget =
+        allocate_mutation_budget(context.config, manifest, context.admission)?;
+    let analyzer_digest = closure_analyzer_digest(&context, manifest)?;
+    let mut mutation_runs = Vec::with_capacity(manifest.mutation_runs.len());
+    for run in &manifest.mutation_runs {
+        closure_checkpoint(context.admission)?;
+        mutation_runs.push(open_closure_mutation_run(
+            &context,
+            run,
+            analyzer_digest,
+            &mut mutation_budget,
+        )?);
+    }
+    let _validation_memory =
+        validate_closure_mutation_metadata(&context, manifest, &mutation_runs)?;
+    let cache_mode = if cache_enabled {
+        mutation_run::TargetValidationCacheMode::Cleanup
+    } else {
+        mutation_run::TargetValidationCacheMode::Disabled
+    };
+    let mut validated_runs_to_record = Vec::new();
+    let mut runs_to_validate = Vec::new();
+    for (run, reference) in mutation_runs.iter().zip(&manifest.mutation_runs) {
+        closure_checkpoint(context.admission)?;
+        let verified_key = if cache_enabled {
+            mutation_run::build_verified_targets_key_with(
+                run,
+                reference,
+                analyzer_digest,
+                context.lexical_source_policy,
+                |segment_id| target_keys.get(&segment_id).and_then(Clone::clone),
+            )
+        } else {
+            None
+        };
+        if cache_enabled
+            && let Some(count) = verified_key
+                .as_ref()
+                .and_then(mutation_run::known_verified_mutation_targets)
+            && run.record_vector_retraction_count(count).is_ok()
+        {
+            continue;
+        }
+        if let Some(key) = verified_key {
+            validated_runs_to_record.push((run, key));
+        }
+        runs_to_validate.push(run);
+    }
+    if !runs_to_validate.is_empty() {
+        let context_ref = &context;
+        mutation_run::validate_targets_with_source(
+            context.root,
+            mutation_run::SegmentTargetSource::Streaming {
+                segments: &manifest.segments,
+                open_segment: Box::new(move |segment_manifest| {
+                    open_closure_segment(context_ref, manifest, segment_manifest)
+                }),
+            },
+            runs_to_validate.into_iter(),
+            context.config,
+            context.analyzer_lexicon,
+            context.lexical_source_policy,
+            mutation_run::TargetValidationContext {
+                admission: context
+                    .admission
+                    .map(|admission| (admission, context.max_artifact_read_bytes)),
+                source: context.validation_source.or(context.cleanup_source),
+                capture: context.capture,
+                active_manifest: Some(manifest),
+                segment_manifests: Some(&manifest.segments),
+                cache_mode,
+            },
+        )?;
+        for (run, key) in validated_runs_to_record {
+            if let Some(count) = run.recorded_vector_retraction_count() {
+                mutation_run::remember_verified_mutation_targets(key, count);
+            }
+        }
+    }
+    closure_checkpoint(context.admission)?;
+    Ok(())
+}
+
 fn load_artifact_closure_with_context(
     context: ClosureLoadContext<'_, '_>,
     manifest: SearchOutOfCoreManifestBody,
 ) -> Result<LoadedArtifactClosure> {
+    validate_closure_context(&context)?;
     let ClosureLoadContext {
         cleanup_source,
         validation_source,
@@ -5286,41 +5628,14 @@ fn load_artifact_closure_with_context(
         root,
         config,
         analyzer_lexicon,
-        lexical_term_policy,
+        lexical_term_policy: _,
         lexical_source_policy,
         previous,
         admission,
-        fd_pool,
+        fd_pool: _,
         max_artifact_read_bytes,
     } = context;
-    if let (Some(source), Some(capture)) = (validation_source, capture) {
-        source.validate_capture(capture)?;
-    }
-    if cleanup_source.is_some()
-        && (capture.is_some()
-            || previous.is_some()
-            || admission.is_some_and(|admission| !admission.is_synchronous()))
-    {
-        return Err(HawDBError::Execution(
-            "captured cleanup cannot use path-based reader reuse".into(),
-        ));
-    }
-    if admission.is_some_and(|admission| admission.is_synchronous()) && cleanup_source.is_none() {
-        return Err(HawDBError::Execution(
-            "synchronous closure requires captured publication custody".into(),
-        ));
-    }
-    let checkpoint = || {
-        admission.map_or(Ok(()), |admission| {
-            crate::build_control::checkpoint(admission.task)
-        })
-    };
-    checkpoint()?;
-    if admission.is_some() && previous.is_some() {
-        return Err(HawDBError::Execution(
-            "governed reuse requires source-root custody".into(),
-        ));
-    }
+    let checkpoint = || closure_checkpoint(admission);
     let collections_memory = admission
         .map(|admission| {
             use crate::build_memory::{checked_add, checked_mul};
@@ -5375,42 +5690,7 @@ fn load_artifact_closure_with_context(
             return Ok(previous.segments[position].clone());
         }
         refresh.opened_content_segments += 1;
-        match admission {
-            Some(_) => SearchOutOfCoreSegmentReader::open_with_read_admission(
-                SegmentOpenContext {
-                    cleanup_source,
-                    capture,
-                    root,
-                    config,
-                    analyzer_lexicon,
-                    lexical_source_policy,
-                    lexical_term_policy,
-                    active_manifest: &manifest,
-                    admission,
-                    fd_pool: None,
-                    verify_vector_only: validation_source.is_some() || cleanup_source.is_some(),
-                    max_artifact_read_bytes,
-                },
-                segment,
-            ),
-            None => SearchOutOfCoreSegmentReader::open_with_read_admission(
-                SegmentOpenContext {
-                    cleanup_source,
-                    capture: None,
-                    root,
-                    config,
-                    analyzer_lexicon,
-                    lexical_source_policy,
-                    lexical_term_policy,
-                    active_manifest: &manifest,
-                    admission: None,
-                    fd_pool: cleanup_source.is_none().then_some(fd_pool).flatten(),
-                    verify_vector_only: validation_source.is_some() || cleanup_source.is_some(),
-                    max_artifact_read_bytes,
-                },
-                segment,
-            ),
-        }
+        open_closure_segment(&context, &manifest, segment)
     });
     let segments = if admission.is_some() {
         let mut segments = Vec::new();
@@ -5433,15 +5713,7 @@ fn load_artifact_closure_with_context(
     } else {
         opened_segments.collect::<Result<Vec<_>>>()?
     };
-    let mut mutation_budget = mutation_run::MutationRunBudget::new(
-        config.max_mutation_working_bytes.get(),
-        manifest.mutation_runs.len(),
-        manifest.segments.len(),
-    )
-    .map_err(|error| match (admission.is_some(), error) {
-        (true, HawDBError::Storage(message)) => HawDBError::Execution(message),
-        (_, error) => error,
-    })?;
+    let mut mutation_budget = allocate_mutation_budget(config, &manifest, admission)?;
     let allocation_error = |message| {
         if admission.is_some() {
             HawDBError::Execution(message)
@@ -5462,17 +5734,7 @@ fn load_artifact_closure_with_context(
             "search mutation-run list exceeded admitted capacity".into(),
         ));
     }
-    let analyzer_digest = if manifest.mutation_runs.is_empty() {
-        0
-    } else {
-        match admission {
-            Some(admission) => crate::lexical_projection::analyzer_digest_with_context(
-                analyzer_lexicon,
-                admission.task,
-            )?,
-            None => lexical_analyzer_digest(analyzer_lexicon),
-        }
-    };
+    let analyzer_digest = closure_analyzer_digest(&context, &manifest)?;
     let previous_run_index: std::collections::HashMap<&str, usize> = previous
         .map(|reader| {
             reader
@@ -5516,96 +5778,13 @@ fn load_artifact_closure_with_context(
             reused_runs.push(true);
             continue;
         }
-        let opened = match (admission, capture) {
-            (Some(_), Some(capture)) => mutation_run::SearchMutationRun::open_for_capture(
-                root,
-                run,
-                config.max_mutation_run_bytes.get(),
-                analyzer_digest,
-                &mut mutation_budget,
-                capture,
-                max_artifact_read_bytes,
-            ),
-            (Some(admission), None) if cleanup_source.is_some() => {
-                mutation_run::SearchMutationRun::open_for_cleanup(
-                    root,
-                    run,
-                    &mut mutation_budget,
-                    cleanup_source.unwrap(),
-                    admission,
-                    (config.max_mutation_run_bytes.get(), max_artifact_read_bytes),
-                    analyzer_digest,
-                )
-            }
-            (Some(_), None) => mutation_run::SearchMutationRun::open_with_read_admission(
-                root,
-                run,
-                config.max_mutation_run_bytes.get(),
-                analyzer_digest,
-                &mut mutation_budget,
-                admission,
-                max_artifact_read_bytes,
-            ),
-            (None, _) if cleanup_source.is_some() => {
-                if run.len > config.max_mutation_run_bytes.get() {
-                    return Err(HawDBError::Execution(
-                        "captured cleanup mutation exceeds read ceiling".into(),
-                    ));
-                }
-                mutation_run::SearchMutationRun::open_ordinary_file(
-                    cleanup_source.unwrap().open(&run.file, run.object)?,
-                    run,
-                    config.max_mutation_run_bytes.get(),
-                    analyzer_digest,
-                    &mut mutation_budget,
-                )
-            }
-            (None, _) => mutation_run::SearchMutationRun::open_pooled(
-                root,
-                run,
-                config.max_mutation_run_bytes.get(),
-                analyzer_digest,
-                &mut mutation_budget,
-                fd_pool.map(|(pool, identity)| {
-                    (
-                        pool,
-                        identity.map(|id| {
-                            root_registry::OrdinaryReaderPin::eviction_pin_factory(
-                                id,
-                                artifact_key::ArtifactKey::MutationRun(run.generation),
-                            )
-                        }),
-                    )
-                }),
-            ),
-        };
+        let opened =
+            open_closure_mutation_run(&context, run, analyzer_digest, &mut mutation_budget);
         mutation_runs.push(opened?);
         reused_runs.push(false);
     }
-    let _validation_memory = admission
-        .map(|admission| {
-            use crate::build_memory::{checked_add, checked_mul, SET_ENTRY_BYTES};
-            let entries = manifest
-                .mutation_runs
-                .iter()
-                .try_fold(0usize, |count, run| {
-                    checkpoint()?;
-                    checked_add(count, run.entry_count)
-                })?;
-            admission.scratch(checked_mul(
-                checked_add(manifest.segments.len(), entries)?,
-                SET_ENTRY_BYTES,
-            )?)
-        })
-        .transpose()?;
-    match admission {
-        Some(admission) => mutation_run::validate_closure_with_context(
-            &manifest,
-            &mutation_runs,
-            Some(admission.task),
-        )?,
-        None => mutation_run::validate_closure(&manifest, &mutation_runs)?,
-    }
+    let _validation_memory =
+        validate_closure_mutation_metadata(&context, &manifest, &mutation_runs)?;
     let target_cache_mode = if validation_source.is_some() || cleanup_source.is_some() {
         mutation_run::TargetValidationCacheMode::Cleanup
     } else if previous.is_some() {
@@ -5876,7 +6055,7 @@ pub(super) fn published_artifact_generations(
         None,
         None,
     )?;
-    Ok(Some(artifact_generations(&closure)))
+    Ok(Some(artifact_generations_from_manifest(&closure.manifest)))
 }
 
 pub(super) struct CapturedGenerations {
@@ -5948,7 +6127,7 @@ pub(super) fn captured_artifact_generations(
                 records,
                 crate::build_memory::SET_ENTRY_BYTES,
             )?)?;
-            let closure = load_artifact_closure_with_context(
+            verify_artifact_closure_with_context(
                 ClosureLoadContext {
                     cleanup_source: admission.is_synchronous().then_some(&source),
                     validation_source: Some(&source),
@@ -5970,10 +6149,10 @@ pub(super) fn captured_artifact_generations(
                         .artifact_bytes
                         .max(manifest.largest_closure_artifact()),
                 },
-                manifest,
+                &manifest,
             )?;
             Ok(CapturedGenerations {
-                generations: Some(artifact_generations(&closure)),
+                generations: Some(artifact_generations_from_manifest(&manifest)),
                 memory: Some(memory),
                 resident_vector_absence_verified,
                 resident_vector_receipt_verified,
@@ -6006,7 +6185,7 @@ pub(super) fn captured_artifact_generations(
                 None,
             )?;
             let resident_vector_receipt_verified = manifest.resident_snapshot.is_some();
-            let closure = load_artifact_closure_with_context(
+            verify_artifact_closure_with_context(
                 ClosureLoadContext {
                     cleanup_source: Some(&source),
                     validation_source: Some(&source),
@@ -6021,10 +6200,10 @@ pub(super) fn captured_artifact_generations(
                     fd_pool: None,
                     max_artifact_read_bytes: limits.artifact_bytes,
                 },
-                manifest,
+                &manifest,
             )?;
             Ok(CapturedGenerations {
-                generations: Some(artifact_generations(&closure)),
+                generations: Some(artifact_generations_from_manifest(&manifest)),
                 memory: None,
                 resident_vector_absence_verified,
                 resident_vector_receipt_verified,
@@ -6055,10 +6234,6 @@ impl SearchOutOfCoreManifestBody {
         let runs = self.mutation_runs.iter().map(|run| run.object.byte_length);
         segments.chain(runs).max().unwrap_or(0)
     }
-}
-
-fn artifact_generations(closure: &LoadedArtifactClosure) -> PublishedArtifactGenerations {
-    artifact_generations_from_manifest(&closure.manifest)
 }
 
 fn artifact_generations_from_manifest(
