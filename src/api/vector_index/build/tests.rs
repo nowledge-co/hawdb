@@ -685,6 +685,7 @@ fn vector_index_rebuild_replaces_updates_deletes_and_nulls_without_mixing_old_pi
 #[test]
 fn vector_index_cypher_explain_uses_the_pinned_metric() {
     let query = "CALL vector_index_search('docs', $q, candidates := 8, topK := 1) YIELD node, distance RETURN distance";
+    let filtered_query = "MATCH (d:Document) CALL vector_index_search('docs', $q, mode := 'filtered_ann', eligible := d, candidates := 8, topK := 1, maxWork := 16) YIELD node, distance RETURN distance";
     let parameters =
         BTreeMap::from([("q".into(), Value::Vector(Vector::new(&[1.0, 0.0]).unwrap()))]);
     for (distance, label) in [
@@ -723,23 +724,90 @@ fn vector_index_cypher_explain_uses_the_pinned_metric() {
             .unwrap()
             .bind_vector_index(&consumer, &permit)
             .unwrap();
-        let plan = read
-            .explain_query_with_params(query, &parameters)
-            .unwrap()
-            .physical_plan
-            .explain(0);
+        let explained = read.explain_query_with_params(query, &parameters).unwrap();
+        let plan = explained.physical_plan.explain(0);
+        let rendered = explained.to_string();
         assert!(plan.contains(label), "{plan}");
+        assert!(
+            explained.trace.selected_plan.contains(label),
+            "{}",
+            explained.trace.selected_plan
+        );
+        assert!(rendered.contains(label), "{rendered}");
+
+        let filtered = read
+            .explain_query_with_params(filtered_query, &parameters)
+            .unwrap();
+        assert!(
+            filtered.physical_plan.explain(0).contains(label),
+            "{}",
+            filtered.physical_plan.explain(0)
+        );
+        assert!(
+            filtered.trace.selected_plan.contains(label),
+            "{}",
+            filtered.trace.selected_plan
+        );
+
         assert!(read
             .explain_query_with_params(&query.replace("docs", "other"), &parameters)
             .is_err());
+
         let unbound = read
             .source
             .explain_query_with_params(query, &parameters)
-            .unwrap()
-            .physical_plan
-            .explain(0);
-        assert!(unbound.contains("metric=unbound"), "{unbound}");
+            .unwrap();
+        let unbound_plan = unbound.physical_plan.explain(0);
+        assert!(unbound_plan.contains("metric=unbound"), "{unbound_plan}");
+        assert!(
+            unbound.trace.selected_plan.contains("metric=unbound"),
+            "{}",
+            unbound.trace.selected_plan
+        );
+        assert_eq!(
+            explained.trace.selected_plan_fingerprint,
+            unbound.trace.selected_plan_fingerprint
+        );
     }
+
+    let fixture = Fixture::new();
+    let mut db = fixture.database();
+    db.query_sql("CREATE TABLE docs (id INTEGER PRIMARY KEY, embedding VECTOR(2))")
+        .unwrap();
+    let consumer = db
+        .create_vector_index(
+            "docs",
+            &VectorIndexField::SqlColumn {
+                table: "docs".into(),
+                column: "embedding".into(),
+            },
+            fixture.0.join("sql-index"),
+            registration(),
+            VectorIndexBuildOptions {
+                distance: VectorDistance::Euclidean,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let permit = db
+        .search_projection_consumer_read_permit(
+            RuntimeWorkRequest::foreground_query(128 << 20, 4 << 20).with_io_wave_slots(1),
+        )
+        .unwrap();
+    let read = db
+        .begin_read_transaction()
+        .unwrap()
+        .bind_vector_index(&consumer, &permit)
+        .unwrap();
+    let error = read
+        .explain_query_with_params(query, &parameters)
+        .unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("Cypher vector index search requires a node property index"),
+        "{error}"
+    );
 }
 
 #[test]

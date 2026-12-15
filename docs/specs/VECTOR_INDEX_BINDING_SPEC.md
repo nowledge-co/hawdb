@@ -94,10 +94,13 @@ Governor identity is checked at each language entrypoint before execution or
 allocation, including LIMIT 0 and plans that never reach the index operator.
 The source name in the query must match the bound descriptor.
 
-For Cypher, `VectorIndexReadTransaction::explain_query_with_params` reports
-`metric=cosine` or `metric=euclidean` on the physical `VectorIndexScan` using
-the pinned descriptor. An ordinary EXPLAIN without a bound read domain reports
-`metric=unbound` because the index name alone does not determine its distance.
+For Cypher, `VectorIndexReadTransaction::explain_query_with_params` requires a
+node-property index, verifies that the scan's index name matches the pinned
+descriptor, and reports `metric=cosine` or `metric=euclidean` in both the
+returned `physical_plan` and `trace.selected_plan` without mutating cached
+plan templates or execution fingerprints. An ordinary EXPLAIN without a bound
+read domain reports `metric=unbound` because the index name alone does not
+determine its distance.
 
 ```cypher
 CALL vector_index_search('documents', $embedding, candidates := 100, topK := 20)
