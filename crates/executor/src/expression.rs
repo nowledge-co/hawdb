@@ -37,6 +37,7 @@ type ValueRangeBound = (Value, bool);
 type ValueRangeBounds = (Option<ValueRangeBound>, Option<ValueRangeBound>);
 
 mod key;
+mod list_lookup;
 mod predicate;
 mod projection;
 mod simple_case;

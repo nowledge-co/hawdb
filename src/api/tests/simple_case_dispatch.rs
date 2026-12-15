@@ -473,3 +473,72 @@ fn physical_case_cache_hits_preserve_request_budgets_and_cancellation() {
         Value::Int(77)
     );
 }
+
+#[test]
+fn executor_list_lookup_dispatch_covers_projected_int_head_property_access_and_large_lists() {
+    let mut db = Database::new();
+    for index in 0..12i64 {
+        db.query_with_params(
+            "CREATE (:RankItem {id: $id, num_id: $num_id})",
+            &BTreeMap::from([
+                ("id".into(), Value::String(format!("item-{index:04}"))),
+                ("num_id".into(), Value::Int(index)),
+            ]),
+        )
+        .unwrap();
+    }
+    let mut read = db.begin_read_transaction().unwrap();
+
+    // > 1024 candidates exceeds optimizer constant_list_lookup's MAX_ITEMS=1024
+    // and executes directly through executor ListLookupDispatch.
+    let large_candidates: Vec<Value> = (0..1200i64)
+        .map(|index| {
+            Value::Map(BTreeMap::from([
+                ("id".into(), Value::String(format!("item-{index:04}"))),
+                ("num_id".into(), Value::Int(index)),
+                ("score".into(), Value::Float(index as f64 * 0.5)),
+            ]))
+        })
+        .collect();
+    let params = BTreeMap::from([("candidates".into(), Value::List(large_candidates))]);
+
+    let queries = [
+        "MATCH (n:RankItem) RETURN n.id AS id, [c IN $candidates WHERE c.id = n.id | c.score][0] AS score ORDER BY id",
+        "MATCH (n:RankItem) RETURN n.id AS id, [c IN $candidates WHERE c.id = n.id][0].score AS score ORDER BY id",
+        "MATCH (n:RankItem) RETURN n.id AS id, head([c IN $candidates WHERE c.id = n.id | c.score]) AS score ORDER BY id",
+        "MATCH (n:RankItem) RETURN n.id AS id, COALESCE([c IN $candidates WHERE c.id = n.id | c.score][0], -1.0) AS score ORDER BY id",
+        "MATCH (n:RankItem) RETURN n.id AS id, [c IN $candidates WHERE c.num_id = n.num_id | c.score][0] AS score ORDER BY id",
+    ];
+    for query in queries {
+        let output = read.query_with_params(query, &params).unwrap();
+        assert_eq!(output.rows.len(), 12, "{query}");
+        for (index, row) in output.rows.iter().enumerate() {
+            assert_eq!(
+                row["id"],
+                Value::String(format!("item-{index:04}")),
+                "{query}"
+            );
+            assert_eq!(row["score"], Value::Float(index as f64 * 0.5), "{query}");
+        }
+    }
+
+    // Trailing non-map element must still fail end-to-end.
+    let mut invalid_candidates: Vec<Value> = (0..16i64)
+        .map(|index| {
+            Value::Map(BTreeMap::from([
+                ("id".into(), Value::String(format!("item-{index:04}"))),
+                ("score".into(), Value::Int(index)),
+            ]))
+        })
+        .collect();
+    invalid_candidates.push(Value::String("invalid".into()));
+    let invalid_params = BTreeMap::from([("candidates".into(), Value::List(invalid_candidates))]);
+    let err = read
+        .query_with_params(
+            "MATCH (n:RankItem) RETURN [c IN $candidates WHERE c.id = n.id | c.score][0] AS score",
+            &invalid_params,
+        )
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("requires a map value"), "{err}");
+}
