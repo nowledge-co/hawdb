@@ -277,7 +277,7 @@ impl<R> FileDiskAnn<R> {
         crate::release_read_only_mapped_pages(&self.contents);
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, target_os = "linux"))]
     pub(crate) fn mapped_range(&self) -> (usize, usize) {
         let ptr = self.contents.as_ptr() as usize;
         (ptr, ptr + self.contents.len())
