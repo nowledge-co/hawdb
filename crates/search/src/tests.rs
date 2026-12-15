@@ -7503,6 +7503,7 @@ fn unique_test_dir(name: &str) -> PathBuf {
     std::env::temp_dir().join(format!("hawdb_search_{name}_{nanos}"))
 }
 
+#[cfg(feature = "full-text-search")]
 fn alpha_query_token(idx: usize) -> String {
     const ALPHABET: [u8; 16] = *b"bcdfghjkmnpqrtvx";
     let mut chars = [b'q'; 6];
@@ -7514,6 +7515,7 @@ fn alpha_query_token(idx: usize) -> String {
     String::from_utf8(chars.to_vec()).unwrap()
 }
 
+#[cfg(feature = "full-text-search")]
 #[test]
 fn search_index_max_lexical_query_terms_works_across_checkpoint_and_scales_analyzed_limit() {
     let path = unique_test_dir("max_query_terms_resident");
