@@ -1274,3 +1274,44 @@ fn a_clean_shutdown_waits_for_held_foreground_io() {
         std::fs::read(search.join("search_projection.out_of_core.manifest.hawdb")).unwrap()
     );
 }
+
+#[test]
+#[cfg(feature = "test-support")]
+fn at_checkpoint_subsequent_checkpoint_syncs_only_new_delta_files() {
+    let (root, handle) = fresh_store(
+        "ckpt_sync_targeted_delta",
+        SearchProjectionDurability::AtCheckpoint,
+        None,
+    );
+    let search = root.join("search");
+    for id in (BOOTSTRAP_DOCUMENTS + 1)..=(BOOTSTRAP_DOCUMENTS + 4) {
+        publish(&handle, id);
+    }
+    handle.checkpoint_search_projection().unwrap();
+    let baseline_files = std::fs::read_dir(&search)
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .filter(|e| e.file_type().is_ok_and(|t| t.is_file()))
+        .count() as u64;
+    assert!(
+        baseline_files >= 8,
+        "expected multi-file projection baseline, found {baseline_files}"
+    );
+
+    // Publish one more delta; a targeted `sync_tree` syncs far fewer files than
+    // the full baseline directory tree, so injecting a fault at `baseline_files`
+    // must NOT trigger on the second checkpoint.
+    publish(&handle, BOOTSTRAP_DOCUMENTS + 5);
+    inject(
+        &handle,
+        Some(hawdb_storage::durability::DeferredSyncFault::File {
+            after: baseline_files,
+        }),
+    );
+    handle.checkpoint_search_projection().unwrap();
+    inject(&handle, None);
+    assert_eq!(
+        hawdb_storage::durability::deferred_pending_for(&search),
+        Some((0, 0))
+    );
+}

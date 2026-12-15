@@ -13,11 +13,12 @@
 // limitations under the License.
 
 use crate::file_io as fs;
+use std::collections::BTreeSet;
 #[cfg(test)]
 use std::ffi::OsString;
 use std::io;
-use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::path::{Component, Path, PathBuf};
+use std::sync::{Arc, Mutex};
 
 #[derive(Debug)]
 struct DirectorySyncError {
@@ -394,6 +395,14 @@ static DEFERRED_SYNC_ACTIVE: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 static NEXT_SCOPE_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
+/// Pending modified files and directories tracked by a live
+/// [`DeferredSyncScope`] since the last successful [`DeferredSyncScope::sync_tree`].
+#[derive(Debug, Default)]
+struct DeferredPendingPaths {
+    files: BTreeSet<PathBuf>,
+    dirs: BTreeSet<PathBuf>,
+}
+
 /// What a scope deferred since its last [`DeferredSyncScope::sync_tree`].
 #[derive(Debug, Default)]
 pub(crate) struct DeferredSyncCounters {
@@ -403,6 +412,8 @@ pub(crate) struct DeferredSyncCounters {
     root_syncs: std::sync::atomic::AtomicU64,
     /// Total length of the files whose own sync was skipped.
     file_bytes: std::sync::atomic::AtomicU64,
+    /// Exact paths touched inside the scope since the last durable checkpoint.
+    pending: Mutex<DeferredPendingPaths>,
 }
 
 /// A synchronous failure injected into [`DeferredSyncScope::sync_tree`] by
@@ -464,13 +475,21 @@ impl DeferredSyncScope {
         &self.root
     }
 
-    /// Makes every file, then every directory, under the root durable.
-    /// Returns `(files, directories)` synced. Files removed by a concurrent
-    /// publication step are skipped. The caller must serialize this with
-    /// publications, as the search publication lease does.
+    /// Makes every pending file, then every pending directory (deepest first),
+    /// under the root durable. Returns `(files, directories)` synced. Files
+    /// or directories removed before sync are skipped. The caller must
+    /// serialize this with publications, as the search publication lease does.
     pub fn sync_tree(&self) -> io::Result<(u64, u64)> {
-        // Zero the counters before walking so a publication that races the
-        // walk is counted for the next checkpoint, never lost.
+        // Drain pending paths and counters before syncing so concurrent
+        // publications are tracked for the next checkpoint, never lost.
+        let drained = {
+            let mut pending = self
+                .counters
+                .pending
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            std::mem::take(&mut *pending)
+        };
         let publications = self
             .counters
             .root_syncs
@@ -483,17 +502,24 @@ impl DeferredSyncScope {
         let fault = *self.fault.lock().unwrap_or_else(|error| error.into_inner());
         #[cfg(not(any(test, feature = "test-support")))]
         let fault = None;
-        match sync_tree_now(&self.root, fault) {
+        match sync_pending_paths_now(drained.files, drained.dirs, fault) {
             Ok(counts) => Ok(counts),
-            Err(error) => {
-                // The tree is not durable: keep counting what was pending.
+            Err(failure) => {
+                // The tree is not durable: restore unsynced paths and counters.
+                let mut pending = self
+                    .counters
+                    .pending
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner());
+                pending.files.extend(failure.remaining_files);
+                pending.dirs.extend(failure.remaining_dirs);
                 self.counters
                     .root_syncs
                     .fetch_add(publications, std::sync::atomic::Ordering::AcqRel);
                 self.counters
                     .file_bytes
                     .fetch_add(bytes, std::sync::atomic::Ordering::AcqRel);
-                Err(error)
+                Err(failure.error)
             }
         }
     }
@@ -503,6 +529,19 @@ impl DeferredSyncScope {
     #[cfg(any(test, feature = "test-support"))]
     pub fn inject_sync_fault(&self, fault: Option<DeferredSyncFault>) {
         *self.fault.lock().unwrap_or_else(|error| error.into_inner()) = fault;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn pending_paths(&self) -> (Vec<PathBuf>, Vec<PathBuf>) {
+        let pending = self
+            .counters
+            .pending
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let files = pending.files.iter().cloned().collect();
+        let mut dirs: Vec<PathBuf> = pending.dirs.iter().cloned().collect();
+        dirs.sort_by(|a, b| compare_dirs_deepest_first(a, b));
+        (files, dirs)
     }
 
     /// Publications (root directory syncs) and file bytes deferred since the
@@ -532,31 +571,96 @@ impl Drop for DeferredSyncScope {
     }
 }
 
-/// The counters of the live scope covering `path`, if any.
-fn deferred_scope_for(path: &Path) -> Option<(PathBuf, Arc<DeferredSyncCounters>)> {
-    if !DEFERRED_SYNC_ACTIVE.load(std::sync::atomic::Ordering::Relaxed) {
+#[inline]
+pub(crate) fn deferred_sync_active() -> bool {
+    DEFERRED_SYNC_ACTIVE.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Normalizes `path` into the same canonical namespace as [`DeferredSyncScope::root`],
+/// preserving the link's own parent/name when `path` is a symlink so removals
+/// and renames stay anchored to the link location rather than its target.
+fn canonicalize_best_effort_link_safe(path: &Path) -> PathBuf {
+    let abs = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .map(|cwd| cwd.join(path))
+            .unwrap_or_else(|_| path.to_path_buf())
+    };
+    if std::fs::symlink_metadata(&abs).is_ok_and(|meta| meta.file_type().is_symlink())
+        && let (Some(parent), Some(name)) = (abs.parent(), abs.file_name())
+    {
+        return canonicalize_best_effort(parent).join(name);
+    }
+    canonicalize_best_effort(&abs)
+}
+
+fn canonicalize_best_effort(path: &Path) -> PathBuf {
+    let abs = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .map(|cwd| cwd.join(path))
+            .unwrap_or_else(|_| path.to_path_buf())
+    };
+    if let Ok(canonical) = std::fs::canonicalize(&abs) {
+        return canonical;
+    }
+    let mut probe = abs.as_path();
+    let mut suffix = Vec::new();
+    while !probe.as_os_str().is_empty() {
+        if let Ok(canonical) = std::fs::canonicalize(probe) {
+            let mut out = canonical;
+            for component in suffix.into_iter().rev() {
+                match component {
+                    Component::Normal(part) => out.push(part),
+                    Component::ParentDir => {
+                        out.pop();
+                    }
+                    Component::CurDir | Component::RootDir | Component::Prefix(_) => {}
+                }
+            }
+            return out;
+        }
+        let Some(parent) = probe.parent() else {
+            break;
+        };
+        if let Some(last) = probe.components().next_back() {
+            suffix.push(last);
+        }
+        probe = parent;
+    }
+    abs
+}
+
+fn deferred_scope_for_canonical(canonical: &Path) -> Option<(PathBuf, Arc<DeferredSyncCounters>)> {
+    if !deferred_sync_active() {
         return None;
     }
     let scopes = DEFERRED_SYNC_SCOPES
         .read()
         .unwrap_or_else(|error| error.into_inner());
-    // Paths are compared as given and canonicalized: a relative path or a
-    // symlinked parent must not slip past the registered canonical root.
-    let canonical = std::fs::canonicalize(path).ok();
-    let parent = path
-        .parent()
-        .and_then(|parent| std::fs::canonicalize(parent).ok());
     scopes
         .iter()
-        .find(|(root, _, _)| {
-            path.starts_with(root)
-                || canonical
-                    .as_ref()
-                    .is_some_and(|canonical| canonical.starts_with(root))
-                || parent
-                    .as_ref()
-                    .is_some_and(|parent| parent.starts_with(root))
-        })
+        .find(|(root, _, _)| canonical.starts_with(root))
+        .map(|(root, _, counters)| (root.clone(), Arc::clone(counters)))
+}
+
+/// The counters of the live scope covering `path`, if any.
+fn deferred_scope_for(path: &Path) -> Option<(PathBuf, Arc<DeferredSyncCounters>)> {
+    if !deferred_sync_active() {
+        return None;
+    }
+    let canonical = canonicalize_best_effort_link_safe(path);
+    if let Some(hit) = deferred_scope_for_canonical(&canonical) {
+        return Some(hit);
+    }
+    let scopes = DEFERRED_SYNC_SCOPES
+        .read()
+        .unwrap_or_else(|error| error.into_inner());
+    scopes
+        .iter()
+        .find(|(root, _, _)| path.starts_with(root))
         .map(|(root, _, counters)| (root.clone(), Arc::clone(counters)))
 }
 
@@ -580,21 +684,347 @@ pub fn deferred_pending_for(path: &Path) -> Option<(u64, u64)> {
     })
 }
 
-/// Records a skipped sync of the directory `directory`: the root itself
-/// counts as one publication.
+/// Records a skipped sync of `directory`: any directory inside the scope
+/// joins `pending.dirs`; syncs of the root itself increment `root_syncs`.
 pub(crate) fn note_deferred_directory_sync(directory: &Path) {
-    if let Some((root, counters)) = deferred_scope_for(directory)
-        && std::fs::canonicalize(directory).is_ok_and(|directory| directory == root)
+    if !deferred_sync_active() {
+        return;
+    }
+    let normalized = canonicalize_best_effort_link_safe(directory);
+    if let Some((root, counters)) =
+        deferred_scope_for_canonical(&normalized).or_else(|| deferred_scope_for(directory))
     {
-        counters
-            .root_syncs
-            .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        counters.note_dir(normalized.clone());
+        if normalized == root {
+            counters
+                .root_syncs
+                .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        }
     }
 }
 
-/// The counters of the live scope covering `path`, for files opened under it.
-pub(crate) fn deferred_counters_for(path: &Path) -> Option<Arc<DeferredSyncCounters>> {
-    deferred_scope_for(path).map(|(_, counters)| counters)
+/// Deferred file sync handle bound to a normalized path when opened under a
+/// live [`DeferredSyncScope`].
+#[derive(Debug, Clone)]
+pub(crate) struct DeferredFileSync {
+    path: PathBuf,
+    counters: Arc<DeferredSyncCounters>,
+}
+
+impl DeferredFileSync {
+    pub(crate) fn is_live(&self) -> bool {
+        self.counters.is_live()
+    }
+
+    pub(crate) fn record_sync(&self, bytes: u64) {
+        self.counters.note_file_path(self.path.clone(), bytes);
+    }
+}
+
+/// Captures a deferred file sync handle when `path` is covered by a live scope.
+pub(crate) fn deferred_file_sync_for(path: &Path) -> Option<DeferredFileSync> {
+    if !deferred_sync_active() {
+        return None;
+    }
+    let normalized = canonicalize_best_effort_link_safe(path);
+    let (_, counters) =
+        deferred_scope_for_canonical(&normalized).or_else(|| deferred_scope_for(path))?;
+    Some(DeferredFileSync {
+        path: normalized,
+        counters,
+    })
+}
+
+/// Records a newly created directory inside a live scope along with its parent
+/// (if also inside the scope).
+pub(crate) fn record_deferred_create_dir(path: &Path) {
+    if !deferred_sync_active() {
+        return;
+    }
+    let normalized = canonicalize_best_effort_link_safe(path);
+    let Some((root, counters)) = deferred_scope_for_canonical(&normalized) else {
+        return;
+    };
+    let mut pending = counters
+        .pending
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    pending.dirs.insert(normalized.clone());
+    if normalized != root
+        && let Some(parent) = normalized.parent()
+        && parent.starts_with(&root)
+    {
+        pending.dirs.insert(parent.to_path_buf());
+    }
+}
+
+/// Captures which ancestor directories under a live scope do not yet exist
+/// before `create_dir_all`, so only newly created directories and their
+/// immediate existing parent are added to `pending.dirs` on success.
+pub(crate) struct PendingCreateDirs(Option<(Arc<DeferredSyncCounters>, Vec<PathBuf>)>);
+
+pub(crate) fn prepare_deferred_create_dir_all(path: &Path) -> PendingCreateDirs {
+    if !deferred_sync_active() {
+        return PendingCreateDirs(None);
+    }
+    let normalized = canonicalize_best_effort_link_safe(path);
+    let Some((root, counters)) = deferred_scope_for_canonical(&normalized) else {
+        return PendingCreateDirs(None);
+    };
+    let mut missing = Vec::new();
+    let mut cursor = normalized.as_path();
+    while cursor.starts_with(&root) && !cursor.exists() {
+        missing.push(cursor.to_path_buf());
+        let Some(parent) = cursor.parent() else {
+            break;
+        };
+        cursor = parent;
+    }
+    if missing.is_empty() {
+        return PendingCreateDirs(None);
+    }
+    if let Some(last) = missing.last()
+        && *last != root
+        && let Some(existing_parent) = last.parent()
+        && existing_parent.starts_with(&root)
+    {
+        missing.push(existing_parent.to_path_buf());
+    }
+    PendingCreateDirs(Some((counters, missing)))
+}
+
+impl PendingCreateDirs {
+    pub(crate) fn record(self) {
+        let Some((counters, dirs)) = self.0 else {
+            return;
+        };
+        let mut pending = counters
+            .pending
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        pending.dirs.extend(dirs);
+    }
+}
+
+pub(crate) fn prepare_deferred_path(path: &Path) -> Option<PathBuf> {
+    deferred_sync_active().then(|| canonicalize_best_effort_link_safe(path))
+}
+
+pub(crate) fn record_deferred_remove_file(prepared: Option<PathBuf>) {
+    let Some(normalized) = prepared else {
+        return;
+    };
+    let Some((root, counters)) = deferred_scope_for_canonical(&normalized) else {
+        return;
+    };
+    let mut pending = counters
+        .pending
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    pending.files.remove(&normalized);
+    if normalized != root
+        && let Some(parent) = normalized.parent()
+        && parent.starts_with(&root)
+    {
+        pending.dirs.insert(parent.to_path_buf());
+    }
+}
+
+pub(crate) fn record_deferred_remove_dir(prepared: Option<PathBuf>) {
+    let Some(normalized) = prepared else {
+        return;
+    };
+    let Some((root, counters)) = deferred_scope_for_canonical(&normalized) else {
+        return;
+    };
+    let mut pending = counters
+        .pending
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    let stale_files: Vec<PathBuf> = pending
+        .files
+        .iter()
+        .filter(|path| path.starts_with(&normalized))
+        .cloned()
+        .collect();
+    for path in stale_files {
+        pending.files.remove(&path);
+    }
+    let stale_dirs: Vec<PathBuf> = pending
+        .dirs
+        .iter()
+        .filter(|path| *path == &normalized || path.starts_with(&normalized))
+        .cloned()
+        .collect();
+    for path in stale_dirs {
+        pending.dirs.remove(&path);
+    }
+    if normalized != root
+        && let Some(parent) = normalized.parent()
+        && parent.starts_with(&root)
+    {
+        pending.dirs.insert(parent.to_path_buf());
+    }
+}
+
+pub(crate) fn prepare_deferred_two_paths(
+    source: &Path,
+    destination: &Path,
+) -> Option<(PathBuf, PathBuf)> {
+    deferred_sync_active().then(|| {
+        (
+            canonicalize_best_effort_link_safe(source),
+            canonicalize_best_effort_link_safe(destination),
+        )
+    })
+}
+
+fn rebase_path(path: &Path, old_prefix: &Path, new_prefix: &Path) -> PathBuf {
+    if path == old_prefix {
+        return new_prefix.to_path_buf();
+    }
+    match path.strip_prefix(old_prefix) {
+        Ok(suffix) if !suffix.as_os_str().is_empty() => new_prefix.join(suffix),
+        _ => new_prefix.to_path_buf(),
+    }
+}
+
+pub(crate) fn record_deferred_rename(prepared: Option<(PathBuf, PathBuf)>) -> io::Result<()> {
+    let Some((norm_src, norm_dst)) = prepared else {
+        return Ok(());
+    };
+    let src_scope = deferred_scope_for_canonical(&norm_src);
+    let dst_scope = deferred_scope_for_canonical(&norm_dst);
+    let mut had_pending_src_file = false;
+    let mut moved_files = Vec::new();
+    let mut moved_dirs = Vec::new();
+
+    if let Some((src_root, src_counters)) = &src_scope {
+        let mut pending = src_counters
+            .pending
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        had_pending_src_file = pending.files.remove(&norm_src);
+        let sub_files: Vec<PathBuf> = pending
+            .files
+            .iter()
+            .filter(|path| path.starts_with(&norm_src))
+            .cloned()
+            .collect();
+        for path in sub_files {
+            pending.files.remove(&path);
+            moved_files.push(rebase_path(&path, &norm_src, &norm_dst));
+        }
+        let sub_dirs: Vec<PathBuf> = pending
+            .dirs
+            .iter()
+            .filter(|path| *path == &norm_src || path.starts_with(&norm_src))
+            .cloned()
+            .collect();
+        for path in sub_dirs {
+            pending.dirs.remove(&path);
+            moved_dirs.push(rebase_path(&path, &norm_src, &norm_dst));
+        }
+        if norm_src != *src_root
+            && let Some(src_parent) = norm_src.parent()
+            && src_parent.starts_with(src_root)
+        {
+            pending.dirs.insert(src_parent.to_path_buf());
+        }
+    }
+
+    if let Some((dst_root, dst_counters)) = &dst_scope {
+        let mut pending = dst_counters
+            .pending
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        pending.files.remove(&norm_dst);
+        let stale_files: Vec<PathBuf> = pending
+            .files
+            .iter()
+            .filter(|path| path.starts_with(&norm_dst))
+            .cloned()
+            .collect();
+        for path in stale_files {
+            pending.files.remove(&path);
+        }
+        let stale_dirs: Vec<PathBuf> = pending
+            .dirs
+            .iter()
+            .filter(|path| *path == &norm_dst || path.starts_with(&norm_dst))
+            .cloned()
+            .collect();
+        for path in stale_dirs {
+            pending.dirs.remove(&path);
+        }
+        if had_pending_src_file {
+            pending.files.insert(norm_dst.clone());
+        }
+        pending.files.extend(moved_files);
+        pending.dirs.extend(moved_dirs);
+        if norm_dst != *dst_root
+            && let Some(dst_parent) = norm_dst.parent()
+            && dst_parent.starts_with(dst_root)
+        {
+            pending.dirs.insert(dst_parent.to_path_buf());
+        }
+        return Ok(());
+    }
+
+    // Pending entries moved out of a deferred scope must be made durable before
+    // returning so deferred data does not leave the checkpoint domain unsynced.
+    if had_pending_src_file {
+        sync_file_path_now(&norm_dst)?;
+    }
+    for file in moved_files {
+        sync_file_path_now(&file)?;
+    }
+    moved_dirs.sort_by(|a, b| compare_dirs_deepest_first(a, b));
+    for dir in moved_dirs {
+        sync_directory_path_now(&dir)?;
+    }
+    Ok(())
+}
+
+fn compare_dirs_deepest_first(a: &Path, b: &Path) -> std::cmp::Ordering {
+    b.components()
+        .count()
+        .cmp(&a.components().count())
+        .then_with(|| b.cmp(a))
+}
+
+pub(crate) fn record_deferred_hard_link(prepared: Option<(PathBuf, PathBuf)>) -> io::Result<()> {
+    let Some((norm_src, norm_dst)) = prepared else {
+        return Ok(());
+    };
+    let src_is_pending = deferred_scope_for_canonical(&norm_src).is_some_and(|(_, counters)| {
+        counters
+            .pending
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .files
+            .contains(&norm_src)
+    });
+    if let Some((dst_root, dst_counters)) = deferred_scope_for_canonical(&norm_dst) {
+        let mut pending = dst_counters
+            .pending
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        if src_is_pending {
+            pending.files.insert(norm_dst.clone());
+        }
+        if norm_dst != dst_root
+            && let Some(dst_parent) = norm_dst.parent()
+            && dst_parent.starts_with(&dst_root)
+        {
+            pending.dirs.insert(dst_parent.to_path_buf());
+        }
+        return Ok(());
+    }
+    if src_is_pending {
+        sync_file_path_now(&norm_dst)?;
+    }
+    Ok(())
 }
 
 impl DeferredSyncCounters {
@@ -602,10 +1032,22 @@ impl DeferredSyncCounters {
         self.live.load(std::sync::atomic::Ordering::Acquire)
     }
 
-    /// Records a skipped file sync of a file of `bytes` bytes.
-    pub(crate) fn note_file(&self, bytes: u64) {
+    fn note_file_path(&self, path: PathBuf, bytes: u64) {
+        self.pending
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .files
+            .insert(path);
         self.file_bytes
             .fetch_add(bytes, std::sync::atomic::Ordering::AcqRel);
+    }
+
+    fn note_dir(&self, path: PathBuf) {
+        self.pending
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .dirs
+            .insert(path);
     }
 }
 
@@ -614,77 +1056,136 @@ type InjectedFault = Option<DeferredSyncFault>;
 #[cfg(not(any(test, feature = "test-support")))]
 type InjectedFault = Option<std::convert::Infallible>;
 
-fn sync_tree_now(root: &Path, fault: InjectedFault) -> io::Result<(u64, u64)> {
-    fn walk(
-        dir: &Path,
-        files: &mut u64,
-        dirs: &mut Vec<PathBuf>,
-        fault: &InjectedFault,
-    ) -> io::Result<()> {
-        dirs.push(dir.to_path_buf());
-        let entries = match std::fs::read_dir(dir) {
-            Ok(entries) => entries,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
-            Err(error) => return Err(error),
-        };
-        for entry in entries {
-            let entry = match entry {
-                Ok(entry) => entry,
-                Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
-                Err(error) => return Err(error),
-            };
-            let file_type = match entry.file_type() {
-                Ok(file_type) => file_type,
-                Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
-                Err(error) => return Err(error),
-            };
-            if file_type.is_dir() {
-                walk(&entry.path(), files, dirs, fault)?;
-            } else if file_type.is_file() {
-                // FlushFileBuffers needs write access on Windows; elsewhere a
-                // read-only handle syncs the file.
-                let mut options = std::fs::OpenOptions::new();
-                options.read(true);
-                #[cfg(windows)]
-                options.write(true);
-                match options.open(entry.path()) {
-                    Ok(file) => {
-                        #[cfg(any(test, feature = "test-support"))]
-                        if matches!(fault, Some(DeferredSyncFault::File { after }) if *after == *files)
-                        {
-                            return Err(io::Error::other("injected file fsync failure"));
-                        }
-                        let _ = fault;
-                        file.sync_all()?;
-                        *files += 1;
-                    }
-                    Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-                    Err(error) => return Err(error),
+struct PendingSyncFailure {
+    error: io::Error,
+    remaining_files: Vec<PathBuf>,
+    remaining_dirs: Vec<PathBuf>,
+}
+
+fn open_file_for_sync(path: &Path) -> io::Result<std::fs::File> {
+    // FlushFileBuffers needs write access on Windows; elsewhere a read-only
+    // handle syncs the file.
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(windows)]
+    options.write(true);
+    options.open(path)
+}
+
+fn open_directory_for_sync(path: &Path) -> io::Result<std::fs::File> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+
+        const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+        std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+            .open(path)
+    }
+    #[cfg(not(windows))]
+    {
+        std::fs::OpenOptions::new().read(true).open(path)
+    }
+}
+
+fn sync_file_path_now(path: &Path) -> io::Result<()> {
+    match open_file_for_sync(path) {
+        Ok(file) => file.sync_all(),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error),
+    }
+}
+
+fn sync_directory_path_now(path: &Path) -> io::Result<()> {
+    match open_directory_for_sync(path) {
+        Ok(handle) => handle.sync_all(),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error),
+    }
+}
+
+fn sync_pending_paths_now(
+    pending_files: BTreeSet<PathBuf>,
+    pending_dirs: BTreeSet<PathBuf>,
+    fault: InjectedFault,
+) -> Result<(u64, u64), PendingSyncFailure> {
+    let _ = fault;
+    let files: Vec<PathBuf> = pending_files.into_iter().collect();
+    let mut dirs: Vec<PathBuf> = pending_dirs.into_iter().collect();
+    // Sync deepest directories first so `file -> child_dir -> parent_dir`
+    // crash-safety order holds across nested subdirectories.
+    dirs.sort_by(|a, b| compare_dirs_deepest_first(a, b));
+
+    let mut synced_files = 0u64;
+    for (idx, path) in files.iter().enumerate() {
+        match open_file_for_sync(path) {
+            Ok(file) => {
+                #[cfg(any(test, feature = "test-support"))]
+                if matches!(fault, Some(DeferredSyncFault::File { after }) if after == synced_files)
+                {
+                    return Err(PendingSyncFailure {
+                        error: io::Error::other("injected file fsync failure"),
+                        remaining_files: files[idx..].to_vec(),
+                        remaining_dirs: dirs,
+                    });
                 }
+                let _ = fault;
+                if let Err(error) = file.sync_all() {
+                    return Err(PendingSyncFailure {
+                        error,
+                        remaining_files: files[idx..].to_vec(),
+                        remaining_dirs: dirs,
+                    });
+                }
+                synced_files += 1;
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => {
+                return Err(PendingSyncFailure {
+                    error,
+                    remaining_files: files[idx..].to_vec(),
+                    remaining_dirs: dirs,
+                });
             }
         }
-        Ok(())
     }
-    let mut files = 0;
-    let mut dirs = Vec::new();
-    walk(root, &mut files, &mut dirs, &fault)?;
-    let mut synced_dirs = 0;
-    for dir in dirs.iter().rev() {
-        match std::fs::File::open(dir) {
+
+    let mut synced_dirs = 0u64;
+    for (idx, dir) in dirs.iter().enumerate() {
+        match open_directory_for_sync(dir) {
             Ok(handle) => {
                 #[cfg(any(test, feature = "test-support"))]
                 if matches!(fault, Some(DeferredSyncFault::Directory { after }) if after == synced_dirs)
                 {
-                    return Err(io::Error::other("injected directory fsync failure"));
+                    return Err(PendingSyncFailure {
+                        error: io::Error::other("injected directory fsync failure"),
+                        remaining_files: Vec::new(),
+                        remaining_dirs: dirs[idx..].to_vec(),
+                    });
                 }
-                handle.sync_all()?;
+                if let Err(error) = handle.sync_all() {
+                    return Err(PendingSyncFailure {
+                        error,
+                        remaining_files: Vec::new(),
+                        remaining_dirs: dirs[idx..].to_vec(),
+                    });
+                }
                 synced_dirs += 1;
             }
             Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-            Err(error) => return Err(error),
+            Err(error) => {
+                return Err(PendingSyncFailure {
+                    error,
+                    remaining_files: Vec::new(),
+                    remaining_dirs: dirs[idx..].to_vec(),
+                });
+            }
         }
     }
-    Ok((files, synced_dirs))
+
+    Ok((synced_files, synced_dirs))
 }
 
 /// Persists a directory entry change when the platform exposes that primitive.
@@ -1337,11 +1838,11 @@ mod tests {
 
 #[cfg(test)]
 mod deferred_scope_tests {
-    //! Deferred synchronization scopes (#27): file and directory syncs under a
-    //! registered root are skipped and counted until `sync_tree`, the scope is
-    //! per root, and it deregisters on drop.
-    use super::{sync_directory, DeferredSyncScope};
-    use crate::file_io::File;
+    //! Deferred synchronization scopes (#27, #2417): file and directory syncs
+    //! under a registered root are tracked cleanly and targeted by `sync_tree`,
+    //! preserving crash-safety equivalence across renames, deletes, and subdirs.
+    use super::{sync_directory, DeferredSyncFault, DeferredSyncScope};
+    use crate::file_io::{self, File};
     use std::io::Write;
     use std::path::PathBuf;
 
@@ -1350,7 +1851,7 @@ mod deferred_scope_tests {
             std::env::temp_dir().join(format!("hawdb_deferred_sync_{name}_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&path);
         std::fs::create_dir_all(&path).unwrap();
-        path
+        std::fs::canonicalize(&path).unwrap()
     }
 
     fn write_synced(path: &std::path::Path, bytes: &[u8]) {
@@ -1373,6 +1874,7 @@ mod deferred_scope_tests {
         let (files, directories) = scope.sync_tree().unwrap();
         assert_eq!((files, directories), (2, 1));
         assert_eq!(scope.pending(), (0, 0));
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
@@ -1383,6 +1885,9 @@ mod deferred_scope_tests {
         write_synced(&outside.join("c.bin"), &[3u8; 512]);
         sync_directory(&outside).unwrap();
         assert_eq!(scope.pending(), (0, 0));
+        drop(scope);
+        let _ = std::fs::remove_dir_all(&inside);
+        let _ = std::fs::remove_dir_all(&outside);
     }
 
     #[test]
@@ -1399,5 +1904,158 @@ mod deferred_scope_tests {
         write_synced(&root.join("d.bin"), &[4u8; 100]);
         let again = DeferredSyncScope::register(&nested).unwrap();
         assert_eq!(again.pending(), (0, 0));
+        drop(again);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn targeted_sync_skips_unchanged_baseline_and_second_empty_checkpoint_is_zero() {
+        let root = temp("targeted_skip");
+        write_synced(&root.join("old_1.bin"), b"baseline-1");
+        write_synced(&root.join("old_2.bin"), b"baseline-2");
+        write_synced(&root.join("old_3.bin"), b"baseline-3");
+
+        let scope = DeferredSyncScope::register(&root).unwrap();
+        // Clean baseline checkpoint should do zero file/dir fsyncs.
+        assert_eq!(scope.sync_tree().unwrap(), (0, 0));
+
+        write_synced(&root.join("new_1.bin"), b"delta-1");
+        sync_directory(&root).unwrap();
+        assert_eq!(scope.sync_tree().unwrap(), (1, 1));
+        assert_eq!(scope.sync_tree().unwrap(), (0, 0));
+        drop(scope);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn cross_directory_rename_tracks_both_parents_and_moves_pending_file() {
+        let root = temp("cross_rename");
+        let stage = root.join("stage");
+        file_io::create_dir(&stage).unwrap();
+        let scope = DeferredSyncScope::register(&root).unwrap();
+        assert_eq!(scope.sync_tree().unwrap(), (0, 0));
+
+        let staged = stage.join("artifact.tmp");
+        let final_path = root.join("artifact.hawdb");
+        write_synced(&staged, b"payload");
+        file_io::rename(&staged, &final_path).unwrap();
+
+        let (pending_files, pending_dirs) = scope.pending_paths();
+        assert_eq!(pending_files, vec![final_path.clone()]);
+        assert_eq!(pending_dirs, vec![stage.clone(), root.clone()]);
+
+        assert_eq!(scope.sync_tree().unwrap(), (1, 2));
+        assert_eq!(scope.pending_paths(), (Vec::new(), Vec::new()));
+        drop(scope);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn rename_durable_source_over_pending_dst_clears_stale_pending_and_syncs_parents() {
+        let root = temp("rename_durable_over_pending");
+        let sub = root.join("sub");
+        std::fs::create_dir_all(&sub).unwrap();
+        let durable_src = sub.join("durable.bin");
+        write_synced(&durable_src, b"already-durable");
+
+        let scope = DeferredSyncScope::register(&root).unwrap();
+        let pending_dst = root.join("target.bin");
+        write_synced(&pending_dst, b"superseded-pending");
+        assert_eq!(scope.pending_paths().0, vec![pending_dst.clone()]);
+
+        file_io::rename(&durable_src, &pending_dst).unwrap();
+        let (pending_files, pending_dirs) = scope.pending_paths();
+        assert!(
+            pending_files.is_empty(),
+            "overwritten pending dst should be cleared when already-durable src replaces it: {pending_files:?}"
+        );
+        assert_eq!(pending_dirs, vec![sub.clone(), root.clone()]);
+        assert_eq!(scope.sync_tree().unwrap(), (0, 2));
+        drop(scope);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn remove_file_and_remove_dir_clear_pending_and_record_parent_dir() {
+        let root = temp("remove_tracks_parent");
+        let existing_file = root.join("existing.bin");
+        write_synced(&existing_file, b"durable");
+        let existing_dir = root.join("old_dir");
+        std::fs::create_dir(&existing_dir).unwrap();
+
+        let scope = DeferredSyncScope::register(&root).unwrap();
+        let pending_file = root.join("ephemeral.bin");
+        write_synced(&pending_file, b"transient");
+        file_io::remove_file(&pending_file).unwrap();
+        file_io::remove_file(&existing_file).unwrap();
+        file_io::remove_dir(&existing_dir).unwrap();
+
+        let (pending_files, pending_dirs) = scope.pending_paths();
+        assert!(pending_files.is_empty());
+        assert_eq!(pending_dirs, vec![root.clone()]);
+        assert_eq!(scope.sync_tree().unwrap(), (0, 1));
+        drop(scope);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn create_dir_all_tracks_new_subdirectories_and_syncs_deepest_first() {
+        let root = temp("create_dir_all_deep");
+        let scope = DeferredSyncScope::register(&root).unwrap();
+        let a = root.join("a");
+        let b = a.join("b");
+        let c = b.join("c");
+        file_io::create_dir_all(&c).unwrap();
+        let leaf = c.join("leaf.bin");
+        write_synced(&leaf, b"leaf-bytes");
+
+        let (pending_files, pending_dirs) = scope.pending_paths();
+        assert_eq!(pending_files, vec![leaf.clone()]);
+        assert_eq!(
+            pending_dirs,
+            vec![c.clone(), b.clone(), a.clone(), root.clone()]
+        );
+
+        // Fail after syncing the deepest dir `c` (`after: 1`), then clear fault
+        // and verify `b -> a -> root` remain pending for retry.
+        scope.inject_sync_fault(Some(DeferredSyncFault::Directory { after: 1 }));
+        assert!(scope.sync_tree().is_err());
+        assert_eq!(
+            scope.pending_paths(),
+            (Vec::new(), vec![b, a, root.clone()])
+        );
+
+        scope.inject_sync_fault(None);
+        assert_eq!(scope.sync_tree().unwrap(), (0, 3));
+        assert_eq!(scope.pending(), (0, 0));
+        drop(scope);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn hard_link_and_injected_file_fault_preserve_remaining_pending_paths() {
+        let root = temp("hard_link_fault");
+        let scope = DeferredSyncScope::register(&root).unwrap();
+        let f1 = root.join("f1.bin");
+        let f2 = root.join("f2.bin");
+        let f3 = root.join("f3.bin");
+        let link = root.join("f1_link.bin");
+        write_synced(&f1, b"1");
+        write_synced(&f2, b"2");
+        write_synced(&f3, b"3");
+        file_io::hard_link(&f1, &link).unwrap();
+        sync_directory(&root).unwrap();
+
+        scope.inject_sync_fault(Some(DeferredSyncFault::File { after: 2 }));
+        assert!(scope.sync_tree().is_err());
+        let (remaining_files, remaining_dirs) = scope.pending_paths();
+        assert_eq!(remaining_files.len(), 2);
+        assert_eq!(remaining_dirs, vec![root.clone()]);
+
+        scope.inject_sync_fault(None);
+        assert_eq!(scope.sync_tree().unwrap(), (2, 1));
+        assert_eq!(scope.pending(), (0, 0));
+        drop(scope);
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
