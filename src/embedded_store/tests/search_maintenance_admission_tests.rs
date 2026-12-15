@@ -592,3 +592,148 @@ fn pressure_turning_critical_while_queued_refuses_and_returns_the_permit() {
     call(&SearchMaintenanceAdmission::new().foreground()).unwrap();
     assert!(has_document(&handle, next));
 }
+
+/// Admitting the maintenance floor up front in one shot keeps post-admission
+/// build/read/stage retained allocations from failing with `memory_saturated`
+/// when a concurrent reader or reservation saturates the dynamic budget.
+#[test]
+#[cfg(feature = "background-maintenance")]
+fn post_admission_allocations_use_upfront_floor_when_budget_is_full() {
+    use crate::{RuntimeMemorySnapshot, RuntimeResourceBudget, RuntimeResourceSnapshot};
+    let (root, handle, _) = four_segment_store("delta_upfront_floor_budget_full");
+    let governor = governor(&handle);
+    governor.pin_resources();
+    governor.update_resources(RuntimeResourceSnapshot::from_parts(
+        RuntimeResourceBudget::from_limits(std::num::NonZeroUsize::new(4).unwrap(), None, None),
+        RuntimeMemorySnapshot::from_limits(
+            Some(160 * 1024 * 1024),
+            Some(120 * 1024 * 1024),
+            None,
+            None,
+            None,
+        ),
+    ));
+    let limits = governor.snapshot().limits;
+    let floor_room = limits.memory_capacity_bytes / 2;
+    let held_bytes = limits.memory_budget_bytes - floor_room;
+    let held = governor
+        .try_admit(
+            RuntimeWorkRequest::foreground_query(0, held_bytes)
+                .with_blocking(false)
+                .with_cpu_slots(0),
+        )
+        .unwrap();
+    assert_eq!(governor.snapshot().admitted_memory_bytes, held_bytes);
+
+    let next = BOOTSTRAP_DOCUMENTS + 4;
+    handle
+        .apply_search_projection_delta_and_checkpoint_with_admission(
+            delta(next),
+            &SearchMaintenanceAdmission::default(),
+        )
+        .unwrap();
+    assert!(has_document(&handle, next));
+    assert_eq!(governor.snapshot().admitted_memory_bytes, held_bytes);
+
+    let report = handle
+        .compact_search_projection_segments_with_context(
+            pairwise(),
+            Default::default(),
+            Default::default(),
+        )
+        .unwrap();
+    assert!(report.compaction().is_some());
+    assert_eq!(governor.snapshot().admitted_memory_bytes, held_bytes);
+
+    handle
+        .catch_up_search_projection_with_batch_hydrator_and_admission(
+            64,
+            64,
+            8,
+            &SearchMaintenanceAdmission::default(),
+            |_, _| Ok(SearchProjectionRelationalDelta::default()),
+        )
+        .unwrap();
+    assert_eq!(governor.snapshot().admitted_memory_bytes, held_bytes);
+
+    drop(held);
+    assert_eq!(governor.snapshot().admitted_memory_bytes, 0);
+    drop(handle);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+/// Under continuous Foreground read load on a contended single-CPU governor,
+/// a Background maintenance delta with a wait window still ages (~100 ms) and
+/// completes without starving readers or failing admission.
+#[test]
+#[cfg(feature = "background-maintenance")]
+fn background_delta_with_wait_ages_under_continuous_foreground_reads() {
+    use crate::{
+        EmbeddedReadSnapshotBudget, RuntimeMemorySnapshot, RuntimeResourceBudget,
+        RuntimeResourceSnapshot, RuntimeTaskContext,
+    };
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    let (root, handle, _) = four_segment_store("background_delta_ages_under_reads");
+    let governor = governor(&handle);
+    governor.pin_resources();
+    governor.update_resources(RuntimeResourceSnapshot::from_parts(
+        RuntimeResourceBudget::from_limits(std::num::NonZeroUsize::MIN, None, None),
+        RuntimeMemorySnapshot::from_limits(
+            Some(16 * 1024 * 1024 * 1024),
+            Some(12 * 1024 * 1024 * 1024),
+            None,
+            None,
+            None,
+        ),
+    ));
+
+    let stop = AtomicBool::new(false);
+    let completed_reads = AtomicUsize::new(0);
+    let next = BOOTSTRAP_DOCUMENTS + 4;
+    let delta_elapsed = std::thread::scope(|scope| {
+        let reader = scope.spawn(|| {
+            let mut reads = 0usize;
+            let budget = EmbeddedReadSnapshotBudget {
+                max_rows: 1024,
+                max_payload_bytes: 64 * 1024 * 1024,
+            };
+            while !stop.load(Ordering::Acquire) {
+                let task = RuntimeTaskContext::default().with_admission_wait(PROMPT);
+                let hits = handle
+                    .with_bounded_read_snapshot_context(budget, &task, |snap| {
+                        std::thread::sleep(Duration::from_millis(25));
+                        let out = snap
+                            .search_candidates_with_report(&SearchCandidateRequest::text(
+                                "shared", 5,
+                            ))?
+                            .into_bounded();
+                        Ok(out.result.hits.len())
+                    })
+                    .unwrap();
+                assert!(hits > 0);
+                reads += 1;
+                completed_reads.store(reads, Ordering::Release);
+            }
+        });
+        while completed_reads.load(Ordering::Acquire) < 2 {
+            std::thread::yield_now();
+        }
+        let started = Instant::now();
+        handle
+            .apply_search_projection_delta_and_checkpoint_with_admission(
+                delta(next),
+                &SearchMaintenanceAdmission::new().with_wait(PROMPT),
+            )
+            .unwrap();
+        let elapsed = started.elapsed();
+        stop.store(true, Ordering::Release);
+        reader.join().unwrap();
+        elapsed
+    });
+
+    assert!(completed_reads.load(Ordering::Acquire) >= 2);
+    assert!(delta_elapsed < PROMPT, "delta took {delta_elapsed:?}");
+    assert!(has_document(&handle, next));
+    drop(handle);
+    std::fs::remove_dir_all(root).unwrap();
+}

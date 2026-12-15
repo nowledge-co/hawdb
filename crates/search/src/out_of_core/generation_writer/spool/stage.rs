@@ -49,7 +49,7 @@ struct Owner {
     slot: Slot,
     last_retry: u64,
     _memory: QueryMemoryLease,
-    _host_memory: Option<hawdb_qos::RuntimeRetainedMemory>,
+    _host_memory: Option<crate::build_memory::HostMemoryReservation>,
     captured_funding: Option<crate::out_of_core::scratch_directory::Funding>,
 }
 
@@ -565,9 +565,11 @@ impl StageDirectory {
                 .host_admission
                 .as_ref()
                 .map(|permit| {
-                    permit
-                        .reserve_retained_memory(retained_bytes as u64)
-                        .map_err(HawDBError::from_execution_error)
+                    crate::build_memory::HostMemoryReservation::reserve(
+                        permit,
+                        retained_bytes as u64,
+                    )
+                    .map_err(HawDBError::from_execution_error)
                 })
                 .transpose()?;
             let registration = Registration::acquire(Owner {

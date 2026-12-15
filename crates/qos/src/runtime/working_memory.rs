@@ -132,6 +132,30 @@ impl GovernorMemoryController {
         self.ceiling.load(Ordering::Acquire)
     }
 
+    pub(super) fn is_incremental(&self) -> bool {
+        self.incremental
+    }
+
+    pub(super) fn reserve_incremental_retained(
+        self: &Arc<Self>,
+        bytes: u64,
+    ) -> Result<Box<dyn RuntimeMemoryPermit>, RuntimeMemoryError> {
+        self.reserve_incremental(bytes, u64::MAX)
+    }
+
+    pub(super) fn split_floor_reservation(
+        &self,
+        floor_bytes: u64,
+    ) -> Option<ProcessMemoryReservation> {
+        let mut state = mutex_lock(&self.state);
+        let reservation = state.reservation.as_mut()?;
+        reservation.bytes -= floor_bytes;
+        reservation
+            .process_memory
+            .as_mut()
+            .map(|process| process.split_off(floor_bytes))
+    }
+
     /// Raises an incremental owner's working ceiling to `bytes`; never
     /// lowers it, and leaves a reserved-mode ceiling unchanged. Returns
     /// whether the ceiling changed.
