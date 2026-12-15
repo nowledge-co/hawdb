@@ -284,8 +284,7 @@ fn wake_is_complete(
                 s.release(holder, |w| {
                     woken.insert(w);
                 });
-                s.try_acquire(holder, &LockRequest::database(Exclusive), |_| {})
-                    .ok();
+                let _ = s.try_acquire(holder, &LockRequest::database(Exclusive), |_| {});
             }
             _ => {
                 let key = seed >> 61;

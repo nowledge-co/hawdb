@@ -635,7 +635,7 @@ fn cast_allowed(source: PgqDataType, target: PgqDataType) -> bool {
 
 fn decode_bytea(value: &str) -> Option<Vec<u8>> {
     if let Some(hex) = value.strip_prefix("\\x") {
-        let mut digits = hex.bytes().peekable();
+        let mut digits = hex.bytes();
         let mut output = Vec::new();
         while let Some(first) = digits.next() {
             if first.is_ascii_whitespace() {

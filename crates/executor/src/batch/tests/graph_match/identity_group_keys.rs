@@ -393,7 +393,7 @@ fn identity_grouping_matches_map_grouping_on_random_graphs() {
                 assert_eq!(actual, expected, "{context}");
             }
         }
-        std::fs::remove_dir_all(&directory).ok();
+        let _ = std::fs::remove_dir_all(&directory);
     }
     // Every WITH grouping or WITH DISTINCT over a bound variable carries slots;
     // RETURN and an aggregating WITH DISTINCT keep map columns.
