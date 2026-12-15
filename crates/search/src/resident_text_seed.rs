@@ -177,6 +177,7 @@ impl SearchIndex {
                 &mut terms,
                 &delta,
                 self.lexical_config.max_term_bytes,
+                self.lexical_config.max_query_terms,
                 self.lexical_config.query_term_policy,
                 Some(context),
             )?;

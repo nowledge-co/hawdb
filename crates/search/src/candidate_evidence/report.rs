@@ -310,6 +310,10 @@ pub struct SearchCandidateReport {
     pub retriever_candidate_score_sources: BTreeMap<String, String>,
     pub retriever_final_score_sources: BTreeMap<String, String>,
     pub fallback_reason_codes: Vec<String>,
+    /// Whether the lexical query exceeded the scored-term cap and was reduced to
+    /// its most selective terms (`"text_query_terms_reduced"` in
+    /// `fallback_reason_codes`), distinct from hit-list `truncated`.
+    pub text_query_terms_reduced: bool,
     pub empty_reason_codes: Vec<String>,
     pub truncation_reason_codes: Vec<String>,
     pub projection_full_reindex_needed: bool,
@@ -427,6 +431,10 @@ impl SearchCandidateReport {
         object.insert(
             "retriever_final_score_sources".to_string(),
             serde_json::json!(self.retriever_final_score_sources),
+        );
+        object.insert(
+            "text_query_terms_reduced".to_string(),
+            serde_json::json!(self.text_query_terms_reduced),
         );
         value
     }
@@ -787,6 +795,7 @@ pub fn search_candidate_report(
             .iter()
             .map(|code| code.as_str().to_string())
             .collect(),
+        text_query_terms_reduced: result.text_query_terms_reduced(),
         empty_reason_codes: result
             .empty_reason_codes
             .iter()

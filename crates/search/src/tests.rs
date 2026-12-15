@@ -7502,3 +7502,118 @@ fn unique_test_dir(name: &str) -> PathBuf {
         .as_nanos();
     std::env::temp_dir().join(format!("hawdb_search_{name}_{nanos}"))
 }
+
+#[cfg(feature = "full-text-search")]
+fn alpha_query_token(idx: usize) -> String {
+    const ALPHABET: [u8; 16] = *b"bcdfghjkmnpqrtvx";
+    let mut chars = [b'q'; 6];
+    let mut rem = idx;
+    for slot in chars[1..].iter_mut().rev() {
+        *slot = ALPHABET[rem & 0x0f];
+        rem >>= 4;
+    }
+    String::from_utf8(chars.to_vec()).unwrap()
+}
+
+#[cfg(feature = "full-text-search")]
+#[test]
+fn search_index_max_lexical_query_terms_works_across_checkpoint_and_scales_analyzed_limit() {
+    let path = unique_test_dir("max_query_terms_resident");
+    let target_words: Vec<String> = (0..80).map(alpha_query_token).collect();
+    let long_query = target_words.join(" ");
+    {
+        let mut index = SearchIndex::open(&path).unwrap();
+        index
+            .upsert(SearchDocument {
+                id: "memory:target".into(),
+                title: "target".into(),
+                content: target_words[..5].join(" "),
+                embedding: None,
+                metadata: BTreeMap::new(),
+            })
+            .unwrap();
+        index.checkpoint().unwrap();
+    }
+
+    // Reopened SearchIndex starts at Exact + 64, and raising max_lexical_query_terms
+    // takes effect on both the cached projection and analyzed-term bound.
+    let mut reopened = SearchIndex::open(&path).unwrap();
+    assert_eq!(reopened.max_lexical_query_terms().get(), 64);
+    assert_eq!(
+        reopened.lexical_query_term_policy(),
+        LexicalQueryTermPolicy::Exact
+    );
+    let options = SearchQueryOptions {
+        limit: 5,
+        offset: 0,
+        rank_window: None,
+        fusion_weights: SearchFusionWeights::default(),
+        metadata_filters: BTreeMap::new(),
+        policy_epoch: None,
+    };
+    let err = reopened
+        .try_search_with_options(&long_query, None, SearchMode::Text, options.clone())
+        .unwrap_err();
+    assert!(err.to_string().contains("max_query_terms"), "{err}");
+
+    reopened.set_lexical_query_term_policy(LexicalQueryTermPolicy::MostSelective);
+    let reduced_res = reopened
+        .try_search_with_options(&long_query, None, SearchMode::Text, options.clone())
+        .unwrap();
+    assert!(reduced_res.text_query_terms_reduced());
+    assert!(!reduced_res.hits.is_empty());
+    let reduced_report = candidate_evidence::search_candidate_report(
+        &candidate_evidence::SearchCandidateRequest::text(&long_query, 5),
+        CompressedVectorSearchMode::Disabled,
+        &reduced_res,
+    );
+    assert!(reduced_report.text_query_terms_reduced);
+    assert!(!reduced_report.truncated);
+    assert_eq!(
+        reduced_report.json()["text_query_terms_reduced"],
+        serde_json::json!(true)
+    );
+    assert!(reduced_report
+        .fallback_reason_codes
+        .contains(&"text_query_terms_reduced".to_string()));
+
+    // Raising cap to 1100 (> 1024 default analyzed bound) scales the analyzed
+    // limit to 1100: 530 distinct words (1059 distinct unigram+phrase analyzed
+    // terms, > 1024) succeed without reduction, while 560 words (1119 analyzed
+    // terms) still fail closed.
+    reopened.set_max_lexical_query_terms(std::num::NonZeroUsize::new(1100).unwrap());
+    let no_reduce_query: String = (0..530)
+        .map(alpha_query_token)
+        .collect::<Vec<_>>()
+        .join(" ");
+    let no_reduce_res = reopened
+        .try_search_with_options(&no_reduce_query, None, SearchMode::Text, options.clone())
+        .unwrap();
+    assert!(!no_reduce_res.text_query_terms_reduced());
+    let no_reduce_report = candidate_evidence::search_candidate_report(
+        &candidate_evidence::SearchCandidateRequest::text(&no_reduce_query, 5),
+        CompressedVectorSearchMode::Disabled,
+        &no_reduce_res,
+    );
+    assert!(!no_reduce_report.text_query_terms_reduced);
+    assert!(!no_reduce_report
+        .fallback_reason_codes
+        .contains(&"text_query_terms_reduced".to_string()));
+
+    let overflow_query: String = (0..560)
+        .map(alpha_query_token)
+        .collect::<Vec<_>>()
+        .join(" ");
+    let overflow_err = reopened
+        .try_search_with_options(&overflow_query, None, SearchMode::Text, options)
+        .unwrap_err();
+    assert!(
+        overflow_err
+            .to_string()
+            .contains("max_query_analyzed_terms"),
+        "{overflow_err}"
+    );
+
+    drop(reopened);
+    fs::remove_dir_all(path).unwrap();
+}
