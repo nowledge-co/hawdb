@@ -24,8 +24,56 @@ use crate::build_memory::{
     reserved::native_path,
 };
 use crate::{HawDBError, Result};
+use hawdb_storage::immutable_object::{verified_file_unchanged, ObjectReference};
+use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
+
+/// Verified lexical artifact CRC32c checksums keyed by their cryptographic
+/// SHA-256 `ObjectReference`, matching `VERIFIED_VECTOR_CHECKSUMS` so repeated
+/// cleanup passes on unmodified inodes avoid re-reading entire lexical payloads.
+/// Uses a fixed inline table so isolated heap-accounting tests observe zero
+/// global allocator retention.
+const MAX_VERIFIED_LEXICAL_CHECKSUMS: usize = 256;
+
+struct VerifiedLexicalCache {
+    entries: [Option<(ObjectReference, u64)>; MAX_VERIFIED_LEXICAL_CHECKSUMS],
+    next_slot: usize,
+}
+
+static VERIFIED_LEXICAL_CHECKSUMS: Mutex<VerifiedLexicalCache> = Mutex::new(VerifiedLexicalCache {
+    entries: [None; MAX_VERIFIED_LEXICAL_CHECKSUMS],
+    next_slot: 0,
+});
+
+pub(super) fn known_verified_lexical_checksum(reference: ObjectReference) -> Option<u64> {
+    let cache = VERIFIED_LEXICAL_CHECKSUMS
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    cache
+        .entries
+        .iter()
+        .flatten()
+        .find_map(|(entry_ref, crc)| (*entry_ref == reference).then_some(*crc))
+}
+
+pub(super) fn remember_verified_lexical_checksum(reference: ObjectReference, checksum: u64) {
+    let mut cache = VERIFIED_LEXICAL_CHECKSUMS
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    if let Some(slot) = cache
+        .entries
+        .iter_mut()
+        .flatten()
+        .find(|(entry_ref, _)| *entry_ref == reference)
+    {
+        slot.1 = checksum;
+        return;
+    }
+    let slot = cache.next_slot;
+    cache.entries[slot] = Some((reference, checksum));
+    cache.next_slot = (slot + 1) % MAX_VERIFIED_LEXICAL_CHECKSUMS;
+}
 
 #[derive(Clone, Copy)]
 pub(crate) struct Identity {
@@ -36,6 +84,7 @@ pub(crate) struct Identity {
 
 pub(crate) struct OpenContext<'a, 'execution> {
     pub(crate) captured_file: Option<(u64, hawdb_storage::file_io::File)>,
+    pub(crate) captured_object: Option<ObjectReference>,
     pub(crate) root: &'a Path,
     pub(crate) identity: Identity,
     pub(crate) config: LexicalProjectionConfig,
@@ -55,6 +104,7 @@ impl LexicalProjectionReader {
     ) -> Result<Option<Self>> {
         let OpenContext {
             captured_file,
+            captured_object,
             root,
             identity,
             config,
@@ -117,19 +167,49 @@ impl LexicalProjectionReader {
             Ok(())
         };
         let file = match captured_file {
-            Some((generation, file)) => {
+            Some((generation, mut file)) => {
                 if generation != manifest.generation {
                     return Err(HawDBError::StorageIntegrity(
                         "captured lexical generation differs from its producer reference".into(),
                     ));
                 }
-                admission.visit_file_bound(
-                    file,
-                    manifest.artifact_len,
-                    manifest.artifact_checksum,
-                    max_artifact_read_bytes,
-                    &mut visitor,
-                )?
+                if let Some(reference) = captured_object
+                    && known_verified_lexical_checksum(reference)
+                        == Some(manifest.artifact_checksum)
+                    && verified_file_unchanged(reference, &file)
+                {
+                    file.seek(SeekFrom::Start(0))?;
+                    admission.with_read_scope(
+                        &file,
+                        manifest.artifact_len,
+                        max_artifact_read_bytes,
+                        |reader| {
+                            reader.read_exact(&mut header).map_err(|error| {
+                                HawDBError::or_stop(&error, || {
+                                    HawDBError::Storage(format!(
+                                        "lexical projection artifact header read failed: {error}"
+                                    ))
+                                })
+                            })
+                        },
+                    )?;
+                    prefix = header.len();
+                    file
+                } else {
+                    let verified = admission.visit_file_bound(
+                        file,
+                        manifest.artifact_len,
+                        manifest.artifact_checksum,
+                        max_artifact_read_bytes,
+                        &mut visitor,
+                    )?;
+                    if let Some(reference) = captured_object
+                        && verified_file_unchanged(reference, &verified)
+                    {
+                        remember_verified_lexical_checksum(reference, manifest.artifact_checksum);
+                    }
+                    verified
+                }
             }
             None => admission.visit_bound(
                 &path,
