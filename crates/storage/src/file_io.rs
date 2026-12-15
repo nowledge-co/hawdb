@@ -109,8 +109,8 @@ struct NativeFile {
     #[cfg(any(test, feature = "test-support"))]
     probed: bool,
     /// Opened under a live deferred-sync scope (#27), so
-    /// `sync_all`/`sync_data` are skipped and covered by `sync_deferred_tree`.
-    defer_sync: Option<Arc<crate::durability::DeferredSyncCounters>>,
+    /// `sync_all`/`sync_data` are skipped and covered by `sync_tree`.
+    defer_sync: Option<crate::durability::DeferredFileSync>,
 }
 
 impl NativeFile {
@@ -482,10 +482,10 @@ impl File {
                     && file
                         .defer_sync
                         .as_ref()
-                        .is_some_and(|counters| counters.is_live()) =>
+                        .is_some_and(|defer| defer.is_live()) =>
             {
-                if let Some(counters) = &file.defer_sync {
-                    counters.note_file(file.inner.metadata().map_or(0, |metadata| metadata.len()));
+                if let Some(defer) = &file.defer_sync {
+                    defer.record_sync(file.inner.metadata().map_or(0, |metadata| metadata.len()));
                 }
                 Ok(())
             }
@@ -773,7 +773,7 @@ impl OpenOptions {
                 trace,
                 #[cfg(any(test, feature = "test-support"))]
                 probed: write_probe::selects(path),
-                defer_sync: crate::durability::deferred_counters_for(path),
+                defer_sync: crate::durability::deferred_file_sync_for(path),
             }),
         })
     }
@@ -1156,23 +1156,30 @@ pub fn create_dir(path: impl AsRef<Path>) -> io::Result<()> {
         namespace_io(NamespaceOperation::CreateDirectory, path, None, || {
             std::fs::create_dir(path)
         })
-    })
+    })?;
+    crate::durability::record_deferred_create_dir(path);
+    Ok(())
 }
 pub fn create_dir_all(path: impl AsRef<Path>) -> io::Result<()> {
     let path = path.as_ref();
+    let pending = crate::durability::prepare_deferred_create_dir_all(path);
     temporary(path, || {
         namespace_io(NamespaceOperation::CreateDirectories, path, None, || {
             std::fs::create_dir_all(path)
         })
-    })
+    })?;
+    pending.record();
+    Ok(())
 }
 pub fn remove_file(path: impl AsRef<Path>) -> io::Result<()> {
     let path = path.as_ref();
+    let prepared = crate::durability::prepare_deferred_path(path);
     temporary(path, || {
         namespace_io(NamespaceOperation::Remove, path, None, || {
             std::fs::remove_file(path)
         })
     })?;
+    crate::durability::record_deferred_remove_file(prepared);
     unbind_immutable_path(path)
 }
 
@@ -1184,13 +1191,18 @@ pub(crate) fn unbind_immutable_path(path: &Path) -> io::Result<()> {
 }
 pub fn remove_dir(path: impl AsRef<Path>) -> io::Result<()> {
     let path = path.as_ref();
+    let prepared = crate::durability::prepare_deferred_path(path);
     temporary(path, || {
         namespace_io(NamespaceOperation::Remove, path, None, || {
             std::fs::remove_dir(path)
         })
-    })
+    })?;
+    crate::durability::record_deferred_remove_dir(prepared);
+    Ok(())
 }
 pub fn rename(source: impl AsRef<Path>, destination: impl AsRef<Path>) -> io::Result<()> {
+    let prepared =
+        crate::durability::prepare_deferred_two_paths(source.as_ref(), destination.as_ref());
     two_paths(source.as_ref(), destination.as_ref(), || {
         namespace_io(
             NamespaceOperation::Rename,
@@ -1199,6 +1211,7 @@ pub fn rename(source: impl AsRef<Path>, destination: impl AsRef<Path>) -> io::Re
             || std::fs::rename(source.as_ref(), destination.as_ref()),
         )
     })?;
+    crate::durability::record_deferred_rename(prepared)?;
     // Captured logical readers retain their immutable identity, while future
     // opens must observe the replacement or the removed source name.
     for path in [source.as_ref(), destination.as_ref()] {
@@ -1217,6 +1230,7 @@ pub fn rename_directory_new(
 ) -> io::Result<()> {
     let source = source.as_ref();
     let destination = destination.as_ref();
+    let prepared = crate::durability::prepare_deferred_two_paths(source, destination);
     two_paths(source, destination, || {
         namespace_io(
             NamespaceOperation::RenameNew,
@@ -1248,6 +1262,7 @@ pub fn rename_directory_new(
             },
         )
     })?;
+    crate::durability::record_deferred_rename(prepared)?;
     for path in [source, destination] {
         unbind_immutable_path(path)?;
     }
@@ -1257,6 +1272,8 @@ pub fn rename_directory_new(
 mod rename_new;
 
 pub fn hard_link(source: impl AsRef<Path>, destination: impl AsRef<Path>) -> io::Result<()> {
+    let prepared =
+        crate::durability::prepare_deferred_two_paths(source.as_ref(), destination.as_ref());
     two_paths(source.as_ref(), destination.as_ref(), || {
         namespace_io(
             NamespaceOperation::HardLink,
@@ -1264,7 +1281,8 @@ pub fn hard_link(source: impl AsRef<Path>, destination: impl AsRef<Path>) -> io:
             Some(destination.as_ref()),
             || std::fs::hard_link(source.as_ref(), destination.as_ref()),
         )
-    })
+    })?;
+    crate::durability::record_deferred_hard_link(prepared)
 }
 
 #[derive(Debug)]
