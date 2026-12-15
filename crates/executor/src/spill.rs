@@ -473,12 +473,11 @@ impl SpillRun {
                             writer: BufWriter::with_capacity(buffer_bytes.get(), file),
                             lease,
                             memory,
-                            key_dict_builder: SpillKeyDictBuilder::new(dict_lease),
-                            shared_dict,
-                            shared_dict_frozen: false,
+                            key_dict: SpillWriterKeyDict::Unstarted {
+                                shared_candidate: shared_dict,
+                                lease: dict_lease,
+                            },
                             shared_key_dict_slot: shared_key_dict,
-                            uses_key_dict: false,
-                            written_any: false,
                         },
                     ));
                 }
@@ -559,16 +558,221 @@ impl Write for AdmittedSpillFile {
     }
 }
 
+enum SpillRecordWriteMode {
+    /// Input record's payload already uses a compatible dictionary prefix (or
+    /// both source and destination are inline), so copy payload bytes verbatim.
+    CopyPayload,
+    /// Input record must be remapped using the writer's active dictionary.
+    Remap,
+}
+
+/// Explicit dictionary lifecycle for a single `SpillWriter`.
+///
+/// Encoding the writer's dictionary state as a flat enum makes impossible flag
+/// combinations unrepresentable and drops any partial builder lease immediately
+/// when tight-budget prefix promotion falls back to `FrozenShared`.
+enum SpillWriterKeyDict {
+    /// No records written yet; elastic writers may carry an operator-shared
+    /// dictionary candidate from an earlier run.
+    Unstarted {
+        shared_candidate: Option<Arc<SpillKeyDict>>,
+        lease: Option<QueryMemoryLease>,
+    },
+    /// Run emits all keys inline with no dictionary.
+    Inline,
+    /// Run reuses an existing frozen dictionary; may still promote to
+    /// `Building` by copying the prefix if a later record introduces unseen keys.
+    Shared {
+        dict: Arc<SpillKeyDict>,
+        lease: Option<QueryMemoryLease>,
+    },
+    /// Run reuses an existing frozen dictionary after tight budget refused
+    /// prefix promotion; unseen keys encode inline with no further retries.
+    FrozenShared(Arc<SpillKeyDict>),
+    /// Run builds its own dictionary (and publishes it on finish in elastic mode).
+    Building(SpillKeyDictBuilder),
+}
+
+impl SpillWriterKeyDict {
+    fn prepare_for_binding(&mut self, binding: &Binding) {
+        let next = match std::mem::replace(self, Self::Inline) {
+            Self::Unstarted {
+                shared_candidate: Some(shared),
+                lease,
+            } if shared.contains_all_binding_keys(binding) => Self::Shared {
+                dict: shared,
+                lease,
+            },
+            Self::Unstarted { lease, .. } => {
+                // Nothing has been emitted yet, so a fresh run without a
+                // matching shared dictionary starts with its own keys.
+                let mut builder = SpillKeyDictBuilder::new(lease);
+                builder.intern_binding(binding);
+                if !builder.strings.is_empty() || !builder.admission_exhausted {
+                    Self::Building(builder)
+                } else {
+                    Self::Inline
+                }
+            }
+            Self::Inline => Self::Inline,
+            Self::Shared { dict, lease } => {
+                if dict.contains_all_binding_keys(binding) {
+                    Self::Shared { dict, lease }
+                } else {
+                    // Preserve already-written dict IDs as exact prefix before
+                    // extending with new keys.
+                    let mut builder = SpillKeyDictBuilder::new(lease);
+                    builder.adopt(dict.as_slice());
+                    if builder.matches_prefix(dict.as_slice()) {
+                        builder.intern_binding(binding);
+                        Self::Building(builder)
+                    } else {
+                        // Tight budget refused copying the shared prefix;
+                        // dropping `builder` immediately releases any partial
+                        // lease, and `FrozenShared` encodes unknown keys inline
+                        // without per-row retry storms.
+                        Self::FrozenShared(dict)
+                    }
+                }
+            }
+            Self::FrozenShared(dict) => Self::FrozenShared(dict),
+            Self::Building(mut builder) => {
+                builder.intern_binding(binding);
+                Self::Building(builder)
+            }
+        };
+        *self = next;
+    }
+
+    fn prepare_for_binding_record(
+        &mut self,
+        src_dict: Option<&Arc<SpillKeyDict>>,
+    ) -> SpillRecordWriteMode {
+        let (next, mode) = match (std::mem::replace(self, Self::Inline), src_dict) {
+            (Self::Unstarted { .. }, None) => (Self::Inline, SpillRecordWriteMode::CopyPayload),
+            (
+                Self::Unstarted {
+                    shared_candidate: Some(shared),
+                    lease,
+                },
+                Some(src_arc),
+            ) if Arc::ptr_eq(&shared, src_arc) || shared.matches_prefix(src_arc.as_slice()) => (
+                Self::Shared {
+                    dict: shared,
+                    lease,
+                },
+                SpillRecordWriteMode::CopyPayload,
+            ),
+            (Self::Unstarted { lease, .. }, Some(src_arc)) => {
+                let mut builder = SpillKeyDictBuilder::new(lease);
+                builder.adopt(src_arc.as_slice());
+                if builder.matches_prefix(src_arc.as_slice()) {
+                    (Self::Building(builder), SpillRecordWriteMode::CopyPayload)
+                } else if !builder.strings.is_empty() {
+                    (Self::Building(builder), SpillRecordWriteMode::Remap)
+                } else {
+                    (Self::Inline, SpillRecordWriteMode::Remap)
+                }
+            }
+            (Self::Inline, None) => (Self::Inline, SpillRecordWriteMode::CopyPayload),
+            (Self::Inline, Some(_)) => (Self::Inline, SpillRecordWriteMode::Remap),
+            (Self::Shared { dict, lease }, None) => {
+                (Self::Shared { dict, lease }, SpillRecordWriteMode::Remap)
+            }
+            (Self::Shared { dict, lease }, Some(src_arc))
+                if Arc::ptr_eq(&dict, src_arc) || dict.matches_prefix(src_arc.as_slice()) =>
+            {
+                (
+                    Self::Shared { dict, lease },
+                    SpillRecordWriteMode::CopyPayload,
+                )
+            }
+            (Self::Shared { dict, lease }, Some(src_arc)) => {
+                let mut builder = SpillKeyDictBuilder::new(lease);
+                builder.adopt(dict.as_slice());
+                if builder.matches_prefix(dict.as_slice()) {
+                    builder.adopt(src_arc.as_slice());
+                    let mode = if builder.matches_prefix(src_arc.as_slice()) {
+                        SpillRecordWriteMode::CopyPayload
+                    } else {
+                        SpillRecordWriteMode::Remap
+                    };
+                    (Self::Building(builder), mode)
+                } else {
+                    (Self::FrozenShared(dict), SpillRecordWriteMode::Remap)
+                }
+            }
+            (Self::FrozenShared(dict), None) => {
+                (Self::FrozenShared(dict), SpillRecordWriteMode::Remap)
+            }
+            (Self::FrozenShared(dict), Some(src_arc))
+                if Arc::ptr_eq(&dict, src_arc) || dict.matches_prefix(src_arc.as_slice()) =>
+            {
+                (Self::FrozenShared(dict), SpillRecordWriteMode::CopyPayload)
+            }
+            (Self::FrozenShared(dict), Some(_)) => {
+                (Self::FrozenShared(dict), SpillRecordWriteMode::Remap)
+            }
+            (Self::Building(builder), None) => {
+                (Self::Building(builder), SpillRecordWriteMode::Remap)
+            }
+            (Self::Building(builder), Some(src_arc))
+                if builder.matches_prefix(src_arc.as_slice()) =>
+            {
+                (Self::Building(builder), SpillRecordWriteMode::CopyPayload)
+            }
+            (Self::Building(mut builder), Some(src_arc)) => {
+                builder.adopt(src_arc.as_slice());
+                (Self::Building(builder), SpillRecordWriteMode::Remap)
+            }
+        };
+        *self = next;
+        mode
+    }
+
+    fn mark_raw_payload_written(&mut self) {
+        if matches!(self, Self::Unstarted { .. }) {
+            *self = Self::Inline;
+        }
+    }
+
+    fn lookup(&self) -> Option<SpillKeyLookup<'_>> {
+        match self {
+            Self::Unstarted { .. } | Self::Inline => None,
+            Self::Shared { dict, .. } | Self::FrozenShared(dict) => {
+                Some(SpillKeyLookup::Slice(dict.as_slice()))
+            }
+            Self::Building(builder) => Some(SpillKeyLookup::Map(&builder.ids)),
+        }
+    }
+
+    fn finish(
+        self,
+        publish_slot: Option<&std::sync::Mutex<std::sync::Weak<SpillKeyDict>>>,
+    ) -> Option<Arc<SpillKeyDict>> {
+        match self {
+            Self::Unstarted { .. } | Self::Inline => None,
+            Self::Shared { dict, .. } | Self::FrozenShared(dict) => Some(dict),
+            Self::Building(builder) => {
+                let frozen = builder.freeze();
+                if let Some(slot) = publish_slot
+                    && !frozen.strings.is_empty()
+                {
+                    let mut guard = slot.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+                    *guard = Arc::downgrade(&frozen);
+                }
+                Some(frozen)
+            }
+        }
+    }
+}
+
 pub struct SpillWriter {
     writer: BufWriter<Box<dyn Write + Send>>,
     lease: Arc<RunLease>,
     memory: Arc<RunMemory>,
-    key_dict_builder: SpillKeyDictBuilder,
-    shared_dict: Option<Arc<SpillKeyDict>>,
-    shared_dict_frozen: bool,
+    key_dict: SpillWriterKeyDict,
     shared_key_dict_slot: Arc<std::sync::Mutex<std::sync::Weak<SpillKeyDict>>>,
-    uses_key_dict: bool,
-    written_any: bool,
 }
 
 impl SpillWriter {
@@ -599,56 +803,8 @@ impl SpillWriter {
         binding: &Binding,
         spill_budget: &SpillBudgetTracker,
     ) -> Result<u64> {
-        if let Some(shared) = &self.shared_dict {
-            if (!self.written_any || self.uses_key_dict)
-                && (self.shared_dict_frozen || shared.contains_all_binding_keys(binding))
-            {
-                self.uses_key_dict = true;
-            } else {
-                let shared = self.shared_dict.take().expect("shared dict present");
-                if self.written_any && self.uses_key_dict {
-                    // Preserve already-written dict IDs as exact prefix before
-                    // extending with new keys.
-                    self.key_dict_builder.adopt(shared.as_slice());
-                    if !self.key_dict_builder.matches_prefix(shared.as_slice()) {
-                        // Tight budget refused copying the shared prefix; release
-                        // any partial builder charge, keep using the shared dict
-                        // for existing keys, and encode unknown keys inline
-                        // without retrying prefix adoption on subsequent rows.
-                        let mut lease = self.key_dict_builder.lease.take();
-                        if let Some(lease) = &mut lease {
-                            lease.shrink(lease.bytes());
-                        }
-                        self.key_dict_builder = SpillKeyDictBuilder::new(lease);
-                        self.shared_dict = Some(shared);
-                        self.shared_dict_frozen = true;
-                    } else {
-                        self.key_dict_builder.intern_binding(binding);
-                    }
-                } else if !self.written_any {
-                    // Nothing has been emitted yet, so a fresh incompatible run
-                    // must start with its own keys rather than inheriting the
-                    // previous run's dictionary entries.
-                    self.key_dict_builder.intern_binding(binding);
-                    self.uses_key_dict = !self.key_dict_builder.strings.is_empty()
-                        || !self.key_dict_builder.admission_exhausted;
-                }
-            }
-        } else if !self.written_any {
-            self.key_dict_builder.intern_binding(binding);
-            self.uses_key_dict = !self.key_dict_builder.strings.is_empty()
-                || !self.key_dict_builder.admission_exhausted;
-        } else if self.uses_key_dict {
-            self.key_dict_builder.intern_binding(binding);
-        }
-        self.written_any = true;
-        let dict = if !self.uses_key_dict {
-            None
-        } else if let Some(shared) = &self.shared_dict {
-            Some(SpillKeyLookup::Slice(shared.as_slice()))
-        } else {
-            Some(SpillKeyLookup::Map(&self.key_dict_builder.ids))
-        };
+        self.key_dict.prepare_for_binding(binding);
+        let dict = self.key_dict.lookup();
         let encoded_len = binding_record_encoded_len_with_dict(binding, dict)?;
         self.note_merge_record_bytes(crate::binding::binding_memory_bytes(binding));
         self.memory
@@ -701,7 +857,7 @@ impl SpillWriter {
                     HawDBError::Execution(format!("failed to write spill run: {error}"))
                 })
             })?;
-        self.written_any = true;
+        self.key_dict.mark_raw_payload_written();
         reservation.commit(&self.lease);
         budget_reservation.commit();
         Ok(record_bytes)
@@ -712,59 +868,18 @@ impl SpillWriter {
         record: &SpillBindingRecord,
         spill_budget: &SpillBudgetTracker,
     ) -> Result<u64> {
-        let src_dict = record.key_dict.as_deref().map(SpillKeyDict::as_slice);
-        if let (Some(shared), Some(src_arc)) = (&self.shared_dict, &record.key_dict) {
-            if (!self.written_any || self.uses_key_dict)
-                && (Arc::ptr_eq(shared, src_arc) || shared.matches_prefix(src_arc.as_slice()))
-            {
-                self.uses_key_dict = true;
-                return self.write_record_payload(record.payload(), spill_budget);
-            }
-            if !self.written_any {
-                self.shared_dict = None;
-            } else if self.uses_key_dict && !self.shared_dict_frozen {
-                let shared = self.shared_dict.take().expect("shared dict present");
-                self.key_dict_builder.adopt(shared.as_slice());
-                if !self.key_dict_builder.matches_prefix(shared.as_slice()) {
-                    let mut lease = self.key_dict_builder.lease.take();
-                    if let Some(lease) = &mut lease {
-                        lease.shrink(lease.bytes());
-                    }
-                    self.key_dict_builder = SpillKeyDictBuilder::new(lease);
-                    self.shared_dict = Some(shared);
-                    self.shared_dict_frozen = true;
-                }
-            }
-        } else if !self.written_any && record.key_dict.is_none() {
-            self.shared_dict = None;
-        }
-        match (src_dict, self.uses_key_dict, self.written_any) {
-            (None, false, _) => self.write_record_payload(record.payload(), spill_budget),
-            (Some(src), false, false) => {
-                self.key_dict_builder.adopt(src);
-                if self.key_dict_builder.matches_prefix(src) {
-                    self.uses_key_dict = true;
-                    return self.write_record_payload(record.payload(), spill_budget);
-                }
-                if !self.key_dict_builder.strings.is_empty() {
-                    self.uses_key_dict = true;
-                }
-                self.write_remapped_binding_record(record.payload(), src_dict, spill_budget)
-            }
-            (Some(src), true, _)
-                if self.shared_dict.is_none() && self.key_dict_builder.matches_prefix(src) =>
-            {
+        match self
+            .key_dict
+            .prepare_for_binding_record(record.key_dict.as_ref())
+        {
+            SpillRecordWriteMode::CopyPayload => {
                 self.write_record_payload(record.payload(), spill_budget)
             }
-            _ => {
-                if self.uses_key_dict
-                    && self.shared_dict.is_none()
-                    && let Some(src) = src_dict
-                {
-                    self.key_dict_builder.adopt(src);
-                }
-                self.write_remapped_binding_record(record.payload(), src_dict, spill_budget)
-            }
+            SpillRecordWriteMode::Remap => self.write_remapped_binding_record(
+                record.payload(),
+                record.key_dict.as_deref().map(SpillKeyDict::as_slice),
+                spill_budget,
+            ),
         }
     }
 
@@ -774,13 +889,7 @@ impl SpillWriter {
         src_dict: Option<&[String]>,
         spill_budget: &SpillBudgetTracker,
     ) -> Result<u64> {
-        let dst_dict = if !self.uses_key_dict {
-            None
-        } else if let Some(shared) = &self.shared_dict {
-            Some(SpillKeyLookup::Slice(shared.as_slice()))
-        } else {
-            Some(SpillKeyLookup::Map(&self.key_dict_builder.ids))
-        };
+        let dst_dict = self.key_dict.lookup();
         let encoded_len = remap_binding_record_len(src_payload, src_dict, dst_dict)?;
         self.memory
             .staging
@@ -802,7 +911,6 @@ impl SpillWriter {
                 encoded_len - payload.remaining
             )));
         }
-        self.written_any = true;
         reservation.commit(&self.lease);
         budget_reservation.commit();
         Ok(record_bytes)
@@ -814,20 +922,12 @@ impl SpillWriter {
                 HawDBError::Execution(format!("failed to flush spill run: {error}"))
             })
         })?;
-        if self.uses_key_dict {
-            let frozen = if let Some(shared) = self.shared_dict.take() {
-                shared
-            } else {
-                let frozen = self.key_dict_builder.freeze();
-                if self.memory._metadata.is_some() && !frozen.strings.is_empty() {
-                    let mut slot = self
-                        .shared_key_dict_slot
-                        .lock()
-                        .unwrap_or_else(|poisoned| poisoned.into_inner());
-                    *slot = Arc::downgrade(&frozen);
-                }
-                frozen
-            };
+        let publish_slot = self
+            .memory
+            ._metadata
+            .is_some()
+            .then_some(self.shared_key_dict_slot.as_ref());
+        if let Some(frozen) = self.key_dict.finish(publish_slot) {
             let _ = self.memory.key_dict.set(frozen);
         }
         self.lease.mark_flushed();
@@ -3006,8 +3106,10 @@ mod tests {
         let (run2, mut writer2) = elastic.create_run("run2").unwrap();
         let row1 = Binding::scalar("shared_prefix_key_00", Value::Int(1));
         writer2.write(1, &row1, &elastic).unwrap();
-        assert!(writer2.shared_dict.is_some());
-        assert_eq!(writer2.key_dict_builder.lease.as_ref().unwrap().bytes(), 0);
+        assert!(matches!(
+            &writer2.key_dict,
+            SpillWriterKeyDict::Shared { lease: Some(lease), .. } if lease.bytes() == 0
+        ));
 
         let full_probe = {
             let mut probe = SpillKeyDictBuilder::default();
@@ -3035,26 +3137,31 @@ mod tests {
         let exhaust = holder_account
             .reserve(available.saturating_sub(allow_partial))
             .unwrap();
+        let used_before_row2 = ledger.snapshot().used_bytes;
 
         let row2 = Binding::scalar("unseen_extra_key_a", Value::Int(2));
         writer2.write(2, &row2, &elastic).unwrap();
         assert!(
-            writer2.shared_dict_frozen,
+            matches!(writer2.key_dict, SpillWriterKeyDict::FrozenShared(_)),
             "failed partial adopt must freeze shared dict to avoid per-row retry storms"
         );
         assert_eq!(
-            writer2.key_dict_builder.lease.as_ref().unwrap().bytes(),
-            0,
-            "failed partial adopt must immediately shrink partial builder lease back to zero"
+            ledger.snapshot().used_bytes,
+            used_before_row2,
+            "failed partial adopt must immediately release partial builder lease back to zero"
         );
 
         // Even after headroom returns, subsequent unknown keys stay frozen inline
         // without re-attempting prefix adoption.
         drop(exhaust);
+        let used_before_row3 = ledger.snapshot().used_bytes;
         let row3 = Binding::scalar("unseen_extra_key_b", Value::Int(3));
         writer2.write(3, &row3, &elastic).unwrap();
-        assert!(writer2.shared_dict_frozen);
-        assert_eq!(writer2.key_dict_builder.lease.as_ref().unwrap().bytes(), 0);
+        assert!(matches!(
+            writer2.key_dict,
+            SpillWriterKeyDict::FrozenShared(_)
+        ));
+        assert_eq!(ledger.snapshot().used_bytes, used_before_row3);
         writer2.finish().unwrap();
         assert!(Arc::ptr_eq(
             dict1,
