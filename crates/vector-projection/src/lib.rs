@@ -99,11 +99,8 @@ mod metric_tests;
 /// pages. Requiring `&memmap2::Mmap` enforces read-only immutability at the
 /// type level.
 pub(crate) fn release_read_only_mapped_pages(mmap: &memmap2::Mmap) {
-    if mmap.is_empty() {
-        return;
-    }
     #[cfg(unix)]
-    {
+    if !mmap.is_empty() {
         // SAFETY: `mmap` is an immutable, read-only file mapping
         // (`memmap2::Mmap`, `MAP_SHARED` + `PROT_READ`) backed by a published
         // artifact. Advising `MADV_DONTNEED` unmaps clean resident page-table
@@ -111,4 +108,6 @@ pub(crate) fn release_read_only_mapped_pages(mmap: &memmap2::Mmap) {
         // OS page cache intact.
         let _ = unsafe { mmap.unchecked_advise(memmap2::UncheckedAdvice::DontNeed) };
     }
+    #[cfg(not(unix))]
+    let _ = mmap;
 }

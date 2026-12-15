@@ -1084,6 +1084,7 @@ pub struct VectorSearchExecutionOptions<'a> {
     exact: bool,
     navigation_beam: Option<NonZeroUsize>,
     candidate_window: Option<NonZeroUsize>,
+    #[cfg_attr(not(feature = "vector-search"), allow(dead_code))]
     release_mapped_pages: bool,
 }
 
@@ -1191,6 +1192,7 @@ impl<'a> VectorSearchExecutionOptions<'a> {
         self
     }
 
+    #[cfg(feature = "vector-search")]
     pub(crate) fn releases_mapped_pages(&self) -> bool {
         self.release_mapped_pages
     }
