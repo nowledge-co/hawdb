@@ -224,3 +224,71 @@ fn spool_encoding_differential_campaign() {
     }
     assert_eq!(actual, expected);
 }
+
+#[test]
+fn binary_spool_frame_round_trips_exact_floats_and_matches_legacy_digest() {
+    let task = RuntimeTaskContext::default();
+    let memory = BuildMemory::new(&task).unwrap();
+    let mut actual_digest = DocumentsDigest::default();
+    let mut reference_digest = DocumentsDigest::default();
+    let cases = [
+        source(10, "binary spool body \u{4e2d}\u{6587}".into()),
+        SearchDocument {
+            id: "doc-empty-emb".into(),
+            title: "no floats".into(),
+            content: "raw UTF-8 body".into(),
+            embedding: None,
+            metadata: BTreeMap::new(),
+        },
+        SearchDocument {
+            id: "doc-zero-len-emb".into(),
+            title: "empty vec".into(),
+            content: "zero floats".into(),
+            embedding: Some(Vec::new()),
+            metadata: BTreeMap::from([("k".into(), "v".into())]),
+        },
+    ];
+    let mut encoded_spool = Vec::new();
+    for doc in &cases {
+        let legacy = legacy_record(doc);
+        reference_digest.add_bytes(&legacy);
+        write_binary_frame_with_context(
+            &mut encoded_spool,
+            crate::document_encoding::HeaderSource::header(doc),
+            &doc.content,
+            &mut actual_digest,
+            &memory,
+            &task,
+        )
+        .unwrap();
+    }
+    assert_eq!(actual_digest.finish(), reference_digest.finish());
+    assert!(
+        encoded_spool
+            .windows(4)
+            .any(|w| w == crate::document_encoding::streamed::BINARY_SPOOL_RECORD_PREFIX),
+        "binary spool must emit bin\\0 prefix"
+    );
+
+    let mut cursor = std::io::Cursor::new(&encoded_spool);
+    for (ordinal, expected) in cases.iter().enumerate() {
+        let mut len_buf = [0u8; 8];
+        let mut crc_buf = [0u8; 8];
+        std::io::Read::read_exact(&mut cursor, &mut len_buf).unwrap();
+        std::io::Read::read_exact(&mut cursor, &mut crc_buf).unwrap();
+        let len = usize::try_from(u64::from_le_bytes(len_buf)).unwrap();
+        let crc = u64::from_le_bytes(crc_buf);
+        let decoded =
+            decoding::read_frame_admitted(&mut cursor, len, crc, ordinal, &memory, 256, &task)
+                .unwrap();
+        assert_eq!(decoded.id, expected.id);
+        assert_eq!(decoded.title, expected.title);
+        assert_eq!(decoded.content, expected.content);
+        assert_eq!(decoded.metadata, expected.metadata);
+        let bits = |emb: &Option<Vec<f32>>| {
+            emb.as_ref()
+                .map(|v| v.iter().copied().map(f32::to_bits).collect::<Vec<_>>())
+        };
+        assert_eq!(bits(&decoded.embedding), bits(&expected.embedding));
+    }
+}

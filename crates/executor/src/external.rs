@@ -119,6 +119,13 @@ impl VectorSeedExecutionOutput {
 }
 
 pub trait ExternalReadOperator {
+    /// Returns the pinned descriptor when this operator is bound to a single
+    /// vector index read domain, allowing EXPLAIN paths to report its metric
+    /// without cloning.
+    fn bound_vector_index_descriptor(&self) -> Option<&hawdb_core::VectorIndexDescriptor> {
+        None
+    }
+
     /// Caller admits MAX_VECTOR_INDEX_DESCRIPTOR_BYTES before requesting a copy.
     fn vector_index_definition(
         &mut self,

@@ -150,6 +150,12 @@ impl AdmittedSearchRead<'_> {
                 .get(),
             &self.task,
         )
+        .with_release_mapped_pages(
+            self.view
+                .snapshot
+                .config()
+                .release_mapped_pages_after_search,
+        )
     }
 
     /// Out-of-core admission covers the whole serving working set (see
@@ -163,6 +169,12 @@ impl AdmittedSearchRead<'_> {
                     usize::try_from(reservation.memory_bytes()).unwrap_or(usize::MAX)
                 }),
             &self.task,
+        )
+        .with_release_mapped_pages(
+            self.view
+                .snapshot
+                .config()
+                .release_mapped_pages_after_search,
         )
     }
 
@@ -247,7 +259,10 @@ impl AdmittedSearchRead<'_> {
                         policy_epoch: None,
                     },
                     AdaptiveVectorSearchOptions::new(config.compressed_vector_search_mode)
-                        .with_backend_policy(config.adaptive_vector_backend_policy),
+                        .with_backend_policy(config.adaptive_vector_backend_policy)
+                        .with_release_mapped_pages_after_search(
+                            config.release_mapped_pages_after_search,
+                        ),
                     self.execution(),
                 )?;
                 (search, snapshot.projection_freshness().clone(), None)

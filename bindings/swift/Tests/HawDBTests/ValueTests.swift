@@ -68,7 +68,8 @@ final class ValueTests: XCTestCase {
       OpenOptions(
         readOnly: true, durability: .syncOnCheckpoint,
         maxReadResultRows: .max, maxReadIntermediateRows: 0,
-        maxReadResultPayloadBytes: 1024, relationalMonotonicAppendFastPath: true
+        maxReadResultPayloadBytes: 1024, relationalMonotonicAppendFastPath: true,
+        releaseMappedPagesAfterSearch: true
       ))
     XCTAssertTrue(encoded.contains("18446744073709551615"))
     let object = try XCTUnwrap(
@@ -78,6 +79,7 @@ final class ValueTests: XCTestCase {
       Set([
         "read_only", "durability", "max_read_result_rows", "max_read_intermediate_rows",
         "max_read_result_payload_bytes", "relational_monotonic_append_fast_path",
+        "release_mapped_pages_after_search",
       ]))
     XCTAssertEqual(object["durability"] as? String, "sync_on_checkpoint")
   }

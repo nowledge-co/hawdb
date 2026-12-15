@@ -67,8 +67,8 @@ impl PreparedCleanup {
     /// against `published` to check whether any candidate file is actually
     /// obsolete before paying for full closure re-verification. If any obsolete
     /// file (or uncertain standalone vector artifact) exists, delegates to
-    /// [`Self::run_under_publication`] so no unlink ever proceeds without
     /// complete `VerifiedRetention::verify`.
+    /// (`[`[`Self::run_under_publication_with_previous_retention`]`]`)
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn run_under_publication_after_publish(
         self,
@@ -79,6 +79,7 @@ impl PreparedCleanup {
         analyzer: &crate::SearchAnalyzerLexicon,
         admission: Option<&crate::build_memory::read::ReadAdmission<'_>>,
         published: &crate::out_of_core::PublishedCleanupHint,
+        keep_previous: bool,
     ) -> CleanupResult {
         let descriptor_operation = hawdb_storage::file_descriptors::FileOpenContext::for_path(root)
             .and_then(|context| context.internal_operation());
@@ -133,7 +134,7 @@ impl PreparedCleanup {
                     let Some(candidate) = CleanupCandidate::parse(name) else {
                         return Ok(());
                     };
-                    if candidate.is_obsolete(&generations)
+                    if candidate.is_obsolete_with_previous_retention(&generations, keep_previous)
                         || (generations.rabitq_discovery_failed
                             && candidate.kind == super::CleanupArtifactKind::RaBitQ)
                     {
@@ -153,9 +154,18 @@ impl PreparedCleanup {
             return CleanupResult::default();
         }
         drop(_descriptor_operation);
-        self.run_under_publication(root, options, task, publication, analyzer, admission)
+        self.run_under_publication_with_previous_retention(
+            root,
+            options,
+            task,
+            publication,
+            analyzer,
+            admission,
+            keep_previous,
+        )
     }
 
+    #[cfg(test)]
     pub(crate) fn run_under_publication(
         self,
         root: &Path,
@@ -164,6 +174,28 @@ impl PreparedCleanup {
         publication: &crate::out_of_core::SearchProjectionPublishLease,
         analyzer: &crate::SearchAnalyzerLexicon,
         admission: Option<&crate::build_memory::read::ReadAdmission<'_>>,
+    ) -> CleanupResult {
+        self.run_under_publication_with_previous_retention(
+            root,
+            options,
+            task,
+            publication,
+            analyzer,
+            admission,
+            true,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn run_under_publication_with_previous_retention(
+        self,
+        root: &Path,
+        options: SearchProjectionCleanupOptions,
+        task: &RuntimeTaskContext,
+        publication: &crate::out_of_core::SearchProjectionPublishLease,
+        analyzer: &crate::SearchAnalyzerLexicon,
+        admission: Option<&crate::build_memory::read::ReadAdmission<'_>>,
+        keep_previous: bool,
     ) -> CleanupResult {
         let descriptor_operation = hawdb_storage::file_descriptors::FileOpenContext::for_path(root)
             .and_then(|context| context.internal_operation());
@@ -198,9 +230,15 @@ impl PreparedCleanup {
         )
         .and_then(|verified| {
             verified.with_source(|source, generations| {
-                self.run_with_policy(root, generations, options, task, Some(source), |name| {
-                    source.remove(name)
-                })
+                self.run_with_policy_window(
+                    root,
+                    generations,
+                    options,
+                    task,
+                    Some(source),
+                    keep_previous,
+                    |name| source.remove(name),
+                )
             })
         })
         .unwrap_or(CleanupResult {
@@ -258,6 +296,7 @@ impl PreparedCleanup {
         })
     }
 
+    #[cfg(test)]
     fn run_with_policy(
         self,
         root: &Path,
@@ -265,6 +304,20 @@ impl PreparedCleanup {
         options: SearchProjectionCleanupOptions,
         task: &RuntimeTaskContext,
         source: Option<super::source::CleanupSource<'_>>,
+        remove: impl FnMut(&str) -> io::Result<()>,
+    ) -> CleanupResult {
+        self.run_with_policy_window(root, generations, options, task, source, true, remove)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn run_with_policy_window(
+        self,
+        root: &Path,
+        generations: SearchProjectionGenerations,
+        options: SearchProjectionCleanupOptions,
+        task: &RuntimeTaskContext,
+        source: Option<super::source::CleanupSource<'_>>,
+        keep_previous: bool,
         mut remove: impl FnMut(&str) -> io::Result<()>,
     ) -> CleanupResult {
         let descriptor_operation = hawdb_storage::file_descriptors::FileOpenContext::for_path(root)
@@ -299,7 +352,7 @@ impl PreparedCleanup {
             {
                 result.retry_required = true;
             }
-            if !candidate.is_obsolete(&generations) {
+            if !candidate.is_obsolete_with_previous_retention(&generations, keep_previous) {
                 return Ok(());
             }
             if attempts == options.max_delete_attempts.get() {

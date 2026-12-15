@@ -1390,7 +1390,8 @@ impl LexicalProjectionReader {
         )
     }
 
-    pub(super) fn load_captured_manifest_bytes(
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn load_captured_manifest_bytes_with_object(
         bytes: &[u8],
         expected_source_epoch: Option<u64>,
         expected_analyzer_digest: u64,
@@ -1398,6 +1399,7 @@ impl LexicalProjectionReader {
         config: LexicalProjectionConfig,
         file: File,
         generation: u64,
+        captured_object: Option<hawdb_storage::immutable_object::ObjectReference>,
     ) -> Result<Option<Arc<Self>>> {
         if bytes.len() as u64 > config.max_manifest_bytes.get() {
             return Err(HawDBError::Execution(
@@ -1410,7 +1412,7 @@ impl LexicalProjectionReader {
                 "captured lexical generation mismatch".into(),
             ));
         }
-        Self::load_decoded_manifest(
+        Self::load_decoded_manifest_with_object(
             ManifestFile::Held(file),
             manifest,
             expected_source_epoch,
@@ -1419,6 +1421,7 @@ impl LexicalProjectionReader {
             config,
             None,
             None,
+            captured_object,
         )
     }
 
@@ -1432,6 +1435,31 @@ impl LexicalProjectionReader {
         config: LexicalProjectionConfig,
         context: Option<(&BuildMemory, &RuntimeTaskContext)>,
         build_memory: Option<QueryMemoryLease>,
+    ) -> Result<Option<Arc<Self>>> {
+        Self::load_decoded_manifest_with_object(
+            artifact_file,
+            decoded,
+            expected_source_epoch,
+            expected_analyzer_digest,
+            expected_documents_digest,
+            config,
+            context,
+            build_memory,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn load_decoded_manifest_with_object(
+        artifact_file: ManifestFile<'_>,
+        decoded: ManifestBody,
+        expected_source_epoch: Option<u64>,
+        expected_analyzer_digest: u64,
+        expected_documents_digest: u64,
+        config: LexicalProjectionConfig,
+        context: Option<(&BuildMemory, &RuntimeTaskContext)>,
+        build_memory: Option<QueryMemoryLease>,
+        captured_object: Option<hawdb_storage::immutable_object::ObjectReference>,
     ) -> Result<Option<Arc<Self>>> {
         // Bind after the lease so the decoded payload drops first on every early return.
         let manifest = decoded;
@@ -1463,14 +1491,29 @@ impl LexicalProjectionReader {
                 "lexical projection artifact length mismatch".to_string(),
             ));
         }
-        let (length, digest) = match context {
-            Some((memory, task)) => build_manifest::file_digest(&file, memory, task)?,
-            None => file_digest(&file)?,
-        };
-        if length != manifest.artifact_len || digest != manifest.artifact_checksum {
-            return Err(HawDBError::Storage(
-                "lexical projection artifact checksum mismatch".to_string(),
-            ));
+        let skip_full_digest = captured_object.is_some_and(|reference| {
+            reader_admission::known_verified_lexical_checksum(reference)
+                == Some(manifest.artifact_checksum)
+                && hawdb_storage::immutable_object::verified_file_unchanged(reference, &file)
+        });
+        if !skip_full_digest {
+            let (length, digest) = match context {
+                Some((memory, task)) => build_manifest::file_digest(&file, memory, task)?,
+                None => file_digest(&file)?,
+            };
+            if length != manifest.artifact_len || digest != manifest.artifact_checksum {
+                return Err(HawDBError::Storage(
+                    "lexical projection artifact checksum mismatch".to_string(),
+                ));
+            }
+            if let Some(reference) = captured_object
+                && hawdb_storage::immutable_object::verified_file_unchanged(reference, &file)
+            {
+                reader_admission::remember_verified_lexical_checksum(
+                    reference,
+                    manifest.artifact_checksum,
+                );
+            }
         }
         let mut header = [0u8; 24];
         let mut cloned = file.try_clone()?;

@@ -54,6 +54,7 @@ pub struct RaBitQCandidateScanOptions<'a> {
     pub max_working_bytes: usize,
     pub kernel: KernelPreference,
     pub task_context: Option<&'a RuntimeTaskContext>,
+    pub release_mapped_pages: bool,
 }
 
 impl RaBitQCandidateScanOptions<'_> {
@@ -63,6 +64,7 @@ impl RaBitQCandidateScanOptions<'_> {
             max_working_bytes: DEFAULT_RABITQ_SEARCH_MEMORY_BYTES,
             kernel: KernelPreference::Auto,
             task_context: None,
+            release_mapped_pages: false,
         }
     }
 }
@@ -513,7 +515,8 @@ impl RaBitQCandidateProjection {
         let mut scan_options = ProjectionSearchOptions::new()
             .with_max_parallelism(options.max_parallelism)
             .with_max_working_bytes(scan_working_bytes)
-            .with_kernel(options.kernel);
+            .with_kernel(options.kernel)
+            .with_release_mapped_pages(options.release_mapped_pages);
         if let Some(allowed) = &allowed_ordinals {
             scan_options = scan_options.with_allowed_ids(allowed);
         }

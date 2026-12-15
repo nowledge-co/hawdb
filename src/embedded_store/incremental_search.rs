@@ -1087,7 +1087,9 @@ impl EmbeddedStoreHandle {
         };
         // Admit without holding the store guard, so a waiting caller never
         // blocks the writer whose permit it waits for.
-        let permit = std::sync::Arc::new(admit_runtime(&governor, request, &task)?);
+        let admission =
+            admit_search_projection_maintenance_request(&governor, request, &task, false)?;
+        let permit = admission.permit();
         let lock_task = task.clone();
         let task = task.with_memory_reservation(hawdb_core::RuntimeMemoryReservation::new(
             options.working_memory_bytes.get(),
@@ -1113,6 +1115,7 @@ impl EmbeddedStoreHandle {
             Err(error) => return Err(error),
         }
         drop(permit);
+        drop(admission);
         result
     }
 
@@ -1236,7 +1239,7 @@ impl EmbeddedStoreHandle {
     pub(super) fn admit_search_projection_maintenance(
         &self,
         input_bytes: usize,
-    ) -> Result<RuntimePermit> {
+    ) -> Result<SearchProjectionMaintenanceAdmission> {
         self.admit_search_projection_maintenance_context(
             RuntimeWorkPriority::Background,
             input_bytes,
@@ -1252,7 +1255,7 @@ impl EmbeddedStoreHandle {
         priority: RuntimeWorkPriority,
         input_bytes: usize,
         task_context: &RuntimeTaskContext,
-    ) -> Result<RuntimePermit> {
+    ) -> Result<SearchProjectionMaintenanceAdmission> {
         self.admit_search_projection_maintenance_labelled(
             priority,
             input_bytes,
@@ -1269,41 +1272,106 @@ impl EmbeddedStoreHandle {
         input_bytes: usize,
         task_context: &RuntimeTaskContext,
         label: &'static str,
-    ) -> Result<RuntimePermit> {
+    ) -> Result<SearchProjectionMaintenanceAdmission> {
         self.run_requested_search_projection_checkpoint();
         let (governor, request) = {
             let store = self.read_store()?;
             store.search_maintenance_request(priority, input_bytes)
         };
-        // Critical memory pressure refuses Background requests in the
-        // governor. A search publication reserves the search working memory
-        // (256 MiB by default), so selecting the Foreground pool must not
-        // let it through a pressure that always refused it before: it is
-        // refused the same retryable way, and the caller retries or repairs
-        // later. The pressure is checked before queueing and again once the
-        // permit is held (a call that queued while the pressure was normal
-        // is refused if it turned Critical meanwhile; the permit is
-        // released on the refusal).
-        let critical = || {
-            priority == RuntimeWorkPriority::Foreground
-                && governor.snapshot().resources.memory.pressure == RuntimeMemoryPressure::Critical
-        };
-        let refusal = || {
-            HawDBError::RuntimeAdmissionRefused(
-                RuntimeAdmissionRefusal::new("memory_pressure", 1, 0, true)
-                    .with_context("foreground search maintenance under critical memory pressure"),
-            )
-        };
-        if critical() {
-            return Err(refusal());
-        }
-        let permit = admit_runtime(&governor, request.with_label(label), task_context)?;
-        if critical() {
-            drop(permit);
-            return Err(refusal());
-        }
-        Ok(permit)
+        admit_search_projection_maintenance_request(
+            &governor,
+            request.with_label(label),
+            task_context,
+            true,
+        )
     }
+}
+
+/// Admitted search maintenance execution permit together with its up-front
+/// floor memory owner. Keeping `_work` alive for the full operation lets
+/// post-admission working/retained charges draw on the reserved floor rather
+/// than failing behind concurrent readers.
+pub(super) struct SearchProjectionMaintenanceAdmission {
+    // Drop the execution permit before closing the maintenance work owner.
+    permit: std::sync::Arc<RuntimePermit>,
+    _work: hawdb_qos::RuntimeMaintenanceWork,
+}
+
+impl SearchProjectionMaintenanceAdmission {
+    pub(super) fn permit(&self) -> std::sync::Arc<RuntimePermit> {
+        std::sync::Arc::clone(&self.permit)
+    }
+}
+
+fn admit_search_projection_maintenance_request(
+    governor: &RuntimeGovernor,
+    request: RuntimeWorkRequest,
+    task_context: &RuntimeTaskContext,
+    check_foreground_critical: bool,
+) -> Result<SearchProjectionMaintenanceAdmission> {
+    let caller_foreground =
+        check_foreground_critical && request.priority == RuntimeWorkPriority::Foreground;
+    // Critical memory pressure refuses Background requests in the
+    // governor. A search publication reserves the search working memory
+    // (256 MiB by default), so selecting the Foreground pool must not
+    // let it through a pressure that always refused it before: it is
+    // refused the same retryable way, and the caller retries or repairs
+    // later. The pressure is checked before queueing and again once the
+    // permit is held (a call that queued while the pressure was normal
+    // is refused if it turned Critical meanwhile; the permit is
+    // released on the refusal).
+    let critical = || {
+        caller_foreground
+            && governor.snapshot().resources.memory.pressure == RuntimeMemoryPressure::Critical
+    };
+    let refusal = || {
+        HawDBError::RuntimeAdmissionRefused(
+            RuntimeAdmissionRefusal::new("memory_pressure", 1, 0, true)
+                .with_context("foreground search maintenance under critical memory pressure"),
+        )
+    };
+    if critical() {
+        return Err(refusal());
+    }
+    let fitted =
+        request.fitted_to_memory_capacity(governor.snapshot().limits.memory_capacity_bytes);
+    let request = super::handle::prioritized_request(fitted, task_context);
+    let total_bytes = request.memory_bytes;
+    let owner_memory_bytes = total_bytes.min(64 * 1024).min(total_bytes / 2);
+    let floor_bytes = total_bytes.saturating_sub(owner_memory_bytes);
+    let working_ceiling_bytes = floor_bytes.max(1);
+    let wait = task_context.admission_wait();
+    let work = governor
+        .admit_incremental_maintenance_request_with_floor_waiting(
+            request,
+            owner_memory_bytes,
+            floor_bytes,
+            working_ceiling_bytes,
+            task_context.clone(),
+            wait,
+        )
+        .map_err(|error| {
+            if wait == hawdb_core::RuntimeAdmissionWait::Refuse
+                && let hawdb_qos::RuntimeAdmissionWaitError::Refused {
+                    error: ref inner, ..
+                } = error
+                && inner.is_retryable()
+            {
+                governor.record_admission_wait(request, inner.code, 0);
+            }
+            HawDBError::from(error)
+        })?;
+    if critical() {
+        drop(work);
+        return Err(refusal());
+    }
+    let permit = work.execution_permit().ok_or_else(|| {
+        HawDBError::Execution("search maintenance admission lacked an execution permit".into())
+    })?;
+    Ok(SearchProjectionMaintenanceAdmission {
+        permit,
+        _work: work,
+    })
 }
 
 impl EmbeddedStore {

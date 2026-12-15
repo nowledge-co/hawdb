@@ -232,11 +232,20 @@ impl SearchOutOfCoreUnorderedMutationWriter<'_> {
             }
             let bytes = document_bytes(&document)?;
             let admitted = self.inner.writer.memory.admit_document(document)?;
-            let encoded = DocumentEncoding::new_with_context(
-                &admitted,
-                Some(&self.inner.writer.task_context),
-            )?
-            .len() as u64;
+            let encoded = if self.inner.writer.options.storage_format()
+                != crate::out_of_core::SearchOutOfCoreStorageFormat::Compatible
+            {
+                crate::document_encoding::streamed::binary_record_len(
+                    admitted.header(),
+                    admitted.content.len() as u64,
+                )?
+            } else {
+                DocumentEncoding::new_with_context(
+                    &admitted,
+                    Some(&self.inner.writer.task_context),
+                )?
+                .len() as u64
+            };
             self.enqueue(Buffered::Upsert(admitted, encoded), bytes)
         })();
         if result.is_ok() {

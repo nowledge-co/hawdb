@@ -218,7 +218,7 @@ fn identity_imports_match_value_imports_on_random_graphs() {
                 assert_eq!(actual, expected, "{context}");
             }
         }
-        std::fs::remove_dir_all(&directory).ok();
+        let _ = std::fs::remove_dir_all(&directory);
     }
     assert!(
         refused.len() * 10 <= runs,

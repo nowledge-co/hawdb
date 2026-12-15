@@ -25,6 +25,7 @@ fn adaptive_options(request: &SearchCandidateRequest) -> AdaptiveVectorSearchOpt
         compression_mode: effective_search_candidate_mode(request),
         backend_policy: request.adaptive_vector_backend_policy,
         recall_validation_probe: request.recall_validation_probe,
+        release_mapped_pages_after_search: false,
     }
 }
 

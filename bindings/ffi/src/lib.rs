@@ -879,6 +879,9 @@ fn counters_to_json(counters: &hawdb::QueryCounters) -> serde_json::Value {
 /// - `"relational_monotonic_append_fast_path": bool` (default false). Opt-in
 ///   metadata-only INSERT path for RowPage tables whose primary keys arrive
 ///   in increasing order; other inserts fall back to the ordinary path.
+/// - `"release_mapped_pages_after_search": bool` (default false). Opt-in
+///   advisory release (`MADV_DONTNEED` on Unix) of clean resident pages mapped
+///   from immutable read-only vector artifacts after each vector search.
 ///
 /// A read that exceeds a budget fails (`read_budget_exceeded`, or
 /// `resource_budget_exceeded` with a `resource_budget` object) rather than

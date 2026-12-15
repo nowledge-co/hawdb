@@ -19,6 +19,15 @@ use crate::analyzer_stream::{reader::utf8, Control};
 use crate::build_memory::AdmittedHeader;
 use crate::SearchDocumentHeader;
 
+pub(in super::super) struct DecodedRecord {
+    pub(in super::super) header: AdmittedHeader,
+    pub(in super::super) body_offset: u64,
+    pub(in super::super) body_bytes: u64,
+    pub(in super::super) body_is_raw: bool,
+    pub(in super::super) digest_bytes: u64,
+    pub(in super::super) digest_checksum: u64,
+}
+
 pub(in super::super) fn read_record_admitted(
     reader: &mut impl Read,
     length: usize,
@@ -27,7 +36,7 @@ pub(in super::super) fn read_record_admitted(
     memory: &BuildMemory,
     max_metadata_fields: usize,
     task: &RuntimeTaskContext,
-) -> Result<(AdmittedHeader, u64, u64)> {
+) -> Result<DecodedRecord> {
     let admission = Admission::new(memory, max_metadata_fields, task)?;
     let _scratch = memory.spool.reserve(INPUT_BYTES)?;
     let mut frame = FrameReader {
@@ -41,7 +50,7 @@ pub(in super::super) fn read_record_admitted(
         admission: Some(admission),
         consumed: 0,
     };
-    let result = read_header(&mut frame, memory, task, length as u64 / 2);
+    let result = read_header(&mut frame, memory, task, length as u64, expected_checksum);
     frame.position = frame.filled;
     while frame.fill()? {
         frame.position = frame.filled;
@@ -49,29 +58,83 @@ pub(in super::super) fn read_record_admitted(
     if frame.digest.finish() != expected_checksum {
         return Err(frame.invalid("checksum mismatch"));
     }
-    let (header, offset, bytes) = result?;
+    let (header, body_offset, body_bytes, body_is_raw, digest_bytes, digest_checksum) = result?;
     let admission = frame.admission.take().expect("admitted frame");
     // The existing admission owns every header string, vector and map entry.
-    Ok((
-        AdmittedHeader {
+    Ok(DecodedRecord {
+        header: AdmittedHeader {
             header,
             _memory: admission.into_lease(),
         },
-        offset,
-        bytes,
-    ))
+        body_offset,
+        body_bytes,
+        body_is_raw,
+        digest_bytes,
+        digest_checksum,
+    })
 }
 
 fn read_header<R: Read>(
     frame: &mut FrameReader<'_, R>,
     memory: &BuildMemory,
     task: &RuntimeTaskContext,
-    max_body_bytes: u64,
-) -> Result<(SearchDocumentHeader, u64, u64)> {
-    for byte in b"doc\t" {
-        if frame.next()? != Some(*byte) {
-            return Err(frame.invalid("invalid document prefix"));
+    frame_len: u64,
+    frame_checksum: u64,
+) -> Result<(SearchDocumentHeader, u64, u64, bool, u64, u64)> {
+    let mut prefix = [0u8; 4];
+    for slot in &mut prefix {
+        *slot = frame
+            .next()?
+            .ok_or_else(|| frame.invalid("invalid document prefix"))?;
+    }
+    if &prefix == crate::document_encoding::streamed::BINARY_SPOOL_RECORD_PREFIX {
+        let id_len = frame.read_u32()? as usize;
+        let id = frame.read_raw_string(id_len)?;
+        let title_len = frame.read_u32()? as usize;
+        let title = frame.read_raw_string(title_len)?;
+        let body_len = frame.read_u64()?;
+        if body_len > frame.remaining_bytes() {
+            return Err(frame.invalid("body exceeds record length"));
         }
+        let body_offset = frame.consumed;
+        let mut body = BinaryBody {
+            frame,
+            remaining: body_len,
+        };
+        let visited = utf8::visit(
+            &mut body,
+            Control {
+                memory: Some(crate::analyzer_memory::Memory::Build(memory)),
+                task: Some(task),
+                ..Control::default()
+            },
+            frame_len,
+            |_| Ok(()),
+        )?;
+        if visited != body_len {
+            return Err(frame.invalid("binary body length mismatch"));
+        }
+        let embedding = frame.binary_embedding()?;
+        let metadata = frame.binary_metadata()?;
+        let digest_bytes = frame.read_u64()?;
+        let digest_checksum = frame.read_u64()?;
+        frame.end()?;
+        return Ok((
+            SearchDocumentHeader {
+                id,
+                title,
+                embedding,
+                metadata,
+            },
+            body_offset,
+            body_len,
+            true,
+            digest_bytes,
+            digest_checksum,
+        ));
+    }
+    if &prefix != b"doc\t" {
+        return Err(frame.invalid("invalid document prefix"));
     }
     let id = frame.string_column()?;
     let title = frame.string_column()?;
@@ -87,7 +150,7 @@ fn read_header<R: Read>(
             task: Some(task),
             ..Control::default()
         },
-        max_body_bytes,
+        frame_len / 2,
         |_| Ok(()),
     )?;
     let embedding = frame.embedding()?;
@@ -101,7 +164,29 @@ fn read_header<R: Read>(
         },
         body_offset,
         body_bytes,
+        false,
+        frame_len,
+        frame_checksum,
     ))
+}
+
+struct BinaryBody<'a, 'frame, R> {
+    frame: &'a mut FrameReader<'frame, R>,
+    remaining: u64,
+}
+
+impl<R: Read> Read for BinaryBody<'_, '_, R> {
+    fn read(&mut self, output: &mut [u8]) -> io::Result<usize> {
+        if self.remaining == 0 || output.is_empty() {
+            return Ok(0);
+        }
+        let take = (self.remaining.min(output.len() as u64)) as usize;
+        self.frame
+            .read_exact_bytes(&mut output[..take])
+            .map_err(io::Error::other)?;
+        self.remaining -= take as u64;
+        Ok(take)
+    }
 }
 
 struct Body<'a, 'frame, R> {

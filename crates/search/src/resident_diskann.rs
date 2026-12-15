@@ -85,6 +85,13 @@ impl Graph {
         }
     }
 
+    fn release_pages(&self) {
+        match self {
+            Self::Memory(_) => {}
+            Self::File(graph) => graph.release_pages(),
+        }
+    }
+
     fn write_artifact(
         &self,
         output: &mut impl std::io::Write,
@@ -508,6 +515,15 @@ impl ResidentDiskAnn {
                 exact: true,
             })
         };
+        struct ReleaseGuard<'a>(&'a Graph, bool);
+        impl Drop for ReleaseGuard<'_> {
+            fn drop(&mut self) {
+                if self.1 {
+                    self.0.release_pages();
+                }
+            }
+        }
+        let _release_guard = ReleaseGuard(&projection.graph, options.releases_mapped_pages());
         let output = projection
             .graph
             .search(query, limit, candidate_set, graph_options)

@@ -1750,6 +1750,7 @@ fn open_options_and_explain_case() -> Bool {
     ..@hawdb.OpenOptions::default(),
     max_read_result_rows: Some(2),
     relational_monotonic_append_fast_path: true,
+    release_mapped_pages_after_search: true,
   }
   let db = match @hawdb.open_in_memory_with_options(opts) {
     Ok(v) => v

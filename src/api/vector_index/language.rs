@@ -120,6 +120,30 @@ impl VectorIndexLanguageBudget {
 }
 
 impl VectorIndexReadTransaction {
+    /// Explain Cypher against this pinned index without executing the search.
+    pub fn explain_query_with_params(
+        &self,
+        cypher_text: &str,
+        parameters: &std::collections::BTreeMap<String, hawdb_core::Value>,
+    ) -> Result<hawdb_explain::ExplainOutput> {
+        if !matches!(
+            self.definition.target(),
+            VectorIndexTarget::NodeProperty { .. }
+        ) {
+            return Err(invalid(
+                "Cypher vector index search requires a node property index",
+            ));
+        }
+        let mut output = self
+            .source
+            .explain_query_with_params(cypher_text, parameters)?;
+        output
+            .physical_plan
+            .bind_vector_explain_metric(&self.definition)?;
+        output.trace.selected_plan = output.physical_plan.explain(0);
+        Ok(output)
+    }
+
     /// Execute an ordinary Cypher pipeline in the already bound read domain.
     /// Rows are delivered through the engine's validated consumer boundary.
     pub fn query_cypher_streaming(
@@ -152,6 +176,7 @@ impl VectorIndexReadTransaction {
             definition: &self.definition,
             permit,
             task: index_task,
+            release_mapped_pages: self.source.config.release_mapped_pages_after_search,
             output: None,
             error: None,
         };
@@ -176,11 +201,16 @@ struct IndexProvider<'a> {
     definition: &'a VectorIndexDescriptor,
     permit: &'a RuntimePermit,
     task: RuntimeTaskContext,
+    release_mapped_pages: bool,
     output: Option<Arc<VectorIndexRetainedOutput>>,
     error: Option<SearchQueryError>,
 }
 
 impl ExternalReadOperator for IndexProvider<'_> {
+    fn bound_vector_index_descriptor(&self) -> Option<&hawdb_core::VectorIndexDescriptor> {
+        Some(self.definition)
+    }
+
     fn vector_index_definition(
         &mut self,
         index: &str,
@@ -271,7 +301,7 @@ impl IndexProvider<'_> {
                 retryable: false,
             })?;
         let embedding = request.embedding.coordinates().collect::<Vec<_>>();
-        let output = match self.pin.query_vector_index(
+        let output = match self.pin.query_vector_index_with_release_mapped_pages(
             self.permit,
             self.task
                 .clone()
@@ -284,6 +314,7 @@ impl IndexProvider<'_> {
                 mode: request.mode,
                 eligible: request.eligible,
             },
+            self.release_mapped_pages,
         ) {
             Ok(output) => Arc::new(output),
             Err(error) => {

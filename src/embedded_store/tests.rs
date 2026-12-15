@@ -8096,6 +8096,8 @@ mod missing_search_projection_tests;
 mod object_reclamation_tests;
 mod off_lock_checkpoint_tests;
 mod qualified_search_epoch_tests;
+#[cfg(feature = "vector-search")]
+mod release_mapped_pages_tests;
 mod resident_snapshot_admission_tests;
 mod schema_change_log_gap_tests;
 mod schema_checkpoint_settle_tests;

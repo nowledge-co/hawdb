@@ -39,9 +39,13 @@ fn params<const N: usize>(entries: [(&str, Value); N]) -> BTreeMap<String, Value
 /// Each relationship gets two nodes of its own: one outgoing and one incoming
 /// adjacency group per relationship, the worst case for a walk.
 fn load_relationships(db: &mut Database, count: i64) {
+    db.query("CREATE INDEX ON :A(id)").unwrap();
+    db.query("CREATE INDEX ON :B(id)").unwrap();
+    append_relationships(db, count);
+}
+
+fn append_relationships(db: &mut Database, count: i64) {
     const BATCH: i64 = 10_000;
-    db.query("CREATE INDEX ON :A(id)").ok();
-    db.query("CREATE INDEX ON :B(id)").ok();
     let first = match db.query("MATCH (a:A) RETURN count(a) AS c").unwrap().rows[0]["c"] {
         Value::Int(existing) => existing,
         ref other => panic!("count is an integer: {other:?}"),
@@ -291,7 +295,7 @@ fn median_snapshot_time(relationships: i64) -> Duration {
         .collect();
     let checkpointed = median(samples);
     // An uncheckpointed delta on top, as in the issue's measurement.
-    load_relationships(&mut db, 2_000);
+    append_relationships(&mut db, 2_000);
     let samples = (0..400)
         .map(|_| {
             let started = Instant::now();

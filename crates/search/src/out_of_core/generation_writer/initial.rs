@@ -177,6 +177,16 @@ pub(super) fn publish(
         crate::generation_cleanup::once::evidence::Point::AfterCommit,
         &writer.memory,
     );
+    let keep_previous = if writer.drop_resident_snapshot {
+        !super::retire_resident_snapshot_after_publish(
+            &writer.root,
+            publication,
+            &writer.memory,
+            &writer.task_context,
+        )?
+    } else {
+        true
+    };
     let cleanup_admission = writer.memory.host_admission.as_deref().map(|permit| {
         crate::build_memory::read::ReadAdmission {
             memory: &writer.memory,
@@ -184,13 +194,14 @@ pub(super) fn publish(
             permit: crate::build_memory::read::ReadPermit::Governed(permit),
         }
     });
-    let cleanup = cleanup.run_under_publication(
+    let cleanup = cleanup.run_under_publication_with_previous_retention(
         &writer.root,
         writer.options.cleanup_options,
         &writer.task_context,
         publication,
         &writer.options.analyzer_lexicon,
         cleanup_admission.as_ref(),
+        keep_previous,
     );
     report.cleanup_deleted_files = cleanup.deleted_files;
     report.cleanup_pending_files = cleanup.pending_files;

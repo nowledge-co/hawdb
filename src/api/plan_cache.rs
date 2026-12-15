@@ -201,6 +201,21 @@ impl OptimizedQueryPlan {
         }
     }
 
+    pub(super) fn bind_vector_explain_metric(
+        &mut self,
+        definition: &hawdb_core::VectorIndexDescriptor,
+    ) -> Result<()> {
+        self.physical_plan.bind_vector_explain_metric(definition)?;
+        if matches!(self.trace, DeferredPlanTrace::CachedHit { .. }) {
+            let materialized = self.take_trace();
+            self.trace = DeferredPlanTrace::Materialized(Box::new(materialized));
+        }
+        if let DeferredPlanTrace::Materialized(trace) = &mut self.trace {
+            trace.selected_plan = self.physical_plan.explain(0);
+        }
+        Ok(())
+    }
+
     pub(super) fn collect_named_rows(
         &self,
         rows: Vec<crate::executor::Row>,

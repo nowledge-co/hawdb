@@ -95,6 +95,10 @@ func (e *Error) Error() string {
 type OpenOptions struct {
 	// ReadOnly opens an existing database without permitting writes.
 	ReadOnly bool
+	// ReleaseMappedPagesAfterSearch opts into advisory release (MADV_DONTNEED on
+	// Unix) of clean resident pages mapped from immutable read-only vector
+	// artifacts after each vector search completes.
+	ReleaseMappedPagesAfterSearch bool
 }
 
 // Result is one materialized statement result: Columns in declaration
@@ -200,7 +204,11 @@ func OpenReadOnly(path string) (*DB, error) {
 func (lib *Library) Open(path string, opts ...*OpenOptions) (*DB, error) {
 	var optionsJSON string
 	if len(opts) > 0 && opts[0] != nil {
-		data, err := json.Marshal(map[string]any{"read_only": opts[0].ReadOnly})
+		payload := map[string]any{"read_only": opts[0].ReadOnly}
+		if opts[0].ReleaseMappedPagesAfterSearch {
+			payload["release_mapped_pages_after_search"] = true
+		}
+		data, err := json.Marshal(payload)
 		if err != nil {
 			return nil, err
 		}

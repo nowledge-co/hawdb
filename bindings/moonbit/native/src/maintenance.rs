@@ -27,10 +27,12 @@ const OPT_FLAG_READ_ONLY: u32 = 1 << 0;
 const OPT_FLAG_SYNC_ON_CHECKPOINT: u32 = 1 << 1;
 const OPT_FLAG_MONOTONIC_APPEND_FAST_PATH: u32 = 1 << 2;
 const OPT_FLAG_RELATIONAL_ONLY_V9_RECOVERY: u32 = 1 << 3;
+const OPT_FLAG_RELEASE_MAPPED_PAGES_AFTER_SEARCH: u32 = 1 << 4;
 const OPT_KNOWN_FLAGS: u32 = OPT_FLAG_READ_ONLY
     | OPT_FLAG_SYNC_ON_CHECKPOINT
     | OPT_FLAG_MONOTONIC_APPEND_FAST_PATH
-    | OPT_FLAG_RELATIONAL_ONLY_V9_RECOVERY;
+    | OPT_FLAG_RELATIONAL_ONLY_V9_RECOVERY
+    | OPT_FLAG_RELEASE_MAPPED_PAGES_AFTER_SEARCH;
 
 /// Primitive scalar options passed directly across the MoonBit FFI boundary.
 /// `i64::MIN` represents `None` for optional `Int32` ceilings so negative
@@ -121,6 +123,8 @@ pub(crate) fn build_open_options(
     }
     options.config.relational_monotonic_append_fast_path =
         raw.flags & OPT_FLAG_MONOTONIC_APPEND_FAST_PATH != 0;
+    options.config.release_mapped_pages_after_search =
+        raw.flags & OPT_FLAG_RELEASE_MAPPED_PAGES_AFTER_SEARCH != 0;
     let v9_recovery = raw.flags & OPT_FLAG_RELATIONAL_ONLY_V9_RECOVERY != 0;
     options.config.relational_only_v9_recovery = v9_recovery;
     if v9_recovery {

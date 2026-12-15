@@ -93,6 +93,15 @@ impl Projection {
         matches!(self, Self::DiskAnn(_) | Self::AdmittedDiskAnn(_))
     }
 
+    pub(super) fn release_pages(&self) {
+        match self {
+            Self::Ordinary(value) => value.release_pages(),
+            Self::Admitted(value) => value.release_pages(),
+            Self::DiskAnn(value) => value.release_pages(),
+            Self::AdmittedDiskAnn(value) => value.release_pages(),
+        }
+    }
+
     pub(super) fn read_diskann_embedding(
         &self,
         id: u64,

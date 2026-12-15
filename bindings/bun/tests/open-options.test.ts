@@ -101,6 +101,7 @@ describe("Bun open options", () => {
     const writer = library.open(path, {
       durability: "sync_on_checkpoint",
       relationalMonotonicAppendFastPath: true,
+      releaseMappedPagesAfterSearch: true,
     });
     writer.querySQL("CREATE TABLE log (id BIGINT PRIMARY KEY, body TEXT)");
     for (let id = 1; id <= 64; id += 1) {
@@ -134,6 +135,7 @@ describe("Bun open options", () => {
       [{ maxReadResultRows: -1 }, '"max_read_result_rows" must be'],
       [{ maxReadResultPayloadBytes: 0 }, '"max_read_result_payload_bytes" must be a positive integer'],
       [{ relationalMonotonicAppendFastPath: 1 }, '"relational_monotonic_append_fast_path" must be a bool'],
+      [{ releaseMappedPagesAfterSearch: 1 }, '"release_mapped_pages_after_search" must be a bool'],
     ] as const) {
       const error = nativeError(() => library.open(path, options as unknown as OpenOptions));
       expect(error.kind).toBe("invalid_argument");

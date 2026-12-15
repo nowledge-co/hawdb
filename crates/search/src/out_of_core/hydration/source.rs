@@ -44,6 +44,7 @@ struct CaptureContext<'a, 'execution> {
     memory: &'a BuildMemory,
     task: &'a RuntimeTaskContext,
     query: Option<crate::lexical_projection::QueryContext<'execution>>,
+    external_projection: Option<&'a super::super::SegmentVectorProjection>,
 }
 
 impl Source<'static> {
@@ -55,6 +56,20 @@ impl Source<'static> {
         limits: (u64, usize),
         memory: &BuildMemory,
         task: &RuntimeTaskContext,
+    ) -> Result<Self> {
+        Self::capture_with_external(artifact, segment, id, output, limits, memory, task, None)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(in crate::out_of_core) fn capture_with_external(
+        artifact: &SearchOutOfCoreSegmentReader,
+        segment: &SearchSegmentDescriptorEntry,
+        id: &str,
+        output: File,
+        limits: (u64, usize),
+        memory: &BuildMemory,
+        task: &RuntimeTaskContext,
+        external_projection: Option<&super::super::SegmentVectorProjection>,
     ) -> Result<Self> {
         let range = segment
             .payload_range
@@ -69,6 +84,7 @@ impl Source<'static> {
                 memory,
                 task,
                 query: None,
+                external_projection,
             },
             RangeReader {
                 file: &artifact.payload,
@@ -80,6 +96,8 @@ impl Source<'static> {
 }
 
 impl<'execution> Source<'execution> {
+    #[cfg(test)]
+    #[allow(clippy::too_many_arguments)]
     pub(in crate::out_of_core) fn capture_with_read_admission(
         artifact: &SearchOutOfCoreSegmentReader,
         segment: &SearchSegmentDescriptorEntry,
@@ -88,6 +106,29 @@ impl<'execution> Source<'execution> {
         limits: (u64, usize),
         admission: &'execution crate::build_memory::read::ReadAdmission<'_>,
         maximum_artifact_bytes: u64,
+    ) -> Result<Self> {
+        Self::capture_with_read_admission_and_external(
+            artifact,
+            segment,
+            id,
+            output,
+            limits,
+            admission,
+            maximum_artifact_bytes,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(in crate::out_of_core) fn capture_with_read_admission_and_external(
+        artifact: &SearchOutOfCoreSegmentReader,
+        segment: &SearchSegmentDescriptorEntry,
+        id: &str,
+        output: File,
+        limits: (u64, usize),
+        admission: &'execution crate::build_memory::read::ReadAdmission<'_>,
+        maximum_artifact_bytes: u64,
+        external_projection: Option<&super::super::SegmentVectorProjection>,
     ) -> Result<Self> {
         let range = segment
             .payload_range
@@ -123,6 +164,7 @@ impl<'execution> Source<'execution> {
                         query: Some(
                             crate::lexical_projection::QueryContext::from_read_admission(admission),
                         ),
+                        external_projection,
                     },
                     input,
                 )
@@ -140,6 +182,7 @@ impl<'execution> Source<'execution> {
             memory,
             task,
             query,
+            external_projection,
         } = context;
         let retained = memory.retained.reserve(std::mem::size_of::<Self>())?;
         let range = segment
@@ -160,11 +203,12 @@ impl<'execution> Source<'execution> {
         )?;
         if receipt.header.embedding.is_none() && artifact.vector_storage.is_deduplicated() {
             let wanted = BTreeSet::from([id]);
-            let mut external = artifact.read_external_embeddings_by_ids(
+            let mut external = artifact.read_external_embeddings_by_ids_with(
                 segment,
                 None,
                 Some(&wanted),
                 Some(task),
+                external_projection,
             )?;
             if let Some(embedding) = external.remove(id) {
                 receipt.header.header.embedding = Some(embedding);

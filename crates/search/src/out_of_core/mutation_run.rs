@@ -1012,6 +1012,7 @@ pub(super) struct TargetValidationContext<'a, 'execution> {
     )>,
     pub(super) source: Option<&'a super::captured_cleanup::Source<'a>>,
     pub(super) capture: Option<&'a super::root_registry::PendingCapture<'a, 'execution>>,
+    pub(super) active_manifest: Option<&'a super::SearchOutOfCoreManifestBody>,
     pub(super) segment_manifests: Option<&'a [super::SearchOutOfCoreSegmentManifest]>,
     pub(super) cache_mode: TargetValidationCacheMode,
 }
@@ -1029,9 +1030,12 @@ pub(super) fn validate_targets_with_admission<'a>(
         admission,
         source: cleanup_source,
         capture,
+        active_manifest,
         segment_manifests,
         cache_mode,
     } = context;
+    #[cfg(not(feature = "vector-search"))]
+    let _ = active_manifest;
     let mut runs = runs.peekable();
     if runs.peek().is_none() {
         return Ok(());
@@ -1073,6 +1077,11 @@ pub(super) fn validate_targets_with_admission<'a>(
         Option<hawdb_storage::file_io::File>,
     )> = None;
     let max_read_bytes = admission.map_or(u64::MAX, |(_, maximum)| maximum);
+    #[cfg(feature = "vector-search")]
+    let mut external_projections: std::collections::BTreeMap<
+        usize,
+        super::SegmentVectorProjection,
+    > = std::collections::BTreeMap::new();
     for run in runs {
         let mut vector_retractions = 0usize;
         let run_analyzer_digest = run.0.body.analyzer_digest;
@@ -1211,9 +1220,35 @@ pub(super) fn validate_targets_with_admission<'a>(
                 config.max_uncompressed_segment_bytes.get(),
                 config.max_document_header_bytes.get(),
             );
+            #[cfg(feature = "vector-search")]
+            let external_projection = {
+                if artifact.vector_storage.is_deduplicated()
+                    && artifact.rabitq_projection.is_none()
+                    && let (Some(active_manifest), Some(seg_manifests)) =
+                        (active_manifest, segment_manifests)
+                    && seg_manifests[seg_index].diskann_source_digest.is_some()
+                    && !external_projections.contains_key(&seg_index)
+                    && let Some(opened) = super::open_segment_vector_projection(
+                        root,
+                        capture,
+                        cleanup_source,
+                        active_manifest,
+                        &seg_manifests[seg_index],
+                        config.max_vector_search_working_bytes.get(),
+                        admission.map(|(admission, _)| admission),
+                        max_read_bytes,
+                        false,
+                    )?
+                {
+                    external_projections.insert(seg_index, opened);
+                }
+                external_projections.get(&seg_index)
+            };
+            #[cfg(not(feature = "vector-search"))]
+            let external_projection: Option<&super::SegmentVectorProjection> = None;
             let source = match admission {
                 Some((admission, maximum)) => {
-                    super::hydration::source::Source::capture_with_read_admission(
+                    super::hydration::source::Source::capture_with_read_admission_and_external(
                         artifact,
                         &artifact.descriptor.segments[position],
                         id,
@@ -1221,9 +1256,10 @@ pub(super) fn validate_targets_with_admission<'a>(
                         limits,
                         admission,
                         maximum,
+                        external_projection,
                     )?
                 }
-                None => super::hydration::source::Source::capture(
+                None => super::hydration::source::Source::capture_with_external(
                     artifact,
                     &artifact.descriptor.segments[position],
                     id,
@@ -1231,6 +1267,7 @@ pub(super) fn validate_targets_with_admission<'a>(
                     limits,
                     memory,
                     task,
+                    external_projection,
                 )?,
             };
             let length = artifact.lexical_projection.source_retraction(

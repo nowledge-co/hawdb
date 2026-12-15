@@ -15,8 +15,7 @@ On a governor with one Background slot: a thread that holds the slot for
 checkpoints complete; the hammer sees `queued_ahead`; on main zero complete
 in 20 s); with two Background waiters queued first, the owner queues as the
 third waiter and the earlier waiters are admitted in order before the
-checkpoints complete. The close case reserves the only slot before setup DDL
-can start a checkpoint. Closing the database while the owner is queued returns
+checkpoints complete; closing the database while the owner is queued returns
 promptly and leaves no queued waiter and only the test's own permit. The
 #1947 cases still show the owner proceeding beside a waiter short of
 Foreground I/O it never uses.

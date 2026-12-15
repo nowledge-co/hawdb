@@ -834,6 +834,7 @@ pub struct RuntimePermit {
     io_wave_controller: OnceLock<Arc<dyn RuntimeIoWaveController>>,
     process_memory_reservation: Option<ProcessMemoryReservation>,
     memory_controller: Option<Arc<working_memory::GovernorMemoryController>>,
+    maintenance_memory: Option<Arc<working_memory::GovernorMemoryController>>,
     memory_target: OnceLock<Arc<memory_target::GovernorMemoryTarget>>,
     /// This permit's entry in the governor's active Background tasks.
     background_task: Option<u64>,
@@ -1398,6 +1399,7 @@ impl RuntimeGovernor {
                             io_wave_controller: OnceLock::new(),
                             process_memory_reservation,
                             memory_controller,
+                            maintenance_memory: None,
                             background_task,
                             released: false,
                         }),
@@ -1793,8 +1795,14 @@ impl RuntimePermit {
 
     /// Carries the admitted CPU, memory, and I/O ceilings into the execution tree.
     pub fn bind_task_context(&self, context: RuntimeTaskContext) -> RuntimeTaskContext {
-        let permit_reservation =
-            RuntimeMemoryReservation::new(self.request.memory_bytes, self.request.result_bytes);
+        let permit_reservation = match &self.maintenance_memory {
+            Some(controller) => {
+                RuntimeMemoryReservation::new(controller.ceiling(), self.request.result_bytes)
+            }
+            None => {
+                RuntimeMemoryReservation::new(self.request.memory_bytes, self.request.result_bytes)
+            }
+        };
         let execution_reservation = context
             .memory_reservation()
             .map_or(permit_reservation, |parent_reservation| {
@@ -1808,7 +1816,11 @@ impl RuntimePermit {
             .bind_cpu_and_io(context)
             .with_memory_reservation(execution_reservation)
             .with_memory_target(memory_target);
-        match &self.memory_controller {
+        match self
+            .memory_controller
+            .as_ref()
+            .or(self.maintenance_memory.as_ref())
+        {
             Some(controller) => context.with_memory_controller(Arc::new(
                 working_memory::GovernorMemoryBinding(controller.clone()),
             )),

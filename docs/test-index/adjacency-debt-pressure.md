@@ -50,6 +50,7 @@ on replacement: 0 instead of 2).
 Both suppress the debug assertions with a thread-local test hook
 (`expect_maintained_weight_drift_for_test`) and also pass in release.
 
+The initial load checks creation of both endpoint indexes. The delta reuses them.
 `storage_pressure_snapshot_cost_does_not_grow_with_relationships` is
 `#[ignore]`d (it loads 200,000 relationships, release only): it prints the
 p50 of 400 snapshots at 10k, 50k and 200k relationships, checkpointed and with

@@ -103,12 +103,25 @@ fn page_bounded_admission(handle: &EmbeddedStoreHandle) -> usize {
 fn snapshot_hybrid_without_rank_window_is_refused_above_admitted_working_memory() {
     let (small, vector_exact) = {
         let (_root, handle) = store("ooc-working-measure", LARGE_BUDGET);
-        let vector_exact = requests()
+        let measured_vector_exact = requests()
             .into_iter()
             .find(|(name, _)| *name == "vector exact")
             .map(|(_, request)| charged_bytes(&snapshot_search(&handle, &request).unwrap()))
-            .unwrap();
-        (page_bounded_admission(&handle), vector_exact as usize)
+            .unwrap() as usize;
+        // Exact vector scoring also enforces the duplicate-ID entry floor (`working_bytes / 256`),
+        // which can exceed the measured QueryMemoryAccount peak under CompactDeduplicated.
+        let id_cap_floor = handle
+            .read_store()
+            .unwrap()
+            .out_of_core_search_projection()
+            .unwrap()
+            .reader
+            .document_count()
+            * 256;
+        (
+            page_bounded_admission(&handle),
+            measured_vector_exact.max(id_cap_floor),
+        )
     };
     // Vector-only reads are served within the exact read's measured admission.
     {

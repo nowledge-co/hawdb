@@ -18,7 +18,7 @@ use crate::build_control::checkpoint;
 use crate::error::{HawDBError, Result};
 use crate::SearchDocument;
 use crate::SearchProjectionRow;
-use hawdb_core::RuntimeTaskContext;
+use hawdb_core::{RuntimeMemoryPermit, RuntimeTaskContext};
 use hawdb_executor::{QueryMemoryAccount, QueryMemoryClass, QueryMemoryLease, QueryMemoryLedger};
 use std::borrow::Borrow;
 use std::mem::size_of;
@@ -95,6 +95,26 @@ pub(crate) mod path;
 pub(crate) mod read;
 pub(crate) mod reserved;
 pub(crate) mod shared;
+
+#[derive(Debug)]
+pub(crate) enum HostMemoryReservation {
+    Retained(hawdb_qos::RuntimeRetainedMemory),
+    Incremental(Box<dyn RuntimeMemoryPermit>),
+}
+
+impl HostMemoryReservation {
+    /// Reserves `bytes` against an incremental maintenance work owner's
+    /// up-front floor when present, otherwise directly against the governor.
+    pub(crate) fn reserve(
+        permit: &hawdb_qos::RuntimePermit,
+        bytes: u64,
+    ) -> std::result::Result<Self, hawdb_qos::RuntimeAdmissionError> {
+        if let Some(incremental) = permit.reserve_incremental_maintenance_memory(bytes)? {
+            return Ok(Self::Incremental(incremental));
+        }
+        permit.reserve_retained_memory(bytes).map(Self::Retained)
+    }
+}
 
 #[derive(Debug, Clone)]
 pub(crate) struct BuildMemory {

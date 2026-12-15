@@ -119,8 +119,12 @@ fn repeated_labels(count: usize, json: bool) -> (usize, usize) {
 #[test]
 fn generation_descriptor_does_not_collect_repeated_labels() {
     round_trip(1024, false);
+    // CompactDeduplicated scales both content and metadata FrameEncoder Zstd
+    // workspaces with small block sizes below ~1 MiB; comparing 128K vs 512K
+    // labels keeps total allocations strictly within the 8x growth bound
+    // while still catching any per-label collection.
     let results = [false, true].map(|json| {
-        let [small, large] = [32 * 1024, 128 * 1024].map(|count| repeated_labels(count, json));
+        let [small, large] = [128 * 1024, 512 * 1024].map(|count| repeated_labels(count, json));
         (json, small, large)
     });
     for (json, small, large) in results {

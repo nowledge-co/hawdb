@@ -741,7 +741,7 @@ impl<S: crate::executor::ExecutionStore> DatabaseReadTransaction<S> {
         query_runtime::query_runtime_checkpoint(task_context)?;
         let work_request =
             query_work_request_for_statement(&self.system_variables, &explain.statement)?;
-        let optimized = self.optimized_query_plan_for_request(
+        let mut optimized = self.optimized_query_plan_for_request(
             cypher_text,
             &explain.statement,
             parameters,
@@ -749,6 +749,9 @@ impl<S: crate::executor::ExecutionStore> DatabaseReadTransaction<S> {
             PlanTraceMode::Bound,
             options.scoring,
         )?;
+        if let Some(definition) = external.bound_vector_index_descriptor() {
+            optimized.bind_vector_explain_metric(definition)?;
+        }
         let inner_statement_kind = statement_kind(statement_body(&explain.statement));
         if explain.analyze {
             if executor::requires_write_access(&optimized.physical_plan) {
@@ -1522,6 +1525,7 @@ impl<S: crate::executor::ExecutionStore> DatabaseReadTransaction<S> {
             store: &self.store,
             compressed_vector_search_mode: self.config.compressed_vector_search_mode,
             adaptive_vector_backend_policy: self.config.adaptive_vector_backend_policy,
+            release_mapped_pages_after_search: self.config.release_mapped_pages_after_search,
             query_memory_budget: self.config.execution_memory.query_memory_bytes,
             result_payload_budget: self
                 .config
@@ -1541,6 +1545,7 @@ impl<S: crate::executor::ExecutionStore> DatabaseReadTransaction<S> {
             store: &self.store,
             compressed_vector_search_mode: self.config.compressed_vector_search_mode,
             adaptive_vector_backend_policy: self.config.adaptive_vector_backend_policy,
+            release_mapped_pages_after_search: self.config.release_mapped_pages_after_search,
             query_memory_budget: self.config.execution_memory.query_memory_bytes,
             result_payload_budget: self
                 .config
@@ -1586,6 +1591,7 @@ impl<S: crate::executor::ExecutionStore> DatabaseReadTransaction<S> {
             store: &self.store,
             compressed_vector_search_mode: self.config.compressed_vector_search_mode,
             adaptive_vector_backend_policy: self.config.adaptive_vector_backend_policy,
+            release_mapped_pages_after_search: self.config.release_mapped_pages_after_search,
             query_memory_budget,
             result_payload_budget: result,
         }
