@@ -811,6 +811,214 @@ fn vector_index_cypher_explain_uses_the_pinned_metric() {
 }
 
 #[test]
+fn vector_index_cypher_external_explain_uses_the_pinned_metric() {
+    use crate::api::query_runtime::{parse_runtime_execution, QueryExecutionOptions};
+    use crate::executor::{ExternalReadOperator, NoExternalReadOperator};
+    use hawdb_core::VectorIndexDescriptor;
+
+    struct BoundDescriptorExternal<'a>(&'a VectorIndexDescriptor);
+    impl ExternalReadOperator for BoundDescriptorExternal<'_> {
+        fn bound_vector_index_descriptor(&self) -> Option<&VectorIndexDescriptor> {
+            Some(self.0)
+        }
+
+        fn execute_vector_seed(
+            &mut self,
+            request: hawdb_executor::VectorSeedExecutionRequest<'_>,
+        ) -> crate::Result<hawdb_executor::VectorSeedExecutionOutput> {
+            NoExternalReadOperator.execute_vector_seed(request)
+        }
+    }
+
+    let explain_query = "EXPLAIN CALL vector_index_search('docs', $q, candidates := 8, topK := 1) YIELD node, distance RETURN distance";
+    let mismatched_explain = explain_query.replace("'docs'", "'other'");
+    let parameters =
+        BTreeMap::from([("q".into(), Value::Vector(Vector::new(&[1.0, 0.0]).unwrap()))]);
+
+    let assert_explain_row = |output: &crate::QueryOutput, expected_metric: &str| -> String {
+        assert_eq!(output.rows.len(), 1);
+        let row = &output.rows[0];
+        let Some(Value::String(plan)) = row.get("plan") else {
+            panic!("missing plan column: {row:?}");
+        };
+        let Some(Value::String(selected_plan)) = row.get("selected_plan") else {
+            panic!("missing selected_plan column: {row:?}");
+        };
+        let Some(Value::String(fingerprint)) = row.get("selected_plan_fingerprint") else {
+            panic!("missing selected_plan_fingerprint column: {row:?}");
+        };
+        assert!(plan.contains(expected_metric), "{plan}");
+        assert!(selected_plan.contains(expected_metric), "{selected_plan}");
+        fingerprint.clone()
+    };
+
+    for (distance, label) in [
+        (VectorDistance::Cosine, "metric=cosine"),
+        (VectorDistance::Euclidean, "metric=euclidean"),
+    ] {
+        let fixture = Fixture::new();
+        let mut db = fixture.database();
+        db.query("CREATE NODE TABLE Document").unwrap();
+        db.query("CREATE PROPERTY ON NODE TABLE Document(embedding) TYPE VECTOR(2)")
+            .unwrap();
+        db.query_with_params("CREATE (:Document {embedding: $q})", &parameters)
+            .unwrap();
+        let consumer = db
+            .create_vector_index(
+                "docs",
+                &VectorIndexField::NodeProperty {
+                    table: "Document".into(),
+                    property: "embedding".into(),
+                },
+                fixture.0.join("index"),
+                registration(),
+                VectorIndexBuildOptions {
+                    distance,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let permit = db
+            .search_projection_consumer_read_permit(
+                RuntimeWorkRequest::foreground_query(128 << 20, 4 << 20).with_io_wave_slots(1),
+            )
+            .unwrap();
+        let mut read = db
+            .begin_read_transaction()
+            .unwrap()
+            .bind_vector_index(&consumer, &permit)
+            .unwrap();
+        let definition = read.definition().clone();
+
+        // 1. Non-streaming read-transaction EXPLAIN route (`src/api/read.rs`).
+        let mut bound_external = BoundDescriptorExternal(&definition);
+        let (first_read, _) = read
+            .source
+            .query_prepared_request_traced_internal(
+                explain_query,
+                parse_runtime_execution(explain_query).unwrap(),
+                &parameters,
+                QueryExecutionOptions::for_bounded_read(None, None, None),
+                &mut bound_external,
+            )
+            .unwrap();
+        let first_read_fp = assert_explain_row(&first_read, label);
+
+        // Repeated request stays consistent and keeps the VectorIndexSearch cache-bypass policy.
+        let (second_read, _) = read
+            .source
+            .query_prepared_request_traced_internal(
+                explain_query,
+                parse_runtime_execution(explain_query).unwrap(),
+                &parameters,
+                QueryExecutionOptions::for_bounded_read(None, None, None),
+                &mut bound_external,
+            )
+            .unwrap();
+        let second_read_fp = assert_explain_row(&second_read, label);
+        assert_eq!(
+            second_read.rows[0].get("plan_cache_lookup"),
+            Some(&Value::String("bypass".into()))
+        );
+        assert_eq!(first_read_fp, second_read_fp);
+
+        // Unbound EXPLAIN after bound requests still reports metric=unbound.
+        let (unbound_read, _) = read
+            .source
+            .query_prepared_request_traced_internal(
+                explain_query,
+                parse_runtime_execution(explain_query).unwrap(),
+                &parameters,
+                QueryExecutionOptions::for_bounded_read(None, None, None),
+                &mut NoExternalReadOperator,
+            )
+            .unwrap();
+        let unbound_read_fp = assert_explain_row(&unbound_read, "metric=unbound");
+        assert_eq!(first_read_fp, unbound_read_fp);
+
+        let mismatch_err = read
+            .source
+            .query_prepared_request_traced_internal(
+                &mismatched_explain,
+                parse_runtime_execution(&mismatched_explain).unwrap(),
+                &parameters,
+                QueryExecutionOptions::for_bounded_read(None, None, None),
+                &mut bound_external,
+            )
+            .err()
+            .expect("mismatched index must fail on read EXPLAIN");
+        assert!(
+            mismatch_err
+                .to_string()
+                .contains("query index differs from the bound index definition"),
+            "{mismatch_err}"
+        );
+        drop(read);
+
+        // 2. Non-streaming database EXPLAIN route (`src/api/query_runtime.rs`).
+        let (first_db, _) = db
+            .query_with_params_trace_and_external_with_context(
+                explain_query,
+                &parameters,
+                true,
+                &mut bound_external,
+                None,
+                None,
+            )
+            .unwrap();
+        let first_db_fp = assert_explain_row(&first_db, label);
+
+        let (second_db, _) = db
+            .query_with_params_trace_and_external_with_context(
+                explain_query,
+                &parameters,
+                true,
+                &mut bound_external,
+                None,
+                None,
+            )
+            .unwrap();
+        let second_db_fp = assert_explain_row(&second_db, label);
+        assert_eq!(
+            second_db.rows[0].get("plan_cache_lookup"),
+            Some(&Value::String("bypass".into()))
+        );
+        assert_eq!(first_db_fp, second_db_fp);
+
+        let (unbound_db, _) = db
+            .query_with_params_trace_and_external_with_context(
+                explain_query,
+                &parameters,
+                true,
+                &mut NoExternalReadOperator,
+                None,
+                None,
+            )
+            .unwrap();
+        let unbound_db_fp = assert_explain_row(&unbound_db, "metric=unbound");
+        assert_eq!(first_db_fp, unbound_db_fp);
+
+        let db_mismatch_err = db
+            .query_with_params_trace_and_external_with_context(
+                &mismatched_explain,
+                &parameters,
+                true,
+                &mut bound_external,
+                None,
+                None,
+            )
+            .err()
+            .expect("mismatched index must fail on database EXPLAIN");
+        assert!(
+            db_mismatch_err
+                .to_string()
+                .contains("query index differs from the bound index definition"),
+            "{db_mismatch_err}"
+        );
+    }
+}
+
+#[test]
 fn vector_index_cypher_pipeline_preserves_distance_window_and_canonical_traversal() {
     use crate::{QueryRequest, VectorIndexLanguageBudget};
     let fixture = Fixture::new();
