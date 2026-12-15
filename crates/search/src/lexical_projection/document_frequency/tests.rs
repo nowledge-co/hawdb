@@ -1072,7 +1072,7 @@ fn document_run_partial_writes_flush_failures_and_unwind_cleanup() {
     }
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         let mut pool = SpillRuns::new(&root.0, 1, Default::default());
-        write_run(
+        let _ = write_run(
             [Ok(record("alpha", 0, 1, TokenOccurrence::Repeated, 2))],
             &mut pool,
             &mut FaultIo {
@@ -1080,8 +1080,7 @@ fn document_run_partial_writes_flush_failures_and_unwind_cleanup() {
                 flush_error: false,
                 panic_write: true,
             },
-        )
-        .ok();
+        );
     }));
     assert!(result.is_err());
     assert_eq!(root.entries(), 0);

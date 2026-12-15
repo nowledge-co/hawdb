@@ -1634,11 +1634,10 @@ fn hawdb_lightning_publish_staging_usage() -> String {
 }
 
 fn parse_hawdb_lightning_publish_staging_args(
-    args: impl Iterator<Item = String>,
+    mut args: impl Iterator<Item = String>,
 ) -> Result<(HawDBLightningPublishOptions, String, String)> {
     let mut options = HawDBLightningPublishOptions::default();
     let mut positional = Vec::new();
-    let mut args = args.peekable();
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--require-state-marker" => {
