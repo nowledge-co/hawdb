@@ -96,9 +96,9 @@ pub(super) unsafe fn score<const FOUR_BIT: bool>(codes: &[u8], query: &[f32]) ->
             );
             values = _mm256_add_ps(values, _mm256_cvtepi32_ps(extra));
         }
+        let mut products = [0.0f32; 8];
         // SAFETY: as_chunks guarantees eight readable f32 values; loadu
         // does not require alignment. The output array has eight writable lanes.
-        let mut products = [0.0f32; 8];
         unsafe {
             _mm256_storeu_ps(
                 products.as_mut_ptr(),

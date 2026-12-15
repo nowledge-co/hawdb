@@ -89,6 +89,12 @@ const SYNCHRONOUS_NONALERT: u32 = 0x20;
 const OPEN_REPARSE_POINT: u32 = 0x0020_0000;
 const ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
 
+fn ntstatus_to_io_error(status: i32) -> io::Error {
+    // SAFETY: `RtlNtStatusToDosError` is a pure NTSTATUS-to-Win32 error translation taking only an integer.
+    let code = unsafe { status_to_error(status) } as i32;
+    io::Error::from_raw_os_error(code)
+}
+
 pub(super) fn link_child_new(
     source: &std::fs::File,
     source_name: ChildName<'_>,
@@ -145,9 +151,7 @@ pub(super) fn link_child_new(
         )
     };
     if result < 0 {
-        Err(io::Error::from_raw_os_error(
-            unsafe { status_to_error(result) } as i32,
-        ))
+        Err(ntstatus_to_io_error(result))
     } else {
         Ok(())
     }
@@ -266,10 +270,7 @@ pub(super) fn replace_control(
         )
     };
     if result < 0 {
-        // SAFETY: converts the returned NTSTATUS without dereferencing pointers.
-        Err(io::Error::from_raw_os_error(
-            unsafe { status_to_error(result) } as i32,
-        ))
+        Err(ntstatus_to_io_error(result))
     } else {
         Ok(())
     }
@@ -428,10 +429,7 @@ fn relative_open_encoded_raw(
         )
     };
     if result < 0 {
-        // SAFETY: pure documented NTSTATUS-to-Win32 error conversion.
-        return Err(io::Error::from_raw_os_error(
-            unsafe { status_to_error(result) } as i32,
-        ));
+        return Err(ntstatus_to_io_error(result));
     }
     if handle.is_null() || handle == std::ptr::without_provenance_mut(usize::MAX) {
         return Err(io::Error::other(
@@ -595,11 +593,10 @@ fn visit_native_units(
             return Ok(());
         } // STATUS_NO_MORE_FILES
         if result != 0 {
-            // SAFETY: pure NTSTATUS translation; overflow/pending are errors,
-            // never a successfully truncated enumeration.
+            // Overflow/pending are errors, never a successfully truncated enumeration.
             return Err(report_cursor_error(
                 "query directory entries",
-                io::Error::from_raw_os_error(unsafe { status_to_error(result) } as i32),
+                ntstatus_to_io_error(result),
             ));
         }
         // SAFETY: fixed initialized scratch, borrowed only until next query.

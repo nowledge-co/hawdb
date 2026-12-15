@@ -896,10 +896,8 @@ fn native_os_limit_releases_descriptor_reservations_for_retry() {
         rlim_max: 0,
     };
     // SAFETY: The pointer refers to a writable, correctly sized rlimit value.
-    assert_eq!(
-        unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) },
-        0
-    );
+    let rc = unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) };
+    assert_eq!(rc, 0);
     let _restore = RestoreLimit(limit);
     limit.rlim_cur = limit.rlim_cur.min(64);
     assert!(limit.rlim_cur > native_before as libc::rlim_t + 4);

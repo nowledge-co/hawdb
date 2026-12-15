@@ -212,10 +212,11 @@ mod avx2 {
         vecs: WindowVectors,
     ) -> bool {
         let hptr = haystack.as_ptr();
-        // SAFETY: caller guarantees `start + last_off + 32 <= haystack.len()`.
+        // SAFETY: caller guarantees `start + last_off + 32 <= haystack.len()` and AVX2 is enabled.
         let first_blk = unsafe {
             _mm256_or_si256(_mm256_loadu_si256(hptr.add(start).cast()), vecs.vfirst_mask)
         };
+        // SAFETY: caller guarantees `start + last_off + 32 <= haystack.len()` and AVX2 is enabled.
         let last_blk = unsafe {
             _mm256_or_si256(
                 _mm256_loadu_si256(hptr.add(start + last_off).cast()),
