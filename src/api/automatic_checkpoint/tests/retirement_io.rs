@@ -175,7 +175,7 @@ fn invalid_retirement_runtime_fails_closed_and_preserves_published_data() {
         let retired = state.retired.as_mut().unwrap();
         std::mem::replace(
             &mut retired.selected,
-            other.checkpoint_reclamation_context().unwrap(),
+            Box::new(other.checkpoint_reclamation_context().unwrap()),
         )
     };
     drop(replaced);

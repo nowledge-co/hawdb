@@ -96,13 +96,13 @@ impl OverflowReaderCache {
         physical_generation: u64,
         path: &Path,
     ) -> Result<Arc<File>, RelationalOverflowPublicationError> {
-        if let Some(file) = self
+        let cached = self
             .immutable_extents
             .lock()
             .unwrap_or_else(|error| error.into_inner())
             .get(&physical_generation)
-            .cloned()
-        {
+            .cloned();
+        if let Some(file) = cached {
             return Ok(file);
         }
         let opened = File::open(path).map_err(durability("open overflow extent artifact"))?;
@@ -279,13 +279,13 @@ impl RelationalOverflowRootReader {
             if self.manifest.extent_count == 0 {
                 return Ok(None);
             }
-            if let Some(cached) = self
+            let cached = self
                 .cache
                 .descriptors
                 .read()
                 .unwrap_or_else(|error| error.into_inner())
-                .get_by_digest(digest)
-            {
+                .get_by_digest(digest);
+            if let Some(cached) = cached {
                 return Ok(Some(cached));
             }
             let mut descriptors_file: Option<Arc<File>> = None;
@@ -293,13 +293,13 @@ impl RelationalOverflowRootReader {
                 RelationalOverflowExtentDescriptor,
                 RelationalOverflowPublicationError,
             > {
-                if let Some(cached) = self
+                let cached = self
                     .cache
                     .descriptors
                     .read()
                     .unwrap_or_else(|error| error.into_inner())
-                    .get_by_ordinal(ordinal)
-                {
+                    .get_by_ordinal(ordinal);
+                if let Some(cached) = cached {
                     return Ok(cached);
                 }
                 let file = match &descriptors_file {

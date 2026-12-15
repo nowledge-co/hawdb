@@ -628,7 +628,7 @@ impl OwnerProgress {
 
 #[derive(Debug)]
 pub(super) struct Source {
-    store: GraphStore,
+    store: Box<GraphStore>,
     catalog: Catalog,
     planned_memory: Option<(CheckpointSourceIdentity, u64)>,
     preparing: Option<Preparing>,
@@ -650,7 +650,7 @@ impl Drop for SourceRetirementProbe {
 impl Source {
     fn capture(store: &GraphStore, catalog: &Catalog) -> Self {
         Self {
-            store: store.checkpoint_source(),
+            store: Box::new(store.checkpoint_source()),
             catalog: catalog.clone(),
             planned_memory: None,
             preparing: None,
@@ -690,23 +690,23 @@ struct Preparing {
 #[derive(Debug)]
 struct Pending {
     // Private state dies before its admission, including on manual invalidation.
-    candidate: CheckpointCandidate,
+    candidate: Box<CheckpointCandidate>,
     admission: Admission,
 }
 
 #[derive(Debug)]
 struct Selected {
-    store: GraphStore,
+    store: Box<GraphStore>,
     expected: CheckpointSourceIdentity,
-    candidate: CheckpointCandidate,
+    candidate: Box<CheckpointCandidate>,
     admission: Admission,
 }
 
 #[derive(Debug)]
 struct Retired {
-    old: GraphStore,
-    selected: CheckpointReclamationContext,
-    candidate: CheckpointCandidate,
+    old: Box<GraphStore>,
+    selected: Box<CheckpointReclamationContext>,
+    candidate: Box<CheckpointCandidate>,
     admission: Admission,
 }
 
@@ -1032,12 +1032,14 @@ impl Drop for PublicationRequest<'_> {
 impl Control {
     fn frontend_now(&self) -> Instant {
         #[cfg(test)]
-        if let Some(now) = *self
-            .frontend_clock
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
         {
-            return now;
+            let now = *self
+                .frontend_clock
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            if let Some(now) = now {
+                return now;
+            }
         }
         Instant::now()
     }
@@ -1709,8 +1711,8 @@ impl Control {
             })
             .and_then(|context| {
                 store
-                    .adopt_selected_checkpoint(selected_store, selected.expected)
-                    .map(|old| (old, context))
+                    .adopt_selected_checkpoint(*selected_store, selected.expected)
+                    .map(|old| (Box::new(old), Box::new(context)))
             }) {
             Ok(value) => value,
             Err(error) => {
@@ -2738,8 +2740,11 @@ fn run(
                     feature = "test-support",
                     not(target_arch = "wasm32")
                 ))]
-                if let Some(limit) = control.lock()?.candidate_delta_limit_for_test {
-                    candidate.set_max_out_of_core_delta_bytes_for_test(Some(limit));
+                {
+                    let limit = control.lock()?.candidate_delta_limit_for_test;
+                    if let Some(limit) = limit {
+                        candidate.set_max_out_of_core_delta_bytes_for_test(Some(limit));
+                    }
                 }
                 #[cfg(all(test, feature = "background-maintenance", not(target_arch = "wasm32")))]
                 {
@@ -3453,7 +3458,7 @@ fn next_work_delay(state: &State, max_age: Duration, now: Instant) -> Option<Dur
     }
 }
 
-type PreparationResult = Result<Option<(CheckpointCandidate, Admission)>>;
+type PreparationResult = Result<Option<(Box<CheckpointCandidate>, Admission)>>;
 
 fn scheduled_prepare(
     executor: &Scheduler,
@@ -3537,7 +3542,7 @@ fn prepare(
     governor: &RuntimeGovernor,
     task: &RuntimeTaskContext,
     report: &mut PreparationReport,
-) -> Result<Option<(CheckpointCandidate, Admission)>> {
+) -> PreparationResult {
     report.admission_denial = None;
     report.memory_denial = None;
     report.operation_failed = false;
@@ -3629,7 +3634,7 @@ fn continue_preparation(
     scheduler: &LocalQosScheduler,
     task: &RuntimeTaskContext,
     report: &mut PreparationReport,
-) -> Result<Option<(CheckpointCandidate, Admission)>> {
+) -> PreparationResult {
     let preparing = source
         .preparing
         .as_mut()
@@ -3663,7 +3668,7 @@ fn continue_preparation(
     match result {
         Ok(Some(candidate)) => {
             let preparing = source.preparing.take().expect("completed preparation");
-            Ok(Some((candidate, preparing.admission)))
+            Ok(Some((Box::new(candidate), preparing.admission)))
         }
         other => {
             preparing.admission.runtime.pause();

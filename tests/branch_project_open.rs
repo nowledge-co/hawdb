@@ -206,10 +206,8 @@ fn default_project_remains_usable_under_a_host_owned_descriptor_limit() {
         rlim_max: 0,
     };
     // SAFETY: observed is writable and remains live through the call.
-    assert_eq!(
-        unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut observed) },
-        0
-    );
+    let rc = unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut observed) };
+    assert_eq!(rc, 0);
     assert_eq!((observed.rlim_cur, observed.rlim_max), (soft, soft));
 }
 

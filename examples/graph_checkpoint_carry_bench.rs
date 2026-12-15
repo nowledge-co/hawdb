@@ -259,13 +259,12 @@ fn process_usage(enabled: bool, telemetry: &ProfileTelemetry) -> Option<serde_js
     #[cfg(unix)]
     {
         let mut usage = std::mem::MaybeUninit::<libc::rusage>::uninit();
-        // getrusage initializes the complete output on success. This manual
+        // SAFETY: getrusage initializes the complete output on success. This manual
         // producer has background maintenance disabled; counters still cover
         // every process thread, rather than claiming thread-isolated CPU time.
-        assert_eq!(
-            unsafe { libc::getrusage(libc::RUSAGE_SELF, usage.as_mut_ptr()) },
-            0
-        );
+        let rc = unsafe { libc::getrusage(libc::RUSAGE_SELF, usage.as_mut_ptr()) };
+        assert_eq!(rc, 0);
+        // SAFETY: the successful `getrusage` call above initialized `usage`.
         let usage = unsafe { usage.assume_init() };
         let nanos = |time: libc::timeval| {
             u64::try_from(time.tv_sec).unwrap() * 1_000_000_000

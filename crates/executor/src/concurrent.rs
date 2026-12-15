@@ -421,10 +421,10 @@ impl BoundedExecutor {
         });
         drop(occupancy);
 
-        if let Some(reason) = *stopped
+        let stopped_reason = *stopped
             .lock()
-            .expect("bounded executor cancellation lock should not be poisoned")
-        {
+            .expect("bounded executor cancellation lock should not be poisoned");
+        if let Some(reason) = stopped_reason {
             return Err(reason);
         }
         context.checkpoint()?;

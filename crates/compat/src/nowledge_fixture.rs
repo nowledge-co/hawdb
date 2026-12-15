@@ -42,89 +42,112 @@ pub fn nowledge_memory_core_fixture() -> CompatibilityFixture {
                 "MERGE (:Memory {id: 2, title: 'Runtime strategy', kind: 'note'})-[:EVOLVES]->(:Memory {id: 3, title: 'Cloud projection', kind: 'decision', is_crystal: true})",
             ),
         ],
-        checks: vec![
-            CompatibilityCheck::Cypher(
-                CypherFixtureCheck::expect_rows(
-                    "parameterized lookup uses small-label scan",
-                    CypherFixtureStatement::with_parameters(
-                        "MATCH (m:Memory) WHERE m.id = $id RETURN m.title AS title",
-                        BTreeMap::from([("id".to_string(), Value::Int(1))]),
-                    ),
-                    ExpectedRows::Exact(vec![compatibility_row([(
-                        "title",
-                        Value::String("Graph foundations".to_string()),
-                    )])]),
-                )
-                .with_plan_contains(vec!["NodeProjectionScanExec".to_string()]),
+        checks: nowledge_memory_core_checks(),
+    }
+}
+
+fn nowledge_memory_core_checks() -> Vec<CompatibilityCheck> {
+    let mut checks = Vec::with_capacity(644);
+    append_nowledge_memory_core_checks_00(&mut checks);
+    append_nowledge_memory_core_checks_01(&mut checks);
+    append_nowledge_memory_core_checks_02(&mut checks);
+    append_nowledge_memory_core_checks_03(&mut checks);
+    append_nowledge_memory_core_checks_04(&mut checks);
+    append_nowledge_memory_core_checks_05(&mut checks);
+    append_nowledge_memory_core_checks_06(&mut checks);
+    append_nowledge_memory_core_checks_07(&mut checks);
+    append_nowledge_memory_core_checks_08(&mut checks);
+    append_nowledge_memory_core_checks_09(&mut checks);
+    append_nowledge_memory_core_checks_10(&mut checks);
+    append_nowledge_memory_core_checks_11(&mut checks);
+    append_nowledge_memory_core_checks_12(&mut checks);
+    append_nowledge_memory_core_checks_13(&mut checks);
+    append_nowledge_memory_core_checks_14(&mut checks);
+    append_nowledge_memory_core_checks_15(&mut checks);
+    append_nowledge_memory_core_checks_16(&mut checks);
+    checks
+}
+
+fn append_nowledge_memory_core_checks_00(checks: &mut Vec<CompatibilityCheck>) {
+    checks.push(CompatibilityCheck::Cypher(
+        CypherFixtureCheck::expect_rows(
+            "parameterized lookup uses small-label scan",
+            CypherFixtureStatement::with_parameters(
+                "MATCH (m:Memory) WHERE m.id = $id RETURN m.title AS title",
+                BTreeMap::from([("id".to_string(), Value::Int(1))]),
             ),
-            CompatibilityCheck::Cypher(CypherFixtureCheck::expect_rows(
-                "graph totals memory count read",
-                CypherFixtureStatement::new("MATCH (m:Memory) RETURN count(m)"),
-                ExpectedRows::Exact(vec![compatibility_row([("count(m)", Value::Int(3))])]),
-            )),
-            CompatibilityCheck::Cypher(CypherFixtureCheck::expect_rows(
-                "graph totals evolves count read",
-                CypherFixtureStatement::new("MATCH ()-[e:EVOLVES]->() RETURN count(e)"),
-                ExpectedRows::Exact(vec![compatibility_row([("count(e)", Value::Int(1))])]),
-            )),
-            CompatibilityCheck::Cypher(CypherFixtureCheck::expect_rows(
-                "graph totals crystal count read",
-                CypherFixtureStatement::new(
-                    "MATCH (m:Memory) WHERE m.is_crystal = true RETURN count(m)",
-                ),
-                ExpectedRows::Exact(vec![compatibility_row([("count(m)", Value::Int(1))])]),
-            )),
-            CompatibilityCheck::Cypher(CypherFixtureCheck::expect_rows(
-                "mcp crystal count read",
-                CypherFixtureStatement::new(
-                    "MATCH (c:Memory) WHERE c.is_crystal = true RETURN count(c)",
-                ),
-                ExpectedRows::Exact(vec![compatibility_row([("count(c)", Value::Int(1))])]),
-            )),
-            CompatibilityCheck::Cypher(CypherFixtureCheck::expect_rows(
-                "checkpoint control statement",
-                CypherFixtureStatement::new("CHECKPOINT"),
-                ExpectedRows::RowCount(0),
-            )),
-            CompatibilityCheck::Cypher(
-                CypherFixtureCheck::expect_rows(
-                    "begin transaction control statement",
-                    CypherFixtureStatement::new("BEGIN TRANSACTION"),
-                    ExpectedRows::RowCount(0),
-                )
-                .with_session_execution(),
-            ),
-            CompatibilityCheck::Cypher(
-                CypherFixtureCheck::expect_rows(
-                    "commit transaction control statement",
-                    CypherFixtureStatement::new("COMMIT"),
-                    ExpectedRows::RowCount(1),
-                )
-                .with_session_execution()
-                .with_setup_query(CypherFixtureStatement::new("BEGIN TRANSACTION"))
-                .with_setup_query(CypherFixtureStatement::new(
-                    "CREATE NODE LABEL TxProbeCommit",
-                )),
-            ),
-            CompatibilityCheck::Cypher(
-                CypherFixtureCheck::expect_rows(
-                    "rollback transaction control statement",
-                    CypherFixtureStatement::new("ROLLBACK"),
-                    ExpectedRows::RowCount(0),
-                )
-                .with_session_execution()
-                .with_setup_query(CypherFixtureStatement::new("BEGIN TRANSACTION"))
-                .with_setup_query(CypherFixtureStatement::new(
-                    "CREATE NODE LABEL TxProbeRollback",
-                )),
-            ),
-            CompatibilityCheck::Cypher(CypherFixtureCheck::expect_rows(
-                "community relates edge endpoint read",
-                CypherFixtureStatement::new(
-                    "MATCH (e1:Entity)-[r:RELATES_TO]->(e2:Entity) RETURN e1.id, e2.id",
-                ),
-                ExpectedRows::RowCount(0),
-            )),
+            ExpectedRows::Exact(vec![compatibility_row([(
+                "title",
+                Value::String("Graph foundations".to_string()),
+            )])]),
+        )
+        .with_plan_contains(vec!["NodeProjectionScanExec".to_string()]),
+    ));
+    checks.push(CompatibilityCheck::Cypher(CypherFixtureCheck::expect_rows(
+        "graph totals memory count read",
+        CypherFixtureStatement::new("MATCH (m:Memory) RETURN count(m)"),
+        ExpectedRows::Exact(vec![compatibility_row([("count(m)", Value::Int(3))])]),
+    )));
+    checks.push(CompatibilityCheck::Cypher(CypherFixtureCheck::expect_rows(
+        "graph totals evolves count read",
+        CypherFixtureStatement::new("MATCH ()-[e:EVOLVES]->() RETURN count(e)"),
+        ExpectedRows::Exact(vec![compatibility_row([("count(e)", Value::Int(1))])]),
+    )));
+    checks.push(CompatibilityCheck::Cypher(CypherFixtureCheck::expect_rows(
+        "graph totals crystal count read",
+        CypherFixtureStatement::new("MATCH (m:Memory) WHERE m.is_crystal = true RETURN count(m)"),
+        ExpectedRows::Exact(vec![compatibility_row([("count(m)", Value::Int(1))])]),
+    )));
+    checks.push(CompatibilityCheck::Cypher(CypherFixtureCheck::expect_rows(
+        "mcp crystal count read",
+        CypherFixtureStatement::new("MATCH (c:Memory) WHERE c.is_crystal = true RETURN count(c)"),
+        ExpectedRows::Exact(vec![compatibility_row([("count(c)", Value::Int(1))])]),
+    )));
+    checks.push(CompatibilityCheck::Cypher(CypherFixtureCheck::expect_rows(
+        "checkpoint control statement",
+        CypherFixtureStatement::new("CHECKPOINT"),
+        ExpectedRows::RowCount(0),
+    )));
+    checks.push(CompatibilityCheck::Cypher(
+        CypherFixtureCheck::expect_rows(
+            "begin transaction control statement",
+            CypherFixtureStatement::new("BEGIN TRANSACTION"),
+            ExpectedRows::RowCount(0),
+        )
+        .with_session_execution(),
+    ));
+    checks.push(CompatibilityCheck::Cypher(
+        CypherFixtureCheck::expect_rows(
+            "commit transaction control statement",
+            CypherFixtureStatement::new("COMMIT"),
+            ExpectedRows::RowCount(1),
+        )
+        .with_session_execution()
+        .with_setup_query(CypherFixtureStatement::new("BEGIN TRANSACTION"))
+        .with_setup_query(CypherFixtureStatement::new(
+            "CREATE NODE LABEL TxProbeCommit",
+        )),
+    ));
+    checks.push(CompatibilityCheck::Cypher(
+        CypherFixtureCheck::expect_rows(
+            "rollback transaction control statement",
+            CypherFixtureStatement::new("ROLLBACK"),
+            ExpectedRows::RowCount(0),
+        )
+        .with_session_execution()
+        .with_setup_query(CypherFixtureStatement::new("BEGIN TRANSACTION"))
+        .with_setup_query(CypherFixtureStatement::new(
+            "CREATE NODE LABEL TxProbeRollback",
+        )),
+    ));
+    checks.push(CompatibilityCheck::Cypher(CypherFixtureCheck::expect_rows(
+        "community relates edge endpoint read",
+        CypherFixtureStatement::new(
+            "MATCH (e1:Entity)-[r:RELATES_TO]->(e2:Entity) RETURN e1.id, e2.id",
+        ),
+        ExpectedRows::RowCount(0),
+    )));
+    checks.push(
             CompatibilityCheck::Cypher(CypherFixtureCheck::expect_rows(
                 "community memory mention hit ranking read",
                 CypherFixtureStatement::with_parameters(
@@ -152,7 +175,9 @@ pub fn nowledge_memory_core_fixture() -> CompatibilityFixture {
                         ("coalesce", Value::Bool(true)),
                     ]),
                 ]),
-            )),
+            ))
+    );
+    checks.push(
             CompatibilityCheck::Cypher(CypherFixtureCheck::expect_rows(
                 "community entity topic candidate read",
                 CypherFixtureStatement::with_parameters(
@@ -174,7 +199,9 @@ pub fn nowledge_memory_core_fixture() -> CompatibilityFixture {
                         ("e.confidence", Value::Null),
                     ]),
                 ]),
-            )),
+            ))
+    );
+    checks.push(
             CompatibilityCheck::Cypher(
                 CypherFixtureCheck::expect_rows(
                     "rest graph entity overview ranking read",
@@ -193,7 +220,9 @@ pub fn nowledge_memory_core_fixture() -> CompatibilityFixture {
                     ),
                     ExpectedRows::RowCount(1),
                 ),
-            ),
+            )
+    );
+    checks.push(
             CompatibilityCheck::Cypher(
                 CypherFixtureCheck::expect_rows(
                     "community entity relation edge detail read",
@@ -225,7 +254,9 @@ pub fn nowledge_memory_core_fixture() -> CompatibilityFixture {
                     ),
                     ExpectedRows::RowCount(2),
                 ),
-            ),
+            )
+    );
+    checks.push(
             CompatibilityCheck::Cypher(
                 CypherFixtureCheck::expect_rows(
                     "rest graph overview edge list read",
@@ -250,7 +281,9 @@ pub fn nowledge_memory_core_fixture() -> CompatibilityFixture {
                     ),
                     ExpectedRows::RowCount(2),
                 ),
-            ),
+            )
+    );
+    checks.push(
             CompatibilityCheck::Cypher(
                 CypherFixtureCheck::expect_rows(
                     "rest graph overview edge limited list read",
@@ -275,7 +308,9 @@ pub fn nowledge_memory_core_fixture() -> CompatibilityFixture {
                     ),
                     ExpectedRows::RowCount(2),
                 ),
-            ),
+            )
+    );
+    checks.push(
             CompatibilityCheck::Cypher(
                 CypherFixtureCheck::expect_rows(
                     "community topic signal reset write",
@@ -290,7 +325,9 @@ pub fn nowledge_memory_core_fixture() -> CompatibilityFixture {
                     ),
                     ExpectedRows::RowCount(2),
                 ),
-            ),
+            )
+    );
+    checks.push(
             CompatibilityCheck::Cypher(CypherFixtureCheck::expect_rows(
                 "community topic signal enable write",
                 CypherFixtureStatement::with_parameters(
@@ -301,7 +338,9 @@ pub fn nowledge_memory_core_fixture() -> CompatibilityFixture {
                     ]),
                 ),
                 ExpectedRows::RowCount(1),
-            )),
+            ))
+    );
+    checks.push(
             CompatibilityCheck::Cypher(
                 CypherFixtureCheck::expect_rows(
                     "community topic eligible entity read",
@@ -316,36 +355,36 @@ pub fn nowledge_memory_core_fixture() -> CompatibilityFixture {
                     ),
                     ExpectedRows::RowCount(1),
                 ),
+            )
+    );
+    checks.push(CompatibilityCheck::Cypher(
+        CypherFixtureCheck::expect_rows(
+            "community node assignment write",
+            CypherFixtureStatement::with_parameters(
+                "MATCH (n) WHERE n.id = $node_id SET n.community_id = $community_id",
+                BTreeMap::from([
+                    ("node_id".to_string(), Value::Int(10)),
+                    ("community_id".to_string(), Value::Int(42)),
+                ]),
             ),
-            CompatibilityCheck::Cypher(
-                CypherFixtureCheck::expect_rows(
-                    "community node assignment write",
-                    CypherFixtureStatement::with_parameters(
-                        "MATCH (n) WHERE n.id = $node_id SET n.community_id = $community_id",
-                        BTreeMap::from([
-                            ("node_id".to_string(), Value::Int(10)),
-                            ("community_id".to_string(), Value::Int(42)),
-                        ]),
-                    ),
-                    ExpectedRows::RowCount(1),
-                )
-                .with_effect_query(
-                    CypherFixtureStatement::new(
-                        "MATCH (n) WHERE n.id = 10 SET n.community_id = NULL",
-                    ),
-                    ExpectedRows::RowCount(1),
-                ),
-            ),
-            CompatibilityCheck::Cypher(CypherFixtureCheck::expect_rows(
-                "community entity assignment reset write",
-                CypherFixtureStatement::new("MATCH (e:Entity) SET e.community_id = NULL"),
-                ExpectedRows::RowCount(2),
-            )),
-            CompatibilityCheck::Cypher(CypherFixtureCheck::expect_rows(
-                "community memory assignment reset write",
-                CypherFixtureStatement::new("MATCH (m:Memory) SET m.community_id = NULL"),
-                ExpectedRows::RowCount(3),
-            )),
+            ExpectedRows::RowCount(1),
+        )
+        .with_effect_query(
+            CypherFixtureStatement::new("MATCH (n) WHERE n.id = 10 SET n.community_id = NULL"),
+            ExpectedRows::RowCount(1),
+        ),
+    ));
+    checks.push(CompatibilityCheck::Cypher(CypherFixtureCheck::expect_rows(
+        "community entity assignment reset write",
+        CypherFixtureStatement::new("MATCH (e:Entity) SET e.community_id = NULL"),
+        ExpectedRows::RowCount(2),
+    )));
+    checks.push(CompatibilityCheck::Cypher(CypherFixtureCheck::expect_rows(
+        "community memory assignment reset write",
+        CypherFixtureStatement::new("MATCH (m:Memory) SET m.community_id = NULL"),
+        ExpectedRows::RowCount(3),
+    )));
+    checks.push(
             CompatibilityCheck::Cypher(CypherFixtureCheck::expect_rows(
                 "community mention detail read",
                 CypherFixtureStatement::with_parameters(
@@ -369,17 +408,19 @@ pub fn nowledge_memory_core_fixture() -> CompatibilityFixture {
                         ("coalesce", Value::Bool(true)),
                     ]),
                 ]),
-            )),
-            CompatibilityCheck::Cypher(
-                CypherFixtureCheck::expect_rows(
-                    "community node cleanup delete",
-                    CypherFixtureStatement::new("MATCH (c:Community) DELETE c"),
-                    ExpectedRows::RowCount(1),
-                )
-                .with_setup_query(CypherFixtureStatement::new(
-                    "CREATE (:Community {id: 'community-cleanup-temp', community_id: 8100})",
-                )),
-            ),
+            ))
+    );
+    checks.push(CompatibilityCheck::Cypher(
+        CypherFixtureCheck::expect_rows(
+            "community node cleanup delete",
+            CypherFixtureStatement::new("MATCH (c:Community) DELETE c"),
+            ExpectedRows::RowCount(1),
+        )
+        .with_setup_query(CypherFixtureStatement::new(
+            "CREATE (:Community {id: 'community-cleanup-temp', community_id: 8100})",
+        )),
+    ));
+    checks.push(
             CompatibilityCheck::Cypher(CypherFixtureCheck::expect_rows(
                 "community detection result create",
                 CypherFixtureStatement::with_parameters(
@@ -407,14 +448,18 @@ pub fn nowledge_memory_core_fixture() -> CompatibilityFixture {
                     ]),
                 ),
                 ExpectedRows::RowCount(1),
-            )),
+            ))
+    );
+    checks.push(
             CompatibilityCheck::Cypher(CypherFixtureCheck::expect_rows(
                 "community latest updated read",
                 CypherFixtureStatement::new(
                     "MATCH (c:Community) WHERE c.updated_at IS NOT NULL RETURN c.updated_at ORDER BY c.updated_at DESC LIMIT 1",
                 ),
                 ExpectedRows::RowCount(1),
-            )),
+            ))
+    );
+    checks.push(
             CompatibilityCheck::Cypher(
                 CypherFixtureCheck::expect_rows(
                     "community summary corpus read",
@@ -432,7 +477,9 @@ pub fn nowledge_memory_core_fixture() -> CompatibilityFixture {
                     ),
                     ExpectedRows::RowCount(1),
                 ),
-            ),
+            )
+    );
+    checks.push(
             CompatibilityCheck::Cypher(
                 CypherFixtureCheck::expect_rows(
                     "community graph meta update",
@@ -452,28 +499,30 @@ pub fn nowledge_memory_core_fixture() -> CompatibilityFixture {
                     CypherFixtureStatement::new("MATCH (m:GraphMeta {meta_id: 'main'}) DELETE m"),
                     ExpectedRows::RowCount(1),
                 ),
+            )
+    );
+    checks.push(CompatibilityCheck::Cypher(
+        CypherFixtureCheck::expect_rows(
+            "graph meta pagerank sentinel read",
+            CypherFixtureStatement::new(
+                "MATCH (m:GraphMeta) RETURN m.pagerank_computed_at LIMIT 1",
             ),
-            CompatibilityCheck::Cypher(
-                CypherFixtureCheck::expect_rows(
-                    "graph meta pagerank sentinel read",
-                    CypherFixtureStatement::new(
-                        "MATCH (m:GraphMeta) RETURN m.pagerank_computed_at LIMIT 1",
-                    ),
-                    ExpectedRows::Exact(vec![compatibility_row([(
-                        "m.pagerank_computed_at",
-                        Value::Int(123),
-                    )])]),
-                )
-                .with_setup_query(CypherFixtureStatement::new(
-                    "CREATE (:GraphMeta {meta_id: 'schema-sentinel', pagerank_computed_at: 123})",
-                ))
-                .with_effect_query(
-                    CypherFixtureStatement::new(
-                        "MATCH (m:GraphMeta {meta_id: 'schema-sentinel'}) DELETE m",
-                    ),
-                    ExpectedRows::RowCount(1),
-                ),
+            ExpectedRows::Exact(vec![compatibility_row([(
+                "m.pagerank_computed_at",
+                Value::Int(123),
+            )])]),
+        )
+        .with_setup_query(CypherFixtureStatement::new(
+            "CREATE (:GraphMeta {meta_id: 'schema-sentinel', pagerank_computed_at: 123})",
+        ))
+        .with_effect_query(
+            CypherFixtureStatement::new(
+                "MATCH (m:GraphMeta {meta_id: 'schema-sentinel'}) DELETE m",
             ),
+            ExpectedRows::RowCount(1),
+        ),
+    ));
+    checks.push(
             CompatibilityCheck::Cypher(
                 CypherFixtureCheck::expect_rows(
                     "rest graph augmentation state graph meta read",
@@ -502,15 +551,17 @@ pub fn nowledge_memory_core_fixture() -> CompatibilityFixture {
                     CypherFixtureStatement::new("MATCH (m:GraphMeta {meta_id: 'main'}) DELETE m"),
                     ExpectedRows::RowCount(1),
                 ),
-            ),
-            CompatibilityCheck::Cypher(CypherFixtureCheck::expect_rows(
-                "entity lifecycle mention memory id read",
-                CypherFixtureStatement::with_parameters(
-                    "MATCH (m:Memory)-[:MENTIONS]->(e:Entity {id: $id}) RETURN m.id",
-                    BTreeMap::from([("id".to_string(), Value::Int(10))]),
-                ),
-                ExpectedRows::Exact(vec![compatibility_row([("m.id", Value::Int(1))])]),
-            )),
+            )
+    );
+    checks.push(CompatibilityCheck::Cypher(CypherFixtureCheck::expect_rows(
+        "entity lifecycle mention memory id read",
+        CypherFixtureStatement::with_parameters(
+            "MATCH (m:Memory)-[:MENTIONS]->(e:Entity {id: $id}) RETURN m.id",
+            BTreeMap::from([("id".to_string(), Value::Int(10))]),
+        ),
+        ExpectedRows::Exact(vec![compatibility_row([("m.id", Value::Int(1))])]),
+    )));
+    checks.push(
             CompatibilityCheck::Cypher(
                 CypherFixtureCheck::expect_rows(
                     "entity lifecycle relationship create",
@@ -584,7 +635,9 @@ pub fn nowledge_memory_core_fixture() -> CompatibilityFixture {
                     ),
                     ExpectedRows::RowCount(2),
                 ),
-            ),
+            )
+    );
+    checks.push(
             CompatibilityCheck::Cypher(
                 CypherFixtureCheck::expect_rows(
                     "entity lifecycle graph meta reset",
@@ -597,7 +650,9 @@ pub fn nowledge_memory_core_fixture() -> CompatibilityFixture {
                     CypherFixtureStatement::new("MATCH (m:GraphMeta {meta_id: 'main'}) DELETE m"),
                     ExpectedRows::RowCount(1),
                 ),
-            ),
+            )
+    );
+    checks.push(
             CompatibilityCheck::Cypher(
                 CypherFixtureCheck::expect_rows(
                     "entity lifecycle label id read",
@@ -628,7 +683,9 @@ pub fn nowledge_memory_core_fixture() -> CompatibilityFixture {
                     ),
                     ExpectedRows::RowCount(2),
                 ),
-            ),
+            )
+    );
+    checks.push(
             CompatibilityCheck::Cypher(
                 CypherFixtureCheck::expect_rows(
                     "entity lifecycle label relationship create",
@@ -668,7 +725,9 @@ pub fn nowledge_memory_core_fixture() -> CompatibilityFixture {
                     ),
                     ExpectedRows::RowCount(2),
                 ),
-            ),
+            )
+    );
+    checks.push(
             CompatibilityCheck::Cypher(
                 CypherFixtureCheck::expect_rows(
                     "entity lifecycle community id read",
@@ -699,7 +758,9 @@ pub fn nowledge_memory_core_fixture() -> CompatibilityFixture {
                     ),
                     ExpectedRows::RowCount(2),
                 ),
-            ),
+            )
+    );
+    checks.push(
             CompatibilityCheck::Cypher(
                 CypherFixtureCheck::expect_rows(
                     "entity lifecycle community relationship create",
@@ -736,7 +797,9 @@ pub fn nowledge_memory_core_fixture() -> CompatibilityFixture {
                     ),
                     ExpectedRows::RowCount(2),
                 ),
-            ),
+            )
+    );
+    checks.push(
             CompatibilityCheck::Cypher(CypherFixtureCheck::expect_rows(
                 "entity lifecycle endpoint metadata read",
                 CypherFixtureStatement::with_parameters(
@@ -768,7 +831,9 @@ pub fn nowledge_memory_core_fixture() -> CompatibilityFixture {
                     "MATCH (n) WHERE n.id IN ['entity-life-meta-source', 'entity-life-meta-target'] DETACH DELETE n",
                 ),
                 ExpectedRows::RowCount(2),
-            )),
+            ))
+    );
+    checks.push(
             CompatibilityCheck::Cypher(CypherFixtureCheck::expect_rows(
                 "entity lifecycle mention relationship read",
                 CypherFixtureStatement::with_parameters(
@@ -785,7 +850,9 @@ pub fn nowledge_memory_core_fixture() -> CompatibilityFixture {
                     "MATCH (n) WHERE n.id IN ['entity-life-mention-memory', 'entity-life-mention-target'] DETACH DELETE n",
                 ),
                 ExpectedRows::RowCount(2),
-            )),
+            ))
+    );
+    checks.push(
             CompatibilityCheck::Cypher(
                 CypherFixtureCheck::expect_rows(
                     "entity lifecycle mention relationship create",
@@ -814,7 +881,12 @@ pub fn nowledge_memory_core_fixture() -> CompatibilityFixture {
                     ),
                     ExpectedRows::RowCount(2),
                 ),
-            ),
+            )
+    );
+}
+
+fn append_nowledge_memory_core_checks_01(checks: &mut Vec<CompatibilityCheck>) {
+    checks.push(
             CompatibilityCheck::Cypher(
                 CypherFixtureCheck::expect_rows(
                     "entity lifecycle target metadata update",
@@ -841,23 +913,25 @@ pub fn nowledge_memory_core_fixture() -> CompatibilityFixture {
                     ),
                     ExpectedRows::RowCount(1),
                 ),
+            )
+    );
+    checks.push(CompatibilityCheck::Cypher(
+        CypherFixtureCheck::expect_rows(
+            "entity lifecycle source detach delete",
+            CypherFixtureStatement::with_parameters(
+                "MATCH (source:Entity {id: $source_id}) DETACH DELETE source",
+                BTreeMap::from([(
+                    "source_id".to_string(),
+                    Value::String("entity-life-delete-source".to_string()),
+                )]),
             ),
-            CompatibilityCheck::Cypher(
-                CypherFixtureCheck::expect_rows(
-                    "entity lifecycle source detach delete",
-                    CypherFixtureStatement::with_parameters(
-                        "MATCH (source:Entity {id: $source_id}) DETACH DELETE source",
-                        BTreeMap::from([(
-                            "source_id".to_string(),
-                            Value::String("entity-life-delete-source".to_string()),
-                        )]),
-                    ),
-                    ExpectedRows::RowCount(1),
-                )
-                .with_setup_query(CypherFixtureStatement::new(
-                    "CREATE (:Entity {id: 'entity-life-delete-source'})",
-                )),
-            ),
+            ExpectedRows::RowCount(1),
+        )
+        .with_setup_query(CypherFixtureStatement::new(
+            "CREATE (:Entity {id: 'entity-life-delete-source'})",
+        )),
+    ));
+    checks.push(
             CompatibilityCheck::Cypher(
                 CypherFixtureCheck::expect_rows(
                     "label lifecycle snapshot read",
@@ -896,7 +970,9 @@ pub fn nowledge_memory_core_fixture() -> CompatibilityFixture {
                     ),
                     ExpectedRows::RowCount(1),
                 ),
-            ),
+            )
+    );
+    checks.push(
             CompatibilityCheck::Cypher(
                 CypherFixtureCheck::expect_rows(
                     "label governance receipt read",
@@ -923,7 +999,9 @@ pub fn nowledge_memory_core_fixture() -> CompatibilityFixture {
                     ),
                     ExpectedRows::RowCount(1),
                 ),
-            ),
+            )
+    );
+    checks.push(
             CompatibilityCheck::Cypher(
                 CypherFixtureCheck::expect_rows(
                     "label governance receipt create",
@@ -955,7 +1033,9 @@ pub fn nowledge_memory_core_fixture() -> CompatibilityFixture {
                     ),
                     ExpectedRows::RowCount(1),
                 ),
-            ),
+            )
+    );
+    checks.push(
             CompatibilityCheck::Cypher(
                 CypherFixtureCheck::expect_rows(
                     "label canonical usage read",
@@ -987,7 +1067,9 @@ pub fn nowledge_memory_core_fixture() -> CompatibilityFixture {
                     ),
                     ExpectedRows::RowCount(2),
                 ),
-            ),
+            )
+    );
+    checks.push(
             CompatibilityCheck::Cypher(
                 CypherFixtureCheck::expect_rows(
                     "label row usage read",
@@ -1026,7 +1108,9 @@ pub fn nowledge_memory_core_fixture() -> CompatibilityFixture {
                     ),
                     ExpectedRows::RowCount(2),
                 ),
-            ),
+            )
+    );
+    checks.push(
             CompatibilityCheck::Cypher(
                 CypherFixtureCheck::expect_rows(
                     "rest list label row aliased usage read",
@@ -1054,7 +1138,9 @@ pub fn nowledge_memory_core_fixture() -> CompatibilityFixture {
                     ),
                     ExpectedRows::RowCount(2),
                 ),
-            ),
+            )
+    );
+    checks.push(
             CompatibilityCheck::Cypher(CypherFixtureCheck::expect_rows(
                 "rest list label health usage read",
                 CypherFixtureStatement::new(
@@ -1070,14 +1156,18 @@ pub fn nowledge_memory_core_fixture() -> CompatibilityFixture {
                     "MATCH (l:Label {id: 'rest-list-health-label-1'}) DETACH DELETE l",
                 ),
                 ExpectedRows::RowCount(1),
-            )),
+            ))
+    );
+    checks.push(
             CompatibilityCheck::Cypher(CypherFixtureCheck::expect_rows(
                 "rest list memory label health count read",
                 CypherFixtureStatement::new(
                     "MATCH (m:Memory) OPTIONAL MATCH (m)-[:HAS_LABEL]->(l:Label) WITH m, COUNT(l) AS k RETURN k",
                 ),
                 ExpectedRows::RowCount(3),
-            )),
+            ))
+    );
+    checks.push(
             CompatibilityCheck::Cypher(
                 CypherFixtureCheck::expect_rows(
                     "label canonical merge write",
@@ -1113,7 +1203,9 @@ pub fn nowledge_memory_core_fixture() -> CompatibilityFixture {
                     ),
                     ExpectedRows::RowCount(1),
                 ),
-            ),
+            )
+    );
+    checks.push(
             CompatibilityCheck::Cypher(
                 CypherFixtureCheck::expect_rows(
                     "label memory edge count read",
@@ -1147,7 +1239,9 @@ pub fn nowledge_memory_core_fixture() -> CompatibilityFixture {
                     ),
                     ExpectedRows::RowCount(2),
                 ),
-            ),
+            )
+    );
+    checks.push(
             CompatibilityCheck::Cypher(
                 CypherFixtureCheck::expect_rows(
                     "label semantic pairing usage read",
@@ -1180,60 +1274,62 @@ pub fn nowledge_memory_core_fixture() -> CompatibilityFixture {
                     ),
                     ExpectedRows::RowCount(2),
                 ),
-            ),
-            CompatibilityCheck::Cypher(
-                CypherFixtureCheck::expect_rows(
-                    "label metadata update",
-                    CypherFixtureStatement::with_parameters(
-                        "MATCH (l:Label {id: $id}) SET l.metadata = $meta, l.updated_at = $now",
-                        BTreeMap::from([
-                            (
-                                "id".to_string(),
-                                Value::String("label-metadata-update".to_string()),
-                            ),
-                            (
-                                "meta".to_string(),
-                                Value::String("{\"merged\":true}".to_string()),
-                            ),
-                            ("now".to_string(), Value::Int(27)),
-                        ]),
+            )
+    );
+    checks.push(CompatibilityCheck::Cypher(
+        CypherFixtureCheck::expect_rows(
+            "label metadata update",
+            CypherFixtureStatement::with_parameters(
+                "MATCH (l:Label {id: $id}) SET l.metadata = $meta, l.updated_at = $now",
+                BTreeMap::from([
+                    (
+                        "id".to_string(),
+                        Value::String("label-metadata-update".to_string()),
                     ),
-                    ExpectedRows::RowCount(1),
-                )
-                .with_setup_query(CypherFixtureStatement::new(
-                    "CREATE (:Label {id: 'label-metadata-update', metadata: '{}', updated_at: 1})",
-                ))
-                .with_effect_query(
-                    CypherFixtureStatement::new(
-                        "MATCH (l:Label {id: 'label-metadata-update'}) DETACH DELETE l",
+                    (
+                        "meta".to_string(),
+                        Value::String("{\"merged\":true}".to_string()),
                     ),
-                    ExpectedRows::RowCount(1),
-                ),
+                    ("now".to_string(), Value::Int(27)),
+                ]),
             ),
-            CompatibilityCheck::Cypher(
-                CypherFixtureCheck::expect_rows(
-                    "label source detach delete",
-                    CypherFixtureStatement::with_parameters(
-                        "MATCH (source:Label {id: $source_id}) DETACH DELETE source",
-                        BTreeMap::from([(
-                            "source_id".to_string(),
-                            Value::String("label-source-delete".to_string()),
-                        )]),
-                    ),
-                    ExpectedRows::RowCount(1),
-                )
-                .with_setup_query(CypherFixtureStatement::new(
-                    "CREATE (:Label {id: 'label-source-delete'})",
-                )),
+            ExpectedRows::RowCount(1),
+        )
+        .with_setup_query(CypherFixtureStatement::new(
+            "CREATE (:Label {id: 'label-metadata-update', metadata: '{}', updated_at: 1})",
+        ))
+        .with_effect_query(
+            CypherFixtureStatement::new(
+                "MATCH (l:Label {id: 'label-metadata-update'}) DETACH DELETE l",
             ),
-            CompatibilityCheck::Cypher(CypherFixtureCheck::expect_rows(
-                "whole node projection",
-                CypherFixtureStatement::with_parameters(
-                    "MATCH (m:Memory {id: $memory_id}) RETURN m",
-                    BTreeMap::from([("memory_id".to_string(), Value::Int(1))]),
-                ),
-                ExpectedRows::RowCount(1),
-            )),
+            ExpectedRows::RowCount(1),
+        ),
+    ));
+    checks.push(CompatibilityCheck::Cypher(
+        CypherFixtureCheck::expect_rows(
+            "label source detach delete",
+            CypherFixtureStatement::with_parameters(
+                "MATCH (source:Label {id: $source_id}) DETACH DELETE source",
+                BTreeMap::from([(
+                    "source_id".to_string(),
+                    Value::String("label-source-delete".to_string()),
+                )]),
+            ),
+            ExpectedRows::RowCount(1),
+        )
+        .with_setup_query(CypherFixtureStatement::new(
+            "CREATE (:Label {id: 'label-source-delete'})",
+        )),
+    ));
+    checks.push(CompatibilityCheck::Cypher(CypherFixtureCheck::expect_rows(
+        "whole node projection",
+        CypherFixtureStatement::with_parameters(
+            "MATCH (m:Memory {id: $memory_id}) RETURN m",
+            BTreeMap::from([("memory_id".to_string(), Value::Int(1))]),
+        ),
+        ExpectedRows::RowCount(1),
+    )));
+    checks.push(
             CompatibilityCheck::Cypher(
                 CypherFixtureCheck::expect_rows(
                     "rest agent memory attachment node read",
@@ -1255,18 +1351,20 @@ pub fn nowledge_memory_core_fixture() -> CompatibilityFixture {
                     ),
                     ExpectedRows::RowCount(1),
                 ),
-            ),
-            CompatibilityCheck::Cypher(CypherFixtureCheck::expect_rows(
-                "source provenance endpoint existence",
-                CypherFixtureStatement::with_parameters(
-                    "MATCH (m:Memory {id: $memory_id}), (e:Entity {id: $source_id}) RETURN count(m)",
-                    BTreeMap::from([
-                        ("memory_id".to_string(), Value::Int(1)),
-                        ("source_id".to_string(), Value::Int(10)),
-                    ]),
-                ),
-                ExpectedRows::Exact(vec![compatibility_row([("count(m)", Value::Int(1))])]),
-            )),
+            )
+    );
+    checks.push(CompatibilityCheck::Cypher(CypherFixtureCheck::expect_rows(
+        "source provenance endpoint existence",
+        CypherFixtureStatement::with_parameters(
+            "MATCH (m:Memory {id: $memory_id}), (e:Entity {id: $source_id}) RETURN count(m)",
+            BTreeMap::from([
+                ("memory_id".to_string(), Value::Int(1)),
+                ("source_id".to_string(), Value::Int(10)),
+            ]),
+        ),
+        ExpectedRows::Exact(vec![compatibility_row([("count(m)", Value::Int(1))])]),
+    )));
+    checks.push(
             CompatibilityCheck::Cypher(CypherFixtureCheck::expect_rows(
                 "entity relationship endpoint existence",
                 CypherFixtureStatement::with_parameters(
@@ -1280,7 +1378,9 @@ pub fn nowledge_memory_core_fixture() -> CompatibilityFixture {
                     ("source.id", Value::Int(10)),
                     ("target.id", Value::Int(11)),
                 ])]),
-            )),
+            ))
+    );
+    checks.push(
             CompatibilityCheck::Cypher(
                 CypherFixtureCheck::expect_rows(
                     "memory access counter touch",
@@ -1302,7 +1402,9 @@ pub fn nowledge_memory_core_fixture() -> CompatibilityFixture {
                         ("last_accessed_at", Value::Int(42)),
                     ])]),
                 ),
-            ),
+            )
+    );
+    checks.push(
             CompatibilityCheck::Cypher(
                 CypherFixtureCheck::expect_rows(
                     "memory click dwell access touch",
@@ -1328,7 +1430,9 @@ pub fn nowledge_memory_core_fixture() -> CompatibilityFixture {
                         ("last_accessed_at", Value::Int(84)),
                     ])]),
                 ),
-            ),
+            )
+    );
+    checks.push(
             CompatibilityCheck::Cypher(
                 CypherFixtureCheck::expect_rows(
                     "memory full content update",
@@ -1380,29 +1484,28 @@ pub fn nowledge_memory_core_fixture() -> CompatibilityFixture {
                     ),
                     ExpectedRows::RowCount(1),
                 ),
-            ),
-            CompatibilityCheck::Cypher(CypherFixtureCheck::expect_rows(
-                "null predicate",
-                CypherFixtureStatement::new(
-                    "MATCH (m:Memory) WHERE m.status IS NULL RETURN m.id AS id ORDER BY id ASC",
-                ),
-                ExpectedRows::Exact(vec![
-                    compatibility_row([("id", Value::Int(1))]),
-                    compatibility_row([("id", Value::Int(2))]),
-                    compatibility_row([("id", Value::Int(3))]),
-                ]),
-            )),
-            CompatibilityCheck::Cypher(CypherFixtureCheck::expect_rows(
-                "entity alias list lookup",
-                CypherFixtureStatement::with_parameters(
-                    "MATCH (e:Entity) WHERE list_contains(e.aliases, $name) RETURN e.id AS id",
-                    BTreeMap::from([(
-                        "name".to_string(),
-                        Value::String("Ferris".to_string()),
-                    )]),
-                ),
-                ExpectedRows::Exact(vec![compatibility_row([("id", Value::Int(10))])]),
-            )),
+            )
+    );
+    checks.push(CompatibilityCheck::Cypher(CypherFixtureCheck::expect_rows(
+        "null predicate",
+        CypherFixtureStatement::new(
+            "MATCH (m:Memory) WHERE m.status IS NULL RETURN m.id AS id ORDER BY id ASC",
+        ),
+        ExpectedRows::Exact(vec![
+            compatibility_row([("id", Value::Int(1))]),
+            compatibility_row([("id", Value::Int(2))]),
+            compatibility_row([("id", Value::Int(3))]),
+        ]),
+    )));
+    checks.push(CompatibilityCheck::Cypher(CypherFixtureCheck::expect_rows(
+        "entity alias list lookup",
+        CypherFixtureStatement::with_parameters(
+            "MATCH (e:Entity) WHERE list_contains(e.aliases, $name) RETURN e.id AS id",
+            BTreeMap::from([("name".to_string(), Value::String("Ferris".to_string()))]),
+        ),
+        ExpectedRows::Exact(vec![compatibility_row([("id", Value::Int(10))])]),
+    )));
+    checks.push(
             CompatibilityCheck::Cypher(
                 CypherFixtureCheck::expect_rows(
                     "entity reusable exact lookup",
@@ -1458,7 +1561,9 @@ pub fn nowledge_memory_core_fixture() -> CompatibilityFixture {
                     ),
                     ExpectedRows::RowCount(1),
                 ),
-            ),
+            )
+    );
+    checks.push(
             CompatibilityCheck::Cypher(
                 CypherFixtureCheck::expect_rows(
                     "entity reusable lowercase lookup",
@@ -1508,7 +1613,9 @@ pub fn nowledge_memory_core_fixture() -> CompatibilityFixture {
                     ),
                     ExpectedRows::RowCount(1),
                 ),
-            ),
+            )
+    );
+    checks.push(
             CompatibilityCheck::Cypher(
                 CypherFixtureCheck::expect_rows(
                     "entity reusable alias lookup",
@@ -1555,7 +1662,9 @@ pub fn nowledge_memory_core_fixture() -> CompatibilityFixture {
                     ),
                     ExpectedRows::RowCount(1),
                 ),
-            ),
+            )
+    );
+    checks.push(
             CompatibilityCheck::Cypher(
                 CypherFixtureCheck::expect_rows(
                     "entity reusable same-type bounded scan",
@@ -1611,7 +1720,9 @@ pub fn nowledge_memory_core_fixture() -> CompatibilityFixture {
                     ),
                     ExpectedRows::RowCount(2),
                 ),
-            ),
+            )
+    );
+    checks.push(
             CompatibilityCheck::Cypher(
                 CypherFixtureCheck::expect_rows(
                     "entity temporal metadata update write",
@@ -1654,7 +1765,9 @@ pub fn nowledge_memory_core_fixture() -> CompatibilityFixture {
                     ),
                     ExpectedRows::RowCount(1),
                 ),
-            ),
+            )
+    );
+    checks.push(
             CompatibilityCheck::Cypher(
                 CypherFixtureCheck::expect_rows(
                     "entity temporal create write",
@@ -1709,7 +1822,9 @@ pub fn nowledge_memory_core_fixture() -> CompatibilityFixture {
                     ),
                     ExpectedRows::RowCount(1),
                 ),
-            ),
+            )
+    );
+    checks.push(
             CompatibilityCheck::Cypher(
                 CypherFixtureCheck::expect_rows(
                     "entity mention relationship create",
@@ -1746,7 +1861,9 @@ pub fn nowledge_memory_core_fixture() -> CompatibilityFixture {
                     ),
                     ExpectedRows::RowCount(2),
                 ),
-            ),
+            )
+    );
+    checks.push(
             CompatibilityCheck::Cypher(
                 CypherFixtureCheck::expect_rows(
                     "entity temporal relationship create",
@@ -1818,30 +1935,32 @@ pub fn nowledge_memory_core_fixture() -> CompatibilityFixture {
                     ),
                     ExpectedRows::RowCount(2),
                 ),
-            ),
-            CompatibilityCheck::Cypher(CypherFixtureCheck::expect_rows(
-                "entity total count read",
-                CypherFixtureStatement::new("MATCH (e:Entity) RETURN count(e)"),
-                ExpectedRows::Exact(vec![compatibility_row([("count(e)", Value::Int(2))])]),
-            )),
-            CompatibilityCheck::Cypher(CypherFixtureCheck::expect_rows(
-                "current timestamp write",
-                CypherFixtureStatement::new(
-                    "MATCH (m:Memory {id: 3}) SET m.updated_at = CURRENT_TIMESTAMP()",
-                ),
-                ExpectedRows::RowCount(1),
-            )),
-            CompatibilityCheck::Cypher(CypherFixtureCheck::expect_rows(
-                "timestamp cutoff predicate",
-                CypherFixtureStatement::with_parameters(
-                    "MATCH (m:Memory) WHERE m.updated_at > timestamp($cutoff) RETURN count(m) AS total",
-                    BTreeMap::from([(
-                        "cutoff".to_string(),
-                        Value::String("1970-01-01T00:00:00".to_string()),
-                    )]),
-                ),
-                ExpectedRows::Exact(vec![compatibility_row([("total", Value::Int(1))])]),
-            )),
+            )
+    );
+    checks.push(CompatibilityCheck::Cypher(CypherFixtureCheck::expect_rows(
+        "entity total count read",
+        CypherFixtureStatement::new("MATCH (e:Entity) RETURN count(e)"),
+        ExpectedRows::Exact(vec![compatibility_row([("count(e)", Value::Int(2))])]),
+    )));
+    checks.push(CompatibilityCheck::Cypher(CypherFixtureCheck::expect_rows(
+        "current timestamp write",
+        CypherFixtureStatement::new(
+            "MATCH (m:Memory {id: 3}) SET m.updated_at = CURRENT_TIMESTAMP()",
+        ),
+        ExpectedRows::RowCount(1),
+    )));
+    checks.push(CompatibilityCheck::Cypher(CypherFixtureCheck::expect_rows(
+        "timestamp cutoff predicate",
+        CypherFixtureStatement::with_parameters(
+            "MATCH (m:Memory) WHERE m.updated_at > timestamp($cutoff) RETURN count(m) AS total",
+            BTreeMap::from([(
+                "cutoff".to_string(),
+                Value::String("1970-01-01T00:00:00".to_string()),
+            )]),
+        ),
+        ExpectedRows::Exact(vec![compatibility_row([("total", Value::Int(1))])]),
+    )));
+    checks.push(
             CompatibilityCheck::Cypher(
                 CypherFixtureCheck::expect_rows(
                     "cast timestamp cleanup coverage predicate",
@@ -1861,7 +1980,9 @@ pub fn nowledge_memory_core_fixture() -> CompatibilityFixture {
                         Value::String("1970-01-02T00:00:00".to_string()),
                     )]),
                 )),
-            ),
+            )
+    );
+    checks.push(
             CompatibilityCheck::Cypher(
                 CypherFixtureCheck::expect_rows(
                     "analyzable corpus max updated fingerprint",
@@ -1887,7 +2008,9 @@ pub fn nowledge_memory_core_fixture() -> CompatibilityFixture {
                         Value::String("1970-01-03T00:00:00".to_string()),
                     )]),
                 )),
-            ),
+            )
+    );
+    checks.push(
             CompatibilityCheck::Cypher(CypherFixtureCheck::expect_rows(
                 "list predicate and pagination",
                 CypherFixtureStatement::with_parameters(
@@ -1898,7 +2021,9 @@ pub fn nowledge_memory_core_fixture() -> CompatibilityFixture {
                     "title",
                     Value::String("Graph foundations".to_string()),
                 )])]),
-            )),
+            ))
+    );
+    checks.push(
             CompatibilityCheck::Cypher(CypherFixtureCheck::expect_rows(
                 "grouped aggregation",
                 CypherFixtureStatement::new(
@@ -1914,7 +2039,9 @@ pub fn nowledge_memory_core_fixture() -> CompatibilityFixture {
                         ("total", Value::Int(1)),
                     ]),
                 ]),
-            )),
+            ))
+    );
+    checks.push(
             CompatibilityCheck::Cypher(CypherFixtureCheck::expect_rows(
                 "health average read",
                 CypherFixtureStatement::new(
@@ -1924,14 +2051,21 @@ pub fn nowledge_memory_core_fixture() -> CompatibilityFixture {
                     ("count(m)", Value::Int(2)),
                     ("avg(m.decay_score_cached)", Value::Float(0.5)),
                 ])]),
-            )),
+            ))
+    );
+}
+
+fn append_nowledge_memory_core_checks_02(checks: &mut Vec<CompatibilityCheck>) {
+    checks.push(
             CompatibilityCheck::Cypher(CypherFixtureCheck::expect_rows(
                 "health stale count read",
                 CypherFixtureStatement::new(
                     "MATCH (m:Memory) WHERE m.is_crystal = false AND m.decay_score_cached < 0.5 RETURN count(m)",
                 ),
                 ExpectedRows::Exact(vec![compatibility_row([("count(m)", Value::Int(1))])]),
-            )),
+            ))
+    );
+    checks.push(
             CompatibilityCheck::Cypher(
                 CypherFixtureCheck::expect_rows(
                     "activity digest recent memory read",
@@ -1962,7 +2096,9 @@ pub fn nowledge_memory_core_fixture() -> CompatibilityFixture {
                     ),
                     ExpectedRows::RowCount(2),
                 ),
-            ),
+            )
+    );
+    checks.push(
             CompatibilityCheck::Cypher(
                 CypherFixtureCheck::expect_rows(
                     "activity digest recent evolves read",
@@ -2003,7 +2139,9 @@ pub fn nowledge_memory_core_fixture() -> CompatibilityFixture {
                     ),
                     ExpectedRows::RowCount(4),
                 ),
-            ),
+            )
+    );
+    checks.push(
             CompatibilityCheck::Cypher(
                 CypherFixtureCheck::expect_rows(
                     "activity digest recent crystal read",
@@ -2029,7 +2167,9 @@ pub fn nowledge_memory_core_fixture() -> CompatibilityFixture {
                     ),
                     ExpectedRows::RowCount(2),
                 ),
-            ),
+            )
+    );
+    checks.push(
             CompatibilityCheck::Cypher(
                 CypherFixtureCheck::expect_rows(
                     "activity digest recent source read",
@@ -2057,7 +2197,9 @@ pub fn nowledge_memory_core_fixture() -> CompatibilityFixture {
                     ),
                     ExpectedRows::RowCount(2),
                 ),
-            ),
+            )
+    );
+    checks.push(
             CompatibilityCheck::Cypher(
                 CypherFixtureCheck::expect_rows(
                     "activity task crystal memory read",
@@ -2088,7 +2230,9 @@ pub fn nowledge_memory_core_fixture() -> CompatibilityFixture {
                     ),
                     ExpectedRows::RowCount(2),
                 ),
-            ),
+            )
+    );
+    checks.push(
             CompatibilityCheck::Cypher(
                 CypherFixtureCheck::expect_rows(
                     "activity task crystallized source id read",
@@ -2115,7 +2259,9 @@ pub fn nowledge_memory_core_fixture() -> CompatibilityFixture {
                     ),
                     ExpectedRows::RowCount(2),
                 ),
-            ),
+            )
+    );
+    checks.push(
             CompatibilityCheck::Cypher(
                 CypherFixtureCheck::expect_rows(
                     "activity task challenge edge read",
@@ -2145,7 +2291,9 @@ pub fn nowledge_memory_core_fixture() -> CompatibilityFixture {
                     ),
                     ExpectedRows::RowCount(2),
                 ),
-            ),
+            )
+    );
+    checks.push(
             CompatibilityCheck::Cypher(
                 CypherFixtureCheck::expect_rows(
                     "activity task decision memory read",
@@ -2168,7 +2316,9 @@ pub fn nowledge_memory_core_fixture() -> CompatibilityFixture {
                     ),
                     ExpectedRows::RowCount(1),
                 ),
-            ),
+            )
+    );
+    checks.push(
             CompatibilityCheck::Cypher(
                 CypherFixtureCheck::expect_rows(
                     "activity task source attention read",
@@ -2198,7 +2348,9 @@ pub fn nowledge_memory_core_fixture() -> CompatibilityFixture {
                     ),
                     ExpectedRows::RowCount(2),
                 ),
-            ),
+            )
+    );
+    checks.push(
             CompatibilityCheck::Cypher(
                 CypherFixtureCheck::expect_rows(
                     "activity task evolves cluster read",
@@ -2241,7 +2393,9 @@ pub fn nowledge_memory_core_fixture() -> CompatibilityFixture {
                     ),
                     ExpectedRows::RowCount(2),
                 ),
-            ),
+            )
+    );
+    checks.push(
             CompatibilityCheck::Cypher(
                 CypherFixtureCheck::expect_rows(
                     "memory evolves relation lookup",
@@ -2278,7 +2432,9 @@ pub fn nowledge_memory_core_fixture() -> CompatibilityFixture {
                     ),
                     ExpectedRows::RowCount(2),
                 ),
-            ),
+            )
+    );
+    checks.push(
             CompatibilityCheck::Cypher(
                 CypherFixtureCheck::expect_rows(
                     "activity task compaction evolves read",
@@ -2326,7 +2482,9 @@ pub fn nowledge_memory_core_fixture() -> CompatibilityFixture {
                     ),
                     ExpectedRows::RowCount(3),
                 ),
-            ),
+            )
+    );
+    checks.push(
             CompatibilityCheck::Cypher(
                 CypherFixtureCheck::expect_rows(
                     "memory evolves outgoing context read",
@@ -2368,7 +2526,9 @@ pub fn nowledge_memory_core_fixture() -> CompatibilityFixture {
                     ),
                     ExpectedRows::RowCount(2),
                 ),
-            ),
+            )
+    );
+    checks.push(
             CompatibilityCheck::Cypher(
                 CypherFixtureCheck::expect_rows(
                     "memory evolves incoming context read",
@@ -2407,7 +2567,9 @@ pub fn nowledge_memory_core_fixture() -> CompatibilityFixture {
                     ),
                     ExpectedRows::RowCount(2),
                 ),
-            ),
+            )
+    );
+    checks.push(
             CompatibilityCheck::Cypher(
                 CypherFixtureCheck::expect_rows(
                     "mcp memory evolves outgoing read",
@@ -2439,7 +2601,9 @@ pub fn nowledge_memory_core_fixture() -> CompatibilityFixture {
                 .with_setup_query(CypherFixtureStatement::new(
                     "MATCH (a:Memory {id: 'mcp-evolves-source'}), (b:Memory {id: 'mcp-evolves-target'}) CREATE (a)-[:EVOLVES {content_relation: 'supersedes', confidence: 0.82, reviewed: true}]->(b)",
                 )),
-            ),
+            )
+    );
+    checks.push(
             CompatibilityCheck::Cypher(
                 CypherFixtureCheck::expect_rows(
                     "mcp memory evolves incoming read",
@@ -2468,7 +2632,9 @@ pub fn nowledge_memory_core_fixture() -> CompatibilityFixture {
                     ),
                     ExpectedRows::RowCount(2),
                 ),
-            ),
+            )
+    );
+    checks.push(
             CompatibilityCheck::Cypher(
                 CypherFixtureCheck::expect_rows(
                     "activity task oldest crystal read",
@@ -2503,7 +2669,9 @@ pub fn nowledge_memory_core_fixture() -> CompatibilityFixture {
                     ),
                     ExpectedRows::RowCount(1),
                 ),
-            ),
+            )
+    );
+    checks.push(
             CompatibilityCheck::Cypher(
                 CypherFixtureCheck::expect_rows(
                     "activity task stale crystal source read",
@@ -2540,7 +2708,9 @@ pub fn nowledge_memory_core_fixture() -> CompatibilityFixture {
                     ),
                     ExpectedRows::RowCount(3),
                 ),
-            ),
+            )
+    );
+    checks.push(
             CompatibilityCheck::Cypher(CypherFixtureCheck::expect_rows(
                 "distinct relationship aggregation",
                 CypherFixtureStatement::new(
@@ -2550,31 +2720,35 @@ pub fn nowledge_memory_core_fixture() -> CompatibilityFixture {
                     ("memories", Value::Int(2)),
                     ("entities", Value::Int(2)),
                 ])]),
-            )),
-            CompatibilityCheck::Cypher(CypherFixtureCheck::expect_rows(
-                "relationship min aggregation",
-                CypherFixtureStatement::new(
-                    "MATCH (:Memory)-[r:MENTIONS]->(:Entity) RETURN count(*), min(r.weight)",
-                ),
-                ExpectedRows::Exact(vec![compatibility_row([
-                    ("count(*)", Value::Int(2)),
-                    ("min(r.weight)", Value::Int(3)),
-                ])]),
-            )),
+            ))
+    );
+    checks.push(CompatibilityCheck::Cypher(CypherFixtureCheck::expect_rows(
+        "relationship min aggregation",
+        CypherFixtureStatement::new(
+            "MATCH (:Memory)-[r:MENTIONS]->(:Entity) RETURN count(*), min(r.weight)",
+        ),
+        ExpectedRows::Exact(vec![compatibility_row([
+            ("count(*)", Value::Int(2)),
+            ("min(r.weight)", Value::Int(3)),
+        ])]),
+    )));
+    checks.push(
             CompatibilityCheck::Cypher(CypherFixtureCheck::expect_rows(
                 "node property pattern read",
                 CypherFixtureStatement::new(
                     "MATCH (m:Memory {kind: 'note'})-[:MENTIONS]->(e:Entity {name: 'Rust'}) RETURN DISTINCT m.id AS id",
                 ),
                 ExpectedRows::Exact(vec![compatibility_row([("id", Value::Int(1))])]),
-            )),
-            CompatibilityCheck::Cypher(CypherFixtureCheck::expect_rows(
-                "undirected evolves read",
-                CypherFixtureStatement::new(
-                    "MATCH (m:Memory {id: 3})-[:EVOLVES]-(other:Memory) RETURN DISTINCT other.id AS id",
-                ),
-                ExpectedRows::Exact(vec![compatibility_row([("id", Value::Int(2))])]),
-            )),
+            ))
+    );
+    checks.push(CompatibilityCheck::Cypher(CypherFixtureCheck::expect_rows(
+        "undirected evolves read",
+        CypherFixtureStatement::new(
+            "MATCH (m:Memory {id: 3})-[:EVOLVES]-(other:Memory) RETURN DISTINCT other.id AS id",
+        ),
+        ExpectedRows::Exact(vec![compatibility_row([("id", Value::Int(2))])]),
+    )));
+    checks.push(
             CompatibilityCheck::Cypher(
                 CypherFixtureCheck::expect_rows(
                     "evolves progression list read",
@@ -2614,7 +2788,9 @@ pub fn nowledge_memory_core_fixture() -> CompatibilityFixture {
                 .with_setup_query(CypherFixtureStatement::new(
                     "MATCH (older:Memory {id: 2})-[e:EVOLVES]->(newer:Memory {id: 3}) SET e.content_relation = 'supersedes', e.is_progression = true",
                 )),
-            ),
+            )
+    );
+    checks.push(
             CompatibilityCheck::Cypher(
                 CypherFixtureCheck::expect_rows(
                     "context memory title preview read",
@@ -2654,7 +2830,9 @@ pub fn nowledge_memory_core_fixture() -> CompatibilityFixture {
                 .with_setup_query(CypherFixtureStatement::new(
                     "MATCH (m:Memory {id: 'context-preview-newer'}), (l:Label {id: 'context-preview-label'}) CREATE (m)-[:HAS_LABEL]->(l)",
                 )),
-            ),
+            )
+    );
+    checks.push(
             CompatibilityCheck::Cypher(CypherFixtureCheck::expect_rows(
                 "context memory label preview read",
                 CypherFixtureStatement::with_parameters(
@@ -2677,7 +2855,9 @@ pub fn nowledge_memory_core_fixture() -> CompatibilityFixture {
                     ("m.id", Value::String("context-preview-newer".to_string())),
                     ("m.title", Value::String("Context Preview Newer".to_string())),
                 ])]),
-            )),
+            ))
+    );
+    checks.push(
             CompatibilityCheck::Cypher(
                 CypherFixtureCheck::expect_rows(
                     "context memory typed preview read",
@@ -2707,31 +2887,35 @@ pub fn nowledge_memory_core_fixture() -> CompatibilityFixture {
                     ),
                     ExpectedRows::RowCount(5),
                 ),
-            ),
-            CompatibilityCheck::Cypher(CypherFixtureCheck::expect_rows(
-                "incoming mentions read",
-                CypherFixtureStatement::new(
-                    "MATCH (e:Entity {name: 'Rust'})<-[:MENTIONS]-(m:Memory) RETURN DISTINCT m.id AS id",
-                ),
-                ExpectedRows::Exact(vec![compatibility_row([("id", Value::Int(1))])]),
-            )),
-            CompatibilityCheck::Cypher(CypherFixtureCheck::expect_rows(
-                "untyped relationship label read",
-                CypherFixtureStatement::new(
-                    "MATCH (m:Memory {id: 1})-[r]->(e:Entity) RETURN label(r) AS rel_type",
-                ),
-                ExpectedRows::Exact(vec![compatibility_row([(
-                    "rel_type",
-                    Value::String("MENTIONS".to_string()),
-                )])]),
-            )),
+            )
+    );
+    checks.push(CompatibilityCheck::Cypher(CypherFixtureCheck::expect_rows(
+        "incoming mentions read",
+        CypherFixtureStatement::new(
+            "MATCH (e:Entity {name: 'Rust'})<-[:MENTIONS]-(m:Memory) RETURN DISTINCT m.id AS id",
+        ),
+        ExpectedRows::Exact(vec![compatibility_row([("id", Value::Int(1))])]),
+    )));
+    checks.push(CompatibilityCheck::Cypher(CypherFixtureCheck::expect_rows(
+        "untyped relationship label read",
+        CypherFixtureStatement::new(
+            "MATCH (m:Memory {id: 1})-[r]->(e:Entity) RETURN label(r) AS rel_type",
+        ),
+        ExpectedRows::Exact(vec![compatibility_row([(
+            "rel_type",
+            Value::String("MENTIONS".to_string()),
+        )])]),
+    )));
+    checks.push(
             CompatibilityCheck::Cypher(CypherFixtureCheck::expect_rows(
                 "multi label overview read",
                 CypherFixtureStatement::new(
                     "MATCH (m:Memory {id: 1})-[r]-(neighbor:Entity:Memory) RETURN DISTINCT neighbor.id AS id",
                 ),
                 ExpectedRows::Exact(vec![compatibility_row([("id", Value::Int(10))])]),
-            )),
+            ))
+    );
+    checks.push(
             CompatibilityCheck::Cypher(
                 CypherFixtureCheck::expect_rows(
                     "where matched evolves relationship create",
@@ -2749,7 +2933,9 @@ pub fn nowledge_memory_core_fixture() -> CompatibilityFixture {
                         ("relation", Value::String("replaces".to_string())),
                     ])]),
                 ),
-            ),
+            )
+    );
+    checks.push(
             CompatibilityCheck::Cypher(
                 CypherFixtureCheck::expect_rows(
                     "memory evolves parameterized relationship create",
@@ -2796,7 +2982,9 @@ pub fn nowledge_memory_core_fixture() -> CompatibilityFixture {
                     ),
                     ExpectedRows::RowCount(2),
                 ),
-            ),
+            )
+    );
+    checks.push(
             CompatibilityCheck::Cypher(
                 CypherFixtureCheck::expect_rows(
                     "memory evolves relation update",
@@ -2840,49 +3028,49 @@ pub fn nowledge_memory_core_fixture() -> CompatibilityFixture {
                     ),
                     ExpectedRows::RowCount(2),
                 ),
+            )
+    );
+    checks.push(CompatibilityCheck::Cypher(
+        CypherFixtureCheck::expect_rows(
+            "memory latest demotion update",
+            CypherFixtureStatement::with_parameters(
+                "MATCH (m:Memory) WHERE m.id = $older_id SET m.is_latest = false",
+                BTreeMap::from([("older_id".to_string(), Value::Int(2))]),
             ),
-            CompatibilityCheck::Cypher(
-                CypherFixtureCheck::expect_rows(
-                    "memory latest demotion update",
-                    CypherFixtureStatement::with_parameters(
-                        "MATCH (m:Memory) WHERE m.id = $older_id SET m.is_latest = false",
-                        BTreeMap::from([("older_id".to_string(), Value::Int(2))]),
-                    ),
-                    ExpectedRows::RowCount(1),
-                )
-                .with_setup_query(CypherFixtureStatement::new(
-                    "MATCH (m:Memory {id: 2}) SET m.space_id = 'default', m.is_latest = true",
-                ))
-                .with_effect_query(
-                    CypherFixtureStatement::new(
-                        "MATCH (m:Memory {id: 2}) RETURN m.is_latest",
-                    ),
-                    ExpectedRows::Exact(vec![compatibility_row([(
-                        "m.is_latest",
-                        Value::Bool(false),
-                    )])]),
-                ),
+            ExpectedRows::RowCount(1),
+        )
+        .with_setup_query(CypherFixtureStatement::new(
+            "MATCH (m:Memory {id: 2}) SET m.space_id = 'default', m.is_latest = true",
+        ))
+        .with_effect_query(
+            CypherFixtureStatement::new("MATCH (m:Memory {id: 2}) RETURN m.is_latest"),
+            ExpectedRows::Exact(vec![compatibility_row([(
+                "m.is_latest",
+                Value::Bool(false),
+            )])]),
+        ),
+    ));
+    checks.push(CompatibilityCheck::Cypher(
+        CypherFixtureCheck::expect_rows(
+            "memory latest promotion update",
+            CypherFixtureStatement::with_parameters(
+                "MATCH (m:Memory) WHERE m.id = $newer_id SET m.is_latest = true",
+                BTreeMap::from([("newer_id".to_string(), Value::Int(2))]),
             ),
-            CompatibilityCheck::Cypher(
-                CypherFixtureCheck::expect_rows(
-                    "memory latest promotion update",
-                    CypherFixtureStatement::with_parameters(
-                        "MATCH (m:Memory) WHERE m.id = $newer_id SET m.is_latest = true",
-                        BTreeMap::from([("newer_id".to_string(), Value::Int(2))]),
-                    ),
-                    ExpectedRows::RowCount(1),
-                )
-                .with_setup_query(CypherFixtureStatement::new(
-                    "MATCH (m:Memory {id: 2}) SET m.is_latest = false",
-                ))
-                .with_effect_query(
-                    CypherFixtureStatement::new("MATCH (m:Memory {id: 2}) RETURN m.is_latest"),
-                    ExpectedRows::Exact(vec![compatibility_row([(
-                        "m.is_latest",
-                        Value::Bool(true),
-                    )])]),
-                ),
-            ),
+            ExpectedRows::RowCount(1),
+        )
+        .with_setup_query(CypherFixtureStatement::new(
+            "MATCH (m:Memory {id: 2}) SET m.is_latest = false",
+        ))
+        .with_effect_query(
+            CypherFixtureStatement::new("MATCH (m:Memory {id: 2}) RETURN m.is_latest"),
+            ExpectedRows::Exact(vec![compatibility_row([(
+                "m.is_latest",
+                Value::Bool(true),
+            )])]),
+        ),
+    ));
+    checks.push(
             CompatibilityCheck::Cypher(
                 CypherFixtureCheck::expect_rows(
                     "memory latest demotion in space update",
@@ -2907,7 +3095,9 @@ pub fn nowledge_memory_core_fixture() -> CompatibilityFixture {
                         Value::Bool(false),
                     )])]),
                 ),
-            ),
+            )
+    );
+    checks.push(
             CompatibilityCheck::Cypher(
                 CypherFixtureCheck::expect_rows(
                     "source provenance relationship create",
@@ -2925,7 +3115,9 @@ pub fn nowledge_memory_core_fixture() -> CompatibilityFixture {
                         ("first_chunk", Value::Int(0)),
                     ])]),
                 ),
-            ),
+            )
+    );
+    checks.push(
             CompatibilityCheck::Cypher(
                 CypherFixtureCheck::expect_rows(
                     "source provenance source endpoint existence",
@@ -2956,7 +3148,9 @@ pub fn nowledge_memory_core_fixture() -> CompatibilityFixture {
                     ),
                     ExpectedRows::RowCount(2),
                 ),
-            ),
+            )
+    );
+    checks.push(
             CompatibilityCheck::Cypher(
                 CypherFixtureCheck::expect_rows(
                     "source provenance full relationship create",
@@ -2994,7 +3188,9 @@ pub fn nowledge_memory_core_fixture() -> CompatibilityFixture {
                     ),
                     ExpectedRows::RowCount(2),
                 ),
-            ),
+            )
+    );
+    checks.push(
             CompatibilityCheck::Cypher(
                 CypherFixtureCheck::expect_rows(
                     "source provenance edge existence count",
@@ -3028,7 +3224,12 @@ pub fn nowledge_memory_core_fixture() -> CompatibilityFixture {
                     ),
                     ExpectedRows::RowCount(2),
                 ),
-            ),
+            )
+    );
+}
+
+fn append_nowledge_memory_core_checks_03(checks: &mut Vec<CompatibilityCheck>) {
+    checks.push(
             CompatibilityCheck::Cypher(
                 CypherFixtureCheck::expect_rows(
                     "source repair exact provenance candidate scan",
@@ -3077,32 +3278,31 @@ pub fn nowledge_memory_core_fixture() -> CompatibilityFixture {
                     ),
                     ExpectedRows::RowCount(3),
                 ),
+            )
+    );
+    checks.push(CompatibilityCheck::Cypher(
+        CypherFixtureCheck::expect_rows(
+            "source memory count read",
+            CypherFixtureStatement::with_parameters(
+                "MATCH (s:Source {id: $id}) RETURN s.memory_count",
+                BTreeMap::from([(
+                    "id".to_string(),
+                    Value::String("source-memory-count-read-1".to_string()),
+                )]),
             ),
-            CompatibilityCheck::Cypher(
-                CypherFixtureCheck::expect_rows(
-                    "source memory count read",
-                    CypherFixtureStatement::with_parameters(
-                        "MATCH (s:Source {id: $id}) RETURN s.memory_count",
-                        BTreeMap::from([(
-                            "id".to_string(),
-                            Value::String("source-memory-count-read-1".to_string()),
-                        )]),
-                    ),
-                    ExpectedRows::Exact(vec![compatibility_row([(
-                        "s.memory_count",
-                        Value::Int(7),
-                    )])]),
-                )
-                .with_setup_query(CypherFixtureStatement::new(
-                    "CREATE (:Source {id: 'source-memory-count-read-1', memory_count: 7})",
-                ))
-                .with_effect_query(
-                    CypherFixtureStatement::new(
-                        "MATCH (s:Source {id: 'source-memory-count-read-1'}) DETACH DELETE s",
-                    ),
-                    ExpectedRows::RowCount(1),
-                ),
+            ExpectedRows::Exact(vec![compatibility_row([("s.memory_count", Value::Int(7))])]),
+        )
+        .with_setup_query(CypherFixtureStatement::new(
+            "CREATE (:Source {id: 'source-memory-count-read-1', memory_count: 7})",
+        ))
+        .with_effect_query(
+            CypherFixtureStatement::new(
+                "MATCH (s:Source {id: 'source-memory-count-read-1'}) DETACH DELETE s",
             ),
+            ExpectedRows::RowCount(1),
+        ),
+    ));
+    checks.push(
             CompatibilityCheck::Cypher(
                 CypherFixtureCheck::expect_rows(
                     "source provenance global edge count",
@@ -3126,7 +3326,9 @@ pub fn nowledge_memory_core_fixture() -> CompatibilityFixture {
                     ),
                     ExpectedRows::RowCount(2),
                 ),
-            ),
+            )
+    );
+    checks.push(
             CompatibilityCheck::Cypher(
                 CypherFixtureCheck::expect_rows(
                     "source attribution read",
@@ -3154,7 +3356,9 @@ pub fn nowledge_memory_core_fixture() -> CompatibilityFixture {
                     ),
                     ExpectedRows::RowCount(1),
                 ),
-            ),
+            )
+    );
+    checks.push(
             CompatibilityCheck::Cypher(
                 CypherFixtureCheck::expect_rows(
                     "source provenance memory detail read",
@@ -3216,7 +3420,9 @@ pub fn nowledge_memory_core_fixture() -> CompatibilityFixture {
                     ),
                     ExpectedRows::RowCount(3),
                 ),
-            ),
+            )
+    );
+    checks.push(
             CompatibilityCheck::Cypher(
                 CypherFixtureCheck::expect_rows(
                     "source memory id list read",
@@ -3247,7 +3453,9 @@ pub fn nowledge_memory_core_fixture() -> CompatibilityFixture {
                     ),
                     ExpectedRows::RowCount(2),
                 ),
-            ),
+            )
+    );
+    checks.push(
             CompatibilityCheck::Cypher(
                 CypherFixtureCheck::expect_rows(
                     "memory source provenance id read",
@@ -3278,7 +3486,9 @@ pub fn nowledge_memory_core_fixture() -> CompatibilityFixture {
                     ),
                     ExpectedRows::RowCount(2),
                 ),
-            ),
+            )
+    );
+    checks.push(
             CompatibilityCheck::Cypher(
                 CypherFixtureCheck::expect_rows(
                     "source memory-count decrement floor write",
@@ -3300,7 +3510,9 @@ pub fn nowledge_memory_core_fixture() -> CompatibilityFixture {
                     ),
                     ExpectedRows::RowCount(1),
                 ),
-            ),
+            )
+    );
+    checks.push(
             CompatibilityCheck::Cypher(
                 CypherFixtureCheck::expect_rows(
                     "thread compaction attribution read",
@@ -3331,7 +3543,9 @@ pub fn nowledge_memory_core_fixture() -> CompatibilityFixture {
                     ),
                     ExpectedRows::RowCount(1),
                 ),
-            ),
+            )
+    );
+    checks.push(
             CompatibilityCheck::Cypher(
                 CypherFixtureCheck::expect_rows(
                     "context skill thread source read",
@@ -3368,7 +3582,9 @@ pub fn nowledge_memory_core_fixture() -> CompatibilityFixture {
                     ),
                     ExpectedRows::RowCount(3),
                 ),
-            ),
+            )
+    );
+    checks.push(
             CompatibilityCheck::Cypher(
                 CypherFixtureCheck::expect_rows(
                     "memory metadata bulk read",
@@ -3397,7 +3613,9 @@ pub fn nowledge_memory_core_fixture() -> CompatibilityFixture {
                     ),
                     ExpectedRows::RowCount(1),
                 ),
-            ),
+            )
+    );
+    checks.push(
             CompatibilityCheck::Cypher(
                 CypherFixtureCheck::expect_rows(
                     "memory cascade delete",
@@ -3425,7 +3643,9 @@ pub fn nowledge_memory_core_fixture() -> CompatibilityFixture {
                     ),
                     ExpectedRows::RowCount(1),
                 ),
-            ),
+            )
+    );
+    checks.push(
             CompatibilityCheck::Cypher(
                 CypherFixtureCheck::expect_rows(
                     "source thread memory attribution read",
@@ -3465,7 +3685,9 @@ pub fn nowledge_memory_core_fixture() -> CompatibilityFixture {
                     ),
                     ExpectedRows::RowCount(2),
                 ),
-            ),
+            )
+    );
+    checks.push(
             CompatibilityCheck::Cypher(
                 CypherFixtureCheck::expect_rows(
                     "thread compacted-memory count read",
@@ -3499,7 +3721,9 @@ pub fn nowledge_memory_core_fixture() -> CompatibilityFixture {
                     ),
                     ExpectedRows::RowCount(3),
                 ),
-            ),
+            )
+    );
+    checks.push(
             CompatibilityCheck::Cypher(
                 CypherFixtureCheck::expect_rows(
                     "thread compacted-memory ids read",
@@ -3542,7 +3766,9 @@ pub fn nowledge_memory_core_fixture() -> CompatibilityFixture {
                     ),
                     ExpectedRows::RowCount(3),
                 ),
-            ),
+            )
+    );
+    checks.push(
             CompatibilityCheck::Cypher(
                 CypherFixtureCheck::expect_rows(
                     "thread compacted-memory summary read",
@@ -3593,7 +3819,9 @@ pub fn nowledge_memory_core_fixture() -> CompatibilityFixture {
                     ),
                     ExpectedRows::RowCount(3),
                 ),
-            ),
+            )
+    );
+    checks.push(
             CompatibilityCheck::Cypher(
                 CypherFixtureCheck::expect_rows(
                     "thread distill compaction link create",
@@ -3633,7 +3861,9 @@ pub fn nowledge_memory_core_fixture() -> CompatibilityFixture {
                     ),
                     ExpectedRows::RowCount(2),
                 ),
-            ),
+            )
+    );
+    checks.push(
             CompatibilityCheck::Cypher(
                 CypherFixtureCheck::expect_rows(
                     "memory created-at bulk read",
@@ -3661,7 +3891,9 @@ pub fn nowledge_memory_core_fixture() -> CompatibilityFixture {
                     ),
                     ExpectedRows::RowCount(1),
                 ),
-            ),
+            )
+    );
+    checks.push(
             CompatibilityCheck::Cypher(
                 CypherFixtureCheck::expect_rows(
                     "memory bulk metadata read",
@@ -3705,7 +3937,9 @@ pub fn nowledge_memory_core_fixture() -> CompatibilityFixture {
                     ),
                     ExpectedRows::RowCount(2),
                 ),
-            ),
+            )
+    );
+    checks.push(
             CompatibilityCheck::Cypher(
                 CypherFixtureCheck::expect_rows(
                     "feed memory detail bulk read",
@@ -3749,7 +3983,9 @@ pub fn nowledge_memory_core_fixture() -> CompatibilityFixture {
                     ),
                     ExpectedRows::RowCount(2),
                 ),
-            ),
+            )
+    );
+    checks.push(
             CompatibilityCheck::Cypher(
                 CypherFixtureCheck::expect_rows(
                     "memory authority signal read",
@@ -3781,45 +4017,47 @@ pub fn nowledge_memory_core_fixture() -> CompatibilityFixture {
                     ),
                     ExpectedRows::RowCount(1),
                 ),
-            ),
-            CompatibilityCheck::Cypher(
-                CypherFixtureCheck::expect_rows(
-                    "memory bulk space read",
-                    CypherFixtureStatement::with_parameters(
-                        "MATCH (m:Memory) WHERE m.id IN $ids RETURN m.id, m.space_id",
-                        BTreeMap::from([(
-                            "ids".to_string(),
-                            Value::List(vec![
-                                Value::String("bulk-space-1".to_string()),
-                                Value::String("bulk-space-2".to_string()),
-                                Value::String("bulk-space-missing".to_string()),
-                            ]),
-                        )]),
-                    ),
-                    ExpectedRows::Exact(vec![
-                        compatibility_row([
-                            ("m.id", Value::String("bulk-space-1".to_string())),
-                            ("m.space_id", Value::String("default".to_string())),
-                        ]),
-                        compatibility_row([
-                            ("m.id", Value::String("bulk-space-2".to_string())),
-                            ("m.space_id", Value::String("research".to_string())),
-                        ]),
+            )
+    );
+    checks.push(CompatibilityCheck::Cypher(
+        CypherFixtureCheck::expect_rows(
+            "memory bulk space read",
+            CypherFixtureStatement::with_parameters(
+                "MATCH (m:Memory) WHERE m.id IN $ids RETURN m.id, m.space_id",
+                BTreeMap::from([(
+                    "ids".to_string(),
+                    Value::List(vec![
+                        Value::String("bulk-space-1".to_string()),
+                        Value::String("bulk-space-2".to_string()),
+                        Value::String("bulk-space-missing".to_string()),
                     ]),
-                )
-                .with_setup_query(CypherFixtureStatement::new(
-                    "CREATE (:Memory {id: 'bulk-space-1', space_id: 'default'})",
-                ))
-                .with_setup_query(CypherFixtureStatement::new(
-                    "CREATE (:Memory {id: 'bulk-space-2', space_id: 'research'})",
-                ))
-                .with_effect_query(
-                    CypherFixtureStatement::new(
-                        "MATCH (m:Memory) WHERE m.id IN ['bulk-space-1', 'bulk-space-2'] DETACH DELETE m",
-                    ),
-                    ExpectedRows::RowCount(2),
-                ),
+                )]),
             ),
+            ExpectedRows::Exact(vec![
+                compatibility_row([
+                    ("m.id", Value::String("bulk-space-1".to_string())),
+                    ("m.space_id", Value::String("default".to_string())),
+                ]),
+                compatibility_row([
+                    ("m.id", Value::String("bulk-space-2".to_string())),
+                    ("m.space_id", Value::String("research".to_string())),
+                ]),
+            ]),
+        )
+        .with_setup_query(CypherFixtureStatement::new(
+            "CREATE (:Memory {id: 'bulk-space-1', space_id: 'default'})",
+        ))
+        .with_setup_query(CypherFixtureStatement::new(
+            "CREATE (:Memory {id: 'bulk-space-2', space_id: 'research'})",
+        ))
+        .with_effect_query(
+            CypherFixtureStatement::new(
+                "MATCH (m:Memory) WHERE m.id IN ['bulk-space-1', 'bulk-space-2'] DETACH DELETE m",
+            ),
+            ExpectedRows::RowCount(2),
+        ),
+    ));
+    checks.push(
             CompatibilityCheck::Cypher(
                 CypherFixtureCheck::expect_rows(
                     "feed memory normalized-space bulk read",
@@ -3857,7 +4095,9 @@ pub fn nowledge_memory_core_fixture() -> CompatibilityFixture {
                     ),
                     ExpectedRows::RowCount(2),
                 ),
-            ),
+            )
+    );
+    checks.push(
             CompatibilityCheck::Cypher(
                 CypherFixtureCheck::expect_rows(
                     "rest fs memory unit-type count read",
@@ -3875,7 +4115,9 @@ pub fn nowledge_memory_core_fixture() -> CompatibilityFixture {
                     ),
                     ExpectedRows::RowCount(1),
                 ),
-            ),
+            )
+    );
+    checks.push(
             CompatibilityCheck::Cypher(
                 CypherFixtureCheck::expect_rows(
                     "rest fs memory created-at scan read",
@@ -3893,7 +4135,9 @@ pub fn nowledge_memory_core_fixture() -> CompatibilityFixture {
                     ),
                     ExpectedRows::RowCount(1),
                 ),
-            ),
+            )
+    );
+    checks.push(
             CompatibilityCheck::Cypher(
                 CypherFixtureCheck::expect_rows(
                     "rest fs memory event-start scan read",
@@ -3911,7 +4155,9 @@ pub fn nowledge_memory_core_fixture() -> CompatibilityFixture {
                     ),
                     ExpectedRows::RowCount(1),
                 ),
-            ),
+            )
+    );
+    checks.push(
             CompatibilityCheck::Cypher(
                 CypherFixtureCheck::expect_rows(
                     "rest fs memory id page read",
@@ -3944,7 +4190,9 @@ pub fn nowledge_memory_core_fixture() -> CompatibilityFixture {
                     ),
                     ExpectedRows::RowCount(1),
                 ),
-            ),
+            )
+    );
+    checks.push(
             CompatibilityCheck::Cypher(
                 CypherFixtureCheck::expect_rows(
                     "memory compact detail fallback read",
@@ -3974,7 +4222,9 @@ pub fn nowledge_memory_core_fixture() -> CompatibilityFixture {
                     ),
                     ExpectedRows::RowCount(1),
                 ),
-            ),
+            )
+    );
+    checks.push(
             CompatibilityCheck::Cypher(
                 CypherFixtureCheck::expect_rows(
                     "rest fs memory detail token lookup read",
@@ -4023,7 +4273,9 @@ pub fn nowledge_memory_core_fixture() -> CompatibilityFixture {
                     ),
                     ExpectedRows::RowCount(1),
                 ),
-            ),
+            )
+    );
+    checks.push(
             CompatibilityCheck::Cypher(
                 CypherFixtureCheck::expect_rows(
                     "rest fs memory detail lookup read",
@@ -4066,7 +4318,9 @@ pub fn nowledge_memory_core_fixture() -> CompatibilityFixture {
                     ),
                     ExpectedRows::RowCount(1),
                 ),
-            ),
+            )
+    );
+    checks.push(
             CompatibilityCheck::Cypher(
                 CypherFixtureCheck::expect_rows(
                     "rest fs memory label names read",
@@ -4109,7 +4363,9 @@ pub fn nowledge_memory_core_fixture() -> CompatibilityFixture {
                     ),
                     ExpectedRows::RowCount(3),
                 ),
-            ),
+            )
+    );
+    checks.push(
             CompatibilityCheck::Cypher(
                 CypherFixtureCheck::expect_rows(
                     "rest fs memory mention count read",
@@ -4146,7 +4402,9 @@ pub fn nowledge_memory_core_fixture() -> CompatibilityFixture {
                     ),
                     ExpectedRows::RowCount(3),
                 ),
-            ),
+            )
+    );
+    checks.push(
             CompatibilityCheck::Cypher(
                 CypherFixtureCheck::expect_rows(
                     "rest fs memory back-reference count read",
@@ -4192,7 +4450,9 @@ pub fn nowledge_memory_core_fixture() -> CompatibilityFixture {
                     ),
                     ExpectedRows::RowCount(4),
                 ),
-            ),
+            )
+    );
+    checks.push(
             CompatibilityCheck::Cypher(
                 CypherFixtureCheck::expect_rows(
                     "mcp memory content detail read",
@@ -4213,46 +4473,48 @@ pub fn nowledge_memory_core_fixture() -> CompatibilityFixture {
                 .with_setup_query(CypherFixtureStatement::new(
                     "CREATE (:Memory {id: 'mcp-memory-detail', title: 'MCP Memory Detail', content: 'detail content', created_at: 77, source: 'mcp', unit_type: 'fact', importance: 0.55, space_id: 'mcp-space'})",
                 )),
+            )
+    );
+    checks.push(CompatibilityCheck::Cypher(CypherFixtureCheck::expect_rows(
+        "mcp memory metadata detail read",
+        CypherFixtureStatement::with_parameters(
+            "MATCH (m:Memory) WHERE m.id = $id RETURN m.unit_type, m.importance, m.space_id",
+            BTreeMap::from([(
+                "id".to_string(),
+                Value::String("mcp-memory-detail".to_string()),
+            )]),
+        ),
+        ExpectedRows::Exact(vec![compatibility_row([
+            ("m.unit_type", Value::String("fact".to_string())),
+            ("m.importance", Value::Float(0.55)),
+            ("m.space_id", Value::String("mcp-space".to_string())),
+        ])]),
+    )));
+    checks.push(CompatibilityCheck::Cypher(
+        CypherFixtureCheck::expect_rows(
+            "mcp memory compact detail read",
+            CypherFixtureStatement::with_parameters(
+                "MATCH (m:Memory) WHERE m.id = $id RETURN m.id, m.title, m.content, m.unit_type",
+                BTreeMap::from([(
+                    "id".to_string(),
+                    Value::String("mcp-memory-detail".to_string()),
+                )]),
             ),
-            CompatibilityCheck::Cypher(CypherFixtureCheck::expect_rows(
-                "mcp memory metadata detail read",
-                CypherFixtureStatement::with_parameters(
-                    "MATCH (m:Memory) WHERE m.id = $id RETURN m.unit_type, m.importance, m.space_id",
-                    BTreeMap::from([(
-                        "id".to_string(),
-                        Value::String("mcp-memory-detail".to_string()),
-                    )]),
-                ),
-                ExpectedRows::Exact(vec![compatibility_row([
-                    ("m.unit_type", Value::String("fact".to_string())),
-                    ("m.importance", Value::Float(0.55)),
-                    ("m.space_id", Value::String("mcp-space".to_string())),
-                ])]),
-            )),
-            CompatibilityCheck::Cypher(
-                CypherFixtureCheck::expect_rows(
-                    "mcp memory compact detail read",
-                    CypherFixtureStatement::with_parameters(
-                        "MATCH (m:Memory) WHERE m.id = $id RETURN m.id, m.title, m.content, m.unit_type",
-                        BTreeMap::from([(
-                            "id".to_string(),
-                            Value::String("mcp-memory-detail".to_string()),
-                        )]),
-                    ),
-                    ExpectedRows::Exact(vec![compatibility_row([
-                        ("m.id", Value::String("mcp-memory-detail".to_string())),
-                        ("m.title", Value::String("MCP Memory Detail".to_string())),
-                        ("m.content", Value::String("detail content".to_string())),
-                        ("m.unit_type", Value::String("fact".to_string())),
-                    ])]),
-                )
-                .with_effect_query(
-                    CypherFixtureStatement::new(
-                        "MATCH (m:Memory {id: 'mcp-memory-detail'}) DETACH DELETE m",
-                    ),
-                    ExpectedRows::RowCount(1),
-                ),
+            ExpectedRows::Exact(vec![compatibility_row([
+                ("m.id", Value::String("mcp-memory-detail".to_string())),
+                ("m.title", Value::String("MCP Memory Detail".to_string())),
+                ("m.content", Value::String("detail content".to_string())),
+                ("m.unit_type", Value::String("fact".to_string())),
+            ])]),
+        )
+        .with_effect_query(
+            CypherFixtureStatement::new(
+                "MATCH (m:Memory {id: 'mcp-memory-detail'}) DETACH DELETE m",
             ),
+            ExpectedRows::RowCount(1),
+        ),
+    ));
+    checks.push(
             CompatibilityCheck::Cypher(
                 CypherFixtureCheck::expect_rows(
                     "rest favorite memories paged metadata read",
@@ -4274,7 +4536,9 @@ pub fn nowledge_memory_core_fixture() -> CompatibilityFixture {
                     ),
                     ExpectedRows::RowCount(1),
                 ),
-            ),
+            )
+    );
+    checks.push(
             CompatibilityCheck::Cypher(
                 CypherFixtureCheck::expect_rows(
                     "rest favorite threads paged metadata read",
@@ -4296,7 +4560,9 @@ pub fn nowledge_memory_core_fixture() -> CompatibilityFixture {
                     ),
                     ExpectedRows::RowCount(1),
                 ),
-            ),
+            )
+    );
+    checks.push(
             CompatibilityCheck::Cypher(
                 CypherFixtureCheck::expect_rows(
                     "rest thread metadata lookup read",
@@ -4318,7 +4584,9 @@ pub fn nowledge_memory_core_fixture() -> CompatibilityFixture {
                     ),
                     ExpectedRows::RowCount(1),
                 ),
-            ),
+            )
+    );
+    checks.push(
             CompatibilityCheck::Cypher(
                 CypherFixtureCheck::expect_rows(
                     "rest list thread legacy message detail read",
@@ -4346,7 +4614,12 @@ pub fn nowledge_memory_core_fixture() -> CompatibilityFixture {
                     ),
                     ExpectedRows::RowCount(2),
                 ),
-            ),
+            )
+    );
+}
+
+fn append_nowledge_memory_core_checks_04(checks: &mut Vec<CompatibilityCheck>) {
+    checks.push(
             CompatibilityCheck::Cypher(
                 CypherFixtureCheck::expect_rows(
                     "rest list thread compacted memory detail read",
@@ -4374,7 +4647,9 @@ pub fn nowledge_memory_core_fixture() -> CompatibilityFixture {
                     ),
                     ExpectedRows::RowCount(2),
                 ),
-            ),
+            )
+    );
+    checks.push(
             CompatibilityCheck::Cypher(
                 CypherFixtureCheck::expect_rows(
                     "rest list thread metadata related memory read",
@@ -4411,7 +4686,9 @@ pub fn nowledge_memory_core_fixture() -> CompatibilityFixture {
                     ),
                     ExpectedRows::RowCount(1),
                 ),
-            ),
+            )
+    );
+    checks.push(
             CompatibilityCheck::Cypher(
                 CypherFixtureCheck::expect_rows(
                     "rest list related entity names by memory ids read",
@@ -4442,7 +4719,9 @@ pub fn nowledge_memory_core_fixture() -> CompatibilityFixture {
                     ),
                     ExpectedRows::RowCount(2),
                 ),
-            ),
+            )
+    );
+    checks.push(
             CompatibilityCheck::Cypher(
                 CypherFixtureCheck::expect_rows(
                     "rest list related entity names by thread read",
@@ -4476,7 +4755,9 @@ pub fn nowledge_memory_core_fixture() -> CompatibilityFixture {
                     ),
                     ExpectedRows::RowCount(3),
                 ),
-            ),
+            )
+    );
+    checks.push(
             CompatibilityCheck::Cypher(
                 CypherFixtureCheck::expect_rows(
                     "memory label name list read",
@@ -4510,7 +4791,9 @@ pub fn nowledge_memory_core_fixture() -> CompatibilityFixture {
                     ),
                     ExpectedRows::RowCount(2),
                 ),
-            ),
+            )
+    );
+    checks.push(
             CompatibilityCheck::Cypher(
                 CypherFixtureCheck::expect_rows(
                     "rest memory label metadata read",
@@ -4560,7 +4843,9 @@ pub fn nowledge_memory_core_fixture() -> CompatibilityFixture {
                     ),
                     ExpectedRows::RowCount(3),
                 ),
-            ),
+            )
+    );
+    checks.push(
             CompatibilityCheck::Cypher(
                 CypherFixtureCheck::expect_rows(
                     "memory label names by id read",
@@ -4591,7 +4876,9 @@ pub fn nowledge_memory_core_fixture() -> CompatibilityFixture {
                     ),
                     ExpectedRows::RowCount(2),
                 ),
-            ),
+            )
+    );
+    checks.push(
             CompatibilityCheck::Cypher(
                 CypherFixtureCheck::expect_rows(
                     "memory label bulk name read",
@@ -4628,7 +4915,9 @@ pub fn nowledge_memory_core_fixture() -> CompatibilityFixture {
                     ),
                     ExpectedRows::RowCount(2),
                 ),
-            ),
+            )
+    );
+    checks.push(
             CompatibilityCheck::Cypher(
                 CypherFixtureCheck::expect_rows(
                     "memory label fallback bulk read",
@@ -4668,7 +4957,9 @@ pub fn nowledge_memory_core_fixture() -> CompatibilityFixture {
                     ),
                     ExpectedRows::RowCount(2),
                 ),
-            ),
+            )
+    );
+    checks.push(
             CompatibilityCheck::Cypher(
                 CypherFixtureCheck::expect_rows(
                     "memory label endpoint bulk read",
@@ -4708,7 +4999,9 @@ pub fn nowledge_memory_core_fixture() -> CompatibilityFixture {
                     ),
                     ExpectedRows::RowCount(2),
                 ),
-            ),
+            )
+    );
+    checks.push(
             CompatibilityCheck::Cypher(
                 CypherFixtureCheck::expect_rows(
                     "memory label distinct name count read",
@@ -4760,7 +5053,9 @@ pub fn nowledge_memory_core_fixture() -> CompatibilityFixture {
                     ),
                     ExpectedRows::RowCount(3),
                 ),
-            ),
+            )
+    );
+    checks.push(
             CompatibilityCheck::Cypher(
                 CypherFixtureCheck::expect_rows(
                     "source label bulk name read",
@@ -4797,7 +5092,9 @@ pub fn nowledge_memory_core_fixture() -> CompatibilityFixture {
                     ),
                     ExpectedRows::RowCount(2),
                 ),
-            ),
+            )
+    );
+    checks.push(
             CompatibilityCheck::Cypher(
                 CypherFixtureCheck::expect_rows(
                     "source label endpoint bulk read",
@@ -4837,7 +5134,9 @@ pub fn nowledge_memory_core_fixture() -> CompatibilityFixture {
                     ),
                     ExpectedRows::RowCount(2),
                 ),
-            ),
+            )
+    );
+    checks.push(
             CompatibilityCheck::Cypher(
                 CypherFixtureCheck::expect_rows(
                     "mcp label memory lookup read",
@@ -4876,7 +5175,9 @@ pub fn nowledge_memory_core_fixture() -> CompatibilityFixture {
                 .with_setup_query(CypherFixtureStatement::new(
                     "MATCH (s:Source {id: 'mcp-label-source'}), (l:Label {id: 'mcp-label-node'}) CREATE (s)-[:HAS_LABEL]->(l)",
                 )),
-            ),
+            )
+    );
+    checks.push(
             CompatibilityCheck::Cypher(CypherFixtureCheck::expect_rows(
                 "mcp label entity lookup read",
                 CypherFixtureStatement::with_parameters(
@@ -4891,7 +5192,9 @@ pub fn nowledge_memory_core_fixture() -> CompatibilityFixture {
                     ("e.name", Value::String("MCP Label Entity".to_string())),
                     ("e.entity_type", Value::String("concept".to_string())),
                 ])]),
-            )),
+            ))
+    );
+    checks.push(
             CompatibilityCheck::Cypher(
                 CypherFixtureCheck::expect_rows(
                     "mcp label source lookup read",
@@ -4917,45 +5220,43 @@ pub fn nowledge_memory_core_fixture() -> CompatibilityFixture {
                     ),
                     ExpectedRows::RowCount(4),
                 ),
-            ),
-            CompatibilityCheck::Cypher(CypherFixtureCheck::expect_rows(
-                "mcp subgraph edge list read",
-                CypherFixtureStatement::with_parameters(
-                    "MATCH (a)-[r]->(b) WHERE a.id IN $ids AND b.id IN $ids RETURN a.id, b.id",
-                    BTreeMap::from([(
-                        "ids".to_string(),
-                        Value::List(vec![Value::Int(1), Value::Int(10)]),
-                    )]),
-                ),
-                ExpectedRows::Exact(vec![compatibility_row([
-                    ("a.id", Value::Int(1)),
-                    ("b.id", Value::Int(10)),
-                ]),
-                compatibility_row([
-                    ("a.id", Value::Int(1)),
-                    ("b.id", Value::Int(10)),
-                ])]),
-            )),
-            CompatibilityCheck::Cypher(CypherFixtureCheck::expect_rows(
-                "mcp subgraph node title fallback read",
-                CypherFixtureStatement::with_parameters(
-                    "MATCH (n) WHERE n.id IN $ids RETURN n.id, COALESCE(n.title, n.name, n.id)",
-                    BTreeMap::from([(
-                        "ids".to_string(),
-                        Value::List(vec![Value::Int(1), Value::Int(10)]),
-                    )]),
-                ),
-                ExpectedRows::Unordered(vec![
-                    compatibility_row([
-                        ("n.id", Value::Int(1)),
-                        ("coalesce", Value::String("Graph foundations".to_string())),
-                    ]),
-                    compatibility_row([
-                        ("n.id", Value::Int(10)),
-                        ("coalesce", Value::String("Rust".to_string())),
-                    ]),
-                ]),
-            )),
+            )
+    );
+    checks.push(CompatibilityCheck::Cypher(CypherFixtureCheck::expect_rows(
+        "mcp subgraph edge list read",
+        CypherFixtureStatement::with_parameters(
+            "MATCH (a)-[r]->(b) WHERE a.id IN $ids AND b.id IN $ids RETURN a.id, b.id",
+            BTreeMap::from([(
+                "ids".to_string(),
+                Value::List(vec![Value::Int(1), Value::Int(10)]),
+            )]),
+        ),
+        ExpectedRows::Exact(vec![
+            compatibility_row([("a.id", Value::Int(1)), ("b.id", Value::Int(10))]),
+            compatibility_row([("a.id", Value::Int(1)), ("b.id", Value::Int(10))]),
+        ]),
+    )));
+    checks.push(CompatibilityCheck::Cypher(CypherFixtureCheck::expect_rows(
+        "mcp subgraph node title fallback read",
+        CypherFixtureStatement::with_parameters(
+            "MATCH (n) WHERE n.id IN $ids RETURN n.id, COALESCE(n.title, n.name, n.id)",
+            BTreeMap::from([(
+                "ids".to_string(),
+                Value::List(vec![Value::Int(1), Value::Int(10)]),
+            )]),
+        ),
+        ExpectedRows::Unordered(vec![
+            compatibility_row([
+                ("n.id", Value::Int(1)),
+                ("coalesce", Value::String("Graph foundations".to_string())),
+            ]),
+            compatibility_row([
+                ("n.id", Value::Int(10)),
+                ("coalesce", Value::String("Rust".to_string())),
+            ]),
+        ]),
+    )));
+    checks.push(
             CompatibilityCheck::Cypher(
                 CypherFixtureCheck::expect_rows(
                     "source label relationship count read",
@@ -4992,7 +5293,9 @@ pub fn nowledge_memory_core_fixture() -> CompatibilityFixture {
                     ),
                     ExpectedRows::RowCount(2),
                 ),
-            ),
+            )
+    );
+    checks.push(
             CompatibilityCheck::Cypher(
                 CypherFixtureCheck::expect_rows(
                     "source label relationship merge",
@@ -5032,7 +5335,9 @@ pub fn nowledge_memory_core_fixture() -> CompatibilityFixture {
                     ),
                     ExpectedRows::RowCount(2),
                 ),
-            ),
+            )
+    );
+    checks.push(
             CompatibilityCheck::Cypher(
                 CypherFixtureCheck::expect_rows(
                     "source label relationship delete",
@@ -5066,7 +5371,9 @@ pub fn nowledge_memory_core_fixture() -> CompatibilityFixture {
                     ),
                     ExpectedRows::RowCount(2),
                 ),
-            ),
+            )
+    );
+    checks.push(
             CompatibilityCheck::Cypher(
                 CypherFixtureCheck::expect_rows(
                     "source detail normalized space read",
@@ -5100,7 +5407,9 @@ pub fn nowledge_memory_core_fixture() -> CompatibilityFixture {
                     ),
                     ExpectedRows::RowCount(1),
                 ),
-            ),
+            )
+    );
+    checks.push(
             CompatibilityCheck::Cypher(
                 CypherFixtureCheck::expect_rows(
                     "source detail chunk-count read",
@@ -5129,7 +5438,9 @@ pub fn nowledge_memory_core_fixture() -> CompatibilityFixture {
                     ),
                     ExpectedRows::RowCount(1),
                 ),
-            ),
+            )
+    );
+    checks.push(
             CompatibilityCheck::Cypher(
                 CypherFixtureCheck::expect_rows(
                     "source detail file-path read",
@@ -5161,7 +5472,9 @@ pub fn nowledge_memory_core_fixture() -> CompatibilityFixture {
                     ),
                     ExpectedRows::RowCount(1),
                 ),
-            ),
+            )
+    );
+    checks.push(
             CompatibilityCheck::Cypher(
                 CypherFixtureCheck::expect_rows(
                     "source default metadata fallback read",
@@ -5188,7 +5501,9 @@ pub fn nowledge_memory_core_fixture() -> CompatibilityFixture {
                     ),
                     ExpectedRows::RowCount(1),
                 ),
-            ),
+            )
+    );
+    checks.push(
             CompatibilityCheck::Cypher(
                 CypherFixtureCheck::expect_rows(
                     "rest fs source grep single lookup read",
@@ -5231,7 +5546,9 @@ pub fn nowledge_memory_core_fixture() -> CompatibilityFixture {
                     ),
                     ExpectedRows::RowCount(1),
                 ),
-            ),
+            )
+    );
+    checks.push(
             CompatibilityCheck::Cypher(
                 CypherFixtureCheck::expect_rows(
                     "rest fs source grep page read",
@@ -5274,7 +5591,9 @@ pub fn nowledge_memory_core_fixture() -> CompatibilityFixture {
                     ),
                     ExpectedRows::RowCount(1),
                 ),
-            ),
+            )
+    );
+    checks.push(
             CompatibilityCheck::Cypher(
                 CypherFixtureCheck::expect_rows(
                     "rest agent source attachment node read",
@@ -5296,7 +5615,9 @@ pub fn nowledge_memory_core_fixture() -> CompatibilityFixture {
                     ),
                     ExpectedRows::RowCount(1),
                 ),
-            ),
+            )
+    );
+    checks.push(
             CompatibilityCheck::Cypher(
                 CypherFixtureCheck::expect_rows(
                     "rest fs source listing page read",
@@ -5334,7 +5655,9 @@ pub fn nowledge_memory_core_fixture() -> CompatibilityFixture {
                     ),
                     ExpectedRows::RowCount(1),
                 ),
-            ),
+            )
+    );
+    checks.push(
             CompatibilityCheck::Cypher(
                 CypherFixtureCheck::expect_rows(
                     "rest fs source detail lookup read",
@@ -5378,7 +5701,9 @@ pub fn nowledge_memory_core_fixture() -> CompatibilityFixture {
                     ),
                     ExpectedRows::RowCount(1),
                 ),
-            ),
+            )
+    );
+    checks.push(
             CompatibilityCheck::Cypher(
                 CypherFixtureCheck::expect_rows(
                     "rest fs community topic detail read",
@@ -5406,7 +5731,9 @@ pub fn nowledge_memory_core_fixture() -> CompatibilityFixture {
                     ),
                     ExpectedRows::RowCount(1),
                 ),
-            ),
+            )
+    );
+    checks.push(
             CompatibilityCheck::Cypher(
                 CypherFixtureCheck::expect_rows(
                     "rest fs crystal wiki detail read",
@@ -5442,7 +5769,9 @@ pub fn nowledge_memory_core_fixture() -> CompatibilityFixture {
                     ),
                     ExpectedRows::RowCount(1),
                 ),
-            ),
+            )
+    );
+    checks.push(
             CompatibilityCheck::Cypher(
                 CypherFixtureCheck::expect_rows(
                     "rest fs crystal page read",
@@ -5481,7 +5810,9 @@ pub fn nowledge_memory_core_fixture() -> CompatibilityFixture {
                     ),
                     ExpectedRows::RowCount(1),
                 ),
-            ),
+            )
+    );
+    checks.push(
             CompatibilityCheck::Cypher(
                 CypherFixtureCheck::expect_rows(
                     "rest fs imported artifact source page read",
@@ -5517,7 +5848,9 @@ pub fn nowledge_memory_core_fixture() -> CompatibilityFixture {
                     ),
                     ExpectedRows::RowCount(1),
                 ),
-            ),
+            )
+    );
+    checks.push(
             CompatibilityCheck::Cypher(
                 CypherFixtureCheck::expect_rows(
                     "rest fs generated artifact source page read",
@@ -5553,7 +5886,9 @@ pub fn nowledge_memory_core_fixture() -> CompatibilityFixture {
                     ),
                     ExpectedRows::RowCount(1),
                 ),
-            ),
+            )
+    );
+    checks.push(
             CompatibilityCheck::Cypher(
                 CypherFixtureCheck::expect_rows(
                     "source list fallback page read",
@@ -5593,7 +5928,9 @@ pub fn nowledge_memory_core_fixture() -> CompatibilityFixture {
                     ),
                     ExpectedRows::RowCount(1),
                 ),
-            ),
+            )
+    );
+    checks.push(
             CompatibilityCheck::Cypher(CypherFixtureCheck::expect_rows(
                 "reindex memory projection page read",
                 CypherFixtureStatement::with_parameters(
@@ -5633,7 +5970,9 @@ pub fn nowledge_memory_core_fixture() -> CompatibilityFixture {
                     "MATCH (m:Memory {id: '000-reindex-memory-1'}) DETACH DELETE m",
                 ),
                 ExpectedRows::RowCount(1),
-            )),
+            ))
+    );
+    checks.push(
             CompatibilityCheck::Cypher(CypherFixtureCheck::expect_rows(
                 "reindex entity projection page read",
                 CypherFixtureStatement::with_parameters(
@@ -5650,7 +5989,9 @@ pub fn nowledge_memory_core_fixture() -> CompatibilityFixture {
                     ("e.entity_type", Value::Null),
                     ("e.created_at", Value::Null),
                 ])]),
-            )),
+            ))
+    );
+    checks.push(
             CompatibilityCheck::Cypher(
                 CypherFixtureCheck::expect_rows(
                     "reindex community projection page read",
@@ -5686,7 +6027,9 @@ pub fn nowledge_memory_core_fixture() -> CompatibilityFixture {
                     ),
                     ExpectedRows::RowCount(1),
                 ),
-            ),
+            )
+    );
+    checks.push(
             CompatibilityCheck::Cypher(
                 CypherFixtureCheck::expect_rows(
                     "reindex thread projection page read",
@@ -5719,7 +6062,12 @@ pub fn nowledge_memory_core_fixture() -> CompatibilityFixture {
                     ),
                     ExpectedRows::RowCount(1),
                 ),
-            ),
+            )
+    );
+}
+
+fn append_nowledge_memory_core_checks_05(checks: &mut Vec<CompatibilityCheck>) {
+    checks.push(
             CompatibilityCheck::Cypher(
                 CypherFixtureCheck::expect_rows(
                     "source overview memory-count ranking read",
@@ -5747,7 +6095,9 @@ pub fn nowledge_memory_core_fixture() -> CompatibilityFixture {
                     ),
                     ExpectedRows::RowCount(1),
                 ),
-            ),
+            )
+    );
+    checks.push(
             CompatibilityCheck::Cypher(
                 CypherFixtureCheck::expect_rows(
                     "source bulk summary fallback read",
@@ -5804,26 +6154,23 @@ pub fn nowledge_memory_core_fixture() -> CompatibilityFixture {
                     ),
                     ExpectedRows::RowCount(2),
                 ),
-            ),
-            CompatibilityCheck::Cypher(
-                CypherFixtureCheck::expect_rows(
-                    "source count read",
-                    CypherFixtureStatement::new("MATCH (s:Source) RETURN count(s)"),
-                    ExpectedRows::Exact(vec![compatibility_row([(
-                        "count(s)",
-                        Value::Int(1),
-                    )])]),
-                )
-                .with_setup_query(CypherFixtureStatement::new(
-                    "CREATE (:Source {id: 'source-count-1', original_name: 'Count Source'})",
-                ))
-                .with_effect_query(
-                    CypherFixtureStatement::new(
-                        "MATCH (s:Source {id: 'source-count-1'}) DETACH DELETE s",
-                    ),
-                    ExpectedRows::RowCount(1),
-                ),
-            ),
+            )
+    );
+    checks.push(CompatibilityCheck::Cypher(
+        CypherFixtureCheck::expect_rows(
+            "source count read",
+            CypherFixtureStatement::new("MATCH (s:Source) RETURN count(s)"),
+            ExpectedRows::Exact(vec![compatibility_row([("count(s)", Value::Int(1))])]),
+        )
+        .with_setup_query(CypherFixtureStatement::new(
+            "CREATE (:Source {id: 'source-count-1', original_name: 'Count Source'})",
+        ))
+        .with_effect_query(
+            CypherFixtureStatement::new("MATCH (s:Source {id: 'source-count-1'}) DETACH DELETE s"),
+            ExpectedRows::RowCount(1),
+        ),
+    ));
+    checks.push(
             CompatibilityCheck::Cypher(
                 CypherFixtureCheck::expect_rows(
                     "source extracted id list read",
@@ -5855,7 +6202,9 @@ pub fn nowledge_memory_core_fixture() -> CompatibilityFixture {
                     ),
                     ExpectedRows::RowCount(2),
                 ),
-            ),
+            )
+    );
+    checks.push(
             CompatibilityCheck::Cypher(
                 CypherFixtureCheck::expect_rows(
                     "source extracted lifecycle mark indexed write",
@@ -5887,7 +6236,9 @@ pub fn nowledge_memory_core_fixture() -> CompatibilityFixture {
                     ),
                     ExpectedRows::RowCount(2),
                 ),
-            ),
+            )
+    );
+    checks.push(
             CompatibilityCheck::Cypher(
                 CypherFixtureCheck::expect_rows(
                     "source lifecycle indexed chunk-count write",
@@ -5913,7 +6264,9 @@ pub fn nowledge_memory_core_fixture() -> CompatibilityFixture {
                     ),
                     ExpectedRows::RowCount(1),
                 ),
-            ),
+            )
+    );
+    checks.push(
             CompatibilityCheck::Cypher(
                 CypherFixtureCheck::expect_rows(
                     "source lifecycle state update write",
@@ -5939,7 +6292,9 @@ pub fn nowledge_memory_core_fixture() -> CompatibilityFixture {
                     ),
                     ExpectedRows::RowCount(1),
                 ),
-            ),
+            )
+    );
+    checks.push(
             CompatibilityCheck::Cypher(
                 CypherFixtureCheck::expect_rows(
                     "source space update write",
@@ -5968,7 +6323,9 @@ pub fn nowledge_memory_core_fixture() -> CompatibilityFixture {
                     ),
                     ExpectedRows::RowCount(1),
                 ),
-            ),
+            )
+    );
+    checks.push(
             CompatibilityCheck::Cypher(
                 CypherFixtureCheck::expect_rows(
                     "source bulk normalized-space move write",
@@ -6008,7 +6365,9 @@ pub fn nowledge_memory_core_fixture() -> CompatibilityFixture {
                     ),
                     ExpectedRows::RowCount(2),
                 ),
-            ),
+            )
+    );
+    checks.push(
             CompatibilityCheck::Cypher(
                 CypherFixtureCheck::expect_rows(
                     "source normalized-space id list read",
@@ -6036,7 +6395,9 @@ pub fn nowledge_memory_core_fixture() -> CompatibilityFixture {
                     ),
                     ExpectedRows::RowCount(2),
                 ),
-            ),
+            )
+    );
+    checks.push(
             CompatibilityCheck::Cypher(
                 CypherFixtureCheck::expect_rows(
                     "memory normalized-space id list read",
@@ -6069,7 +6430,9 @@ pub fn nowledge_memory_core_fixture() -> CompatibilityFixture {
                     ),
                     ExpectedRows::RowCount(2),
                 ),
-            ),
+            )
+    );
+    checks.push(
             CompatibilityCheck::Cypher(
                 CypherFixtureCheck::expect_rows(
                     "memory bulk normalized-space move write",
@@ -6109,7 +6472,9 @@ pub fn nowledge_memory_core_fixture() -> CompatibilityFixture {
                     ),
                     ExpectedRows::RowCount(2),
                 ),
-            ),
+            )
+    );
+    checks.push(
             CompatibilityCheck::Cypher(
                 CypherFixtureCheck::expect_rows(
                     "memory normalized-space limit-one read",
@@ -6134,7 +6499,9 @@ pub fn nowledge_memory_core_fixture() -> CompatibilityFixture {
                     ),
                     ExpectedRows::RowCount(1),
                 ),
-            ),
+            )
+    );
+    checks.push(
             CompatibilityCheck::Cypher(
                 CypherFixtureCheck::expect_rows(
                     "memory candidate normalized-space id read",
@@ -6172,7 +6539,9 @@ pub fn nowledge_memory_core_fixture() -> CompatibilityFixture {
                     ),
                     ExpectedRows::RowCount(2),
                 ),
-            ),
+            )
+    );
+    checks.push(
             CompatibilityCheck::Cypher(
                 CypherFixtureCheck::expect_rows(
                     "memory candidate normalized-space exclusion read",
@@ -6213,7 +6582,9 @@ pub fn nowledge_memory_core_fixture() -> CompatibilityFixture {
                     ),
                     ExpectedRows::RowCount(3),
                 ),
-            ),
+            )
+    );
+    checks.push(
             CompatibilityCheck::Cypher(
                 CypherFixtureCheck::expect_rows(
                     "memory normalized-space count read",
@@ -6241,7 +6612,9 @@ pub fn nowledge_memory_core_fixture() -> CompatibilityFixture {
                     ),
                     ExpectedRows::RowCount(3),
                 ),
-            ),
+            )
+    );
+    checks.push(
             CompatibilityCheck::Cypher(
                 CypherFixtureCheck::expect_rows(
                     "memory normalized-space limited id read",
@@ -6269,7 +6642,9 @@ pub fn nowledge_memory_core_fixture() -> CompatibilityFixture {
                     ),
                     ExpectedRows::RowCount(2),
                 ),
-            ),
+            )
+    );
+    checks.push(
             CompatibilityCheck::Cypher(
                 CypherFixtureCheck::expect_rows(
                     "memory unit type update returning id",
@@ -6301,7 +6676,9 @@ pub fn nowledge_memory_core_fixture() -> CompatibilityFixture {
                     ),
                     ExpectedRows::RowCount(1),
                 ),
-            ),
+            )
+    );
+    checks.push(
             CompatibilityCheck::Cypher(
                 CypherFixtureCheck::expect_rows(
                     "memory lifecycle metadata update",
@@ -6335,7 +6712,9 @@ pub fn nowledge_memory_core_fixture() -> CompatibilityFixture {
                     ),
                     ExpectedRows::RowCount(1),
                 ),
-            ),
+            )
+    );
+    checks.push(
             CompatibilityCheck::Cypher(
                 CypherFixtureCheck::expect_rows(
                     "memory id-list normalized-space move returning ids",
@@ -6378,7 +6757,9 @@ pub fn nowledge_memory_core_fixture() -> CompatibilityFixture {
                     ),
                     ExpectedRows::RowCount(2),
                 ),
-            ),
+            )
+    );
+    checks.push(
             CompatibilityCheck::Cypher(
                 CypherFixtureCheck::expect_rows(
                     "memory id-list normalized-space exclusion move returning ids",
@@ -6420,7 +6801,9 @@ pub fn nowledge_memory_core_fixture() -> CompatibilityFixture {
                     ),
                     ExpectedRows::RowCount(3),
                 ),
-            ),
+            )
+    );
+    checks.push(
             CompatibilityCheck::Cypher(
                 CypherFixtureCheck::expect_rows(
                     "thread normalized-space id pair read",
@@ -6454,7 +6837,9 @@ pub fn nowledge_memory_core_fixture() -> CompatibilityFixture {
                     ),
                     ExpectedRows::RowCount(2),
                 ),
-            ),
+            )
+    );
+    checks.push(
             CompatibilityCheck::Cypher(
                 CypherFixtureCheck::expect_rows(
                     "thread bulk node-id normalized-space move write",
@@ -6494,7 +6879,9 @@ pub fn nowledge_memory_core_fixture() -> CompatibilityFixture {
                     ),
                     ExpectedRows::RowCount(2),
                 ),
-            ),
+            )
+    );
+    checks.push(
             CompatibilityCheck::Cypher(
                 CypherFixtureCheck::expect_rows(
                     "thread denorm preserve newer update",
@@ -6533,7 +6920,9 @@ pub fn nowledge_memory_core_fixture() -> CompatibilityFixture {
                     ),
                     ExpectedRows::RowCount(1),
                 ),
-            ),
+            )
+    );
+    checks.push(
             CompatibilityCheck::Cypher(
                 CypherFixtureCheck::expect_rows(
                     "thread identity normalized-space id read",
@@ -6561,7 +6950,9 @@ pub fn nowledge_memory_core_fixture() -> CompatibilityFixture {
                     ),
                     ExpectedRows::RowCount(2),
                 ),
-            ),
+            )
+    );
+    checks.push(
             CompatibilityCheck::Cypher(
                 CypherFixtureCheck::expect_rows(
                     "rest thread source lookup read",
@@ -6591,7 +6982,9 @@ pub fn nowledge_memory_core_fixture() -> CompatibilityFixture {
                     ),
                     ExpectedRows::RowCount(1),
                 ),
-            ),
+            )
+    );
+    checks.push(
             CompatibilityCheck::Cypher(
                 CypherFixtureCheck::expect_rows(
                     "rest fs thread source distinct listing read",
@@ -6619,7 +7012,9 @@ pub fn nowledge_memory_core_fixture() -> CompatibilityFixture {
                     ),
                     ExpectedRows::RowCount(3),
                 ),
-            ),
+            )
+    );
+    checks.push(
             CompatibilityCheck::Cypher(
                 CypherFixtureCheck::expect_rows(
                     "rest graph thread overview ranking read",
@@ -6638,7 +7033,9 @@ pub fn nowledge_memory_core_fixture() -> CompatibilityFixture {
                     ),
                     ExpectedRows::RowCount(1),
                 ),
-            ),
+            )
+    );
+    checks.push(
             CompatibilityCheck::Cypher(
                 CypherFixtureCheck::expect_rows(
                     "rest fs thread source page read",
@@ -6671,7 +7068,9 @@ pub fn nowledge_memory_core_fixture() -> CompatibilityFixture {
                     ),
                     ExpectedRows::RowCount(1),
                 ),
-            ),
+            )
+    );
+    checks.push(
             CompatibilityCheck::Cypher(
                 CypherFixtureCheck::expect_rows(
                     "rest fs thread meta lookup read",
@@ -6714,7 +7113,9 @@ pub fn nowledge_memory_core_fixture() -> CompatibilityFixture {
                     ),
                     ExpectedRows::RowCount(1),
                 ),
-            ),
+            )
+    );
+    checks.push(
             CompatibilityCheck::Cypher(
                 CypherFixtureCheck::expect_rows(
                     "rest fs thread messages lookup read",
@@ -6746,7 +7147,9 @@ pub fn nowledge_memory_core_fixture() -> CompatibilityFixture {
                     ),
                     ExpectedRows::RowCount(1),
                 ),
-            ),
+            )
+    );
+    checks.push(
             CompatibilityCheck::Cypher(
                 CypherFixtureCheck::expect_rows(
                     "rest fs thread legacy messages read",
@@ -6803,7 +7206,9 @@ pub fn nowledge_memory_core_fixture() -> CompatibilityFixture {
                     ),
                     ExpectedRows::RowCount(3),
                 ),
-            ),
+            )
+    );
+    checks.push(
             CompatibilityCheck::Cypher(
                 CypherFixtureCheck::expect_rows(
                     "rest agent thread attachment title read",
@@ -6828,7 +7233,9 @@ pub fn nowledge_memory_core_fixture() -> CompatibilityFixture {
                     ),
                     ExpectedRows::RowCount(1),
                 ),
-            ),
+            )
+    );
+    checks.push(
             CompatibilityCheck::Cypher(
                 CypherFixtureCheck::expect_rows(
                     "thread identity bulk normalized-space move write",
@@ -6868,7 +7275,9 @@ pub fn nowledge_memory_core_fixture() -> CompatibilityFixture {
                     ),
                     ExpectedRows::RowCount(2),
                 ),
-            ),
+            )
+    );
+    checks.push(
             CompatibilityCheck::Cypher(
                 CypherFixtureCheck::expect_rows(
                     "thread identity resolve read",
@@ -6901,7 +7310,9 @@ pub fn nowledge_memory_core_fixture() -> CompatibilityFixture {
                     ),
                     ExpectedRows::RowCount(1),
                 ),
-            ),
+            )
+    );
+    checks.push(
             CompatibilityCheck::Cypher(
                 CypherFixtureCheck::expect_rows(
                     "thread identity compensation delete",
@@ -6917,7 +7328,9 @@ pub fn nowledge_memory_core_fixture() -> CompatibilityFixture {
                 .with_setup_query(CypherFixtureStatement::new(
                     "CREATE (:ThreadIdentity {id: 'identity-compensation-delete-1', thread_node_id: 'identity-compensation-node-1', thread_id: 'identity-compensation-logical-1', space_id: 'default', source: 'codex'})",
                 )),
-            ),
+            )
+    );
+    checks.push(
             CompatibilityCheck::Cypher(
                 CypherFixtureCheck::expect_rows(
                     "thread identity cascade delete",
@@ -6958,7 +7371,9 @@ pub fn nowledge_memory_core_fixture() -> CompatibilityFixture {
                     ),
                     ExpectedRows::RowCount(1),
                 ),
-            ),
+            )
+    );
+    checks.push(
             CompatibilityCheck::Cypher(
                 CypherFixtureCheck::expect_rows(
                     "thread compensation delete",
@@ -6974,7 +7389,9 @@ pub fn nowledge_memory_core_fixture() -> CompatibilityFixture {
                 .with_setup_query(CypherFixtureStatement::new(
                     "CREATE (:Thread {id: 'thread-compensation-delete-1', thread_id: 'thread-compensation-logical-1', source: 'codex'})",
                 )),
-            ),
+            )
+    );
+    checks.push(
             CompatibilityCheck::Cypher(
                 CypherFixtureCheck::expect_rows(
                     "thread logical fallback resolve read",
@@ -7004,7 +7421,9 @@ pub fn nowledge_memory_core_fixture() -> CompatibilityFixture {
                     ),
                     ExpectedRows::RowCount(1),
                 ),
-            ),
+            )
+    );
+    checks.push(
             CompatibilityCheck::Cypher(
                 CypherFixtureCheck::expect_rows(
                     "thread sync metadata coalesced read",
@@ -7032,7 +7451,12 @@ pub fn nowledge_memory_core_fixture() -> CompatibilityFixture {
                     ),
                     ExpectedRows::RowCount(1),
                 ),
-            ),
+            )
+    );
+}
+
+fn append_nowledge_memory_core_checks_06(checks: &mut Vec<CompatibilityCheck>) {
+    checks.push(
             CompatibilityCheck::Cypher(
                 CypherFixtureCheck::expect_rows(
                     "thread create with identity payload write",
@@ -7067,7 +7491,9 @@ pub fn nowledge_memory_core_fixture() -> CompatibilityFixture {
                     ),
                     ExpectedRows::RowCount(1),
                 ),
-            ),
+            )
+    );
+    checks.push(
             CompatibilityCheck::Cypher(
                 CypherFixtureCheck::expect_rows(
                     "thread identity create write",
@@ -7091,7 +7517,9 @@ pub fn nowledge_memory_core_fixture() -> CompatibilityFixture {
                     ),
                     ExpectedRows::RowCount(1),
                 ),
-            ),
+            )
+    );
+    checks.push(
             CompatibilityCheck::Cypher(
                 CypherFixtureCheck::expect_rows(
                     "thread normalized-space logical id read",
@@ -7119,7 +7547,9 @@ pub fn nowledge_memory_core_fixture() -> CompatibilityFixture {
                     ),
                     ExpectedRows::RowCount(2),
                 ),
-            ),
+            )
+    );
+    checks.push(
             CompatibilityCheck::Cypher(
                 CypherFixtureCheck::expect_rows(
                     "memory entity name list read",
@@ -7153,7 +7583,9 @@ pub fn nowledge_memory_core_fixture() -> CompatibilityFixture {
                     ),
                     ExpectedRows::RowCount(2),
                 ),
-            ),
+            )
+    );
+    checks.push(
             CompatibilityCheck::Cypher(
                 CypherFixtureCheck::expect_rows(
                     "rest memory related entity metadata read",
@@ -7185,7 +7617,9 @@ pub fn nowledge_memory_core_fixture() -> CompatibilityFixture {
                     ),
                     ExpectedRows::RowCount(2),
                 ),
-            ),
+            )
+    );
+    checks.push(
             CompatibilityCheck::Cypher(
                 CypherFixtureCheck::expect_rows(
                     "memory entity endpoint bulk read",
@@ -7234,7 +7668,9 @@ pub fn nowledge_memory_core_fixture() -> CompatibilityFixture {
                     ),
                     ExpectedRows::RowCount(2),
                 ),
-            ),
+            )
+    );
+    checks.push(
             CompatibilityCheck::Cypher(
                 CypherFixtureCheck::expect_rows(
                     "source fan-in relationship count",
@@ -7259,7 +7695,9 @@ pub fn nowledge_memory_core_fixture() -> CompatibilityFixture {
                     ),
                     ExpectedRows::RowCount(1),
                 ),
-            ),
+            )
+    );
+    checks.push(
             CompatibilityCheck::Cypher(
                 CypherFixtureCheck::expect_rows(
                     "source detail memory-count read",
@@ -7301,7 +7739,9 @@ pub fn nowledge_memory_core_fixture() -> CompatibilityFixture {
                     ),
                     ExpectedRows::RowCount(3),
                 ),
-            ),
+            )
+    );
+    checks.push(
             CompatibilityCheck::Cypher(CypherFixtureCheck::expect_rows(
                 "projection fallback read",
                 CypherFixtureStatement::new(
@@ -7311,7 +7751,9 @@ pub fn nowledge_memory_core_fixture() -> CompatibilityFixture {
                     ("label", Value::String("Graph foundations".to_string())),
                     ("weight", Value::Int(3)),
                 ])]),
-            )),
+            ))
+    );
+    checks.push(
             CompatibilityCheck::Cypher(CypherFixtureCheck::expect_rows(
                 "projection fallback ordering",
                 CypherFixtureStatement::new(
@@ -7322,7 +7764,9 @@ pub fn nowledge_memory_core_fixture() -> CompatibilityFixture {
                     compatibility_row([("id", Value::Int(3))]),
                     compatibility_row([("id", Value::Int(2))]),
                 ]),
-            )),
+            ))
+    );
+    checks.push(
             CompatibilityCheck::Cypher(CypherFixtureCheck::expect_rows(
                 "memory ranked overview read",
                 CypherFixtureStatement::with_parameters(
@@ -7391,31 +7835,33 @@ pub fn nowledge_memory_core_fixture() -> CompatibilityFixture {
                     "MATCH (m:Memory) WHERE m.id IN ['overview-memory-1', 'overview-memory-2', 'overview-memory-3'] DETACH DELETE m",
                 ),
                 ExpectedRows::RowCount(3),
-            )),
-            CompatibilityCheck::Cypher(CypherFixtureCheck::expect_rows(
-                "memory review-status bulk read",
-                CypherFixtureStatement::with_parameters(
-                    "MATCH (m:Memory) WHERE m.id IN $ids RETURN m.id, m.review_status, m.title, m.content",
-                    BTreeMap::from([(
-                        "ids".to_string(),
-                        Value::List(vec![Value::Int(1), Value::Int(2), Value::Int(99)]),
-                    )]),
-                ),
-                ExpectedRows::Exact(vec![
-                    compatibility_row([
-                        ("m.id", Value::Int(1)),
-                        ("m.review_status", Value::Null),
-                        ("m.title", Value::String("Graph foundations".to_string())),
-                        ("m.content", Value::Null),
-                    ]),
-                    compatibility_row([
-                        ("m.id", Value::Int(2)),
-                        ("m.review_status", Value::Null),
-                        ("m.title", Value::String("Runtime strategy".to_string())),
-                        ("m.content", Value::Null),
-                    ]),
-                ]),
-            )),
+            ))
+    );
+    checks.push(CompatibilityCheck::Cypher(CypherFixtureCheck::expect_rows(
+        "memory review-status bulk read",
+        CypherFixtureStatement::with_parameters(
+            "MATCH (m:Memory) WHERE m.id IN $ids RETURN m.id, m.review_status, m.title, m.content",
+            BTreeMap::from([(
+                "ids".to_string(),
+                Value::List(vec![Value::Int(1), Value::Int(2), Value::Int(99)]),
+            )]),
+        ),
+        ExpectedRows::Exact(vec![
+            compatibility_row([
+                ("m.id", Value::Int(1)),
+                ("m.review_status", Value::Null),
+                ("m.title", Value::String("Graph foundations".to_string())),
+                ("m.content", Value::Null),
+            ]),
+            compatibility_row([
+                ("m.id", Value::Int(2)),
+                ("m.review_status", Value::Null),
+                ("m.title", Value::String("Runtime strategy".to_string())),
+                ("m.content", Value::Null),
+            ]),
+        ]),
+    )));
+    checks.push(
             CompatibilityCheck::Cypher(CypherFixtureCheck::expect_rows(
                 "predicate fallback read",
                 CypherFixtureStatement::new(
@@ -7425,7 +7871,9 @@ pub fn nowledge_memory_core_fixture() -> CompatibilityFixture {
                     compatibility_row([("id", Value::Int(1))]),
                     compatibility_row([("id", Value::Int(2))]),
                 ]),
-            )),
+            ))
+    );
+    checks.push(
             CompatibilityCheck::Cypher(CypherFixtureCheck::expect_rows(
                 "case insensitive fallback grep",
                 CypherFixtureStatement::with_parameters(
@@ -7433,14 +7881,16 @@ pub fn nowledge_memory_core_fixture() -> CompatibilityFixture {
                     BTreeMap::from([("needle".to_string(), Value::String("GRAPH".to_string()))]),
                 ),
                 ExpectedRows::Exact(vec![compatibility_row([("id", Value::Int(1))])]),
-            )),
-            CompatibilityCheck::Cypher(CypherFixtureCheck::expect_rows(
-                "anonymous relationship count",
-                CypherFixtureStatement::new(
-                    "MATCH (:Memory)-[r:MENTIONS]->(:Entity) RETURN count(r) AS total",
-                ),
-                ExpectedRows::Exact(vec![compatibility_row([("total", Value::Int(2))])]),
-            )),
+            ))
+    );
+    checks.push(CompatibilityCheck::Cypher(CypherFixtureCheck::expect_rows(
+        "anonymous relationship count",
+        CypherFixtureStatement::new(
+            "MATCH (:Memory)-[r:MENTIONS]->(:Entity) RETURN count(r) AS total",
+        ),
+        ExpectedRows::Exact(vec![compatibility_row([("total", Value::Int(2))])]),
+    )));
+    checks.push(
             CompatibilityCheck::Cypher(CypherFixtureCheck::expect_rows(
                 "relationship property read",
                 CypherFixtureStatement::new(
@@ -7450,22 +7900,20 @@ pub fn nowledge_memory_core_fixture() -> CompatibilityFixture {
                     ("entity", Value::String("Cypher".to_string())),
                     ("weight", Value::Int(4)),
                 ])]),
-            )),
-            CompatibilityCheck::Cypher(
-                CypherFixtureCheck::expect_rows(
-                    "unlabeled node mutation",
-                    CypherFixtureStatement::new(
-                        "MATCH (n) WHERE n.id = 1 SET n.community_id = 42",
-                    ),
-                    ExpectedRows::RowCount(1),
-                )
-                .with_effect_query(
-                    CypherFixtureStatement::new(
-                        "MATCH (n) WHERE n.community_id = 42 RETURN n.id AS id",
-                    ),
-                    ExpectedRows::Exact(vec![compatibility_row([("id", Value::Int(1))])]),
-                ),
-            ),
+            ))
+    );
+    checks.push(CompatibilityCheck::Cypher(
+        CypherFixtureCheck::expect_rows(
+            "unlabeled node mutation",
+            CypherFixtureStatement::new("MATCH (n) WHERE n.id = 1 SET n.community_id = 42"),
+            ExpectedRows::RowCount(1),
+        )
+        .with_effect_query(
+            CypherFixtureStatement::new("MATCH (n) WHERE n.community_id = 42 RETURN n.id AS id"),
+            ExpectedRows::Exact(vec![compatibility_row([("id", Value::Int(1))])]),
+        ),
+    ));
+    checks.push(
             CompatibilityCheck::Cypher(
                 CypherFixtureCheck::expect_rows(
                     "relationship property mutation",
@@ -7480,18 +7928,20 @@ pub fn nowledge_memory_core_fixture() -> CompatibilityFixture {
                     ),
                     ExpectedRows::Exact(vec![compatibility_row([("weight", Value::Int(7))])]),
                 ),
-            ),
-            CompatibilityCheck::Cypher(CypherFixtureCheck::expect_rows(
-                "cypher projected graph definition",
-                CypherFixtureStatement::new(
-                    "CALL project_graph('MemoryMentions', ['Memory', 'Entity'], ['MENTIONS'])",
-                ),
-                ExpectedRows::Exact(vec![compatibility_row([
-                    ("graph_name", Value::String("MemoryMentions".to_string())),
-                    ("node_count", Value::Int(5)),
-                    ("edge_count", Value::Int(2)),
-                ])]),
-            )),
+            )
+    );
+    checks.push(CompatibilityCheck::Cypher(CypherFixtureCheck::expect_rows(
+        "cypher projected graph definition",
+        CypherFixtureStatement::new(
+            "CALL project_graph('MemoryMentions', ['Memory', 'Entity'], ['MENTIONS'])",
+        ),
+        ExpectedRows::Exact(vec![compatibility_row([
+            ("graph_name", Value::String("MemoryMentions".to_string())),
+            ("node_count", Value::Int(5)),
+            ("edge_count", Value::Int(2)),
+        ])]),
+    )));
+    checks.push(
             CompatibilityCheck::Cypher(CypherFixtureCheck::expect_rows(
                 "unified projected graph map definition",
                 CypherFixtureStatement::new(
@@ -7502,7 +7952,9 @@ pub fn nowledge_memory_core_fixture() -> CompatibilityFixture {
                     ("node_count", Value::Int(5)),
                     ("edge_count", Value::Int(2)),
                 ])]),
-            )),
+            ))
+    );
+    checks.push(
             CompatibilityCheck::Cypher(
                 CypherFixtureCheck::expect_rows(
                     // The two source-to-sink pairs and one isolated node lose
@@ -7536,7 +7988,9 @@ pub fn nowledge_memory_core_fixture() -> CompatibilityFixture {
                     ]),
                 )
                 .with_tolerance(CompatibilityTolerance { float_abs: 1.0e-6 }),
-            ),
+            )
+    );
+    checks.push(
             CompatibilityCheck::Cypher(
                 CypherFixtureCheck::expect_rows(
                     "unified page rank procedure",
@@ -7567,42 +8021,43 @@ pub fn nowledge_memory_core_fixture() -> CompatibilityFixture {
                     ]),
                 )
                 .with_tolerance(CompatibilityTolerance { float_abs: 1.0e-6 }),
-            ),
-            CompatibilityCheck::Cypher(CypherFixtureCheck::expect_rows(
-                "hierarchical louvain procedure",
-                CypherFixtureStatement::new(
-                    "CALL louvain('MemoryMentions', maxLevels := 2) RETURN node, level, louvain_id",
-                ),
-                // The contracted pairs are stationary; no duplicate level is
-                // emitted. Check every assignment instead of only cardinality.
-                ExpectedRows::Exact(
-                    [(0, 0), (1, 0), (2, 2), (3, 2), (4, 4)]
-                        .into_iter()
-                        .map(|(node, community)| {
-                            compatibility_row([
-                                ("node", Value::Int(node)),
-                                ("level", Value::Int(0)),
-                                ("louvain_id", Value::Int(community)),
-                            ])
-                        })
-                        .collect(),
-                ),
-            )),
-            CompatibilityCheck::ProjectedGraph(ProjectedGraphFixtureCheck {
-                name: "mentions projection".to_string(),
-                rel_type: Some("MENTIONS".to_string()),
-                expected_node_count: 5,
-                expected_edge_count: 2,
-                expected_incoming: vec![(1, vec![0])],
-                expected_communities: vec![(0, 0), (1, 0), (2, 2), (3, 2), (4, 4)],
-                expected_hierarchical_communities: vec![(0, 0, 0), (0, 4, 4)],
-                expected_page_rank_scores: vec![
-                    (1, 0.2761194029526352),
-                    (3, 0.2761194029526352),
-                ],
-                page_rank_top_node: Some(1),
-                tolerance: CompatibilityTolerance { float_abs: 1.0e-6 },
-            }),
+            )
+    );
+    checks.push(CompatibilityCheck::Cypher(CypherFixtureCheck::expect_rows(
+        "hierarchical louvain procedure",
+        CypherFixtureStatement::new(
+            "CALL louvain('MemoryMentions', maxLevels := 2) RETURN node, level, louvain_id",
+        ),
+        // The contracted pairs are stationary; no duplicate level is
+        // emitted. Check every assignment instead of only cardinality.
+        ExpectedRows::Exact(
+            [(0, 0), (1, 0), (2, 2), (3, 2), (4, 4)]
+                .into_iter()
+                .map(|(node, community)| {
+                    compatibility_row([
+                        ("node", Value::Int(node)),
+                        ("level", Value::Int(0)),
+                        ("louvain_id", Value::Int(community)),
+                    ])
+                })
+                .collect(),
+        ),
+    )));
+    checks.push(CompatibilityCheck::ProjectedGraph(
+        ProjectedGraphFixtureCheck {
+            name: "mentions projection".to_string(),
+            rel_type: Some("MENTIONS".to_string()),
+            expected_node_count: 5,
+            expected_edge_count: 2,
+            expected_incoming: vec![(1, vec![0])],
+            expected_communities: vec![(0, 0), (1, 0), (2, 2), (3, 2), (4, 4)],
+            expected_hierarchical_communities: vec![(0, 0, 0), (0, 4, 4)],
+            expected_page_rank_scores: vec![(1, 0.2761194029526352), (3, 0.2761194029526352)],
+            page_rank_top_node: Some(1),
+            tolerance: CompatibilityTolerance { float_abs: 1.0e-6 },
+        },
+    ));
+    checks.push(
             CompatibilityCheck::Cypher(
                 CypherFixtureCheck::expect_rows(
                     "source memory count increment",
@@ -7624,7 +8079,9 @@ pub fn nowledge_memory_core_fixture() -> CompatibilityFixture {
                     ),
                     ExpectedRows::Exact(vec![compatibility_row([("count", Value::Int(1))])]),
                 ),
-            ),
+            )
+    );
+    checks.push(
             CompatibilityCheck::Cypher(
                 CypherFixtureCheck::expect_rows(
                     "undo community delete nodes",
@@ -7643,7 +8100,9 @@ pub fn nowledge_memory_core_fixture() -> CompatibilityFixture {
                     ),
                     ExpectedRows::Exact(vec![compatibility_row([("total", Value::Int(0))])]),
                 ),
-            ),
+            )
+    );
+    checks.push(
             CompatibilityCheck::Cypher(
                 CypherFixtureCheck::expect_rows(
                     "undo community clear node assignments",
@@ -7664,7 +8123,9 @@ pub fn nowledge_memory_core_fixture() -> CompatibilityFixture {
                     ),
                     ExpectedRows::Exact(vec![compatibility_row([("remaining", Value::Int(0))])]),
                 ),
-            ),
+            )
+    );
+    checks.push(
             CompatibilityCheck::Cypher(
                 CypherFixtureCheck::expect_rows(
                     "undo community reset graph meta",
@@ -7688,7 +8149,9 @@ pub fn nowledge_memory_core_fixture() -> CompatibilityFixture {
                         ("computed", Value::Int(0)),
                     ])]),
                 ),
-            ),
+            )
+    );
+    checks.push(
             CompatibilityCheck::Cypher(
                 CypherFixtureCheck::expect_rows(
                     "community scheduler graph meta read",
@@ -7704,7 +8167,9 @@ pub fn nowledge_memory_core_fixture() -> CompatibilityFixture {
                 .with_setup_query(CypherFixtureStatement::new(
                     "MERGE (m:GraphMeta {meta_id: 'main'}) SET m.community_detection_computed_at = 101, m.community_count = 2, m.last_augmentation_at = 202",
                 )),
-            ),
+            )
+    );
+    checks.push(
             CompatibilityCheck::Cypher(
                 CypherFixtureCheck::expect_rows(
                     "community scheduler candidate scan",
@@ -7746,29 +8211,31 @@ pub fn nowledge_memory_core_fixture() -> CompatibilityFixture {
                     ),
                     ExpectedRows::RowCount(3),
                 ),
+            )
+    );
+    checks.push(CompatibilityCheck::Cypher(
+        CypherFixtureCheck::expect_rows(
+            "community scheduler member entity ids",
+            CypherFixtureStatement::with_parameters(
+                "MATCH (e:Entity) WHERE e.community_id = $cid RETURN e.id",
+                BTreeMap::from([("cid".to_string(), Value::Int(811))]),
             ),
-            CompatibilityCheck::Cypher(
-                CypherFixtureCheck::expect_rows(
-                    "community scheduler member entity ids",
-                    CypherFixtureStatement::with_parameters(
-                        "MATCH (e:Entity) WHERE e.community_id = $cid RETURN e.id",
-                        BTreeMap::from([("cid".to_string(), Value::Int(811))]),
-                    ),
-                    ExpectedRows::Exact(vec![compatibility_row([(
-                        "e.id",
-                        Value::String("community-scheduler-entity".to_string()),
-                    )])]),
-                )
-                .with_setup_query(CypherFixtureStatement::new(
-                    "CREATE (:Entity {id: 'community-scheduler-entity', community_id: 811})",
-                ))
-                .with_effect_query(
-                    CypherFixtureStatement::new(
-                        "MATCH (e:Entity {id: 'community-scheduler-entity'}) DETACH DELETE e",
-                    ),
-                    ExpectedRows::RowCount(1),
-                ),
+            ExpectedRows::Exact(vec![compatibility_row([(
+                "e.id",
+                Value::String("community-scheduler-entity".to_string()),
+            )])]),
+        )
+        .with_setup_query(CypherFixtureStatement::new(
+            "CREATE (:Entity {id: 'community-scheduler-entity', community_id: 811})",
+        ))
+        .with_effect_query(
+            CypherFixtureStatement::new(
+                "MATCH (e:Entity {id: 'community-scheduler-entity'}) DETACH DELETE e",
             ),
+            ExpectedRows::RowCount(1),
+        ),
+    ));
+    checks.push(
             CompatibilityCheck::Cypher(
                 CypherFixtureCheck::expect_rows(
                     "community scheduler summary write",
@@ -7818,7 +8285,9 @@ pub fn nowledge_memory_core_fixture() -> CompatibilityFixture {
                     ),
                     ExpectedRows::RowCount(1),
                 ),
-            ),
+            )
+    );
+    checks.push(
             CompatibilityCheck::Cypher(
                 CypherFixtureCheck::expect_rows(
                     "cleanup compaction seed scan",
@@ -7859,7 +8328,9 @@ pub fn nowledge_memory_core_fixture() -> CompatibilityFixture {
                     ),
                     ExpectedRows::RowCount(2),
                 ),
-            ),
+            )
+    );
+    checks.push(
             CompatibilityCheck::Cypher(
                 CypherFixtureCheck::expect_rows(
                     "cleanup hot duplicate seed scan",
@@ -7900,7 +8371,9 @@ pub fn nowledge_memory_core_fixture() -> CompatibilityFixture {
                     ),
                     ExpectedRows::RowCount(2),
                 ),
-            ),
+            )
+    );
+    checks.push(
             CompatibilityCheck::Cypher(
                 CypherFixtureCheck::expect_rows(
                     "cleanup existing evolves pairs",
@@ -7925,7 +8398,9 @@ pub fn nowledge_memory_core_fixture() -> CompatibilityFixture {
                     ),
                     ExpectedRows::RowCount(2),
                 ),
-            ),
+            )
+    );
+    checks.push(
             CompatibilityCheck::Cypher(
                 CypherFixtureCheck::expect_rows(
                     "cleanup fingerprint row fetch",
@@ -7972,7 +8447,9 @@ pub fn nowledge_memory_core_fixture() -> CompatibilityFixture {
                     ),
                     ExpectedRows::RowCount(1),
                 ),
-            ),
+            )
+    );
+    checks.push(
             CompatibilityCheck::Cypher(
                 CypherFixtureCheck::expect_rows(
                     "crystallized provenance backfill merge",
@@ -7994,7 +8471,9 @@ pub fn nowledge_memory_core_fixture() -> CompatibilityFixture {
                         ("created", Value::Int(123)),
                     ])]),
                 ),
-            ),
+            )
+    );
+    checks.push(
             CompatibilityCheck::Cypher(
                 CypherFixtureCheck::expect_rows(
                     "crystallized provenance backfill idempotent",
@@ -8009,28 +8488,35 @@ pub fn nowledge_memory_core_fixture() -> CompatibilityFixture {
                     ),
                     ExpectedRows::Exact(vec![compatibility_row([("total", Value::Int(1))])]),
                 ),
-            ),
-            CompatibilityCheck::Cypher(CypherFixtureCheck::expect_rows(
-                "synthesized provenance edge count",
-                CypherFixtureStatement::new(
-                    "MATCH (:Memory)-[:SYNTHESIZED_FROM]->(:Memory) RETURN count(*)",
-                ),
-                ExpectedRows::Exact(vec![compatibility_row([("count(*)", Value::Int(1))])]),
-            )),
-            CompatibilityCheck::Cypher(CypherFixtureCheck::expect_rows(
-                "crystallized provenance edge count",
-                CypherFixtureStatement::new(
-                    "MATCH (:Memory)-[:CRYSTALLIZED_FROM]->(:Memory) RETURN count(*)",
-                ),
-                ExpectedRows::Exact(vec![compatibility_row([("count(*)", Value::Int(1))])]),
-            )),
+            )
+    );
+    checks.push(CompatibilityCheck::Cypher(CypherFixtureCheck::expect_rows(
+        "synthesized provenance edge count",
+        CypherFixtureStatement::new(
+            "MATCH (:Memory)-[:SYNTHESIZED_FROM]->(:Memory) RETURN count(*)",
+        ),
+        ExpectedRows::Exact(vec![compatibility_row([("count(*)", Value::Int(1))])]),
+    )));
+    checks.push(CompatibilityCheck::Cypher(CypherFixtureCheck::expect_rows(
+        "crystallized provenance edge count",
+        CypherFixtureStatement::new(
+            "MATCH (:Memory)-[:CRYSTALLIZED_FROM]->(:Memory) RETURN count(*)",
+        ),
+        ExpectedRows::Exact(vec![compatibility_row([("count(*)", Value::Int(1))])]),
+    )));
+}
+
+fn append_nowledge_memory_core_checks_07(checks: &mut Vec<CompatibilityCheck>) {
+    checks.push(
             CompatibilityCheck::Cypher(CypherFixtureCheck::expect_rows(
                 "crystallized provenance unmirrored verification",
                 CypherFixtureStatement::new(
                     "MATCH (c:Memory)-[:CRYSTALLIZED_FROM]->(s:Memory) WHERE NOT EXISTS { MATCH (c)-[:SYNTHESIZED_FROM]->(s) } RETURN count(*)",
                 ),
                 ExpectedRows::Exact(vec![compatibility_row([("count(*)", Value::Int(0))])]),
-            )),
+            ))
+    );
+    checks.push(
             CompatibilityCheck::Cypher(
                 CypherFixtureCheck::expect_rows(
                     "crystallized provenance distinct pair count",
@@ -8045,7 +8531,9 @@ pub fn nowledge_memory_core_fixture() -> CompatibilityFixture {
                 .with_setup_query(CypherFixtureStatement::new(
                     "MATCH (c:Memory {id: 'crystal-distinct-c'}), (s:Memory {id: 'crystal-distinct-s'}) CREATE (c)-[:CRYSTALLIZED_FROM]->(s)",
                 )),
-            ),
+            )
+    );
+    checks.push(
             CompatibilityCheck::Cypher(
                 CypherFixtureCheck::expect_rows(
                     "synthesized source ids collect read",
@@ -8079,7 +8567,9 @@ pub fn nowledge_memory_core_fixture() -> CompatibilityFixture {
                 .with_setup_query(CypherFixtureStatement::new(
                     "MATCH (c:Memory {id: 'collect-c1'}), (s:Memory {id: 'collect-s2'}) CREATE (c)-[:SYNTHESIZED_FROM]->(s)",
                 )),
-            ),
+            )
+    );
+    checks.push(
             CompatibilityCheck::Cypher(
                 CypherFixtureCheck::expect_rows(
                     "skill synthesized memory id read",
@@ -8110,7 +8600,9 @@ pub fn nowledge_memory_core_fixture() -> CompatibilityFixture {
                     ),
                     ExpectedRows::RowCount(1),
                 ),
-            ),
+            )
+    );
+    checks.push(
             CompatibilityCheck::Cypher(
                 CypherFixtureCheck::expect_rows(
                     "skill stage list read",
@@ -8142,7 +8634,9 @@ pub fn nowledge_memory_core_fixture() -> CompatibilityFixture {
                     ),
                     ExpectedRows::RowCount(1),
                 ),
-            ),
+            )
+    );
+    checks.push(
             CompatibilityCheck::Cypher(
                 CypherFixtureCheck::expect_rows(
                     "rest skills public detail read",
@@ -8164,29 +8658,31 @@ pub fn nowledge_memory_core_fixture() -> CompatibilityFixture {
                     ),
                     ExpectedRows::RowCount(1),
                 ),
+            )
+    );
+    checks.push(CompatibilityCheck::Cypher(
+        CypherFixtureCheck::expect_rows(
+            "rest skills stale memory ids read",
+            CypherFixtureStatement::with_parameters(
+                "MATCH (m:Memory) WHERE m.id IN $ids AND m.is_latest = false RETURN m.id",
+                BTreeMap::from([(
+                    "ids".to_string(),
+                    Value::List(vec![Value::String("rest-skill-stale-memory".to_string())]),
+                )]),
             ),
-            CompatibilityCheck::Cypher(
-                CypherFixtureCheck::expect_rows(
-                    "rest skills stale memory ids read",
-                    CypherFixtureStatement::with_parameters(
-                        "MATCH (m:Memory) WHERE m.id IN $ids AND m.is_latest = false RETURN m.id",
-                        BTreeMap::from([(
-                            "ids".to_string(),
-                            Value::List(vec![Value::String("rest-skill-stale-memory".to_string())]),
-                        )]),
-                    ),
-                    ExpectedRows::RowCount(1),
-                )
-                .with_setup_query(CypherFixtureStatement::new(
-                    "CREATE (:Memory {id: 'rest-skill-stale-memory', is_latest: false})",
-                ))
-                .with_effect_query(
-                    CypherFixtureStatement::new(
-                        "MATCH (m:Memory {id: 'rest-skill-stale-memory'}) DETACH DELETE m",
-                    ),
-                    ExpectedRows::RowCount(1),
-                ),
+            ExpectedRows::RowCount(1),
+        )
+        .with_setup_query(CypherFixtureStatement::new(
+            "CREATE (:Memory {id: 'rest-skill-stale-memory', is_latest: false})",
+        ))
+        .with_effect_query(
+            CypherFixtureStatement::new(
+                "MATCH (m:Memory {id: 'rest-skill-stale-memory'}) DETACH DELETE m",
             ),
+            ExpectedRows::RowCount(1),
+        ),
+    ));
+    checks.push(
             CompatibilityCheck::Cypher(
                 CypherFixtureCheck::expect_rows(
                     "rest skills evolves latest read",
@@ -8214,51 +8710,53 @@ pub fn nowledge_memory_core_fixture() -> CompatibilityFixture {
                     ),
                     ExpectedRows::RowCount(2),
                 ),
+            )
+    );
+    checks.push(CompatibilityCheck::Cypher(
+        CypherFixtureCheck::expect_rows(
+            "rest skills id read",
+            CypherFixtureStatement::with_parameters(
+                "MATCH (s:Skill {id: $id}) RETURN s.id",
+                BTreeMap::from([(
+                    "id".to_string(),
+                    Value::String("rest-skill-id-read".to_string()),
+                )]),
             ),
-            CompatibilityCheck::Cypher(
-                CypherFixtureCheck::expect_rows(
-                    "rest skills id read",
-                    CypherFixtureStatement::with_parameters(
-                        "MATCH (s:Skill {id: $id}) RETURN s.id",
-                        BTreeMap::from([(
-                            "id".to_string(),
-                            Value::String("rest-skill-id-read".to_string()),
-                        )]),
-                    ),
-                    ExpectedRows::RowCount(1),
-                )
-                .with_setup_query(CypherFixtureStatement::new(
-                    "CREATE (:Skill {id: 'rest-skill-id-read'})",
-                ))
-                .with_effect_query(
-                    CypherFixtureStatement::new(
-                        "MATCH (s:Skill {id: 'rest-skill-id-read'}) DETACH DELETE s",
-                    ),
-                    ExpectedRows::RowCount(1),
-                ),
+            ExpectedRows::RowCount(1),
+        )
+        .with_setup_query(CypherFixtureStatement::new(
+            "CREATE (:Skill {id: 'rest-skill-id-read'})",
+        ))
+        .with_effect_query(
+            CypherFixtureStatement::new(
+                "MATCH (s:Skill {id: 'rest-skill-id-read'}) DETACH DELETE s",
             ),
-            CompatibilityCheck::Cypher(
-                CypherFixtureCheck::expect_rows(
-                    "rest skills id version read",
-                    CypherFixtureStatement::with_parameters(
-                        "MATCH (s:Skill {id: $id}) RETURN s.id, s.version",
-                        BTreeMap::from([(
-                            "id".to_string(),
-                            Value::String("rest-skill-id-version".to_string()),
-                        )]),
-                    ),
-                    ExpectedRows::RowCount(1),
-                )
-                .with_setup_query(CypherFixtureStatement::new(
-                    "CREATE (:Skill {id: 'rest-skill-id-version', version: 7})",
-                ))
-                .with_effect_query(
-                    CypherFixtureStatement::new(
-                        "MATCH (s:Skill {id: 'rest-skill-id-version'}) DETACH DELETE s",
-                    ),
-                    ExpectedRows::RowCount(1),
-                ),
+            ExpectedRows::RowCount(1),
+        ),
+    ));
+    checks.push(CompatibilityCheck::Cypher(
+        CypherFixtureCheck::expect_rows(
+            "rest skills id version read",
+            CypherFixtureStatement::with_parameters(
+                "MATCH (s:Skill {id: $id}) RETURN s.id, s.version",
+                BTreeMap::from([(
+                    "id".to_string(),
+                    Value::String("rest-skill-id-version".to_string()),
+                )]),
             ),
+            ExpectedRows::RowCount(1),
+        )
+        .with_setup_query(CypherFixtureStatement::new(
+            "CREATE (:Skill {id: 'rest-skill-id-version', version: 7})",
+        ))
+        .with_effect_query(
+            CypherFixtureStatement::new(
+                "MATCH (s:Skill {id: 'rest-skill-id-version'}) DETACH DELETE s",
+            ),
+            ExpectedRows::RowCount(1),
+        ),
+    ));
+    checks.push(
             CompatibilityCheck::Cypher(
                 CypherFixtureCheck::expect_rows(
                     "rest skills source memory title content read",
@@ -8286,73 +8784,73 @@ pub fn nowledge_memory_core_fixture() -> CompatibilityFixture {
                     ),
                     ExpectedRows::RowCount(2),
                 ),
+            )
+    );
+    checks.push(CompatibilityCheck::Cypher(
+        CypherFixtureCheck::expect_rows(
+            "rest skills metadata read",
+            CypherFixtureStatement::with_parameters(
+                "MATCH (s:Skill {id: $id}) RETURN s.metadata",
+                BTreeMap::from([(
+                    "id".to_string(),
+                    Value::String("rest-skill-metadata".to_string()),
+                )]),
             ),
-            CompatibilityCheck::Cypher(
-                CypherFixtureCheck::expect_rows(
-                    "rest skills metadata read",
-                    CypherFixtureStatement::with_parameters(
-                        "MATCH (s:Skill {id: $id}) RETURN s.metadata",
-                        BTreeMap::from([(
-                            "id".to_string(),
-                            Value::String("rest-skill-metadata".to_string()),
-                        )]),
-                    ),
-                    ExpectedRows::RowCount(1),
-                )
-                .with_setup_query(CypherFixtureStatement::new(
-                    "CREATE (:Skill {id: 'rest-skill-metadata', metadata: '{\"source\":\"rest\"}'})",
-                ))
-                .with_effect_query(
-                    CypherFixtureStatement::new(
-                        "MATCH (s:Skill {id: 'rest-skill-metadata'}) DETACH DELETE s",
-                    ),
-                    ExpectedRows::RowCount(1),
-                ),
+            ExpectedRows::RowCount(1),
+        )
+        .with_setup_query(CypherFixtureStatement::new(
+            "CREATE (:Skill {id: 'rest-skill-metadata', metadata: '{\"source\":\"rest\"}'})",
+        ))
+        .with_effect_query(
+            CypherFixtureStatement::new(
+                "MATCH (s:Skill {id: 'rest-skill-metadata'}) DETACH DELETE s",
             ),
-            CompatibilityCheck::Cypher(
-                CypherFixtureCheck::expect_rows(
-                    "rest skills version read",
-                    CypherFixtureStatement::with_parameters(
-                        "MATCH (s:Skill {id: $id}) RETURN s.version",
-                        BTreeMap::from([(
-                            "id".to_string(),
-                            Value::String("rest-skill-version".to_string()),
-                        )]),
-                    ),
-                    ExpectedRows::RowCount(1),
-                )
-                .with_setup_query(CypherFixtureStatement::new(
-                    "CREATE (:Skill {id: 'rest-skill-version', version: 9})",
-                ))
-                .with_effect_query(
-                    CypherFixtureStatement::new(
-                        "MATCH (s:Skill {id: 'rest-skill-version'}) DETACH DELETE s",
-                    ),
-                    ExpectedRows::RowCount(1),
-                ),
+            ExpectedRows::RowCount(1),
+        ),
+    ));
+    checks.push(CompatibilityCheck::Cypher(
+        CypherFixtureCheck::expect_rows(
+            "rest skills version read",
+            CypherFixtureStatement::with_parameters(
+                "MATCH (s:Skill {id: $id}) RETURN s.version",
+                BTreeMap::from([(
+                    "id".to_string(),
+                    Value::String("rest-skill-version".to_string()),
+                )]),
             ),
-            CompatibilityCheck::Cypher(
-                CypherFixtureCheck::expect_rows(
-                    "rest skills title read",
-                    CypherFixtureStatement::with_parameters(
-                        "MATCH (s:Skill {id: $id}) RETURN s.title",
-                        BTreeMap::from([(
-                            "id".to_string(),
-                            Value::String("rest-skill-title".to_string()),
-                        )]),
-                    ),
-                    ExpectedRows::RowCount(1),
-                )
-                .with_setup_query(CypherFixtureStatement::new(
-                    "CREATE (:Skill {id: 'rest-skill-title', title: 'Skill Title'})",
-                ))
-                .with_effect_query(
-                    CypherFixtureStatement::new(
-                        "MATCH (s:Skill {id: 'rest-skill-title'}) DETACH DELETE s",
-                    ),
-                    ExpectedRows::RowCount(1),
-                ),
+            ExpectedRows::RowCount(1),
+        )
+        .with_setup_query(CypherFixtureStatement::new(
+            "CREATE (:Skill {id: 'rest-skill-version', version: 9})",
+        ))
+        .with_effect_query(
+            CypherFixtureStatement::new(
+                "MATCH (s:Skill {id: 'rest-skill-version'}) DETACH DELETE s",
             ),
+            ExpectedRows::RowCount(1),
+        ),
+    ));
+    checks.push(CompatibilityCheck::Cypher(
+        CypherFixtureCheck::expect_rows(
+            "rest skills title read",
+            CypherFixtureStatement::with_parameters(
+                "MATCH (s:Skill {id: $id}) RETURN s.title",
+                BTreeMap::from([(
+                    "id".to_string(),
+                    Value::String("rest-skill-title".to_string()),
+                )]),
+            ),
+            ExpectedRows::RowCount(1),
+        )
+        .with_setup_query(CypherFixtureStatement::new(
+            "CREATE (:Skill {id: 'rest-skill-title', title: 'Skill Title'})",
+        ))
+        .with_effect_query(
+            CypherFixtureStatement::new("MATCH (s:Skill {id: 'rest-skill-title'}) DETACH DELETE s"),
+            ExpectedRows::RowCount(1),
+        ),
+    ));
+    checks.push(
             CompatibilityCheck::Cypher(
                 CypherFixtureCheck::expect_rows(
                     "rest skills imported draft create",
@@ -8402,7 +8900,9 @@ pub fn nowledge_memory_core_fixture() -> CompatibilityFixture {
                     ),
                     ExpectedRows::RowCount(1),
                 ),
-            ),
+            )
+    );
+    checks.push(
             CompatibilityCheck::Cypher(
                 CypherFixtureCheck::expect_rows(
                     "rest skills promotable create",
@@ -8441,7 +8941,9 @@ pub fn nowledge_memory_core_fixture() -> CompatibilityFixture {
                     ),
                     ExpectedRows::RowCount(1),
                 ),
-            ),
+            )
+    );
+    checks.push(
             CompatibilityCheck::Cypher(
                 CypherFixtureCheck::expect_rows(
                     "rest skills thread compact memory ids read",
@@ -8469,7 +8971,9 @@ pub fn nowledge_memory_core_fixture() -> CompatibilityFixture {
                     ),
                     ExpectedRows::RowCount(2),
                 ),
-            ),
+            )
+    );
+    checks.push(
             CompatibilityCheck::Cypher(
                 CypherFixtureCheck::expect_rows(
                     "rest skills reject mutation",
@@ -8495,7 +8999,9 @@ pub fn nowledge_memory_core_fixture() -> CompatibilityFixture {
                     ),
                     ExpectedRows::RowCount(1),
                 ),
-            ),
+            )
+    );
+    checks.push(
             CompatibilityCheck::Cypher(
                 CypherFixtureCheck::expect_rows(
                     "rest skills stage metadata read",
@@ -8517,7 +9023,9 @@ pub fn nowledge_memory_core_fixture() -> CompatibilityFixture {
                     ),
                     ExpectedRows::RowCount(1),
                 ),
-            ),
+            )
+    );
+    checks.push(
             CompatibilityCheck::Cypher(
                 CypherFixtureCheck::expect_rows(
                     "rest skills full write state read",
@@ -8539,33 +9047,35 @@ pub fn nowledge_memory_core_fixture() -> CompatibilityFixture {
                     ),
                     ExpectedRows::RowCount(1),
                 ),
-            ),
-            CompatibilityCheck::Cypher(
-                CypherFixtureCheck::expect_rows(
-                    "rest skills stage update",
-                    CypherFixtureStatement::with_parameters(
-                        "MATCH (s:Skill {id: $id}) SET s.stage = $stage, s.updated_at = $updated_at",
-                        BTreeMap::from([
-                            (
-                                "id".to_string(),
-                                Value::String("rest-skill-stage-update".to_string()),
-                            ),
-                            ("stage".to_string(), Value::String("active".to_string())),
-                            ("updated_at".to_string(), Value::Int(301)),
-                        ]),
+            )
+    );
+    checks.push(CompatibilityCheck::Cypher(
+        CypherFixtureCheck::expect_rows(
+            "rest skills stage update",
+            CypherFixtureStatement::with_parameters(
+                "MATCH (s:Skill {id: $id}) SET s.stage = $stage, s.updated_at = $updated_at",
+                BTreeMap::from([
+                    (
+                        "id".to_string(),
+                        Value::String("rest-skill-stage-update".to_string()),
                     ),
-                    ExpectedRows::RowCount(1),
-                )
-                .with_setup_query(CypherFixtureStatement::new(
-                    "CREATE (:Skill {id: 'rest-skill-stage-update', stage: 'draft'})",
-                ))
-                .with_effect_query(
-                    CypherFixtureStatement::new(
-                        "MATCH (s:Skill {id: 'rest-skill-stage-update'}) DETACH DELETE s",
-                    ),
-                    ExpectedRows::RowCount(1),
-                ),
+                    ("stage".to_string(), Value::String("active".to_string())),
+                    ("updated_at".to_string(), Value::Int(301)),
+                ]),
             ),
+            ExpectedRows::RowCount(1),
+        )
+        .with_setup_query(CypherFixtureStatement::new(
+            "CREATE (:Skill {id: 'rest-skill-stage-update', stage: 'draft'})",
+        ))
+        .with_effect_query(
+            CypherFixtureStatement::new(
+                "MATCH (s:Skill {id: 'rest-skill-stage-update'}) DETACH DELETE s",
+            ),
+            ExpectedRows::RowCount(1),
+        ),
+    ));
+    checks.push(
             CompatibilityCheck::Cypher(
                 CypherFixtureCheck::expect_rows(
                     "rest skills compiled update",
@@ -8611,7 +9121,9 @@ pub fn nowledge_memory_core_fixture() -> CompatibilityFixture {
                     ),
                     ExpectedRows::RowCount(1),
                 ),
-            ),
+            )
+    );
+    checks.push(
             CompatibilityCheck::Cypher(
                 CypherFixtureCheck::expect_rows(
                     "rest skills stage rejection update",
@@ -8638,7 +9150,9 @@ pub fn nowledge_memory_core_fixture() -> CompatibilityFixture {
                     ),
                     ExpectedRows::RowCount(1),
                 ),
-            ),
+            )
+    );
+    checks.push(
             CompatibilityCheck::Cypher(
                 CypherFixtureCheck::expect_rows(
                     "rest skills source merge",
@@ -8670,7 +9184,9 @@ pub fn nowledge_memory_core_fixture() -> CompatibilityFixture {
                     ),
                     ExpectedRows::RowCount(2),
                 ),
-            ),
+            )
+    );
+    checks.push(
             CompatibilityCheck::Cypher(
                 CypherFixtureCheck::expect_rows(
                     "rest skills memory title content read",
@@ -8692,7 +9208,9 @@ pub fn nowledge_memory_core_fixture() -> CompatibilityFixture {
                     ),
                     ExpectedRows::RowCount(1),
                 ),
-            ),
+            )
+    );
+    checks.push(
             CompatibilityCheck::Cypher(
                 CypherFixtureCheck::expect_rows(
                     "rest skills metadata version read",
@@ -8714,7 +9232,9 @@ pub fn nowledge_memory_core_fixture() -> CompatibilityFixture {
                     ),
                     ExpectedRows::RowCount(1),
                 ),
-            ),
+            )
+    );
+    checks.push(
             CompatibilityCheck::Cypher(
                 CypherFixtureCheck::expect_rows(
                     "rest skills content hash metadata update",
@@ -8747,7 +9267,9 @@ pub fn nowledge_memory_core_fixture() -> CompatibilityFixture {
                     ),
                     ExpectedRows::RowCount(1),
                 ),
-            ),
+            )
+    );
+    checks.push(
             CompatibilityCheck::Cypher(
                 CypherFixtureCheck::expect_rows(
                     "skill builder list read",
@@ -8769,7 +9291,9 @@ pub fn nowledge_memory_core_fixture() -> CompatibilityFixture {
                     ),
                     ExpectedRows::RowCount(2),
                 ),
-            ),
+            )
+    );
+    checks.push(
             CompatibilityCheck::Cypher(
                 CypherFixtureCheck::expect_rows(
                     "skill active whole-record list read",
@@ -8798,7 +9322,9 @@ pub fn nowledge_memory_core_fixture() -> CompatibilityFixture {
                     ),
                     ExpectedRows::RowCount(4),
                 ),
-            ),
+            )
+    );
+    checks.push(
             CompatibilityCheck::Cypher(
                 CypherFixtureCheck::expect_rows(
                     "rest fs active skill listing read",
@@ -8836,7 +9362,9 @@ pub fn nowledge_memory_core_fixture() -> CompatibilityFixture {
                     ),
                     ExpectedRows::RowCount(2),
                 ),
-            ),
+            )
+    );
+    checks.push(
             CompatibilityCheck::Cypher(
                 CypherFixtureCheck::expect_rows(
                     "rest fs active skill detail lookup read",
@@ -8869,7 +9397,9 @@ pub fn nowledge_memory_core_fixture() -> CompatibilityFixture {
                     ),
                     ExpectedRows::RowCount(1),
                 ),
-            ),
+            )
+    );
+    checks.push(
             CompatibilityCheck::Cypher(
                 CypherFixtureCheck::expect_rows(
                     "mcp skill prefix lookup read",
@@ -8905,7 +9435,9 @@ pub fn nowledge_memory_core_fixture() -> CompatibilityFixture {
                     ),
                     ExpectedRows::RowCount(2),
                 ),
-            ),
+            )
+    );
+    checks.push(
             CompatibilityCheck::Cypher(
                 CypherFixtureCheck::expect_rows(
                     "mcp skill exact lookup read",
@@ -8938,7 +9470,9 @@ pub fn nowledge_memory_core_fixture() -> CompatibilityFixture {
                     ),
                     ExpectedRows::RowCount(1),
                 ),
-            ),
+            )
+    );
+    checks.push(
             CompatibilityCheck::Cypher(
                 CypherFixtureCheck::expect_rows(
                     "mcp skill catalog read",
@@ -8991,7 +9525,9 @@ pub fn nowledge_memory_core_fixture() -> CompatibilityFixture {
                     ),
                     ExpectedRows::RowCount(3),
                 ),
-            ),
+            )
+    );
+    checks.push(
             CompatibilityCheck::Cypher(
                 CypherFixtureCheck::expect_rows(
                     "mcp active skill list read",
@@ -9022,7 +9558,9 @@ pub fn nowledge_memory_core_fixture() -> CompatibilityFixture {
                     ),
                     ExpectedRows::RowCount(2),
                 ),
-            ),
+            )
+    );
+    checks.push(
             CompatibilityCheck::Cypher(
                 CypherFixtureCheck::expect_rows(
                     "rest graph skill overview ranking read",
@@ -9041,7 +9579,9 @@ pub fn nowledge_memory_core_fixture() -> CompatibilityFixture {
                     ),
                     ExpectedRows::RowCount(1),
                 ),
-            ),
+            )
+    );
+    checks.push(
             CompatibilityCheck::Cypher(
                 CypherFixtureCheck::expect_rows(
                     "mcp memory prefix ownership read",
@@ -9084,7 +9624,9 @@ pub fn nowledge_memory_core_fixture() -> CompatibilityFixture {
                     ),
                     ExpectedRows::RowCount(3),
                 ),
-            ),
+            )
+    );
+    checks.push(
             CompatibilityCheck::Cypher(
                 CypherFixtureCheck::expect_rows(
                     "skill stage projection list read",
@@ -9139,7 +9681,9 @@ pub fn nowledge_memory_core_fixture() -> CompatibilityFixture {
                     ),
                     ExpectedRows::RowCount(3),
                 ),
-            ),
+            )
+    );
+    checks.push(
             CompatibilityCheck::Cypher(
                 CypherFixtureCheck::expect_rows(
                     "skill detail read",
@@ -9169,7 +9713,9 @@ pub fn nowledge_memory_core_fixture() -> CompatibilityFixture {
                     ),
                     ExpectedRows::RowCount(1),
                 ),
-            ),
+            )
+    );
+    checks.push(
             CompatibilityCheck::Cypher(
                 CypherFixtureCheck::expect_rows(
                     "skill synthesized memory detail read",
@@ -9228,7 +9774,12 @@ pub fn nowledge_memory_core_fixture() -> CompatibilityFixture {
                     ),
                     ExpectedRows::RowCount(1),
                 ),
-            ),
+            )
+    );
+}
+
+fn append_nowledge_memory_core_checks_08(checks: &mut Vec<CompatibilityCheck>) {
+    checks.push(
             CompatibilityCheck::Cypher(
                 CypherFixtureCheck::expect_rows(
                     "skill synthesized memory direct id read",
@@ -9283,7 +9834,9 @@ pub fn nowledge_memory_core_fixture() -> CompatibilityFixture {
                     ),
                     ExpectedRows::RowCount(1),
                 ),
-            ),
+            )
+    );
+    checks.push(
             CompatibilityCheck::Cypher(
                 CypherFixtureCheck::expect_rows(
                     "rest list skill node detail read",
@@ -9305,7 +9858,9 @@ pub fn nowledge_memory_core_fixture() -> CompatibilityFixture {
                     ),
                     ExpectedRows::RowCount(1),
                 ),
-            ),
+            )
+    );
+    checks.push(
             CompatibilityCheck::Cypher(
                 CypherFixtureCheck::expect_rows(
                     "rest list skill evidence detail read",
@@ -9336,7 +9891,9 @@ pub fn nowledge_memory_core_fixture() -> CompatibilityFixture {
                     ),
                     ExpectedRows::RowCount(2),
                 ),
-            ),
+            )
+    );
+    checks.push(
             CompatibilityCheck::Cypher(
                 CypherFixtureCheck::expect_rows(
                     "skill metadata read",
@@ -9361,7 +9918,9 @@ pub fn nowledge_memory_core_fixture() -> CompatibilityFixture {
                     ),
                     ExpectedRows::RowCount(1),
                 ),
-            ),
+            )
+    );
+    checks.push(
             CompatibilityCheck::Cypher(
                 CypherFixtureCheck::expect_rows(
                     "skill metadata version read",
@@ -9391,7 +9950,9 @@ pub fn nowledge_memory_core_fixture() -> CompatibilityFixture {
                     ),
                     ExpectedRows::RowCount(1),
                 ),
-            ),
+            )
+    );
+    checks.push(
             CompatibilityCheck::Cypher(
                 CypherFixtureCheck::expect_rows(
                     "mcp skill candidate create",
@@ -9432,23 +9993,25 @@ pub fn nowledge_memory_core_fixture() -> CompatibilityFixture {
                     ),
                     ExpectedRows::RowCount(1),
                 ),
+            )
+    );
+    checks.push(CompatibilityCheck::Cypher(
+        CypherFixtureCheck::expect_rows(
+            "mcp skill rollback delete",
+            CypherFixtureStatement::with_parameters(
+                "MATCH (s:Skill {id: $id}) DETACH DELETE s",
+                BTreeMap::from([(
+                    "id".to_string(),
+                    Value::String("mcp-skill-rollback-1".to_string()),
+                )]),
             ),
-            CompatibilityCheck::Cypher(
-                CypherFixtureCheck::expect_rows(
-                    "mcp skill rollback delete",
-                    CypherFixtureStatement::with_parameters(
-                        "MATCH (s:Skill {id: $id}) DETACH DELETE s",
-                        BTreeMap::from([(
-                            "id".to_string(),
-                            Value::String("mcp-skill-rollback-1".to_string()),
-                        )]),
-                    ),
-                    ExpectedRows::RowCount(1),
-                )
-                .with_setup_query(CypherFixtureStatement::new(
-                    "CREATE (:Skill {id: 'mcp-skill-rollback-1', stage: 'candidate'})",
-                )),
-            ),
+            ExpectedRows::RowCount(1),
+        )
+        .with_setup_query(CypherFixtureStatement::new(
+            "CREATE (:Skill {id: 'mcp-skill-rollback-1', stage: 'candidate'})",
+        )),
+    ));
+    checks.push(
             CompatibilityCheck::Cypher(
                 CypherFixtureCheck::expect_rows(
                     "mcp skill evidence memory id read",
@@ -9486,7 +10049,9 @@ pub fn nowledge_memory_core_fixture() -> CompatibilityFixture {
                     ),
                     ExpectedRows::RowCount(2),
                 ),
-            ),
+            )
+    );
+    checks.push(
             CompatibilityCheck::Cypher(
                 CypherFixtureCheck::expect_rows(
                     "mcp skill synthesized keyed merge",
@@ -9522,7 +10087,9 @@ pub fn nowledge_memory_core_fixture() -> CompatibilityFixture {
                     ),
                     ExpectedRows::RowCount(2),
                 ),
-            ),
+            )
+    );
+    checks.push(
             CompatibilityCheck::Cypher(
                 CypherFixtureCheck::expect_rows(
                     "mcp skill stage metadata space read",
@@ -9548,7 +10115,9 @@ pub fn nowledge_memory_core_fixture() -> CompatibilityFixture {
                     ),
                     ExpectedRows::RowCount(1),
                 ),
-            ),
+            )
+    );
+    checks.push(
             CompatibilityCheck::Cypher(
                 CypherFixtureCheck::expect_rows(
                     "mcp skill promotion update",
@@ -9577,7 +10146,9 @@ pub fn nowledge_memory_core_fixture() -> CompatibilityFixture {
                     ),
                     ExpectedRows::RowCount(1),
                 ),
-            ),
+            )
+    );
+    checks.push(
             CompatibilityCheck::Cypher(
                 CypherFixtureCheck::expect_rows(
                     "mcp skill write draft update",
@@ -9623,7 +10194,9 @@ pub fn nowledge_memory_core_fixture() -> CompatibilityFixture {
                     ),
                     ExpectedRows::RowCount(1),
                 ),
-            ),
+            )
+    );
+    checks.push(
             CompatibilityCheck::Cypher(
                 CypherFixtureCheck::expect_rows(
                     "mcp skill compiled metadata read",
@@ -9653,7 +10226,9 @@ pub fn nowledge_memory_core_fixture() -> CompatibilityFixture {
                     ),
                     ExpectedRows::RowCount(1),
                 ),
-            ),
+            )
+    );
+    checks.push(
             CompatibilityCheck::Cypher(
                 CypherFixtureCheck::expect_rows(
                     "skill metadata update",
@@ -9682,7 +10257,9 @@ pub fn nowledge_memory_core_fixture() -> CompatibilityFixture {
                     ),
                     ExpectedRows::RowCount(1),
                 ),
-            ),
+            )
+    );
+    checks.push(
             CompatibilityCheck::Cypher(
                 CypherFixtureCheck::expect_rows(
                     "skill usage stats update",
@@ -9714,7 +10291,9 @@ pub fn nowledge_memory_core_fixture() -> CompatibilityFixture {
                     ),
                     ExpectedRows::RowCount(1),
                 ),
-            ),
+            )
+    );
+    checks.push(
             CompatibilityCheck::Cypher(
                 CypherFixtureCheck::expect_rows(
                     "memory metadata update",
@@ -9743,35 +10322,37 @@ pub fn nowledge_memory_core_fixture() -> CompatibilityFixture {
                     ),
                     ExpectedRows::RowCount(1),
                 ),
-            ),
-            CompatibilityCheck::Cypher(
-                CypherFixtureCheck::expect_rows(
-                    "memory metadata replace update",
-                    CypherFixtureStatement::with_parameters(
-                        "MATCH (m:Memory {id: $id}) SET m.metadata = $metadata",
-                        BTreeMap::from([
-                            (
-                                "id".to_string(),
-                                Value::String("memory-metadata-replace-1".to_string()),
-                            ),
-                            (
-                                "metadata".to_string(),
-                                Value::String("{\"stage\":\"replaced\"}".to_string()),
-                            ),
-                        ]),
+            )
+    );
+    checks.push(CompatibilityCheck::Cypher(
+        CypherFixtureCheck::expect_rows(
+            "memory metadata replace update",
+            CypherFixtureStatement::with_parameters(
+                "MATCH (m:Memory {id: $id}) SET m.metadata = $metadata",
+                BTreeMap::from([
+                    (
+                        "id".to_string(),
+                        Value::String("memory-metadata-replace-1".to_string()),
                     ),
-                    ExpectedRows::RowCount(1),
-                )
-                .with_setup_query(CypherFixtureStatement::new(
-                    "CREATE (:Memory {id: 'memory-metadata-replace-1', metadata: '{}'})",
-                ))
-                .with_effect_query(
-                    CypherFixtureStatement::new(
-                        "MATCH (m:Memory {id: 'memory-metadata-replace-1'}) DETACH DELETE m",
+                    (
+                        "metadata".to_string(),
+                        Value::String("{\"stage\":\"replaced\"}".to_string()),
                     ),
-                    ExpectedRows::RowCount(1),
-                ),
+                ]),
             ),
+            ExpectedRows::RowCount(1),
+        )
+        .with_setup_query(CypherFixtureStatement::new(
+            "CREATE (:Memory {id: 'memory-metadata-replace-1', metadata: '{}'})",
+        ))
+        .with_effect_query(
+            CypherFixtureStatement::new(
+                "MATCH (m:Memory {id: 'memory-metadata-replace-1'}) DETACH DELETE m",
+            ),
+            ExpectedRows::RowCount(1),
+        ),
+    ));
+    checks.push(
             CompatibilityCheck::Cypher(
                 CypherFixtureCheck::expect_rows(
                     "thread metadata update",
@@ -9800,32 +10381,34 @@ pub fn nowledge_memory_core_fixture() -> CompatibilityFixture {
                     ),
                     ExpectedRows::RowCount(1),
                 ),
+            )
+    );
+    checks.push(CompatibilityCheck::Cypher(
+        CypherFixtureCheck::expect_rows(
+            "thread metadata read",
+            CypherFixtureStatement::with_parameters(
+                "MATCH (t:Thread {id: $thread_uuid}) RETURN t.metadata as metadata",
+                BTreeMap::from([(
+                    "thread_uuid".to_string(),
+                    Value::String("thread-metadata-read-1".to_string()),
+                )]),
             ),
-            CompatibilityCheck::Cypher(
-                CypherFixtureCheck::expect_rows(
-                    "thread metadata read",
-                    CypherFixtureStatement::with_parameters(
-                        "MATCH (t:Thread {id: $thread_uuid}) RETURN t.metadata as metadata",
-                        BTreeMap::from([(
-                            "thread_uuid".to_string(),
-                            Value::String("thread-metadata-read-1".to_string()),
-                        )]),
-                    ),
-                    ExpectedRows::Exact(vec![compatibility_row([(
-                        "metadata",
-                        Value::String("{\"status\":\"stored\"}".to_string()),
-                    )])]),
-                )
-                .with_setup_query(CypherFixtureStatement::new(
-                    "CREATE (:Thread {id: 'thread-metadata-read-1', metadata: '{\"status\":\"stored\"}'})",
-                ))
-                .with_effect_query(
-                    CypherFixtureStatement::new(
-                        "MATCH (t:Thread {id: 'thread-metadata-read-1'}) DETACH DELETE t",
-                    ),
-                    ExpectedRows::RowCount(1),
-                ),
+            ExpectedRows::Exact(vec![compatibility_row([(
+                "metadata",
+                Value::String("{\"status\":\"stored\"}".to_string()),
+            )])]),
+        )
+        .with_setup_query(CypherFixtureStatement::new(
+            "CREATE (:Thread {id: 'thread-metadata-read-1', metadata: '{\"status\":\"stored\"}'})",
+        ))
+        .with_effect_query(
+            CypherFixtureStatement::new(
+                "MATCH (t:Thread {id: 'thread-metadata-read-1'}) DETACH DELETE t",
             ),
+            ExpectedRows::RowCount(1),
+        ),
+    ));
+    checks.push(
             CompatibilityCheck::Cypher(
                 CypherFixtureCheck::expect_rows(
                     "thread distill identity metadata read",
@@ -9850,7 +10433,9 @@ pub fn nowledge_memory_core_fixture() -> CompatibilityFixture {
                     ),
                     ExpectedRows::RowCount(1),
                 ),
-            ),
+            )
+    );
+    checks.push(
             CompatibilityCheck::Cypher(
                 CypherFixtureCheck::expect_rows(
                     "rest thread repair identities read",
@@ -9874,7 +10459,9 @@ pub fn nowledge_memory_core_fixture() -> CompatibilityFixture {
                     ),
                     ExpectedRows::RowCount(2),
                 ),
-            ),
+            )
+    );
+    checks.push(
             CompatibilityCheck::Cypher(
                 CypherFixtureCheck::expect_rows(
                     "rest thread repair summary read",
@@ -9947,23 +10534,25 @@ pub fn nowledge_memory_core_fixture() -> CompatibilityFixture {
                     ),
                     ExpectedRows::RowCount(6),
                 ),
+            )
+    );
+    checks.push(CompatibilityCheck::Cypher(
+        CypherFixtureCheck::expect_rows(
+            "rest thread repair storage delete",
+            CypherFixtureStatement::with_parameters(
+                "MATCH (t:Thread {id: $storage_id}) DETACH DELETE t",
+                BTreeMap::from([(
+                    "storage_id".to_string(),
+                    Value::String("repair-delete-thread".to_string()),
+                )]),
             ),
-            CompatibilityCheck::Cypher(
-                CypherFixtureCheck::expect_rows(
-                    "rest thread repair storage delete",
-                    CypherFixtureStatement::with_parameters(
-                        "MATCH (t:Thread {id: $storage_id}) DETACH DELETE t",
-                        BTreeMap::from([(
-                            "storage_id".to_string(),
-                            Value::String("repair-delete-thread".to_string()),
-                        )]),
-                    ),
-                    ExpectedRows::RowCount(1),
-                )
-                .with_setup_query(CypherFixtureStatement::new(
-                    "CREATE (:Thread {id: 'repair-delete-thread', thread_id: 'repair-delete-logical'})",
-                )),
-            ),
+            ExpectedRows::RowCount(1),
+        )
+        .with_setup_query(CypherFixtureStatement::new(
+            "CREATE (:Thread {id: 'repair-delete-thread', thread_id: 'repair-delete-logical'})",
+        )),
+    ));
+    checks.push(
             CompatibilityCheck::Cypher(
                 CypherFixtureCheck::expect_rows(
                     "rest thread message transcript read",
@@ -9985,7 +10574,9 @@ pub fn nowledge_memory_core_fixture() -> CompatibilityFixture {
                     ),
                     ExpectedRows::RowCount(1),
                 ),
-            ),
+            )
+    );
+    checks.push(
             CompatibilityCheck::Cypher(
                 CypherFixtureCheck::expect_rows(
                     "rest thread skill stages read",
@@ -10007,29 +10598,31 @@ pub fn nowledge_memory_core_fixture() -> CompatibilityFixture {
                     ),
                     ExpectedRows::RowCount(1),
                 ),
+            )
+    );
+    checks.push(CompatibilityCheck::Cypher(
+        CypherFixtureCheck::expect_rows(
+            "rest thread metadata uuid read",
+            CypherFixtureStatement::with_parameters(
+                "MATCH (t:Thread {id: $uuid}) RETURN t.metadata",
+                BTreeMap::from([(
+                    "uuid".to_string(),
+                    Value::String("thread-metadata-uuid-read".to_string()),
+                )]),
             ),
-            CompatibilityCheck::Cypher(
-                CypherFixtureCheck::expect_rows(
-                    "rest thread metadata uuid read",
-                    CypherFixtureStatement::with_parameters(
-                        "MATCH (t:Thread {id: $uuid}) RETURN t.metadata",
-                        BTreeMap::from([(
-                            "uuid".to_string(),
-                            Value::String("thread-metadata-uuid-read".to_string()),
-                        )]),
-                    ),
-                    ExpectedRows::RowCount(1),
-                )
-                .with_setup_query(CypherFixtureStatement::new(
-                    "CREATE (:Thread {id: 'thread-metadata-uuid-read', metadata: '{\"skill\":true}'})",
-                ))
-                .with_effect_query(
-                    CypherFixtureStatement::new(
-                        "MATCH (t:Thread {id: 'thread-metadata-uuid-read'}) DETACH DELETE t",
-                    ),
-                    ExpectedRows::RowCount(1),
-                ),
+            ExpectedRows::RowCount(1),
+        )
+        .with_setup_query(CypherFixtureStatement::new(
+            "CREATE (:Thread {id: 'thread-metadata-uuid-read', metadata: '{\"skill\":true}'})",
+        ))
+        .with_effect_query(
+            CypherFixtureStatement::new(
+                "MATCH (t:Thread {id: 'thread-metadata-uuid-read'}) DETACH DELETE t",
             ),
+            ExpectedRows::RowCount(1),
+        ),
+    ));
+    checks.push(
             CompatibilityCheck::Cypher(
                 CypherFixtureCheck::expect_rows(
                     "rest thread skill usage read",
@@ -10051,7 +10644,9 @@ pub fn nowledge_memory_core_fixture() -> CompatibilityFixture {
                     ),
                     ExpectedRows::RowCount(1),
                 ),
-            ),
+            )
+    );
+    checks.push(
             CompatibilityCheck::Cypher(
                 CypherFixtureCheck::expect_rows(
                     "rest thread skill usage update",
@@ -10081,36 +10676,38 @@ pub fn nowledge_memory_core_fixture() -> CompatibilityFixture {
                     ),
                     ExpectedRows::RowCount(1),
                 ),
-            ),
-            CompatibilityCheck::Cypher(
-                CypherFixtureCheck::expect_rows(
-                    "rest thread metadata now update",
-                    CypherFixtureStatement::with_parameters(
-                        "MATCH (t:Thread {id: $uuid}) SET t.metadata = $metadata, t.updated_at = $now",
-                        BTreeMap::from([
-                            (
-                                "uuid".to_string(),
-                                Value::String("thread-metadata-now-update".to_string()),
-                            ),
-                            (
-                                "metadata".to_string(),
-                                Value::String("{\"skill_usage\":true}".to_string()),
-                            ),
-                            ("now".to_string(), Value::Int(1_700_000_051)),
-                        ]),
+            )
+    );
+    checks.push(CompatibilityCheck::Cypher(
+        CypherFixtureCheck::expect_rows(
+            "rest thread metadata now update",
+            CypherFixtureStatement::with_parameters(
+                "MATCH (t:Thread {id: $uuid}) SET t.metadata = $metadata, t.updated_at = $now",
+                BTreeMap::from([
+                    (
+                        "uuid".to_string(),
+                        Value::String("thread-metadata-now-update".to_string()),
                     ),
-                    ExpectedRows::RowCount(1),
-                )
-                .with_setup_query(CypherFixtureStatement::new(
-                    "CREATE (:Thread {id: 'thread-metadata-now-update', metadata: '{}', updated_at: 1})",
-                ))
-                .with_effect_query(
-                    CypherFixtureStatement::new(
-                        "MATCH (t:Thread {id: 'thread-metadata-now-update'}) DETACH DELETE t",
+                    (
+                        "metadata".to_string(),
+                        Value::String("{\"skill_usage\":true}".to_string()),
                     ),
-                    ExpectedRows::RowCount(1),
-                ),
+                    ("now".to_string(), Value::Int(1_700_000_051)),
+                ]),
             ),
+            ExpectedRows::RowCount(1),
+        )
+        .with_setup_query(CypherFixtureStatement::new(
+            "CREATE (:Thread {id: 'thread-metadata-now-update', metadata: '{}', updated_at: 1})",
+        ))
+        .with_effect_query(
+            CypherFixtureStatement::new(
+                "MATCH (t:Thread {id: 'thread-metadata-now-update'}) DETACH DELETE t",
+            ),
+            ExpectedRows::RowCount(1),
+        ),
+    ));
+    checks.push(
             CompatibilityCheck::Cypher(
                 CypherFixtureCheck::expect_rows(
                     "rest thread candidate source read",
@@ -10144,7 +10741,9 @@ pub fn nowledge_memory_core_fixture() -> CompatibilityFixture {
                     ),
                     ExpectedRows::RowCount(2),
                 ),
-            ),
+            )
+    );
+    checks.push(
             CompatibilityCheck::Cypher(
                 CypherFixtureCheck::expect_rows(
                     "rest thread candidate target exclusion read",
@@ -10178,7 +10777,9 @@ pub fn nowledge_memory_core_fixture() -> CompatibilityFixture {
                     ),
                     ExpectedRows::RowCount(2),
                 ),
-            ),
+            )
+    );
+    checks.push(
             CompatibilityCheck::Cypher(
                 CypherFixtureCheck::expect_rows(
                     "rest thread source space count read",
@@ -10200,7 +10801,9 @@ pub fn nowledge_memory_core_fixture() -> CompatibilityFixture {
                     ),
                     ExpectedRows::RowCount(1),
                 ),
-            ),
+            )
+    );
+    checks.push(
             CompatibilityCheck::Cypher(
                 CypherFixtureCheck::expect_rows(
                     "rest thread source space limit read",
@@ -10225,7 +10828,9 @@ pub fn nowledge_memory_core_fixture() -> CompatibilityFixture {
                     ),
                     ExpectedRows::RowCount(1),
                 ),
-            ),
+            )
+    );
+    checks.push(
             CompatibilityCheck::Cypher(
                 CypherFixtureCheck::expect_rows(
                     "rest thread duplicate source-space read",
@@ -10256,7 +10861,9 @@ pub fn nowledge_memory_core_fixture() -> CompatibilityFixture {
                     ),
                     ExpectedRows::RowCount(2),
                 ),
-            ),
+            )
+    );
+    checks.push(
             CompatibilityCheck::Cypher(
                 CypherFixtureCheck::expect_rows(
                     "rest thread duplicate global read",
@@ -10281,7 +10888,9 @@ pub fn nowledge_memory_core_fixture() -> CompatibilityFixture {
                     ),
                     ExpectedRows::RowCount(2),
                 ),
-            ),
+            )
+    );
+    checks.push(
             CompatibilityCheck::Cypher(
                 CypherFixtureCheck::expect_rows(
                     "rest thread source-space rows read",
@@ -10315,7 +10924,9 @@ pub fn nowledge_memory_core_fixture() -> CompatibilityFixture {
                     ),
                     ExpectedRows::RowCount(2),
                 ),
-            ),
+            )
+    );
+    checks.push(
             CompatibilityCheck::Cypher(
                 CypherFixtureCheck::expect_rows(
                     "rest thread rows read",
@@ -10343,7 +10954,9 @@ pub fn nowledge_memory_core_fixture() -> CompatibilityFixture {
                     ),
                     ExpectedRows::RowCount(2),
                 ),
-            ),
+            )
+    );
+    checks.push(
             CompatibilityCheck::Cypher(
                 CypherFixtureCheck::expect_rows(
                     "rest thread move target update returning ids",
@@ -10378,7 +10991,9 @@ pub fn nowledge_memory_core_fixture() -> CompatibilityFixture {
                     ),
                     ExpectedRows::RowCount(2),
                 ),
-            ),
+            )
+    );
+    checks.push(
             CompatibilityCheck::Cypher(
                 CypherFixtureCheck::expect_rows(
                     "rest thread identity source-space update",
@@ -10417,7 +11032,9 @@ pub fn nowledge_memory_core_fixture() -> CompatibilityFixture {
                     ),
                     ExpectedRows::RowCount(2),
                 ),
-            ),
+            )
+    );
+    checks.push(
             CompatibilityCheck::Cypher(
                 CypherFixtureCheck::expect_rows(
                     "rest thread identity target-space update",
@@ -10452,7 +11069,12 @@ pub fn nowledge_memory_core_fixture() -> CompatibilityFixture {
                     ),
                     ExpectedRows::RowCount(2),
                 ),
-            ),
+            )
+    );
+}
+
+fn append_nowledge_memory_core_checks_09(checks: &mut Vec<CompatibilityCheck>) {
+    checks.push(
             CompatibilityCheck::Cypher(
                 CypherFixtureCheck::expect_rows(
                     "rest write compaction link create",
@@ -10485,7 +11107,9 @@ pub fn nowledge_memory_core_fixture() -> CompatibilityFixture {
                     ),
                     ExpectedRows::RowCount(2),
                 ),
-            ),
+            )
+    );
+    checks.push(
             CompatibilityCheck::Cypher(
                 CypherFixtureCheck::expect_rows(
                     "rest write message indices read",
@@ -10516,7 +11140,9 @@ pub fn nowledge_memory_core_fixture() -> CompatibilityFixture {
                     ),
                     ExpectedRows::RowCount(2),
                 ),
-            ),
+            )
+    );
+    checks.push(
             CompatibilityCheck::Cypher(
                 CypherFixtureCheck::expect_rows(
                     "rest write crystal source count read",
@@ -10538,7 +11164,9 @@ pub fn nowledge_memory_core_fixture() -> CompatibilityFixture {
                     ),
                     ExpectedRows::RowCount(2),
                 ),
-            ),
+            )
+    );
+    checks.push(
             CompatibilityCheck::Cypher(
                 CypherFixtureCheck::expect_rows(
                     "rest write crystal source count decrement",
@@ -10563,7 +11191,9 @@ pub fn nowledge_memory_core_fixture() -> CompatibilityFixture {
                         Value::Int(1),
                     )])]),
                 ),
-            ),
+            )
+    );
+    checks.push(
             CompatibilityCheck::Cypher(
                 CypherFixtureCheck::expect_rows(
                     "rest write memory mentions read",
@@ -10585,7 +11215,9 @@ pub fn nowledge_memory_core_fixture() -> CompatibilityFixture {
                     ),
                     ExpectedRows::RowCount(2),
                 ),
-            ),
+            )
+    );
+    checks.push(
             CompatibilityCheck::Cypher(
                 CypherFixtureCheck::expect_rows(
                     "rest write entity source reference read",
@@ -10607,7 +11239,9 @@ pub fn nowledge_memory_core_fixture() -> CompatibilityFixture {
                     ),
                     ExpectedRows::RowCount(2),
                 ),
-            ),
+            )
+    );
+    checks.push(
             CompatibilityCheck::Cypher(
                 CypherFixtureCheck::expect_rows(
                     "rest write entity mention count read",
@@ -10638,7 +11272,9 @@ pub fn nowledge_memory_core_fixture() -> CompatibilityFixture {
                     ),
                     ExpectedRows::RowCount(4),
                 ),
-            ),
+            )
+    );
+    checks.push(
             CompatibilityCheck::Cypher(
                 CypherFixtureCheck::expect_rows(
                     "rest write entity label count read",
@@ -10660,7 +11296,9 @@ pub fn nowledge_memory_core_fixture() -> CompatibilityFixture {
                     ),
                     ExpectedRows::RowCount(2),
                 ),
-            ),
+            )
+    );
+    checks.push(
             CompatibilityCheck::Cypher(
                 CypherFixtureCheck::expect_rows(
                     "rest write entity source reference relationship count sum",
@@ -10700,7 +11338,9 @@ pub fn nowledge_memory_core_fixture() -> CompatibilityFixture {
                     ),
                     ExpectedRows::RowCount(8),
                 ),
-            ),
+            )
+    );
+    checks.push(
             CompatibilityCheck::Cypher(
                 CypherFixtureCheck::expect_rows(
                     "rest write entity distinct relationship count sum",
@@ -10728,23 +11368,25 @@ pub fn nowledge_memory_core_fixture() -> CompatibilityFixture {
                     ),
                     ExpectedRows::RowCount(4),
                 ),
+            )
+    );
+    checks.push(CompatibilityCheck::Cypher(
+        CypherFixtureCheck::expect_rows(
+            "rest write entity delete",
+            CypherFixtureStatement::with_parameters(
+                "MATCH (e:Entity {id: $eid}) DETACH DELETE e",
+                BTreeMap::from([(
+                    "eid".to_string(),
+                    Value::String("rest-write-delete-entity".to_string()),
+                )]),
             ),
-            CompatibilityCheck::Cypher(
-                CypherFixtureCheck::expect_rows(
-                    "rest write entity delete",
-                    CypherFixtureStatement::with_parameters(
-                        "MATCH (e:Entity {id: $eid}) DETACH DELETE e",
-                        BTreeMap::from([(
-                            "eid".to_string(),
-                            Value::String("rest-write-delete-entity".to_string()),
-                        )]),
-                    ),
-                    ExpectedRows::RowCount(1),
-                )
-                .with_setup_query(CypherFixtureStatement::new(
-                    "CREATE (:Entity {id: 'rest-write-delete-entity'})",
-                )),
-            ),
+            ExpectedRows::RowCount(1),
+        )
+        .with_setup_query(CypherFixtureStatement::new(
+            "CREATE (:Entity {id: 'rest-write-delete-entity'})",
+        )),
+    ));
+    checks.push(
             CompatibilityCheck::Cypher(
                 CypherFixtureCheck::expect_rows(
                     "rest write compact thread metadata read",
@@ -10766,7 +11408,9 @@ pub fn nowledge_memory_core_fixture() -> CompatibilityFixture {
                     ),
                     ExpectedRows::RowCount(2),
                 ),
-            ),
+            )
+    );
+    checks.push(
             CompatibilityCheck::Cypher(
                 CypherFixtureCheck::expect_rows(
                     "rest write compact memory count read",
@@ -10788,60 +11432,62 @@ pub fn nowledge_memory_core_fixture() -> CompatibilityFixture {
                     ),
                     ExpectedRows::RowCount(2),
                 ),
+            )
+    );
+    checks.push(CompatibilityCheck::Cypher(
+        CypherFixtureCheck::expect_rows(
+            "rest write thread metadata replace",
+            CypherFixtureStatement::with_parameters(
+                "MATCH (t:Thread {id: $uuid}) SET t.metadata = $metadata",
+                BTreeMap::from([
+                    (
+                        "uuid".to_string(),
+                        Value::String("rest-write-thread-metadata".to_string()),
+                    ),
+                    (
+                        "metadata".to_string(),
+                        Value::String("{\"updated\":true}".to_string()),
+                    ),
+                ]),
             ),
-            CompatibilityCheck::Cypher(
-                CypherFixtureCheck::expect_rows(
-                    "rest write thread metadata replace",
-                    CypherFixtureStatement::with_parameters(
-                        "MATCH (t:Thread {id: $uuid}) SET t.metadata = $metadata",
-                        BTreeMap::from([
-                            (
-                                "uuid".to_string(),
-                                Value::String("rest-write-thread-metadata".to_string()),
-                            ),
-                            (
-                                "metadata".to_string(),
-                                Value::String("{\"updated\":true}".to_string()),
-                            ),
-                        ]),
-                    ),
-                    ExpectedRows::RowCount(1),
-                )
-                .with_setup_query(CypherFixtureStatement::new(
-                    "CREATE (:Thread {id: 'rest-write-thread-metadata', metadata: '{}'})",
-                ))
-                .with_effect_query(
-                    CypherFixtureStatement::new(
-                        "MATCH (t:Thread {id: 'rest-write-thread-metadata'}) DETACH DELETE t",
-                    ),
-                    ExpectedRows::RowCount(1),
-                ),
+            ExpectedRows::RowCount(1),
+        )
+        .with_setup_query(CypherFixtureStatement::new(
+            "CREATE (:Thread {id: 'rest-write-thread-metadata', metadata: '{}'})",
+        ))
+        .with_effect_query(
+            CypherFixtureStatement::new(
+                "MATCH (t:Thread {id: 'rest-write-thread-metadata'}) DETACH DELETE t",
             ),
-            CompatibilityCheck::Cypher(
-                CypherFixtureCheck::expect_rows(
-                    "scheduler dedup reviewed update",
-                    CypherFixtureStatement::with_parameters(
-                        "MATCH (m:Memory) WHERE m.id IN $ids SET m.dedup_reviewed_at = $reviewed_at",
-                        BTreeMap::from([
-                            (
-                                "ids".to_string(),
-                                Value::List(vec![Value::String("scheduler-dedup-1".to_string())]),
-                            ),
-                            ("reviewed_at".to_string(), Value::Int(1_700_000_070)),
-                        ]),
+            ExpectedRows::RowCount(1),
+        ),
+    ));
+    checks.push(CompatibilityCheck::Cypher(
+        CypherFixtureCheck::expect_rows(
+            "scheduler dedup reviewed update",
+            CypherFixtureStatement::with_parameters(
+                "MATCH (m:Memory) WHERE m.id IN $ids SET m.dedup_reviewed_at = $reviewed_at",
+                BTreeMap::from([
+                    (
+                        "ids".to_string(),
+                        Value::List(vec![Value::String("scheduler-dedup-1".to_string())]),
                     ),
-                    ExpectedRows::RowCount(1),
-                )
-                .with_setup_query(CypherFixtureStatement::new(
-                    "CREATE (:Memory {id: 'scheduler-dedup-1'})",
-                ))
-                .with_effect_query(
-                    CypherFixtureStatement::new(
-                        "MATCH (m:Memory {id: 'scheduler-dedup-1'}) DETACH DELETE m",
-                    ),
-                    ExpectedRows::RowCount(1),
-                ),
+                    ("reviewed_at".to_string(), Value::Int(1_700_000_070)),
+                ]),
             ),
+            ExpectedRows::RowCount(1),
+        )
+        .with_setup_query(CypherFixtureStatement::new(
+            "CREATE (:Memory {id: 'scheduler-dedup-1'})",
+        ))
+        .with_effect_query(
+            CypherFixtureStatement::new(
+                "MATCH (m:Memory {id: 'scheduler-dedup-1'}) DETACH DELETE m",
+            ),
+            ExpectedRows::RowCount(1),
+        ),
+    ));
+    checks.push(
             CompatibilityCheck::Cypher(
                 CypherFixtureCheck::expect_rows(
                     "scheduler skill stage node read",
@@ -10863,29 +11509,31 @@ pub fn nowledge_memory_core_fixture() -> CompatibilityFixture {
                     ),
                     ExpectedRows::RowCount(1),
                 ),
+            )
+    );
+    checks.push(CompatibilityCheck::Cypher(
+        CypherFixtureCheck::expect_rows(
+            "scheduler memory prefix read",
+            CypherFixtureStatement::with_parameters(
+                "MATCH (m:Memory) WHERE m.id STARTS WITH $prefix RETURN m.id, m.space_id LIMIT 2",
+                BTreeMap::from([(
+                    "prefix".to_string(),
+                    Value::String("scheduler-prefix-".to_string()),
+                )]),
             ),
-            CompatibilityCheck::Cypher(
-                CypherFixtureCheck::expect_rows(
-                    "scheduler memory prefix read",
-                    CypherFixtureStatement::with_parameters(
-                        "MATCH (m:Memory) WHERE m.id STARTS WITH $prefix RETURN m.id, m.space_id LIMIT 2",
-                        BTreeMap::from([(
-                            "prefix".to_string(),
-                            Value::String("scheduler-prefix-".to_string()),
-                        )]),
-                    ),
-                    ExpectedRows::RowCount(1),
-                )
-                .with_setup_query(CypherFixtureStatement::new(
-                    "CREATE (:Memory {id: 'scheduler-prefix-1', space_id: 'default'})",
-                ))
-                .with_effect_query(
-                    CypherFixtureStatement::new(
-                        "MATCH (m:Memory {id: 'scheduler-prefix-1'}) DETACH DELETE m",
-                    ),
-                    ExpectedRows::RowCount(1),
-                ),
+            ExpectedRows::RowCount(1),
+        )
+        .with_setup_query(CypherFixtureStatement::new(
+            "CREATE (:Memory {id: 'scheduler-prefix-1', space_id: 'default'})",
+        ))
+        .with_effect_query(
+            CypherFixtureStatement::new(
+                "MATCH (m:Memory {id: 'scheduler-prefix-1'}) DETACH DELETE m",
             ),
+            ExpectedRows::RowCount(1),
+        ),
+    ));
+    checks.push(
             CompatibilityCheck::Cypher(
                 CypherFixtureCheck::expect_rows(
                     "scheduler memory compact detail read",
@@ -10907,7 +11555,9 @@ pub fn nowledge_memory_core_fixture() -> CompatibilityFixture {
                     ),
                     ExpectedRows::RowCount(1),
                 ),
-            ),
+            )
+    );
+    checks.push(
             CompatibilityCheck::Cypher(
                 CypherFixtureCheck::expect_rows(
                     "scheduler memory import detail read",
@@ -10929,7 +11579,9 @@ pub fn nowledge_memory_core_fixture() -> CompatibilityFixture {
                     ),
                     ExpectedRows::RowCount(1),
                 ),
-            ),
+            )
+    );
+    checks.push(
             CompatibilityCheck::Cypher(
                 CypherFixtureCheck::expect_rows(
                     "scheduler community snapshot read",
@@ -10947,29 +11599,31 @@ pub fn nowledge_memory_core_fixture() -> CompatibilityFixture {
                     ),
                     ExpectedRows::RowCount(1),
                 ),
+            )
+    );
+    checks.push(CompatibilityCheck::Cypher(
+        CypherFixtureCheck::expect_rows(
+            "scheduler memory metadata read",
+            CypherFixtureStatement::with_parameters(
+                "MATCH (m:Memory {id: $id}) RETURN m.metadata",
+                BTreeMap::from([(
+                    "id".to_string(),
+                    Value::String("scheduler-memory-metadata".to_string()),
+                )]),
             ),
-            CompatibilityCheck::Cypher(
-                CypherFixtureCheck::expect_rows(
-                    "scheduler memory metadata read",
-                    CypherFixtureStatement::with_parameters(
-                        "MATCH (m:Memory {id: $id}) RETURN m.metadata",
-                        BTreeMap::from([(
-                            "id".to_string(),
-                            Value::String("scheduler-memory-metadata".to_string()),
-                        )]),
-                    ),
-                    ExpectedRows::RowCount(1),
-                )
-                .with_setup_query(CypherFixtureStatement::new(
-                    "CREATE (:Memory {id: 'scheduler-memory-metadata', metadata: '{\"scheduler\":true}'})",
-                ))
-                .with_effect_query(
-                    CypherFixtureStatement::new(
-                        "MATCH (m:Memory {id: 'scheduler-memory-metadata'}) DETACH DELETE m",
-                    ),
-                    ExpectedRows::RowCount(1),
-                ),
+            ExpectedRows::RowCount(1),
+        )
+        .with_setup_query(CypherFixtureStatement::new(
+            "CREATE (:Memory {id: 'scheduler-memory-metadata', metadata: '{\"scheduler\":true}'})",
+        ))
+        .with_effect_query(
+            CypherFixtureStatement::new(
+                "MATCH (m:Memory {id: 'scheduler-memory-metadata'}) DETACH DELETE m",
             ),
+            ExpectedRows::RowCount(1),
+        ),
+    ));
+    checks.push(
             CompatibilityCheck::Cypher(
                 CypherFixtureCheck::expect_rows(
                     "scheduler entity ids read",
@@ -10991,7 +11645,9 @@ pub fn nowledge_memory_core_fixture() -> CompatibilityFixture {
                     ),
                     ExpectedRows::RowCount(1),
                 ),
-            ),
+            )
+    );
+    checks.push(
             CompatibilityCheck::Cypher(
                 CypherFixtureCheck::expect_rows(
                     "scheduler thread transcript read",
@@ -11013,7 +11669,9 @@ pub fn nowledge_memory_core_fixture() -> CompatibilityFixture {
                     ),
                     ExpectedRows::RowCount(1),
                 ),
-            ),
+            )
+    );
+    checks.push(
             CompatibilityCheck::Cypher(
                 CypherFixtureCheck::expect_rows(
                     "scheduler thread message count read",
@@ -11035,7 +11693,9 @@ pub fn nowledge_memory_core_fixture() -> CompatibilityFixture {
                     ),
                     ExpectedRows::RowCount(1),
                 ),
-            ),
+            )
+    );
+    checks.push(
             CompatibilityCheck::Cypher(
                 CypherFixtureCheck::expect_rows(
                     "scheduler compact metadata bulk read",
@@ -11057,7 +11717,9 @@ pub fn nowledge_memory_core_fixture() -> CompatibilityFixture {
                     ),
                     ExpectedRows::RowCount(2),
                 ),
-            ),
+            )
+    );
+    checks.push(
             CompatibilityCheck::Cypher(
                 CypherFixtureCheck::expect_rows(
                     "scheduler thread summary read",
@@ -11079,7 +11741,9 @@ pub fn nowledge_memory_core_fixture() -> CompatibilityFixture {
                     ),
                     ExpectedRows::RowCount(1),
                 ),
-            ),
+            )
+    );
+    checks.push(
             CompatibilityCheck::Cypher(
                 CypherFixtureCheck::expect_rows(
                     "scheduler memory full detail read",
@@ -11101,7 +11765,9 @@ pub fn nowledge_memory_core_fixture() -> CompatibilityFixture {
                     ),
                     ExpectedRows::RowCount(1),
                 ),
-            ),
+            )
+    );
+    checks.push(
             CompatibilityCheck::Cypher(
                 CypherFixtureCheck::expect_rows(
                     "scheduler memory source detail read",
@@ -11123,7 +11789,9 @@ pub fn nowledge_memory_core_fixture() -> CompatibilityFixture {
                     ),
                     ExpectedRows::RowCount(1),
                 ),
-            ),
+            )
+    );
+    checks.push(
             CompatibilityCheck::Cypher(
                 CypherFixtureCheck::expect_rows(
                     "scheduler memory decay detail read",
@@ -11145,7 +11813,9 @@ pub fn nowledge_memory_core_fixture() -> CompatibilityFixture {
                     ),
                     ExpectedRows::RowCount(1),
                 ),
-            ),
+            )
+    );
+    checks.push(
             CompatibilityCheck::Cypher(
                 CypherFixtureCheck::expect_rows(
                     "scheduler memory bulk detail read",
@@ -11167,7 +11837,9 @@ pub fn nowledge_memory_core_fixture() -> CompatibilityFixture {
                     ),
                     ExpectedRows::RowCount(1),
                 ),
-            ),
+            )
+    );
+    checks.push(
             CompatibilityCheck::Cypher(
                 CypherFixtureCheck::expect_rows(
                     "scheduler evolves neighbor read",
@@ -11189,7 +11861,9 @@ pub fn nowledge_memory_core_fixture() -> CompatibilityFixture {
                     ),
                     ExpectedRows::RowCount(2),
                 ),
-            ),
+            )
+    );
+    checks.push(
             CompatibilityCheck::Cypher(
                 CypherFixtureCheck::expect_rows(
                     "scheduler community ai summary read",
@@ -11207,29 +11881,28 @@ pub fn nowledge_memory_core_fixture() -> CompatibilityFixture {
                     ),
                     ExpectedRows::RowCount(1),
                 ),
+            )
+    );
+    checks.push(CompatibilityCheck::Cypher(
+        CypherFixtureCheck::expect_rows(
+            "scheduler entity community ids read",
+            CypherFixtureStatement::with_parameters(
+                "MATCH (e:Entity) WHERE e.community_id IN $cids RETURN e.community_id, e.id",
+                BTreeMap::from([("cids".to_string(), Value::List(vec![Value::Int(801)]))]),
             ),
-            CompatibilityCheck::Cypher(
-                CypherFixtureCheck::expect_rows(
-                    "scheduler entity community ids read",
-                    CypherFixtureStatement::with_parameters(
-                        "MATCH (e:Entity) WHERE e.community_id IN $cids RETURN e.community_id, e.id",
-                        BTreeMap::from([(
-                            "cids".to_string(),
-                            Value::List(vec![Value::Int(801)]),
-                        )]),
-                    ),
-                    ExpectedRows::RowCount(1),
-                )
-                .with_setup_query(CypherFixtureStatement::new(
-                    "CREATE (:Entity {id: 'scheduler-community-entity', community_id: 801})",
-                ))
-                .with_effect_query(
-                    CypherFixtureStatement::new(
-                        "MATCH (e:Entity {id: 'scheduler-community-entity'}) DETACH DELETE e",
-                    ),
-                    ExpectedRows::RowCount(1),
-                ),
+            ExpectedRows::RowCount(1),
+        )
+        .with_setup_query(CypherFixtureStatement::new(
+            "CREATE (:Entity {id: 'scheduler-community-entity', community_id: 801})",
+        ))
+        .with_effect_query(
+            CypherFixtureStatement::new(
+                "MATCH (e:Entity {id: 'scheduler-community-entity'}) DETACH DELETE e",
             ),
+            ExpectedRows::RowCount(1),
+        ),
+    ));
+    checks.push(
             CompatibilityCheck::Cypher(
                 CypherFixtureCheck::expect_rows(
                     "skill routing stage projection read",
@@ -11251,7 +11924,9 @@ pub fn nowledge_memory_core_fixture() -> CompatibilityFixture {
                     ),
                     ExpectedRows::RowCount(1),
                 ),
-            ),
+            )
+    );
+    checks.push(
             CompatibilityCheck::Cypher(
                 CypherFixtureCheck::expect_rows(
                     "learning memory latest read",
@@ -11298,7 +11973,9 @@ pub fn nowledge_memory_core_fixture() -> CompatibilityFixture {
                     ),
                     ExpectedRows::RowCount(1),
                 ),
-            ),
+            )
+    );
+    checks.push(
             CompatibilityCheck::Cypher(
                 CypherFixtureCheck::expect_rows(
                     "source parsed path list read",
@@ -11351,7 +12028,9 @@ pub fn nowledge_memory_core_fixture() -> CompatibilityFixture {
                     ),
                     ExpectedRows::RowCount(1),
                 ),
-            ),
+            )
+    );
+    checks.push(
             CompatibilityCheck::Cypher(
                 CypherFixtureCheck::expect_rows(
                     "community summarized list read",
@@ -11401,7 +12080,9 @@ pub fn nowledge_memory_core_fixture() -> CompatibilityFixture {
                     ),
                     ExpectedRows::RowCount(4),
                 ),
-            ),
+            )
+    );
+    checks.push(
             CompatibilityCheck::Cypher(
                 CypherFixtureCheck::expect_rows(
                     "agent context summarized community task read",
@@ -11456,7 +12137,9 @@ pub fn nowledge_memory_core_fixture() -> CompatibilityFixture {
                     ),
                     ExpectedRows::RowCount(3),
                 ),
-            ),
+            )
+    );
+    checks.push(
             CompatibilityCheck::Cypher(
                 CypherFixtureCheck::expect_rows(
                     "community memory type-filter read",
@@ -11511,7 +12194,9 @@ pub fn nowledge_memory_core_fixture() -> CompatibilityFixture {
                     ),
                     ExpectedRows::RowCount(4),
                 ),
-            ),
+            )
+    );
+    checks.push(
             CompatibilityCheck::Cypher(
                 CypherFixtureCheck::expect_rows(
                     "search projection entity candidate read",
@@ -11612,7 +12297,12 @@ pub fn nowledge_memory_core_fixture() -> CompatibilityFixture {
                     ),
                     ExpectedRows::RowCount(7),
                 ),
-            ),
+            )
+    );
+}
+
+fn append_nowledge_memory_core_checks_10(checks: &mut Vec<CompatibilityCheck>) {
+    checks.push(
             CompatibilityCheck::Cypher(
                 CypherFixtureCheck::expect_rows(
                     "search projection community seed entity read",
@@ -11719,7 +12409,9 @@ pub fn nowledge_memory_core_fixture() -> CompatibilityFixture {
                     ),
                     ExpectedRows::RowCount(9),
                 ),
-            ),
+            )
+    );
+    checks.push(
             CompatibilityCheck::Cypher(
                 CypherFixtureCheck::expect_rows(
                     "community entity memory-count read",
@@ -11775,7 +12467,9 @@ pub fn nowledge_memory_core_fixture() -> CompatibilityFixture {
                     ),
                     ExpectedRows::RowCount(5),
                 ),
-            ),
+            )
+    );
+    checks.push(
             CompatibilityCheck::Cypher(
                 CypherFixtureCheck::expect_rows(
                     "synthesized source coverage lookup",
@@ -11809,7 +12503,9 @@ pub fn nowledge_memory_core_fixture() -> CompatibilityFixture {
                 .with_setup_query(CypherFixtureStatement::new(
                     "MATCH (c:Memory {id: 'coverage-c1'}), (s:Memory {id: 'coverage-s2'}) CREATE (c)-[:SYNTHESIZED_FROM]->(s)",
                 )),
-            ),
+            )
+    );
+    checks.push(
             CompatibilityCheck::Cypher(CypherFixtureCheck::expect_rows(
                 "synthesized source coverage title lookup",
                 CypherFixtureStatement::with_parameters(
@@ -11829,14 +12525,18 @@ pub fn nowledge_memory_core_fixture() -> CompatibilityFixture {
                     ("cid", Value::String("coverage-c1".to_string())),
                     ("ct", Value::String("Coverage Crystal".to_string())),
                 ])]),
-            )),
+            ))
+    );
+    checks.push(
             CompatibilityCheck::Cypher(CypherFixtureCheck::expect_rows(
                 "top entities by degree",
                 CypherFixtureStatement::new(
                     "MATCH (e:Entity) OPTIONAL MATCH (e)-[r]-() WITH e, COUNT(r) as degree RETURN e.id, e.name, degree ORDER BY degree DESC LIMIT 10",
                 ),
                 ExpectedRows::RowCount(2),
-            )),
+            ))
+    );
+    checks.push(
             CompatibilityCheck::Cypher(CypherFixtureCheck::expect_rows(
                 "entity mention-count list read",
                 CypherFixtureStatement::with_parameters(
@@ -11873,7 +12573,9 @@ pub fn nowledge_memory_core_fixture() -> CompatibilityFixture {
                         ("mention_count", Value::Int(1)),
                     ]),
                 ]),
-            )),
+            ))
+    );
+    checks.push(
             CompatibilityCheck::Cypher(CypherFixtureCheck::expect_rows(
                 "node detail neighbor counts",
                 CypherFixtureStatement::with_parameters(
@@ -11887,29 +12589,28 @@ pub fn nowledge_memory_core_fixture() -> CompatibilityFixture {
                     ("count(DISTINCT neighbor)", Value::Int(2)),
                     ("count(r)", Value::Int(3)),
                 ])]),
-            )),
-            CompatibilityCheck::Cypher(
-                CypherFixtureCheck::expect_rows(
-                    "label total count read",
-                    CypherFixtureStatement::new("MATCH (l:Label) RETURN count(*) as label_count"),
-                    ExpectedRows::Exact(vec![compatibility_row([(
-                        "label_count",
-                        Value::Int(2),
-                    )])]),
-                )
-                .with_setup_query(CypherFixtureStatement::new(
-                    "CREATE (:Label {id: 'label-count-1', name: 'Count One'})",
-                ))
-                .with_setup_query(CypherFixtureStatement::new(
-                    "CREATE (:Label {id: 'label-count-2', name: 'Count Two'})",
-                ))
-                .with_effect_query(
-                    CypherFixtureStatement::new(
-                        "MATCH (l:Label) WHERE l.id IN ['label-count-1', 'label-count-2'] DETACH DELETE l",
-                    ),
-                    ExpectedRows::RowCount(2),
-                ),
+            ))
+    );
+    checks.push(CompatibilityCheck::Cypher(
+        CypherFixtureCheck::expect_rows(
+            "label total count read",
+            CypherFixtureStatement::new("MATCH (l:Label) RETURN count(*) as label_count"),
+            ExpectedRows::Exact(vec![compatibility_row([("label_count", Value::Int(2))])]),
+        )
+        .with_setup_query(CypherFixtureStatement::new(
+            "CREATE (:Label {id: 'label-count-1', name: 'Count One'})",
+        ))
+        .with_setup_query(CypherFixtureStatement::new(
+            "CREATE (:Label {id: 'label-count-2', name: 'Count Two'})",
+        ))
+        .with_effect_query(
+            CypherFixtureStatement::new(
+                "MATCH (l:Label) WHERE l.id IN ['label-count-1', 'label-count-2'] DETACH DELETE l",
             ),
+            ExpectedRows::RowCount(2),
+        ),
+    ));
+    checks.push(
             CompatibilityCheck::Cypher(
                 CypherFixtureCheck::expect_rows(
                     "label usage count read",
@@ -11943,7 +12644,9 @@ pub fn nowledge_memory_core_fixture() -> CompatibilityFixture {
                 .with_setup_query(CypherFixtureStatement::new(
                     "MATCH (e:Entity {id: 10}), (l:Label {id: 'usage-label-1'}) CREATE (e)-[:HAS_LABEL]->(l)",
                 )),
-            ),
+            )
+    );
+    checks.push(
             CompatibilityCheck::Cypher(CypherFixtureCheck::expect_rows(
                 "label usage context summary read",
                 CypherFixtureStatement::new(
@@ -11959,7 +12662,9 @@ pub fn nowledge_memory_core_fixture() -> CompatibilityFixture {
                         ("usage_count", Value::Int(0)),
                     ]),
                 ]),
-            )),
+            ))
+    );
+    checks.push(
             CompatibilityCheck::Cypher(CypherFixtureCheck::expect_rows(
                 "label usage direct optional count read",
                 CypherFixtureStatement::with_parameters(
@@ -11981,15 +12686,17 @@ pub fn nowledge_memory_core_fixture() -> CompatibilityFixture {
                         ("usage_count", Value::Int(0)),
                     ]),
                 ]),
-            )),
-            CompatibilityCheck::Cypher(CypherFixtureCheck::expect_rows(
-                "entity mention fan-in count",
-                CypherFixtureStatement::with_parameters(
-                    "MATCH (:Memory)-[r:MENTIONS]->(e:Entity {id: $id}) RETURN COUNT(r)",
-                    BTreeMap::from([("id".to_string(), Value::Int(10))]),
-                ),
-                ExpectedRows::Exact(vec![compatibility_row([("count(r)", Value::Int(1))])]),
-            )),
+            ))
+    );
+    checks.push(CompatibilityCheck::Cypher(CypherFixtureCheck::expect_rows(
+        "entity mention fan-in count",
+        CypherFixtureStatement::with_parameters(
+            "MATCH (:Memory)-[r:MENTIONS]->(e:Entity {id: $id}) RETURN COUNT(r)",
+            BTreeMap::from([("id".to_string(), Value::Int(10))]),
+        ),
+        ExpectedRows::Exact(vec![compatibility_row([("count(r)", Value::Int(1))])]),
+    )));
+    checks.push(
             CompatibilityCheck::Cypher(
                 CypherFixtureCheck::expect_rows(
                     "entity lifecycle detail projection",
@@ -12035,29 +12742,25 @@ pub fn nowledge_memory_core_fixture() -> CompatibilityFixture {
                 .with_setup_query(CypherFixtureStatement::new(
                     "MATCH (e:Entity {id: 'entity-life-a'}), (c:Community {id: 'entity-life-community'}) CREATE (e)-[:BELONGS_TO {score: 0.7}]->(c)",
                 )),
-            ),
-            CompatibilityCheck::Cypher(CypherFixtureCheck::expect_rows(
-                "entity outgoing relates count",
-                CypherFixtureStatement::with_parameters(
-                    "MATCH (e:Entity {id: $id})-[r:RELATES_TO]->(:Entity) RETURN COUNT(r)",
-                    BTreeMap::from([(
-                        "id".to_string(),
-                        Value::String("entity-life-a".to_string()),
-                    )]),
-                ),
-                ExpectedRows::Exact(vec![compatibility_row([("count(r)", Value::Int(1))])]),
-            )),
-            CompatibilityCheck::Cypher(CypherFixtureCheck::expect_rows(
-                "entity incoming relates count",
-                CypherFixtureStatement::with_parameters(
-                    "MATCH (:Entity)-[r:RELATES_TO]->(e:Entity {id: $id}) RETURN COUNT(r)",
-                    BTreeMap::from([(
-                        "id".to_string(),
-                        Value::String("entity-life-b".to_string()),
-                    )]),
-                ),
-                ExpectedRows::Exact(vec![compatibility_row([("count(r)", Value::Int(1))])]),
-            )),
+            )
+    );
+    checks.push(CompatibilityCheck::Cypher(CypherFixtureCheck::expect_rows(
+        "entity outgoing relates count",
+        CypherFixtureStatement::with_parameters(
+            "MATCH (e:Entity {id: $id})-[r:RELATES_TO]->(:Entity) RETURN COUNT(r)",
+            BTreeMap::from([("id".to_string(), Value::String("entity-life-a".to_string()))]),
+        ),
+        ExpectedRows::Exact(vec![compatibility_row([("count(r)", Value::Int(1))])]),
+    )));
+    checks.push(CompatibilityCheck::Cypher(CypherFixtureCheck::expect_rows(
+        "entity incoming relates count",
+        CypherFixtureStatement::with_parameters(
+            "MATCH (:Entity)-[r:RELATES_TO]->(e:Entity {id: $id}) RETURN COUNT(r)",
+            BTreeMap::from([("id".to_string(), Value::String("entity-life-b".to_string()))]),
+        ),
+        ExpectedRows::Exact(vec![compatibility_row([("count(r)", Value::Int(1))])]),
+    )));
+    checks.push(
             CompatibilityCheck::Cypher(
                 CypherFixtureCheck::expect_rows(
                     "source relationship source-reference count read",
@@ -12091,7 +12794,9 @@ pub fn nowledge_memory_core_fixture() -> CompatibilityFixture {
                     ),
                     ExpectedRows::RowCount(3),
                 ),
-            ),
+            )
+    );
+    checks.push(
             CompatibilityCheck::Cypher(
                 CypherFixtureCheck::expect_rows(
                     "source relationship source-reference delete",
@@ -12125,73 +12830,57 @@ pub fn nowledge_memory_core_fixture() -> CompatibilityFixture {
                     ),
                     ExpectedRows::RowCount(3),
                 ),
-            ),
-            CompatibilityCheck::Cypher(CypherFixtureCheck::expect_rows(
-                "entity outgoing relation preview",
-                CypherFixtureStatement::with_parameters(
-                    "MATCH (e:Entity {id: $id})-[r:RELATES_TO]->(other:Entity) RETURN other.id, r",
-                    BTreeMap::from([(
-                        "id".to_string(),
-                        Value::String("entity-life-a".to_string()),
-                    )]),
-                ),
-                ExpectedRows::RowCount(1),
-            )),
-            CompatibilityCheck::Cypher(CypherFixtureCheck::expect_rows(
-                "entity incoming relation preview",
-                CypherFixtureStatement::with_parameters(
-                    "MATCH (other:Entity)-[r:RELATES_TO]->(e:Entity {id: $id}) RETURN other.id, r",
-                    BTreeMap::from([(
-                        "id".to_string(),
-                        Value::String("entity-life-b".to_string()),
-                    )]),
-                ),
-                ExpectedRows::RowCount(1),
-            )),
-            CompatibilityCheck::Cypher(CypherFixtureCheck::expect_rows(
-                "entity has label count",
-                CypherFixtureStatement::with_parameters(
-                    "MATCH (e:Entity {id: $id})-[r:HAS_LABEL]->(:Label) RETURN COUNT(r)",
-                    BTreeMap::from([(
-                        "id".to_string(),
-                        Value::String("entity-life-a".to_string()),
-                    )]),
-                ),
-                ExpectedRows::Exact(vec![compatibility_row([("count(r)", Value::Int(1))])]),
-            )),
-            CompatibilityCheck::Cypher(CypherFixtureCheck::expect_rows(
-                "entity has label preview",
-                CypherFixtureStatement::with_parameters(
-                    "MATCH (e:Entity {id: $id})-[r:HAS_LABEL]->(n:Label) RETURN n.id, r",
-                    BTreeMap::from([(
-                        "id".to_string(),
-                        Value::String("entity-life-a".to_string()),
-                    )]),
-                ),
-                ExpectedRows::RowCount(1),
-            )),
-            CompatibilityCheck::Cypher(CypherFixtureCheck::expect_rows(
-                "entity belongs community count",
-                CypherFixtureStatement::with_parameters(
-                    "MATCH (e:Entity {id: $id})-[r:BELONGS_TO]->(:Community) RETURN COUNT(r)",
-                    BTreeMap::from([(
-                        "id".to_string(),
-                        Value::String("entity-life-a".to_string()),
-                    )]),
-                ),
-                ExpectedRows::Exact(vec![compatibility_row([("count(r)", Value::Int(1))])]),
-            )),
-            CompatibilityCheck::Cypher(CypherFixtureCheck::expect_rows(
-                "entity belongs community preview",
-                CypherFixtureStatement::with_parameters(
-                    "MATCH (e:Entity {id: $id})-[r:BELONGS_TO]->(n:Community) RETURN n.id, r",
-                    BTreeMap::from([(
-                        "id".to_string(),
-                        Value::String("entity-life-a".to_string()),
-                    )]),
-                ),
-                ExpectedRows::RowCount(1),
-            )),
+            )
+    );
+    checks.push(CompatibilityCheck::Cypher(CypherFixtureCheck::expect_rows(
+        "entity outgoing relation preview",
+        CypherFixtureStatement::with_parameters(
+            "MATCH (e:Entity {id: $id})-[r:RELATES_TO]->(other:Entity) RETURN other.id, r",
+            BTreeMap::from([("id".to_string(), Value::String("entity-life-a".to_string()))]),
+        ),
+        ExpectedRows::RowCount(1),
+    )));
+    checks.push(CompatibilityCheck::Cypher(CypherFixtureCheck::expect_rows(
+        "entity incoming relation preview",
+        CypherFixtureStatement::with_parameters(
+            "MATCH (other:Entity)-[r:RELATES_TO]->(e:Entity {id: $id}) RETURN other.id, r",
+            BTreeMap::from([("id".to_string(), Value::String("entity-life-b".to_string()))]),
+        ),
+        ExpectedRows::RowCount(1),
+    )));
+    checks.push(CompatibilityCheck::Cypher(CypherFixtureCheck::expect_rows(
+        "entity has label count",
+        CypherFixtureStatement::with_parameters(
+            "MATCH (e:Entity {id: $id})-[r:HAS_LABEL]->(:Label) RETURN COUNT(r)",
+            BTreeMap::from([("id".to_string(), Value::String("entity-life-a".to_string()))]),
+        ),
+        ExpectedRows::Exact(vec![compatibility_row([("count(r)", Value::Int(1))])]),
+    )));
+    checks.push(CompatibilityCheck::Cypher(CypherFixtureCheck::expect_rows(
+        "entity has label preview",
+        CypherFixtureStatement::with_parameters(
+            "MATCH (e:Entity {id: $id})-[r:HAS_LABEL]->(n:Label) RETURN n.id, r",
+            BTreeMap::from([("id".to_string(), Value::String("entity-life-a".to_string()))]),
+        ),
+        ExpectedRows::RowCount(1),
+    )));
+    checks.push(CompatibilityCheck::Cypher(CypherFixtureCheck::expect_rows(
+        "entity belongs community count",
+        CypherFixtureStatement::with_parameters(
+            "MATCH (e:Entity {id: $id})-[r:BELONGS_TO]->(:Community) RETURN COUNT(r)",
+            BTreeMap::from([("id".to_string(), Value::String("entity-life-a".to_string()))]),
+        ),
+        ExpectedRows::Exact(vec![compatibility_row([("count(r)", Value::Int(1))])]),
+    )));
+    checks.push(CompatibilityCheck::Cypher(CypherFixtureCheck::expect_rows(
+        "entity belongs community preview",
+        CypherFixtureStatement::with_parameters(
+            "MATCH (e:Entity {id: $id})-[r:BELONGS_TO]->(n:Community) RETURN n.id, r",
+            BTreeMap::from([("id".to_string(), Value::String("entity-life-a".to_string()))]),
+        ),
+        ExpectedRows::RowCount(1),
+    )));
+    checks.push(
             CompatibilityCheck::Cypher(
                 CypherFixtureCheck::expect_rows(
                     "entity detach delete cascade",
@@ -12219,7 +12908,9 @@ pub fn nowledge_memory_core_fixture() -> CompatibilityFixture {
                         ("rels", Value::Int(0)),
                     ])]),
                 ),
-            ),
+            )
+    );
+    checks.push(
             CompatibilityCheck::Cypher(
                 CypherFixtureCheck::expect_rows(
                     "graph orphan entity read",
@@ -12244,7 +12935,9 @@ pub fn nowledge_memory_core_fixture() -> CompatibilityFixture {
                 .with_setup_query(CypherFixtureStatement::new(
                     "MATCH (e:Entity {id: 'orphan-labeled'}), (l:Label {id: 'orphan-blocking-label'}) CREATE (e)-[:HAS_LABEL]->(l)",
                 )),
-            ),
+            )
+    );
+    checks.push(
             CompatibilityCheck::Cypher(CypherFixtureCheck::expect_rows(
                 "graph orphan cleanup candidate read",
                 CypherFixtureStatement::new(
@@ -12254,7 +12947,9 @@ pub fn nowledge_memory_core_fixture() -> CompatibilityFixture {
                     "e.id",
                     Value::String("orphan-entity".to_string()),
                 )])]),
-            )),
+            ))
+    );
+    checks.push(
             CompatibilityCheck::Cypher(
                 CypherFixtureCheck::expect_rows(
                     "augmentation job create",
@@ -12285,7 +12980,9 @@ pub fn nowledge_memory_core_fixture() -> CompatibilityFixture {
                         ("started", Value::Int(0)),
                     ])]),
                 ),
-            ),
+            )
+    );
+    checks.push(
             CompatibilityCheck::Cypher(
                 CypherFixtureCheck::expect_rows(
                     "augmentation job mark running",
@@ -12308,7 +13005,9 @@ pub fn nowledge_memory_core_fixture() -> CompatibilityFixture {
                         ("started", Value::Int(1)),
                     ])]),
                 ),
-            ),
+            )
+    );
+    checks.push(
             CompatibilityCheck::Cypher(
                 CypherFixtureCheck::expect_rows(
                     "augmentation job progress update",
@@ -12340,7 +13039,9 @@ pub fn nowledge_memory_core_fixture() -> CompatibilityFixture {
                         ),
                     ])]),
                 ),
-            ),
+            )
+    );
+    checks.push(
             CompatibilityCheck::Cypher(
                 CypherFixtureCheck::expect_rows(
                     "augmentation job mark completed",
@@ -12374,7 +13075,9 @@ pub fn nowledge_memory_core_fixture() -> CompatibilityFixture {
                         ("completed", Value::Int(1)),
                     ])]),
                 ),
-            ),
+            )
+    );
+    checks.push(
             CompatibilityCheck::Cypher(
                 CypherFixtureCheck::expect_rows(
                     "augmentation job mark failed",
@@ -12407,7 +13110,9 @@ pub fn nowledge_memory_core_fixture() -> CompatibilityFixture {
                         ("completed", Value::Int(1)),
                     ])]),
                 ),
-            ),
+            )
+    );
+    checks.push(
             CompatibilityCheck::Cypher(CypherFixtureCheck::expect_rows(
                 "augmentation job status read",
                 CypherFixtureStatement::with_parameters(
@@ -12418,7 +13123,9 @@ pub fn nowledge_memory_core_fixture() -> CompatibilityFixture {
                     )]),
                 ),
                 ExpectedRows::RowCount(1),
-            )),
+            ))
+    );
+    checks.push(
             CompatibilityCheck::Cypher(CypherFixtureCheck::expect_rows(
                 "augmentation job filtered list read",
                 CypherFixtureStatement::with_parameters(
@@ -12429,7 +13136,9 @@ pub fn nowledge_memory_core_fixture() -> CompatibilityFixture {
                     ]),
                 ),
                 ExpectedRows::RowCount(1),
-            )),
+            ))
+    );
+    checks.push(
             CompatibilityCheck::Cypher(CypherFixtureCheck::expect_rows(
                 "augmentation job list read",
                 CypherFixtureStatement::with_parameters(
@@ -12437,7 +13146,9 @@ pub fn nowledge_memory_core_fixture() -> CompatibilityFixture {
                     BTreeMap::from([("limit".to_string(), Value::Int(10))]),
                 ),
                 ExpectedRows::RowCount(2),
-            )),
+            ))
+    );
+    checks.push(
             CompatibilityCheck::Cypher(
                 CypherFixtureCheck::expect_rows(
                     "augmentation stale interrupt write",
@@ -12474,7 +13185,9 @@ pub fn nowledge_memory_core_fixture() -> CompatibilityFixture {
                         ]),
                     ]),
                 ),
-            ),
+            )
+    );
+    checks.push(
             CompatibilityCheck::Cypher(
                 CypherFixtureCheck::expect_rows(
                     "rest graph augmentation jobs filtered list read",
@@ -12512,7 +13225,9 @@ pub fn nowledge_memory_core_fixture() -> CompatibilityFixture {
                     ),
                     ExpectedRows::RowCount(2),
                 ),
-            ),
+            )
+    );
+    checks.push(
             CompatibilityCheck::Cypher(
                 CypherFixtureCheck::expect_rows(
                     "rest graph augmentation jobs list read",
@@ -12534,7 +13249,9 @@ pub fn nowledge_memory_core_fixture() -> CompatibilityFixture {
                     ),
                     ExpectedRows::RowCount(2),
                 ),
-            ),
+            )
+    );
+    checks.push(
             CompatibilityCheck::Cypher(
                 CypherFixtureCheck::expect_rows(
                     "rest graph augmentation job status read",
@@ -12566,7 +13283,9 @@ pub fn nowledge_memory_core_fixture() -> CompatibilityFixture {
                     ),
                     ExpectedRows::RowCount(1),
                 ),
-            ),
+            )
+    );
+    checks.push(
             CompatibilityCheck::Cypher(CypherFixtureCheck::expect_rows(
                 "thread move source space selection",
                 CypherFixtureStatement::with_parameters(
@@ -12607,7 +13326,9 @@ pub fn nowledge_memory_core_fixture() -> CompatibilityFixture {
             ))
             .with_setup_query(CypherFixtureStatement::new(
                 "CREATE (:Thread {id: 'storage-3', thread_id: 'logical-3', space_id: 'team'})",
-            ))),
+            )))
+    );
+    checks.push(
             CompatibilityCheck::Cypher(CypherFixtureCheck::expect_rows(
                 "thread move target space exclusion",
                 CypherFixtureStatement::with_parameters(
@@ -12640,7 +13361,12 @@ pub fn nowledge_memory_core_fixture() -> CompatibilityFixture {
             ))
             .with_setup_query(CypherFixtureStatement::new(
                 "CREATE (:Thread {id: 'storage-6', thread_id: 'logical-6', space_id: 'team'})",
-            ))),
+            )))
+    );
+}
+
+fn append_nowledge_memory_core_checks_11(checks: &mut Vec<CompatibilityCheck>) {
+    checks.push(
             CompatibilityCheck::Cypher(
                 CypherFixtureCheck::expect_rows(
                     "thread move source space update returning ids",
@@ -12705,7 +13431,9 @@ pub fn nowledge_memory_core_fixture() -> CompatibilityFixture {
                         ]),
                     ]),
                 ),
-            ),
+            )
+    );
+    checks.push(
             CompatibilityCheck::Cypher(CypherFixtureCheck::expect_rows(
                 "thread distill optional source count all",
                 CypherFixtureStatement::with_parameters(
@@ -12728,7 +13456,9 @@ pub fn nowledge_memory_core_fixture() -> CompatibilityFixture {
             ))
             .with_setup_query(CypherFixtureStatement::new(
                 "CREATE (:Thread {id: 'distill-thread-3', thread_id: 'distill-logical-3', source: 'codex', space_id: 'other-space'})",
-            ))),
+            )))
+    );
+    checks.push(
             CompatibilityCheck::Cypher(CypherFixtureCheck::expect_rows(
                 "thread distill optional source count filtered",
                 CypherFixtureStatement::with_parameters(
@@ -12742,7 +13472,9 @@ pub fn nowledge_memory_core_fixture() -> CompatibilityFixture {
                     ]),
                 ),
                 ExpectedRows::Exact(vec![compatibility_row([("count(t)", Value::Int(1))])]),
-            )),
+            ))
+    );
+    checks.push(
             CompatibilityCheck::Cypher(
                 CypherFixtureCheck::expect_rows(
                     "thread distill candidate page read",
@@ -12768,7 +13500,9 @@ pub fn nowledge_memory_core_fixture() -> CompatibilityFixture {
                     ),
                     ExpectedRows::RowCount(3),
                 ),
-            ),
+            )
+    );
+    checks.push(
             CompatibilityCheck::Cypher(CypherFixtureCheck::expect_rows(
                 "thread optional message count",
                 CypherFixtureStatement::with_parameters(
@@ -12791,7 +13525,9 @@ pub fn nowledge_memory_core_fixture() -> CompatibilityFixture {
             ))
             .with_setup_query(CypherFixtureStatement::new(
                 "MATCH (mem:Memory {id: 1}), (msg:Message {id: 'msg-1'}) CREATE (mem)-[:EXTRACTED_FROM]->(msg)",
-            ))),
+            )))
+    );
+    checks.push(
             CompatibilityCheck::Cypher(
                 CypherFixtureCheck::expect_rows(
                     "thread message ordered read",
@@ -12840,7 +13576,9 @@ pub fn nowledge_memory_core_fixture() -> CompatibilityFixture {
                     ),
                     ExpectedRows::RowCount(3),
                 ),
-            ),
+            )
+    );
+    checks.push(
             CompatibilityCheck::Cypher(
                 CypherFixtureCheck::expect_rows(
                     "thread distill legacy message read",
@@ -12887,7 +13625,9 @@ pub fn nowledge_memory_core_fixture() -> CompatibilityFixture {
                     ),
                     ExpectedRows::RowCount(3),
                 ),
-            ),
+            )
+    );
+    checks.push(
             CompatibilityCheck::Cypher(
                 CypherFixtureCheck::expect_rows(
                     "thread distill total message count read",
@@ -12924,7 +13664,9 @@ pub fn nowledge_memory_core_fixture() -> CompatibilityFixture {
                     ),
                     ExpectedRows::RowCount(3),
                 ),
-            ),
+            )
+    );
+    checks.push(
             CompatibilityCheck::Cypher(
                 CypherFixtureCheck::expect_rows(
                     "thread message detach delete",
@@ -12952,7 +13694,9 @@ pub fn nowledge_memory_core_fixture() -> CompatibilityFixture {
                     ),
                     ExpectedRows::Exact(vec![compatibility_row([("messages", Value::Int(0))])]),
                 ),
-            ),
+            )
+    );
+    checks.push(
             CompatibilityCheck::Cypher(CypherFixtureCheck::expect_rows(
                 "legacy tail extracted refs count",
                 CypherFixtureStatement::with_parameters(
@@ -12966,7 +13710,9 @@ pub fn nowledge_memory_core_fixture() -> CompatibilityFixture {
                     ]),
                 ),
                 ExpectedRows::Exact(vec![compatibility_row([("count(r)", Value::Int(1))])]),
-            )),
+            ))
+    );
+    checks.push(
             CompatibilityCheck::Cypher(
                 CypherFixtureCheck::expect_rows(
                     "merge node on create set",
@@ -12985,15 +13731,17 @@ pub fn nowledge_memory_core_fixture() -> CompatibilityFixture {
                     ),
                     ExpectedRows::Exact(vec![compatibility_row([("applied", Value::Int(1))])]),
                 ),
-            ),
-            CompatibilityCheck::Cypher(CypherFixtureCheck::expect_rows(
-                "schema migration log ids read",
-                CypherFixtureStatement::new("MATCH (m:SchemaMigrationLog) RETURN m.id"),
-                ExpectedRows::Exact(vec![compatibility_row([(
-                    "m.id",
-                    Value::String("migration-1".to_string()),
-                )])]),
-            )),
+            )
+    );
+    checks.push(CompatibilityCheck::Cypher(CypherFixtureCheck::expect_rows(
+        "schema migration log ids read",
+        CypherFixtureStatement::new("MATCH (m:SchemaMigrationLog) RETURN m.id"),
+        ExpectedRows::Exact(vec![compatibility_row([(
+            "m.id",
+            Value::String("migration-1".to_string()),
+        )])]),
+    )));
+    checks.push(
             CompatibilityCheck::Cypher(
                 CypherFixtureCheck::expect_rows(
                     "graph meta merge post set",
@@ -13014,63 +13762,65 @@ pub fn nowledge_memory_core_fixture() -> CompatibilityFixture {
                         ("computed", Value::Int(1)),
                     ])]),
                 ),
-            ),
-            CompatibilityCheck::Cypher(
-                CypherFixtureCheck::expect_rows(
-                    "pagerank entity membership read",
-                    CypherFixtureStatement::with_parameters(
-                        "MATCH (e:Entity) WHERE e.id IN $node_ids RETURN e.id",
-                        BTreeMap::from([(
-                            "node_ids".to_string(),
-                            Value::List(vec![
-                                Value::String("pagerank-entity-1".to_string()),
-                                Value::String("missing-pagerank-entity".to_string()),
-                            ]),
-                        )]),
-                    ),
-                    ExpectedRows::Exact(vec![compatibility_row([(
-                        "e.id",
+            )
+    );
+    checks.push(CompatibilityCheck::Cypher(
+        CypherFixtureCheck::expect_rows(
+            "pagerank entity membership read",
+            CypherFixtureStatement::with_parameters(
+                "MATCH (e:Entity) WHERE e.id IN $node_ids RETURN e.id",
+                BTreeMap::from([(
+                    "node_ids".to_string(),
+                    Value::List(vec![
                         Value::String("pagerank-entity-1".to_string()),
-                    )])]),
-                )
-                .with_setup_query(CypherFixtureStatement::new(
-                    "CREATE (:Entity {id: 'pagerank-entity-1', name: 'Pagerank Entity'})",
-                ))
-                .with_effect_query(
-                    CypherFixtureStatement::new(
-                        "MATCH (e:Entity {id: 'pagerank-entity-1'}) DETACH DELETE e",
-                    ),
-                    ExpectedRows::RowCount(1),
-                ),
+                        Value::String("missing-pagerank-entity".to_string()),
+                    ]),
+                )]),
             ),
-            CompatibilityCheck::Cypher(
-                CypherFixtureCheck::expect_rows(
-                    "pagerank memory membership read",
-                    CypherFixtureStatement::with_parameters(
-                        "MATCH (m:Memory) WHERE m.id IN $node_ids RETURN m.id",
-                        BTreeMap::from([(
-                            "node_ids".to_string(),
-                            Value::List(vec![
-                                Value::String("pagerank-memory-1".to_string()),
-                                Value::String("missing-pagerank-memory".to_string()),
-                            ]),
-                        )]),
-                    ),
-                    ExpectedRows::Exact(vec![compatibility_row([(
-                        "m.id",
+            ExpectedRows::Exact(vec![compatibility_row([(
+                "e.id",
+                Value::String("pagerank-entity-1".to_string()),
+            )])]),
+        )
+        .with_setup_query(CypherFixtureStatement::new(
+            "CREATE (:Entity {id: 'pagerank-entity-1', name: 'Pagerank Entity'})",
+        ))
+        .with_effect_query(
+            CypherFixtureStatement::new(
+                "MATCH (e:Entity {id: 'pagerank-entity-1'}) DETACH DELETE e",
+            ),
+            ExpectedRows::RowCount(1),
+        ),
+    ));
+    checks.push(CompatibilityCheck::Cypher(
+        CypherFixtureCheck::expect_rows(
+            "pagerank memory membership read",
+            CypherFixtureStatement::with_parameters(
+                "MATCH (m:Memory) WHERE m.id IN $node_ids RETURN m.id",
+                BTreeMap::from([(
+                    "node_ids".to_string(),
+                    Value::List(vec![
                         Value::String("pagerank-memory-1".to_string()),
-                    )])]),
-                )
-                .with_setup_query(CypherFixtureStatement::new(
-                    "CREATE (:Memory {id: 'pagerank-memory-1'})",
-                ))
-                .with_effect_query(
-                    CypherFixtureStatement::new(
-                        "MATCH (m:Memory {id: 'pagerank-memory-1'}) DETACH DELETE m",
-                    ),
-                    ExpectedRows::RowCount(1),
-                ),
+                        Value::String("missing-pagerank-memory".to_string()),
+                    ]),
+                )]),
             ),
+            ExpectedRows::Exact(vec![compatibility_row([(
+                "m.id",
+                Value::String("pagerank-memory-1".to_string()),
+            )])]),
+        )
+        .with_setup_query(CypherFixtureStatement::new(
+            "CREATE (:Memory {id: 'pagerank-memory-1'})",
+        ))
+        .with_effect_query(
+            CypherFixtureStatement::new(
+                "MATCH (m:Memory {id: 'pagerank-memory-1'}) DETACH DELETE m",
+            ),
+            ExpectedRows::RowCount(1),
+        ),
+    ));
+    checks.push(
             CompatibilityCheck::Cypher(
                 CypherFixtureCheck::expect_rows(
                     "pagerank memory visibility read",
@@ -13118,118 +13868,120 @@ pub fn nowledge_memory_core_fixture() -> CompatibilityFixture {
                     ),
                     ExpectedRows::RowCount(2),
                 ),
+            )
+    );
+    checks.push(CompatibilityCheck::Cypher(
+        CypherFixtureCheck::expect_rows(
+            "pagerank entity score write",
+            CypherFixtureStatement::with_parameters(
+                "MATCH (e:Entity) WHERE e.id = $id SET e.pagerank_score = $score",
+                BTreeMap::from([
+                    (
+                        "id".to_string(),
+                        Value::String("pagerank-score-entity".to_string()),
+                    ),
+                    ("score".to_string(), Value::Float(0.42)),
+                ]),
             ),
-            CompatibilityCheck::Cypher(
-                CypherFixtureCheck::expect_rows(
-                    "pagerank entity score write",
-                    CypherFixtureStatement::with_parameters(
-                        "MATCH (e:Entity) WHERE e.id = $id SET e.pagerank_score = $score",
-                        BTreeMap::from([
-                            (
-                                "id".to_string(),
-                                Value::String("pagerank-score-entity".to_string()),
-                            ),
-                            ("score".to_string(), Value::Float(0.42)),
-                        ]),
-                    ),
-                    ExpectedRows::RowCount(1),
-                )
-                .with_setup_query(CypherFixtureStatement::new(
-                    "CREATE (:Entity {id: 'pagerank-score-entity', name: 'Score Entity'})",
-                ))
-                .with_effect_query(
-                    CypherFixtureStatement::new(
-                        "MATCH (e:Entity {id: 'pagerank-score-entity'}) DETACH DELETE e",
-                    ),
-                    ExpectedRows::RowCount(1),
-                ),
+            ExpectedRows::RowCount(1),
+        )
+        .with_setup_query(CypherFixtureStatement::new(
+            "CREATE (:Entity {id: 'pagerank-score-entity', name: 'Score Entity'})",
+        ))
+        .with_effect_query(
+            CypherFixtureStatement::new(
+                "MATCH (e:Entity {id: 'pagerank-score-entity'}) DETACH DELETE e",
             ),
-            CompatibilityCheck::Cypher(
-                CypherFixtureCheck::expect_rows(
-                    "pagerank memory score write",
-                    CypherFixtureStatement::with_parameters(
-                        "MATCH (m:Memory) WHERE m.id = $id SET m.pagerank_score = $score",
-                        BTreeMap::from([
-                            (
-                                "id".to_string(),
-                                Value::String("pagerank-score-memory".to_string()),
-                            ),
-                            ("score".to_string(), Value::Float(0.64)),
-                        ]),
+            ExpectedRows::RowCount(1),
+        ),
+    ));
+    checks.push(CompatibilityCheck::Cypher(
+        CypherFixtureCheck::expect_rows(
+            "pagerank memory score write",
+            CypherFixtureStatement::with_parameters(
+                "MATCH (m:Memory) WHERE m.id = $id SET m.pagerank_score = $score",
+                BTreeMap::from([
+                    (
+                        "id".to_string(),
+                        Value::String("pagerank-score-memory".to_string()),
                     ),
-                    ExpectedRows::RowCount(1),
-                )
-                .with_setup_query(CypherFixtureStatement::new(
-                    "CREATE (:Memory {id: 'pagerank-score-memory'})",
-                ))
-                .with_effect_query(
-                    CypherFixtureStatement::new(
-                        "MATCH (m:Memory {id: 'pagerank-score-memory'}) DETACH DELETE m",
-                    ),
-                    ExpectedRows::RowCount(1),
-                ),
+                    ("score".to_string(), Value::Float(0.64)),
+                ]),
             ),
-            CompatibilityCheck::Cypher(
-                CypherFixtureCheck::expect_rows(
-                    "pagerank central entity name read",
-                    CypherFixtureStatement::with_parameters(
-                        "MATCH (e:Entity {id: $entity_id}) RETURN e.name",
-                        BTreeMap::from([(
-                            "entity_id".to_string(),
-                            Value::String("pagerank-central-entity".to_string()),
-                        )]),
-                    ),
-                    ExpectedRows::Exact(vec![compatibility_row([(
-                        "e.name",
-                        Value::String("Central Entity".to_string()),
-                    )])]),
-                )
-                .with_setup_query(CypherFixtureStatement::new(
-                    "CREATE (:Entity {id: 'pagerank-central-entity', name: 'Central Entity'})",
-                ))
-                .with_effect_query(
-                    CypherFixtureStatement::new(
-                        "MATCH (e:Entity {id: 'pagerank-central-entity'}) DETACH DELETE e",
-                    ),
-                    ExpectedRows::RowCount(1),
-                ),
+            ExpectedRows::RowCount(1),
+        )
+        .with_setup_query(CypherFixtureStatement::new(
+            "CREATE (:Memory {id: 'pagerank-score-memory'})",
+        ))
+        .with_effect_query(
+            CypherFixtureStatement::new(
+                "MATCH (m:Memory {id: 'pagerank-score-memory'}) DETACH DELETE m",
             ),
-            CompatibilityCheck::Cypher(
-                CypherFixtureCheck::expect_rows(
-                    "pagerank clear entity scores",
-                    CypherFixtureStatement::new(
-                        "MATCH (e:Entity) WHERE e.pagerank_score IS NOT NULL SET e.pagerank_score = NULL",
-                    ),
-                    ExpectedRows::RowCount(1),
-                )
-                .with_setup_query(CypherFixtureStatement::new(
-                    "CREATE (:Entity {id: 'pagerank-clear-entity', pagerank_score: 0.9})",
-                ))
-                .with_effect_query(
-                    CypherFixtureStatement::new(
-                        "MATCH (e:Entity {id: 'pagerank-clear-entity'}) DETACH DELETE e",
-                    ),
-                    ExpectedRows::RowCount(1),
-                ),
+            ExpectedRows::RowCount(1),
+        ),
+    ));
+    checks.push(CompatibilityCheck::Cypher(
+        CypherFixtureCheck::expect_rows(
+            "pagerank central entity name read",
+            CypherFixtureStatement::with_parameters(
+                "MATCH (e:Entity {id: $entity_id}) RETURN e.name",
+                BTreeMap::from([(
+                    "entity_id".to_string(),
+                    Value::String("pagerank-central-entity".to_string()),
+                )]),
             ),
-            CompatibilityCheck::Cypher(
-                CypherFixtureCheck::expect_rows(
-                    "pagerank clear memory scores",
-                    CypherFixtureStatement::new(
-                        "MATCH (m:Memory) WHERE m.pagerank_score IS NOT NULL SET m.pagerank_score = NULL",
-                    ),
-                    ExpectedRows::RowCount(1),
-                )
-                .with_setup_query(CypherFixtureStatement::new(
-                    "CREATE (:Memory {id: 'pagerank-clear-memory', pagerank_score: 0.8})",
-                ))
-                .with_effect_query(
-                    CypherFixtureStatement::new(
-                        "MATCH (m:Memory {id: 'pagerank-clear-memory'}) DETACH DELETE m",
-                    ),
-                    ExpectedRows::RowCount(1),
-                ),
+            ExpectedRows::Exact(vec![compatibility_row([(
+                "e.name",
+                Value::String("Central Entity".to_string()),
+            )])]),
+        )
+        .with_setup_query(CypherFixtureStatement::new(
+            "CREATE (:Entity {id: 'pagerank-central-entity', name: 'Central Entity'})",
+        ))
+        .with_effect_query(
+            CypherFixtureStatement::new(
+                "MATCH (e:Entity {id: 'pagerank-central-entity'}) DETACH DELETE e",
             ),
+            ExpectedRows::RowCount(1),
+        ),
+    ));
+    checks.push(CompatibilityCheck::Cypher(
+        CypherFixtureCheck::expect_rows(
+            "pagerank clear entity scores",
+            CypherFixtureStatement::new(
+                "MATCH (e:Entity) WHERE e.pagerank_score IS NOT NULL SET e.pagerank_score = NULL",
+            ),
+            ExpectedRows::RowCount(1),
+        )
+        .with_setup_query(CypherFixtureStatement::new(
+            "CREATE (:Entity {id: 'pagerank-clear-entity', pagerank_score: 0.9})",
+        ))
+        .with_effect_query(
+            CypherFixtureStatement::new(
+                "MATCH (e:Entity {id: 'pagerank-clear-entity'}) DETACH DELETE e",
+            ),
+            ExpectedRows::RowCount(1),
+        ),
+    ));
+    checks.push(CompatibilityCheck::Cypher(
+        CypherFixtureCheck::expect_rows(
+            "pagerank clear memory scores",
+            CypherFixtureStatement::new(
+                "MATCH (m:Memory) WHERE m.pagerank_score IS NOT NULL SET m.pagerank_score = NULL",
+            ),
+            ExpectedRows::RowCount(1),
+        )
+        .with_setup_query(CypherFixtureStatement::new(
+            "CREATE (:Memory {id: 'pagerank-clear-memory', pagerank_score: 0.8})",
+        ))
+        .with_effect_query(
+            CypherFixtureStatement::new(
+                "MATCH (m:Memory {id: 'pagerank-clear-memory'}) DETACH DELETE m",
+            ),
+            ExpectedRows::RowCount(1),
+        ),
+    ));
+    checks.push(
             CompatibilityCheck::Cypher(
                 CypherFixtureCheck::expect_rows(
                     "graph meta pagerank clear stamp",
@@ -13247,7 +13999,9 @@ pub fn nowledge_memory_core_fixture() -> CompatibilityFixture {
                         ("computed", Value::Int(0)),
                     ])]),
                 ),
-            ),
+            )
+    );
+    checks.push(
             CompatibilityCheck::Cypher(
                 CypherFixtureCheck::expect_rows(
                     "rest graph pagerank plan graph meta read",
@@ -13266,17 +14020,19 @@ pub fn nowledge_memory_core_fixture() -> CompatibilityFixture {
                     CypherFixtureStatement::new("MATCH (m:GraphMeta {meta_id: 'main'}) DELETE m"),
                     ExpectedRows::RowCount(1),
                 ),
-            ),
-            CompatibilityCheck::Cypher(CypherFixtureCheck::expect_rows(
-                "pagerank memory node count",
-                CypherFixtureStatement::new("MATCH (m:Memory) RETURN COUNT(m)"),
-                ExpectedRows::RowCount(1),
-            )),
-            CompatibilityCheck::Cypher(CypherFixtureCheck::expect_rows(
-                "pagerank entity node count",
-                CypherFixtureStatement::new("MATCH (e:Entity) RETURN COUNT(e)"),
-                ExpectedRows::RowCount(1),
-            )),
+            )
+    );
+    checks.push(CompatibilityCheck::Cypher(CypherFixtureCheck::expect_rows(
+        "pagerank memory node count",
+        CypherFixtureStatement::new("MATCH (m:Memory) RETURN COUNT(m)"),
+        ExpectedRows::RowCount(1),
+    )));
+    checks.push(CompatibilityCheck::Cypher(CypherFixtureCheck::expect_rows(
+        "pagerank entity node count",
+        CypherFixtureStatement::new("MATCH (e:Entity) RETURN COUNT(e)"),
+        ExpectedRows::RowCount(1),
+    )));
+    checks.push(
             CompatibilityCheck::Cypher(
                 CypherFixtureCheck::expect_rows(
                     "pagerank entity relation count",
@@ -13294,74 +14050,76 @@ pub fn nowledge_memory_core_fixture() -> CompatibilityFixture {
                     ),
                     ExpectedRows::RowCount(2),
                 ),
-            ),
-            CompatibilityCheck::Cypher(CypherFixtureCheck::expect_rows(
-                "rest graph stats non-crystal memory count",
-                CypherFixtureStatement::new(
-                    "MATCH (m:Memory) WHERE m.is_crystal IS NULL OR m.is_crystal = false RETURN COUNT(m)",
-                ),
-                ExpectedRows::RowCount(1),
-            )),
-            CompatibilityCheck::Cypher(CypherFixtureCheck::expect_rows(
-                "rest graph stats thread count",
-                CypherFixtureStatement::new("MATCH (t:Thread) RETURN COUNT(t)"),
-                ExpectedRows::RowCount(1),
-            )),
-            CompatibilityCheck::Cypher(CypherFixtureCheck::expect_rows(
-                "rest graph stats community count",
-                CypherFixtureStatement::new("MATCH (c:Community) RETURN COUNT(c)"),
-                ExpectedRows::RowCount(1),
-            )),
-            CompatibilityCheck::Cypher(CypherFixtureCheck::expect_rows(
-                "rest read batch community count",
-                CypherFixtureStatement::new("MATCH (c:Community) RETURN count(c)"),
-                ExpectedRows::RowCount(1),
-            )),
-            CompatibilityCheck::Cypher(CypherFixtureCheck::expect_rows(
-                "rest graph stats label count",
-                CypherFixtureStatement::new("MATCH (l:Label) RETURN COUNT(l)"),
-                ExpectedRows::RowCount(1),
-            )),
-            CompatibilityCheck::Cypher(CypherFixtureCheck::expect_rows(
-                "rest read batch label count",
-                CypherFixtureStatement::new("MATCH (l:Label) RETURN count(l)"),
-                ExpectedRows::RowCount(1),
-            )),
-            CompatibilityCheck::Cypher(CypherFixtureCheck::expect_rows(
-                "rest graph stats mentions relationship count",
-                CypherFixtureStatement::new("MATCH ()-[r:MENTIONS]->() RETURN COUNT(r)"),
-                ExpectedRows::RowCount(1),
-            )),
-            CompatibilityCheck::Cypher(CypherFixtureCheck::expect_rows(
-                "rest graph stats relates relationship count",
-                CypherFixtureStatement::new("MATCH ()-[r:RELATES_TO]->() RETURN COUNT(r)"),
-                ExpectedRows::RowCount(1),
-            )),
-            CompatibilityCheck::Cypher(CypherFixtureCheck::expect_rows(
-                "rest read batch relates relationship count",
-                CypherFixtureStatement::new("MATCH ()-[r:RELATES_TO]->() RETURN count(r)"),
-                ExpectedRows::RowCount(1),
-            )),
-            CompatibilityCheck::Cypher(CypherFixtureCheck::expect_rows(
-                "rest graph stats memory relation count",
-                CypherFixtureStatement::new("MATCH ()-[r:MEMORY_RELATES_TO]->() RETURN COUNT(r)"),
-                ExpectedRows::RowCount(1),
-            )),
-            CompatibilityCheck::Cypher(CypherFixtureCheck::expect_rows(
-                "rest read batch memory relation count",
-                CypherFixtureStatement::new("MATCH ()-[r:MEMORY_RELATES_TO]->() RETURN count(r)"),
-                ExpectedRows::RowCount(1),
-            )),
-            CompatibilityCheck::Cypher(CypherFixtureCheck::expect_rows(
-                "rest graph stats contains relationship count",
-                CypherFixtureStatement::new("MATCH ()-[r:CONTAINS]->() RETURN COUNT(r)"),
-                ExpectedRows::RowCount(1),
-            )),
-            CompatibilityCheck::Cypher(CypherFixtureCheck::expect_rows(
-                "rest graph stats compacts relationship count",
-                CypherFixtureStatement::new("MATCH ()-[r:COMPACTS_TO]->() RETURN COUNT(r)"),
-                ExpectedRows::RowCount(1),
-            )),
+            )
+    );
+    checks.push(CompatibilityCheck::Cypher(CypherFixtureCheck::expect_rows(
+        "rest graph stats non-crystal memory count",
+        CypherFixtureStatement::new(
+            "MATCH (m:Memory) WHERE m.is_crystal IS NULL OR m.is_crystal = false RETURN COUNT(m)",
+        ),
+        ExpectedRows::RowCount(1),
+    )));
+    checks.push(CompatibilityCheck::Cypher(CypherFixtureCheck::expect_rows(
+        "rest graph stats thread count",
+        CypherFixtureStatement::new("MATCH (t:Thread) RETURN COUNT(t)"),
+        ExpectedRows::RowCount(1),
+    )));
+    checks.push(CompatibilityCheck::Cypher(CypherFixtureCheck::expect_rows(
+        "rest graph stats community count",
+        CypherFixtureStatement::new("MATCH (c:Community) RETURN COUNT(c)"),
+        ExpectedRows::RowCount(1),
+    )));
+    checks.push(CompatibilityCheck::Cypher(CypherFixtureCheck::expect_rows(
+        "rest read batch community count",
+        CypherFixtureStatement::new("MATCH (c:Community) RETURN count(c)"),
+        ExpectedRows::RowCount(1),
+    )));
+    checks.push(CompatibilityCheck::Cypher(CypherFixtureCheck::expect_rows(
+        "rest graph stats label count",
+        CypherFixtureStatement::new("MATCH (l:Label) RETURN COUNT(l)"),
+        ExpectedRows::RowCount(1),
+    )));
+    checks.push(CompatibilityCheck::Cypher(CypherFixtureCheck::expect_rows(
+        "rest read batch label count",
+        CypherFixtureStatement::new("MATCH (l:Label) RETURN count(l)"),
+        ExpectedRows::RowCount(1),
+    )));
+    checks.push(CompatibilityCheck::Cypher(CypherFixtureCheck::expect_rows(
+        "rest graph stats mentions relationship count",
+        CypherFixtureStatement::new("MATCH ()-[r:MENTIONS]->() RETURN COUNT(r)"),
+        ExpectedRows::RowCount(1),
+    )));
+    checks.push(CompatibilityCheck::Cypher(CypherFixtureCheck::expect_rows(
+        "rest graph stats relates relationship count",
+        CypherFixtureStatement::new("MATCH ()-[r:RELATES_TO]->() RETURN COUNT(r)"),
+        ExpectedRows::RowCount(1),
+    )));
+    checks.push(CompatibilityCheck::Cypher(CypherFixtureCheck::expect_rows(
+        "rest read batch relates relationship count",
+        CypherFixtureStatement::new("MATCH ()-[r:RELATES_TO]->() RETURN count(r)"),
+        ExpectedRows::RowCount(1),
+    )));
+    checks.push(CompatibilityCheck::Cypher(CypherFixtureCheck::expect_rows(
+        "rest graph stats memory relation count",
+        CypherFixtureStatement::new("MATCH ()-[r:MEMORY_RELATES_TO]->() RETURN COUNT(r)"),
+        ExpectedRows::RowCount(1),
+    )));
+    checks.push(CompatibilityCheck::Cypher(CypherFixtureCheck::expect_rows(
+        "rest read batch memory relation count",
+        CypherFixtureStatement::new("MATCH ()-[r:MEMORY_RELATES_TO]->() RETURN count(r)"),
+        ExpectedRows::RowCount(1),
+    )));
+    checks.push(CompatibilityCheck::Cypher(CypherFixtureCheck::expect_rows(
+        "rest graph stats contains relationship count",
+        CypherFixtureStatement::new("MATCH ()-[r:CONTAINS]->() RETURN COUNT(r)"),
+        ExpectedRows::RowCount(1),
+    )));
+    checks.push(CompatibilityCheck::Cypher(CypherFixtureCheck::expect_rows(
+        "rest graph stats compacts relationship count",
+        CypherFixtureStatement::new("MATCH ()-[r:COMPACTS_TO]->() RETURN COUNT(r)"),
+        ExpectedRows::RowCount(1),
+    )));
+    checks.push(
             CompatibilityCheck::Cypher(
                 CypherFixtureCheck::expect_rows(
                     "rest graph community analysis list read",
@@ -13370,7 +14128,12 @@ pub fn nowledge_memory_core_fixture() -> CompatibilityFixture {
                     ),
                     ExpectedRows::RowCount(1),
                 ),
-            ),
+            )
+    );
+}
+
+fn append_nowledge_memory_core_checks_12(checks: &mut Vec<CompatibilityCheck>) {
+    checks.push(
             CompatibilityCheck::Cypher(
                 CypherFixtureCheck::expect_rows(
                     "rest read batch community member count ranking",
@@ -13395,7 +14158,9 @@ pub fn nowledge_memory_core_fixture() -> CompatibilityFixture {
                     ),
                     ExpectedRows::RowCount(3),
                 ),
-            ),
+            )
+    );
+    checks.push(
             CompatibilityCheck::Cypher(
                 CypherFixtureCheck::expect_rows(
                     "rest read batch entity relation pair count",
@@ -13426,7 +14191,9 @@ pub fn nowledge_memory_core_fixture() -> CompatibilityFixture {
                     ),
                     ExpectedRows::RowCount(3),
                 ),
-            ),
+            )
+    );
+    checks.push(
             CompatibilityCheck::Cypher(
                 CypherFixtureCheck::expect_rows(
                     "rest read batch entity detail",
@@ -13448,7 +14215,9 @@ pub fn nowledge_memory_core_fixture() -> CompatibilityFixture {
                     ),
                     ExpectedRows::RowCount(1),
                 ),
-            ),
+            )
+    );
+    checks.push(
             CompatibilityCheck::Cypher(
                 CypherFixtureCheck::expect_rows(
                     "rest read batch entity related detail",
@@ -13479,7 +14248,9 @@ pub fn nowledge_memory_core_fixture() -> CompatibilityFixture {
                     ),
                     ExpectedRows::RowCount(2),
                 ),
-            ),
+            )
+    );
+    checks.push(
             CompatibilityCheck::Cypher(
                 CypherFixtureCheck::expect_rows(
                     "rest read batch entity memory mentions",
@@ -13510,7 +14281,9 @@ pub fn nowledge_memory_core_fixture() -> CompatibilityFixture {
                     ),
                     ExpectedRows::RowCount(2),
                 ),
-            ),
+            )
+    );
+    checks.push(
             CompatibilityCheck::Cypher(
                 CypherFixtureCheck::expect_rows(
                     "rest read batch community detail by cid",
@@ -13529,7 +14302,9 @@ pub fn nowledge_memory_core_fixture() -> CompatibilityFixture {
                     ),
                     ExpectedRows::RowCount(1),
                 ),
-            ),
+            )
+    );
+    checks.push(
             CompatibilityCheck::Cypher(
                 CypherFixtureCheck::expect_rows(
                     "rest search memory bulk projection",
@@ -13551,7 +14326,9 @@ pub fn nowledge_memory_core_fixture() -> CompatibilityFixture {
                     ),
                     ExpectedRows::RowCount(1),
                 ),
-            ),
+            )
+    );
+    checks.push(
             CompatibilityCheck::Cypher(
                 CypherFixtureCheck::expect_rows(
                     "rest search entity bulk projection",
@@ -13573,7 +14350,9 @@ pub fn nowledge_memory_core_fixture() -> CompatibilityFixture {
                     ),
                     ExpectedRows::RowCount(1),
                 ),
-            ),
+            )
+    );
+    checks.push(
             CompatibilityCheck::Cypher(
                 CypherFixtureCheck::expect_rows(
                     "rest search entity memory edge projection",
@@ -13604,7 +14383,9 @@ pub fn nowledge_memory_core_fixture() -> CompatibilityFixture {
                     ),
                     ExpectedRows::RowCount(2),
                 ),
-            ),
+            )
+    );
+    checks.push(
             CompatibilityCheck::Cypher(
                 CypherFixtureCheck::expect_rows(
                     "rest search entity entity edge projection",
@@ -13635,7 +14416,9 @@ pub fn nowledge_memory_core_fixture() -> CompatibilityFixture {
                     ),
                     ExpectedRows::RowCount(2),
                 ),
-            ),
+            )
+    );
+    checks.push(
             CompatibilityCheck::Cypher(
                 CypherFixtureCheck::expect_rows(
                     "rest search source memory edge projection",
@@ -13666,7 +14449,9 @@ pub fn nowledge_memory_core_fixture() -> CompatibilityFixture {
                     ),
                     ExpectedRows::RowCount(2),
                 ),
-            ),
+            )
+    );
+    checks.push(
             CompatibilityCheck::Cypher(
                 CypherFixtureCheck::expect_rows(
                     "rest search thread bulk projection",
@@ -13688,7 +14473,9 @@ pub fn nowledge_memory_core_fixture() -> CompatibilityFixture {
                     ),
                     ExpectedRows::RowCount(1),
                 ),
-            ),
+            )
+    );
+    checks.push(
             CompatibilityCheck::Cypher(
                 CypherFixtureCheck::expect_rows(
                     "rest search thread compacts memory projection",
@@ -13719,95 +14506,97 @@ pub fn nowledge_memory_core_fixture() -> CompatibilityFixture {
                     ),
                     ExpectedRows::RowCount(2),
                 ),
+            )
+    );
+    checks.push(CompatibilityCheck::Cypher(
+        CypherFixtureCheck::expect_rows(
+            "rest graph node detail memory lookup",
+            CypherFixtureStatement::with_parameters(
+                "MATCH (n:Memory {id: $node_id}) RETURN n",
+                BTreeMap::from([(
+                    "node_id".to_string(),
+                    Value::String("node-detail-memory".to_string()),
+                )]),
             ),
-            CompatibilityCheck::Cypher(
-                CypherFixtureCheck::expect_rows(
-                    "rest graph node detail memory lookup",
-                    CypherFixtureStatement::with_parameters(
-                        "MATCH (n:Memory {id: $node_id}) RETURN n",
-                        BTreeMap::from([(
-                            "node_id".to_string(),
-                            Value::String("node-detail-memory".to_string()),
-                        )]),
-                    ),
-                    ExpectedRows::RowCount(1),
-                )
-                .with_setup_query(CypherFixtureStatement::new(
-                    "CREATE (:Memory {id: 'node-detail-memory', title: 'Node Detail Memory'})",
-                ))
-                .with_effect_query(
-                    CypherFixtureStatement::new(
-                        "MATCH (n:Memory {id: 'node-detail-memory'}) DETACH DELETE n",
-                    ),
-                    ExpectedRows::RowCount(1),
-                ),
+            ExpectedRows::RowCount(1),
+        )
+        .with_setup_query(CypherFixtureStatement::new(
+            "CREATE (:Memory {id: 'node-detail-memory', title: 'Node Detail Memory'})",
+        ))
+        .with_effect_query(
+            CypherFixtureStatement::new(
+                "MATCH (n:Memory {id: 'node-detail-memory'}) DETACH DELETE n",
             ),
-            CompatibilityCheck::Cypher(
-                CypherFixtureCheck::expect_rows(
-                    "rest graph node detail entity lookup",
-                    CypherFixtureStatement::with_parameters(
-                        "MATCH (n:Entity {id: $node_id}) RETURN n",
-                        BTreeMap::from([(
-                            "node_id".to_string(),
-                            Value::String("node-detail-entity".to_string()),
-                        )]),
-                    ),
-                    ExpectedRows::RowCount(1),
-                )
-                .with_setup_query(CypherFixtureStatement::new(
-                    "CREATE (:Entity {id: 'node-detail-entity', name: 'Node Detail Entity'})",
-                ))
-                .with_effect_query(
-                    CypherFixtureStatement::new(
-                        "MATCH (n:Entity {id: 'node-detail-entity'}) DETACH DELETE n",
-                    ),
-                    ExpectedRows::RowCount(1),
-                ),
+            ExpectedRows::RowCount(1),
+        ),
+    ));
+    checks.push(CompatibilityCheck::Cypher(
+        CypherFixtureCheck::expect_rows(
+            "rest graph node detail entity lookup",
+            CypherFixtureStatement::with_parameters(
+                "MATCH (n:Entity {id: $node_id}) RETURN n",
+                BTreeMap::from([(
+                    "node_id".to_string(),
+                    Value::String("node-detail-entity".to_string()),
+                )]),
             ),
-            CompatibilityCheck::Cypher(
-                CypherFixtureCheck::expect_rows(
-                    "rest graph node detail source lookup",
-                    CypherFixtureStatement::with_parameters(
-                        "MATCH (n:Source {id: $node_id}) RETURN n",
-                        BTreeMap::from([(
-                            "node_id".to_string(),
-                            Value::String("node-detail-source".to_string()),
-                        )]),
-                    ),
-                    ExpectedRows::RowCount(1),
-                )
-                .with_setup_query(CypherFixtureStatement::new(
-                    "CREATE (:Source {id: 'node-detail-source', original_name: 'Node Detail Source'})",
-                ))
-                .with_effect_query(
-                    CypherFixtureStatement::new(
-                        "MATCH (n:Source {id: 'node-detail-source'}) DETACH DELETE n",
-                    ),
-                    ExpectedRows::RowCount(1),
-                ),
+            ExpectedRows::RowCount(1),
+        )
+        .with_setup_query(CypherFixtureStatement::new(
+            "CREATE (:Entity {id: 'node-detail-entity', name: 'Node Detail Entity'})",
+        ))
+        .with_effect_query(
+            CypherFixtureStatement::new(
+                "MATCH (n:Entity {id: 'node-detail-entity'}) DETACH DELETE n",
             ),
-            CompatibilityCheck::Cypher(
-                CypherFixtureCheck::expect_rows(
-                    "rest graph node detail thread lookup",
-                    CypherFixtureStatement::with_parameters(
-                        "MATCH (n:Thread {id: $node_id}) RETURN n",
-                        BTreeMap::from([(
-                            "node_id".to_string(),
-                            Value::String("node-detail-thread".to_string()),
-                        )]),
-                    ),
-                    ExpectedRows::RowCount(1),
-                )
-                .with_setup_query(CypherFixtureStatement::new(
-                    "CREATE (:Thread {id: 'node-detail-thread', title: 'Node Detail Thread'})",
-                ))
-                .with_effect_query(
-                    CypherFixtureStatement::new(
-                        "MATCH (n:Thread {id: 'node-detail-thread'}) DETACH DELETE n",
-                    ),
-                    ExpectedRows::RowCount(1),
-                ),
+            ExpectedRows::RowCount(1),
+        ),
+    ));
+    checks.push(CompatibilityCheck::Cypher(
+        CypherFixtureCheck::expect_rows(
+            "rest graph node detail source lookup",
+            CypherFixtureStatement::with_parameters(
+                "MATCH (n:Source {id: $node_id}) RETURN n",
+                BTreeMap::from([(
+                    "node_id".to_string(),
+                    Value::String("node-detail-source".to_string()),
+                )]),
             ),
+            ExpectedRows::RowCount(1),
+        )
+        .with_setup_query(CypherFixtureStatement::new(
+            "CREATE (:Source {id: 'node-detail-source', original_name: 'Node Detail Source'})",
+        ))
+        .with_effect_query(
+            CypherFixtureStatement::new(
+                "MATCH (n:Source {id: 'node-detail-source'}) DETACH DELETE n",
+            ),
+            ExpectedRows::RowCount(1),
+        ),
+    ));
+    checks.push(CompatibilityCheck::Cypher(
+        CypherFixtureCheck::expect_rows(
+            "rest graph node detail thread lookup",
+            CypherFixtureStatement::with_parameters(
+                "MATCH (n:Thread {id: $node_id}) RETURN n",
+                BTreeMap::from([(
+                    "node_id".to_string(),
+                    Value::String("node-detail-thread".to_string()),
+                )]),
+            ),
+            ExpectedRows::RowCount(1),
+        )
+        .with_setup_query(CypherFixtureStatement::new(
+            "CREATE (:Thread {id: 'node-detail-thread', title: 'Node Detail Thread'})",
+        ))
+        .with_effect_query(
+            CypherFixtureStatement::new(
+                "MATCH (n:Thread {id: 'node-detail-thread'}) DETACH DELETE n",
+            ),
+            ExpectedRows::RowCount(1),
+        ),
+    ));
+    checks.push(
             CompatibilityCheck::Cypher(
                 CypherFixtureCheck::expect_rows(
                     "rest graph seed memory nodes read",
@@ -13829,7 +14618,9 @@ pub fn nowledge_memory_core_fixture() -> CompatibilityFixture {
                     ),
                     ExpectedRows::RowCount(1),
                 ),
-            ),
+            )
+    );
+    checks.push(
             CompatibilityCheck::Cypher(
                 CypherFixtureCheck::expect_rows(
                     "rest graph seed memory neighbor read",
@@ -13854,7 +14645,9 @@ pub fn nowledge_memory_core_fixture() -> CompatibilityFixture {
                     ),
                     ExpectedRows::RowCount(2),
                 ),
-            ),
+            )
+    );
+    checks.push(
             CompatibilityCheck::Cypher(
                 CypherFixtureCheck::expect_rows(
                     "rest graph seed entity neighbor read",
@@ -13879,7 +14672,9 @@ pub fn nowledge_memory_core_fixture() -> CompatibilityFixture {
                     ),
                     ExpectedRows::RowCount(2),
                 ),
-            ),
+            )
+    );
+    checks.push(
             CompatibilityCheck::Cypher(
                 CypherFixtureCheck::expect_rows(
                     "rest graph space-scoped overview seed read",
@@ -13908,7 +14703,9 @@ pub fn nowledge_memory_core_fixture() -> CompatibilityFixture {
                     ),
                     ExpectedRows::RowCount(1),
                 ),
-            ),
+            )
+    );
+    checks.push(
             CompatibilityCheck::Cypher(
                 CypherFixtureCheck::expect_rows(
                     "rest graph scoped search seed read",
@@ -13934,7 +14731,9 @@ pub fn nowledge_memory_core_fixture() -> CompatibilityFixture {
                     ),
                     ExpectedRows::RowCount(1),
                 ),
-            ),
+            )
+    );
+    checks.push(
             CompatibilityCheck::Cypher(
                 CypherFixtureCheck::expect_rows(
                     "rest graph global search seed read",
@@ -13956,7 +14755,9 @@ pub fn nowledge_memory_core_fixture() -> CompatibilityFixture {
                     ),
                     ExpectedRows::RowCount(1),
                 ),
-            ),
+            )
+    );
+    checks.push(
             CompatibilityCheck::Cypher(
                 CypherFixtureCheck::expect_rows(
                     "rest graph community member entity read",
@@ -13975,7 +14776,9 @@ pub fn nowledge_memory_core_fixture() -> CompatibilityFixture {
                     ),
                     ExpectedRows::RowCount(1),
                 ),
-            ),
+            )
+    );
+    checks.push(
             CompatibilityCheck::Cypher(
                 CypherFixtureCheck::expect_rows(
                     "rest graph community member memory read",
@@ -13994,7 +14797,9 @@ pub fn nowledge_memory_core_fixture() -> CompatibilityFixture {
                     ),
                     ExpectedRows::RowCount(1),
                 ),
-            ),
+            )
+    );
+    checks.push(
             CompatibilityCheck::Cypher(
                 CypherFixtureCheck::expect_rows(
                     "rest graph community subgraph entity ranking read",
@@ -14016,7 +14821,9 @@ pub fn nowledge_memory_core_fixture() -> CompatibilityFixture {
                     ),
                     ExpectedRows::RowCount(2),
                 ),
-            ),
+            )
+    );
+    checks.push(
             CompatibilityCheck::Cypher(
                 CypherFixtureCheck::expect_rows(
                     "rest graph community subgraph relation edge read",
@@ -14041,7 +14848,9 @@ pub fn nowledge_memory_core_fixture() -> CompatibilityFixture {
                     ),
                     ExpectedRows::RowCount(2),
                 ),
-            ),
+            )
+    );
+    checks.push(
             CompatibilityCheck::Cypher(
                 CypherFixtureCheck::expect_rows(
                     "rest graph community recent memories read",
@@ -14063,23 +14872,25 @@ pub fn nowledge_memory_core_fixture() -> CompatibilityFixture {
                     ),
                     ExpectedRows::RowCount(2),
                 ),
+            )
+    );
+    checks.push(CompatibilityCheck::Cypher(
+        CypherFixtureCheck::expect_rows(
+            "rest graph cleanup orphan entity delete",
+            CypherFixtureStatement::with_parameters(
+                "MATCH (e:Entity {id: $entity_id}) DETACH DELETE e",
+                BTreeMap::from([(
+                    "entity_id".to_string(),
+                    Value::String("rest-graph-orphan-entity".to_string()),
+                )]),
             ),
-            CompatibilityCheck::Cypher(
-                CypherFixtureCheck::expect_rows(
-                    "rest graph cleanup orphan entity delete",
-                    CypherFixtureStatement::with_parameters(
-                        "MATCH (e:Entity {id: $entity_id}) DETACH DELETE e",
-                        BTreeMap::from([(
-                            "entity_id".to_string(),
-                            Value::String("rest-graph-orphan-entity".to_string()),
-                        )]),
-                    ),
-                    ExpectedRows::RowCount(1),
-                )
-                .with_setup_query(CypherFixtureStatement::new(
-                    "CREATE (:Entity {id: 'rest-graph-orphan-entity', name: 'Rest Graph Orphan Entity'})",
-                )),
-            ),
+            ExpectedRows::RowCount(1),
+        )
+        .with_setup_query(CypherFixtureStatement::new(
+            "CREATE (:Entity {id: 'rest-graph-orphan-entity', name: 'Rest Graph Orphan Entity'})",
+        )),
+    ));
+    checks.push(
             CompatibilityCheck::Cypher(
                 CypherFixtureCheck::expect_rows(
                     "rest graph kg existing entities context read",
@@ -14098,7 +14909,9 @@ pub fn nowledge_memory_core_fixture() -> CompatibilityFixture {
                     ),
                     ExpectedRows::RowCount(1),
                 ),
-            ),
+            )
+    );
+    checks.push(
             CompatibilityCheck::Cypher(
                 CypherFixtureCheck::expect_rows(
                     "rest graph kg memory detail read",
@@ -14120,29 +14933,31 @@ pub fn nowledge_memory_core_fixture() -> CompatibilityFixture {
                     ),
                     ExpectedRows::RowCount(1),
                 ),
+            )
+    );
+    checks.push(CompatibilityCheck::Cypher(
+        CypherFixtureCheck::expect_rows(
+            "rest label action label name read",
+            CypherFixtureStatement::with_parameters(
+                "MATCH (l:Label {id: $id}) RETURN l.name",
+                BTreeMap::from([(
+                    "id".to_string(),
+                    Value::String("label-action-name".to_string()),
+                )]),
             ),
-            CompatibilityCheck::Cypher(
-                CypherFixtureCheck::expect_rows(
-                    "rest label action label name read",
-                    CypherFixtureStatement::with_parameters(
-                        "MATCH (l:Label {id: $id}) RETURN l.name",
-                        BTreeMap::from([(
-                            "id".to_string(),
-                            Value::String("label-action-name".to_string()),
-                        )]),
-                    ),
-                    ExpectedRows::RowCount(1),
-                )
-                .with_setup_query(CypherFixtureStatement::new(
-                    "CREATE (:Label {id: 'label-action-name', name: 'Label Action Name'})",
-                ))
-                .with_effect_query(
-                    CypherFixtureStatement::new(
-                        "MATCH (l:Label {id: 'label-action-name'}) DETACH DELETE l",
-                    ),
-                    ExpectedRows::RowCount(1),
-                ),
+            ExpectedRows::RowCount(1),
+        )
+        .with_setup_query(CypherFixtureStatement::new(
+            "CREATE (:Label {id: 'label-action-name', name: 'Label Action Name'})",
+        ))
+        .with_effect_query(
+            CypherFixtureStatement::new(
+                "MATCH (l:Label {id: 'label-action-name'}) DETACH DELETE l",
             ),
+            ExpectedRows::RowCount(1),
+        ),
+    ));
+    checks.push(
             CompatibilityCheck::Cypher(
                 CypherFixtureCheck::expect_rows(
                     "rest library crystal source memories read",
@@ -14167,14 +14982,14 @@ pub fn nowledge_memory_core_fixture() -> CompatibilityFixture {
                     ),
                     ExpectedRows::RowCount(2),
                 ),
-            ),
-            CompatibilityCheck::Cypher(CypherFixtureCheck::expect_rows(
-                "pagerank mention edge count",
-                CypherFixtureStatement::new(
-                    "MATCH (:Memory)-[r:MENTIONS]->(:Entity) RETURN COUNT(r)",
-                ),
-                ExpectedRows::RowCount(1),
-            )),
+            )
+    );
+    checks.push(CompatibilityCheck::Cypher(CypherFixtureCheck::expect_rows(
+        "pagerank mention edge count",
+        CypherFixtureStatement::new("MATCH (:Memory)-[r:MENTIONS]->(:Entity) RETURN COUNT(r)"),
+        ExpectedRows::RowCount(1),
+    )));
+    checks.push(
             CompatibilityCheck::Cypher(
                 CypherFixtureCheck::expect_rows(
                     "pagerank changed memory count",
@@ -14196,7 +15011,9 @@ pub fn nowledge_memory_core_fixture() -> CompatibilityFixture {
                     ),
                     ExpectedRows::RowCount(1),
                 ),
-            ),
+            )
+    );
+    checks.push(
             CompatibilityCheck::Cypher(
                 CypherFixtureCheck::expect_rows(
                     "pagerank changed entity count",
@@ -14218,7 +15035,9 @@ pub fn nowledge_memory_core_fixture() -> CompatibilityFixture {
                     ),
                     ExpectedRows::RowCount(1),
                 ),
-            ),
+            )
+    );
+    checks.push(
             CompatibilityCheck::Cypher(
                 CypherFixtureCheck::expect_rows(
                     "pagerank changed mentions count",
@@ -14246,7 +15065,9 @@ pub fn nowledge_memory_core_fixture() -> CompatibilityFixture {
                     ),
                     ExpectedRows::RowCount(2),
                 ),
-            ),
+            )
+    );
+    checks.push(
             CompatibilityCheck::Cypher(
                 CypherFixtureCheck::expect_rows(
                     "pagerank changed entity relation count",
@@ -14268,7 +15089,9 @@ pub fn nowledge_memory_core_fixture() -> CompatibilityFixture {
                     ),
                     ExpectedRows::RowCount(2),
                 ),
-            ),
+            )
+    );
+    checks.push(
             CompatibilityCheck::Cypher(
                 CypherFixtureCheck::expect_rows(
                     "pagerank active memory relation count",
@@ -14286,7 +15109,9 @@ pub fn nowledge_memory_core_fixture() -> CompatibilityFixture {
                     ),
                     ExpectedRows::RowCount(2),
                 ),
-            ),
+            )
+    );
+    checks.push(
             CompatibilityCheck::Cypher(
                 CypherFixtureCheck::expect_rows(
                     "pagerank changed memory relation count",
@@ -14308,7 +15133,12 @@ pub fn nowledge_memory_core_fixture() -> CompatibilityFixture {
                     ),
                     ExpectedRows::RowCount(2),
                 ),
-            ),
+            )
+    );
+}
+
+fn append_nowledge_memory_core_checks_13(checks: &mut Vec<CompatibilityCheck>) {
+    checks.push(
             CompatibilityCheck::Cypher(
                 CypherFixtureCheck::expect_rows(
                     "rest graph active memory relation overview read",
@@ -14327,7 +15157,9 @@ pub fn nowledge_memory_core_fixture() -> CompatibilityFixture {
                     ),
                     ExpectedRows::RowCount(2),
                 ),
-            ),
+            )
+    );
+    checks.push(
             CompatibilityCheck::Cypher(
                 CypherFixtureCheck::expect_rows(
                     "decay evolves relation counts",
@@ -14370,7 +15202,9 @@ pub fn nowledge_memory_core_fixture() -> CompatibilityFixture {
                     ),
                     ExpectedRows::RowCount(4),
                 ),
-            ),
+            )
+    );
+    checks.push(
             CompatibilityCheck::Cypher(
                 CypherFixtureCheck::expect_rows(
                     "decay crystal synthesis counts",
@@ -14407,7 +15241,9 @@ pub fn nowledge_memory_core_fixture() -> CompatibilityFixture {
                     ),
                     ExpectedRows::RowCount(3),
                 ),
-            ),
+            )
+    );
+    checks.push(
             CompatibilityCheck::Cypher(
                 CypherFixtureCheck::expect_rows(
                     "source metadata timestamp update",
@@ -14439,7 +15275,9 @@ pub fn nowledge_memory_core_fixture() -> CompatibilityFixture {
                         ("updated_at", Value::Int(0)),
                     ])]),
                 ),
-            ),
+            )
+    );
+    checks.push(
             CompatibilityCheck::Cypher(
                 CypherFixtureCheck::expect_rows(
                     "rest sources html parsed update",
@@ -14471,7 +15309,9 @@ pub fn nowledge_memory_core_fixture() -> CompatibilityFixture {
                     ),
                     ExpectedRows::RowCount(1),
                 ),
-            ),
+            )
+    );
+    checks.push(
             CompatibilityCheck::Cypher(
                 CypherFixtureCheck::expect_rows(
                     "rest sources file parsed update",
@@ -14505,7 +15345,9 @@ pub fn nowledge_memory_core_fixture() -> CompatibilityFixture {
                     ),
                     ExpectedRows::RowCount(1),
                 ),
-            ),
+            )
+    );
+    checks.push(
             CompatibilityCheck::Cypher(
                 CypherFixtureCheck::expect_rows(
                     "rest sources version lookup",
@@ -14530,7 +15372,9 @@ pub fn nowledge_memory_core_fixture() -> CompatibilityFixture {
                     ),
                     ExpectedRows::RowCount(2),
                 ),
-            ),
+            )
+    );
+    checks.push(
             CompatibilityCheck::Cypher(
                 CypherFixtureCheck::expect_rows(
                     "rest sources revised edge create",
@@ -14559,7 +15403,9 @@ pub fn nowledge_memory_core_fixture() -> CompatibilityFixture {
                     ),
                     ExpectedRows::RowCount(2),
                 ),
-            ),
+            )
+    );
+    checks.push(
             CompatibilityCheck::Cypher(
                 CypherFixtureCheck::expect_rows(
                     "rest sources markdown file create",
@@ -14594,7 +15440,9 @@ pub fn nowledge_memory_core_fixture() -> CompatibilityFixture {
                     ),
                     ExpectedRows::RowCount(1),
                 ),
-            ),
+            )
+    );
+    checks.push(
             CompatibilityCheck::Cypher(
                 CypherFixtureCheck::expect_rows(
                     "rest sources url create",
@@ -14629,7 +15477,9 @@ pub fn nowledge_memory_core_fixture() -> CompatibilityFixture {
                     ),
                     ExpectedRows::RowCount(1),
                 ),
-            ),
+            )
+    );
+    checks.push(
             CompatibilityCheck::Cypher(
                 CypherFixtureCheck::expect_rows(
                     "rest sources pdf create",
@@ -14665,7 +15515,9 @@ pub fn nowledge_memory_core_fixture() -> CompatibilityFixture {
                     ),
                     ExpectedRows::RowCount(1),
                 ),
-            ),
+            )
+    );
+    checks.push(
             CompatibilityCheck::Cypher(
                 CypherFixtureCheck::expect_rows(
                     "rest sources generic file create",
@@ -14701,7 +15553,9 @@ pub fn nowledge_memory_core_fixture() -> CompatibilityFixture {
                     ),
                     ExpectedRows::RowCount(1),
                 ),
-            ),
+            )
+    );
+    checks.push(
             CompatibilityCheck::Cypher(
                 CypherFixtureCheck::expect_rows(
                     "rest sources markdown import create",
@@ -14735,7 +15589,9 @@ pub fn nowledge_memory_core_fixture() -> CompatibilityFixture {
                     ),
                     ExpectedRows::RowCount(1),
                 ),
-            ),
+            )
+    );
+    checks.push(
             CompatibilityCheck::Cypher(
                 CypherFixtureCheck::expect_rows(
                     "rest sources parsed path summary update",
@@ -14764,7 +15620,9 @@ pub fn nowledge_memory_core_fixture() -> CompatibilityFixture {
                     ),
                     ExpectedRows::RowCount(1),
                 ),
-            ),
+            )
+    );
+    checks.push(
             CompatibilityCheck::Cypher(
                 CypherFixtureCheck::expect_rows(
                     "rest sources summary update",
@@ -14792,29 +15650,31 @@ pub fn nowledge_memory_core_fixture() -> CompatibilityFixture {
                     ),
                     ExpectedRows::RowCount(1),
                 ),
+            )
+    );
+    checks.push(CompatibilityCheck::Cypher(
+        CypherFixtureCheck::expect_rows(
+            "rest sources whole node read",
+            CypherFixtureStatement::with_parameters(
+                "MATCH (s:Source {id: $source_id}) RETURN s",
+                BTreeMap::from([(
+                    "source_id".to_string(),
+                    Value::String("rest-source-whole-read".to_string()),
+                )]),
             ),
-            CompatibilityCheck::Cypher(
-                CypherFixtureCheck::expect_rows(
-                    "rest sources whole node read",
-                    CypherFixtureStatement::with_parameters(
-                        "MATCH (s:Source {id: $source_id}) RETURN s",
-                        BTreeMap::from([(
-                            "source_id".to_string(),
-                            Value::String("rest-source-whole-read".to_string()),
-                        )]),
-                    ),
-                    ExpectedRows::RowCount(1),
-                )
-                .with_setup_query(CypherFixtureStatement::new(
-                    "CREATE (:Source {id: 'rest-source-whole-read', original_name: 'Whole Source'})",
-                ))
-                .with_effect_query(
-                    CypherFixtureStatement::new(
-                        "MATCH (s:Source {id: 'rest-source-whole-read'}) DETACH DELETE s",
-                    ),
-                    ExpectedRows::RowCount(1),
-                ),
+            ExpectedRows::RowCount(1),
+        )
+        .with_setup_query(CypherFixtureStatement::new(
+            "CREATE (:Source {id: 'rest-source-whole-read', original_name: 'Whole Source'})",
+        ))
+        .with_effect_query(
+            CypherFixtureStatement::new(
+                "MATCH (s:Source {id: 'rest-source-whole-read'}) DETACH DELETE s",
             ),
+            ExpectedRows::RowCount(1),
+        ),
+    ));
+    checks.push(
             CompatibilityCheck::Cypher(
                 CypherFixtureCheck::expect_rows(
                     "rest sources sha version read",
@@ -14839,29 +15699,31 @@ pub fn nowledge_memory_core_fixture() -> CompatibilityFixture {
                     ),
                     ExpectedRows::RowCount(2),
                 ),
+            )
+    );
+    checks.push(CompatibilityCheck::Cypher(
+        CypherFixtureCheck::expect_rows(
+            "rest sources label name read",
+            CypherFixtureStatement::with_parameters(
+                "MATCH (l:Label {id: $label_id}) RETURN l.name LIMIT 1",
+                BTreeMap::from([(
+                    "label_id".to_string(),
+                    Value::String("rest-source-label-name".to_string()),
+                )]),
             ),
-            CompatibilityCheck::Cypher(
-                CypherFixtureCheck::expect_rows(
-                    "rest sources label name read",
-                    CypherFixtureStatement::with_parameters(
-                        "MATCH (l:Label {id: $label_id}) RETURN l.name LIMIT 1",
-                        BTreeMap::from([(
-                            "label_id".to_string(),
-                            Value::String("rest-source-label-name".to_string()),
-                        )]),
-                    ),
-                    ExpectedRows::RowCount(1),
-                )
-                .with_setup_query(CypherFixtureStatement::new(
-                    "CREATE (:Label {id: 'rest-source-label-name', name: 'Source Label'})",
-                ))
-                .with_effect_query(
-                    CypherFixtureStatement::new(
-                        "MATCH (l:Label {id: 'rest-source-label-name'}) DETACH DELETE l",
-                    ),
-                    ExpectedRows::RowCount(1),
-                ),
+            ExpectedRows::RowCount(1),
+        )
+        .with_setup_query(CypherFixtureStatement::new(
+            "CREATE (:Label {id: 'rest-source-label-name', name: 'Source Label'})",
+        ))
+        .with_effect_query(
+            CypherFixtureStatement::new(
+                "MATCH (l:Label {id: 'rest-source-label-name'}) DETACH DELETE l",
             ),
+            ExpectedRows::RowCount(1),
+        ),
+    ));
+    checks.push(
             CompatibilityCheck::Cypher(
                 CypherFixtureCheck::expect_rows(
                     "memory relation multi property update",
@@ -14901,7 +15763,9 @@ pub fn nowledge_memory_core_fixture() -> CompatibilityFixture {
                         ("updated_at", Value::Int(0)),
                     ])]),
                 ),
-            ),
+            )
+    );
+    checks.push(
             CompatibilityCheck::Cypher(
                 CypherFixtureCheck::expect_rows(
                     "mcp memory relation full update",
@@ -14945,7 +15809,9 @@ pub fn nowledge_memory_core_fixture() -> CompatibilityFixture {
                     ),
                     ExpectedRows::RowCount(2),
                 ),
-            ),
+            )
+    );
+    checks.push(
             CompatibilityCheck::Cypher(
                 CypherFixtureCheck::expect_rows(
                     "rest memory relation full update write",
@@ -15003,7 +15869,9 @@ pub fn nowledge_memory_core_fixture() -> CompatibilityFixture {
                     ),
                     ExpectedRows::RowCount(2),
                 ),
-            ),
+            )
+    );
+    checks.push(
             CompatibilityCheck::Cypher(
                 CypherFixtureCheck::expect_rows(
                     "mcp memory relation create",
@@ -15061,7 +15929,9 @@ pub fn nowledge_memory_core_fixture() -> CompatibilityFixture {
                     ),
                     ExpectedRows::RowCount(2),
                 ),
-            ),
+            )
+    );
+    checks.push(
             CompatibilityCheck::Cypher(
                 CypherFixtureCheck::expect_rows(
                     "rest memory relation create write",
@@ -15125,7 +15995,9 @@ pub fn nowledge_memory_core_fixture() -> CompatibilityFixture {
                     ),
                     ExpectedRows::RowCount(2),
                 ),
-            ),
+            )
+    );
+    checks.push(
             CompatibilityCheck::Cypher(
                 CypherFixtureCheck::expect_rows(
                     "mcp memory relation identity read",
@@ -15153,7 +16025,9 @@ pub fn nowledge_memory_core_fixture() -> CompatibilityFixture {
                     ),
                     ExpectedRows::RowCount(1),
                 ),
-            ),
+            )
+    );
+    checks.push(
             CompatibilityCheck::Cypher(
                 CypherFixtureCheck::expect_rows(
                     "mcp memory relation endpoint spaces read",
@@ -15187,7 +16061,9 @@ pub fn nowledge_memory_core_fixture() -> CompatibilityFixture {
                     ),
                     ExpectedRows::RowCount(2),
                 ),
-            ),
+            )
+    );
+    checks.push(
             CompatibilityCheck::Cypher(
                 CypherFixtureCheck::expect_rows(
                     "rest memory relation identity detail read",
@@ -15209,7 +16085,9 @@ pub fn nowledge_memory_core_fixture() -> CompatibilityFixture {
                     ),
                     ExpectedRows::RowCount(1),
                 ),
-            ),
+            )
+    );
+    checks.push(
             CompatibilityCheck::Cypher(
                 CypherFixtureCheck::expect_rows(
                     "mcp memory relation existing id lookup",
@@ -15252,7 +16130,9 @@ pub fn nowledge_memory_core_fixture() -> CompatibilityFixture {
                     ),
                     ExpectedRows::RowCount(2),
                 ),
-            ),
+            )
+    );
+    checks.push(
             CompatibilityCheck::Cypher(
                 CypherFixtureCheck::expect_rows(
                     "rest memory relation existing bidirectional lookup",
@@ -15286,7 +16166,9 @@ pub fn nowledge_memory_core_fixture() -> CompatibilityFixture {
                     ),
                     ExpectedRows::RowCount(2),
                 ),
-            ),
+            )
+    );
+    checks.push(
             CompatibilityCheck::Cypher(
                 CypherFixtureCheck::expect_rows(
                     "mcp memory relation outgoing read",
@@ -15322,7 +16204,9 @@ pub fn nowledge_memory_core_fixture() -> CompatibilityFixture {
                 .with_setup_query(CypherFixtureStatement::new(
                     "MATCH (a:Memory {id: 'mcp-rel-source'}), (b:Memory {id: 'mcp-rel-target'}) CREATE (a)-[:MEMORY_RELATES_TO {id: 'mcp-rel-1', relation_type: 'supports', strength: 0.7, confidence: 0.8, bidirectional: true, status: 'active', reason: 'fixture', source: 'agent', source_app: 'mcp', updated_at: 10}]->(b)",
                 )),
-            ),
+            )
+    );
+    checks.push(
             CompatibilityCheck::Cypher(CypherFixtureCheck::expect_rows(
                 "mcp memory relation incoming read",
                 CypherFixtureStatement::with_parameters(
@@ -15347,7 +16231,9 @@ pub fn nowledge_memory_core_fixture() -> CompatibilityFixture {
                     ("a.is_latest", Value::Bool(true)),
                     ("a.lifecycle_state", Value::String("active".to_string())),
                 ])]),
-            )),
+            ))
+    );
+    checks.push(
             CompatibilityCheck::Cypher(
                 CypherFixtureCheck::expect_rows(
                     "source revision history path read",
@@ -15390,7 +16276,9 @@ pub fn nowledge_memory_core_fixture() -> CompatibilityFixture {
                 .with_setup_query(CypherFixtureStatement::new(
                     "MATCH (newer:Source {id: 'source-v2'}), (older:Source {id: 'source-v1'}) CREATE (newer)-[:REVISED_AS]->(older)",
                 )),
-            ),
+            )
+    );
+    checks.push(
             CompatibilityCheck::Cypher(
                 CypherFixtureCheck::expect_rows(
                     "source detach delete cascade",
@@ -15418,7 +16306,9 @@ pub fn nowledge_memory_core_fixture() -> CompatibilityFixture {
                         ("rels", Value::Int(0)),
                     ])]),
                 ),
-            ),
+            )
+    );
+    checks.push(
             CompatibilityCheck::Cypher(
                 CypherFixtureCheck::expect_rows(
                     "label merge node on create seed",
@@ -15436,7 +16326,9 @@ pub fn nowledge_memory_core_fixture() -> CompatibilityFixture {
                         ("created", Value::Int(1)),
                     ])]),
                 ),
-            ),
+            )
+    );
+    checks.push(
             CompatibilityCheck::Cypher(
                 CypherFixtureCheck::expect_rows(
                     "label merge node on create and match set",
@@ -15456,7 +16348,9 @@ pub fn nowledge_memory_core_fixture() -> CompatibilityFixture {
                         ("created", Value::Int(1)),
                     ])]),
                 ),
-            ),
+            )
+    );
+    checks.push(
             CompatibilityCheck::Cypher(
                 CypherFixtureCheck::expect_rows(
                     "matched relationship merge on create set",
@@ -15486,7 +16380,9 @@ pub fn nowledge_memory_core_fixture() -> CompatibilityFixture {
                         ("properties", Value::String("{}".to_string())),
                     ])]),
                 ),
-            ),
+            )
+    );
+    checks.push(
             CompatibilityCheck::Cypher(
                 CypherFixtureCheck::expect_rows(
                     "label merge transfer retarget relationship",
@@ -15508,7 +16404,9 @@ pub fn nowledge_memory_core_fixture() -> CompatibilityFixture {
                         ("created_at", Value::Int(7)),
                     ])]),
                 ),
-            ),
+            )
+    );
+    checks.push(
             CompatibilityCheck::Cypher(
                 CypherFixtureCheck::expect_rows(
                     "label canonical lookup",
@@ -15527,7 +16425,9 @@ pub fn nowledge_memory_core_fixture() -> CompatibilityFixture {
                 .with_setup_query(CypherFixtureStatement::new(
                     "CREATE (:Label {id: 'label-canonical-1', name: 'Canonical', canonical_name: 'canonical_lookup_unique'})",
                 )),
-            ),
+            )
+    );
+    checks.push(
             CompatibilityCheck::Cypher(
                 CypherFixtureCheck::expect_rows(
                     "label canonical backfill read",
@@ -15564,7 +16464,9 @@ pub fn nowledge_memory_core_fixture() -> CompatibilityFixture {
                     ),
                     ExpectedRows::RowCount(1),
                 ),
-            ),
+            )
+    );
+    checks.push(
             CompatibilityCheck::Cypher(
                 CypherFixtureCheck::expect_rows(
                     "label null-canonical bounded scan",
@@ -15583,7 +16485,9 @@ pub fn nowledge_memory_core_fixture() -> CompatibilityFixture {
                     ),
                     ExpectedRows::RowCount(1),
                 ),
-            ),
+            )
+    );
+    checks.push(
             CompatibilityCheck::Cypher(
                 CypherFixtureCheck::expect_rows(
                     "label null-canonical backfill write",
@@ -15611,7 +16515,12 @@ pub fn nowledge_memory_core_fixture() -> CompatibilityFixture {
                     ),
                     ExpectedRows::RowCount(1),
                 ),
-            ),
+            )
+    );
+}
+
+fn append_nowledge_memory_core_checks_14(checks: &mut Vec<CompatibilityCheck>) {
+    checks.push(
             CompatibilityCheck::Cypher(
                 CypherFixtureCheck::expect_rows(
                     "label rename collision lookup",
@@ -15645,7 +16554,9 @@ pub fn nowledge_memory_core_fixture() -> CompatibilityFixture {
                     ),
                     ExpectedRows::RowCount(2),
                 ),
-            ),
+            )
+    );
+    checks.push(
             CompatibilityCheck::Cypher(
                 CypherFixtureCheck::expect_rows(
                     "label rename null-canonical collision scan",
@@ -15670,21 +16581,23 @@ pub fn nowledge_memory_core_fixture() -> CompatibilityFixture {
                     ),
                     ExpectedRows::RowCount(2),
                 ),
-            ),
-            CompatibilityCheck::Cypher(CypherFixtureCheck::expect_rows(
-                "label existence lookup",
-                CypherFixtureStatement::with_parameters(
-                    "MATCH (l:Label {id: $label_id}) RETURN l.id LIMIT 1",
-                    BTreeMap::from([(
-                        "label_id".to_string(),
-                        Value::String("label-canonical-1".to_string()),
-                    )]),
-                ),
-                ExpectedRows::Exact(vec![compatibility_row([(
-                    "l.id",
-                    Value::String("label-canonical-1".to_string()),
-                )])]),
-            )),
+            )
+    );
+    checks.push(CompatibilityCheck::Cypher(CypherFixtureCheck::expect_rows(
+        "label existence lookup",
+        CypherFixtureStatement::with_parameters(
+            "MATCH (l:Label {id: $label_id}) RETURN l.id LIMIT 1",
+            BTreeMap::from([(
+                "label_id".to_string(),
+                Value::String("label-canonical-1".to_string()),
+            )]),
+        ),
+        ExpectedRows::Exact(vec![compatibility_row([(
+            "l.id",
+            Value::String("label-canonical-1".to_string()),
+        )])]),
+    )));
+    checks.push(
             CompatibilityCheck::Cypher(
                 CypherFixtureCheck::expect_rows(
                     "label dynamic update set",
@@ -15715,7 +16628,9 @@ pub fn nowledge_memory_core_fixture() -> CompatibilityFixture {
                         ("updated", Value::Int(3)),
                     ])]),
                 ),
-            ),
+            )
+    );
+    checks.push(
             CompatibilityCheck::Cypher(
                 CypherFixtureCheck::expect_rows(
                     "label relationship remove from memory",
@@ -15737,7 +16652,9 @@ pub fn nowledge_memory_core_fixture() -> CompatibilityFixture {
                     ),
                     ExpectedRows::Exact(vec![compatibility_row([("total", Value::Int(0))])]),
                 ),
-            ),
+            )
+    );
+    checks.push(
             CompatibilityCheck::Cypher(
                 CypherFixtureCheck::expect_rows(
                     "label remove all from memory count",
@@ -15771,7 +16688,9 @@ pub fn nowledge_memory_core_fixture() -> CompatibilityFixture {
                     ),
                     ExpectedRows::RowCount(3),
                 ),
-            ),
+            )
+    );
+    checks.push(
             CompatibilityCheck::Cypher(
                 CypherFixtureCheck::expect_rows(
                     "label remove all from memory delete",
@@ -15805,18 +16724,17 @@ pub fn nowledge_memory_core_fixture() -> CompatibilityFixture {
                     ),
                     ExpectedRows::RowCount(3),
                 ),
-            ),
-            CompatibilityCheck::Cypher(CypherFixtureCheck::expect_rows(
-                "label detach delete",
-                CypherFixtureStatement::with_parameters(
-                    "MATCH (l:Label {id: $label_id}) DETACH DELETE l",
-                    BTreeMap::from([(
-                        "label_id".to_string(),
-                        Value::String("label-1".to_string()),
-                    )]),
-                ),
-                ExpectedRows::RowCount(1),
-            )),
+            )
+    );
+    checks.push(CompatibilityCheck::Cypher(CypherFixtureCheck::expect_rows(
+        "label detach delete",
+        CypherFixtureStatement::with_parameters(
+            "MATCH (l:Label {id: $label_id}) DETACH DELETE l",
+            BTreeMap::from([("label_id".to_string(), Value::String("label-1".to_string()))]),
+        ),
+        ExpectedRows::RowCount(1),
+    )));
+    checks.push(
             CompatibilityCheck::Cypher(
                 CypherFixtureCheck::expect_rows(
                     "mention relationship target-filter multi property update",
@@ -15851,7 +16769,9 @@ pub fn nowledge_memory_core_fixture() -> CompatibilityFixture {
                         ("created_at", Value::Int(42)),
                     ])]),
                 ),
-            ),
+            )
+    );
+    checks.push(
             CompatibilityCheck::Cypher(
                 CypherFixtureCheck::expect_rows(
                     "mcp memory mentions read",
@@ -15875,7 +16795,9 @@ pub fn nowledge_memory_core_fixture() -> CompatibilityFixture {
                 .with_setup_query(CypherFixtureStatement::new(
                     "MATCH (m:Memory {id: 'mcp-rel-source'}), (e:Entity {id: 'mcp-mention-entity'}) CREATE (m)-[:MENTIONS {confidence: 0.91}]->(e)",
                 )),
-            ),
+            )
+    );
+    checks.push(
             CompatibilityCheck::Cypher(
                 CypherFixtureCheck::expect_rows(
                     "mcp source synthesized crystal read",
@@ -15907,7 +16829,9 @@ pub fn nowledge_memory_core_fixture() -> CompatibilityFixture {
                     ),
                     ExpectedRows::RowCount(4),
                 ),
-            ),
+            )
+    );
+    checks.push(
             CompatibilityCheck::Cypher(
                 CypherFixtureCheck::expect_rows(
                     "memory monthly date part aggregate read",
@@ -15955,7 +16879,9 @@ pub fn nowledge_memory_core_fixture() -> CompatibilityFixture {
                         Value::String("2024-02-20T00:00:00".to_string()),
                     )]),
                 )),
-            ),
+            )
+    );
+    checks.push(
             CompatibilityCheck::Cypher(
                 CypherFixtureCheck::expect_rows(
                     "relationship count aggregate order read",
@@ -15993,7 +16919,9 @@ pub fn nowledge_memory_core_fixture() -> CompatibilityFixture {
                 .with_setup_query(CypherFixtureStatement::new(
                     "MATCH (a:Entity {id: 'degree-e1'}), (b:Entity {id: 'degree-e4'}) CREATE (a)-[:RELATES_TO {confidence: 0.7, strength: 0.6}]->(b)",
                 )),
-            ),
+            )
+    );
+    checks.push(
             CompatibilityCheck::Cypher(
                 CypherFixtureCheck::expect_rows(
                     "memory mention entity count aggregate read",
@@ -16046,7 +16974,9 @@ pub fn nowledge_memory_core_fixture() -> CompatibilityFixture {
                 .with_setup_query(CypherFixtureStatement::new(
                     "MATCH (m:Memory {id: 'mention-count-m2'}), (e:Entity {id: 'mention-count-e1'}) CREATE (m)-[:MENTIONS]->(e)",
                 )),
-            ),
+            )
+    );
+    checks.push(
             CompatibilityCheck::Cypher(
                 CypherFixtureCheck::expect_rows(
                     "community top memory collect entity ids read",
@@ -16083,7 +17013,9 @@ pub fn nowledge_memory_core_fixture() -> CompatibilityFixture {
                     ),
                     ExpectedRows::RowCount(4),
                 ),
-            ),
+            )
+    );
+    checks.push(
             CompatibilityCheck::Cypher(
                 CypherFixtureCheck::expect_rows(
                     "community memories collect entity ids read",
@@ -16123,7 +17055,9 @@ pub fn nowledge_memory_core_fixture() -> CompatibilityFixture {
                     ),
                     ExpectedRows::RowCount(4),
                 ),
-            ),
+            )
+    );
+    checks.push(
             CompatibilityCheck::Cypher(
                 CypherFixtureCheck::expect_rows(
                     "entity strategy collect entity nodes read",
@@ -16169,7 +17103,9 @@ pub fn nowledge_memory_core_fixture() -> CompatibilityFixture {
                     ),
                     ExpectedRows::RowCount(4),
                 ),
-            ),
+            )
+    );
+    checks.push(
             CompatibilityCheck::Cypher(
                 CypherFixtureCheck::expect_rows(
                     "community memory coalesced summary read",
@@ -16222,7 +17158,9 @@ pub fn nowledge_memory_core_fixture() -> CompatibilityFixture {
                     ),
                     ExpectedRows::RowCount(4),
                 ),
-            ),
+            )
+    );
+    checks.push(
             CompatibilityCheck::Cypher(
                 CypherFixtureCheck::expect_rows(
                     "rest list community summary ranked read",
@@ -16244,7 +17182,9 @@ pub fn nowledge_memory_core_fixture() -> CompatibilityFixture {
                     ),
                     ExpectedRows::RowCount(2),
                 ),
-            ),
+            )
+    );
+    checks.push(
             CompatibilityCheck::Cypher(
                 CypherFixtureCheck::expect_rows(
                     "label distinct memory count aggregate read",
@@ -16298,7 +17238,9 @@ pub fn nowledge_memory_core_fixture() -> CompatibilityFixture {
                 .with_setup_query(CypherFixtureStatement::new(
                     "MATCH (m:Memory {id: 'label-count-m2'}), (l:Label {id: 'label-count-beta'}) CREATE (m)-[:HAS_LABEL]->(l)",
                 )),
-            ),
+            )
+    );
+    checks.push(
             CompatibilityCheck::Cypher(
                 CypherFixtureCheck::expect_rows(
                     "label regex memory connection aggregate read",
@@ -16344,7 +17286,9 @@ pub fn nowledge_memory_core_fixture() -> CompatibilityFixture {
                     ),
                     ExpectedRows::RowCount(5),
                 ),
-            ),
+            )
+    );
+    checks.push(
             CompatibilityCheck::Cypher(
                 CypherFixtureCheck::expect_rows(
                     "okf export label rows read",
@@ -16417,7 +17361,9 @@ pub fn nowledge_memory_core_fixture() -> CompatibilityFixture {
                     ),
                     ExpectedRows::RowCount(7),
                 ),
-            ),
+            )
+    );
+    checks.push(
             CompatibilityCheck::Cypher(
                 CypherFixtureCheck::expect_rows(
                     "mention breadth aggregate pre-return order read",
@@ -16483,7 +17429,9 @@ pub fn nowledge_memory_core_fixture() -> CompatibilityFixture {
                 .with_setup_query(CypherFixtureStatement::new(
                     "MATCH (m:Memory {id: 'breadth-m3'}), (e:Entity {id: 'breadth-e2'}) CREATE (m)-[:MENTIONS]->(e)",
                 )),
-            ),
+            )
+    );
+    checks.push(
             CompatibilityCheck::Cypher(
                 CypherFixtureCheck::expect_rows(
                     "entity bridge span aggregate read",
@@ -16545,7 +17493,9 @@ pub fn nowledge_memory_core_fixture() -> CompatibilityFixture {
                 .with_setup_query(CypherFixtureStatement::new(
                     "MATCH (a:Entity {id: 'bridge-e5'}), (b:Entity {id: 'bridge-e2'}) CREATE (a)-[:RELATES_TO]->(b)",
                 )),
-            ),
+            )
+    );
+    checks.push(
             CompatibilityCheck::Cypher(
                 CypherFixtureCheck::expect_rows(
                     "entity bridge span aggregate filter read",
@@ -16588,7 +17538,9 @@ pub fn nowledge_memory_core_fixture() -> CompatibilityFixture {
                 .with_setup_query(CypherFixtureStatement::new(
                     "MATCH (a:Entity {id: 'bridge-filter-e1'}), (b:Entity {id: 'bridge-filter-e5'}) CREATE (a)-[:RELATES_TO]->(b)",
                 )),
-            ),
+            )
+    );
+    checks.push(
             CompatibilityCheck::Cypher(
                 CypherFixtureCheck::expect_rows(
                     "search projection community candidate read",
@@ -16649,7 +17601,9 @@ pub fn nowledge_memory_core_fixture() -> CompatibilityFixture {
                     ),
                     ExpectedRows::RowCount(2),
                 ),
-            ),
+            )
+    );
+    checks.push(
             CompatibilityCheck::Cypher(
                 CypherFixtureCheck::expect_rows(
                     "search projection source candidate read",
@@ -16736,7 +17690,9 @@ pub fn nowledge_memory_core_fixture() -> CompatibilityFixture {
                     ),
                     ExpectedRows::RowCount(4),
                 ),
-            ),
+            )
+    );
+    checks.push(
             CompatibilityCheck::Cypher(
                 CypherFixtureCheck::expect_rows(
                     "search projection thread candidate read",
@@ -16817,7 +17773,9 @@ pub fn nowledge_memory_core_fixture() -> CompatibilityFixture {
                     ),
                     ExpectedRows::RowCount(5),
                 ),
-            ),
+            )
+    );
+    checks.push(
             CompatibilityCheck::Cypher(
                 CypherFixtureCheck::expect_rows(
                     "community bridge lookup after aggregate read",
@@ -16874,7 +17832,9 @@ pub fn nowledge_memory_core_fixture() -> CompatibilityFixture {
                 .with_setup_query(CypherFixtureStatement::new(
                     "MATCH (a:Entity {id: 'bridge-lookup-e1'}), (b:Entity {id: 'bridge-lookup-e4'}) CREATE (a)-[:RELATES_TO]->(b)",
                 )),
-            ),
+            )
+    );
+    checks.push(
             CompatibilityCheck::Cypher(
                 CypherFixtureCheck::expect_rows(
                     "community memory count optional lookup read",
@@ -16928,7 +17888,9 @@ pub fn nowledge_memory_core_fixture() -> CompatibilityFixture {
                 .with_setup_query(CypherFixtureStatement::new(
                     "MATCH (m:Memory {id: 'mention-community-m3'}), (e:Entity {id: 'mention-community-e2'}) CREATE (m)-[:MENTIONS]->(e)",
                 )),
-            ),
+            )
+    );
+    checks.push(
             CompatibilityCheck::Cypher(
                 CypherFixtureCheck::expect_rows(
                     "community summary presence ranked read",
@@ -16964,7 +17926,9 @@ pub fn nowledge_memory_core_fixture() -> CompatibilityFixture {
                 .with_setup_query(CypherFixtureStatement::new(
                     "CREATE (:Community {id: 'summary-ranked-empty', community_id: 9430, name: 'Summary Ranked Empty', description: 'ranked empty', ai_summary: '', member_count: 1000, updated_at: 300})",
                 )),
-            ),
+            )
+    );
+    checks.push(
             CompatibilityCheck::Cypher(
                 CypherFixtureCheck::expect_rows(
                     "wiki community entity anchor visibility read",
@@ -17019,7 +17983,9 @@ pub fn nowledge_memory_core_fixture() -> CompatibilityFixture {
                     ),
                     ExpectedRows::RowCount(3),
                 ),
-            ),
+            )
+    );
+    checks.push(
             CompatibilityCheck::Cypher(
                 CypherFixtureCheck::expect_rows(
                     "wiki community crystal source visibility read",
@@ -17075,7 +18041,9 @@ pub fn nowledge_memory_core_fixture() -> CompatibilityFixture {
                     ),
                     ExpectedRows::RowCount(3),
                 ),
-            ),
+            )
+    );
+    checks.push(
             CompatibilityCheck::Cypher(
                 CypherFixtureCheck::expect_rows(
                     "wiki entity listing mention-count read",
@@ -17176,7 +18144,9 @@ pub fn nowledge_memory_core_fixture() -> CompatibilityFixture {
                     ),
                     ExpectedRows::RowCount(13),
                 ),
-            ),
+            )
+    );
+    checks.push(
             CompatibilityCheck::Cypher(
                 CypherFixtureCheck::expect_rows(
                     "wiki entity listing mention-count cursor read",
@@ -17281,30 +18251,32 @@ pub fn nowledge_memory_core_fixture() -> CompatibilityFixture {
                     ),
                     ExpectedRows::RowCount(13),
                 ),
+            )
+    );
+    checks.push(CompatibilityCheck::Cypher(CypherFixtureCheck::expect_rows(
+        "wiki export summary entity count",
+        CypherFixtureStatement::new("MATCH (e:Entity) RETURN COUNT(e)"),
+        ExpectedRows::RowCount(1),
+    )));
+    checks.push(CompatibilityCheck::Cypher(
+        CypherFixtureCheck::expect_rows(
+            "wiki export summary crystal count",
+            CypherFixtureStatement::new(
+                "MATCH (m:Memory) WHERE m.is_crystal = true RETURN COUNT(m)",
             ),
-            CompatibilityCheck::Cypher(CypherFixtureCheck::expect_rows(
-                "wiki export summary entity count",
-                CypherFixtureStatement::new("MATCH (e:Entity) RETURN COUNT(e)"),
-                ExpectedRows::RowCount(1),
-            )),
-            CompatibilityCheck::Cypher(
-                CypherFixtureCheck::expect_rows(
-                    "wiki export summary crystal count",
-                    CypherFixtureStatement::new(
-                        "MATCH (m:Memory) WHERE m.is_crystal = true RETURN COUNT(m)",
-                    ),
-                    ExpectedRows::RowCount(1),
-                )
-                .with_setup_query(CypherFixtureStatement::new(
-                    "CREATE (:Memory {id: 'wiki-summary-crystal', is_crystal: true})",
-                ))
-                .with_effect_query(
-                    CypherFixtureStatement::new(
-                        "MATCH (m:Memory {id: 'wiki-summary-crystal'}) DETACH DELETE m",
-                    ),
-                    ExpectedRows::RowCount(1),
-                ),
+            ExpectedRows::RowCount(1),
+        )
+        .with_setup_query(CypherFixtureStatement::new(
+            "CREATE (:Memory {id: 'wiki-summary-crystal', is_crystal: true})",
+        ))
+        .with_effect_query(
+            CypherFixtureStatement::new(
+                "MATCH (m:Memory {id: 'wiki-summary-crystal'}) DETACH DELETE m",
             ),
+            ExpectedRows::RowCount(1),
+        ),
+    ));
+    checks.push(
             CompatibilityCheck::Cypher(
                 CypherFixtureCheck::expect_rows(
                     "wiki export summary community count",
@@ -17325,7 +18297,9 @@ pub fn nowledge_memory_core_fixture() -> CompatibilityFixture {
                     ),
                     ExpectedRows::RowCount(2),
                 ),
-            ),
+            )
+    );
+    checks.push(
             CompatibilityCheck::Cypher(
                 CypherFixtureCheck::expect_rows(
                     "wiki topic entity mention-count read",
@@ -17396,7 +18370,9 @@ pub fn nowledge_memory_core_fixture() -> CompatibilityFixture {
                     ),
                     ExpectedRows::RowCount(8),
                 ),
-            ),
+            )
+    );
+    checks.push(
             CompatibilityCheck::Cypher(
                 CypherFixtureCheck::expect_rows(
                     "wiki topic crystal ranking read",
@@ -17519,7 +18495,12 @@ pub fn nowledge_memory_core_fixture() -> CompatibilityFixture {
                     ),
                     ExpectedRows::RowCount(15),
                 ),
-            ),
+            )
+    );
+}
+
+fn append_nowledge_memory_core_checks_15(checks: &mut Vec<CompatibilityCheck>) {
+    checks.push(
             CompatibilityCheck::Cypher(
                 CypherFixtureCheck::expect_rows(
                     "wiki entity id-or-name lookup read",
@@ -17556,7 +18537,9 @@ pub fn nowledge_memory_core_fixture() -> CompatibilityFixture {
                     ),
                     ExpectedRows::RowCount(1),
                 ),
-            ),
+            )
+    );
+    checks.push(
             CompatibilityCheck::Cypher(
                 CypherFixtureCheck::expect_rows(
                     "wiki entity community context read",
@@ -17585,7 +18568,9 @@ pub fn nowledge_memory_core_fixture() -> CompatibilityFixture {
                     ),
                     ExpectedRows::RowCount(1),
                 ),
-            ),
+            )
+    );
+    checks.push(
             CompatibilityCheck::Cypher(
                 CypherFixtureCheck::expect_rows(
                     "mcp community detail read",
@@ -17620,7 +18605,9 @@ pub fn nowledge_memory_core_fixture() -> CompatibilityFixture {
                     ),
                     ExpectedRows::RowCount(1),
                 ),
-            ),
+            )
+    );
+    checks.push(
             CompatibilityCheck::Cypher(
                 CypherFixtureCheck::expect_rows(
                     "mcp community entity mention read",
@@ -17665,7 +18652,9 @@ pub fn nowledge_memory_core_fixture() -> CompatibilityFixture {
                     ),
                     ExpectedRows::RowCount(3),
                 ),
-            ),
+            )
+    );
+    checks.push(
             CompatibilityCheck::Cypher(
                 CypherFixtureCheck::expect_rows(
                     "mcp community memory ranking read",
@@ -17719,7 +18708,9 @@ pub fn nowledge_memory_core_fixture() -> CompatibilityFixture {
                     ),
                     ExpectedRows::RowCount(4),
                 ),
-            ),
+            )
+    );
+    checks.push(
             CompatibilityCheck::Cypher(
                 CypherFixtureCheck::expect_rows(
                     "mcp community summary list read",
@@ -17747,7 +18738,9 @@ pub fn nowledge_memory_core_fixture() -> CompatibilityFixture {
                     ),
                     ExpectedRows::RowCount(2),
                 ),
-            ),
+            )
+    );
+    checks.push(
             CompatibilityCheck::Cypher(
                 CypherFixtureCheck::expect_rows(
                     "okf export community list read",
@@ -17775,7 +18768,9 @@ pub fn nowledge_memory_core_fixture() -> CompatibilityFixture {
                     ),
                     ExpectedRows::RowCount(2),
                 ),
-            ),
+            )
+    );
+    checks.push(
             CompatibilityCheck::Cypher(
                 CypherFixtureCheck::expect_rows(
                     "okf export entity list read",
@@ -17880,7 +18875,9 @@ pub fn nowledge_memory_core_fixture() -> CompatibilityFixture {
                     ),
                     ExpectedRows::RowCount(11),
                 ),
-            ),
+            )
+    );
+    checks.push(
             CompatibilityCheck::Cypher(
                 CypherFixtureCheck::expect_rows(
                     "okf export crystal list read",
@@ -17931,7 +18928,9 @@ pub fn nowledge_memory_core_fixture() -> CompatibilityFixture {
                     ),
                     ExpectedRows::RowCount(1),
                 ),
-            ),
+            )
+    );
+    checks.push(
             CompatibilityCheck::Cypher(
                 CypherFixtureCheck::expect_rows(
                     "mcp crystal list read",
@@ -17980,7 +18979,9 @@ pub fn nowledge_memory_core_fixture() -> CompatibilityFixture {
                 .with_setup_query(CypherFixtureStatement::new(
                     "MATCH (c:Memory {id: 'mcp-crystal-list-1'}), (s:Memory {id: 'mcp-crystal-source-1'}) CREATE (c)-[:SYNTHESIZED_FROM {weight: 0.75}]->(s)",
                 )),
-            ),
+            )
+    );
+    checks.push(
             CompatibilityCheck::Cypher(
                 CypherFixtureCheck::expect_rows(
                     "mcp crystal source read",
@@ -18006,7 +19007,9 @@ pub fn nowledge_memory_core_fixture() -> CompatibilityFixture {
                     ),
                     ExpectedRows::RowCount(2),
                 ),
-            ),
+            )
+    );
+    checks.push(
             CompatibilityCheck::Cypher(
                 CypherFixtureCheck::expect_rows(
                     "mcp memory duplicate candidate read",
@@ -18050,36 +19053,38 @@ pub fn nowledge_memory_core_fixture() -> CompatibilityFixture {
                     ),
                     ExpectedRows::RowCount(3),
                 ),
+            )
+    );
+    checks.push(CompatibilityCheck::Cypher(
+        CypherFixtureCheck::expect_rows(
+            "mcp source metadata read",
+            CypherFixtureStatement::with_parameters(
+                "MATCH (m:Memory) WHERE m.id IN $source_ids RETURN m.id, m.space_id, m.unit_type",
+                BTreeMap::from([(
+                    "source_ids".to_string(),
+                    Value::List(vec![
+                        Value::String("mcp-source-meta-1".to_string()),
+                        Value::String("mcp-source-meta-missing".to_string()),
+                    ]),
+                )]),
             ),
-            CompatibilityCheck::Cypher(
-                CypherFixtureCheck::expect_rows(
-                    "mcp source metadata read",
-                    CypherFixtureStatement::with_parameters(
-                        "MATCH (m:Memory) WHERE m.id IN $source_ids RETURN m.id, m.space_id, m.unit_type",
-                        BTreeMap::from([(
-                            "source_ids".to_string(),
-                            Value::List(vec![
-                                Value::String("mcp-source-meta-1".to_string()),
-                                Value::String("mcp-source-meta-missing".to_string()),
-                            ]),
-                        )]),
-                    ),
-                    ExpectedRows::Exact(vec![compatibility_row([
-                        ("m.id", Value::String("mcp-source-meta-1".to_string())),
-                        ("m.space_id", Value::String("mcp-space".to_string())),
-                        ("m.unit_type", Value::String("fact".to_string())),
-                    ])]),
-                )
-                .with_setup_query(CypherFixtureStatement::new(
-                    "CREATE (:Memory {id: 'mcp-source-meta-1', space_id: 'mcp-space', unit_type: 'fact'})",
-                ))
-                .with_effect_query(
-                    CypherFixtureStatement::new(
-                        "MATCH (m:Memory {id: 'mcp-source-meta-1'}) DETACH DELETE m",
-                    ),
-                    ExpectedRows::RowCount(1),
-                ),
+            ExpectedRows::Exact(vec![compatibility_row([
+                ("m.id", Value::String("mcp-source-meta-1".to_string())),
+                ("m.space_id", Value::String("mcp-space".to_string())),
+                ("m.unit_type", Value::String("fact".to_string())),
+            ])]),
+        )
+        .with_setup_query(CypherFixtureStatement::new(
+            "CREATE (:Memory {id: 'mcp-source-meta-1', space_id: 'mcp-space', unit_type: 'fact'})",
+        ))
+        .with_effect_query(
+            CypherFixtureStatement::new(
+                "MATCH (m:Memory {id: 'mcp-source-meta-1'}) DETACH DELETE m",
             ),
+            ExpectedRows::RowCount(1),
+        ),
+    ));
+    checks.push(
             CompatibilityCheck::Cypher(
                 CypherFixtureCheck::expect_rows(
                     "mcp crystal create write",
@@ -18127,7 +19132,9 @@ pub fn nowledge_memory_core_fixture() -> CompatibilityFixture {
                         ("m.source", Value::String("agent".to_string())),
                     ])]),
                 ),
-            ),
+            )
+    );
+    checks.push(
             CompatibilityCheck::Cypher(
                 CypherFixtureCheck::expect_rows(
                     "mcp crystal source link merge",
@@ -18161,7 +19168,9 @@ pub fn nowledge_memory_core_fixture() -> CompatibilityFixture {
                         ("created_at", Value::Int(12_346)),
                     ])]),
                 ),
-            ),
+            )
+    );
+    checks.push(
             CompatibilityCheck::Cypher(
                 CypherFixtureCheck::expect_rows(
                     "mcp crystal delete write",
@@ -18180,7 +19189,9 @@ pub fn nowledge_memory_core_fixture() -> CompatibilityFixture {
                     ),
                     ExpectedRows::RowCount(1),
                 ),
-            ),
+            )
+    );
+    checks.push(
             CompatibilityCheck::Cypher(
                 CypherFixtureCheck::expect_rows(
                     "okf export crystal entity community read",
@@ -18213,7 +19224,9 @@ pub fn nowledge_memory_core_fixture() -> CompatibilityFixture {
                     ),
                     ExpectedRows::RowCount(3),
                 ),
-            ),
+            )
+    );
+    checks.push(
             CompatibilityCheck::Cypher(
                 CypherFixtureCheck::expect_rows(
                     "export entity mention detail read",
@@ -18267,7 +19280,9 @@ pub fn nowledge_memory_core_fixture() -> CompatibilityFixture {
                     ),
                     ExpectedRows::RowCount(3),
                 ),
-            ),
+            )
+    );
+    checks.push(
             CompatibilityCheck::Cypher(
                 CypherFixtureCheck::expect_rows(
                     "export related entity read",
@@ -18299,7 +19314,9 @@ pub fn nowledge_memory_core_fixture() -> CompatibilityFixture {
                     ),
                     ExpectedRows::RowCount(2),
                 ),
-            ),
+            )
+    );
+    checks.push(
             CompatibilityCheck::Cypher(
                 CypherFixtureCheck::expect_rows(
                     "okf export memory rows with labels read",
@@ -18372,7 +19389,9 @@ pub fn nowledge_memory_core_fixture() -> CompatibilityFixture {
                     ),
                     ExpectedRows::RowCount(5),
                 ),
-            ),
+            )
+    );
+    checks.push(
             CompatibilityCheck::Cypher(
                 CypherFixtureCheck::expect_rows(
                     "wiki export community mention memory ranking read",
@@ -18464,7 +19483,9 @@ pub fn nowledge_memory_core_fixture() -> CompatibilityFixture {
                     ),
                     ExpectedRows::RowCount(6),
                 ),
-            ),
+            )
+    );
+    checks.push(
             CompatibilityCheck::Cypher(
                 CypherFixtureCheck::expect_rows(
                     "wiki export community direct memory ranking read",
@@ -18535,7 +19556,9 @@ pub fn nowledge_memory_core_fixture() -> CompatibilityFixture {
                     ),
                     ExpectedRows::RowCount(4),
                 ),
-            ),
+            )
+    );
+    checks.push(
             CompatibilityCheck::Cypher(
                 CypherFixtureCheck::expect_rows(
                     "memory label transfer retarget relationship",
@@ -18579,7 +19602,9 @@ pub fn nowledge_memory_core_fixture() -> CompatibilityFixture {
                         ("properties", Value::String("{}".to_string())),
                     ])]),
                 ),
-            ),
+            )
+    );
+    checks.push(
             CompatibilityCheck::Cypher(
                 CypherFixtureCheck::expect_rows(
                     "mcp entity wiki lookup read",
@@ -18616,7 +19641,9 @@ pub fn nowledge_memory_core_fixture() -> CompatibilityFixture {
                     ),
                     ExpectedRows::RowCount(1),
                 ),
-            ),
+            )
+    );
+    checks.push(
             CompatibilityCheck::Cypher(
                 CypherFixtureCheck::expect_rows(
                     "mcp entity wiki memory read",
@@ -18649,7 +19676,9 @@ pub fn nowledge_memory_core_fixture() -> CompatibilityFixture {
                     ),
                     ExpectedRows::RowCount(2),
                 ),
-            ),
+            )
+    );
+    checks.push(
             CompatibilityCheck::Cypher(
                 CypherFixtureCheck::expect_rows(
                     "mcp crystal wiki detail read",
@@ -18679,7 +19708,9 @@ pub fn nowledge_memory_core_fixture() -> CompatibilityFixture {
                     ),
                     ExpectedRows::RowCount(1),
                 ),
-            ),
+            )
+    );
+    checks.push(
             CompatibilityCheck::Cypher(
                 CypherFixtureCheck::expect_rows(
                     "mcp crystal wiki source read",
@@ -18712,7 +19743,9 @@ pub fn nowledge_memory_core_fixture() -> CompatibilityFixture {
                     ),
                     ExpectedRows::RowCount(2),
                 ),
-            ),
+            )
+    );
+    checks.push(
             CompatibilityCheck::Cypher(
                 CypherFixtureCheck::expect_rows(
                     "mcp topic wiki community read",
@@ -18741,7 +19774,9 @@ pub fn nowledge_memory_core_fixture() -> CompatibilityFixture {
                     ),
                     ExpectedRows::RowCount(1),
                 ),
-            ),
+            )
+    );
+    checks.push(
             CompatibilityCheck::Cypher(
                 CypherFixtureCheck::expect_rows(
                     "mcp explore seed memory read",
@@ -18763,7 +19798,9 @@ pub fn nowledge_memory_core_fixture() -> CompatibilityFixture {
                     ),
                     ExpectedRows::RowCount(1),
                 ),
-            ),
+            )
+    );
+    checks.push(
             CompatibilityCheck::Cypher(
                 CypherFixtureCheck::expect_rows(
                     "mcp explore mentions read",
@@ -18794,7 +19831,9 @@ pub fn nowledge_memory_core_fixture() -> CompatibilityFixture {
                     ),
                     ExpectedRows::RowCount(2),
                 ),
-            ),
+            )
+    );
+    checks.push(
             CompatibilityCheck::Cypher(
                 CypherFixtureCheck::expect_rows(
                     "mcp explore memory relation read",
@@ -18825,7 +19864,9 @@ pub fn nowledge_memory_core_fixture() -> CompatibilityFixture {
                     ),
                     ExpectedRows::RowCount(2),
                 ),
-            ),
+            )
+    );
+    checks.push(
             CompatibilityCheck::Cypher(
                 CypherFixtureCheck::expect_rows(
                     "mcp explore evolves read",
@@ -18856,7 +19897,9 @@ pub fn nowledge_memory_core_fixture() -> CompatibilityFixture {
                     ),
                     ExpectedRows::RowCount(2),
                 ),
-            ),
+            )
+    );
+    checks.push(
             CompatibilityCheck::Cypher(
                 CypherFixtureCheck::expect_rows(
                     "mcp explore synthesized read",
@@ -18887,7 +19930,9 @@ pub fn nowledge_memory_core_fixture() -> CompatibilityFixture {
                     ),
                     ExpectedRows::RowCount(2),
                 ),
-            ),
+            )
+    );
+    checks.push(
             CompatibilityCheck::Cypher(
                 CypherFixtureCheck::expect_rows(
                     "mcp evolves chain backward read",
@@ -18917,7 +19962,9 @@ pub fn nowledge_memory_core_fixture() -> CompatibilityFixture {
                 .with_setup_query(CypherFixtureStatement::new(
                     "MATCH (a:Memory {id: 'mcp-chain-prev'}), (b:Memory {id: 'mcp-chain-current'}) CREATE (a)-[:EVOLVES {content_relation: 'revises', confidence: 0.81}]->(b)",
                 )),
-            ),
+            )
+    );
+    checks.push(
             CompatibilityCheck::Cypher(
                 CypherFixtureCheck::expect_rows(
                     "mcp evolves chain forward read",
@@ -18950,7 +19997,9 @@ pub fn nowledge_memory_core_fixture() -> CompatibilityFixture {
                     ),
                     ExpectedRows::RowCount(3),
                 ),
-            ),
+            )
+    );
+    checks.push(
             CompatibilityCheck::Cypher(
                 CypherFixtureCheck::expect_rows(
                     "mcp memory summary read",
@@ -18982,7 +20031,9 @@ pub fn nowledge_memory_core_fixture() -> CompatibilityFixture {
                     ),
                     ExpectedRows::RowCount(1),
                 ),
-            ),
+            )
+    );
+    checks.push(
             CompatibilityCheck::Cypher(
                 CypherFixtureCheck::expect_rows(
                     "mcp graph node memory detail read",
@@ -19021,7 +20072,9 @@ pub fn nowledge_memory_core_fixture() -> CompatibilityFixture {
                     ),
                     ExpectedRows::RowCount(2),
                 ),
-            ),
+            )
+    );
+    checks.push(
             CompatibilityCheck::Cypher(
                 CypherFixtureCheck::expect_rows(
                     "mcp graph node entity detail read",
@@ -19057,7 +20110,9 @@ pub fn nowledge_memory_core_fixture() -> CompatibilityFixture {
                     ),
                     ExpectedRows::RowCount(2),
                 ),
-            ),
+            )
+    );
+    checks.push(
             CompatibilityCheck::Cypher(
                 CypherFixtureCheck::expect_rows(
                     "mcp graph node thread detail read",
@@ -19078,7 +20133,9 @@ pub fn nowledge_memory_core_fixture() -> CompatibilityFixture {
                 .with_setup_query(CypherFixtureStatement::new(
                     "CREATE (:Thread {id: 'mcp-node-thread', title: 'MCP Node Thread', source: 'codex', message_count: null})",
                 )),
-            ),
+            )
+    );
+    checks.push(
             CompatibilityCheck::Cypher(
                 CypherFixtureCheck::expect_rows(
                     "mcp graph node thread message count read",
@@ -19109,7 +20166,12 @@ pub fn nowledge_memory_core_fixture() -> CompatibilityFixture {
                     ),
                     ExpectedRows::RowCount(3),
                 ),
-            ),
+            )
+    );
+}
+
+fn append_nowledge_memory_core_checks_16(checks: &mut Vec<CompatibilityCheck>) {
+    checks.push(
             CompatibilityCheck::Cypher(
                 CypherFixtureCheck::expect_rows(
                     "mcp graph all shortest path read",
@@ -19155,7 +20217,9 @@ pub fn nowledge_memory_core_fixture() -> CompatibilityFixture {
                 .with_setup_query(CypherFixtureStatement::new(
                     "MATCH (b:Entity {id: 'path-b'}), (c:Entity {id: 'path-c'}) CREATE (b)-[:MENTIONS]->(c)",
                 )),
-            ),
+            )
+    );
+    checks.push(
             CompatibilityCheck::Cypher(CypherFixtureCheck::expect_rows(
                 "rest graph all shortest path read",
                 CypherFixtureStatement::with_parameters(
@@ -19184,7 +20248,9 @@ pub fn nowledge_memory_core_fixture() -> CompatibilityFixture {
                     ),
                     ("hops", Value::Int(2)),
                 ])]),
-            )),
+            ))
+    );
+    checks.push(
             CompatibilityCheck::Cypher(
                 CypherFixtureCheck::expect_rows(
                     "decay refresh score and confidence update",
@@ -19213,7 +20279,9 @@ pub fn nowledge_memory_core_fixture() -> CompatibilityFixture {
                         ("confidence", Value::Float(0.77)),
                     ])]),
                 ),
-            ),
+            )
+    );
+    checks.push(
             CompatibilityCheck::Cypher(
                 CypherFixtureCheck::expect_rows(
                     "decay refresh score update",
@@ -19241,9 +20309,8 @@ pub fn nowledge_memory_core_fixture() -> CompatibilityFixture {
                         Value::Float(0.31),
                     )])]),
                 ),
-            ),
-        ],
-    }
+            )
+    );
 }
 
 pub fn nowledge_memory_core_inventory() -> CompatibilityQueryInventory {

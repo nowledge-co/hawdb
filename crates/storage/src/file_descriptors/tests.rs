@@ -441,10 +441,8 @@ fn descriptor_os_limits() -> libc::rlimit {
         rlim_max: 0,
     };
     // SAFETY: limit points to writable, correctly sized storage.
-    assert_eq!(
-        unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) },
-        0
-    );
+    let rc = unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) };
+    assert_eq!(rc, 0);
     limit
 }
 
@@ -509,10 +507,8 @@ fn project_admission_preserves_a_low_hard_limit_and_admits_a_smaller_budget() {
         rlim_max: 96,
     };
     // SAFETY: Lowering the hard limit is confined to this expendable child.
-    assert_eq!(
-        unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &restricted) },
-        0
-    );
+    let rc = unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &restricted) };
+    assert_eq!(rc, 0);
     let fixture = Fixture::new(DEFAULT_MAX_OPEN_FILES);
     assert_eq!(descriptor_os_limits().rlim_cur, 96);
     assert_eq!(descriptor_os_limits().rlim_max, 96);
@@ -535,10 +531,8 @@ fn project_admission_reports_insufficient_os_capacity_without_installing_a_root(
         rlim_max: 96,
     };
     // SAFETY: Both changes are confined to this expendable child.
-    assert_eq!(
-        unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &restricted) },
-        0
-    );
+    let rc = unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &restricted) };
+    assert_eq!(rc, 0);
     let root = std::env::temp_dir().join(format!(
         "hawdb-fd-insufficient-limit-{}",
         std::process::id()
@@ -902,10 +896,8 @@ fn native_os_limit_releases_descriptor_reservations_for_retry() {
         rlim_max: 0,
     };
     // SAFETY: The pointer refers to a writable, correctly sized rlimit value.
-    assert_eq!(
-        unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) },
-        0
-    );
+    let rc = unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) };
+    assert_eq!(rc, 0);
     let _restore = RestoreLimit(limit);
     limit.rlim_cur = limit.rlim_cur.min(64);
     assert!(limit.rlim_cur > native_before as libc::rlim_t + 4);

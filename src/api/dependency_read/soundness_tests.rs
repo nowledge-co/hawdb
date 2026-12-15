@@ -89,7 +89,13 @@ fn randomized_single_hop_dependencies_preserve_query_results() {
                         .rows
                         .into_rows();
                     after.sort();
-                    match db.runtime.get().unwrap().store.validate_read_dependencies(&deps.graph) {
+                    let validation = db
+                        .runtime
+                        .get()
+                        .unwrap()
+                        .store
+                        .validate_read_dependencies(&deps.graph);
+                    match validation {
                     Ok(()) => {
                         assert_eq!(before, after, "seed={seed} effect={effect} same_root={same_root} same_type={same_type}: accepted stale rows");
                         accepted[shape] += 1;
@@ -199,13 +205,13 @@ fn randomized_sql_point_prefix_and_join_dependencies_preserve_query_results() {
                         .rows
                         .into_rows();
                     after.sort();
-                    match db
+                    let validation = db
                         .runtime
                         .get()
                         .unwrap()
                         .store
-                        .validate_read_dependencies(&deps.graph)
-                    {
+                        .validate_read_dependencies(&deps.graph);
+                    match validation {
                         Ok(()) => {
                             assert_eq!(before, after, "{case}: accepted stale rows");
                             accepted[shape] += 1;
@@ -328,13 +334,13 @@ fn reverted_index_values_still_conflict() {
                 .rows
                 .into_rows();
             after.sort();
-            match db
+            let validation = db
                 .runtime
                 .get()
                 .unwrap()
                 .store
-                .validate_read_dependencies(&deps.graph)
-            {
+                .validate_read_dependencies(&deps.graph);
+            match validation {
                 Ok(()) => {
                     assert_eq!(
                         before, after,

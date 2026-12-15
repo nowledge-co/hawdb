@@ -544,36 +544,8 @@ pub(super) fn run(arguments: &[String]) -> Result<()> {
     );
     let mut db = Database::open_with_config(root, config.clone())?;
     db.set_runtime_governor(governor.clone());
-    db.query_sql(&format!("CREATE TABLE vectors (id BIGINT PRIMARY KEY, coarse_cluster BIGINT, fine_cluster BIGINT, embedding VECTOR({dimension}))"))?;
-    db.query_sql("CREATE INDEX vectors_fine ON vectors (fine_cluster)")?;
-    db.query_sql("CREATE INDEX vectors_coarse ON vectors (coarse_cluster)")?;
     let started = Instant::now();
-    for first in (0..count).step_by(1000) {
-        let mut transaction = db.begin_transaction()?;
-        for id in first..count.min(first + 1000) {
-            transaction.query_sql_with_params(
-                "INSERT INTO vectors (id, coarse_cluster, fine_cluster, embedding) VALUES ($1, $2, $3, $4)",
-                &[Value::Int(id as i64), Value::Int((id % 100 / 10) as i64), Value::Int((id % 100) as i64),
-                    Value::Vector(Vector::new(&vector(id as u64, dimension, id % 100))?)],
-            )?;
-        }
-        transaction.commit()?;
-        let rows = count.min(first + 1000);
-        println!(
-            "{}",
-            json!({"phase": "ingest", "rows": rows, "elapsed_ns": started.elapsed().as_nanos()})
-        );
-        // Seal initial batches within the default live-row overlay envelope.
-        if rows.is_multiple_of(10_000) || rows == count {
-            let checkpoint = Instant::now();
-            db.checkpoint()?;
-            println!(
-                "{}",
-                json!({"phase": "ingest_checkpoint", "rows": rows,
-                "elapsed_ns": checkpoint.elapsed().as_nanos()})
-            );
-        }
-    }
+    ingest_canonical_vectors(&mut db, count, dimension, started)?;
     resources(&db, &governor, "source_checkpoint", started)?;
     let mut build = VectorIndexBuildOptions {
         memory_bytes: NonZeroUsize::new(memory).unwrap(),
@@ -695,6 +667,63 @@ pub(super) fn run(arguments: &[String]) -> Result<()> {
     drop(consumer);
     db.checkpoint()?;
     drop(db);
+    verify_cold_reopen(root, config, &governor, &build, &fixture, samples, lsg)
+}
+
+fn ingest_canonical_vectors(
+    db: &mut Database,
+    count: usize,
+    dimension: usize,
+    started: Instant,
+) -> Result<()> {
+    db.query_sql(&format!(
+        "CREATE TABLE vectors (id BIGINT PRIMARY KEY, coarse_cluster BIGINT, fine_cluster BIGINT, embedding VECTOR({dimension}))"
+    ))?;
+    db.query_sql("CREATE INDEX vectors_fine ON vectors (fine_cluster)")?;
+    db.query_sql("CREATE INDEX vectors_coarse ON vectors (coarse_cluster)")?;
+    for first in (0..count).step_by(1000) {
+        let mut transaction = db.begin_transaction()?;
+        for id in first..count.min(first + 1000) {
+            transaction.query_sql_with_params(
+                "INSERT INTO vectors (id, coarse_cluster, fine_cluster, embedding) VALUES ($1, $2, $3, $4)",
+                &[
+                    Value::Int(id as i64),
+                    Value::Int((id % 100 / 10) as i64),
+                    Value::Int((id % 100) as i64),
+                    Value::Vector(Vector::new(&vector(id as u64, dimension, id % 100))?),
+                ],
+            )?;
+        }
+        transaction.commit()?;
+        let rows = count.min(first + 1000);
+        println!(
+            "{}",
+            json!({"phase": "ingest", "rows": rows, "elapsed_ns": started.elapsed().as_nanos()})
+        );
+        // Seal initial batches within the default live-row overlay envelope.
+        if rows.is_multiple_of(10_000) || rows == count {
+            let checkpoint = Instant::now();
+            db.checkpoint()?;
+            println!(
+                "{}",
+                json!({"phase": "ingest_checkpoint", "rows": rows,
+                "elapsed_ns": checkpoint.elapsed().as_nanos()})
+            );
+        }
+    }
+    Ok(())
+}
+
+fn verify_cold_reopen(
+    root: &Path,
+    config: DatabaseConfig,
+    governor: &RuntimeGovernor,
+    build: &VectorIndexBuildOptions,
+    fixture: &Fixture,
+    samples: usize,
+    lsg: bool,
+) -> Result<()> {
+    let destination = root.join("index");
     let started = Instant::now();
     let mut db = Database::open_with_config(root, config)?;
     db.set_runtime_governor(governor.clone());
@@ -714,26 +743,18 @@ pub(super) fn run(arguments: &[String]) -> Result<()> {
     {
         return Err("cold reopen changed the graph construction settings".into());
     }
-    resources(&db, &governor, "cold_reopen", started)?;
+    resources(&db, governor, "cold_reopen", started)?;
     let permit = db.search_projection_consumer_read_permit(
         RuntimeWorkRequest::foreground_query(256 << 20, 4 << 20).with_io_wave_slots(1),
     )?;
     let read = db
         .begin_read_transaction()?
         .bind_vector_index(&consumer, &permit)?;
-    qualify(
-        &read,
-        &permit,
-        &fixture,
-        false,
-        samples,
-        "cold_reopen",
-        None,
-    )?;
+    qualify(&read, &permit, fixture, false, samples, "cold_reopen", None)?;
     println!(
         "{}",
-        json!({"phase": "canonical_complete", "count": count, "dimension": dimension,
-        "lsg": lsg, "changed_keys": changes, "source_epoch": read.source_epoch(), "generation": read.generation()})
+        json!({"phase": "canonical_complete", "count": fixture.count, "dimension": fixture.dimension,
+        "lsg": lsg, "changed_keys": fixture.changes.len(), "source_epoch": read.source_epoch(), "generation": read.generation()})
     );
     Ok(())
 }

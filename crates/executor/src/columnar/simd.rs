@@ -403,13 +403,14 @@ mod avx2 {
     #[target_feature(enable = "avx2")]
     pub(super) unsafe fn compare_bool_64(ptr: *const u8, expected: u8) -> u64 {
         let exp = _mm256_set1_epi8(expected as i8);
-        // SAFETY: caller guarantees 64 readable bytes from `ptr`.
+        // SAFETY: caller guarantees 64 readable bytes from `ptr` and AVX2 is enabled.
         let lo = unsafe {
             _mm256_movemask_epi8(_mm256_cmpeq_epi8(
                 _mm256_loadu_si256(ptr.cast::<__m256i>()),
                 exp,
             )) as u32 as u64
         };
+        // SAFETY: caller guarantees 64 readable bytes from `ptr`, so `ptr.add(32)` has 32 readable bytes and AVX2 is enabled.
         let hi = unsafe {
             _mm256_movemask_epi8(_mm256_cmpeq_epi8(
                 _mm256_loadu_si256(ptr.add(32).cast::<__m256i>()),

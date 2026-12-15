@@ -99,7 +99,7 @@ impl RetainedArrowStream {
     }
     /// Metadata observation does not request/prefetch another batch.
     pub fn profile(&self) -> RetainedQueryProfile {
-        // into_cursor consumes self, so a live typed stream retains its cursor.
+        // SAFETY: `into_cursor` and `into_raw` consume `self`, so `private_data` points to a live `StreamOwner`.
         let owner = unsafe { &*self.0.private_data.cast::<StreamOwner>() };
         let state = owner
             .state
@@ -108,7 +108,7 @@ impl RetainedArrowStream {
         state.cursor.as_ref().expect("active stream").profile()
     }
     pub fn status(&self) -> RetainedQueryStatus {
-        // into_cursor consumes self, so a live typed stream retains its cursor.
+        // SAFETY: `into_cursor` and `into_raw` consume `self`, so `private_data` points to a live `StreamOwner`.
         let owner = unsafe { &*self.0.private_data.cast::<StreamOwner>() };
         let state = owner
             .state
@@ -125,6 +125,7 @@ impl RetainedArrowStream {
     pub fn into_cursor(mut self) -> RetainedQueryCursor {
         self.0.release = None;
         let pointer = std::mem::replace(&mut self.0.private_data, ptr::null_mut());
+        // SAFETY: `RetainedArrowStream` exclusively owns this `Box<StreamOwner>` and cleared `release` above.
         let owner = unsafe { Box::from_raw(pointer.cast::<StreamOwner>()) };
         let StreamOwner { state, _lease } = *owner;
         let cursor = state
@@ -139,6 +140,7 @@ impl RetainedArrowStream {
 impl Drop for RetainedArrowStream {
     fn drop(&mut self) {
         if let Some(release) = self.0.release {
+            // SAFETY: `self.0` is an unreleased Arrow C stream owned exclusively by `self`.
             unsafe { release(&mut self.0) };
         }
     }
@@ -245,17 +247,21 @@ impl ErrorText {
 // Safety: Arrow consumers supply aligned live descriptors and serialize release
 // against callbacks. The mutex additionally serializes demanded source pulls.
 unsafe fn owner<'a>(stream: *mut ArrowArrayStream) -> Option<&'a StreamOwner> {
+    // SAFETY: caller upholds Arrow C Stream FFI contract that `stream` is null or valid for read.
     let stream = unsafe { stream.as_ref()? };
     if stream.release.is_none() || stream.private_data.is_null() {
         return None;
     }
+    // SAFETY: an unreleased stream exported by `RetainedArrowStream` holds a live `Box<StreamOwner>`.
     unsafe { stream.private_data.cast::<StreamOwner>().as_ref() }
 }
 unsafe extern "C" fn get_schema(stream: *mut ArrowArrayStream, output: *mut ArrowSchema) -> c_int {
     if output.is_null() {
         return 22;
     }
+    // SAFETY: Arrow C Stream contract guarantees non-null `output` is writable for `ArrowSchema`.
     unsafe { output.write(ArrowSchema::default()) };
+    // SAFETY: caller upholds Arrow C Stream FFI contract for `stream` lifetime and serialization.
     let Some(owner) = (unsafe { owner(stream) }) else {
         return 22;
     };
@@ -278,6 +284,7 @@ unsafe extern "C" fn get_schema(stream: *mut ArrowArrayStream, output: *mut Arro
     match result {
         Ok(Ok(schema)) => {
             state.message.clear();
+            // SAFETY: `output` was validated non-null and is writable per Arrow C Stream FFI contract.
             unsafe { output.write(schema.into_raw()) };
             0
         }
@@ -314,7 +321,9 @@ unsafe extern "C" fn get_next(stream: *mut ArrowArrayStream, output: *mut ArrowA
     if output.is_null() {
         return 22;
     }
+    // SAFETY: Arrow C Stream contract guarantees non-null `output` is writable for `ArrowArray`.
     unsafe { output.write(ArrowArray::default()) };
+    // SAFETY: caller upholds Arrow C Stream FFI contract for `stream` lifetime and serialization.
     let Some(owner) = (unsafe { owner(stream) }) else {
         return 22;
     };
@@ -360,6 +369,7 @@ unsafe extern "C" fn get_next(stream: *mut ArrowArrayStream, output: *mut ArrowA
     match result {
         Ok(Ok(Some(array))) => {
             state.message.clear();
+            // SAFETY: `output` was validated non-null and is writable per Arrow C Stream FFI contract.
             unsafe { output.write(array) };
             0
         }
@@ -392,6 +402,7 @@ unsafe extern "C" fn get_next(stream: *mut ArrowArrayStream, output: *mut ArrowA
     }
 }
 unsafe extern "C" fn get_last_error(stream: *mut ArrowArrayStream) -> *const c_char {
+    // SAFETY: caller upholds Arrow C Stream FFI contract for `stream` lifetime and serialization.
     let Some(owner) = (unsafe { owner(stream) }) else {
         return ptr::null();
     };
@@ -407,10 +418,12 @@ unsafe extern "C" fn get_last_error(stream: *mut ArrowArrayStream) -> *const c_c
 }
 unsafe extern "C" fn release_stream(stream: *mut ArrowArrayStream) {
     let _ = catch_unwind(AssertUnwindSafe(|| {
+        // SAFETY: Arrow C Stream contract guarantees `stream` is null or exclusively writable for release.
         if let Some(stream) = unsafe { stream.as_mut() }
             && stream.release.take().is_some()
         {
             let data = std::mem::replace(&mut stream.private_data, ptr::null_mut());
+            // SAFETY: `release` was taken once above, transferring sole ownership of `Box<StreamOwner>`.
             unsafe {
                 drop(Box::from_raw(data.cast::<StreamOwner>()));
             }

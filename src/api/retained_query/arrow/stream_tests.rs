@@ -11,15 +11,38 @@ fn pointer(stream: &RetainedArrowStream) -> *mut ArrowArrayStream {
 }
 fn pull(stream: &RetainedArrowStream) -> (i32, ArrowArray) {
     let mut array = ArrowArray::default();
+    // SAFETY: `stream` is live and `array` is writable per Arrow C Stream FFI contract.
     let code = unsafe { stream.descriptor().get_next.unwrap()(pointer(stream), &mut array) };
     (code, array)
 }
+fn fetch_schema(stream: &RetainedArrowStream) -> (i32, ArrowSchema) {
+    let mut schema = ArrowSchema::default();
+    // SAFETY: `stream` is live and `schema` is writable per Arrow C Stream FFI contract.
+    let code = unsafe { stream.descriptor().get_schema.unwrap()(pointer(stream), &mut schema) };
+    (code, schema)
+}
+fn release_schema(schema: &mut ArrowSchema) {
+    if let Some(release) = schema.release {
+        // SAFETY: `schema` is an unreleased Arrow C schema owned by the test caller.
+        unsafe { release(schema) };
+    }
+}
+fn last_error_message(stream: &RetainedArrowStream) -> String {
+    // SAFETY: `stream` is live and `get_last_error` returns a valid NUL-terminated C string.
+    let ptr = unsafe { stream.descriptor().get_last_error.unwrap()(pointer(stream)) };
+    // SAFETY: `ptr` was returned by `get_last_error` on the live `stream`.
+    unsafe { CStr::from_ptr(ptr) }
+        .to_string_lossy()
+        .into_owned()
+}
 fn release_array(array: &mut ArrowArray) {
     if let Some(release) = array.release {
+        // SAFETY: `array` is an unreleased Arrow C array owned by the test caller.
         unsafe { release(array) };
     }
 }
 fn values(array: &ArrowArray) -> Vec<i64> {
+    // SAFETY: `array` is a live exported batch whose first child is an `i64` column.
     unsafe {
         let column = *array.children;
         std::slice::from_raw_parts(
@@ -79,9 +102,7 @@ fn assert_stream_host_capacity_shrink_is_terminal(schema_first: bool) {
     let stream = cursor.into_arrow_stream(32 * 1024).unwrap();
     shrink_host_below_live_stream(&governor);
     let code = if schema_first {
-        let mut schema = ArrowSchema::default();
-        let code =
-            unsafe { stream.descriptor().get_schema.unwrap()(pointer(&stream), &mut schema) };
+        let (code, schema) = fetch_schema(&stream);
         assert!(schema.release.is_none());
         code
     } else {
@@ -137,11 +158,8 @@ fn completed_stream_remains_eof_after_a_later_schema_capacity_failure() {
     assert_eq!(stream.status(), RetainedQueryStatus::Completed);
     let visited = stream.profile().visited_rows;
     shrink_host_below_live_stream(&governor);
-    let mut schema = ArrowSchema::default();
-    assert_ne!(
-        unsafe { stream.descriptor().get_schema.unwrap()(pointer(&stream), &mut schema) },
-        0
-    );
+    let (code, schema) = fetch_schema(&stream);
+    assert_ne!(code, 0);
     assert!(schema.release.is_none());
     assert_eq!(stream.status(), RetainedQueryStatus::Completed);
     let (code, array) = pull(&stream);
@@ -306,15 +324,12 @@ fn stream_metadata_long_schema_and_empty_source_fit_the_complete_protocol() {
         );
         let boundary = largest_admitted_stream_wrapper(&mut cursor, 128 * 1024);
         let stream = RetainedArrowStream::try_take_cursor(&mut cursor, boundary, None).unwrap();
-        let mut schema = ArrowSchema::default();
-        assert_eq!(
-            unsafe { stream.descriptor().get_schema.unwrap()(pointer(&stream), &mut schema) },
-            0
-        );
+        let (code, mut schema) = fetch_schema(&stream);
+        assert_eq!(code, 0);
         assert!(schema.release.is_some());
         assert_eq!(schema.n_children, 3);
         assert_eq!(stream.profile().visited_rows, 0);
-        unsafe { schema.release.unwrap()(&mut schema) };
+        release_schema(&mut schema);
         let (code, mut array) = pull(&stream);
         assert_eq!(code, 0);
         if !empty {
@@ -339,11 +354,8 @@ fn stream_creation_schema_and_stopped_consumer_do_not_pull_or_prefetch() {
         .unwrap();
     let stream = cursor.into_arrow_stream(0).unwrap();
     assert_eq!(stream.profile().visited_rows, 0);
-    let mut schema = ArrowSchema::default();
-    assert_eq!(
-        unsafe { stream.descriptor().get_schema.unwrap()(pointer(&stream), &mut schema) },
-        0
-    );
+    let (code, mut schema) = fetch_schema(&stream);
+    assert_eq!(code, 0);
     assert_eq!(stream.profile().visited_rows, 0);
     let (code, mut first) = pull(&stream);
     assert_eq!(code, 0);
@@ -358,7 +370,7 @@ fn stream_creation_schema_and_stopped_consumer_do_not_pull_or_prefetch() {
     drop(db);
     assert_eq!(values(&first), vec![2]);
     release_array(&mut first);
-    unsafe { schema.release.unwrap()(&mut schema) };
+    release_schema(&mut schema);
 }
 
 #[test]
@@ -380,12 +392,8 @@ fn two_slot_backpressure_is_error_before_advancement_and_release_allows_retry() 
     assert_eq!(code, 12);
     assert!(refused.release.is_none());
     assert_eq!(stream.profile().visited_rows, before.visited_rows);
-    let text = unsafe {
-        CStr::from_ptr(stream.descriptor().get_last_error.unwrap()(pointer(
-            &stream,
-        )))
-    };
-    assert!(text.to_string_lossy().contains("Backpressure"));
+    let text = last_error_message(&stream);
+    assert!(text.contains("Backpressure"));
     assert_eq!(values(&first), vec![2]);
     release_array(&mut first);
     let (code, mut third) = pull(&stream);
@@ -526,10 +534,9 @@ fn unusable_stream_protocol_preserves_cursor_and_concurrent_pulls_serialize() {
             .map(|_| {
                 scope.spawn(move || {
                     let mut array = ArrowArray::default();
-                    assert_eq!(
-                        unsafe { callback(address as *mut ArrowArrayStream, &mut array) },
-                        0
-                    );
+                    // SAFETY: `stream` outlives the scoped threads and `get_next` serializes internally via mutex.
+                    let code = unsafe { callback(address as *mut ArrowArrayStream, &mut array) };
+                    assert_eq!(code, 0);
                     let result = values(&array);
                     release_array(&mut array);
                     result
@@ -569,24 +576,15 @@ fn later_sparse_selection_keeps_earlier_arrays_provisional_and_readable() {
     assert_eq!(stream.status(), RetainedQueryStatus::Failed);
     assert_eq!(stream.profile().source_pinned_rows, 0);
     let before = stream.profile();
-    let mut schema = ArrowSchema::default();
-    assert_eq!(
-        unsafe { stream.descriptor().get_schema.unwrap()(pointer(&stream), &mut schema) },
-        0
-    );
-    unsafe { schema.release.unwrap()(&mut schema) };
+    let (code, mut schema) = fetch_schema(&stream);
+    assert_eq!(code, 0);
+    release_schema(&mut schema);
     let (code, refused) = pull(&stream);
     assert_eq!(code, 22);
     assert!(refused.release.is_none());
     assert_eq!(stream.profile(), before);
-    let text = unsafe {
-        CStr::from_ptr(stream.descriptor().get_last_error.unwrap()(pointer(
-            &stream,
-        )))
-    };
-    assert!(text
-        .to_string_lossy()
-        .contains("SelectionRequiresMaterialization"));
+    let text = last_error_message(&stream);
+    assert!(text.contains("SelectionRequiresMaterialization"));
     drop(stream);
     drop(db);
     assert_eq!(values(&first), vec![2]);
@@ -618,12 +616,9 @@ fn sparse_selection_and_late_budget_remain_terminal_after_schema_requests() {
     assert!(empty.release.is_none());
     assert_eq!(stream.status(), RetainedQueryStatus::Failed);
     assert_eq!(stream.profile().source_pinned_rows, 0);
-    let mut schema = ArrowSchema::default();
-    assert_eq!(
-        unsafe { stream.descriptor().get_schema.unwrap()(pointer(&stream), &mut schema) },
-        0
-    );
-    unsafe { schema.release.unwrap()(&mut schema) };
+    let (code, mut schema) = fetch_schema(&stream);
+    assert_eq!(code, 0);
+    release_schema(&mut schema);
     let (code, empty) = pull(&stream);
     assert_eq!(code, 22);
     assert!(empty.release.is_none());
@@ -648,12 +643,8 @@ fn sparse_selection_and_late_budget_remain_terminal_after_schema_requests() {
         let (code, empty) = pull(&stream);
         assert_eq!(code, 12);
         assert!(empty.release.is_none());
-        let text = unsafe {
-            CStr::from_ptr(stream.descriptor().get_last_error.unwrap()(pointer(
-                &stream,
-            )))
-        };
-        assert!(text.to_string_lossy().contains("ResultBudget"));
+        let text = last_error_message(&stream);
+        assert!(text.contains("ResultBudget"));
     }
     assert_eq!(values(&first), vec![2]);
     drop(stream);
@@ -676,17 +667,22 @@ fn module_owner_survives_moved_stream_and_independent_array_schema_release() {
     drop(module);
     let mut raw = stream.into_raw();
     let mut schema = ArrowSchema::default();
-    assert_eq!(unsafe { raw.get_schema.unwrap()(&mut raw, &mut schema) }, 0);
+    // SAFETY: `raw` is a live unreleased stream and `schema` is writable.
+    let schema_code = unsafe { raw.get_schema.unwrap()(&mut raw, &mut schema) };
+    assert_eq!(schema_code, 0);
     let mut array = ArrowArray::default();
-    assert_eq!(unsafe { raw.get_next.unwrap()(&mut raw, &mut array) }, 0);
+    // SAFETY: `raw` is a live unreleased stream and `array` is writable.
+    let next_code = unsafe { raw.get_next.unwrap()(&mut raw, &mut array) };
+    assert_eq!(next_code, 0);
     // Move the stream base before release; bookkeeping never uses its address.
     let mut moved = raw;
+    // SAFETY: `moved` is released exactly once here per Arrow C Stream ownership rules.
     unsafe { moved.release.unwrap()(&mut moved) };
     drop(db);
     assert!(weak.upgrade().is_some());
     release_array(&mut array);
     assert!(weak.upgrade().is_some());
-    unsafe { schema.release.unwrap()(&mut schema) };
+    release_schema(&mut schema);
     assert!(weak.upgrade().is_none());
 }
 
@@ -706,10 +702,10 @@ fn empty_selected_batch_is_not_arrow_eof_and_invalid_outputs_do_not_advance() {
         .unwrap()
         .into_arrow_stream(0)
         .unwrap();
-    assert_eq!(
-        unsafe { stream.descriptor().get_next.unwrap()(pointer(&stream), std::ptr::null_mut()) },
-        22
-    );
+    // SAFETY: `stream` is live; passing null `output` exercises the explicit null-output guard.
+    let code =
+        unsafe { stream.descriptor().get_next.unwrap()(pointer(&stream), std::ptr::null_mut()) };
+    assert_eq!(code, 22);
     assert_eq!(stream.profile().visited_rows, 0);
     let (code, mut empty) = pull(&stream);
     assert_eq!(code, 0);

@@ -237,7 +237,8 @@ impl BranchRuntimeCell {
         let admission = self.admission.lock().map_err(|_| {
             HawDBError::StorageIntegrity("deferred branch admission lock is poisoned".into())
         })?;
-        if let Some(runtime) = self.admitted.read(&self.publication)? {
+        let runtime = self.admitted.read(&self.publication)?;
+        if let Some(runtime) = runtime {
             return Ok(runtime);
         }
         let pending = self.pending.as_ref().ok_or_else(|| {

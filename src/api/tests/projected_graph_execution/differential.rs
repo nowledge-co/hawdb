@@ -227,12 +227,13 @@ impl Fixture {
         let epoch = self.db().commit_epoch();
         let expected = self.records();
         let db = self.db.as_ref().unwrap();
-        for rel_type in [
+        let rel_types = [
             None,
             db.runtime.get().unwrap().catalog.rel_type_id("LINK"),
             db.runtime.get().unwrap().catalog.rel_type_id("OTHER"),
             Some(RelTypeId(u32::MAX)),
-        ] {
+        ];
+        for rel_type in rel_types {
             let selected: Vec<_> = expected
                 .iter()
                 .filter(|record| rel_type.is_none_or(|kind| kind == record.rel_type))

@@ -166,8 +166,12 @@ cloned_instead_of_copied = "warn"
 dbg_macro = "warn"
 float_cmp_const = "warn"
 imprecise_flops = "warn"
+large_futures = "warn"
+large_stack_frames = "warn"
 rc_mutex = "warn"
+significant_drop_in_scrutinee = "warn"
 todo = "warn"
+undocumented_unsafe_blocks = "warn"
 unimplemented = "warn"
 
 [[bench]]

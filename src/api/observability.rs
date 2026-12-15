@@ -785,12 +785,13 @@ impl Database {
                     };
                 }
 
-                if let Some(plan) = compile_prepared_append_select_sql(
+                let plan = compile_prepared_append_select_sql(
                     &prepared.template,
                     parameters,
                     self.runtime.get()?.store.append_state(),
                     max_rows.unwrap_or(usize::MAX),
-                )? {
+                )?;
+                if let Some(plan) = plan {
                     let output = self.runtime.get()?.store.read_append_partition_bounded(
                         &plan.table,
                         &plan.partition,
@@ -802,12 +803,13 @@ impl Database {
                         project_append_rows(&plan, &output.rows)?,
                     )));
                 }
-                if let Some(plan) = compile_prepared_append_explain_sql(
+                let plan = compile_prepared_append_explain_sql(
                     &prepared.template,
                     parameters,
                     self.runtime.get()?.store.append_state(),
                     max_rows.unwrap_or(usize::MAX),
-                )? {
+                )?;
+                if let Some(plan) = plan {
                     let report = if plan.analyze {
                         Some(
                             self.runtime
