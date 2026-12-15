@@ -700,6 +700,22 @@ pub(super) enum SegmentFile {
     Vector,
 }
 
+#[cfg(not(feature = "vector-search"))]
+#[allow(clippy::too_many_arguments)]
+pub(in crate::out_of_core) fn open_segment_vector_projection(
+    _root: &Path,
+    _capture: Option<&root_registry::PendingCapture<'_, '_>>,
+    _cleanup_source: Option<&captured_cleanup::Source<'_>>,
+    _active_manifest: &SearchOutOfCoreManifestBody,
+    _manifest: &SearchOutOfCoreSegmentManifest,
+    _max_working_bytes: usize,
+    _admission: Option<&crate::build_memory::read::ReadAdmission<'_>>,
+    _max_artifact_read_bytes: u64,
+    _verify_vector_only: bool,
+) -> Result<Option<SegmentVectorProjection>> {
+    Ok(None)
+}
+
 impl SearchOutOfCoreSegmentReader {
     /// Names the artifact on an integrity error raised while reading `file`
     /// (its kind and file name, where the reader had not set them). Any other
@@ -788,6 +804,76 @@ impl std::ops::Deref for SearchOutOfCoreSegmentReader {
 
     fn deref(&self) -> &Self::Target {
         &self.0
+    }
+}
+
+#[cfg(feature = "vector-search")]
+pub(in crate::out_of_core) type SegmentVectorProjection = vector_reader::Projection;
+#[cfg(not(feature = "vector-search"))]
+pub(in crate::out_of_core) type SegmentVectorProjection = ();
+
+#[cfg(feature = "vector-search")]
+#[allow(clippy::too_many_arguments)]
+pub(in crate::out_of_core) fn open_segment_vector_projection(
+    root: &Path,
+    capture: Option<&root_registry::PendingCapture<'_, '_>>,
+    cleanup_source: Option<&captured_cleanup::Source<'_>>,
+    active_manifest: &SearchOutOfCoreManifestBody,
+    manifest: &SearchOutOfCoreSegmentManifest,
+    max_working_bytes: usize,
+    admission: Option<&crate::build_memory::read::ReadAdmission<'_>>,
+    max_artifact_read_bytes: u64,
+    verify_vector_only: bool,
+) -> Result<Option<SegmentVectorProjection>> {
+    let captured_vector_file = match (
+        capture,
+        cleanup_source,
+        manifest.rabitq_artifact_file.as_deref(),
+    ) {
+        (Some(capture), _, Some(name)) => Some(
+            capture.open_artifact(
+                name,
+                manifest
+                    .objects
+                    .rabitq
+                    .expect("validated vector reference")
+                    .reference(),
+            )?,
+        ),
+        (_, Some(source), Some(name)) => Some(match admission {
+            Some(admission) => source.open_admitted(
+                name,
+                manifest.objects.rabitq.expect("validated vector reference"),
+                admission,
+            )?,
+            None => source.open(
+                name,
+                manifest.objects.rabitq.expect("validated vector reference"),
+            )?,
+        }),
+        _ => None,
+    };
+    if verify_vector_only {
+        vector_reader::verify_for_cleanup(
+            root,
+            active_manifest,
+            manifest,
+            max_working_bytes,
+            admission,
+            max_artifact_read_bytes,
+            captured_vector_file,
+        )?;
+        Ok(None)
+    } else {
+        vector_reader::open(
+            root,
+            active_manifest,
+            manifest,
+            max_working_bytes,
+            admission,
+            max_artifact_read_bytes,
+            captured_vector_file,
+        )
     }
 }
 
@@ -1706,6 +1792,22 @@ impl SearchOutOfCoreLayoutBody {
     }
 }
 
+#[cfg(not(feature = "vector-search"))]
+#[allow(clippy::too_many_arguments)]
+pub(in crate::out_of_core) fn open_segment_vector_projection(
+    _root: &Path,
+    _capture: Option<&root_registry::PendingCapture<'_, '_>>,
+    _cleanup_source: Option<&captured_cleanup::Source<'_>>,
+    _active_manifest: &SearchOutOfCoreManifestBody,
+    _manifest: &SearchOutOfCoreSegmentManifest,
+    _max_working_bytes: usize,
+    _admission: Option<&crate::build_memory::read::ReadAdmission<'_>>,
+    _max_artifact_read_bytes: u64,
+    _verify_vector_only: bool,
+) -> Result<Option<SegmentVectorProjection>> {
+    Ok(None)
+}
+
 impl SearchOutOfCoreSegmentReader {
     fn validate_pinned_paths(
         &self,
@@ -2219,6 +2321,8 @@ impl SearchOutOfCoreSegmentReader {
                             })
                             .transpose()?
                     },
+                    captured_object: (cleanup_source.is_some() || capture.is_some())
+                        .then_some(manifest.objects.lexical_payload.reference()),
                     root,
                     identity: crate::lexical_projection::ReaderIdentity {
                         source_epoch: manifest.source_graph_commit_epoch,
@@ -2235,7 +2339,7 @@ impl SearchOutOfCoreSegmentReader {
                 &lexical_manifest_bytes,
             )?,
             None if cleanup_source.is_some() => {
-                LexicalProjectionReader::load_captured_manifest_bytes(
+                LexicalProjectionReader::load_captured_manifest_bytes_with_object(
                     &lexical_manifest_bytes,
                     manifest.source_graph_commit_epoch,
                     lexical_analyzer_digest(analyzer_lexicon),
@@ -2248,6 +2352,7 @@ impl SearchOutOfCoreSegmentReader {
                         manifest.objects.lexical_payload,
                     )?,
                     manifest.objects.lexical_generation,
+                    Some(manifest.objects.lexical_payload.reference()),
                 )?
                 .map(|reader| {
                     Arc::into_inner(reader).ok_or_else(|| {
@@ -2301,57 +2406,17 @@ impl SearchOutOfCoreSegmentReader {
         drop(lexical_path);
 
         #[cfg(feature = "vector-search")]
-        let captured_vector_file = match (
+        let rabitq_projection = open_segment_vector_projection(
+            root,
             capture,
             cleanup_source,
-            manifest.rabitq_artifact_file.as_deref(),
-        ) {
-            (Some(capture), _, Some(name)) => Some(
-                capture.open_artifact(
-                    name,
-                    manifest
-                        .objects
-                        .rabitq
-                        .expect("validated vector reference")
-                        .reference(),
-                )?,
-            ),
-            (_, Some(source), Some(name)) => Some(match admission {
-                Some(admission) => source.open_admitted(
-                    name,
-                    manifest.objects.rabitq.expect("validated vector reference"),
-                    admission,
-                )?,
-                None => source.open(
-                    name,
-                    manifest.objects.rabitq.expect("validated vector reference"),
-                )?,
-            }),
-            _ => None,
-        };
-        #[cfg(feature = "vector-search")]
-        let rabitq_projection = if verify_vector_only {
-            vector_reader::verify_for_cleanup(
-                root,
-                active_manifest,
-                manifest,
-                config.max_vector_search_working_bytes.get(),
-                admission,
-                max_artifact_read_bytes,
-                captured_vector_file,
-            )?;
-            None
-        } else {
-            vector_reader::open(
-                root,
-                active_manifest,
-                manifest,
-                config.max_vector_search_working_bytes.get(),
-                admission,
-                max_artifact_read_bytes,
-                captured_vector_file,
-            )?
-        };
+            active_manifest,
+            manifest,
+            config.max_vector_search_working_bytes.get(),
+            admission,
+            max_artifact_read_bytes,
+            verify_vector_only,
+        )?;
         #[cfg(not(feature = "vector-search"))]
         if let Some(context) = admission {
             if let Some(name) = manifest.rabitq_artifact_file.as_deref() {
@@ -2463,23 +2528,32 @@ impl SearchOutOfCoreSegmentReader {
         ordinal: u64,
         task: Option<&crate::RuntimeTaskContext>,
     ) -> Result<Option<Vec<f32>>> {
+        self.read_external_embedding_by_ordinal_with(None, ordinal, task)
+    }
+
+    pub(in crate::out_of_core) fn read_external_embedding_by_ordinal_with(
+        &self,
+        external_projection: Option<&SegmentVectorProjection>,
+        ordinal: u64,
+        task: Option<&crate::RuntimeTaskContext>,
+    ) -> Result<Option<Vec<f32>>> {
         #[cfg(feature = "vector-search")]
         {
-            if let Some(vector_reader::Projection::DiskAnn(graph)) = &self.rabitq_projection {
+            if let Some(projection) = external_projection.or(self.rabitq_projection.as_ref()) {
                 let mut out = Vec::new();
-                let found = graph
-                    .read_embedding_by_id(ordinal, &mut out, task)
-                    .map_err(|error| {
+                if let Some(found) = projection.read_diskann_embedding(ordinal, &mut out, task) {
+                    let found = found.map_err(|error| {
                         HawDBError::or_stop(&error, || {
                             HawDBError::Storage(format!(
                                 "search DiskANN external vector read failed: {error}"
                             ))
                         })
                     })?;
-                return Ok(found.then_some(out));
+                    return Ok(found.then_some(out));
+                }
             }
         }
-        let _ = (ordinal, task);
+        let _ = (external_projection, ordinal, task);
         Ok(None)
     }
 
@@ -2492,6 +2566,17 @@ impl SearchOutOfCoreSegmentReader {
         dimension: Option<usize>,
         ids: Option<&BTreeSet<&str>>,
         task: Option<&crate::RuntimeTaskContext>,
+    ) -> Result<BTreeMap<String, Vec<f32>>> {
+        self.read_external_embeddings_by_ids_with(segment, dimension, ids, task, None)
+    }
+
+    pub(in crate::out_of_core) fn read_external_embeddings_by_ids_with(
+        &self,
+        segment: &SearchSegmentDescriptorEntry,
+        dimension: Option<usize>,
+        ids: Option<&BTreeSet<&str>>,
+        task: Option<&crate::RuntimeTaskContext>,
+        external_projection: Option<&SegmentVectorProjection>,
     ) -> Result<BTreeMap<String, Vec<f32>>> {
         let layout = self
             .layout
@@ -2521,7 +2606,9 @@ impl SearchOutOfCoreSegmentReader {
             &mut source,
             expected,
             |_, id| Ok(ids.is_none_or(|wanted| wanted.contains(id))),
-            |ordinal| self.read_external_embedding_by_ordinal(ordinal, task),
+            |ordinal| {
+                self.read_external_embedding_by_ordinal_with(external_projection, ordinal, task)
+            },
             |document| {
                 resolved.insert(document.id.clone(), document.embedding.clone());
                 Ok(())
@@ -5635,6 +5722,7 @@ fn load_artifact_closure_with_context(
             admission: admission.map(|admission| (admission, max_artifact_read_bytes)),
             source: validation_source.or(cleanup_source),
             capture,
+            active_manifest: Some(&manifest),
             segment_manifests: Some(&manifest.segments),
             cache_mode: target_cache_mode,
         },

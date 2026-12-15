@@ -2139,6 +2139,129 @@ fn upgraded_v6_and_v5_profiles_survive_ordinary_writes_compaction_and_reopen() {
     }
 }
 
+#[cfg(feature = "vector-search")]
+#[test]
+fn compact_deduplicated_diskann_mutations_reclaim_superseded_generations() {
+    let dir = TempDir::new("compact-dedup-cleanup");
+    let docs = sample_memory_documents(32, 64);
+    let backend = Some(hawdb_core::VectorIndexBackend::default());
+
+    let mut initial = SearchOutOfCoreGenerationWriter::create(
+        &dir.0,
+        SearchOutOfCoreGenerationBuildOptions {
+            vector_backend: backend,
+            source_graph_commit_epoch: Some(1),
+            ..Default::default()
+        },
+    )
+    .unwrap()
+    .with_storage_format(SearchOutOfCoreStorageFormat::CompactDeduplicated);
+    for doc in &docs[..24] {
+        initial.push(doc.clone()).unwrap();
+    }
+    initial.finish().unwrap();
+
+    // Create a mutation run targeting segment 0 (which stores embeddings only in
+    // HDANN002 + ID-only HDVSEG03), then compact and publish another delta so
+    // previous/superseded generations trigger full cleanup verification.
+    let reader = SearchOutOfCoreReader::open(&dir.0).unwrap();
+    let mut updated = docs[3].clone();
+    updated.content = "Updated content for CompactDeduplicated DiskANN cleanup test".into();
+    let mut delta = SearchOutOfCoreGenerationWriter::prepare_streamed_delta(
+        &reader,
+        SearchOutOfCoreGenerationBuildOptions {
+            vector_backend: backend,
+            source_graph_commit_epoch: Some(2),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    upsert_document(&mut delta, updated).unwrap();
+    delta.delete(&docs[7].id).unwrap();
+    upsert_document(&mut delta, docs[24].clone()).unwrap();
+    delta.finish().unwrap();
+    drop(reader);
+
+    let after_delta = SearchOutOfCoreReader::open(&dir.0).unwrap();
+    assert!(!after_delta.manifest.mutation_runs.is_empty());
+    let policy = crate::SearchOutOfCoreSegmentCompactionPolicy::new(
+        std::num::NonZeroUsize::new(2).unwrap(),
+        std::num::NonZeroU64::new(256 * 1024 * 1024).unwrap(),
+    )
+    .unwrap();
+    let compact_report = SearchOutOfCoreGenerationWriter::compact_segments(
+        &after_delta,
+        policy,
+        SearchOutOfCoreGenerationBuildOptions {
+            vector_backend: backend,
+            ..Default::default()
+        },
+    )
+    .unwrap()
+    .expect("compaction must merge initial + delta segments");
+    drop(after_delta);
+    let compact_cleanup = compact_report.build().cleanup_outcome();
+    assert!(
+        !compact_cleanup.closure_unverified,
+        "compaction cleanup failed verification: {compact_cleanup:?}"
+    );
+
+    // One more write pushes generations 1 and 2 older than `current - 1`,
+    // forcing cleanup to verify `previous` (which still carries mutation runs)
+    // and reclaim superseded generations on disk.
+    let reader2 = SearchOutOfCoreReader::open(&dir.0).unwrap();
+    let mut delta2 = SearchOutOfCoreGenerationWriter::prepare_streamed_delta(
+        &reader2,
+        SearchOutOfCoreGenerationBuildOptions {
+            vector_backend: backend,
+            source_graph_commit_epoch: Some(3),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let mut updated2 = docs[5].clone();
+    updated2.content = "Second update after compaction".into();
+    upsert_document(&mut delta2, updated2).unwrap();
+    upsert_document(&mut delta2, docs[25].clone()).unwrap();
+    let (_, build2, _) = delta2.finish().unwrap();
+    drop(reader2);
+    let cleanup2 = build2.cleanup_outcome();
+
+    assert!(
+        !cleanup2.closure_unverified,
+        "post-compaction cleanup must verify closure with mutation runs: {cleanup2:?}"
+    );
+    assert!(
+        !cleanup2.retry_required,
+        "post-compaction cleanup must complete without retry: {cleanup2:?}"
+    );
+    assert!(
+        cleanup2.deleted_files > 0,
+        "superseded generation files must be deleted: {cleanup2:?}"
+    );
+
+    // Explicitly verify a second cleanup pass under a lease succeeds with 0
+    // unverified failures even while mutation runs remain active.
+    let reader3 = SearchOutOfCoreReader::open(&dir.0).unwrap();
+    assert!(!reader3.manifest.mutation_runs.is_empty());
+    drop(reader3);
+    let reader4 = SearchOutOfCoreReader::open(&dir.0).unwrap();
+    let mut extra_delta = SearchOutOfCoreGenerationWriter::prepare_streamed_delta(
+        &reader4,
+        SearchOutOfCoreGenerationBuildOptions {
+            vector_backend: backend,
+            source_graph_commit_epoch: Some(4),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    upsert_document(&mut extra_delta, docs[26].clone()).unwrap();
+    let (_, build3, _) = extra_delta.finish().unwrap();
+    drop(reader4);
+    let cleanup3 = build3.cleanup_outcome();
+    assert!(!cleanup3.closure_unverified, "{cleanup3:?}");
+}
+
 #[test]
 fn mixed_legacy_and_upgraded_segments_preserve_profile_through_writes_and_compaction() {
     let all_docs = sample_memory_documents(24, 64);
