@@ -200,6 +200,7 @@ fn report_json_preserves_complete_field_set_and_provenance() {
         "retriever_candidate_score_sources",
         "retriever_final_score_sources",
         "fallback_reason_codes",
+        "text_query_terms_reduced",
         "empty_reason_codes",
         "truncation_reason_codes",
         "projection_full_reindex_needed",

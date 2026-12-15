@@ -232,6 +232,15 @@ impl LexicalProjectionReader {
             manifest,
             file: Arc::new(file),
             config,
+            runtime_max_query_terms: std::sync::atomic::AtomicUsize::new(
+                config.max_query_terms.get(),
+            ),
+            runtime_max_query_analyzed_terms: std::sync::atomic::AtomicUsize::new(
+                config.max_query_analyzed_terms.get(),
+            ),
+            runtime_query_term_policy: std::sync::atomic::AtomicU8::new(
+                config.query_term_policy.to_u8(),
+            ),
             required_term_bytes,
             producer_references: None,
             _build_memory: None,

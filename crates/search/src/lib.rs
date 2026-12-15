@@ -605,6 +605,15 @@ pub struct SearchResultSet<H = SearchHit> {
     pub projection_freshness: SearchProjectionFreshness,
 }
 
+impl<H> SearchResultSet<H> {
+    /// Whether the lexical query exceeded `max_query_terms` and was reduced
+    /// to its most selective terms.
+    pub fn text_query_terms_reduced(&self) -> bool {
+        self.fallback_reason_codes
+            .contains(&SearchFallbackReasonCode::TextQueryTermsReduced)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct SearchScoredCandidate {
     pub id: String,
@@ -1954,6 +1963,7 @@ impl SearchIndex {
     /// snapshot-free search scores every analyzed term. Not persisted.
     pub fn with_lexical_query_term_policy(mut self, policy: LexicalQueryTermPolicy) -> Self {
         self.lexical_config.query_term_policy = policy;
+        self.sync_lexical_projection_query_config();
         self
     }
 
@@ -1961,6 +1971,45 @@ impl SearchIndex {
     /// it is not persisted: a reopened index starts at `Exact`.
     pub fn set_lexical_query_term_policy(&mut self, policy: LexicalQueryTermPolicy) {
         self.lexical_config.query_term_policy = policy;
+        self.sync_lexical_projection_query_config();
+    }
+
+    /// Maximum scored lexical terms per query on this resident index (`64` by default).
+    pub fn max_lexical_query_terms(&self) -> NonZeroUsize {
+        self.lexical_config.max_query_terms
+    }
+
+    /// Active lexical query-term reduction policy on this resident index.
+    pub fn lexical_query_term_policy(&self) -> LexicalQueryTermPolicy {
+        self.lexical_config.query_term_policy
+    }
+
+    /// Overrides the maximum scored lexical terms per query (`64` by default).
+    ///
+    /// When set above the default distinct analyzed-term cap (`1024`), the
+    /// analyzed-term bound scales up to `max(1024, max_terms)` so larger caps
+    /// are reachable without a separate analyzed-term knob; queries exceeding
+    /// that analyzed bound remain refused. Not persisted.
+    pub fn with_max_lexical_query_terms(mut self, max_terms: NonZeroUsize) -> Self {
+        self.lexical_config.max_query_terms = max_terms;
+        self.sync_lexical_projection_query_config();
+        self
+    }
+
+    /// Sets [`Self::with_max_lexical_query_terms`] in place. Not persisted.
+    pub fn set_max_lexical_query_terms(&mut self, max_terms: NonZeroUsize) {
+        self.lexical_config.max_query_terms = max_terms;
+        self.sync_lexical_projection_query_config();
+    }
+
+    fn sync_lexical_projection_query_config(&self) {
+        let projection = self
+            .lexical_projection
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(reader) = projection.as_ref() {
+            reader.set_query_term_config(self.lexical_config);
+        }
     }
 
     pub fn with_analyzer_lexicon(mut self, analyzer_lexicon: SearchAnalyzerLexicon) -> Self {
@@ -1982,6 +2031,7 @@ impl SearchIndex {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         let reader = projection.as_ref()?;
+        reader.set_query_term_config(self.lexical_config);
         // Keep the reader locked until its delta is captured: checkpoint replaces both.
         let delta = self
             .lexical_delta
@@ -4377,6 +4427,7 @@ impl SearchIndex {
                 &mut query_terms,
                 delta,
                 self.lexical_config.max_term_bytes,
+                self.lexical_config.max_query_terms,
                 self.lexical_config.query_term_policy,
                 None,
             )?;

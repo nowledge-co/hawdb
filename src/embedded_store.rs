@@ -15,8 +15,8 @@
 //! Embedded graph and search-projection coordination for host applications.
 
 use crate::search::{
-    AdaptiveVectorSearchOptions, CompressedVectorSearchMode, SearchFallbackReasonCode,
-    SearchLexicalProductionQualificationReport, SearchOutOfCoreConfig,
+    AdaptiveVectorSearchOptions, CompressedVectorSearchMode, LexicalQueryTermPolicy,
+    SearchFallbackReasonCode, SearchLexicalProductionQualificationReport, SearchOutOfCoreConfig,
     SearchOutOfCoreDocumentLookup, SearchOutOfCoreHydrationOutput, SearchOutOfCoreMetrics,
     SearchOutOfCoreReader, SearchProjectionKind, SearchQueryOptions, SearchRangeReadConfig,
     VectorRecallProductionQualificationReport, VectorRecallValidationOptions,
@@ -368,6 +368,21 @@ pub struct EmbeddedStoreOpenOptions {
     /// mapped from immutable read-only vector artifacts (`FileProjection`,
     /// `FileDiskAnn`) after each vector search completes. Default `false`.
     pub release_mapped_pages_after_search: bool,
+    /// Policy for lexical queries exceeding `max_lexical_query_terms`.
+    ///
+    /// Defaults to [`LexicalQueryTermPolicy::MostSelective`] on the embedded
+    /// store path so long natural-language queries score the most selective
+    /// terms (reported via `SearchCandidateReport::text_query_terms_reduced` and
+    /// `"text_query_terms_reduced"` in `fallback_reason_codes`) instead of
+    /// failing. Pass [`LexicalQueryTermPolicy::Exact`] to refuse such queries.
+    /// Queries exceeding `max_query_analyzed_terms` (`1024`, raised to
+    /// `max_lexical_query_terms` when configured larger) remain refused to keep
+    /// normalization bounded.
+    pub lexical_query_term_policy: LexicalQueryTermPolicy,
+    /// Optional override for the maximum scored lexical terms per query on the
+    /// embedded store path (`64` by default). When configured above `1024`, the
+    /// analyzed-term bound increases to `max(1024, max_terms)`.
+    pub max_lexical_query_terms: Option<std::num::NonZeroUsize>,
     pub system_schema_registries: Vec<crate::SchemaMigrationRegistry>,
     /// Relational tables the host declares never feed its search projection.
     /// See [`Self::with_non_projection_relational_tables`].
@@ -441,6 +456,8 @@ impl EmbeddedStoreOpenOptions {
             retrieval_projection_advisor: RetrievalProjectionAdvisor::default(),
             search_range_read_config: None,
             release_mapped_pages_after_search: false,
+            lexical_query_term_policy: LexicalQueryTermPolicy::MostSelective,
+            max_lexical_query_terms: None,
             system_schema_registries: Vec::new(),
             non_projection_relational_tables: Vec::new(),
             externally_owned_search_kinds: BTreeSet::new(),
@@ -486,6 +503,8 @@ impl EmbeddedStoreOpenOptions {
             retrieval_projection_advisor: RetrievalProjectionAdvisor::default(),
             search_range_read_config: None,
             release_mapped_pages_after_search: false,
+            lexical_query_term_policy: LexicalQueryTermPolicy::MostSelective,
+            max_lexical_query_terms: None,
             system_schema_registries: Vec::new(),
             non_projection_relational_tables: Vec::new(),
             externally_owned_search_kinds: BTreeSet::new(),
@@ -514,6 +533,8 @@ impl EmbeddedStoreOpenOptions {
             retrieval_projection_advisor: RetrievalProjectionAdvisor::default(),
             search_range_read_config: None,
             release_mapped_pages_after_search: false,
+            lexical_query_term_policy: LexicalQueryTermPolicy::MostSelective,
+            max_lexical_query_terms: None,
             system_schema_registries: Vec::new(),
             non_projection_relational_tables: Vec::new(),
             externally_owned_search_kinds: BTreeSet::new(),
@@ -732,6 +753,30 @@ impl EmbeddedStoreOpenOptions {
     ) -> Self {
         self.release_mapped_pages_after_search = release_mapped_pages_after_search;
         self
+    }
+
+    /// Sets how embedded lexical queries exceeding the scored-term cap are
+    /// handled. Defaults to [`LexicalQueryTermPolicy::MostSelective`]; set
+    /// [`LexicalQueryTermPolicy::Exact`] to fail instead of dropping less
+    /// selective terms.
+    pub fn with_lexical_query_term_policy(mut self, policy: LexicalQueryTermPolicy) -> Self {
+        self.lexical_query_term_policy = policy;
+        self
+    }
+
+    /// Overrides the maximum scored lexical terms per embedded query (`64` by
+    /// default). Values above `1024` also raise the distinct analyzed-term
+    /// bound to `max(1024, max_terms)`; queries past that bound remain refused.
+    pub fn with_max_lexical_query_terms(mut self, max_terms: std::num::NonZeroUsize) -> Self {
+        self.max_lexical_query_terms = Some(max_terms);
+        self
+    }
+
+    fn apply_out_of_core_lexical_query_options(&self, config: &mut SearchOutOfCoreConfig) {
+        config.lexical_query_term_policy = self.lexical_query_term_policy;
+        if let Some(max_terms) = self.max_lexical_query_terms {
+            config.max_lexical_query_terms = max_terms;
+        }
     }
 
     fn effective_compressed_vector_search_mode(&self) -> CompressedVectorSearchMode {
@@ -1986,6 +2031,14 @@ impl SearchProjection {
         self.index.set_range_read_config(config);
     }
 
+    pub fn set_lexical_query_term_policy(&mut self, policy: LexicalQueryTermPolicy) {
+        self.index.set_lexical_query_term_policy(policy);
+    }
+
+    pub fn set_max_lexical_query_terms(&mut self, max_terms: std::num::NonZeroUsize) {
+        self.index.set_max_lexical_query_terms(max_terms);
+    }
+
     pub fn index(&self) -> &SearchIndex {
         &self.index
     }
@@ -2997,6 +3050,7 @@ impl EmbeddedStore {
             ) => {
                 let mut maintenance = (**maintenance).clone();
                 maintenance.reader_config.release_mapped_pages_after_search |= release_mapped_pages;
+                options.apply_out_of_core_lexical_query_options(&mut maintenance.reader_config);
                 PreflightedIncrementalSearch::Migration(Box::new(
                     OutOfCoreSearchProjection::preflight_incremental_with_storage_migration(
                         path,
@@ -3009,6 +3063,7 @@ impl EmbeddedStore {
             (Some(path), SearchProjectionOpenMode::IncrementalMaintenance(maintenance), None) => {
                 let mut maintenance = (**maintenance).clone();
                 maintenance.reader_config.release_mapped_pages_after_search |= release_mapped_pages;
+                options.apply_out_of_core_lexical_query_options(&mut maintenance.reader_config);
                 PreflightedIncrementalSearch::Opened(Box::new(
                     OutOfCoreSearchProjection::open_incremental(path, maintenance)?,
                 ))
@@ -3048,6 +3103,10 @@ impl EmbeddedStore {
                         .search_range_read_config
                         .unwrap_or(default_search_range_read_config),
                 );
+                projection.set_lexical_query_term_policy(options.lexical_query_term_policy);
+                if let Some(max_terms) = options.max_lexical_query_terms {
+                    projection.set_max_lexical_query_terms(max_terms);
+                }
                 report.search_projection_opened = true;
                 Ok((Self::new(graph, Some(projection)), report))
             }
@@ -3087,6 +3146,7 @@ impl EmbeddedStore {
                 }
                 let mut ooc_config = qualified.config.clone();
                 ooc_config.release_mapped_pages_after_search |= release_mapped_pages;
+                options.apply_out_of_core_lexical_query_options(&mut ooc_config);
                 let projection = OutOfCoreSearchProjection::open_production_with_config(
                     path,
                     ooc_config,

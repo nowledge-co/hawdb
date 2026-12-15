@@ -40,6 +40,7 @@ use std::collections::{BTreeMap, BTreeSet, BinaryHeap};
 use std::io::{BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 use std::num::{NonZeroU64, NonZeroUsize};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
 use std::sync::Arc;
 
 #[cfg(test)]
@@ -256,17 +257,31 @@ pub(crate) const DEFAULT_MAX_QUERY_ANALYZED_TERMS: usize = 1024;
 
 /// How a lexical query with more scored terms than `max_query_terms` is
 /// treated. The cap bounds scoring work and stream memory per query.
+#[repr(u8)]
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum LexicalQueryTermPolicy {
     /// Refuse the query: results are complete BM25 for the supplied query,
     /// or an error naming the cap.
     #[default]
-    Exact,
+    Exact = 0,
     /// Score the `max_query_terms` most selective terms (lowest corpus
     /// document frequency, then term bytes) and report
     /// `text_query_terms_reduced`. Lossy by design: documents matching only
     /// the dropped terms are not candidates.
-    MostSelective,
+    MostSelective = 1,
+}
+
+impl LexicalQueryTermPolicy {
+    const fn to_u8(self) -> u8 {
+        self as u8
+    }
+
+    const fn from_u8(value: u8) -> Self {
+        match value {
+            1 => Self::MostSelective,
+            _ => Self::Exact,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1182,6 +1197,9 @@ pub(super) struct LexicalProjectionReader {
     manifest: ManifestBody,
     file: Arc<File>,
     config: LexicalProjectionConfig,
+    runtime_max_query_terms: AtomicUsize,
+    runtime_max_query_analyzed_terms: AtomicUsize,
+    runtime_query_term_policy: AtomicU8,
     required_term_bytes: u64,
     producer_references: Option<ProducerReferences>,
     // Only build-created readers retain an operation-owned metadata lease.
@@ -1215,6 +1233,37 @@ impl LexicalProjectionReader {
                     .saturating_add(block.max_key.capacity())
             },
         )
+    }
+
+    pub(super) fn set_query_term_config(&self, config: LexicalProjectionConfig) {
+        self.runtime_max_query_terms
+            .store(config.max_query_terms.get(), Ordering::Release);
+        self.runtime_max_query_analyzed_terms
+            .store(config.max_query_analyzed_terms.get(), Ordering::Release);
+        self.runtime_query_term_policy
+            .store(config.query_term_policy.to_u8(), Ordering::Release);
+    }
+
+    pub(crate) fn effective_max_query_terms(&self) -> NonZeroUsize {
+        NonZeroUsize::new(self.runtime_max_query_terms.load(Ordering::Acquire))
+            .unwrap_or(self.config.max_query_terms)
+    }
+
+    pub(crate) fn effective_analyzed_query_term_limit(&self) -> usize {
+        self.runtime_max_query_analyzed_terms
+            .load(Ordering::Acquire)
+            .max(self.effective_max_query_terms().get())
+    }
+
+    pub(crate) fn effective_analyzed_query_term_error(&self) -> HawDBError {
+        HawDBError::Storage(format!(
+            "lexical query produced more than {} analyzed terms (max_query_analyzed_terms)",
+            self.effective_analyzed_query_term_limit()
+        ))
+    }
+
+    pub(crate) fn effective_query_term_policy(&self) -> LexicalQueryTermPolicy {
+        LexicalQueryTermPolicy::from_u8(self.runtime_query_term_policy.load(Ordering::Acquire))
     }
 
     pub(super) fn producer_references(&self) -> Option<ProducerReferences> {
@@ -1531,6 +1580,11 @@ impl LexicalProjectionReader {
             manifest,
             file: Arc::new(file),
             config,
+            runtime_max_query_terms: AtomicUsize::new(config.max_query_terms.get()),
+            runtime_max_query_analyzed_terms: AtomicUsize::new(
+                config.max_query_analyzed_terms.get(),
+            ),
+            runtime_query_term_policy: AtomicU8::new(config.query_term_policy.to_u8()),
             required_term_bytes,
             producer_references: None,
             _build_memory: build_memory,
@@ -1575,8 +1629,8 @@ impl LexicalProjectionReader {
         visit_token_list(text, analyzer, |term, _| {
             admit_term_bytes(term.len() as u64, max_term_bytes)?;
             if !terms.contains(&term) {
-                if terms.len() >= self.config.analyzed_query_term_limit() {
-                    return Err(self.config.analyzed_query_term_error());
+                if terms.len() >= self.effective_analyzed_query_term_limit() {
+                    return Err(self.effective_analyzed_query_term_error());
                 }
                 let requested = (term.len() as u64).saturating_add(32);
                 let next_bytes = retained_bytes.saturating_add(requested);
@@ -1679,8 +1733,8 @@ impl LexicalProjectionReader {
         debug_assert_eq!(ranges.len(), query_terms.len());
         query_context::check(context)?;
         self.validate_term_limit(max_term_bytes)?;
-        if query_terms.len() > self.config.analyzed_query_term_limit() {
-            return Err(self.config.analyzed_query_term_error());
+        if query_terms.len() > self.effective_analyzed_query_term_limit() {
+            return Err(self.effective_analyzed_query_term_error());
         }
         for term in query_terms.iter().map(query_term) {
             admit_term_bytes(term.len() as u64, max_term_bytes)?;
@@ -1939,12 +1993,13 @@ impl LexicalProjectionReader {
         for term in query_terms.iter().map(query_term) {
             admit_term_bytes(term.len() as u64, max_term_bytes)?;
         }
-        if query_terms.len() > self.config.max_query_terms.get() {
+        let max_query_terms = self.effective_max_query_terms();
+        if query_terms.len() > max_query_terms.get() {
             return Err(HawDBError::Storage(format!(
                 "lexical query scores {} terms, exceeding max_query_terms {}; \
                  select the most selective terms first",
                 query_terms.len(),
-                self.config.max_query_terms
+                max_query_terms
             )));
         }
         if query_terms.is_empty() {
