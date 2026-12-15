@@ -281,7 +281,7 @@ impl SearchMutationRun {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
-struct VerifiedTargetSegmentKey {
+pub(super) struct VerifiedTargetSegmentKey {
     segment_id: u64,
     descriptor: hawdb_storage::immutable_object::ObjectReference,
     payload: hawdb_storage::immutable_object::ObjectReference,
@@ -388,7 +388,7 @@ fn remember_verified_mutation_entry(
     );
 }
 
-fn verified_target_segment_key(
+pub(super) fn verified_target_segment_key(
     segment: &SearchOutOfCoreSegmentReader,
     seg_manifest: &super::SearchOutOfCoreSegmentManifest,
     max_artifact_read_bytes: u64,
@@ -454,6 +454,30 @@ pub(super) fn build_verified_targets_key(
     source_policy: crate::SearchLexicalSourcePolicy,
     max_artifact_read_bytes: u64,
 ) -> Option<VerifiedMutationTargetsKey> {
+    build_verified_targets_key_with(
+        run,
+        run_manifest,
+        analyzer_digest,
+        source_policy,
+        |target_segment_id| {
+            let (segment, seg_manifest) = segments
+                .iter()
+                .zip(segment_manifests)
+                .find(|(segment, _)| segment.content_segment_id == target_segment_id)?;
+            verified_target_segment_key(segment, seg_manifest, max_artifact_read_bytes)
+        },
+    )
+}
+
+/// Like [`build_verified_targets_key`] using precomputed per-segment verification
+/// keys so streaming closure checks need not keep every segment reader alive.
+pub(super) fn build_verified_targets_key_with(
+    run: &SearchMutationRun,
+    run_manifest: &SearchOutOfCoreMutationRunManifest,
+    analyzer_digest: u64,
+    source_policy: crate::SearchLexicalSourcePolicy,
+    mut lookup_segment_key: impl FnMut(u64) -> Option<VerifiedTargetSegmentKey>,
+) -> Option<VerifiedMutationTargetsKey> {
     let run_ref = run_manifest.object.reference();
     let run_file = run.artifact_file()?;
     if !hawdb_storage::immutable_object::verified_file_unchanged(run_ref, run_file) {
@@ -461,13 +485,7 @@ pub(super) fn build_verified_targets_key(
     }
     let mut targets = std::collections::BTreeSet::new();
     for entry in run.entries() {
-        let (segment, seg_manifest) = segments
-            .iter()
-            .zip(segment_manifests)
-            .find(|(segment, _)| segment.content_segment_id == entry.target_segment_id)?;
-        let target_key =
-            verified_target_segment_key(segment, seg_manifest, max_artifact_read_bytes)?;
-        targets.insert(target_key);
+        targets.insert(lookup_segment_key(entry.target_segment_id)?);
     }
     Some(VerifiedMutationTargetsKey {
         run: run_ref,
@@ -1017,9 +1035,44 @@ pub(super) struct TargetValidationContext<'a, 'execution> {
     pub(super) cache_mode: TargetValidationCacheMode,
 }
 
+pub(super) type SegmentOpener<'a> = Box<
+    dyn FnMut(&super::SearchOutOfCoreSegmentManifest) -> Result<SearchOutOfCoreSegmentReader> + 'a,
+>;
+
+/// Supplies target segments to [`validate_targets_with_source`], either
+/// from an already-loaded slice or by opening at most one segment on demand so
+/// cleanup verification keeps `O(1)` segment memory.
+pub(super) enum SegmentTargetSource<'a> {
+    Loaded(&'a [SearchOutOfCoreSegmentReader]),
+    Streaming {
+        segments: &'a [super::SearchOutOfCoreSegmentManifest],
+        open_segment: SegmentOpener<'a>,
+    },
+}
+
 pub(super) fn validate_targets_with_admission<'a>(
     root: &Path,
     segments: &[SearchOutOfCoreSegmentReader],
+    runs: impl Iterator<Item = &'a SearchMutationRun>,
+    config: &SearchOutOfCoreConfig,
+    analyzer: &SearchAnalyzerLexicon,
+    source_policy: crate::SearchLexicalSourcePolicy,
+    context: TargetValidationContext<'_, '_>,
+) -> Result<()> {
+    validate_targets_with_source(
+        root,
+        SegmentTargetSource::Loaded(segments),
+        runs,
+        config,
+        analyzer,
+        source_policy,
+        context,
+    )
+}
+
+pub(super) fn validate_targets_with_source<'a>(
+    root: &Path,
+    mut target_source: SegmentTargetSource<'_>,
     runs: impl Iterator<Item = &'a SearchMutationRun>,
     config: &SearchOutOfCoreConfig,
     analyzer: &SearchAnalyzerLexicon,
@@ -1082,6 +1135,7 @@ pub(super) fn validate_targets_with_admission<'a>(
         usize,
         super::SegmentVectorProjection,
     > = std::collections::BTreeMap::new();
+    let mut cached_streaming: Option<(usize, SearchOutOfCoreSegmentReader)> = None;
     for run in runs {
         let mut vector_retractions = 0usize;
         let run_analyzer_digest = run.0.body.analyzer_digest;
@@ -1092,11 +1146,38 @@ pub(super) fn validate_targets_with_admission<'a>(
                     "search mutation-run target document is absent from its content segment".into(),
                 )
             };
-            let (seg_index, artifact) = segments
-                .iter()
-                .enumerate()
-                .find(|(_, segment)| segment.content_segment_id == entry.target_segment_id)
-                .ok_or_else(missing)?;
+            let (seg_index, artifact) = match &mut target_source {
+                SegmentTargetSource::Loaded(segments) => segments
+                    .iter()
+                    .enumerate()
+                    .find(|(_, segment)| segment.content_segment_id == entry.target_segment_id)
+                    .ok_or_else(missing)?,
+                SegmentTargetSource::Streaming {
+                    segments,
+                    open_segment,
+                } => {
+                    let (seg_index, seg_manifest) = segments
+                        .iter()
+                        .enumerate()
+                        .find(|(_, segment)| segment.segment_id == entry.target_segment_id)
+                        .ok_or_else(missing)?;
+                    if cached_streaming
+                        .as_ref()
+                        .is_none_or(|(cached_index, _)| *cached_index != seg_index)
+                    {
+                        // Drop the previous segment reader (and any external vector
+                        // projection) before opening the next one so validation keeps
+                        // O(1)-segment peak blocking memory.
+                        drop(cached_streaming.take());
+                        #[cfg(feature = "vector-search")]
+                        external_projections.clear();
+                        let opened = open_segment(seg_manifest)?;
+                        cached_streaming = Some((seg_index, opened));
+                    }
+                    let (_, artifact) = cached_streaming.as_ref().expect("cached above");
+                    (seg_index, artifact)
+                }
+            };
             let id = entry.document_id.as_str();
             let position = artifact
                 .descriptor
