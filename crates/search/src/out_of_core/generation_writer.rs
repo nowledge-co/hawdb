@@ -311,6 +311,7 @@ pub struct SearchOutOfCoreGenerationWriter {
     active_manifest_update: Option<ActiveManifestUpdate>,
     resident_snapshot: Option<super::ResidentSnapshot>,
     resident_snapshot_absent: bool,
+    drop_resident_snapshot: bool,
     mutations: Option<delta::mutation::Prepared>,
     poisoned: bool,
     needs_chinese_analyzer: bool,
@@ -369,6 +370,10 @@ impl SearchOutOfCoreGenerationWriter {
 
     pub(in crate::out_of_core) fn set_min_reader_version_floor(&mut self, floor: u16) {
         self.options.set_min_reader_version_floor(floor);
+    }
+
+    pub(in crate::out_of_core) fn set_drop_resident_snapshot(&mut self, drop: bool) {
+        self.drop_resident_snapshot = drop;
     }
 
     pub(in crate::out_of_core) fn check_expected_active_generation(&self) -> Result<()> {
@@ -630,6 +635,7 @@ impl SearchOutOfCoreGenerationWriter {
             active_manifest_update: None,
             resident_snapshot: None,
             resident_snapshot_absent: false,
+            drop_resident_snapshot: false,
             mutations: None,
             poisoned: false,
             needs_chinese_analyzer: false,
@@ -1222,6 +1228,16 @@ impl SearchOutOfCoreGenerationWriter {
                 &self.memory,
             );
         }
+        let keep_previous = if self.drop_resident_snapshot {
+            !retire_resident_snapshot_after_publish(
+                &self.root,
+                publication,
+                &self.memory,
+                &self.task_context,
+            )?
+        } else {
+            true
+        };
         let cleanup_admission = self.memory.host_admission.as_deref().map(|permit| {
             crate::build_memory::read::ReadAdmission {
                 memory: &self.memory,
@@ -1238,6 +1254,7 @@ impl SearchOutOfCoreGenerationWriter {
                 &self.options.analyzer_lexicon,
                 cleanup_admission.as_ref(),
                 &published.cleanup_hint,
+                keep_previous,
             )
         });
 
@@ -1537,20 +1554,45 @@ impl SearchOutOfCoreGenerationWriter {
     }
 
     fn push_inner(&mut self, document: AdmittedDocument) -> Result<()> {
-        let encoding = DocumentEncoding::new_with_context(&document, Some(&self.task_context))?;
-        let record_bytes = encoding.len() as u64;
+        let binary_spool =
+            self.options.storage_format() != super::SearchOutOfCoreStorageFormat::Compatible;
+        let encoding = if binary_spool {
+            None
+        } else {
+            Some(DocumentEncoding::new_with_context(
+                &document,
+                Some(&self.task_context),
+            )?)
+        };
+        let record_bytes = match &encoding {
+            Some(encoding) => encoding.len() as u64,
+            None => crate::document_encoding::streamed::binary_record_len(
+                document.header(),
+                document.content.len() as u64,
+            )?,
+        };
         let prepared = self.prepare_record(document.header(), record_bytes)?;
         let spool = self.spool.as_mut().ok_or_else(|| {
             HawDBError::Storage("search generation spool is already closed".to_string())
         })?;
         let mut documents_digest = self.documents_digest;
-        spool::write_frame_with_context(
-            spool,
-            &encoding,
-            &mut documents_digest,
-            &self.memory,
-            &self.task_context,
-        )?;
+        match &encoding {
+            Some(encoding) => spool::write_frame_with_context(
+                spool,
+                encoding,
+                &mut documents_digest,
+                &self.memory,
+                &self.task_context,
+            )?,
+            None => spool::write_binary_frame_with_context(
+                spool,
+                document.header(),
+                &document.content,
+                &mut documents_digest,
+                &self.memory,
+                &self.task_context,
+            )?,
+        }
         checkpoint(&self.task_context)?;
         self.documents_digest = documents_digest;
         self.needs_chinese_analyzer |=
@@ -1593,6 +1635,64 @@ impl SearchOutOfCoreGenerationWriter {
         self.metadata_field_bytes = prepared.next_field_bytes;
         self.last_id_memory = Some(prepared.last_id_memory);
     }
+}
+
+pub(super) fn retire_resident_snapshot_after_publish(
+    root: &Path,
+    publication: &super::SearchProjectionPublishLease,
+    memory: &BuildMemory,
+    task: &RuntimeTaskContext,
+) -> Result<bool> {
+    if publication.has_readers() {
+        return Ok(false);
+    }
+    if root.join(super::SYNCED_MANIFEST_FILE).exists()
+        && hawdb_storage::durability::deferred_pending_for(root)
+            .is_none_or(|(pending, _)| pending == 0)
+    {
+        super::recovery::record_synced_selector(root)?;
+    }
+    match std::fs::remove_file(root.join(super::PREVIOUS_MANIFEST_FILE)) {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error.into()),
+    }
+    publication.with_eviction_unlink_lock(|| -> Result<()> {
+        publication.with_captured_directory(|directory| -> Result<()> {
+            let context = directory.operation_context();
+            match directory.remove_child(&context, crate::SEARCH_SNAPSHOT_FILE) {
+                Ok(()) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error.into()),
+            }
+            for entry in std::fs::read_dir(root)? {
+                let entry = entry?;
+                let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
+                    continue;
+                };
+                if is_versioned_resident_snapshot_file(&name) {
+                    match directory.remove_child(&context, &name) {
+                        Ok(()) => {}
+                        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                        Err(error) => return Err(error.into()),
+                    }
+                }
+            }
+            Ok(())
+        })
+    })?;
+    io::GenerationIo::new(memory, task).sync_directory(root)?;
+    Ok(true)
+}
+
+fn is_versioned_resident_snapshot_file(name: &str) -> bool {
+    let Some(middle) = name
+        .strip_prefix("search_projection.")
+        .and_then(|rest| rest.strip_suffix(".hawdb"))
+    else {
+        return false;
+    };
+    !middle.is_empty() && middle.bytes().all(|byte| byte.is_ascii_digit())
 }
 
 struct PreparedRecord {

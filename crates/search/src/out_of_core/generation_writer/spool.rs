@@ -95,6 +95,31 @@ fn write_frame_inner(
     Ok(())
 }
 
+pub(super) fn write_binary_frame_with_context(
+    output: &mut impl Write,
+    header: crate::document_encoding::Header<'_>,
+    content: &str,
+    documents_digest: &mut DocumentsDigest,
+    memory: &BuildMemory,
+    task: &RuntimeTaskContext,
+) -> Result<()> {
+    let _scratch = memory
+        .spool
+        .reserve(crate::document_encoding::HEX_BUFFER_BYTES)?;
+    let (digest_bytes, digest_checksum) =
+        DocumentEncoding::digest_parts(header, content, Some(task))?;
+    crate::document_encoding::streamed::write_binary_slice_frame(
+        output,
+        header,
+        content,
+        digest_bytes,
+        digest_checksum,
+        Some(task),
+    )?;
+    documents_digest.add_record(digest_checksum, digest_bytes);
+    Ok(())
+}
+
 #[cfg(test)]
 mod write_tests;
 

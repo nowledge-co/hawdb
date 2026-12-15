@@ -72,7 +72,13 @@ impl SearchOutOfCoreGenerationWriter {
                     ..LexicalProjectionConfig::default()
                 },
             )?;
-            let record_bytes = streamed::record_len(header.header(), source.bytes)?;
+            let binary_spool = self.options.storage_format()
+                != super::super::SearchOutOfCoreStorageFormat::Compatible;
+            let record_bytes = if binary_spool {
+                streamed::binary_record_len(header.header(), source.bytes)?
+            } else {
+                streamed::record_len(header.header(), source.bytes)?
+            };
             let prepared = self.prepare_record(header.header(), record_bytes)?;
             let spool = self.spool.as_mut().ok_or_else(|| {
                 HawDBError::Storage("search generation spool is already closed".into())
@@ -88,18 +94,30 @@ impl SearchOutOfCoreGenerationWriter {
                     body: &mut body,
                     io: &io,
                 };
-                streamed::write_frame(
-                    &mut output,
-                    header.header(),
-                    &mut input,
-                    source,
-                    self.options.max_record_bytes.get(),
-                    Control {
-                        memory: Some(crate::analyzer_memory::Memory::Build(&self.memory)),
-                        task: Some(&self.task_context),
-                        ..Control::default()
-                    },
-                )?
+                let control = Control {
+                    memory: Some(crate::analyzer_memory::Memory::Build(&self.memory)),
+                    task: Some(&self.task_context),
+                    ..Control::default()
+                };
+                if binary_spool {
+                    streamed::write_binary_frame(
+                        &mut output,
+                        header.header(),
+                        &mut input,
+                        source,
+                        self.options.max_record_bytes.get(),
+                        control,
+                    )?
+                } else {
+                    streamed::write_frame(
+                        &mut output,
+                        header.header(),
+                        &mut input,
+                        source,
+                        self.options.max_record_bytes.get(),
+                        control,
+                    )?
+                }
             };
             checkpoint(&self.task_context)?;
             self.documents_digest

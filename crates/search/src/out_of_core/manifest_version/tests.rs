@@ -79,7 +79,9 @@ fn out_of_core(path: &Path) {
         source_graph_commit_epoch: Some(4),
         ..Default::default()
     };
-    let mut writer = SearchOutOfCoreGenerationWriter::create(path, options).unwrap();
+    let mut writer = SearchOutOfCoreGenerationWriter::create(path, options)
+        .unwrap()
+        .with_storage_format(crate::out_of_core::SearchOutOfCoreStorageFormat::Compatible);
     for id in ["a", "b"] {
         writer
             .push(row(id, "version base").into_document())
@@ -442,7 +444,8 @@ fn content_encoding_and_value_summary_versions_compose_across_publication() {
                     ..Default::default()
                 },
             )
-            .unwrap();
+            .unwrap()
+            .with_storage_format(crate::out_of_core::SearchOutOfCoreStorageFormat::Compatible);
             let mut original = row("a", "version base");
             if omitted {
                 original.metadata.insert("content".into(), "x".repeat(1024));

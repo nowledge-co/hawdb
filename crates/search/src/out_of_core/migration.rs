@@ -31,16 +31,16 @@ use hawdb_core::RuntimeTaskContext;
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SearchOutOfCoreStorageFormat {
-    /// Legacy compatible format (default): preserves full backward compatibility
+    /// Legacy compatible format: preserves full backward compatibility
     /// with readers at `min_reader_version <= 4`.
-    #[default]
     Compatible,
     /// Block-framed binary metadata (`HDMBLK01`) + compact `HDPOST03` postings
     /// (`min_reader_version = 5`).
     MetadataBlocks,
     /// Block-framed binary metadata (`HDMBLK01`), compact `HDPOST03` postings,
     /// and deduplicated vector storage (`HDCBLK01` external embeddings +
-    /// ID-only `HDVSEG03` when `HDANN002` is present; `min_reader_version = 6`).
+    /// ID-only `HDVSEG03` when `HDANN002` is present; `min_reader_version = 6`, default).
+    #[default]
     CompactDeduplicated,
 }
 
@@ -506,7 +506,11 @@ pub fn preflight_startup_storage_migration(
     // ordinary writes inherit the old Compatible profile).
     let version_meets_target = target == SearchOutOfCoreStorageFormat::Compatible
         || previous_min_reader_version >= target_min_version;
+    let resident_snapshot_cleaned = target != SearchOutOfCoreStorageFormat::CompactDeduplicated
+        || (reader.manifest.resident_snapshot.is_none()
+            && reader.manifest.resident_snapshot_absent);
     let already_migrated = version_meets_target
+        && resident_snapshot_cleaned
         && reader.manifest.mutation_runs.is_empty()
         && reader.manifest.segments.iter().all(|segment| {
             segment.metadata_encoding == target.metadata_encoding()
@@ -570,6 +574,9 @@ impl SearchOutOfCoreReader {
             task_context,
         )?
         .with_storage_format(target);
+        if target == SearchOutOfCoreStorageFormat::CompactDeduplicated {
+            writer.set_drop_resident_snapshot(true);
+        }
         let memory_ledger = writer.memory_ledger();
         // Fence both preparation and final selector publication to this
         // reader's pinned generation under the caller-held exclusive lease.

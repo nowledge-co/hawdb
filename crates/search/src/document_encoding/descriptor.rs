@@ -42,14 +42,7 @@ impl<'a> DescriptorEncoding<'a> {
     ) -> Result<Self> {
         task.map_or(Ok(()), checkpoint)?;
         let mut length = EncodedLength::default();
-        write_body(
-            &mut CheckedSink {
-                sink: &mut length,
-                task,
-            },
-            descriptor,
-        )
-        .map_err(|_| {
+        write_body(&mut CheckedSink::new(&mut length, task), descriptor).map_err(|_| {
             task.and_then(|task| checkpoint(task).err())
                 .unwrap_or_else(size_overflow)
         })?;
@@ -91,12 +84,8 @@ impl<'a> DescriptorEncoding<'a> {
 
     fn write_body_to(&self, writer: &mut impl io::Write) -> io::Result<()> {
         let mut output = CheckedWriter::new(writer, self.task);
-        IoSink {
-            writer: &mut output,
-            error: None,
-            remaining: self.body_bytes,
-        }
-        .write_checked(|sink| write_body(sink, self.descriptor))
+        IoSink::new(&mut output, self.body_bytes)
+            .write_checked(|sink| write_body(sink, self.descriptor))
     }
 }
 
@@ -144,21 +133,10 @@ pub(crate) fn write_segment_to(
 ) -> Result<u64> {
     checkpoint(task)?;
     let mut length = EncodedLength::default();
-    write_segment(
-        &mut CheckedSink {
-            sink: &mut length,
-            task: Some(task),
-        },
-        segment,
-    )
-    .map_err(|_| checkpoint(task).err().unwrap_or_else(size_overflow))?;
+    write_segment(&mut CheckedSink::new(&mut length, Some(task)), segment)
+        .map_err(|_| checkpoint(task).err().unwrap_or_else(size_overflow))?;
     let mut output = CheckedWriter::new(writer, Some(task));
-    IoSink {
-        writer: &mut output,
-        error: None,
-        remaining: length.0,
-    }
-    .write_checked(|sink| write_segment(sink, segment))?;
+    IoSink::new(&mut output, length.0).write_checked(|sink| write_segment(sink, segment))?;
     Ok(length.0 as u64)
 }
 

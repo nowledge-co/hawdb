@@ -171,7 +171,9 @@ fn large_record_is_rejected_without_materializing_its_hex_copy() {
     use crate::document_encoding::ENCODING_ATTEMPTS;
 
     let root = test_dir("large_record_preallocation");
-    let mut writer = SearchOutOfCoreGenerationWriter::create(&root, Default::default()).unwrap();
+    let mut writer = SearchOutOfCoreGenerationWriter::create(&root, Default::default())
+        .unwrap()
+        .with_storage_format(crate::out_of_core::SearchOutOfCoreStorageFormat::Compatible);
     let mut source = document(0);
     source.content = " ".repeat(8 * 1024 * 1024);
     let attempts = ENCODING_ATTEMPTS.get();
@@ -227,7 +229,9 @@ fn record_admission_checks_all_byte_limits_before_encoding() {
             }
             _ => unreachable!(),
         }
-        let mut writer = SearchOutOfCoreGenerationWriter::create(&root, options).unwrap();
+        let mut writer = SearchOutOfCoreGenerationWriter::create(&root, options)
+            .unwrap()
+            .with_storage_format(crate::out_of_core::SearchOutOfCoreStorageFormat::Compatible);
         let attempts = ENCODING_ATTEMPTS.get();
         let streamed = STREAMING_ATTEMPTS.get();
         assert!(writer
@@ -283,7 +287,9 @@ fn record_admission_accepts_exact_limits_and_rejects_cumulative_overflow() {
         } else {
             options.max_logical_document_bytes = NonZeroU64::new(bytes).unwrap();
         }
-        let mut writer = SearchOutOfCoreGenerationWriter::create(&root, options).unwrap();
+        let mut writer = SearchOutOfCoreGenerationWriter::create(&root, options)
+            .unwrap()
+            .with_storage_format(crate::out_of_core::SearchOutOfCoreStorageFormat::Compatible);
         let attempts = ENCODING_ATTEMPTS.get();
         let streamed = STREAMING_ATTEMPTS.get();
         writer.push(source.clone()).unwrap();

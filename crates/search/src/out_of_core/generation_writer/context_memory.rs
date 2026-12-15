@@ -28,6 +28,7 @@ use std::ops::Deref;
 pub(super) struct Options {
     value: SearchOutOfCoreGenerationBuildOptions,
     storage_format: crate::out_of_core::SearchOutOfCoreStorageFormat,
+    explicit_storage_format: bool,
     min_reader_version_floor: Option<u16>,
     // All owned payload drops before its originating reservation.
     _memory: QueryMemoryLease,
@@ -43,6 +44,7 @@ impl Options {
         Ok(Self {
             value: self.value.clone(),
             storage_format: self.storage_format,
+            explicit_storage_format: self.explicit_storage_format,
             min_reader_version_floor: self.min_reader_version_floor,
             _memory: lease,
         })
@@ -59,6 +61,7 @@ impl Options {
         Ok(Self {
             value,
             storage_format: crate::out_of_core::SearchOutOfCoreStorageFormat::default(),
+            explicit_storage_format: false,
             min_reader_version_floor: None,
             _memory: lease,
         })
@@ -73,6 +76,7 @@ impl Options {
         storage_format: crate::out_of_core::SearchOutOfCoreStorageFormat,
     ) {
         self.storage_format = storage_format;
+        self.explicit_storage_format = true;
     }
 
     pub(super) fn min_reader_version_floor(&self) -> Option<u16> {
@@ -83,11 +87,11 @@ impl Options {
         self.min_reader_version_floor = Some(floor);
     }
 
-    /// Inherits an upgraded active storage format profile (`MetadataBlocks` or
-    /// `CompactDeduplicated`) and its minimum reader version floor across
+    /// Inherits an active storage format profile (`Compatible`, `MetadataBlocks`,
+    /// or `CompactDeduplicated`) and its minimum reader version floor across
     /// ordinary writes, compactions, scheduled maintenance, and full
-    /// replacements so upgraded directories never silently drop back to
-    /// `Compatible`.
+    /// replacements so existing directories preserve their active format unless
+    /// an explicit target profile was requested.
     ///
     /// For `Compatible` directories (`<= v4`), `min_reader_version` remains
     /// governed strictly by the `#1763`/`#1746` feature rules derived from the
@@ -96,7 +100,9 @@ impl Options {
         &mut self,
         active_format: crate::out_of_core::SearchOutOfCoreStorageFormat,
     ) {
-        if active_format.format_rank() > self.storage_format.format_rank() {
+        if !self.explicit_storage_format
+            || active_format.format_rank() > self.storage_format.format_rank()
+        {
             self.storage_format = active_format;
         }
         if self.storage_format != crate::out_of_core::SearchOutOfCoreStorageFormat::Compatible {

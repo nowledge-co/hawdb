@@ -75,9 +75,15 @@ impl selected_body::Consumer for Capture<'_> {
             receipt.header.header.embedding = Some(embedding);
             _embedding_lease = Some(lease);
         }
-        let bytes = streamed::record_len(receipt.header.header(), receipt.body_bytes)?
-            .checked_add(16)
-            .ok_or_else(|| HawDBError::Storage("compaction spool size overflow".into()))?;
+        let binary_spool = self.writer.options.storage_format()
+            != crate::out_of_core::SearchOutOfCoreStorageFormat::Compatible;
+        let bytes = if binary_spool {
+            streamed::binary_record_len(receipt.header.header(), receipt.body_bytes)?
+        } else {
+            streamed::record_len(receipt.header.header(), receipt.body_bytes)?
+        }
+        .checked_add(16)
+        .ok_or_else(|| HawDBError::Storage("compaction spool size overflow".into()))?;
         let total = self
             .spool_bytes
             .checked_add(bytes)
@@ -86,25 +92,44 @@ impl selected_body::Consumer for Capture<'_> {
                 HawDBError::Storage("compaction input spool exceeds admission".into())
             })?;
         self.writer.stage.reserve_additional_disk(bytes)?;
-        streamed::write_frame(
-            &mut self.output,
-            receipt.header.header(),
-            &mut RangeReader {
-                file: &self.body,
-                offset: 0,
-                remaining: receipt.body_bytes,
-            },
-            SearchDocumentBody {
-                bytes: receipt.body_bytes,
-                expected_checksum: Some(receipt.body_checksum),
-            },
-            self.writer.options.max_record_bytes.get(),
-            Control {
-                memory: Some(crate::analyzer_memory::Memory::Build(self.memory)),
-                task: Some(self.task),
-                ..Control::default()
-            },
-        )?;
+        let control = Control {
+            memory: Some(crate::analyzer_memory::Memory::Build(self.memory)),
+            task: Some(self.task),
+            ..Control::default()
+        };
+        if binary_spool {
+            streamed::write_binary_frame(
+                &mut self.output,
+                receipt.header.header(),
+                &mut RangeReader {
+                    file: &self.body,
+                    offset: 0,
+                    remaining: receipt.body_bytes,
+                },
+                SearchDocumentBody {
+                    bytes: receipt.body_bytes,
+                    expected_checksum: Some(receipt.body_checksum),
+                },
+                self.writer.options.max_record_bytes.get(),
+                control,
+            )?;
+        } else {
+            streamed::write_frame(
+                &mut self.output,
+                receipt.header.header(),
+                &mut RangeReader {
+                    file: &self.body,
+                    offset: 0,
+                    remaining: receipt.body_bytes,
+                },
+                SearchDocumentBody {
+                    bytes: receipt.body_bytes,
+                    expected_checksum: Some(receipt.body_checksum),
+                },
+                self.writer.options.max_record_bytes.get(),
+                control,
+            )?;
+        }
         *self.spool_bytes = total;
         self.documents = self
             .documents

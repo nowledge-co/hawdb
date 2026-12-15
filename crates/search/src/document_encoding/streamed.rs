@@ -21,20 +21,116 @@ use hawdb_integrity::Crc32cHasher;
 use std::collections::BTreeMap;
 use std::io::{Read, Seek, SeekFrom, Write as IoWrite};
 
-struct DigestWriter<'a, W> {
+struct BufferedDigestWriter<'a, W> {
     output: &'a mut W,
     digest: Crc32cHasher,
+    buffer: [u8; SINK_BUFFER_BYTES],
+    buffered: usize,
 }
 
-impl<W: IoWrite> IoWrite for DigestWriter<'_, W> {
-    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-        let count = self.output.write(bytes)?;
-        self.digest.update(&bytes[..count]);
-        Ok(count)
+impl<'a, W: IoWrite> BufferedDigestWriter<'a, W> {
+    fn new(output: &'a mut W) -> Self {
+        Self {
+            output,
+            digest: Crc32cHasher::new(),
+            buffer: [0; SINK_BUFFER_BYTES],
+            buffered: 0,
+        }
     }
-    fn flush(&mut self) -> io::Result<()> {
-        self.output.flush()
+
+    fn write_bytes(&mut self, bytes: &[u8]) -> io::Result<()> {
+        self.digest.update(bytes);
+        if bytes.len() <= self.buffer.len() - self.buffered {
+            self.buffer[self.buffered..self.buffered + bytes.len()].copy_from_slice(bytes);
+            self.buffered += bytes.len();
+            return Ok(());
+        }
+        self.flush_buffer()?;
+        if bytes.len() >= self.buffer.len() {
+            self.output.write_all(bytes)
+        } else {
+            self.buffer[..bytes.len()].copy_from_slice(bytes);
+            self.buffered = bytes.len();
+            Ok(())
+        }
     }
+
+    fn write_u32(&mut self, value: u32) -> io::Result<()> {
+        self.write_bytes(&value.to_le_bytes())
+    }
+
+    fn write_u64(&mut self, value: u64) -> io::Result<()> {
+        self.write_bytes(&value.to_le_bytes())
+    }
+
+    fn write_embedding(&mut self, embedding: Option<&[f32]>) -> io::Result<()> {
+        match embedding {
+            None => self.write_u32(0),
+            Some(values) => {
+                let tag = u32::try_from(values.len())
+                    .ok()
+                    .and_then(|count| count.checked_add(1))
+                    .ok_or_else(|| {
+                        io::Error::new(
+                            io::ErrorKind::InvalidInput,
+                            "embedding dimension overflows u32",
+                        )
+                    })?;
+                self.write_u32(tag)?;
+                let mut raw = [0u8; 1024];
+                for chunk in values.chunks(raw.len() / 4) {
+                    for (value, slot) in chunk.iter().zip(raw.as_chunks_mut::<4>().0) {
+                        *slot = value.to_le_bytes();
+                    }
+                    self.write_bytes(&raw[..chunk.len() * 4])?;
+                }
+                Ok(())
+            }
+        }
+    }
+
+    fn finish(mut self) -> io::Result<u64> {
+        self.flush_buffer()?;
+        Ok(self.digest.finish())
+    }
+
+    fn flush_buffer(&mut self) -> io::Result<()> {
+        if self.buffered == 0 {
+            return Ok(());
+        }
+        self.output.write_all(&self.buffer[..self.buffered])?;
+        self.buffered = 0;
+        Ok(())
+    }
+}
+
+pub(crate) const BINARY_SPOOL_RECORD_PREFIX: &[u8; 4] = b"bin\0";
+
+pub(crate) fn binary_record_len(header: Header<'_>, body_bytes: u64) -> Result<u64> {
+    let embedding_bytes = header
+        .embedding
+        .map_or(0u64, |values| (values.len() as u64).saturating_mul(4));
+    let mut total = 4u64
+        .checked_add(4)
+        .and_then(|n| n.checked_add(header.id.len() as u64))
+        .and_then(|n| n.checked_add(4))
+        .and_then(|n| n.checked_add(header.title.len() as u64))
+        .and_then(|n| n.checked_add(8))
+        .and_then(|n| n.checked_add(body_bytes))
+        .and_then(|n| n.checked_add(4))
+        .and_then(|n| n.checked_add(embedding_bytes))
+        .and_then(|n| n.checked_add(4))
+        .ok_or_else(|| HawDBError::Storage("binary spool record length overflow".into()))?;
+    for (key, value) in header.metadata {
+        total = total
+            .checked_add(8)
+            .and_then(|n| n.checked_add(key.len() as u64))
+            .and_then(|n| n.checked_add(value.len() as u64))
+            .ok_or_else(|| HawDBError::Storage("binary spool record length overflow".into()))?;
+    }
+    total
+        .checked_add(16)
+        .ok_or_else(|| HawDBError::Storage("binary spool record length overflow".into()))
 }
 
 pub(crate) fn record_len(header: Header<'_>, body_bytes: u64) -> Result<u64> {
@@ -57,6 +153,188 @@ pub(crate) struct Receipt {
     pub(crate) bytes: u64,
     pub(crate) checksum: u64,
     pub(crate) needs_chinese: bool,
+}
+
+pub(crate) fn write_binary_frame(
+    output: &mut (impl IoWrite + Seek),
+    header: Header<'_>,
+    body: &mut impl Read,
+    source: crate::SearchDocumentBody,
+    max_record_bytes: u64,
+    control: Control<'_>,
+) -> Result<Receipt> {
+    let bytes = binary_record_len(header, source.bytes)?;
+    if bytes > max_record_bytes {
+        return Err(HawDBError::Storage(
+            "streamed record exceeds encoded byte admission".into(),
+        ));
+    }
+    control.check()?;
+    let start = output.stream_position()?;
+    output.write_all(&bytes.to_le_bytes())?;
+    output.write_all(&0u64.to_le_bytes())?;
+    let (frame_checksum, receipt) = write_binary_record(output, header, body, source, control)?;
+    let end = output.stream_position()?;
+    control.check()?;
+    let checksum_offset = start
+        .checked_add(8)
+        .ok_or_else(|| HawDBError::Storage("streamed frame offset overflow".into()))?;
+    output.seek(SeekFrom::Start(checksum_offset))?;
+    output.write_all(&frame_checksum.to_le_bytes())?;
+    output.seek(SeekFrom::Start(end))?;
+    control.check()?;
+    Ok(receipt)
+}
+
+pub(crate) fn write_binary_record(
+    output: &mut impl IoWrite,
+    header: Header<'_>,
+    body: &mut impl Read,
+    source: crate::SearchDocumentBody,
+    control: Control<'_>,
+) -> Result<(u64, Receipt)> {
+    let _scratch = control
+        .memory
+        .map(|memory| memory.spool().reserve(HEX_BUFFER_BYTES))
+        .transpose()?;
+    if let Some(task) = control.task {
+        crate::build_control::checkpoint(task)?;
+    }
+    let id_len = u32::try_from(header.id.len())
+        .map_err(|_| HawDBError::Storage("document id length overflows u32".into()))?;
+    let title_len = u32::try_from(header.title.len())
+        .map_err(|_| HawDBError::Storage("document title length overflows u32".into()))?;
+    let metadata_count = u32::try_from(header.metadata.len())
+        .map_err(|_| HawDBError::Storage("document metadata count overflows u32".into()))?;
+
+    let mut frame = BufferedDigestWriter::new(output);
+    frame.write_bytes(BINARY_SPOOL_RECORD_PREFIX)?;
+    frame.write_u32(id_len)?;
+    frame.write_bytes(header.id.as_bytes())?;
+    frame.write_u32(title_len)?;
+    frame.write_bytes(header.title.as_bytes())?;
+    frame.write_u64(source.bytes)?;
+
+    let mut digest_sink = DigestSink::new();
+    write_document_prefix(&mut digest_sink, header.id, header.title)
+        .map_err(|_| io::Error::other("streamed digest prefix failed"))?;
+
+    let mut body_checksum = Crc32cHasher::new();
+    let mut needs_chinese = false;
+    let read = crate::analyzer_stream::reader::utf8::visit(body, control, source.bytes, |text| {
+        body_checksum.update(text.as_bytes());
+        needs_chinese |= text.chars().any(crate::cjk_tokenizer::is_han_search_char);
+        frame
+            .write_bytes(text.as_bytes())
+            .map_err(HawDBError::from)?;
+        digest_sink
+            .write_hex(text)
+            .map_err(|_| io::Error::other("streamed digest body failed"))
+            .map_err(HawDBError::from)
+    })?;
+    if read != source.bytes {
+        return Err(HawDBError::Storage(
+            "streamed source length mismatch".into(),
+        ));
+    }
+    if source
+        .expected_checksum
+        .is_some_and(|expected| expected != body_checksum.finish())
+    {
+        return Err(HawDBError::Storage(
+            "streamed source checksum mismatch".into(),
+        ));
+    }
+
+    frame.write_embedding(header.embedding)?;
+    frame.write_u32(metadata_count)?;
+    for (key, value) in header.metadata {
+        let key_len = u32::try_from(key.len())
+            .map_err(|_| HawDBError::Storage("metadata key length overflows u32".into()))?;
+        let val_len = u32::try_from(value.len())
+            .map_err(|_| HawDBError::Storage("metadata value length overflows u32".into()))?;
+        frame.write_u32(key_len)?;
+        frame.write_bytes(key.as_bytes())?;
+        frame.write_u32(val_len)?;
+        frame.write_bytes(value.as_bytes())?;
+    }
+
+    write_document_suffix(&mut digest_sink, header.embedding, header.metadata)
+        .map_err(|_| io::Error::other("streamed digest suffix failed"))?;
+    let (digest_bytes, digest_checksum) = digest_sink.finish();
+    frame.write_u64(digest_bytes)?;
+    frame.write_u64(digest_checksum)?;
+    let frame_checksum = frame.finish()?;
+    Ok((
+        frame_checksum,
+        Receipt {
+            bytes: digest_bytes,
+            checksum: digest_checksum,
+            needs_chinese,
+        },
+    ))
+}
+
+pub(crate) fn write_binary_slice_frame(
+    output: &mut impl IoWrite,
+    header: Header<'_>,
+    content: &str,
+    digest_bytes: u64,
+    digest_checksum: u64,
+    task: Option<&hawdb_core::RuntimeTaskContext>,
+) -> Result<()> {
+    let binary_len = binary_record_len(header, content.len() as u64)?;
+    let id_len = u32::try_from(header.id.len())
+        .map_err(|_| HawDBError::Storage("document id length overflows u32".into()))?;
+    let title_len = u32::try_from(header.title.len())
+        .map_err(|_| HawDBError::Storage("document title length overflows u32".into()))?;
+    let metadata_count = u32::try_from(header.metadata.len())
+        .map_err(|_| HawDBError::Storage("document metadata count overflows u32".into()))?;
+
+    let emit = |frame: &mut BufferedDigestWriter<'_, &mut dyn IoWrite>| -> io::Result<()> {
+        frame.write_bytes(BINARY_SPOOL_RECORD_PREFIX)?;
+        frame.write_u32(id_len)?;
+        frame.write_bytes(header.id.as_bytes())?;
+        frame.write_u32(title_len)?;
+        frame.write_bytes(header.title.as_bytes())?;
+        frame.write_u64(content.len() as u64)?;
+        frame.write_bytes(content.as_bytes())?;
+        frame.write_embedding(header.embedding)?;
+        frame.write_u32(metadata_count)?;
+        for (key, value) in header.metadata {
+            let key_len = u32::try_from(key.len()).map_err(|_| {
+                io::Error::new(io::ErrorKind::InvalidInput, "metadata key overflows u32")
+            })?;
+            let val_len = u32::try_from(value.len()).map_err(|_| {
+                io::Error::new(io::ErrorKind::InvalidInput, "metadata val overflows u32")
+            })?;
+            frame.write_u32(key_len)?;
+            frame.write_bytes(key.as_bytes())?;
+            frame.write_u32(val_len)?;
+            frame.write_bytes(value.as_bytes())?;
+        }
+        frame.write_u64(digest_bytes)?;
+        frame.write_u64(digest_checksum)?;
+        Ok(())
+    };
+
+    let mut sink = io::sink();
+    let mut hash_sink: &mut dyn IoWrite = &mut sink;
+    let mut hasher = BufferedDigestWriter::new(&mut hash_sink);
+    emit(&mut hasher)?;
+    let frame_checksum = hasher.finish()?;
+
+    if let Some(task) = task {
+        crate::build_control::checkpoint(task)?;
+    }
+    let mut checked = crate::build_control::CheckedWriter::new(output, task);
+    checked.write_all(&binary_len.to_le_bytes())?;
+    checked.write_all(&frame_checksum.to_le_bytes())?;
+    let mut out_sink: &mut dyn IoWrite = &mut checked;
+    let mut writer = BufferedDigestWriter::new(&mut out_sink);
+    emit(&mut writer)?;
+    let _ = writer.finish()?;
+    Ok(())
 }
 
 pub(crate) fn write_frame(
@@ -107,15 +385,25 @@ pub(crate) fn write_record(
     if let Some(task) = control.task {
         crate::build_control::checkpoint(task)?;
     }
-    let mut digest = DigestWriter {
+    struct HashOnly<'a, W> {
+        output: &'a mut W,
+        digest: Crc32cHasher,
+    }
+    impl<W: IoWrite> IoWrite for HashOnly<'_, W> {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            let count = self.output.write(bytes)?;
+            self.digest.update(&bytes[..count]);
+            Ok(count)
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            self.output.flush()
+        }
+    }
+    let mut digest = HashOnly {
         output,
         digest: Crc32cHasher::new(),
     };
-    let mut sink = IoSink {
-        writer: &mut digest,
-        error: None,
-        remaining: bytes,
-    };
+    let mut sink = IoSink::new(&mut digest, bytes);
     write_document_prefix(&mut sink, header.id, header.title).map_err(|_| {
         sink.error
             .take()

@@ -493,6 +493,14 @@ impl<S: AsRef<str>> CleanupCandidate<S> {
     }
 
     fn is_obsolete(&self, generations: &SearchProjectionGenerations) -> bool {
+        self.is_obsolete_with_previous_retention(generations, true)
+    }
+
+    pub(super) fn is_obsolete_with_previous_retention(
+        &self,
+        generations: &SearchProjectionGenerations,
+        keep_previous: bool,
+    ) -> bool {
         // Without a validated active closure, its retained generations are
         // unknown. A current generation number alone cannot prove obsolescence.
         if generations.out_of_core_discovery_failed {
@@ -511,11 +519,13 @@ impl<S: AsRef<str>> CleanupCandidate<S> {
                 self.generation,
                 generations.lexical,
                 &generations.retained_lexical,
+                keep_previous,
             ),
             CleanupArtifactKind::OutOfCore => obsolete_generation(
                 self.generation,
                 generations.out_of_core,
                 &generations.retained_out_of_core,
+                keep_previous,
             ),
             // Judged against the same active generation as content, so the
             // current and previous generations (including a run being
@@ -525,6 +535,7 @@ impl<S: AsRef<str>> CleanupCandidate<S> {
                 self.generation,
                 generations.out_of_core,
                 &generations.retained_mutation_runs,
+                keep_previous,
             ),
             CleanupArtifactKind::RaBitQ
                 if generations.retained_rabitq.contains(&self.generation) =>
@@ -536,6 +547,7 @@ impl<S: AsRef<str>> CleanupCandidate<S> {
                 self.generation,
                 generations.rabitq,
                 &generations.retained_rabitq,
+                keep_previous,
             ),
         }
     }
@@ -606,12 +618,23 @@ fn defer_candidate(
     }
 }
 
-fn older_than_previous(generation: u64, current: Option<u64>) -> bool {
-    current.is_some_and(|current| generation < current.saturating_sub(1))
+fn older_than_previous(generation: u64, current: Option<u64>, keep_previous: bool) -> bool {
+    current.is_some_and(|current| {
+        if keep_previous {
+            generation < current.saturating_sub(1)
+        } else {
+            generation < current
+        }
+    })
 }
 
-fn obsolete_generation(generation: u64, current: Option<u64>, retained: &BTreeSet<u64>) -> bool {
-    !retained.contains(&generation) && older_than_previous(generation, current)
+fn obsolete_generation(
+    generation: u64,
+    current: Option<u64>,
+    retained: &BTreeSet<u64>,
+    keep_previous: bool,
+) -> bool {
+    !retained.contains(&generation) && older_than_previous(generation, current, keep_previous)
 }
 
 fn record_failure(report: &mut SearchProjectionCleanupReport, kind: &str) {
