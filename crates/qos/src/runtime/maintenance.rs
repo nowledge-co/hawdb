@@ -48,7 +48,7 @@ pub struct RuntimeMaintenanceWork {
     governor: RuntimeGovernor,
     request: RuntimeWorkRequest,
     memory: Arc<working_memory::GovernorMemoryController>,
-    execution: Option<RuntimePermit>,
+    execution: Option<Arc<RuntimePermit>>,
     task: Option<RuntimeTaskContext>,
     /// The parent of the current binding, to rebind after a ceiling raise.
     parent: Option<RuntimeTaskContext>,
@@ -261,6 +261,32 @@ impl RuntimeGovernor {
         parent: RuntimeTaskContext,
         wait: RuntimeAdmissionWait,
     ) -> Result<RuntimeMaintenanceWork, RuntimeAdmissionWaitError> {
+        let request = RuntimeWorkRequest::new(priority, RuntimeWorkKind::Maintenance)
+            .with_cpu_slots(1)
+            .with_io_slots(io_slots)
+            .with_blocking(blocking);
+        self.admit_incremental_maintenance_request_with_floor_waiting(
+            request,
+            owner_memory_bytes,
+            floor_bytes,
+            working_ceiling_bytes,
+            parent,
+            wait,
+        )
+    }
+
+    /// [`Self::admit_incremental_maintenance_with_floor_waiting`] using a
+    /// caller-built [`RuntimeWorkRequest`] (preserving its label, priority, and
+    /// I/O/blocking settings) with memory set to `owner_memory_bytes + floor_bytes`.
+    pub fn admit_incremental_maintenance_request_with_floor_waiting(
+        &self,
+        request: RuntimeWorkRequest,
+        owner_memory_bytes: u64,
+        floor_bytes: u64,
+        working_ceiling_bytes: u64,
+        parent: RuntimeTaskContext,
+        wait: RuntimeAdmissionWait,
+    ) -> Result<RuntimeMaintenanceWork, RuntimeAdmissionWaitError> {
         if floor_bytes > 0
             && let Some(error) = self.maintenance_floor_refusal(owner_memory_bytes, floor_bytes)
         {
@@ -275,14 +301,10 @@ impl RuntimeGovernor {
         // waves then draw on this reservation and never wait on the
         // governor; wave-scoped slots would defer that wait to the first
         // physical wave, where a context without a deadline waits forever.
-        let request = RuntimeWorkRequest::new(priority, RuntimeWorkKind::Maintenance)
-            .with_cpu_slots(1)
-            .with_memory_bytes(owner_memory_bytes.saturating_add(floor_bytes))
-            .with_io_slots(io_slots)
-            .with_blocking(blocking);
+        let request = request.with_memory_bytes(owner_memory_bytes.saturating_add(floor_bytes));
         let mut execution = match wait {
             RuntimeAdmissionWait::Refuse => {
-                let rank = Self::effective_queue_rank(priority, &parent);
+                let rank = Self::effective_queue_rank(request.priority, &parent);
                 let permit = self.try_admit_ranked(request, rank).map_err(|error| {
                     RuntimeAdmissionWaitError::Refused {
                         error,
@@ -301,12 +323,14 @@ impl RuntimeGovernor {
         // governor's admitted bytes (and the process reservation), now owned
         // by the controller's floor instead of its fixed owner charge.
         let floor = (floor_bytes > 0).then(|| {
-            debug_assert!(execution.memory_controller.is_none());
             execution.request.memory_bytes -= floor_bytes;
-            let process_memory = execution
-                .process_memory_reservation
-                .as_mut()
-                .map(|reservation| reservation.split_off(floor_bytes));
+            let process_memory = match &execution.memory_controller {
+                Some(controller) => controller.split_floor_reservation(floor_bytes),
+                None => execution
+                    .process_memory_reservation
+                    .as_mut()
+                    .map(|reservation| reservation.split_off(floor_bytes)),
+            };
             RuntimeRetainedMemory::from_admitted(
                 Arc::clone(&execution.governor),
                 floor_bytes,
@@ -357,13 +381,14 @@ impl RuntimeGovernor {
             Arc::get_mut(&mut memory)
                 .expect("working memory has not been bound to a task")
                 .enable_incremental(ceiling);
+            execution.maintenance_memory = Some(Arc::clone(&memory));
         }
         execution.request.memory_bytes = 0;
         let mut work = RuntimeMaintenanceWork {
             governor: self.clone(),
             request,
             memory,
-            execution: Some(execution),
+            execution: Some(Arc::new(execution)),
             task: None,
             parent: None,
         };
@@ -409,6 +434,13 @@ impl RuntimeMaintenanceWork {
         self.task.as_ref()
     }
 
+    /// Returns a handle to the active execution permit while running, or `None`
+    /// while paused. Callers must drop cloned handles before pausing or
+    /// dropping this work owner so CPU, task, and I/O slots release promptly.
+    pub fn execution_permit(&self) -> Option<Arc<RuntimePermit>> {
+        self.execution.clone()
+    }
+
     /// Parks execution without refunding memory owned by the candidate.
     ///
     /// Clones of the old context remain cancelled after a future resume.
@@ -428,7 +460,11 @@ impl RuntimeMaintenanceWork {
     pub fn try_resume(&mut self, parent: RuntimeTaskContext) -> Result<(), RuntimeAdmissionError> {
         if self.execution.is_none() {
             let request = self.request.with_memory_bytes(0);
-            self.execution = Some(self.governor.try_admit(request)?);
+            let mut execution = self.governor.try_admit(request)?;
+            if self.memory.is_incremental() {
+                execution.maintenance_memory = Some(Arc::clone(&self.memory));
+            }
+            self.execution = Some(Arc::new(execution));
             self.bind(parent);
         }
         Ok(())
@@ -446,10 +482,13 @@ impl RuntimeMaintenanceWork {
     ) -> Result<(), RuntimeAdmissionWaitError> {
         if self.execution.is_none() {
             let request = self.request.with_memory_bytes(0);
-            self.execution = Some(
-                self.governor
-                    .admit_waiting_beside(request, &parent, wait_until)?,
-            );
+            let mut execution = self
+                .governor
+                .admit_waiting_beside(request, &parent, wait_until)?;
+            if self.memory.is_incremental() {
+                execution.maintenance_memory = Some(Arc::clone(&self.memory));
+            }
+            self.execution = Some(Arc::new(execution));
             self.bind(parent);
         }
         Ok(())
@@ -478,6 +517,7 @@ impl RuntimeMaintenanceWork {
 impl Drop for RuntimeMaintenanceWork {
     fn drop(&mut self) {
         self.pause();
+        self.memory.release_unused_floor();
         self.memory.close();
     }
 }

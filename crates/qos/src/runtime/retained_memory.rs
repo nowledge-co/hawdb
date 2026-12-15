@@ -199,6 +199,11 @@ impl RuntimeRetainedMemory {
 }
 
 impl RuntimeGovernor {
+    /// Checks whether `permit` belongs to this same governor.
+    pub fn shares_governor_with(&self, permit: &RuntimePermit) -> bool {
+        Arc::ptr_eq(&self.inner, &permit.governor)
+    }
+
     pub(crate) fn elastic_memory_target(
         &self,
     ) -> Arc<dyn hawdb_core::RuntimeMemoryTarget + std::panic::RefUnwindSafe> {
@@ -268,6 +273,52 @@ impl RuntimePermit {
     ) -> Result<RuntimeRetainedMemory, RuntimeAdmissionError> {
         self.governor
             .reserve_retained_memory(self.request.priority, bytes)
+    }
+
+    /// Reserves `bytes` against this permit's incremental maintenance floor
+    /// controller when the permit belongs to a `RuntimeMaintenanceWork` owner.
+    #[doc(hidden)]
+    pub fn reserve_incremental_maintenance_memory(
+        &self,
+        bytes: u64,
+    ) -> Result<Option<Box<dyn hawdb_core::RuntimeMemoryPermit>>, RuntimeAdmissionError> {
+        let Some(controller) = &self.maintenance_memory else {
+            return Ok(None);
+        };
+        if !controller.is_incremental() {
+            return Ok(None);
+        }
+        controller
+            .reserve_incremental_retained(bytes)
+            .map(Some)
+            .map_err(|error| match error {
+                hawdb_core::RuntimeMemoryError::AdmissionDenied {
+                    requested_bytes,
+                    available_bytes,
+                    retryable,
+                } => admission_error_value(
+                    RuntimeAdmissionCode::MemorySaturated,
+                    requested_bytes,
+                    available_bytes,
+                    retryable,
+                ),
+                hawdb_core::RuntimeMemoryError::Pressure => {
+                    admission_error_value(RuntimeAdmissionCode::MemoryPressure, bytes, 0, true)
+                }
+                hawdb_core::RuntimeMemoryError::ReservationExceeded {
+                    requested_bytes,
+                    available_bytes,
+                } => admission_error_value(
+                    RuntimeAdmissionCode::MemorySaturated,
+                    requested_bytes,
+                    available_bytes,
+                    false,
+                ),
+                hawdb_core::RuntimeMemoryError::Closed
+                | hawdb_core::RuntimeMemoryError::Stopped(_) => {
+                    admission_error_value(RuntimeAdmissionCode::MemorySaturated, bytes, 0, false)
+                }
+            })
     }
 }
 

@@ -1738,13 +1738,13 @@ impl EmbeddedStoreHandle {
         &self,
         delta: SearchProjectionDelta,
     ) -> Result<SearchProjectionDeltaReport> {
-        let permit =
+        let admission =
             self.admit_search_projection_maintenance(search_projection_delta_bytes(&delta))?;
         let mut store = self.write_store()?;
         if store.incremental_search_enabled() {
             store.apply_incremental_search_delta(
                 delta,
-                std::sync::Arc::new(permit),
+                admission.permit(),
                 &RuntimeTaskContext::default(),
             )
         } else {
@@ -1773,14 +1773,14 @@ impl EmbeddedStoreHandle {
         admission: &SearchMaintenanceAdmission,
     ) -> Result<SearchProjectionDeltaReport> {
         let task = admission.task_context();
-        let permit = self.admit_search_projection_maintenance_context(
+        let maintenance = self.admit_search_projection_maintenance_context(
             admission.priority.work_priority(),
             search_projection_delta_bytes(&delta),
             &task,
         )?;
         let mut store = self.write_store_with_task(&task)?;
         if store.incremental_search_enabled() {
-            store.apply_incremental_search_delta(delta, std::sync::Arc::new(permit), &task)
+            store.apply_incremental_search_delta(delta, maintenance.permit(), &task)
         } else {
             task.checkpoint().map_err(HawDBError::RuntimeTaskStopped)?;
             store.apply_search_projection_delta_and_checkpoint(delta)
@@ -2594,7 +2594,7 @@ impl EmbeddedStoreHandle {
             estimated_operations.saturating_mul(SEARCH_PROJECTION_CHANGEFEED_OPERATION_BYTES);
         let default_task = RuntimeTaskContext::default();
         let task = admission.unwrap_or(&default_task);
-        let permit = self.admit_search_projection_maintenance_labelled(
+        let maintenance = self.admit_search_projection_maintenance_labelled(
             priority,
             estimated_input_bytes,
             task,
@@ -2613,7 +2613,7 @@ impl EmbeddedStoreHandle {
                 max_projection_operations_per_batch,
                 max_batches,
                 batch_hydrator,
-                std::sync::Arc::new(permit),
+                maintenance.permit(),
                 task,
             )
         } else {

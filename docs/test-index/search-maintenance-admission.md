@@ -33,4 +33,17 @@ nothing while `.foreground()` is admitted and publishes; with the Foreground
 pool full, `.foreground()` is refused retryably while the default admission is
 admitted; a `.foreground().with_wait(..)` call queues FIFO in the Foreground
 pool, publishes nothing while queued and completes once the pool frees.
+
+`post_admission_allocations_use_upfront_floor_when_budget_is_full`: when a
+concurrent Foreground reservation consumes all remaining governor memory aside
+from the fitted search maintenance floor, `apply_search_projection_delta_and_checkpoint_with_admission`,
+`compact_search_projection_segments_with_context`, and
+`catch_up_search_projection_with_batch_hydrator_and_admission` fund their
+post-admission stage/reader allocations from the up-front floor instead of
+failing with `memory_saturated`, and release unused floor bytes upon drop.
+
+`background_delta_with_wait_ages_under_continuous_foreground_reads`: pins the
+100 ms Background aging rule under continuous Foreground
+`with_bounded_read_snapshot_context` load on a contended single-CPU governor:
+the Background delta completes within its wait window without starving readers.
 Replay: `cargo test --locked -p hawdb --lib search_maintenance_admission_tests`.
