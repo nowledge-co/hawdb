@@ -62,14 +62,18 @@ fn hold_background(governor: &RuntimeGovernor) -> Vec<RuntimePermit> {
     held
 }
 
-fn wait_for_waiters(governor: &RuntimeGovernor, waiters: usize) {
+fn wait_for_waiters(governor: &RuntimeGovernor, waiters: usize, min_rejections: u64) {
     let started = Instant::now();
-    while governor.snapshot().queued_admission_waiters < waiters {
+    loop {
+        let snapshot = governor.snapshot();
+        if snapshot.queued_admission_waiters >= waiters
+            && snapshot.retryable_admission_rejections >= min_rejections
+        {
+            break;
+        }
         assert!(started.elapsed() < PROMPT, "admission waiters never queued");
         std::thread::yield_now();
     }
-    // Let the waiter make its first refused attempt.
-    std::thread::sleep(Duration::from_millis(20));
 }
 
 fn manifest(search_path: &Path) -> Vec<u8> {
@@ -148,8 +152,9 @@ fn queues_behind_holder_and_completes(
     );
     assert_eq!(manifest(search_path), before);
     std::thread::scope(|scope| {
+        let rejections_before = governor.snapshot().retryable_admission_rejections;
         let queued = scope.spawn(|| admitted(&SearchMaintenanceAdmission::new().with_wait(PROMPT)));
-        wait_for_waiters(&governor, 1);
+        wait_for_waiters(&governor, 1, rejections_before + 1);
         assert!(!queued.is_finished(), "admitted call did not queue");
         assert_eq!(manifest(search_path), before);
         drop(held);
@@ -173,17 +178,19 @@ fn admitted_fifo_behind_queued_waiter(
         "queued_ahead",
     );
     std::thread::scope(|scope| {
+        let before = governor.snapshot();
         let queued = scope.spawn(|| admitted(&SearchMaintenanceAdmission::new().with_wait(PROMPT)));
-        wait_for_waiters(&governor, 2);
+        wait_for_waiters(&governor, 2, before.retryable_admission_rejections + 1);
+        assert_eq!(governor.snapshot().admissions, before.admissions);
         assert!(
             !queued.is_finished(),
             "admitted call overtook the earlier waiter"
         );
-        // FIFO: the earlier waiter is admitted first.
+        // FIFO: the earlier waiter is admitted first; once it leaves the
+        // queue, free Background capacity may admit `queued` immediately.
         let permit = governor
             .try_admit_waiter(&earlier, RuntimeWorkRequest::background_maintenance(0))
             .unwrap();
-        assert!(!queued.is_finished());
         drop(permit);
         drop(earlier);
         queued.join().unwrap().unwrap();
@@ -200,6 +207,7 @@ fn stops_while_queued(handle: &EmbeddedStoreHandle, search_path: &Path, admitted
     let held = hold_background(&governor);
     let token = RuntimeCancellationToken::new();
     std::thread::scope(|scope| {
+        let rejections_before = governor.snapshot().retryable_admission_rejections;
         let queued = scope.spawn(|| {
             admitted(
                 &SearchMaintenanceAdmission::new()
@@ -207,7 +215,7 @@ fn stops_while_queued(handle: &EmbeddedStoreHandle, search_path: &Path, admitted
                     .with_cancellation(token.clone()),
             )
         });
-        wait_for_waiters(&governor, 1);
+        wait_for_waiters(&governor, 1, rejections_before + 1);
         token.cancel();
         assert_stopped(queued.join().unwrap().unwrap_err());
     });
@@ -422,6 +430,7 @@ fn foreground_admission_uses_the_foreground_pool() {
     let held_foreground = hold_foreground(&governor);
     let call = delta_call(&handle, next + 2);
     std::thread::scope(|scope| {
+        let rejections_before = governor.snapshot().retryable_admission_rejections;
         let queued = scope.spawn(|| {
             call(
                 &SearchMaintenanceAdmission::new()
@@ -429,7 +438,7 @@ fn foreground_admission_uses_the_foreground_pool() {
                     .with_wait(PROMPT),
             )
         });
-        wait_for_waiters(&governor, 1);
+        wait_for_waiters(&governor, 1, rejections_before + 1);
         assert!(!queued.is_finished(), "foreground call did not queue");
         drop(held_foreground);
         queued.join().unwrap().unwrap();
@@ -566,6 +575,7 @@ fn pressure_turning_critical_while_queued_refuses_and_returns_the_permit() {
     let mut critical = normal;
     critical.memory.pressure = crate::RuntimeMemoryPressure::Critical;
     std::thread::scope(|scope| {
+        let rejections_before = governor.snapshot().retryable_admission_rejections;
         let queued = scope.spawn(|| {
             call(
                 &SearchMaintenanceAdmission::new()
@@ -573,7 +583,7 @@ fn pressure_turning_critical_while_queued_refuses_and_returns_the_permit() {
                     .with_wait(PROMPT),
             )
         });
-        wait_for_waiters(&governor, 1);
+        wait_for_waiters(&governor, 1, rejections_before + 1);
         // The pressure turns Critical while the call is queued; the holders
         // then leave and the call is admitted into the Critical pressure.
         governor.update_resources(critical);
