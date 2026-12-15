@@ -14,6 +14,7 @@ public struct OpenOptions: Encodable, Sendable {
   public var maxReadIntermediateRows: UInt64?
   public var maxReadResultPayloadBytes: UInt64?
   public var relationalMonotonicAppendFastPath: Bool?
+  public var releaseMappedPagesAfterSearch: Bool?
 
   private enum CodingKeys: String, CodingKey {
     case readOnly = "read_only"
@@ -22,6 +23,7 @@ public struct OpenOptions: Encodable, Sendable {
     case maxReadIntermediateRows = "max_read_intermediate_rows"
     case maxReadResultPayloadBytes = "max_read_result_payload_bytes"
     case relationalMonotonicAppendFastPath = "relational_monotonic_append_fast_path"
+    case releaseMappedPagesAfterSearch = "release_mapped_pages_after_search"
   }
 
   /// Omitted options preserve the native defaults, including safe durability.
@@ -31,7 +33,8 @@ public struct OpenOptions: Encodable, Sendable {
     maxReadResultRows: UInt64? = nil,
     maxReadIntermediateRows: UInt64? = nil,
     maxReadResultPayloadBytes: UInt64? = nil,
-    relationalMonotonicAppendFastPath: Bool? = nil
+    relationalMonotonicAppendFastPath: Bool? = nil,
+    releaseMappedPagesAfterSearch: Bool? = nil
   ) {
     self.readOnly = readOnly
     self.durability = durability
@@ -39,5 +42,6 @@ public struct OpenOptions: Encodable, Sendable {
     self.maxReadIntermediateRows = maxReadIntermediateRows
     self.maxReadResultPayloadBytes = maxReadResultPayloadBytes
     self.relationalMonotonicAppendFastPath = relationalMonotonicAppendFastPath
+    self.releaseMappedPagesAfterSearch = releaseMappedPagesAfterSearch
   }
 }

@@ -80,6 +80,10 @@ impl<R> GraphProjection<R> {
         self.graph.read_embedding_by_id(id, out, task)
     }
 
+    pub(super) fn release_pages(&self) {
+        self.graph.release_pages();
+    }
+
     pub(super) fn parameters(&self) -> Parameters {
         let metadata = self.graph.metadata();
         (

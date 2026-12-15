@@ -163,6 +163,7 @@ pub(all) struct OpenOptions {
   max_read_result_payload_bytes : Int32?
   relational_monotonic_append_fast_path : Bool
   relational_only_v9_recovery : Bool
+  release_mapped_pages_after_search : Bool
 }
 pub fn OpenOptions::default() -> Self
 pub fn OpenOptions::read_only() -> Self

@@ -17,6 +17,7 @@ impl Database {
             store: &self.runtime.get()?.store,
             compressed_vector_search_mode: self.config.compressed_vector_search_mode,
             adaptive_vector_backend_policy: self.config.adaptive_vector_backend_policy,
+            release_mapped_pages_after_search: self.config.release_mapped_pages_after_search,
             query_memory_budget: self.config.execution_memory.query_memory_bytes,
             result_payload_budget: self
                 .config
@@ -36,6 +37,7 @@ impl Database {
             store: &self.runtime.get()?.store,
             compressed_vector_search_mode: self.config.compressed_vector_search_mode,
             adaptive_vector_backend_policy: self.config.adaptive_vector_backend_policy,
+            release_mapped_pages_after_search: self.config.release_mapped_pages_after_search,
             query_memory_budget: self.config.execution_memory.query_memory_bytes,
             result_payload_budget: self
                 .config
@@ -56,6 +58,7 @@ impl Database {
             store: &self.runtime.get()?.store,
             compressed_vector_search_mode: self.config.compressed_vector_search_mode,
             adaptive_vector_backend_policy: self.config.adaptive_vector_backend_policy,
+            release_mapped_pages_after_search: self.config.release_mapped_pages_after_search,
             query_memory_budget: self.config.execution_memory.query_memory_bytes,
             result_payload_budget: self
                 .config
@@ -71,6 +74,7 @@ pub(super) struct KnowledgeRetrievalGraphContext<'a, S = GraphStore> {
     pub(super) store: &'a S,
     pub(super) compressed_vector_search_mode: CompressedVectorSearchMode,
     pub(super) adaptive_vector_backend_policy: hawdb_optimizer::AdaptiveVectorBackendPolicy,
+    pub(super) release_mapped_pages_after_search: bool,
     pub(super) query_memory_budget: NonZeroUsize,
     pub(super) result_payload_budget: usize,
 }
@@ -113,7 +117,8 @@ impl<S: crate::executor::ExecutionStore> KnowledgeRetrievalGraphContext<'_, S> {
                 request.mode,
                 search_options,
                 AdaptiveVectorSearchOptions::new(self.compressed_vector_search_mode)
-                    .with_backend_policy(self.adaptive_vector_backend_policy),
+                    .with_backend_policy(self.adaptive_vector_backend_policy)
+                    .with_release_mapped_pages_after_search(self.release_mapped_pages_after_search),
             )?
         } else {
             search_index.search_with_options_adaptive_vector_projection(
@@ -122,7 +127,8 @@ impl<S: crate::executor::ExecutionStore> KnowledgeRetrievalGraphContext<'_, S> {
                 request.mode,
                 search_options,
                 AdaptiveVectorSearchOptions::new(self.compressed_vector_search_mode)
-                    .with_backend_policy(self.adaptive_vector_backend_policy),
+                    .with_backend_policy(self.adaptive_vector_backend_policy)
+                    .with_release_mapped_pages_after_search(self.release_mapped_pages_after_search),
             )?
         };
         self.retrieve_knowledge_from_search(search, search_index.projection_freshness(), request)

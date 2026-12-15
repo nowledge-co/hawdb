@@ -216,6 +216,18 @@ impl ConsumerReadPin {
         task: RuntimeTaskContext,
         request: crate::VectorIndexQuery<'_>,
     ) -> crate::SearchQueryResult<crate::VectorIndexRetainedOutput> {
+        self.query_vector_index_with_release_mapped_pages(permit, task, request, false)
+    }
+
+    /// Internal index execution with opt-in advisory release of clean mapped
+    /// read-only vector artifact pages after query completion.
+    pub fn query_vector_index_with_release_mapped_pages(
+        &self,
+        permit: &RuntimePermit,
+        task: RuntimeTaskContext,
+        request: crate::VectorIndexQuery<'_>,
+        release_mapped_pages: bool,
+    ) -> crate::SearchQueryResult<crate::VectorIndexRetainedOutput> {
         if !self.version.reader.shares_governor_with(permit) {
             return Err(HawDBError::Execution(
                 "vector query permit belongs to another governor".into(),
@@ -234,11 +246,12 @@ impl ConsumerReadPin {
             );
         }
         let task = permit.bind_task_context(task);
-        self.version.reader.vector_index_query(
+        self.version.reader.vector_index_query_with_options(
             request,
             self.publication_generation(),
             permit,
             &task,
+            release_mapped_pages,
         )
     }
 

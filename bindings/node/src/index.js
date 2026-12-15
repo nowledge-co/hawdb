@@ -25,6 +25,7 @@ const optionKeys = {
   maxReadIntermediateRows: "max_read_intermediate_rows",
   maxReadResultPayloadBytes: "max_read_result_payload_bytes",
   relationalMonotonicAppendFastPath: "relational_monotonic_append_fast_path",
+  releaseMappedPagesAfterSearch: "release_mapped_pages_after_search",
 };
 
 export class HawDBError extends Error {

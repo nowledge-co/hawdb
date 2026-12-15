@@ -266,6 +266,7 @@ impl VectorExecutionSource for SearchVectorSource<'_, '_> {
                         max_working_bytes: self.vector_execution_options.max_working_bytes,
                         kernel: self.vector_execution_options.kernel.projection_preference(),
                         task_context: self.vector_execution_options.task_context,
+                        release_mapped_pages: self.vector_execution_options.releases_mapped_pages(),
                     },
                 ) {
                     Ok(output) => {

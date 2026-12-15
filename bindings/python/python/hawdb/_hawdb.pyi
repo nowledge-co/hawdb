@@ -118,6 +118,7 @@ class Database:
         *, max_read_result_rows: Optional[int] = None,
         max_read_result_payload_bytes: Optional[int] = None,
         namespace_durability_anchor: Optional[Union[str, "os.PathLike[str]"]] = None,
+        release_mapped_pages_after_search: bool = False,
     ) -> None: ...
     @property
     def path(self) -> Optional[str]: ...
@@ -189,6 +190,7 @@ def open(
     *, max_read_result_rows: Optional[int] = None,
     max_read_result_payload_bytes: Optional[int] = None,
     namespace_durability_anchor: Optional[Union[str, "os.PathLike[str]"]] = None,
+    release_mapped_pages_after_search: bool = False,
 ) -> Database:
     """Open a database. `max_read_result_payload_bytes=None` keeps the 64 MiB
     default, which is also the admitted runtime result budget; it never removes

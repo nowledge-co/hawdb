@@ -117,6 +117,7 @@ fn absent_options_keep_power_loss_safe_defaults() {
     assert_eq!(open.durability, defaults.durability);
     assert_eq!(open.config, defaults.config);
     assert!(!open.config.relational_monotonic_append_fast_path);
+    assert!(!open.config.release_mapped_pages_after_search);
     assert_eq!(open.config.max_read_result_rows, None);
     assert_eq!(open.config.max_read_intermediate_rows, None);
     assert_eq!(
@@ -134,6 +135,7 @@ fn every_option_maps_to_its_typed_field() {
         "max_read_intermediate_rows": 250_000,
         "max_read_result_payload_bytes": 8_388_608,
         "relational_monotonic_append_fast_path": true,
+        "release_mapped_pages_after_search": true,
     }))
     .unwrap();
     assert_eq!(open.durability, DurabilityPolicy::SyncOnCheckpoint);
@@ -143,6 +145,7 @@ fn every_option_maps_to_its_typed_field() {
     assert_eq!(open.config.read_intermediate_row_limit(), Some(250_000));
     assert_eq!(open.config.max_read_result_payload_bytes, Some(8_388_608));
     assert!(open.config.relational_monotonic_append_fast_path);
+    assert!(open.config.release_mapped_pages_after_search);
 
     let explicit_default = applied(json!({"durability": "sync_on_every_write"})).unwrap();
     assert_eq!(
@@ -186,6 +189,10 @@ fn unknown_keys_and_invalid_values_are_rejected() {
         (
             json!({"relational_monotonic_append_fast_path": "yes"}),
             "\"relational_monotonic_append_fast_path\" must be a bool",
+        ),
+        (
+            json!({"release_mapped_pages_after_search": "yes"}),
+            "\"release_mapped_pages_after_search\" must be a bool",
         ),
         (
             json!({"max_read_result_rows": -1}),
@@ -260,13 +267,14 @@ fn open_options_reach_the_opened_database() {
     let directory = TestDirectory::new("applied");
     let db = open(
         &directory.database(),
-        r#"{"durability":"sync_on_checkpoint","max_read_result_rows":2,"max_read_result_payload_bytes":8388608,"relational_monotonic_append_fast_path":true}"#,
+        r#"{"durability":"sync_on_checkpoint","max_read_result_rows":2,"max_read_result_payload_bytes":8388608,"relational_monotonic_append_fast_path":true,"release_mapped_pages_after_search":true}"#,
     )
     .unwrap();
     let applied = config(db);
     assert_eq!(applied.max_read_result_rows, Some(2));
     assert_eq!(applied.max_read_result_payload_bytes, Some(8_388_608));
     assert!(applied.relational_monotonic_append_fast_path);
+    assert!(applied.release_mapped_pages_after_search);
     let branch = sql(db, "SHOW CURRENT BRANCH", json!([])).unwrap();
     let durability = branch["columns"]
         .as_array()
@@ -284,6 +292,7 @@ fn open_options_reach_the_opened_database() {
     let defaults = config(db);
     assert_eq!(defaults.max_read_result_rows, None);
     assert!(!defaults.relational_monotonic_append_fast_path);
+    assert!(!defaults.release_mapped_pages_after_search);
     unsafe { hawdb_close(db) };
 }
 

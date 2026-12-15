@@ -63,10 +63,12 @@ impl Database {
         max_read_result_rows: Option<usize>,
         max_read_result_payload_bytes: Option<usize>,
         namespace_durability_anchor: Option<PathBuf>,
+        release_mapped_pages_after_search: bool,
     ) -> PyResult<Self> {
         hawdb_binding_zstd::install();
         let with_open_options = |mut config: DatabaseConfig| {
             config.namespace_durability_anchor = namespace_durability_anchor.clone();
+            config.release_mapped_pages_after_search = release_mapped_pages_after_search;
             if let Some(rows) = max_read_result_rows {
                 config.max_read_result_rows = Some(rows);
             }
@@ -244,7 +246,7 @@ fn runtime_governor_config(config: &DatabaseConfig) -> RuntimeGovernorConfig {
 #[pymethods]
 impl Database {
     #[new]
-    #[pyo3(signature = (path = None, read_only = false, *, max_read_result_rows = None, max_read_result_payload_bytes = None, namespace_durability_anchor = None))]
+    #[pyo3(signature = (path = None, read_only = false, *, max_read_result_rows = None, max_read_result_payload_bytes = None, namespace_durability_anchor = None, release_mapped_pages_after_search = false))]
     fn new(
         py: Python<'_>,
         path: Option<PathBuf>,
@@ -252,6 +254,7 @@ impl Database {
         max_read_result_rows: Option<usize>,
         max_read_result_payload_bytes: Option<usize>,
         namespace_durability_anchor: Option<PathBuf>,
+        release_mapped_pages_after_search: bool,
     ) -> PyResult<Self> {
         Self::open_impl(
             py,
@@ -260,6 +263,7 @@ impl Database {
             max_read_result_rows,
             max_read_result_payload_bytes,
             namespace_durability_anchor,
+            release_mapped_pages_after_search,
         )
     }
 
@@ -1342,7 +1346,7 @@ impl ReadTransaction {
 /// the host guarantees durable and stable for the handle's lifetime. Namespace
 /// synchronization includes that boundary. None keeps the engine's mount walk.
 #[pyfunction]
-#[pyo3(signature = (path = None, read_only = false, *, max_read_result_rows = None, max_read_result_payload_bytes = None, namespace_durability_anchor = None))]
+#[pyo3(signature = (path = None, read_only = false, *, max_read_result_rows = None, max_read_result_payload_bytes = None, namespace_durability_anchor = None, release_mapped_pages_after_search = false))]
 pub fn open(
     py: Python<'_>,
     path: Option<PathBuf>,
@@ -1350,6 +1354,7 @@ pub fn open(
     max_read_result_rows: Option<usize>,
     max_read_result_payload_bytes: Option<usize>,
     namespace_durability_anchor: Option<PathBuf>,
+    release_mapped_pages_after_search: bool,
 ) -> PyResult<Database> {
     Database::open_impl(
         py,
@@ -1358,6 +1363,7 @@ pub fn open(
         max_read_result_rows,
         max_read_result_payload_bytes,
         namespace_durability_anchor,
+        release_mapped_pages_after_search,
     )
 }
 
@@ -1402,7 +1408,7 @@ mod tests {
     fn open(py: Python<'_>) -> Py<Database> {
         let db = Py::new(
             py,
-            Database::open_impl(py, None, false, None, None, None).unwrap(),
+            Database::open_impl(py, None, false, None, None, None, false).unwrap(),
         )
         .unwrap();
         execute_sql(py, &db, CREATE).unwrap();

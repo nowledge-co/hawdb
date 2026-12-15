@@ -9,20 +9,33 @@ use hawdb_core::RuntimeTaskContext;
 use hawdb_qos::RuntimePermit;
 
 impl OpenedRoot {
-    pub(in crate::out_of_core) fn vector_index_query(
+    pub(in crate::out_of_core) fn vector_index_query_with_options(
         &self,
         request: VectorIndexQuery<'_>,
         publication_generation: u64,
         permit: &RuntimePermit,
         task: &RuntimeTaskContext,
+        release_mapped_pages: bool,
     ) -> SearchQueryResult<VectorIndexRetainedOutput> {
         #[cfg(feature = "vector-search")]
         {
-            self.execute_vector_index_query(request, publication_generation, permit, task)
+            self.execute_vector_index_query(
+                request,
+                publication_generation,
+                permit,
+                task,
+                release_mapped_pages,
+            )
         }
         #[cfg(not(feature = "vector-search"))]
         {
-            let _ = (request, publication_generation, permit, task);
+            let _ = (
+                request,
+                publication_generation,
+                permit,
+                task,
+                release_mapped_pages,
+            );
             Err(hawdb_core::HawDBError::CapabilityUnavailable {
                 capability: hawdb_core::RuntimeCapability::VectorSearch,
             }
@@ -37,6 +50,7 @@ impl OpenedRoot {
         publication_generation: u64,
         permit: &RuntimePermit,
         task: &RuntimeTaskContext,
+        release_mapped_pages: bool,
     ) -> SearchQueryResult<VectorIndexRetainedOutput> {
         use crate::build_memory::read::{QueryIoScope, ReadAdmission, ReadPermit};
         use crate::build_memory::{BuildMemory, ACCOUNT_METADATA_BYTES};
@@ -196,8 +210,13 @@ impl OpenedRoot {
                 scratch.as_deref(),
                 output,
             )?;
-            self.reader
-                .scan_index_distances(request, &candidates, query, &mut metrics)?
+            self.reader.scan_index_distances(
+                request,
+                &candidates,
+                query,
+                &mut metrics,
+                release_mapped_pages,
+            )?
         };
         let mut hits = output.vec(scan.scores.len())?;
         for (id, negative_distance) in &scan.scores {

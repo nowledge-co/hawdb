@@ -475,6 +475,7 @@ impl SearchOutOfCoreReader {
         candidates: &CandidateSet<'_>,
         query: QueryContext<'_>,
         metrics: &mut SearchOutOfCoreMetrics,
+        release_mapped_pages: bool,
     ) -> Result<VectorScoreScan> {
         if self.segments.iter().all(|artifact| {
             artifact
@@ -504,7 +505,8 @@ impl SearchOutOfCoreReader {
                 .expect("nonzero parallelism"),
                 working_bytes,
                 Some(query.task),
-            ),
+            )
+            .with_release_mapped_pages(release_mapped_pages),
             metrics,
             RerankPolicy {
                 candidate_limit: request.candidate_limit.get(),
@@ -855,6 +857,27 @@ impl SearchOutOfCoreReader {
         policy: RerankPolicy<'_>,
     ) -> RabitqResult<VectorScoreScan> {
         self.require_compatible_rabitq_projections()?;
+        struct ReleaseGuard<'a> {
+            reader: &'a SearchOutOfCoreReader,
+            enabled: bool,
+        }
+        impl Drop for ReleaseGuard<'_> {
+            fn drop(&mut self) {
+                if !self.enabled {
+                    return;
+                }
+                for artifact in &self.reader.segments {
+                    if let Some(projection) = artifact.rabitq_projection.as_ref() {
+                        projection.release_pages();
+                    }
+                }
+            }
+        }
+        let _release_guard = ReleaseGuard {
+            reader: self,
+            enabled: self.config.release_mapped_pages_after_search
+                || vector_execution_options.releases_mapped_pages(),
+        };
         let task_context = vector_execution_options.task_context;
         checkpoint_vector_task(task_context)?;
         let minimum_candidates = retained_limit.unwrap_or(1).max(1);

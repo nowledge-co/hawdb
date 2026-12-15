@@ -27,7 +27,10 @@ using memory = openInMemory();
 const value: HawDBValue = memory.querySQL("SELECT $1 AS id", [
   9223372036854775807n,
 ]).rows[0][0];
-const persisted = open("/unused/typecheck-only", { maxReadResultRows: 1n });
+const persisted = open("/unused/typecheck-only", {
+  maxReadResultRows: 1n,
+  releaseMappedPagesAfterSearch: true,
+});
 persisted.transaction((transaction: Transaction) =>
   transaction.exec("CREATE (:Note {id: $id})", { id: value }),
 );

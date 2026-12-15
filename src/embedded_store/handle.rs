@@ -447,7 +447,10 @@ impl<'a> EmbeddedReadSnapshot<'a> {
         let _ = self.remaining_payload_bytes()?;
         let max_working_bytes = self.admitted_working_bytes()?;
         let execution =
-            VectorSearchExecutionOptions::admitted(max_working_bytes, &self.task_context);
+            VectorSearchExecutionOptions::admitted(max_working_bytes, &self.task_context)
+                .with_release_mapped_pages(
+                    self.transaction.config().release_mapped_pages_after_search,
+                );
         let output = match self.external.projection {
             Some(SearchProjectionRef::Resident(projection)) => {
                 projection.try_search_candidates_with_report_context(request, execution)?

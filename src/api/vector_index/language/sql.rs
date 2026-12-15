@@ -152,6 +152,7 @@ impl VectorIndexReadTransaction {
             definition: &self.definition,
             permit,
             task: index_task,
+            release_mapped_pages: self.source.config.release_mapped_pages_after_search,
             output: None,
             error: None,
         };

@@ -464,3 +464,130 @@ fn streaming_validator_handles_unaligned_chunk_sizes_and_preserves_checksum_prio
         "expected checksum mismatch priority, got: {err}"
     );
 }
+
+#[cfg(target_os = "linux")]
+fn diskann_smaps_stats(range: (usize, usize)) -> (Vec<String>, u64) {
+    let content = std::fs::read_to_string("/proc/self/smaps").expect("read /proc/self/smaps");
+    let mut perms = Vec::new();
+    let mut rss_kib = 0u64;
+    let mut active = false;
+    for line in content.lines() {
+        if let Some((addr_range, rest)) = line.split_once(' ')
+            && let Some((start_hex, end_hex)) = addr_range.split_once('-')
+            && let (Ok(start), Ok(end)) = (
+                usize::from_str_radix(start_hex, 16),
+                usize::from_str_radix(end_hex, 16),
+            )
+        {
+            active = start < range.1 && end > range.0;
+            if active && let Some(perm) = rest.split_whitespace().next() {
+                perms.push(perm.to_string());
+            }
+            continue;
+        }
+        if active
+            && let Some(value) = line.strip_prefix("Rss:")
+            && let Some(kib_str) = value.split_whitespace().next()
+            && let Ok(kib) = kib_str.parse::<u64>()
+        {
+            rss_kib = rss_kib.saturating_add(kib);
+        }
+    }
+    (perms, rss_kib)
+}
+
+#[test]
+fn file_diskann_release_pages_requires_read_only_shared_map_and_preserves_concurrent_reads() {
+    let dim = 64usize;
+    let count = 1500usize;
+    let entries: Vec<(u64, Vec<f32>)> = (0..count as u64)
+        .map(|id| {
+            let mut v = vec![0.0f32; dim];
+            for (d, val) in v.iter_mut().enumerate() {
+                *val = ((id * 31 + d as u64 * 17) as f32).sin();
+            }
+            (id, v)
+        })
+        .collect();
+    let graph = DiskAnnIndex::build(
+        dim,
+        VectorDistance::Cosine,
+        entries.clone(),
+        DiskAnnBuildConfig::default(),
+        None,
+    )
+    .unwrap();
+    let mut bytes = Vec::new();
+    graph.write_artifact(&mut bytes, identity(), None).unwrap();
+    let source = Source::new(&bytes);
+    let mapped = source.open(identity(), &Admission::default()).unwrap();
+
+    let queries: Vec<Vec<f32>> = (0..4)
+        .map(|q| {
+            (0..dim)
+                .map(|d| ((d + q * 5) as f32 * 0.41).cos())
+                .collect()
+        })
+        .collect();
+    let baselines: Vec<_> = queries
+        .iter()
+        .map(|q| {
+            search_diskann(&mapped, q, 10, None, Default::default())
+                .unwrap()
+                .hits
+        })
+        .collect();
+
+    #[cfg(target_os = "linux")]
+    {
+        let (perms, rss_before) = diskann_smaps_stats(mapped.mapped_range());
+        assert!(!perms.is_empty(), "expected FileDiskAnn mmap in smaps");
+        for perm in &perms {
+            assert!(
+                perm.starts_with("r-") && !perm.contains('w') && perm.ends_with('s'),
+                "DONTNEED safety invariant requires read-only shared mapping, got {perm}"
+            );
+        }
+        assert!(
+            rss_before > 0,
+            "expected faulted FileDiskAnn RSS before release, got {rss_before} KiB"
+        );
+        mapped.release_pages();
+        let (_, rss_after) = diskann_smaps_stats(mapped.mapped_range());
+        assert!(
+            rss_after < rss_before / 2,
+            "expected FileDiskAnn RSS drop after release_pages(): before={rss_before} KiB after={rss_after} KiB"
+        );
+    }
+
+    std::thread::scope(|scope| {
+        for worker in 0..4 {
+            let mapped_ref = &mapped;
+            let queries_ref = &queries;
+            let baselines_ref = &baselines;
+            let entries_ref = &entries;
+            scope.spawn(move || {
+                let mut buf = Vec::new();
+                for round in 0..8 {
+                    let q_idx = (worker + round) % queries_ref.len();
+                    let actual = search_diskann(
+                        mapped_ref,
+                        &queries_ref[q_idx],
+                        10,
+                        None,
+                        Default::default(),
+                    )
+                    .unwrap();
+                    assert_eq!(actual.hits, baselines_ref[q_idx]);
+                    if let Some(hit) = actual.hits.first() {
+                        assert!(mapped_ref
+                            .read_embedding_by_id(hit.id, &mut buf, None)
+                            .unwrap());
+                        assert_eq!(buf, entries_ref[hit.id as usize].1);
+                    }
+                    mapped_ref.release_pages();
+                }
+            });
+        }
+    });
+}

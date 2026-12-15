@@ -48,8 +48,8 @@ The package build compiles the Bun adapter's pure lossless codec and platform
 table; neither generated module imports `bun:ffi`.
 
 Open options are `readOnly`, `durability`, `maxReadResultRows`,
-`maxReadIntermediateRows`, `maxReadResultPayloadBytes` and
-`relationalMonotonicAppendFastPath`, mapped to the corresponding
+`maxReadIntermediateRows`, `maxReadResultPayloadBytes`,
+`relationalMonotonicAppendFastPath` and `releaseMappedPagesAfterSearch`, mapped to the corresponding
 [C ABI options](../ffi/README.md#open-options). Unknown options refuse.
 Omitted options retain embedded defaults, including power-loss-safe
 `sync_on_every_write` commits. The in-memory open uses native defaults.

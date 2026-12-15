@@ -59,7 +59,7 @@ func TestInMemoryUnavailableOnOlderLibrary(t *testing.T) {
 //	alice -[:KNOWS]-> bob -[:KNOWS]-> carol -[:KNOWS]-> dave
 func TestGraph(t *testing.T) {
 	dir := t.TempDir()
-	db, err := Open(filepath.Join(dir, "graph"))
+	db, err := Open(filepath.Join(dir, "graph"), &OpenOptions{ReleaseMappedPagesAfterSearch: true})
 	if err != nil {
 		t.Fatalf("Open: %v", err)
 	}

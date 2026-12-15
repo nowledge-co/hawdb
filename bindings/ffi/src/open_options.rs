@@ -17,13 +17,14 @@ use hawdb::{DurabilityPolicy, HawDBEmbeddedOpenOptions, RecoveryMode};
 use super::FfiError;
 
 /// Keys accepted by `hawdb_open`, in documentation order.
-pub(crate) const OPEN_OPTION_KEYS: [&str; 6] = [
+pub(crate) const OPEN_OPTION_KEYS: [&str; 7] = [
     "read_only",
     "durability",
     "max_read_result_rows",
     "max_read_intermediate_rows",
     "max_read_result_payload_bytes",
     "relational_monotonic_append_fast_path",
+    "release_mapped_pages_after_search",
 ];
 
 /// Apply a parsed `options_json` object to `options`.
@@ -98,6 +99,10 @@ pub(crate) fn apply_open_options(
     if let Some(value) = object.get("relational_monotonic_append_fast_path") {
         options.config.relational_monotonic_append_fast_path =
             bool_option(value, "relational_monotonic_append_fast_path")?;
+    }
+    if let Some(value) = object.get("release_mapped_pages_after_search") {
+        options.config.release_mapped_pages_after_search =
+            bool_option(value, "release_mapped_pages_after_search")?;
     }
     Ok(())
 }

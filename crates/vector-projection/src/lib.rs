@@ -85,3 +85,29 @@ pub use scan::{
 
 #[cfg(test)]
 mod metric_tests;
+
+/// Advises the OS to drop clean page-cache pages mapped by an immutable
+/// read-only [`memmap2::Mmap`] (`MADV_DONTNEED` on Unix).
+///
+/// # Safety premise
+///
+/// This helper MUST only be called on an immutable, shared read-only file
+/// mapping (`memmap2::Mmap` created via `Mmap::map` over a published artifact
+/// file). It must NEVER be used on a writable mapping (`MmapMut`) or a private
+/// copy-on-write mapping (`MAP_PRIVATE` with dirty pages), where
+/// `MADV_DONTNEED` can silently discard uncommitted writes or zero anonymous
+/// pages. Requiring `&memmap2::Mmap` enforces read-only immutability at the
+/// type level.
+pub(crate) fn release_read_only_mapped_pages(mmap: &memmap2::Mmap) {
+    #[cfg(unix)]
+    if !mmap.is_empty() {
+        // SAFETY: `mmap` is an immutable, read-only file mapping
+        // (`memmap2::Mmap`, `MAP_SHARED` + `PROT_READ`) backed by a published
+        // artifact. Advising `MADV_DONTNEED` unmaps clean resident page-table
+        // entries from this process while leaving the underlying file and shared
+        // OS page cache intact.
+        let _ = unsafe { mmap.unchecked_advise(memmap2::UncheckedAdvice::DontNeed) };
+    }
+    #[cfg(not(unix))]
+    let _ = mmap;
+}

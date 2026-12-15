@@ -70,6 +70,7 @@ export interface OpenOptions {
   /** Host-wide read result payload budget in bytes; must be positive. */
   maxReadResultPayloadBytes?: number | bigint;
   relationalMonotonicAppendFastPath?: boolean;
+  releaseMappedPagesAfterSearch?: boolean;
 }
 
 const openOptionKeys: Record<keyof OpenOptions, string> = {
@@ -78,6 +79,7 @@ const openOptionKeys: Record<keyof OpenOptions, string> = {
   maxReadResultRows: "max_read_result_rows",
   maxReadResultPayloadBytes: "max_read_result_payload_bytes",
   relationalMonotonicAppendFastPath: "relational_monotonic_append_fast_path",
+  releaseMappedPagesAfterSearch: "release_mapped_pages_after_search",
 };
 
 function nativeOpenOptions(options: OpenOptions): Record<string, HawDBParameter> {

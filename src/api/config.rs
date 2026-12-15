@@ -149,6 +149,10 @@ pub struct DatabaseConfig {
     /// Enables the metadata-only monotonic INSERT fast path for RowPage tables.
     /// Disabled by default until workload qualification explicitly activates it.
     pub relational_monotonic_append_fast_path: bool,
+    /// Opt-in advisory release (`MADV_DONTNEED` on Unix) of clean resident pages
+    /// mapped from immutable read-only vector artifacts (`FileProjection`,
+    /// `FileDiskAnn`) after each vector search completes. Default `false`.
+    pub release_mapped_pages_after_search: bool,
     /// Also write the legacy full-row `relational.N.hawdb` file at every
     /// checkpoint. Off by default: the canonical row-page and overflow roots
     /// carry the complete relational state, so a checkpoint writes only the
@@ -346,6 +350,7 @@ impl Default for DatabaseConfig {
             graph_columnar_shadow_checkpoint: false,
             relational_index_mode: hawdb_storage::config::RelationalIndexMode::default(),
             relational_monotonic_append_fast_path: false,
+            release_mapped_pages_after_search: false,
             legacy_relational_checkpoint_file: false,
             max_search_projection_change_log_entries: Some(
                 DEFAULT_SEARCH_PROJECTION_CHANGE_LOG_MAX_ENTRIES,
