@@ -218,8 +218,9 @@ fn checkpoint_owner_queues_fifo_behind_background_waiters() {
 fn closing_the_database_while_the_owner_is_queued_leaks_no_waiter_or_permit() {
     let directory = directory("stop");
     let governor = governor();
-    let mut db = database(&directory, &governor);
+    // Reserve the only slot before setup DDL can wake the checkpoint owner.
     let holder = governor.try_admit(maintenance()).unwrap();
+    let mut db = database(&directory, &governor);
     let mut id = 0;
     wait_for_waiters(&governor, &mut db, &mut id, 1);
     let started = Instant::now();

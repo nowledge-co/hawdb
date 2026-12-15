@@ -6,6 +6,10 @@
 //! every database entry point: the refusal runs and writes nothing, the
 //! handle stays usable and unpoisoned, and the same call succeeds once the
 //! competing background work ends.
+//!
+//! Persistent fixtures suspend automatic checkpoints before the first write.
+//! The owner shares the local scheduler and can otherwise reserve a unit before
+//! the test fills it, or consume the WAL pressure needed by the manual retry.
 
 use super::*;
 use crate::DerivedArtifactJob;
@@ -326,6 +330,7 @@ fn bootstrap_export_entry_points_defer_typed_and_retry() {
         let path = unique_test_dir(&format!("qos_refusal_bootstrap_{scheduled_path}"));
         {
             let mut db = Database::open_with_config(&path, config()).unwrap();
+            let _suspension = db.suspend_automatic_checkpoint_for_startup().unwrap();
             db.query("CREATE (:Memory {id: 'root'})-[:LINKS]->(:Entity {id: 'mid'})")
                 .unwrap();
             let export = if scheduled_path {
@@ -359,6 +364,7 @@ fn optimizer_statistics_refresh_entry_points_defer_typed_and_retry() {
                 },
             )
             .unwrap();
+            let _suspension = db.suspend_automatic_checkpoint_for_startup().unwrap();
             db.query("CREATE NODE TABLE Memory").unwrap();
             db.query("CREATE PROPERTY ON NODE TABLE Memory(kind) TYPE TEXT")
                 .unwrap();
@@ -414,6 +420,7 @@ fn storage_checkpoint_entry_points_defer_typed_and_retry() {
                 },
             )
             .unwrap();
+            let _suspension = db.suspend_automatic_checkpoint_for_startup().unwrap();
             let payload = "x".repeat(128);
             (0..256)
                 .find(|id| {
