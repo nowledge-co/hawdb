@@ -1360,25 +1360,24 @@ pub(super) fn validate_targets_with_source<'a>(
             };
             #[cfg(not(feature = "vector-search"))]
             let external_projection: Option<&super::SegmentVectorProjection> = None;
+            let target = super::hydration::source::CaptureTarget {
+                artifact,
+                segment: &artifact.descriptor.segments[position],
+                id,
+                output: file,
+                limits,
+            };
             let source = match admission {
                 Some((admission, maximum)) => {
                     super::hydration::source::Source::capture_with_read_admission_and_external(
-                        artifact,
-                        &artifact.descriptor.segments[position],
-                        id,
-                        file,
-                        limits,
+                        target,
                         admission,
                         maximum,
                         external_projection,
                     )?
                 }
                 None => super::hydration::source::Source::capture_with_external(
-                    artifact,
-                    &artifact.descriptor.segments[position],
-                    id,
-                    file,
-                    limits,
+                    target,
                     memory,
                     task,
                     external_projection,

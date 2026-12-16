@@ -1393,14 +1393,16 @@ impl SearchOutOfCoreGenerationWriter {
         });
         let cleanup = cleanup.map(|cleanup| {
             cleanup.run_under_publication_after_publish(
-                &self.root,
-                self.options.cleanup_options,
-                &self.task_context,
-                publication,
-                &self.options.analyzer_lexicon,
-                cleanup_admission.as_ref(),
+                crate::generation_cleanup::once::PublicationCleanupContext {
+                    root: &self.root,
+                    options: self.options.cleanup_options,
+                    task: &self.task_context,
+                    publication,
+                    analyzer: &self.options.analyzer_lexicon,
+                    admission: cleanup_admission.as_ref(),
+                    keep_previous,
+                },
                 &published.cleanup_hint,
-                keep_previous,
             )
         });
 
@@ -1475,10 +1477,12 @@ impl SearchOutOfCoreGenerationWriter {
             .with_analyzer_workspace(workspace)
             .write_scanned(
                 &self.stage.path,
-                generation,
-                self.options.source_graph_commit_epoch,
-                lexical_analyzer_digest(&self.options.analyzer_lexicon),
-                self.documents_digest.finish(),
+                crate::lexical_projection::LexicalProjectionIdentity {
+                    generation,
+                    source_graph_commit_epoch: self.options.source_graph_commit_epoch,
+                    analyzer_digest: lexical_analyzer_digest(&self.options.analyzer_lexicon),
+                    documents_digest: self.documents_digest.finish(),
+                },
                 |consume| {
                     scan(&mut |ordinal, document| {
                         consume(ordinal, &document)?;

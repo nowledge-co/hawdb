@@ -385,10 +385,12 @@ fn scanned_writer_shares_admission_and_keeps_the_previous_projection_on_denial()
         .with_context(memory.clone(), task)
         .write_scanned(
             &fixture.0,
-            2,
-            None,
-            11,
-            13,
+            crate::lexical_projection::LexicalProjectionIdentity {
+                generation: 2,
+                source_graph_commit_epoch: None,
+                analyzer_digest: 11,
+                documents_digest: 13,
+            },
             |consume| {
                 consume(0, &document)?;
                 assert!(used(&memory) > 0);

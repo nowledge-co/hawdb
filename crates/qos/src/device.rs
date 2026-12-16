@@ -168,7 +168,7 @@ fn classify_apple_file_system(file_system: &str) -> StorageMediaKind {
 }
 
 #[cfg(any(target_os = "macos", target_os = "ios"))]
-#[allow(unsafe_code, reason = "Apple filesystem type detection FFI")]
+#[expect(unsafe_code, reason = "Apple filesystem type detection FFI")]
 fn apple_file_system_type(path: &Path) -> Option<String> {
     use std::ffi::CString;
     use std::mem::MaybeUninit;
@@ -267,7 +267,7 @@ fn windows_volume_device_path(volume_root: &[u16]) -> Option<Vec<u16>> {
 }
 
 #[cfg(windows)]
-#[allow(unsafe_code, reason = "Windows storage device media detection FFI")]
+#[expect(unsafe_code, reason = "Windows storage device media detection FFI")]
 fn detect_platform_device(path: &Path) -> StorageDeviceProfile {
     use std::ffi::c_void;
     use std::os::windows::ffi::OsStrExt;

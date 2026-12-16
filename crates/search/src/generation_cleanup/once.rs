@@ -41,6 +41,25 @@ pub(crate) struct CleanupResult {
     pub(crate) closure_unverified: bool,
 }
 
+pub(crate) struct PublicationCleanupContext<'a, 'admission> {
+    pub root: &'a Path,
+    pub options: SearchProjectionCleanupOptions,
+    pub task: &'a RuntimeTaskContext,
+    pub publication: &'a crate::out_of_core::SearchProjectionPublishLease,
+    pub analyzer: &'a crate::SearchAnalyzerLexicon,
+    pub admission: Option<&'a crate::build_memory::read::ReadAdmission<'admission>>,
+    pub keep_previous: bool,
+}
+
+struct PolicyWindowContext<'a> {
+    root: &'a Path,
+    generations: SearchProjectionGenerations,
+    options: SearchProjectionCleanupOptions,
+    task: &'a RuntimeTaskContext,
+    source: Option<super::source::CleanupSource<'a>>,
+    keep_previous: bool,
+}
+
 impl PreparedCleanup {
     pub(crate) fn prepare(
         root: &Path,
@@ -69,18 +88,18 @@ impl PreparedCleanup {
     /// file (or uncertain standalone vector artifact) exists, delegates to
     /// complete `VerifiedRetention::verify`.
     /// (`[`[`Self::run_under_publication_with_previous_retention`]`]`)
-    #[allow(clippy::too_many_arguments)]
     pub(crate) fn run_under_publication_after_publish(
         self,
-        root: &Path,
-        options: SearchProjectionCleanupOptions,
-        task: &RuntimeTaskContext,
-        publication: &crate::out_of_core::SearchProjectionPublishLease,
-        analyzer: &crate::SearchAnalyzerLexicon,
-        admission: Option<&crate::build_memory::read::ReadAdmission<'_>>,
+        context: PublicationCleanupContext<'_, '_>,
         published: &crate::out_of_core::PublishedCleanupHint,
-        keep_previous: bool,
     ) -> CleanupResult {
+        let PublicationCleanupContext {
+            root,
+            task,
+            publication,
+            keep_previous,
+            ..
+        } = context;
         let descriptor_operation = hawdb_storage::file_descriptors::FileOpenContext::for_path(root)
             .and_then(|context| context.internal_operation());
         let Ok(_descriptor_operation) = descriptor_operation else {
@@ -154,15 +173,7 @@ impl PreparedCleanup {
             return CleanupResult::default();
         }
         drop(_descriptor_operation);
-        self.run_under_publication_with_previous_retention(
-            root,
-            options,
-            task,
-            publication,
-            analyzer,
-            admission,
-            keep_previous,
-        )
+        self.run_under_publication_with_previous_retention(context)
     }
 
     /// Post-publication cleanup outside the publish lease (#2379): checks
@@ -285,15 +296,15 @@ impl PreparedCleanup {
                 permit: crate::build_memory::read::ReadPermit::Governed(permit),
             }
         });
-        self.run_under_publication_with_previous_retention(
+        self.run_under_publication_with_previous_retention(PublicationCleanupContext {
             root,
             options,
             task,
-            &publication,
+            publication: &publication,
             analyzer,
-            governed.as_ref(),
+            admission: governed.as_ref(),
             keep_previous,
-        )
+        })
     }
 
     #[cfg(test)]
@@ -306,28 +317,30 @@ impl PreparedCleanup {
         analyzer: &crate::SearchAnalyzerLexicon,
         admission: Option<&crate::build_memory::read::ReadAdmission<'_>>,
     ) -> CleanupResult {
-        self.run_under_publication_with_previous_retention(
+        self.run_under_publication_with_previous_retention(PublicationCleanupContext {
             root,
             options,
             task,
             publication,
             analyzer,
             admission,
-            true,
-        )
+            keep_previous: true,
+        })
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub(crate) fn run_under_publication_with_previous_retention(
         self,
-        root: &Path,
-        options: SearchProjectionCleanupOptions,
-        task: &RuntimeTaskContext,
-        publication: &crate::out_of_core::SearchProjectionPublishLease,
-        analyzer: &crate::SearchAnalyzerLexicon,
-        admission: Option<&crate::build_memory::read::ReadAdmission<'_>>,
-        keep_previous: bool,
+        context: PublicationCleanupContext<'_, '_>,
     ) -> CleanupResult {
+        let PublicationCleanupContext {
+            root,
+            options,
+            task,
+            publication,
+            analyzer,
+            admission,
+            keep_previous,
+        } = context;
         let descriptor_operation = hawdb_storage::file_descriptors::FileOpenContext::for_path(root)
             .and_then(|context| context.internal_operation());
         let Ok(_descriptor_operation) = descriptor_operation else {
@@ -362,12 +375,14 @@ impl PreparedCleanup {
         .and_then(|verified| {
             verified.with_source(|source, generations| {
                 self.run_with_policy_window(
-                    root,
-                    generations,
-                    options,
-                    task,
-                    Some(source),
-                    keep_previous,
+                    PolicyWindowContext {
+                        root,
+                        generations,
+                        options,
+                        task,
+                        source: Some(source),
+                        keep_previous,
+                    },
                     |name| source.remove(name),
                 )
             })
@@ -437,20 +452,32 @@ impl PreparedCleanup {
         source: Option<super::source::CleanupSource<'_>>,
         remove: impl FnMut(&str) -> io::Result<()>,
     ) -> CleanupResult {
-        self.run_with_policy_window(root, generations, options, task, source, true, remove)
+        self.run_with_policy_window(
+            PolicyWindowContext {
+                root,
+                generations,
+                options,
+                task,
+                source,
+                keep_previous: true,
+            },
+            remove,
+        )
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn run_with_policy_window(
         self,
-        root: &Path,
-        generations: SearchProjectionGenerations,
-        options: SearchProjectionCleanupOptions,
-        task: &RuntimeTaskContext,
-        source: Option<super::source::CleanupSource<'_>>,
-        keep_previous: bool,
+        context: PolicyWindowContext<'_>,
         mut remove: impl FnMut(&str) -> io::Result<()>,
     ) -> CleanupResult {
+        let PolicyWindowContext {
+            root,
+            generations,
+            options,
+            task,
+            source,
+            keep_previous,
+        } = context;
         let descriptor_operation = hawdb_storage::file_descriptors::FileOpenContext::for_path(root)
             .and_then(|context| context.internal_operation());
         let Ok(_descriptor_operation) = descriptor_operation else {

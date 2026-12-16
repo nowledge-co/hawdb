@@ -47,6 +47,14 @@ struct CaptureContext<'a, 'execution> {
     external_projection: Option<&'a super::super::SegmentVectorProjection>,
 }
 
+pub(in crate::out_of_core) struct CaptureTarget<'a> {
+    pub artifact: &'a SearchOutOfCoreSegmentReader,
+    pub segment: &'a SearchSegmentDescriptorEntry,
+    pub id: &'a str,
+    pub output: File,
+    pub limits: (u64, usize),
+}
+
 impl Source<'static> {
     pub(in crate::out_of_core) fn capture(
         artifact: &SearchOutOfCoreSegmentReader,
@@ -57,20 +65,33 @@ impl Source<'static> {
         memory: &BuildMemory,
         task: &RuntimeTaskContext,
     ) -> Result<Self> {
-        Self::capture_with_external(artifact, segment, id, output, limits, memory, task, None)
+        Self::capture_with_external(
+            CaptureTarget {
+                artifact,
+                segment,
+                id,
+                output,
+                limits,
+            },
+            memory,
+            task,
+            None,
+        )
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub(in crate::out_of_core) fn capture_with_external(
-        artifact: &SearchOutOfCoreSegmentReader,
-        segment: &SearchSegmentDescriptorEntry,
-        id: &str,
-        output: File,
-        limits: (u64, usize),
+        target: CaptureTarget<'_>,
         memory: &BuildMemory,
         task: &RuntimeTaskContext,
         external_projection: Option<&super::super::SegmentVectorProjection>,
     ) -> Result<Self> {
+        let CaptureTarget {
+            artifact,
+            segment,
+            id,
+            output,
+            limits,
+        } = target;
         let range = segment
             .payload_range
             .ok_or_else(|| invalid("segment has no payload range"))?;
@@ -97,39 +118,32 @@ impl Source<'static> {
 
 impl<'execution> Source<'execution> {
     #[cfg(test)]
-    #[allow(clippy::too_many_arguments)]
     pub(in crate::out_of_core) fn capture_with_read_admission(
-        artifact: &SearchOutOfCoreSegmentReader,
-        segment: &SearchSegmentDescriptorEntry,
-        id: &str,
-        output: File,
-        limits: (u64, usize),
+        target: CaptureTarget<'_>,
         admission: &'execution crate::build_memory::read::ReadAdmission<'_>,
         maximum_artifact_bytes: u64,
     ) -> Result<Self> {
         Self::capture_with_read_admission_and_external(
-            artifact,
-            segment,
-            id,
-            output,
-            limits,
+            target,
             admission,
             maximum_artifact_bytes,
             None,
         )
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub(in crate::out_of_core) fn capture_with_read_admission_and_external(
-        artifact: &SearchOutOfCoreSegmentReader,
-        segment: &SearchSegmentDescriptorEntry,
-        id: &str,
-        output: File,
-        limits: (u64, usize),
+        target: CaptureTarget<'_>,
         admission: &'execution crate::build_memory::read::ReadAdmission<'_>,
         maximum_artifact_bytes: u64,
         external_projection: Option<&super::super::SegmentVectorProjection>,
     ) -> Result<Self> {
+        let CaptureTarget {
+            artifact,
+            segment,
+            id,
+            output,
+            limits,
+        } = target;
         let range = segment
             .payload_range
             .ok_or_else(|| invalid("segment has no payload range"))?;

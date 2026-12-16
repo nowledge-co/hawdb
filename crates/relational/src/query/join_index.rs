@@ -15,11 +15,9 @@
 use super::{
     batched_index_probe_key, bound_row_resident_bytes, null_extended_tree_row, predicate_truth,
     relational_key_resident_bytes, visit_prepared_physical_join_plan_node, BTreeMap, BTreeSet,
-    Binding, BindingId, BoundRow, HawDBError, OperatorMemoryTracker, QueryMemoryClass, RefCell,
-    RelationalIndexRuntime, RelationalJoinAccess, RelationalKey, RelationalOperatorId,
-    RelationalPhysicalAccess, RelationalPhysicalJoinExecution, RelationalPhysicalJoinNode,
-    RelationalPhysicalOutputSchema, RelationalPipelineState, RelationalRowRuntime, RelationalState,
-    Result, SqlJoinKind, SqlPredicate, Value,
+    Binding, BoundRow, HawDBError, OperatorMemoryTracker, QueryMemoryClass, RelationalJoinAccess,
+    RelationalKey, RelationalOperatorId, RelationalPhysicalAccess, RelationalPhysicalJoinNode,
+    RelationalPhysicalOutputSchema, Result, SqlJoinKind, SqlPredicate,
 };
 
 pub(super) const BATCHED_INDEX_JOIN_CACHE_ENTRY_OVERHEAD_BYTES: usize = 128;
@@ -30,27 +28,54 @@ pub(super) struct BatchedIndexJoinLocator {
     pub(super) index_key: Option<RelationalKey>,
 }
 
-#[allow(clippy::too_many_arguments)]
-pub(super) fn flush_batched_index_join_rows<'a>(
-    batch: &[(BoundRow<'a>, Option<RelationalKey>)],
-    batch_tracker: &mut OperatorMemoryTracker,
+pub(super) struct BatchedIndexJoinSpec<'a, 'b> {
+    pub(super) operator_id: RelationalOperatorId,
+    pub(super) kind: SqlJoinKind,
+    pub(super) predicates: &'b [SqlPredicate],
+    pub(super) left: &'a RelationalPhysicalJoinNode,
+    pub(super) right: &'a RelationalPhysicalJoinNode,
+    pub(super) output_schema: &'b RelationalPhysicalOutputSchema,
+}
+
+#[derive(Clone, Copy)]
+struct BatchedIndexFlushSpec<'a, 'b> {
     operator_id: RelationalOperatorId,
     kind: SqlJoinKind,
-    predicates: &[SqlPredicate],
+    predicates: &'b [SqlPredicate],
     right: &'a RelationalPhysicalJoinNode,
-    null_right: Option<&BoundRow<'a>>,
-    output_schema: &RelationalPhysicalOutputSchema,
-    parameters: &[Value],
-    state: &'a RelationalState,
-    execution: &RelationalPhysicalJoinExecution<'a>,
-    pipeline: &RefCell<&mut RelationalPipelineState<'_>>,
-    index_runtime: &RelationalIndexRuntime<
+    null_right: Option<&'b BoundRow<'a>>,
+    output_schema: &'b RelationalPhysicalOutputSchema,
+}
+
+fn flush_batched_index_join_rows<'a>(
+    batch: &[(BoundRow<'a>, Option<RelationalKey>)],
+    batch_tracker: &mut OperatorMemoryTracker,
+    spec: BatchedIndexFlushSpec<'a, '_>,
+    context: super::PhysicalJoinTreeContext<
+        'a,
+        '_,
         '_,
         impl crate::index_runtime::RelationalIndexStoreReader,
     >,
-    row_runtime: &RelationalRowRuntime<'a>,
     visit: &mut dyn FnMut(BoundRow<'a>) -> Result<bool>,
 ) -> Result<bool> {
+    let BatchedIndexFlushSpec {
+        operator_id,
+        kind,
+        predicates,
+        right,
+        null_right,
+        output_schema,
+    } = spec;
+    let super::PhysicalJoinTreeContext {
+        parameters,
+        state,
+        execution,
+        pipeline,
+        index_runtime,
+        row_runtime,
+        ..
+    } = context;
     let RelationalPhysicalJoinNode::Relation(right_relation) = right else {
         return Err(HawDBError::Execution(
             "batched index nested-loop join requires a relational probe input".to_string(),
@@ -328,27 +353,28 @@ pub(super) fn flush_batched_index_join_rows<'a>(
     Ok(true)
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(super) fn visit_batched_index_nested_loop<'a>(
-    operator_id: RelationalOperatorId,
-    kind: SqlJoinKind,
-    predicates: &[SqlPredicate],
-    left: &'a RelationalPhysicalJoinNode,
-    right: &'a RelationalPhysicalJoinNode,
-    output_schema: &RelationalPhysicalOutputSchema,
+    spec: BatchedIndexJoinSpec<'a, '_>,
     outer: Option<&BoundRow<'a>>,
-    parameters: &[Value],
-    state: &'a RelationalState,
-    profiled_base_binding: BindingId,
-    execution: &RelationalPhysicalJoinExecution<'a>,
-    pipeline: &RefCell<&mut RelationalPipelineState<'_>>,
-    index_runtime: &RelationalIndexRuntime<
+    context: super::PhysicalJoinTreeContext<
+        'a,
+        '_,
         '_,
         impl crate::index_runtime::RelationalIndexStoreReader,
     >,
-    row_runtime: &RelationalRowRuntime<'a>,
     visit: &mut dyn FnMut(BoundRow<'a>) -> Result<bool>,
 ) -> Result<bool> {
+    let BatchedIndexJoinSpec {
+        operator_id,
+        kind,
+        predicates,
+        left,
+        right,
+        output_schema,
+    } = spec;
+    let super::PhysicalJoinTreeContext {
+        state, execution, ..
+    } = context;
     let RelationalPhysicalJoinNode::Relation(right_relation) = right else {
         return Err(HawDBError::Execution(
             "batched index nested-loop join requires a relational probe input".to_string(),
@@ -357,6 +383,14 @@ pub(super) fn visit_batched_index_nested_loop<'a>(
     let null_right = (kind == SqlJoinKind::Left)
         .then(|| null_extended_tree_row(right, state))
         .transpose()?;
+    let flush_spec = BatchedIndexFlushSpec {
+        operator_id,
+        kind,
+        predicates,
+        right,
+        null_right: null_right.as_ref(),
+        output_schema,
+    };
     let mut batch = Vec::new();
     let mut batch_tracker = OperatorMemoryTracker::with_account(
         execution.memory.batch_payload_bytes,
@@ -367,17 +401,8 @@ pub(super) fn visit_batched_index_nested_loop<'a>(
         ),
     );
     let mut fully_consumed = true;
-    let completed = visit_prepared_physical_join_plan_node(
-        left,
-        outer,
-        parameters,
-        state,
-        profiled_base_binding,
-        execution,
-        pipeline,
-        index_runtime,
-        row_runtime,
-        &mut |left_row| {
+    let completed =
+        visit_prepared_physical_join_plan_node(left, outer, context, &mut |left_row| {
             let probe_key = batched_index_probe_key(state, right_relation, &left_row)?;
             let bytes = bound_row_resident_bytes(&left_row)
                 .saturating_add(probe_key.as_ref().map_or(0, relational_key_resident_bytes))
@@ -392,18 +417,8 @@ pub(super) fn visit_batched_index_nested_loop<'a>(
                 fully_consumed = flush_batched_index_join_rows(
                     &batch,
                     &mut batch_tracker,
-                    operator_id,
-                    kind,
-                    predicates,
-                    right,
-                    null_right.as_ref(),
-                    output_schema,
-                    parameters,
-                    state,
-                    execution,
-                    pipeline,
-                    index_runtime,
-                    row_runtime,
+                    flush_spec,
+                    context,
                     visit,
                 )?;
                 batch.clear();
@@ -424,47 +439,21 @@ pub(super) fn visit_batched_index_nested_loop<'a>(
                 fully_consumed = flush_batched_index_join_rows(
                     &batch,
                     &mut batch_tracker,
-                    operator_id,
-                    kind,
-                    predicates,
-                    right,
-                    null_right.as_ref(),
-                    output_schema,
-                    parameters,
-                    state,
-                    execution,
-                    pipeline,
-                    index_runtime,
-                    row_runtime,
+                    flush_spec,
+                    context,
                     visit,
                 )?;
                 batch.clear();
                 batch_tracker.reset();
             }
             Ok(fully_consumed)
-        },
-    )?;
+        })?;
     if !completed || !fully_consumed {
         return Ok(false);
     }
     if !batch.is_empty() {
-        fully_consumed = flush_batched_index_join_rows(
-            &batch,
-            &mut batch_tracker,
-            operator_id,
-            kind,
-            predicates,
-            right,
-            null_right.as_ref(),
-            output_schema,
-            parameters,
-            state,
-            execution,
-            pipeline,
-            index_runtime,
-            row_runtime,
-            visit,
-        )?;
+        fully_consumed =
+            flush_batched_index_join_rows(&batch, &mut batch_tracker, flush_spec, context, visit)?;
         batch.clear();
     }
     batch_tracker.reset();

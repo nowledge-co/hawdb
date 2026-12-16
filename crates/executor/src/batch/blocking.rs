@@ -123,17 +123,27 @@ pub(super) fn stream_sort_batches(
     )
 }
 
-#[allow(clippy::too_many_arguments)]
+pub(super) struct TopNBatchSpec<'a> {
+    pub(super) plan: &'a PhysicalPlan,
+    pub(super) input: &'a PhysicalPlan,
+    pub(super) items: &'a [SortItem],
+    pub(super) offset: usize,
+    pub(super) limit: usize,
+}
+
 pub(super) fn stream_top_n_batches(
-    plan: &PhysicalPlan,
-    input: &PhysicalPlan,
-    items: &[SortItem],
-    offset: usize,
-    limit: usize,
+    spec: TopNBatchSpec<'_>,
     context: BatchReadContext<'_>,
     execution_limit: ExecutionLimit,
     emit: &mut dyn FnMut(BindingBatch) -> Result<BatchControl>,
 ) -> Result<BatchControl> {
+    let TopNBatchSpec {
+        plan,
+        input,
+        items,
+        offset,
+        limit,
+    } = spec;
     let mut source = RecursiveBindingBatchSource { context };
     if let Some(hydration) = crate::plan_analysis::active_deferred_hydration(plan) {
         let hydration_account = context

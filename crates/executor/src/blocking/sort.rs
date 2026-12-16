@@ -403,23 +403,27 @@ impl<'plan, 'runtime> SortOperator<'plan, 'runtime> {
         merge_sort_runs_with_output(
             replay,
             &self.runs,
-            self.items,
-            self.catalog,
+            SortRunMergeContext {
+                items: self.items,
+                catalog: self.catalog,
+                spill_budget: &self.spill_budget,
+                key_memory: &self.key_memory,
+                task_context: self.task_context,
+            },
             OperatorMemoryTracker::with_blocking_account(
                 self.memory.blocking_operator_bytes,
                 self.blocking_account.clone(),
             ),
-            &self.spill_budget,
-            &self.key_memory,
             AccountedBindingBatch::with_ledger(
                 "SortExec",
                 self.memory.batch_rows.get(),
                 self.memory.batch_payload_bytes,
                 self.memory_ledger,
             ),
-            0,
-            execution_limit.output_rows.unwrap_or(usize::MAX),
-            self.task_context,
+            SortMergeWindow {
+                skip_rows: 0,
+                output_rows: execution_limit.output_rows.unwrap_or(usize::MAX),
+            },
             emit,
         )
     }
@@ -665,24 +669,29 @@ impl<'plan, 'runtime> TopNOperator<'plan, 'runtime> {
             return merge_sort_runs_with_output(
                 replay,
                 &self.runs,
-                self.items,
-                self.catalog,
+                SortRunMergeContext {
+                    items: self.items,
+                    catalog: self.catalog,
+                    spill_budget: &self.spill_budget,
+                    key_memory: &self.key_memory,
+                    task_context: self.task_context,
+                },
                 OperatorMemoryTracker::with_blocking_account(
                     self.memory.blocking_operator_bytes,
                     self.blocking_account.clone(),
                 ),
-                &self.spill_budget,
-                &self.key_memory,
                 AccountedBindingBatch::with_ledger(
                     "TopNExec",
                     self.memory.batch_rows.get(),
                     self.memory.batch_payload_bytes,
                     self.memory_ledger,
                 ),
-                self.offset,
-                self.limit
-                    .min(execution_limit.output_rows.unwrap_or(usize::MAX)),
-                self.task_context,
+                SortMergeWindow {
+                    skip_rows: self.offset,
+                    output_rows: self
+                        .limit
+                        .min(execution_limit.output_rows.unwrap_or(usize::MAX)),
+                },
                 emit,
             );
         }
@@ -937,12 +946,14 @@ pub fn compact_sort_runs(
                 merge_sort_run_pair(
                     left,
                     right,
-                    items,
-                    catalog,
-                    memory,
-                    spill_budget,
-                    blocking_account,
-                    task_context,
+                    SortRunPairMergeContext {
+                        items,
+                        catalog,
+                        memory,
+                        spill_budget,
+                        blocking_account,
+                        task_context,
+                    },
                 )
             },
         );
@@ -954,17 +965,50 @@ pub fn compact_sort_runs(
     )
 }
 
-#[allow(clippy::too_many_arguments)]
+#[derive(Clone, Copy)]
+struct SortRunPairMergeContext<'a> {
+    items: &'a [SortItem],
+    catalog: &'a Catalog,
+    memory: &'a ExecutionMemoryConfig,
+    spill_budget: &'a SpillBudgetTracker,
+    blocking_account: &'a QueryMemoryAccount,
+    task_context: Option<&'a RuntimeTaskContext>,
+}
+
+#[derive(Clone, Copy)]
+struct SortRunMergeContext<'a> {
+    items: &'a [SortItem],
+    catalog: &'a Catalog,
+    spill_budget: &'a SpillBudgetTracker,
+    key_memory: &'a KeyMemory,
+    task_context: Option<&'a RuntimeTaskContext>,
+}
+
+#[derive(Clone, Copy)]
+struct SortMergeWindow {
+    skip_rows: usize,
+    output_rows: usize,
+}
+
+#[derive(Clone, Copy)]
+struct SortMergeEntryBudget {
+    max_record_bytes: usize,
+    max_item_bytes: usize,
+}
+
 fn merge_sort_run_pair(
     left: &spill::SpillRun,
     right: &spill::SpillRun,
-    items: &[SortItem],
-    catalog: &Catalog,
-    memory: &ExecutionMemoryConfig,
-    spill_budget: &SpillBudgetTracker,
-    blocking_account: &QueryMemoryAccount,
-    task_context: Option<&RuntimeTaskContext>,
+    context: SortRunPairMergeContext<'_>,
 ) -> Result<spill::SpillRun> {
+    let SortRunPairMergeContext {
+        items,
+        catalog,
+        memory,
+        spill_budget,
+        blocking_account,
+        task_context,
+    } = context;
     runtime_checkpoint(task_context)?;
     if !has_expression_key(items) {
         return encoded::Merge::new(items, spill_budget, task_context).compact(
@@ -988,20 +1032,21 @@ fn merge_sort_run_pair(
         "SortExec merge expressions",
         "SortExec merge keys",
     );
-    let per_row_budget = memory.blocking_operator_bytes.get() / 2;
+    let merge_context = SortRunMergeContext {
+        items,
+        catalog,
+        spill_budget,
+        key_memory: &key_memory,
+        task_context,
+    };
+    let entry_budget = SortMergeEntryBudget {
+        max_record_bytes: memory.blocking_operator_bytes.get(),
+        max_item_bytes: memory.blocking_operator_bytes.get() / 2,
+    };
     for (run_index, reader) in readers.iter_mut().enumerate() {
-        if let Some(entry) = read_sort_merge_entry(
-            reader,
-            run_index,
-            items,
-            catalog,
-            memory.blocking_operator_bytes.get(),
-            per_row_budget,
-            spill_budget,
-            &mut tracker,
-            &key_memory,
-            task_context,
-        )? {
+        if let Some(entry) =
+            read_sort_merge_entry(reader, run_index, entry_budget, merge_context, &mut tracker)?
+        {
             heap.push(entry);
         }
     }
@@ -1017,14 +1062,9 @@ fn merge_sort_run_pair(
         if let Some(next) = read_sort_merge_entry(
             &mut readers[run_index],
             run_index,
-            items,
-            catalog,
-            memory.blocking_operator_bytes.get(),
-            per_row_budget,
-            spill_budget,
+            entry_budget,
+            merge_context,
             &mut tracker,
-            &key_memory,
-            task_context,
         )? {
             heap.push(next);
         }
@@ -1070,34 +1110,42 @@ pub fn merge_sort_runs(
     merge_sort_runs_with_output(
         None,
         runs,
-        items,
-        catalog,
+        SortRunMergeContext {
+            items,
+            catalog,
+            spill_budget,
+            key_memory: &key_memory,
+            task_context,
+        },
         OperatorMemoryTracker::with_account(memory_budget, blocking_account.clone()),
-        spill_budget,
-        &key_memory,
         output,
-        skip_rows,
-        output_rows,
-        task_context,
+        SortMergeWindow {
+            skip_rows,
+            output_rows,
+        },
         emit,
     )
 }
 
-#[allow(clippy::too_many_arguments)]
 fn merge_sort_runs_with_output(
     replay: Option<encoded::Replay>,
     runs: &[spill::SpillRun],
-    items: &[SortItem],
-    catalog: &Catalog,
+    context: SortRunMergeContext<'_>,
     mut tracker: OperatorMemoryTracker,
-    spill_budget: &SpillBudgetTracker,
-    key_memory: &KeyMemory,
     mut output: AccountedBindingBatch,
-    skip_rows: usize,
-    output_rows: usize,
-    task_context: Option<&RuntimeTaskContext>,
+    window: SortMergeWindow,
     emit: &mut dyn FnMut(BindingBatch) -> Result<BatchControl>,
 ) -> Result<BatchControl> {
+    let SortRunMergeContext {
+        items,
+        spill_budget,
+        task_context,
+        ..
+    } = context;
+    let SortMergeWindow {
+        skip_rows,
+        output_rows,
+    } = window;
     runtime_checkpoint(task_context)?;
     if !has_expression_key(items) {
         return encoded::Merge::new(items, spill_budget, task_context).emit(
@@ -1114,21 +1162,16 @@ fn merge_sort_runs_with_output(
         .map(spill::SpillRun::reader)
         .collect::<Result<Vec<_>>>()?;
     let memory_budget = tracker.budget_bytes;
+    let entry_budget = SortMergeEntryBudget {
+        max_record_bytes: memory_budget,
+        max_item_bytes: memory_budget,
+    };
     let mut heap = BinaryHeap::new();
     for (run_index, reader) in readers.iter_mut().enumerate() {
         runtime_checkpoint(task_context)?;
-        if let Some(entry) = read_sort_merge_entry(
-            reader,
-            run_index,
-            items,
-            catalog,
-            memory_budget,
-            memory_budget,
-            spill_budget,
-            &mut tracker,
-            key_memory,
-            task_context,
-        )? {
+        if let Some(entry) =
+            read_sort_merge_entry(reader, run_index, entry_budget, context, &mut tracker)?
+        {
             heap.push(entry);
         }
     }
@@ -1160,14 +1203,9 @@ fn merge_sort_runs_with_output(
         if let Some(next) = read_sort_merge_entry(
             &mut readers[run_index],
             run_index,
-            items,
-            catalog,
-            memory_budget,
-            memory_budget,
-            spill_budget,
+            entry_budget,
+            context,
             &mut tracker,
-            key_memory,
-            task_context,
         )? {
             heap.push(next);
         }
@@ -1186,37 +1224,31 @@ fn merge_sort_runs_with_output(
     Ok(BatchControl::Continue)
 }
 
-#[allow(clippy::too_many_arguments)]
 fn read_sort_merge_entry(
     reader: &mut spill::SpillReader,
     run_index: usize,
-    items: &[SortItem],
-    catalog: &Catalog,
-    max_record_bytes: usize,
-    max_item_bytes: usize,
-    spill_budget: &SpillBudgetTracker,
+    budget: SortMergeEntryBudget,
+    context: SortRunMergeContext<'_>,
     tracker: &mut OperatorMemoryTracker,
-    key_memory: &KeyMemory,
-    task_context: Option<&RuntimeTaskContext>,
 ) -> Result<Option<SortMergeEntry>> {
     reader
-        .read_binding_record(max_record_bytes, spill_budget)?
+        .read_binding_record(budget.max_record_bytes, context.spill_budget)?
         .map(|record| {
             record.try_map_with_key_memory(
                 "SortExec merge",
-                max_item_bytes,
+                budget.max_item_bytes,
                 tracker,
                 |ordinal, binding| {
                     let PreparedKey {
                         allocation,
                         values: row,
                     } = SortRunRow::new(
-                        catalog,
-                        items,
+                        context.catalog,
+                        context.items,
                         ordinal,
                         binding,
-                        key_memory,
-                        task_context,
+                        context.key_memory,
+                        context.task_context,
                     )?;
                     Ok((SortMergeEntry { row, run_index }, Some(allocation)))
                 },

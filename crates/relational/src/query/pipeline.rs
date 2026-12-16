@@ -293,22 +293,73 @@ impl<'a> RelationalPipelineState<'a> {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+pub(super) struct RelationalQueryScanContext<'a, 'b, 'c, R> {
+    pub(super) select: &'a SelectStatement,
+    pub(super) parameters: &'a [Value],
+    pub(super) state: &'a RelationalState,
+    pub(super) base_schema: &'a RelationalTableSchema,
+    pub(super) base_qualifier: &'a str,
+    pub(super) base_access: &'a RelationalBaseAccess,
+    pub(super) joins: &'a [PlannedJoin<'a>],
+    pub(super) tree_execution: Option<&'b RelationalPhysicalJoinExecution<'a>>,
+    pub(super) index_runtime: &'b RelationalIndexRuntime<'a, R>,
+    pub(super) row_runtime: &'b RelationalRowRuntime<'a>,
+    pub(super) subquery_filter: Option<&'b super::RelationalSubqueryFilter<'c>>,
+}
+
+impl<R> Copy for RelationalQueryScanContext<'_, '_, '_, R> {}
+
+impl<R> Clone for RelationalQueryScanContext<'_, '_, '_, R> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+pub(super) struct PhysicalJoinTreeContext<'a, 'b, 'p, R> {
+    pub(super) parameters: &'b [Value],
+    pub(super) state: &'a RelationalState,
+    pub(super) profiled_base_binding: BindingId,
+    pub(super) execution: &'b RelationalPhysicalJoinExecution<'a>,
+    pub(super) pipeline: &'b RefCell<&'b mut RelationalPipelineState<'p>>,
+    pub(super) index_runtime: &'b RelationalIndexRuntime<'a, R>,
+    pub(super) row_runtime: &'b RelationalRowRuntime<'a>,
+}
+
+impl<R> Copy for PhysicalJoinTreeContext<'_, '_, '_, R> {}
+
+impl<R> Clone for PhysicalJoinTreeContext<'_, '_, '_, R> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct RelationalExecutionEnv<'a> {
+    pub(super) limits: super::RelationalQueryLimits,
+    pub(super) execution_memory: &'a hawdb_executor::ExecutionMemoryConfig,
+    pub(super) memory_ledger: &'a QueryMemoryLedger,
+}
+
 pub(super) fn visit_prepared_physical_join_plan_node<'a>(
     node: &'a RelationalPhysicalJoinNode,
     outer: Option<&BoundRow<'a>>,
-    parameters: &[Value],
-    state: &'a RelationalState,
-    profiled_base_binding: BindingId,
-    execution: &RelationalPhysicalJoinExecution<'a>,
-    pipeline: &RefCell<&mut RelationalPipelineState<'_>>,
-    index_runtime: &RelationalIndexRuntime<
+    context: PhysicalJoinTreeContext<
+        'a,
+        '_,
         '_,
         impl crate::index_runtime::RelationalIndexStoreReader,
     >,
-    row_runtime: &RelationalRowRuntime<'a>,
     visit: &mut dyn FnMut(BoundRow<'a>) -> Result<bool>,
 ) -> Result<bool> {
+    let PhysicalJoinTreeContext {
+        parameters,
+        state,
+        profiled_base_binding,
+        execution,
+        pipeline,
+        index_runtime,
+        row_runtime,
+    } = context;
     match node {
         RelationalPhysicalJoinNode::Relation(relation) => {
             let schema = state.table_schema(&relation.table).ok_or_else(|| {
@@ -408,20 +459,16 @@ pub(super) fn visit_prepared_physical_join_plan_node<'a>(
                     HawDBError::Execution("merge join has no key contract".to_string())
                 })?;
                 return visit_index_merge_join(
-                    *operator_id,
-                    predicates,
-                    equi_join_keys,
-                    left,
-                    right,
-                    output_schema,
+                    super::join_merge::IndexMergeJoinSpec {
+                        operator_id: *operator_id,
+                        predicates,
+                        equi_join_keys,
+                        left,
+                        right,
+                        output_schema,
+                    },
                     outer,
-                    parameters,
-                    state,
-                    profiled_base_binding,
-                    execution,
-                    pipeline,
-                    index_runtime,
-                    row_runtime,
+                    context,
                     visit,
                 );
             }
@@ -430,40 +477,32 @@ pub(super) fn visit_prepared_physical_join_plan_node<'a>(
                     HawDBError::Execution("hash join has no key contract".to_string())
                 })?;
                 return visit_hash_join(
-                    *operator_id,
-                    *kind,
-                    predicates,
-                    equi_join_keys,
-                    left,
-                    right,
-                    output_schema,
+                    super::join_hash::HashJoinSpec {
+                        operator_id: *operator_id,
+                        kind: *kind,
+                        predicates,
+                        equi_join_keys,
+                        left,
+                        right,
+                        output_schema,
+                    },
                     outer,
-                    parameters,
-                    state,
-                    profiled_base_binding,
-                    execution,
-                    pipeline,
-                    index_runtime,
-                    row_runtime,
+                    context,
                     visit,
                 );
             }
             if *algorithm == RelationalPhysicalJoinAlgorithm::BatchedIndex {
                 return visit_batched_index_nested_loop(
-                    *operator_id,
-                    *kind,
-                    predicates,
-                    left,
-                    right,
-                    output_schema,
+                    super::join_index::BatchedIndexJoinSpec {
+                        operator_id: *operator_id,
+                        kind: *kind,
+                        predicates,
+                        left,
+                        right,
+                        output_schema,
+                    },
                     outer,
-                    parameters,
-                    state,
-                    profiled_base_binding,
-                    execution,
-                    pipeline,
-                    index_runtime,
-                    row_runtime,
+                    context,
                     visit,
                 );
             }
@@ -480,29 +519,18 @@ pub(super) fn visit_prepared_physical_join_plan_node<'a>(
                 )
             });
             if let Some(tracker) = right_tracker.as_mut() {
-                visit_prepared_physical_join_plan_node(
-                    right,
-                    None,
-                    parameters,
-                    state,
-                    profiled_base_binding,
-                    execution,
-                    pipeline,
-                    index_runtime,
-                    row_runtime,
-                    &mut |row| {
-                        let bytes = bound_row_resident_bytes(&row);
-                        if tracker.would_exceed(bytes) {
-                            return Err(HawDBError::Execution(format!(
+                visit_prepared_physical_join_plan_node(right, None, context, &mut |row| {
+                    let bytes = bound_row_resident_bytes(&row);
+                    if tracker.would_exceed(bytes) {
+                        return Err(HawDBError::Execution(format!(
                                 "RelationalBushyJoinMaterialize state exceeds blocking_operator_bytes {}",
                                 execution.memory.blocking_operator_bytes
                             )));
-                        }
-                        tracker.try_charge(bytes)?;
-                        right_rows.push(row);
-                        Ok(true)
-                    },
-                )?;
+                    }
+                    tracker.try_charge(bytes)?;
+                    right_rows.push(row);
+                    Ok(true)
+                })?;
                 execution
                     .reports
                     .borrow_mut()
@@ -544,104 +572,90 @@ pub(super) fn visit_prepared_physical_join_plan_node<'a>(
             let null_right = (*kind == SqlJoinKind::Left)
                 .then(|| null_extended_tree_row(right, state))
                 .transpose()?;
-            visit_prepared_physical_join_plan_node(
-                left,
-                outer,
-                parameters,
-                state,
-                profiled_base_binding,
-                execution,
-                pipeline,
-                index_runtime,
-                row_runtime,
-                &mut |left_row| {
-                    let mut matched = false;
-                    let mut visit_right = |right_row: BoundRow<'a>| -> Result<bool> {
-                        pipeline.borrow_mut().account_candidate_work()?;
-                        let mut combined = left_row.clone();
-                        combined.bindings.extend(right_row.bindings);
-                        if let Some(bound_predicates) = bound_join_predicates.as_deref() {
-                            for predicate in bound_predicates {
-                                if predicate.truth_multi(&|binding_idx, ordinal| {
-                                    combined.bindings[binding_idx]
-                                        .value(ordinal)
-                                        .map(hawdb_storage::relational::RelationalValue::as_ref)
-                                })? != Some(true)
-                                {
-                                    return Ok(true);
-                                }
-                            }
-                        } else {
-                            for predicate in predicates {
-                                if predicate_truth(predicate, &combined, parameters)? != Some(true)
-                                {
-                                    return Ok(true);
-                                }
+            visit_prepared_physical_join_plan_node(left, outer, context, &mut |left_row| {
+                let mut matched = false;
+                let mut visit_right = |right_row: BoundRow<'a>| -> Result<bool> {
+                    pipeline.borrow_mut().account_candidate_work()?;
+                    let mut combined = left_row.clone();
+                    combined.bindings.extend(right_row.bindings);
+                    if let Some(bound_predicates) = bound_join_predicates.as_deref() {
+                        for predicate in bound_predicates {
+                            if predicate.truth_multi(&|binding_idx, ordinal| {
+                                combined.bindings[binding_idx]
+                                    .value(ordinal)
+                                    .map(hawdb_storage::relational::RelationalValue::as_ref)
+                            })? != Some(true)
+                            {
+                                return Ok(true);
                             }
                         }
-                        matched = true;
-                        pipeline.borrow_mut().account_operator_row(*operator_id)?;
-                        visit(combined)
-                    };
-                    let completed = if materialized_right {
-                        let mut completed = true;
-                        for right_row in &right_rows {
-                            if !visit_right(right_row.clone())? {
-                                completed = false;
-                                break;
-                            }
-                        }
-                        completed
                     } else {
-                        pipeline.borrow_mut().account_candidate_work()?;
-                        visit_prepared_physical_join_plan_node(
-                            right,
-                            Some(&left_row),
-                            parameters,
-                            state,
-                            profiled_base_binding,
-                            execution,
-                            pipeline,
-                            index_runtime,
-                            row_runtime,
-                            &mut visit_right,
-                        )?
-                    };
-                    if !completed {
-                        return Ok(false);
+                        for predicate in predicates {
+                            if predicate_truth(predicate, &combined, parameters)? != Some(true) {
+                                return Ok(true);
+                            }
+                        }
                     }
-                    if !matched && let Some(null_right) = &null_right {
-                        let mut combined = left_row;
-                        combined.bindings.extend(null_right.bindings.clone());
-                        pipeline.borrow_mut().account_operator_row(*operator_id)?;
-                        return visit(combined);
+                    matched = true;
+                    pipeline.borrow_mut().account_operator_row(*operator_id)?;
+                    visit(combined)
+                };
+                let completed = if materialized_right {
+                    let mut completed = true;
+                    for right_row in &right_rows {
+                        if !visit_right(right_row.clone())? {
+                            completed = false;
+                            break;
+                        }
                     }
-                    Ok(true)
-                },
-            )
+                    completed
+                } else {
+                    pipeline.borrow_mut().account_candidate_work()?;
+                    visit_prepared_physical_join_plan_node(
+                        right,
+                        Some(&left_row),
+                        context,
+                        &mut visit_right,
+                    )?
+                };
+                if !completed {
+                    return Ok(false);
+                }
+                if !matched && let Some(null_right) = &null_right {
+                    let mut combined = left_row;
+                    combined.bindings.extend(null_right.bindings.clone());
+                    pipeline.borrow_mut().account_operator_row(*operator_id)?;
+                    return visit(combined);
+                }
+                Ok(true)
+            })
         }
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(super) fn visit_relational_rows<'a>(
-    select: &'a SelectStatement,
-    parameters: &[Value],
-    state: &'a RelationalState,
-    base_schema: &'a RelationalTableSchema,
-    base_qualifier: &'a str,
-    base_access: &RelationalBaseAccess,
-    joins: &'a [PlannedJoin<'a>],
-    tree_execution: Option<&RelationalPhysicalJoinExecution<'a>>,
-    pipeline: &mut RelationalPipelineState<'_>,
-    index_runtime: &RelationalIndexRuntime<
+    scan: RelationalQueryScanContext<
+        'a,
+        '_,
         '_,
         impl crate::index_runtime::RelationalIndexStoreReader,
     >,
-    row_runtime: &RelationalRowRuntime<'a>,
-    subquery_filter: Option<&super::RelationalSubqueryFilter<'_>>,
+    pipeline: &mut RelationalPipelineState<'_>,
     visit: &mut dyn FnMut(BoundRow<'a>) -> Result<bool>,
 ) -> Result<bool> {
+    let RelationalQueryScanContext {
+        select,
+        parameters,
+        state,
+        base_schema,
+        base_qualifier,
+        base_access,
+        tree_execution,
+        index_runtime,
+        row_runtime,
+        subquery_filter,
+        ..
+    } = scan;
     pipeline.begin_operator_pipeline();
     if let Some(execution) = tree_execution {
         let profiled_base_binding = execution.tree.root.first_relation().binding;
@@ -665,13 +679,15 @@ pub(super) fn visit_relational_rows<'a>(
             visit_prepared_physical_join_plan_node(
                 &execution.tree.root,
                 None,
-                parameters,
-                state,
-                profiled_base_binding,
-                execution,
-                &tree_pipeline,
-                index_runtime,
-                row_runtime,
+                PhysicalJoinTreeContext {
+                    parameters,
+                    state,
+                    profiled_base_binding,
+                    execution,
+                    pipeline: &tree_pipeline,
+                    index_runtime,
+                    row_runtime,
+                },
                 &mut |row| {
                     if let Some(bound_selection) = bound_selection.as_ref() {
                         if bound_selection.truth_multi(&|binding_idx, ordinal| {
@@ -713,10 +729,7 @@ pub(super) fn visit_relational_rows<'a>(
         &mut |row| {
             pipeline.account_operator_row(RelationalOperatorId::from_plan_index(0))?;
             visit_joined_row(
-                select,
-                parameters,
-                state,
-                joins,
+                scan,
                 0,
                 BoundRow {
                     bindings: vec![Binding {
@@ -728,9 +741,6 @@ pub(super) fn visit_relational_rows<'a>(
                     }],
                 },
                 pipeline,
-                index_runtime,
-                row_runtime,
-                subquery_filter,
                 visit,
             )
         },
@@ -739,23 +749,28 @@ pub(super) fn visit_relational_rows<'a>(
     Ok(fully_consumed)
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(super) fn visit_joined_row<'a>(
-    select: &SelectStatement,
-    parameters: &[Value],
-    state: &'a RelationalState,
-    joins: &'a [PlannedJoin<'a>],
-    join_index: usize,
-    row: BoundRow<'a>,
-    pipeline: &mut RelationalPipelineState<'_>,
-    index_runtime: &RelationalIndexRuntime<
+    scan: RelationalQueryScanContext<
+        'a,
+        '_,
         '_,
         impl crate::index_runtime::RelationalIndexStoreReader,
     >,
-    row_runtime: &RelationalRowRuntime<'a>,
-    subquery_filter: Option<&super::RelationalSubqueryFilter<'_>>,
+    join_index: usize,
+    row: BoundRow<'a>,
+    pipeline: &mut RelationalPipelineState<'_>,
     visit: &mut dyn FnMut(BoundRow<'a>) -> Result<bool>,
 ) -> Result<bool> {
+    let RelationalQueryScanContext {
+        select,
+        parameters,
+        state,
+        joins,
+        index_runtime,
+        row_runtime,
+        subquery_filter,
+        ..
+    } = scan;
     let Some(planned) = joins.get(join_index) else {
         if select
             .selection
@@ -799,19 +814,7 @@ pub(super) fn visit_joined_row<'a>(
             pipeline.account_operator_row(RelationalOperatorId::from_plan_index(
                 join_index.saturating_add(1),
             ))?;
-            visit_joined_row(
-                select,
-                parameters,
-                state,
-                joins,
-                join_index + 1,
-                combined,
-                pipeline,
-                index_runtime,
-                row_runtime,
-                subquery_filter,
-                visit,
-            )
+            visit_joined_row(scan, join_index + 1, combined, pipeline, visit)
         },
     )?;
     if !completed {
@@ -829,19 +832,7 @@ pub(super) fn visit_joined_row<'a>(
         pipeline.account_operator_row(RelationalOperatorId::from_plan_index(
             join_index.saturating_add(1),
         ))?;
-        return visit_joined_row(
-            select,
-            parameters,
-            state,
-            joins,
-            join_index + 1,
-            combined,
-            pipeline,
-            index_runtime,
-            row_runtime,
-            subquery_filter,
-            visit,
-        );
+        return visit_joined_row(scan, join_index + 1, combined, pipeline, visit);
     }
     Ok(true)
 }

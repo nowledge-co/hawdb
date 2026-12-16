@@ -1138,8 +1138,6 @@ pub fn stream_grouped_aggregate_batches(
     if items.iter().all(partial_aggregation_is_mergeable) {
         return stream_partial_aggregate_batches(
             input,
-            group_keys,
-            items,
             source,
             AggregateExecutionContext {
                 group_keys,

@@ -1278,14 +1278,18 @@ fn spilled_json_sort_keys_use_query_working_memory_during_merge_and_compaction()
                 let error = read_sort_merge_entry(
                     &mut reader,
                     0,
-                    &items,
-                    &catalog,
-                    memory.blocking_operator_bytes.get(),
-                    memory.blocking_operator_bytes.get(),
-                    &spill,
+                    SortMergeEntryBudget {
+                        max_record_bytes: memory.blocking_operator_bytes.get(),
+                        max_item_bytes: memory.blocking_operator_bytes.get(),
+                    },
+                    SortRunMergeContext {
+                        items: &items,
+                        catalog: &catalog,
+                        spill_budget: &spill,
+                        key_memory: &key_memory,
+                        task_context: Some(&context),
+                    },
                     &mut tracker,
-                    &key_memory,
-                    Some(&context),
                 )
                 .err()
                 .expect("cancelled reconstruction must fail");
@@ -1303,23 +1307,27 @@ fn spilled_json_sort_keys_use_query_working_memory_during_merge_and_compaction()
                 merge_sort_runs_with_output(
                     None,
                     &runs,
-                    &items,
-                    &catalog,
+                    SortRunMergeContext {
+                        items: &items,
+                        catalog: &catalog,
+                        spill_budget: &spill,
+                        key_memory: &key_memory,
+                        task_context: None,
+                    },
                     OperatorMemoryTracker::with_blocking_account(
                         memory.blocking_operator_bytes,
                         account.clone(),
                     ),
-                    &spill,
-                    &key_memory,
                     AccountedBindingBatch::with_ledger(
                         "sort merge",
                         1,
                         memory.batch_payload_bytes,
                         &ledger,
                     ),
-                    0,
-                    4,
-                    None,
+                    SortMergeWindow {
+                        skip_rows: 0,
+                        output_rows: 4,
+                    },
                     &mut |batch| {
                         output.extend(batch);
                         Ok(BatchControl::Continue)

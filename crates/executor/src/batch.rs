@@ -1149,11 +1149,13 @@ fn dispatch_batch_operator<D: BatchDispatch>(plan: &PhysicalPlan, dispatch: D) -
             input,
         } => dispatch.supported(|context, execution_limit, emit| {
             stream_top_n_batches(
-                plan,
-                input,
-                items,
-                *offset,
-                *limit,
+                blocking::TopNBatchSpec {
+                    plan,
+                    input,
+                    items,
+                    offset: *offset,
+                    limit: *limit,
+                },
                 context,
                 execution_limit,
                 emit,
@@ -1181,11 +1183,13 @@ fn dispatch_batch_operator<D: BatchDispatch>(plan: &PhysicalPlan, dispatch: D) -
                 }
             }
             stream_scoring_program_batches(
-                input,
-                score_column,
-                program,
-                *reference_time_millis,
-                *limit,
+                transforms::ScoringProgramBatchSpec {
+                    input,
+                    score_column,
+                    program,
+                    reference_time_millis: *reference_time_millis,
+                    limit: *limit,
+                },
                 context,
                 execution_limit,
                 emit,

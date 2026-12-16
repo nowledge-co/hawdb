@@ -181,22 +181,26 @@ fn block_max_randomized_filtered_overlay_matches_exhaustive_and_rebuilt() {
                         let exhaustive = reader
                             .score_with_term_limit_and_statistics(
                                 &terms,
-                                changes,
-                                config.max_term_bytes,
-                                Some(rank_window),
-                                None,
-                                false,
+                                ScoreTestOptions {
+                                    delta: changes,
+                                    max_term_bytes: config.max_term_bytes,
+                                    retained_score_limit: Some(rank_window),
+                                    global_statistics: None,
+                                    prune_blocks: false,
+                                },
                                 allowed,
                             )
                             .unwrap();
                         let pruned = reader
                             .score_with_term_limit_and_statistics(
                                 &terms,
-                                changes,
-                                config.max_term_bytes,
-                                Some(rank_window),
-                                None,
-                                true,
+                                ScoreTestOptions {
+                                    delta: changes,
+                                    max_term_bytes: config.max_term_bytes,
+                                    retained_score_limit: Some(rank_window),
+                                    global_statistics: None,
+                                    prune_blocks: true,
+                                },
                                 allowed,
                             )
                             .unwrap();

@@ -412,10 +412,12 @@ fn term_policy_cancelled_scan_removes_long_term_staging() {
     let error = LexicalProjectionWriter::new(config())
         .write_scanned(
             &fixture.0,
-            1,
-            None,
-            11,
-            13,
+            LexicalProjectionIdentity {
+                generation: 1,
+                source_graph_commit_epoch: None,
+                analyzer_digest: 11,
+                documents_digest: 13,
+            },
             |consume| {
                 consume(0, &document())?;
                 Err(HawDBError::Execution("cancelled scan".into()))
@@ -433,10 +435,12 @@ fn scanned_writer_rejects_a_non_dense_document_ordinal() {
     let error = LexicalProjectionWriter::new(config())
         .write_scanned(
             &fixture.0,
-            1,
-            None,
-            11,
-            13,
+            LexicalProjectionIdentity {
+                generation: 1,
+                source_graph_commit_epoch: None,
+                analyzer_digest: 11,
+                documents_digest: 13,
+            },
             |consume| consume(1, &document()),
             &Default::default(),
         )

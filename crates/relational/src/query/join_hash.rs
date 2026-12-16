@@ -15,12 +15,12 @@
 use super::{
     bound_join_key, bound_relation_join_key, null_extended_tree_row, predicate_truth,
     typed_row_set_locator, visit_prepared_physical_join_plan_node,
-    with_typed_locator_bound_row_for_scan, BindingId, BoundRow, DefaultHasher, ExecutorBinding,
-    Hash, Hasher, HawDBError, RefCell, RelationalEquiJoinKeys, RelationalIndexRuntime,
-    RelationalKey, RelationalLocatorLayout, RelationalOperatorId, RelationalPhysicalJoinExecution,
-    RelationalPhysicalJoinNode, RelationalPhysicalOutputSchema, RelationalPhysicalRelation,
-    RelationalPipelineState, RelationalRowRuntime, RelationalRowSetLocator, RelationalState,
-    RelationalTableSchema, Result, SqlJoinKind, SqlPredicate, Value,
+    with_typed_locator_bound_row_for_scan, BoundRow, DefaultHasher, ExecutorBinding, Hash, Hasher,
+    HawDBError, RefCell, RelationalEquiJoinKeys, RelationalKey, RelationalLocatorLayout,
+    RelationalOperatorId, RelationalPhysicalJoinNode, RelationalPhysicalOutputSchema,
+    RelationalPhysicalRelation, RelationalPipelineState, RelationalRowRuntime,
+    RelationalRowSetLocator, RelationalState, RelationalTableSchema, Result, SqlJoinKind,
+    SqlPredicate, Value,
 };
 use hawdb_core::RuntimeTaskContext;
 use hawdb_executor::blocking::{
@@ -587,28 +587,44 @@ impl AdmittedHashJoinAdapter for RelationalHashJoinAdapter<'_, '_, '_, '_> {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+pub(super) struct HashJoinSpec<'a, 'b> {
+    pub(super) operator_id: RelationalOperatorId,
+    pub(super) kind: SqlJoinKind,
+    pub(super) predicates: &'b [SqlPredicate],
+    pub(super) equi_join_keys: &'b RelationalEquiJoinKeys,
+    pub(super) left: &'a RelationalPhysicalJoinNode,
+    pub(super) right: &'a RelationalPhysicalJoinNode,
+    pub(super) output_schema: &'b RelationalPhysicalOutputSchema,
+}
+
 pub(super) fn visit_hash_join<'a>(
-    operator_id: RelationalOperatorId,
-    kind: SqlJoinKind,
-    predicates: &[SqlPredicate],
-    equi_join_keys: &RelationalEquiJoinKeys,
-    left: &'a RelationalPhysicalJoinNode,
-    right: &'a RelationalPhysicalJoinNode,
-    output_schema: &RelationalPhysicalOutputSchema,
+    spec: HashJoinSpec<'a, '_>,
     outer: Option<&BoundRow<'a>>,
-    parameters: &[Value],
-    state: &'a RelationalState,
-    profiled_base_binding: BindingId,
-    execution: &RelationalPhysicalJoinExecution<'a>,
-    pipeline: &RefCell<&mut RelationalPipelineState<'_>>,
-    index_runtime: &RelationalIndexRuntime<
+    context: super::PhysicalJoinTreeContext<
+        'a,
+        '_,
         '_,
         impl crate::index_runtime::RelationalIndexStoreReader,
     >,
-    row_runtime: &RelationalRowRuntime<'a>,
     visit: &mut dyn FnMut(BoundRow<'a>) -> Result<bool>,
 ) -> Result<bool> {
+    let HashJoinSpec {
+        operator_id,
+        kind,
+        predicates,
+        equi_join_keys,
+        left,
+        right,
+        output_schema,
+    } = spec;
+    let super::PhysicalJoinTreeContext {
+        parameters,
+        state,
+        execution,
+        pipeline,
+        row_runtime,
+        ..
+    } = context;
     if outer.is_some() {
         return Err(HawDBError::Execution(
             "hash join cannot run below a probe input".to_string(),
@@ -664,62 +680,51 @@ pub(super) fn visit_hash_join<'a>(
     let mut spilled: Option<AdmittedHashJoin<'_>> = None;
     let mut transition_peak_bytes = 0usize;
 
-    visit_prepared_physical_join_plan_node(
-        right,
-        None,
-        parameters,
-        state,
-        profiled_base_binding,
-        execution,
-        pipeline,
-        index_runtime,
-        row_runtime,
-        &mut |row| {
-            let Some(key) = bound_relation_join_key(&row, right_relation, equi_join_keys)? else {
-                return Ok(true);
-            };
-            if let Some(mem) = in_memory.as_mut() {
-                runtime_checkpoint(task_context)?;
-                let (key_charge, table_growth_charge, vec_growth_charge, row_payload_charge) =
-                    mem.entry_charges(&key, &row);
-                let needed = key_charge
-                    .saturating_add(table_growth_charge)
-                    .saturating_add(vec_growth_charge)
-                    .saturating_add(row_payload_charge);
-                if mem.can_insert(needed, task_context) {
-                    mem.insert(
-                        key,
-                        row,
-                        key_charge,
-                        table_growth_charge,
-                        vec_growth_charge,
-                        row_payload_charge,
-                    )?;
-                    return Ok(true);
-                }
-                let mem = in_memory
-                    .take()
-                    .expect("in-memory build exists before spilling");
-                let (join, peak) = adapter.spill_build_to_admitted(
-                    mem,
-                    Some((key, row)),
-                    execution.memory,
-                    execution.memory_ledger,
-                    task_context,
+    visit_prepared_physical_join_plan_node(right, None, context, &mut |row| {
+        let Some(key) = bound_relation_join_key(&row, right_relation, equi_join_keys)? else {
+            return Ok(true);
+        };
+        if let Some(mem) = in_memory.as_mut() {
+            runtime_checkpoint(task_context)?;
+            let (key_charge, table_growth_charge, vec_growth_charge, row_payload_charge) =
+                mem.entry_charges(&key, &row);
+            let needed = key_charge
+                .saturating_add(table_growth_charge)
+                .saturating_add(vec_growth_charge)
+                .saturating_add(row_payload_charge);
+            if mem.can_insert(needed, task_context) {
+                mem.insert(
+                    key,
+                    row,
+                    key_charge,
+                    table_growth_charge,
+                    vec_growth_charge,
+                    row_payload_charge,
                 )?;
-                transition_peak_bytes = transition_peak_bytes.max(peak);
-                spilled = Some(join);
                 return Ok(true);
             }
-            let join = spilled
-                .as_mut()
-                .expect("spilled hash join initialized after leaving in-memory mode");
-            if let Some(record) = adapter.record(key, typed_row_set_locator(&row)?)? {
-                join.push_build(record)?;
-            }
-            Ok(true)
-        },
-    )?;
+            let mem = in_memory
+                .take()
+                .expect("in-memory build exists before spilling");
+            let (join, peak) = adapter.spill_build_to_admitted(
+                mem,
+                Some((key, row)),
+                execution.memory,
+                execution.memory_ledger,
+                task_context,
+            )?;
+            transition_peak_bytes = transition_peak_bytes.max(peak);
+            spilled = Some(join);
+            return Ok(true);
+        }
+        let join = spilled
+            .as_mut()
+            .expect("spilled hash join initialized after leaving in-memory mode");
+        if let Some(record) = adapter.record(key, typed_row_set_locator(&row)?)? {
+            join.push_build(record)?;
+        }
+        Ok(true)
+    })?;
 
     if let Some(mem) = in_memory.as_mut()
         && mem.should_spill_before_probe(task_context)
@@ -742,17 +747,8 @@ pub(super) fn visit_hash_join<'a>(
             predicates,
             parameters,
         };
-        let fully_consumed = visit_prepared_physical_join_plan_node(
-            left,
-            None,
-            parameters,
-            state,
-            profiled_base_binding,
-            execution,
-            pipeline,
-            index_runtime,
-            row_runtime,
-            &mut |left_row| {
+        let fully_consumed =
+            visit_prepared_physical_join_plan_node(left, None, context, &mut |left_row| {
                 runtime_checkpoint(task_context)?;
                 pipeline.borrow_mut().account_candidate_work()?;
                 mem.input_rows = mem.input_rows.saturating_add(1);
@@ -783,8 +779,7 @@ pub(super) fn visit_hash_join<'a>(
                     return adapter.visit_unmatched_row(&left_row);
                 }
                 Ok(true)
-            },
-        )?;
+            })?;
         let report = mem.report();
         drop(mem);
         drop(adapter);
@@ -794,23 +789,13 @@ pub(super) fn visit_hash_join<'a>(
 
     let mut join = spilled.expect("either in-memory or spilled hash join is active");
     join.finish_build()?;
-    let fully_consumed = visit_prepared_physical_join_plan_node(
-        left,
-        None,
-        parameters,
-        state,
-        profiled_base_binding,
-        execution,
-        pipeline,
-        index_runtime,
-        row_runtime,
-        &mut |left_row| {
+    let fully_consumed =
+        visit_prepared_physical_join_plan_node(left, None, context, &mut |left_row| {
             let Some(record) = adapter.record_for_probe(&left_row)? else {
                 return adapter.visit_unmatched_row(&left_row);
             };
             Ok(join.push_probe(record, &mut adapter)? == AdmittedHashJoinControl::Continue)
-        },
-    )?;
+        })?;
     let completed = if fully_consumed {
         join.finish(&mut adapter)? == AdmittedHashJoinControl::Continue
     } else {

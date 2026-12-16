@@ -195,13 +195,15 @@ pub(super) fn publish(
         }
     });
     let cleanup = cleanup.run_under_publication_with_previous_retention(
-        &writer.root,
-        writer.options.cleanup_options,
-        &writer.task_context,
-        publication,
-        &writer.options.analyzer_lexicon,
-        cleanup_admission.as_ref(),
-        keep_previous,
+        crate::generation_cleanup::once::PublicationCleanupContext {
+            root: &writer.root,
+            options: writer.options.cleanup_options,
+            task: &writer.task_context,
+            publication,
+            analyzer: &writer.options.analyzer_lexicon,
+            admission: cleanup_admission.as_ref(),
+            keep_previous,
+        },
     );
     report.cleanup_deleted_files = cleanup.deleted_files;
     report.cleanup_pending_files = cleanup.pending_files;

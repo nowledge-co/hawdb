@@ -537,16 +537,10 @@ impl DurableStore {
         )
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub(super) fn open_existing_only(
         path: &Path,
         durability: DurabilityPolicy,
-        segment_cache_capacity_bytes: u64,
-        max_graph_manifest_open_bytes: u64,
-        max_wal_bytes: Option<u64>,
-        max_record_bytes: Option<usize>,
-        max_batch_operations: Option<usize>,
-        relational_only_v9_recovery: bool,
+        replay_config: WalReplayConfig,
     ) -> Result<Self> {
         Self::validate_read_only_path(path)?;
         Self::open_existing(
@@ -555,17 +549,17 @@ impl DurableStore {
             DurableStoreOpenOptions {
                 read_only: true,
                 initialize_if_empty: false,
-                load_rebuildable_artifacts: !relational_only_v9_recovery,
+                load_rebuildable_artifacts: !replay_config.relational_only_v9_recovery,
                 disk_capacity_policy: None,
                 automatic_tail_repair: None,
-                segment_cache_capacity_bytes,
-                max_graph_manifest_open_bytes,
-                max_wal_bytes,
-                max_record_bytes,
-                max_batch_operations,
+                segment_cache_capacity_bytes: replay_config.segment_cache_capacity_bytes,
+                max_graph_manifest_open_bytes: replay_config.max_graph_manifest_open_bytes,
+                max_wal_bytes: replay_config.max_bytes,
+                max_record_bytes: replay_config.max_record_bytes,
+                max_batch_operations: replay_config.max_batch_operations,
                 checkpoint_generation_retention: CheckpointGenerationRetention::default(),
                 immutable_object_root: None,
-                relational_only_v9_recovery,
+                relational_only_v9_recovery: replay_config.relational_only_v9_recovery,
             },
         )
     }

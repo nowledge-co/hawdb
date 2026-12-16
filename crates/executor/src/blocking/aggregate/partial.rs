@@ -135,17 +135,16 @@ fn merge_partial_states_drain(
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(super) fn stream_partial_aggregate_batches(
     input: &PhysicalPlan,
-    group_keys: &[Projection],
-    items: &[Aggregation],
     source: &mut dyn BindingBatchSource,
     context: AggregateExecutionContext<'_>,
     memory: &ExecutionMemoryConfig,
     observer: &dyn ExecutionObserver,
     emit: &mut dyn FnMut(BindingBatch) -> Result<BatchControl>,
 ) -> Result<BatchControl> {
+    let group_keys = context.group_keys;
+    let items = context.items;
     let blocking_account = context.memory_ledger.account(
         QueryMemoryClass::BlockingState,
         "AggregateExec partial state",

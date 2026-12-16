@@ -398,8 +398,6 @@ fn valid_staging_name(name: &str) -> bool {
 #[cfg(test)]
 pub(crate) struct ImmutableObjectInventory {
     pub objects: Vec<ObjectReference>,
-    #[allow(dead_code)]
-    pub staging: Vec<(PathBuf, u64)>,
 }
 
 /// Owns the immutable-object namespace for one project.
@@ -556,7 +554,7 @@ impl ImmutableObjectStore {
         max_bytes: u64,
     ) -> io::Result<ImmutableObjectInventory> {
         let mut objects = Vec::new();
-        let mut staging = Vec::new();
+        let mut staging_count = 0usize;
         let mut total_bytes = 0u64;
         let directories = [
             ObjectKind::Checkpoint,
@@ -582,7 +580,7 @@ impl ImmutableObjectStore {
             }
             for entry in fs::read_dir(&directory)? {
                 let entry = entry?;
-                if objects.len() + staging.len() >= max_objects {
+                if objects.len() + staging_count >= max_objects {
                     return Err(io::Error::other("branch reclamation object limit exceeded"));
                 }
                 let metadata = fs::symlink_metadata(entry.path())?;
@@ -601,7 +599,7 @@ impl ImmutableObjectStore {
                     if !valid_staging_name(name) {
                         return Err(io::Error::other("unrecognized immutable staging entry"));
                     }
-                    staging.push((entry.path(), metadata.len()));
+                    staging_count += 1;
                     continue;
                 };
                 let sha256: Sha256Digest = name.parse().map_err(io::Error::other)?;
@@ -616,7 +614,7 @@ impl ImmutableObjectStore {
                 });
             }
         }
-        Ok(ImmutableObjectInventory { objects, staging })
+        Ok(ImmutableObjectInventory { objects })
     }
 
     /// Reads an immutable object after validating its complete reference.

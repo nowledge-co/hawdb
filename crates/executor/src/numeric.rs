@@ -731,15 +731,19 @@ impl<'a> NumericFragment<'a> {
             )?
         } else if parallel {
             stream_parallel_borrowed_numeric_nodes(
-                self,
-                items,
-                label_id,
-                morsel_rows,
-                lending_scan,
-                columnar_schema.expect("parallel typed scan has a columnar schema"),
-                typed_morsel_memory.expect("parallel typed scan has a memory estimate"),
-                admission.max_workers(),
-                pool.expect("parallel morsel execution requires a shared pool"),
+                ParallelNumericScanPlan {
+                    fragment: self,
+                    items,
+                    label_id,
+                    morsel_rows,
+                    lending_scan,
+                    columnar_schema: columnar_schema
+                        .expect("parallel typed scan has a columnar schema"),
+                    morsel_memory: typed_morsel_memory
+                        .expect("parallel typed scan has a memory estimate"),
+                    max_workers: admission.max_workers(),
+                    pool: pool.expect("parallel morsel execution requires a shared pool"),
+                },
                 context,
                 execution_limit,
                 emit,
@@ -845,10 +849,9 @@ struct NumericMorselPreparation<'plan, 'task> {
     task_context: Option<&'task RuntimeTaskContext>,
 }
 
-#[allow(clippy::too_many_arguments)]
-fn stream_parallel_borrowed_numeric_nodes(
-    fragment: NumericFragment<'_>,
-    items: &[Projection],
+struct ParallelNumericScanPlan<'a> {
+    fragment: NumericFragment<'a>,
+    items: &'a [Projection],
     label_id: hawdb_core::LabelId,
     morsel_rows: NonZeroUsize,
     lending_scan: LendingNumericScan,
@@ -856,10 +859,25 @@ fn stream_parallel_borrowed_numeric_nodes(
     morsel_memory: NumericMorselMemory,
     max_workers: usize,
     pool: SharedExecutorPool,
+}
+
+fn stream_parallel_borrowed_numeric_nodes(
+    plan: ParallelNumericScanPlan<'_>,
     context: NumericExecutionContext<'_>,
     execution_limit: ExecutionLimit,
     emit: NumericOutput<'_>,
 ) -> Result<(usize, bool)> {
+    let ParallelNumericScanPlan {
+        fragment,
+        items,
+        label_id,
+        morsel_rows,
+        lending_scan,
+        columnar_schema,
+        morsel_memory,
+        max_workers,
+        pool,
+    } = plan;
     // Cooperating workers share an execution-local stop signal. A failed query
     // must not poison a caller's reusable parent context or hide its budget error.
     let task_context = context
@@ -1777,18 +1795,20 @@ mod tests {
                     consume(1)
                 };
                 let result = stream_parallel_borrowed_numeric_nodes(
-                    fragment,
-                    &items,
-                    label_id,
-                    NonZeroUsize::MIN,
-                    LendingNumericScan {
-                        batch_rows: 1,
-                        needs_node_ids: false,
+                    ParallelNumericScanPlan {
+                        fragment,
+                        items: &items,
+                        label_id,
+                        morsel_rows: NonZeroUsize::MIN,
+                        lending_scan: LendingNumericScan {
+                            batch_rows: 1,
+                            needs_node_ids: false,
+                        },
+                        columnar_schema: Arc::clone(&schema),
+                        morsel_memory: numeric_morsel_memory(1, 1, false, &schema),
+                        max_workers: 2,
+                        pool: pool.clone(),
                     },
-                    Arc::clone(&schema),
-                    numeric_morsel_memory(1, 1, false, &schema),
-                    2,
-                    pool.clone(),
                     NumericExecutionContext {
                         catalog: &catalog,
                         store: &store,

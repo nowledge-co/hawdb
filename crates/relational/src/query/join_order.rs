@@ -669,10 +669,16 @@ fn build_graph_relations(
 ) -> Result<Option<Vec<PreparedGraphRelation>>> {
     let mut graph_relations = Vec::with_capacity(relations.len());
     let fields = plan_relational_field_plan(select, state)?;
+    let context = GraphRelationPlanningContext {
+        select,
+        parameters,
+        state,
+        read_modes,
+        limits,
+        fields: &fields,
+    };
     for relation in relations {
-        let Some(graph_relation) = build_graph_relation(
-            select, parameters, state, read_modes, limits, relations, relation, predicates, &fields,
-        )?
+        let Some(graph_relation) = build_graph_relation(&context, relations, relation, predicates)?
         else {
             return Ok(None);
         };
@@ -681,18 +687,29 @@ fn build_graph_relations(
     Ok(Some(graph_relations))
 }
 
-#[allow(clippy::too_many_arguments)]
-fn build_graph_relation(
-    select: &SelectStatement,
-    parameters: &[Value],
-    state: &RelationalState,
-    read_modes: RelationalQueryReadModes<'_, impl RelationalQueryStoreReader>,
+struct GraphRelationPlanningContext<'a, R: RelationalQueryStoreReader> {
+    select: &'a SelectStatement,
+    parameters: &'a [Value],
+    state: &'a RelationalState,
+    read_modes: RelationalQueryReadModes<'a, R>,
     limits: RelationalQueryLimits,
+    fields: &'a RelationalFieldPlan,
+}
+
+fn build_graph_relation(
+    context: &GraphRelationPlanningContext<'_, impl RelationalQueryStoreReader>,
     relations: &[BoundRelation<'_>],
     relation: &BoundRelation<'_>,
     predicates: &[BoundJoinPredicate],
-    fields: &RelationalFieldPlan,
 ) -> Result<Option<PreparedGraphRelation>> {
+    let GraphRelationPlanningContext {
+        select,
+        parameters,
+        state,
+        read_modes,
+        limits,
+        fields,
+    } = *context;
     let base = choose_base_access(RelationalBaseAccessPlanning {
         cost_context: read_modes.cost_context(relation.binding),
         index_read_mode: read_modes.index,
@@ -764,17 +781,17 @@ fn build_graph_relation(
         ));
     }
     for predicate in candidate_predicates {
-        let candidate = choose_join_access(
-            &predicate,
+        let candidate = choose_join_access(super::RelationalJoinAccessPlanning {
+            predicate: &predicate,
             state,
-            relation.schema,
-            &relation.table.name,
-            &relation.qualifier,
-            read_modes.index,
-            projection_access_planning(read_modes.row, &relation.table.name),
+            schema: relation.schema,
+            table: &relation.table.name,
+            qualifier: &relation.qualifier,
+            index_read_mode: read_modes.index,
+            projection: projection_access_planning(read_modes.row, &relation.table.name),
             fields,
-            read_modes.cost_context(relation.binding),
-        )?;
+            cost_context: read_modes.cost_context(relation.binding),
+        })?;
         if candidate.descriptor.kind == RelationalAccessPathKind::FullScan {
             continue;
         }

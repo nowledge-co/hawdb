@@ -117,18 +117,20 @@ impl<R: crate::index_runtime::RelationalIndexStoreReader> BindingBatchSource<()>
         let copies = super::projection_memory::copy_account(self.memory_ledger);
         let mut control = BatchControl::Continue;
         visit_relational_rows(
-            self.select,
-            self.parameters,
-            self.state,
-            self.base_schema,
-            self.base_qualifier,
-            self.base_access,
-            self.joins,
-            self.tree_execution,
+            super::RelationalQueryScanContext {
+                select: self.select,
+                parameters: self.parameters,
+                state: self.state,
+                base_schema: self.base_schema,
+                base_qualifier: self.base_qualifier,
+                base_access: self.base_access,
+                joins: self.joins,
+                tree_execution: self.tree_execution,
+                index_runtime: self.index_runtime,
+                row_runtime: self.row_runtime,
+                subquery_filter: self.subquery_filter,
+            },
             self.pipeline,
-            self.index_runtime,
-            self.row_runtime,
-            self.subquery_filter,
             &mut |row| {
                 if !aggregate_filter_matches(self.filter, &row, self.parameters)? {
                     return Ok(true);
@@ -182,18 +184,20 @@ impl<R: crate::index_runtime::RelationalIndexStoreReader> BindingBatchSource<()>
         );
         let mut control = BatchControl::Continue;
         visit_relational_rows(
-            self.select,
-            self.parameters,
-            self.state,
-            self.base_schema,
-            self.base_qualifier,
-            self.base_access,
-            self.joins,
-            self.tree_execution,
+            super::RelationalQueryScanContext {
+                select: self.select,
+                parameters: self.parameters,
+                state: self.state,
+                base_schema: self.base_schema,
+                base_qualifier: self.base_qualifier,
+                base_access: self.base_access,
+                joins: self.joins,
+                tree_execution: self.tree_execution,
+                index_runtime: self.index_runtime,
+                row_runtime: self.row_runtime,
+                subquery_filter: self.subquery_filter,
+            },
             self.pipeline,
-            self.index_runtime,
-            self.row_runtime,
-            self.subquery_filter,
             &mut |row| {
                 let _copies = super::projection_memory::admit_ordinary(
                     self.select,
@@ -328,28 +332,35 @@ impl BindingBatchSource<()> for ProjectedSortKeyBatchSource<'_> {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(super) fn execute_blocking_projection<'a>(
-    select: &'a SelectStatement,
     output_schema: &QuerySchema,
-    parameters: &'a [Value],
-    state: &'a RelationalState,
-    base_schema: &'a RelationalTableSchema,
-    base_qualifier: &'a str,
-    base_access: &'a RelationalBaseAccess,
-    joins: &'a [PlannedJoin<'a>],
-    tree_execution: Option<&RelationalPhysicalJoinExecution<'a>>,
-    pipeline: &mut RelationalPipelineState<'a>,
-    index_runtime: &RelationalIndexRuntime<
+    scan: super::RelationalQueryScanContext<
         'a,
+        '_,
+        '_,
         impl crate::index_runtime::RelationalIndexStoreReader,
     >,
-    row_runtime: &RelationalRowRuntime<'a>,
-    limits: RelationalQueryLimits,
-    memory: &hawdb_executor::ExecutionMemoryConfig,
-    memory_ledger: &QueryMemoryLedger,
-    subquery_filter: Option<&super::RelationalSubqueryFilter<'_>>,
+    pipeline: &mut RelationalPipelineState<'a>,
+    env: super::RelationalExecutionEnv<'_>,
 ) -> Result<StreamingProjectionOutput> {
+    let super::RelationalQueryScanContext {
+        select,
+        parameters,
+        state,
+        base_schema,
+        base_qualifier,
+        base_access,
+        joins,
+        tree_execution,
+        index_runtime,
+        row_runtime,
+        subquery_filter,
+    } = scan;
+    let super::RelationalExecutionEnv {
+        limits,
+        execution_memory: memory,
+        memory_ledger,
+    } = env;
     let offset = usize::try_from(bind_bound(select.offset, parameters, "OFFSET")?.unwrap_or(0))
         .map_err(|_| HawDBError::Semantic("SQL OFFSET is too large".to_string()))?;
     let requested = bind_bound(select.limit, parameters, "LIMIT")?
@@ -457,11 +468,14 @@ pub(super) fn execute_blocking_projection<'a>(
                 select,
                 offset,
                 detection_limit,
-                &catalog,
-                memory,
-                memory_ledger,
-                task_context,
-                &observer,
+                BlockingExecutionContext {
+                    catalog: &catalog,
+                    memory,
+                    memory_ledger,
+                    task_context,
+                    observer: &observer,
+                    graph: None,
+                },
                 &mut |batch| {
                     consume_projected_batch(
                         batch,
@@ -498,11 +512,14 @@ pub(super) fn execute_blocking_projection<'a>(
             select,
             offset,
             detection_limit,
-            &catalog,
-            memory,
-            memory_ledger,
-            task_context,
-            &observer,
+            BlockingExecutionContext {
+                catalog: &catalog,
+                memory,
+                memory_ledger,
+                task_context,
+                observer: &observer,
+                graph: None,
+            },
             &mut |batch| {
                 consume_projected_batch(
                     batch,
@@ -537,51 +554,37 @@ pub(super) fn execute_blocking_projection<'a>(
             memory_ledger,
             task_context,
         );
-        visit_relational_rows(
-            select,
-            parameters,
-            state,
-            base_schema,
-            base_qualifier,
-            base_access,
-            joins,
-            tree_execution,
-            pipeline,
-            index_runtime,
-            row_runtime,
-            subquery_filter,
-            &mut |row| {
-                let _copies = super::projection_memory::admit_sort_input(
-                    select,
-                    &row,
-                    &copies,
-                    memory.blocking_operator_bytes.get(),
-                )?;
-                let sort_keys = select
-                    .order_by
-                    .iter()
-                    .map(|item| {
-                        let column = match resolve_relational_order_target(select, item)? {
-                            RelationalOrderTarget::InputColumn(column) => column,
-                            RelationalOrderTarget::ProjectionColumn { column, .. } => column,
-                            RelationalOrderTarget::ProjectionExpression { .. } => unreachable!(
-                                "expression ORDER BY aliases use projected batch sorting"
-                            ),
-                        };
-                        RelationalSortKey::new(
-                            resolve_column(&row, column)?.clone(),
-                            item.direction,
-                            item.nulls,
-                        )
-                    })
-                    .collect::<Result<Vec<_>>>()?;
-                order.push(RelationalSortRecord::new(
-                    sort_keys,
-                    typed_row_set_locator(&row)?,
-                ))?;
-                Ok(true)
-            },
-        )?;
+        visit_relational_rows(scan, pipeline, &mut |row| {
+            let _copies = super::projection_memory::admit_sort_input(
+                select,
+                &row,
+                &copies,
+                memory.blocking_operator_bytes.get(),
+            )?;
+            let sort_keys = select
+                .order_by
+                .iter()
+                .map(|item| {
+                    let column = match resolve_relational_order_target(select, item)? {
+                        RelationalOrderTarget::InputColumn(column) => column,
+                        RelationalOrderTarget::ProjectionColumn { column, .. } => column,
+                        RelationalOrderTarget::ProjectionExpression { .. } => {
+                            unreachable!("expression ORDER BY aliases use projected batch sorting")
+                        }
+                    };
+                    RelationalSortKey::new(
+                        resolve_column(&row, column)?.clone(),
+                        item.direction,
+                        item.nulls,
+                    )
+                })
+                .collect::<Result<Vec<_>>>()?;
+            order.push(RelationalSortRecord::new(
+                sort_keys,
+                typed_row_set_locator(&row)?,
+            ))?;
+            Ok(true)
+        })?;
         let report = order.finish(|record| {
             let row = project_typed_locator(
                 &record.into_locator(),
@@ -620,18 +623,13 @@ pub(super) fn consume_projected_batch(
     Ok(BatchControl::Continue)
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(super) fn execute_relational_order(
     input_plan: &(),
     source: &mut dyn BindingBatchSource<()>,
     select: &SelectStatement,
     offset: usize,
     limit: usize,
-    catalog: &Catalog,
-    memory: &hawdb_executor::ExecutionMemoryConfig,
-    memory_ledger: &QueryMemoryLedger,
-    task_context: Option<&hawdb_core::RuntimeTaskContext>,
-    observer: &dyn ExecutionObserver,
+    context: BlockingExecutionContext<'_>,
     emit: &mut dyn FnMut(BindingBatch) -> Result<BatchControl>,
 ) -> Result<BatchControl> {
     if limit == 0 {
@@ -655,14 +653,7 @@ pub(super) fn execute_relational_order(
         offset,
         limit,
         source,
-        BlockingExecutionContext {
-            catalog,
-            memory,
-            memory_ledger,
-            task_context,
-            observer,
-            graph: None,
-        },
+        context,
         ExecutionLimit {
             output_rows: Some(limit),
         },

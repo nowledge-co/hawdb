@@ -503,23 +503,23 @@ pub(super) fn prepare_syntax_access_plan(
                 .alias
                 .clone()
                 .unwrap_or_else(|| join.table.name.clone());
-            choose_join_access(
-                &join.on,
+            choose_join_access(super::RelationalJoinAccessPlanning {
+                predicate: &join.on,
                 state,
-                join_schema,
-                &join.table.name,
-                &qualifier,
-                read_modes.index,
-                projection_access_planning(read_modes.row, &join.table.name),
-                &fields,
-                read_modes.cost_context(BindingId::new(
+                schema: join_schema,
+                table: &join.table.name,
+                qualifier: &qualifier,
+                index_read_mode: read_modes.index,
+                projection: projection_access_planning(read_modes.row, &join.table.name),
+                fields: &fields,
+                cost_context: read_modes.cost_context(BindingId::new(
                     u32::try_from(index.saturating_add(1)).map_err(|_| {
                         HawDBError::Execution(
                             "relational planning exceeds the binding-id range".into(),
                         )
                     })?,
                 )),
-            )
+            })
         })
         .collect::<Result<Vec<_>>>()?;
     Ok(PreparedRelationalAccessPlan {

@@ -51,6 +51,18 @@ pub(super) struct RelationalBaseAccessPlanning<'a, R> {
     pub(super) projection: RelationalProjectionAccessPlanning,
 }
 
+pub(super) struct RelationalJoinAccessPlanning<'a, R> {
+    pub(super) predicate: &'a SqlPredicate,
+    pub(super) state: &'a RelationalState,
+    pub(super) schema: &'a RelationalTableSchema,
+    pub(super) table: &'a str,
+    pub(super) qualifier: &'a str,
+    pub(super) index_read_mode: RelationalIndexReadMode<'a, R>,
+    pub(super) projection: RelationalProjectionAccessPlanning,
+    pub(super) fields: &'a crate::field_plan::RelationalFieldPlan,
+    pub(super) cost_context: RelationalAccessCostContext,
+}
+
 #[derive(Debug, Clone, Copy, Default)]
 pub(super) struct RelationalProjectionAccessPlanning {
     pub(super) force_full_scan: bool,
@@ -548,21 +560,23 @@ pub(super) fn bind_canonical_keyset_bound(
     Ok(Some(RelationalKey(bound)))
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(super) fn choose_join_access(
-    predicate: &SqlPredicate,
-    state: &RelationalState,
-    schema: &RelationalTableSchema,
-    table: &str,
-    qualifier: &str,
-    index_read_mode: RelationalIndexReadMode<
+    planning: RelationalJoinAccessPlanning<
         '_,
         impl crate::index_runtime::RelationalIndexStoreReader,
     >,
-    projection: RelationalProjectionAccessPlanning,
-    fields: &crate::field_plan::RelationalFieldPlan,
-    cost_context: RelationalAccessCostContext,
 ) -> Result<RelationalJoinAccessCandidate> {
+    let RelationalJoinAccessPlanning {
+        predicate,
+        state,
+        schema,
+        table,
+        qualifier,
+        index_read_mode,
+        projection,
+        fields,
+        cost_context,
+    } = planning;
     let mut bound = BTreeMap::<String, SqlColumnRef>::new();
     collect_conjunctive_join_equalities(predicate, table, qualifier, &mut bound);
     let row_count = projection

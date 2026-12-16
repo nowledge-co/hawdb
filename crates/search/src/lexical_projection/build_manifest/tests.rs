@@ -283,12 +283,14 @@ fn decode_output_and_scratch_admission_precede_manifest_file_creation() {
         let error = finish(
             body,
             artifact.memory,
-            &paths,
-            artifact.object,
-            Default::default(),
-            true,
-            &memory,
-            &task,
+            FinishContext {
+                paths: &paths,
+                artifact_reference: artifact.object,
+                config: Default::default(),
+                sync_parent_dir: true,
+                memory: &memory,
+                task: &task,
+            },
         )
         .unwrap_err();
         assert!(error.to_string().contains("query memory"), "{error}");
