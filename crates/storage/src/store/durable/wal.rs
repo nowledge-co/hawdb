@@ -814,16 +814,11 @@ impl DurableStore {
     }
 
     pub(in crate::store) fn available_storage_space_for_checkpoint(&self) -> Option<u64> {
-        #[cfg(test)]
-        {
-            self.wal_free_space_probe
-                .available_bytes_override
-                .or_else(|| available_storage_space(&self.root_path))
+        #[cfg(any(test, feature = "test-support"))]
+        if let Some(bytes) = self.wal_free_space_probe.available_bytes_override {
+            return Some(bytes);
         }
-        #[cfg(not(test))]
-        {
-            available_storage_space(&self.root_path)
-        }
+        available_storage_space(&self.root_path)
     }
 
     fn available_space_for_wal_admission(&mut self) -> Result<u64> {
@@ -864,7 +859,7 @@ impl DurableStore {
             .saturating_sub(self.wal_free_space_probe.wal_bytes_since_probe))
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     pub(in crate::store) fn set_wal_available_space_override(&mut self, available_bytes: u64) {
         self.wal_free_space_probe.available_bytes_override = Some(available_bytes);
         self.wal_free_space_probe.last_available_bytes = None;

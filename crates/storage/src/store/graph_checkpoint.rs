@@ -2493,19 +2493,42 @@ impl GraphStore {
         }
     }
 
+    #[cfg(feature = "test-support")]
+    #[doc(hidden)]
+    pub fn set_checkpoint_available_space_for_test(&mut self, bytes: u64) {
+        self.durable
+            .as_mut()
+            .expect("durable store")
+            .set_wal_available_space_override(bytes);
+    }
+
     /// Returns a typed, non-poisoning refusal when disk capacity or free-space
     /// headroom forbids starting a background checkpoint (matching the
     /// disk-capacity guards in [`StoragePressureSnapshot::recommends_checkpoint`]).
     #[doc(hidden)]
     pub fn checkpoint_disk_capacity_refusal(&self) -> Option<HawDBError> {
-        let durable = self.durable.as_ref()?;
-        let estimated_temp_bytes = self
-            .estimated_logical_record_bytes()
+        self.checkpoint_capacity_refusal_for(self.estimated_checkpoint_temporary_bytes())
+    }
+
+    /// A retained frame already owns its private files. Recheck the live
+    /// volume without subtracting the fresh-start estimate a second time.
+    #[doc(hidden)]
+    pub fn checkpoint_resume_disk_capacity_refusal(&self) -> Option<HawDBError> {
+        self.checkpoint_capacity_refusal_for(0)
+    }
+
+    fn estimated_checkpoint_temporary_bytes(&self) -> u64 {
+        self.estimated_logical_record_bytes()
             .saturating_add(self.relational_state.estimated_checkpoint_bytes())
             .saturating_mul(CHECKPOINT_TEMPORARY_SPACE_MULTIPLIER)
-            .max(MIN_CHECKPOINT_TEMPORARY_SPACE_BYTES);
+            .max(MIN_CHECKPOINT_TEMPORARY_SPACE_BYTES)
+    }
+
+    fn checkpoint_capacity_refusal_for(&self, estimated_temp_bytes: u64) -> Option<HawDBError> {
+        let durable = self.durable.as_ref()?;
         if let Some(capacity) = durable.disk_capacity_snapshot(estimated_temp_bytes)
-            && capacity.state != crate::pressure::DiskCapacityState::Healthy
+            && (!capacity.observation_known
+                || capacity.state != crate::pressure::DiskCapacityState::Healthy)
         {
             return Some(HawDBError::DiskCapacity(
                 hawdb_core::error::DiskCapacityError {
@@ -2524,7 +2547,7 @@ impl GraphStore {
             ));
         }
         if let Some(available) = durable.available_storage_space_for_checkpoint()
-            && available < estimated_temp_bytes
+            && (available == 0 || available < estimated_temp_bytes)
         {
             return Some(HawDBError::DiskCapacity(
                 hawdb_core::error::DiskCapacityError {
@@ -2599,10 +2622,7 @@ impl GraphStore {
         let has_checkpoint_debt =
             self.durable.is_some() && self.commit_epoch > checkpoint_commit_epoch;
         let estimated_checkpoint_temporary_bytes = if has_checkpoint_debt {
-            self.estimated_logical_record_bytes()
-                .saturating_add(self.relational_state.estimated_checkpoint_bytes())
-                .saturating_mul(CHECKPOINT_TEMPORARY_SPACE_MULTIPLIER)
-                .max(MIN_CHECKPOINT_TEMPORARY_SPACE_BYTES)
+            self.estimated_checkpoint_temporary_bytes()
         } else {
             0
         };

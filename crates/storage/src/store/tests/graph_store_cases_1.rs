@@ -8096,6 +8096,25 @@ fn checkpoint_disk_capacity_refusal_matches_free_space_and_policy() {
         .unwrap();
     assert!(store.checkpoint_disk_capacity_refusal().is_none());
 
+    // Unknown observations retain the previous state, even when it was healthy.
+    set_samples(&mut store, None, 50_000_000);
+    for refusal in [
+        store.checkpoint_disk_capacity_refusal(),
+        store.checkpoint_resume_disk_capacity_refusal(),
+    ] {
+        assert!(matches!(
+            refusal,
+            Some(HawDBError::DiskCapacity(error))
+                if error.kind == DiskCapacityErrorKind::ProbeUnavailable
+        ));
+    }
+
+    // A fresh estimate would push this sample below the 2% warning threshold.
+    // A continuation uses the current free bytes without a second deduction.
+    set_samples(&mut store, Some(2_010_000), 50_000_000);
+    assert!(store.checkpoint_resume_disk_capacity_refusal().is_none());
+    assert!(store.checkpoint_disk_capacity_refusal().is_some());
+
     // FreeSpaceReserve below temporary checkpoint requirement refuses without
     // poisoning.
     set_samples(&mut store, Some(50_000_000), 0);
@@ -8106,8 +8125,11 @@ fn checkpoint_disk_capacity_refusal_matches_free_space_and_policy() {
                 && error.recovery == DiskCapacityRecovery::RetryAfterSpaceAvailable
     ));
 
+    assert!(store.checkpoint_resume_disk_capacity_refusal().is_some());
+
     // DiskCapacityState::Low and Stopped both refuse background checkpoints.
     set_samples(&mut store, Some(1_500_000), 50_000_000);
+    assert!(store.checkpoint_resume_disk_capacity_refusal().is_some());
     assert!(matches!(
         store.checkpoint_disk_capacity_refusal(),
         Some(HawDBError::DiskCapacity(error))
@@ -8115,6 +8137,7 @@ fn checkpoint_disk_capacity_refusal_matches_free_space_and_policy() {
                 && error.recovery == DiskCapacityRecovery::RetryAfterSpaceAvailable
     ));
     set_samples(&mut store, Some(500_000), 50_000_000);
+    assert!(store.checkpoint_resume_disk_capacity_refusal().is_some());
     assert!(matches!(
         store.checkpoint_disk_capacity_refusal(),
         Some(HawDBError::DiskCapacity(error))

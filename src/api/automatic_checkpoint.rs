@@ -3553,15 +3553,18 @@ fn prepare(
             capability: hawdb_core::RuntimeCapability::BackgroundMaintenance,
         });
     }
-    if let Some(error) = source.store.checkpoint_disk_capacity_refusal() {
+    let resuming = source.preparing.is_some();
+    let refusal = if resuming {
+        source.store.checkpoint_resume_disk_capacity_refusal()
+    } else {
+        source.store.checkpoint_disk_capacity_refusal()
+    };
+    if let Some(error) = refusal {
         report.operation_failed = true;
-        if let Some(preparing) = source.preparing.take() {
-            drop(preparing);
-            report.discard_cleanup_pending = true;
-        }
+        release_denied_preparation(source, report);
         return Err(error);
     }
-    if source.preparing.is_some() {
+    if resuming {
         report.planning_cache_hits += 1;
         return continue_preparation(source, scheduler, task, report);
     }

@@ -1,8 +1,8 @@
 # Disk capacity admission and recovery (#2175)
 
-Owner: `pressure::disk_capacity::tests`; `error::disk_capacity::tests`; `store::tests`; `store::durable::wal::tests`; `ownership::tests::read_only_lock_fallback_classifies_storage_full_quota_and_read_only_fs`; `ownership::tests::missing_lock_storage_full_refuses_ordinary_open_and_preserves_cross_process_exclusion`; `api::tests::storage_recovery::wal_tail`; `api::tests::concurrent_transactions::serializable`
-Lane: `//crates/storage:hawdb_storage_tests`; `//crates/core:hawdb_core_tests`; `//:hawdb_unit_recovery_tests`; `//:hawdb_unit_concurrent_tests`
-Replay: `cargo test --locked -p hawdb-storage --lib disk_capacity`; `cargo test --locked -p hawdb-core --lib disk_capacity`; `cargo test --locked -p hawdb --lib group_sync_failure`
+Owner: `api::automatic_checkpoint::tests::preparation_resume`; `pressure::disk_capacity::tests`; `error::disk_capacity::tests`; `store::tests`; `store::durable::wal::tests`; `ownership::tests::read_only_lock_fallback_classifies_storage_full_quota_and_read_only_fs`; `ownership::tests::missing_lock_storage_full_refuses_ordinary_open_and_preserves_cross_process_exclusion`; `api::tests::storage_recovery::wal_tail`; `api::tests::concurrent_transactions::serializable`
+Lane: `//:hawdb_unit_test_support_tests`; `//crates/storage:hawdb_storage_tests`; `//crates/core:hawdb_core_tests`; `//:hawdb_unit_recovery_tests`; `//:hawdb_unit_concurrent_tests`
+Replay: `cargo test --locked -p hawdb --features test-support --lib staged_checkpoint_resumes_below_the_fresh_start_estimate`; `cargo test --locked -p hawdb-storage --lib disk_capacity`; `cargo test --locked -p hawdb-core --lib disk_capacity`; `cargo test --locked -p hawdb --lib group_sync_failure`
 
 Disk capacity policy uses `pressure::disk_capacity::tests` and
 `store::tests::disk_capacity_policy_refuses_without_mutation_and_recovers_without_reopen`
@@ -54,3 +54,12 @@ Additional full-disk wedge/power-loss hardening regressions in `hawdb-storage`:
   `QuotaExceeded`, `ReadOnlyFilesystem`, and `PermissionDenied` while keeping
   cross-process mutual exclusion, and refusing ordinary opens when a missing
   lock sidecar cannot be created under `StorageFull`.
+
+For #2440, pause automatic preparation after generation 1 has staged a
+checkpoint file. Subtract its actual length from the injected initial
+estimate. At that same reduced free-space sample a new frame must refuse
+before planning, while the retained frame resumes, publishes generation 1
+and reopens with all 32 nodes. The root test-support lane discovers the
+case by inventory difference. Storage unit tests cover zero free space,
+low and stopped policy states and a missing observation after a healthy
+sample on both paths. No timeout or scheduling changes.
