@@ -39,14 +39,6 @@ if [[ "${total_shards}" != 1 || "${shard_index}" != 0 ]]; then
 fi
 
 growing_table_case=api::automatic_checkpoint::tests::relational_live_overlay::steady_inserts_into_a_growing_table_keep_draining_the_live_overlay
-# Transitional (hawdb#2372): these three slow cases stay owned by
-# checkpoint_lifecycle AND are also selected by their own partitions, until the
-# CI job lists the new targets; a follow-up change then moves them out.
-sustained_case=api::automatic_checkpoint::tests::progress::default_facade_sustained_writes_checkpoint_beyond_default_operation_limit
-floor_cases=(
-  api::automatic_checkpoint::tests::working_memory_floor::checkpoint_charges_stay_within_the_floor_and_row_envelope_from_1x_to_8x
-  api::automatic_checkpoint::tests::working_memory_floor::budget_below_floor_refuses_retryably_then_recovers
-)
 partition_owner="${partition}"
 case "${partition}" in
   checkpoint_headroom_growing_table|checkpoint_headroom_controls)
@@ -72,6 +64,13 @@ while IFS= read -r entry; do
       case_owner=checkpoint_large_commit ;;
     api::automatic_checkpoint::tests::headroom::*|api::automatic_checkpoint::tests::relational_live_overlay::*|api::automatic_checkpoint::tests::delta_pressure_sustains_generations_and_preserves_all_values_after_reopen|api::automatic_checkpoint::tests::soft_wal_pressure_sustains_multiple_generations_without_host_checkpoints)
       case_owner=checkpoint_headroom ;;
+    # The three slowest lifecycle cases (about 80% of the family's runtime,
+    # hawdb#2372) have their own targets so each stays well under the
+    # per-target 900 s limit.
+    api::automatic_checkpoint::tests::progress::default_facade_sustained_writes_checkpoint_beyond_default_operation_limit)
+      case_owner=checkpoint_lifecycle_sustained ;;
+    api::automatic_checkpoint::tests::working_memory_floor::checkpoint_charges_stay_within_the_floor_and_row_envelope_from_1x_to_8x|api::automatic_checkpoint::tests::working_memory_floor::budget_below_floor_refuses_retryably_then_recovers)
+      case_owner=checkpoint_lifecycle_floor ;;
     # Give the remaining lifecycle families their own runtime budget while
     # keeping them isolated; new families inherit this owner.
     api::automatic_checkpoint::tests::*)
@@ -86,19 +85,6 @@ while IFS= read -r entry; do
       case_owner=recovery ;;
     *) case_owner=general ;;
   esac
-  extra_owner=false
-  if [[ "${partition}" == checkpoint_lifecycle_sustained && "${case_name}" == "${sustained_case}" ]]; then
-    extra_owner=true
-  elif [[ "${partition}" == checkpoint_lifecycle_floor ]]; then
-    for floor_case in "${floor_cases[@]}"; do
-      [[ "${case_name}" == "${floor_case}" ]] && extra_owner=true
-    done
-  fi
-  if [[ "${extra_owner}" == true ]]; then
-    case_owner="${partition_owner}"
-  elif [[ "${partition}" == checkpoint_lifecycle_sustained || "${partition}" == checkpoint_lifecycle_floor ]]; then
-    case_owner=none
-  fi
   if [[ "${case_owner}" == "${partition_owner}" ]] ||
     [[ "${partition}" == analytics && "${case_owner}" == analytics_* ]] ||
     [[ "${partition}" == analytics_core && ( "${case_owner}" == analytics_core_general || "${case_owner}" == analytics_rss ) ]]; then

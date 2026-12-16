@@ -125,9 +125,6 @@ owners = {
         "api::automatic_checkpoint::tests::coalesced_capture::coalesced_commits_refresh_and_checkpoint_without_another_frontend_call",
         "api::automatic_checkpoint::tests::new_family::future_lifecycle",
         "api::automatic_checkpoint::tests::future_lifecycle",
-        "api::automatic_checkpoint::tests::progress::default_facade_sustained_writes_checkpoint_beyond_default_operation_limit",
-        "api::automatic_checkpoint::tests::working_memory_floor::checkpoint_charges_stay_within_the_floor_and_row_envelope_from_1x_to_8x",
-        "api::automatic_checkpoint::tests::working_memory_floor::budget_below_floor_refuses_retryably_then_recovers",
     },
     "checkpoint_lifecycle_sustained": {
         "api::automatic_checkpoint::tests::progress::default_facade_sustained_writes_checkpoint_beyond_default_operation_limit",
@@ -231,7 +228,7 @@ def selected(partition):
     return names - skips
 
 leaves = [selected(name) for name in [
-    "general", "concurrent", "checkpoint_headroom_growing_table", "checkpoint_headroom_controls", "checkpoint_lifecycle", "checkpoint_large_commit", "checkpoint_large_commit_interrupted", "analytics_core_general", "analytics_rss", "recovery"
+    "general", "concurrent", "checkpoint_headroom_growing_table", "checkpoint_headroom_controls", "checkpoint_lifecycle", "checkpoint_lifecycle_sustained", "checkpoint_lifecycle_floor", "checkpoint_large_commit", "checkpoint_large_commit_interrupted", "analytics_core_general", "analytics_rss", "recovery"
 ]]
 assert set().union(*leaves) == names
 assert sum(map(len, leaves)) == len(names)
