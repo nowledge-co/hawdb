@@ -15,9 +15,94 @@ use hawdb_executor::QueryMemoryLease;
 use hawdb_integrity::IntegrityHasher;
 use hawdb_storage::file_io::{File, OpenOptions};
 use hawdb_vector_projection::diskann::{
-    DiskAnnArtifactIdentity, DiskAnnBuildConfig, DiskAnnIndex, MappedVectors,
+    DiskAnnArtifactIdentity, DiskAnnBaseSource, DiskAnnBuildConfig, DiskAnnIndex, MappedVectors,
 };
 use std::io::{BufWriter, Write};
+
+#[derive(Debug)]
+pub(in crate::out_of_core) struct IncrementalDiskAnnPlan {
+    pub(super) base: DiskAnnBaseSource,
+    pub(super) base_target_ids: Vec<Option<u64>>,
+    pub(super) inserted_target_ids: Vec<u64>,
+    pub(super) next_vector_ordinal: u64,
+    _base_memory: QueryMemoryLease,
+    insert_memory: QueryMemoryLease,
+}
+
+impl IncrementalDiskAnnPlan {
+    pub(in crate::out_of_core) fn new(
+        base: DiskAnnBaseSource,
+        memory: &BuildMemory,
+        task: &RuntimeTaskContext,
+    ) -> Result<Self> {
+        checkpoint(task)?;
+        let base_len = base.len();
+        let target_bytes = base_len
+            .checked_mul(std::mem::size_of::<Option<u64>>())
+            .ok_or_else(|| {
+                HawDBError::Storage("incremental DiskANN target map overflows".into())
+            })?;
+        let base_memory = memory.retained.reserve(target_bytes)?;
+        let insert_memory = memory.retained.reserve(0)?;
+        let mut base_target_ids = Vec::new();
+        base_target_ids.try_reserve_exact(base_len).map_err(|_| {
+            HawDBError::Storage("incremental DiskANN target map allocation failed".into())
+        })?;
+        base_target_ids.resize(base_len, None);
+        Ok(Self {
+            base,
+            base_target_ids,
+            inserted_target_ids: Vec::new(),
+            next_vector_ordinal: 0,
+            _base_memory: base_memory,
+            insert_memory,
+        })
+    }
+
+    pub(in crate::out_of_core) fn record_base(&mut self, old_ordinal: u64) -> Result<()> {
+        let slot = usize::try_from(old_ordinal)
+            .ok()
+            .and_then(|idx| (idx < self.base_target_ids.len()).then_some(idx));
+        let Some(slot) = slot else {
+            return Err(HawDBError::SearchProjectionIntegrity {
+                detail: format!(
+                    "incremental DiskANN base ordinal {old_ordinal} exceeds base graph count {}",
+                    self.base_target_ids.len()
+                ),
+                artifact: None,
+            });
+        };
+        if self.base_target_ids[slot].is_some() {
+            return Err(HawDBError::Storage(format!(
+                "duplicate base vector ordinal {old_ordinal} during incremental compaction"
+            )));
+        }
+        self.base_target_ids[slot] = Some(self.next_vector_ordinal);
+        self.next_vector_ordinal = self
+            .next_vector_ordinal
+            .checked_add(1)
+            .ok_or_else(|| HawDBError::Storage("incremental DiskANN ordinal overflow".into()))?;
+        Ok(())
+    }
+
+    pub(in crate::out_of_core) fn record_inserted(&mut self, _memory: &BuildMemory) -> Result<()> {
+        crate::build_memory::grow_slots(&mut self.inserted_target_ids, &mut self.insert_memory)?;
+        self.inserted_target_ids.push(self.next_vector_ordinal);
+        self.next_vector_ordinal = self
+            .next_vector_ordinal
+            .checked_add(1)
+            .ok_or_else(|| HawDBError::Storage("incremental DiskANN ordinal overflow".into()))?;
+        Ok(())
+    }
+}
+
+struct IncrementalBuilderState {
+    base: DiskAnnBaseSource,
+    base_target_ids: Vec<Option<u64>>,
+    inserted_target_ids: Vec<u64>,
+    inserted_cursor: usize,
+    _memory: QueryMemoryLease,
+}
 
 pub(super) struct DiskAnnArtifactBuilder {
     /// Raw little-endian `f32` source spilled to the stage directory; the
@@ -40,6 +125,7 @@ pub(super) struct DiskAnnArtifactBuilder {
     task: RuntimeTaskContext,
     memory: BuildMemory,
     peak_bytes: usize,
+    incremental: Option<IncrementalBuilderState>,
     // Keep the complete source and construction envelope until all data drops.
     _memory: QueryMemoryLease,
 }
@@ -68,9 +154,65 @@ impl DiskAnnArtifactBuilder {
             HawDBError::StorageIntegrity("DiskANN source has no embedding dimension".into())
         })?;
         let metric = input.options.vector_scoring.metric(definition);
-        let peak_bytes =
+        let incremental = if let Some(plan) = input.incremental_diskann.as_ref() {
+            let base_meta = plan.base.metadata();
+            if plan.next_vector_ordinal as usize != input.vector_document_count {
+                return Err(HawDBError::StorageIntegrity(
+                    "incremental DiskANN vector count differs from generation count".into(),
+                ));
+            }
+            if base_meta.dimension != dimension
+                || base_meta.metric != metric
+                || base_meta.max_degree != config.max_degree
+                || base_meta.build_beam != config.build_beam
+                || base_meta.alpha.to_bits() != config.alpha.to_bits()
+                || base_meta.lsg != config.lsg
+            {
+                return Err(HawDBError::StorageIntegrity(
+                    "incremental DiskANN base graph configuration differs from target".into(),
+                ));
+            }
+            let clone_bytes = plan
+                .base_target_ids
+                .len()
+                .checked_mul(std::mem::size_of::<Option<u64>>())
+                .and_then(|bytes| {
+                    bytes.checked_add(
+                        plan.inserted_target_ids
+                            .len()
+                            .checked_mul(std::mem::size_of::<u64>())?,
+                    )
+                })
+                .ok_or_else(|| HawDBError::Storage("incremental DiskANN state overflow".into()))?;
+            let state_lease = input.memory.retained.reserve(clone_bytes)?;
+            Some(IncrementalBuilderState {
+                base: plan.base.clone(),
+                base_target_ids: plan.base_target_ids.clone(),
+                inserted_target_ids: plan.inserted_target_ids.clone(),
+                inserted_cursor: 0,
+                _memory: state_lease,
+            })
+        } else {
+            None
+        };
+        let peak_bytes = if let Some(inc) = incremental.as_ref() {
+            let live_base_count = inc
+                .base_target_ids
+                .iter()
+                .filter(|target| target.is_some())
+                .count();
+            DiskAnnIndex::build_memory_bound_incremental_mapped(
+                inc.base.len(),
+                live_base_count,
+                inc.inserted_target_ids.len(),
+                dimension,
+                config,
+            )
+            .map_err(error)?
+        } else {
             DiskAnnIndex::build_memory_bound_mapped(input.vector_document_count, dimension, config)
-                .map_err(error)?;
+                .map_err(error)?
+        };
         let lease = input.memory.retained.reserve(peak_bytes)?;
         let file_name = Name::rabitq(generation, &input.memory, &input.task_context)?;
         let path = OwnedPath::join(
@@ -130,6 +272,7 @@ impl DiskAnnArtifactBuilder {
             task: input.task_context.clone(),
             memory: input.memory.clone(),
             peak_bytes,
+            incremental,
             _memory: lease,
         })
     }
@@ -146,10 +289,23 @@ impl DiskAnnArtifactBuilder {
         }
         let ordinal = self.pushed as u64;
         crate::diskann_identity::push(&mut self.digest, ordinal, embedding, Some(&self.task))?;
-        for chunk in embedding.chunks(1024) {
-            checkpoint(&self.task)?;
-            for coordinate in chunk {
-                self.spill.write_all(&coordinate.to_le_bytes())?;
+        let spill_embedding = match self.incremental.as_mut() {
+            Some(inc) => {
+                if inc.inserted_target_ids.get(inc.inserted_cursor) == Some(&ordinal) {
+                    inc.inserted_cursor += 1;
+                    true
+                } else {
+                    false
+                }
+            }
+            None => true,
+        };
+        if spill_embedding {
+            for chunk in embedding.chunks(1024) {
+                checkpoint(&self.task)?;
+                for coordinate in chunk {
+                    self.spill.write_all(&coordinate.to_le_bytes())?;
+                }
             }
         }
         self.pushed += 1;
@@ -180,19 +336,56 @@ impl DiskAnnArtifactBuilder {
         // SAFETY: the spill file is private to this stage, created exclusively
         // above, fully written and flushed, and removed only after the mapping
         // is dropped.
-        let mapping = unsafe { spill_file.map_read_only()? };
-        // SAFETY: same private-immutable-file contract as the mapping above.
-        let vectors =
-            unsafe { MappedVectors::new(mapping, 0, self.dimension, self.expected_documents) }
+        let index = if let Some(inc) = self.incremental.take() {
+            if inc.inserted_cursor != inc.inserted_target_ids.len() {
+                return Err(HawDBError::StorageIntegrity(
+                    "incremental DiskANN inserted cursor differs from target count".into(),
+                ));
+            }
+            if inc.inserted_target_ids.is_empty() {
+                DiskAnnIndex::merge_incremental(
+                    inc.base,
+                    &inc.base_target_ids,
+                    Vec::new(),
+                    self.config,
+                    Some(&self.task),
+                )
+                .map_err(error)?
+            } else {
+                // SAFETY: same private-immutable-file contract as below; the
+                // incremental spill holds only the admitted inserted vectors.
+                let mapping = unsafe { spill_file.map_read_only()? };
+                // SAFETY: same private-immutable-file contract as the mapping above.
+                let vectors = unsafe {
+                    MappedVectors::new(mapping, 0, self.dimension, inc.inserted_target_ids.len())
+                }
                 .map_err(error)?;
-        let index = DiskAnnIndex::build_mapped(
-            self.dimension,
-            self.metric,
-            vectors,
-            self.config,
-            Some(&self.task),
-        )
-        .map_err(error)?;
+                DiskAnnIndex::merge_incremental_mapped(
+                    inc.base,
+                    &inc.base_target_ids,
+                    vectors,
+                    &inc.inserted_target_ids,
+                    self.config,
+                    Some(&self.task),
+                )
+                .map_err(error)?
+            }
+        } else {
+            // SAFETY: same private-immutable-file contract as the mapping above.
+            let mapping = unsafe { spill_file.map_read_only()? };
+            // SAFETY: same private-immutable-file contract as the mapping above.
+            let vectors =
+                unsafe { MappedVectors::new(mapping, 0, self.dimension, self.expected_documents) }
+                    .map_err(error)?;
+            DiskAnnIndex::build_mapped(
+                self.dimension,
+                self.metric,
+                vectors,
+                self.config,
+                Some(&self.task),
+            )
+            .map_err(error)?
+        };
         let io = GenerationIo::new(&self.memory, &self.task);
         let mut file = io.native(&[&self.path], || {
             OpenOptions::new()
@@ -307,6 +500,26 @@ pub(super) fn error(error: hawdb_vector_projection::ProjectionError) -> HawDBErr
             retryable: false,
         }
         .into(),
+        hawdb_vector_projection::ProjectionError::CorruptArtifact(detail) => {
+            HawDBError::SearchProjectionIntegrity {
+                detail: format!("search DiskANN graph: {detail}"),
+                artifact: Some(hawdb_core::SearchProjectionArtifact {
+                    kind: "diskann_graph".into(),
+                    path: String::new(),
+                }),
+            }
+        }
+        hawdb_vector_projection::ProjectionError::Io(io_error)
+            if io_error.kind() == std::io::ErrorKind::NotFound =>
+        {
+            HawDBError::SearchProjectionIntegrity {
+                detail: format!("search DiskANN graph missing: {io_error}"),
+                artifact: Some(hawdb_core::SearchProjectionArtifact {
+                    kind: "diskann_graph".into(),
+                    path: String::new(),
+                }),
+            }
+        }
         error => crate::rabitq_projection::map_projection_error(error, "search DiskANN graph"),
     }
 }

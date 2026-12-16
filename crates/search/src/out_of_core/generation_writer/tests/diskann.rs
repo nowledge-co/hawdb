@@ -957,3 +957,212 @@ fn cosine(left: &[f32], right: &[f32]) -> f64 {
     };
     1.0 - dot / (norm(left) * norm(right))
 }
+
+#[test]
+fn incremental_compaction_works_for_compatible_and_compact_deduplicated_layouts() {
+    use crate::out_of_core::SearchOutOfCoreStorageFormat;
+    const DIM: usize = 8;
+    const BASE_ROWS: usize = 300;
+    let mut state = 0x1234_5678_9abc_def0u64;
+    let mut next_vec = move || -> Vec<f32> {
+        let mut out = Vec::with_capacity(DIM);
+        for _ in 0..DIM {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            out.push(((state >> 40) as f32 / (1u64 << 23) as f32) * 2.0 - 1.0);
+        }
+        out
+    };
+    let make_row = |id_num: usize, vec: Vec<f32>| SearchProjectionRow {
+        kind: SearchProjectionKind::Memory,
+        external_id: format!("doc-{id_num:06}"),
+        title: format!("title {id_num}"),
+        body: format!("body content {id_num}"),
+        embedding: Some(vec),
+        source_id: None,
+        metadata: BTreeMap::from([(
+            "group".into(),
+            if id_num.is_multiple_of(2) {
+                "even"
+            } else {
+                "odd"
+            }
+            .into(),
+        )]),
+    };
+
+    for format in [
+        SearchOutOfCoreStorageFormat::Compatible,
+        SearchOutOfCoreStorageFormat::CompactDeduplicated,
+    ] {
+        let root = Directory(test_dir("diskann_incremental_compaction"));
+        let mut writer = SearchOutOfCoreGenerationWriter::create(
+            &root.0,
+            SearchOutOfCoreGenerationBuildOptions {
+                max_content_documents: std::num::NonZeroUsize::new(BASE_ROWS).unwrap(),
+                ..Default::default()
+            },
+        )
+        .unwrap()
+        .with_storage_format(format);
+        // Use even IDs for base (`0, 2, 4, ...`) so odd delta IDs interleave.
+        for i in 0..BASE_ROWS {
+            writer
+                .push(make_row(i * 2, next_vec()).into_document())
+                .unwrap();
+        }
+        writer.finish().unwrap();
+
+        let reader = SearchOutOfCoreReader::open(&root.0).unwrap();
+        assert_eq!(reader.segments.len(), 1);
+        assert!(reader.segments[0]
+            .rabitq_projection
+            .as_ref()
+            .unwrap()
+            .is_diskann());
+
+        // Delete 20 base docs (including doc-000000), update 10, insert 30 interleaved odd docs.
+        let mut upserts = Vec::new();
+        for i in 0..10 {
+            upserts.push(make_row(i * 4, next_vec()));
+        }
+        for i in 0..30 {
+            upserts.push(make_row(i * 2 + 1, next_vec()));
+        }
+        let deletes: Vec<String> = (0..20)
+            .map(|i| format!("doc-{:06}", (i * 10 + 2).min((BASE_ROWS - 1) * 2)))
+            .collect();
+        SearchOutOfCoreGenerationWriter::prepare_delta(
+            &reader,
+            SearchProjectionDelta {
+                upserts,
+                deletes,
+                ..Default::default()
+            },
+            Default::default(),
+        )
+        .unwrap()
+        .finish()
+        .unwrap();
+
+        let before_compact = SearchOutOfCoreReader::open(&root.0).unwrap();
+        assert_eq!(before_compact.segments.len(), 2);
+        let policy = crate::SearchOutOfCoreSegmentCompactionPolicy::new(
+            std::num::NonZeroUsize::new(2).unwrap(),
+            std::num::NonZeroU64::new(64 << 20).unwrap(),
+        )
+        .unwrap()
+        .with_crisis_segment_count(std::num::NonZeroUsize::new(2).unwrap());
+        let report = SearchOutOfCoreGenerationWriter::compact_segments(
+            &before_compact,
+            policy,
+            Default::default(),
+        )
+        .unwrap()
+        .expect("compaction should run across base + delta");
+        assert_eq!(report.source_segment_count(), 2);
+
+        let after_compact = SearchOutOfCoreReader::open(&root.0).unwrap();
+        assert_eq!(after_compact.segments.len(), 1);
+        assert!(after_compact.manifest.mutation_runs.is_empty());
+        assert!(after_compact.segments[0]
+            .rabitq_projection
+            .as_ref()
+            .unwrap()
+            .is_diskann());
+
+        let q = next_vec();
+        for filter in [None, Some("even")] {
+            let options = SearchQueryOptions {
+                limit: 10,
+                offset: 0,
+                rank_window: None,
+                fusion_weights: Default::default(),
+                metadata_filters: filter
+                    .map(|v| BTreeMap::from([("group".into(), v.into())]))
+                    .unwrap_or_default(),
+                policy_epoch: None,
+            };
+            let approx = after_compact
+                .search_with_options("", Some(&q), SearchMode::Vector, options.clone())
+                .unwrap();
+            let exact = after_compact
+                .search_with_options_exact("", Some(&q), SearchMode::Vector, options)
+                .unwrap();
+            assert_eq!(approx.result.hits.len(), 10);
+            assert_eq!(
+                ids(&approx),
+                ids(&exact),
+                "format={format:?} filter={filter:?}"
+            );
+            let retriever = approx
+                .result
+                .retrievers
+                .iter()
+                .find(|r| r.name == "vector")
+                .unwrap();
+            assert_eq!(
+                retriever.backend,
+                "hawdb_diskann_out_of_core_candidate_graph"
+            );
+        }
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn incremental_compaction_missing_spill_returns_search_projection_integrity_without_publishing() {
+    let root = Directory(test_dir("diskann_incremental_missing_spill"));
+    let mut writer = SearchOutOfCoreGenerationWriter::create(
+        &root.0,
+        SearchOutOfCoreGenerationBuildOptions {
+            max_content_documents: std::num::NonZeroUsize::new(100).unwrap(),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    for i in 0..100 {
+        writer
+            .push(row(i * 2, Some(vec![1.0, (i as f32 + 1.0) / 100.0])).into_document())
+            .unwrap();
+    }
+    writer.finish().unwrap();
+
+    let reader = SearchOutOfCoreReader::open(&root.0).unwrap();
+    let upserts: Vec<_> = (0..10)
+        .map(|i| row(i * 2 + 1, Some(vec![0.5, (i as f32 + 1.0) / 10.0])))
+        .collect();
+    SearchOutOfCoreGenerationWriter::prepare_delta(
+        &reader,
+        SearchProjectionDelta {
+            upserts,
+            ..Default::default()
+        },
+        Default::default(),
+    )
+    .unwrap()
+    .finish()
+    .unwrap();
+
+    let before = SearchOutOfCoreReader::open(&root.0).unwrap();
+    let active_gen = before.generation();
+    crate::out_of_core::generation_writer::diskann::tests::set_before_remove(|spill_path| {
+        let _ = std::fs::remove_file(spill_path);
+    });
+    let policy = crate::SearchOutOfCoreSegmentCompactionPolicy::new(
+        std::num::NonZeroUsize::new(2).unwrap(),
+        std::num::NonZeroU64::new(64 << 20).unwrap(),
+    )
+    .unwrap();
+    let err =
+        SearchOutOfCoreGenerationWriter::compact_segments(&before, policy, Default::default())
+            .unwrap_err();
+    assert!(
+        matches!(err, HawDBError::SearchProjectionIntegrity { .. }),
+        "expected SearchProjectionIntegrity, got {err:?}"
+    );
+    let after = SearchOutOfCoreReader::open(&root.0).unwrap();
+    assert_eq!(after.generation(), active_gen);
+    assert_eq!(after.segments.len(), 2);
+}

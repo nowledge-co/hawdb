@@ -93,6 +93,17 @@ impl Projection {
         matches!(self, Self::DiskAnn(_) | Self::AdmittedDiskAnn(_))
     }
 
+    #[cfg(feature = "vector-search")]
+    pub(super) fn diskann_base_source(
+        &self,
+    ) -> Option<hawdb_vector_projection::diskann::DiskAnnBaseSource> {
+        match self {
+            Self::DiskAnn(value) => Some(value.base_source()),
+            Self::AdmittedDiskAnn(value) => Some(value.base_source()),
+            Self::Ordinary(_) | Self::Admitted(_) => None,
+        }
+    }
+
     pub(super) fn release_pages(&self) {
         match self {
             Self::Ordinary(value) => value.release_pages(),

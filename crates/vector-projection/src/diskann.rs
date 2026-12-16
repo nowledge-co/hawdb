@@ -19,11 +19,15 @@ mod build;
 mod exact;
 mod feedback;
 #[cfg(test)]
+mod incremental_tests;
+#[cfg(test)]
 mod parallel_build_tests;
 #[cfg(test)]
 mod tests;
 
-pub use artifact::{DiskAnnArtifactIdentity, DiskAnnArtifactMetadata, FileDiskAnn};
+pub use artifact::{
+    DiskAnnArtifactIdentity, DiskAnnArtifactMetadata, DiskAnnBaseSource, FileDiskAnn,
+};
 pub use build::{DiskAnnBuildConfig, DiskAnnIndex, LsgBuildConfig, MappedVectors};
 
 /// A single immutable graph. Ordinals and links must belong to this same view.
