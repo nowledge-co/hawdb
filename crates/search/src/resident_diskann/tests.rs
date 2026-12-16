@@ -164,9 +164,25 @@ fn oversized_default_resident_graph_falls_back_and_checkpoints_complete_source()
         .is_err());
     index.checkpoint().unwrap();
     drop(index);
+    // The over-cap source is no longer skipped at checkpoint: the persisted
+    // graph artifact is built under the task memory reservation, so the
+    // reopened index navigates it with no fallback code.
+    let assert_persisted_graph = |result: SearchResultSet| {
+        let report = &result.retrievers[0];
+        assert!(
+            report.backend.contains("diskann"),
+            "unexpected backend {}",
+            report.backend
+        );
+        assert!(report.fallback_reason_codes.is_empty());
+        assert_eq!(result.hits.len(), 8);
+        assert!(result.hits.iter().all(|hit| {
+            hit.id.parse::<usize>().unwrap().is_multiple_of(2) && hit.vector_score == 1.0
+        }));
+    };
     let mut index = SearchIndex::open(&root).unwrap();
     assert_eq!(index.document_count(), 1024);
-    assert_fallback(
+    assert_persisted_graph(
         index
             .try_search_with_options("", Some(&vector), SearchMode::Vector, options())
             .unwrap(),
@@ -184,7 +200,7 @@ fn oversized_default_resident_graph_falls_back_and_checkpoints_complete_source()
         .hits
         .iter()
         .all(|hit| hit.id != "0000" && hit.id != "0002"));
-    assert_fallback(actual);
+    assert_persisted_graph(actual);
     drop(index);
     std::fs::remove_dir_all(root).unwrap();
 }
@@ -1277,4 +1293,378 @@ fn resident_diskann_fast_paths_preserve_exact_parity_across_unfiltered_filtered_
     check_parity(&index, None);
     check_parity(&index, Some(("bucket", "b3")));
     check_parity(&index, Some(("group", "even")));
+}
+
+/// 20,000 x 1024-d vectors exceed the former 64 MiB resident cap (about
+/// 15,000 vectors at this dimension). The checkpoint must still publish a graph
+/// built over a mapped spill, the reopened index must navigate it with no
+/// fallback code, and its top-10 must keep recall against brute force.
+/// Single-threaded DiskANN construction takes minutes here, so this runs on
+/// demand: `cargo test -p hawdb-search --features vector-search --release --lib
+/// twenty_thousand_vectors -- --ignored`.
+#[test]
+#[ignore = "minutes: single-threaded 20,000 x 1024-d DiskANN construction"]
+fn twenty_thousand_vectors_checkpoint_builds_a_graph_and_keeps_recall() {
+    const COUNT: usize = 20_000;
+    const DIMENSION: usize = 1024;
+    const QUERIES: usize = 40;
+    let mut random = 0x9e37_79b9_7f4a_7c15u64;
+    let mut next = move || {
+        random ^= random << 13;
+        random ^= random >> 7;
+        random ^= random << 17;
+        ((random >> 40) as f32 / (1u64 << 24) as f32) - 0.5
+    };
+    let vectors: Vec<Vec<f32>> = (0..COUNT)
+        .map(|_| (0..DIMENSION).map(|_| next()).collect())
+        .collect();
+    let root = std::env::temp_dir().join(format!(
+        "hawdb-resident-graph-20k-{}",
+        hawdb_core::generate_uuidv7().unwrap()
+    ));
+    let mut index = SearchIndex::open(&root).unwrap();
+    for (id, vector) in vectors.iter().enumerate() {
+        index.upsert(document(id, Some(vector.clone()))).unwrap();
+    }
+    index.checkpoint().unwrap();
+    drop(index);
+    let index = SearchIndex::open(&root).unwrap();
+    let all_documents = SearchQueryOptions {
+        limit: 10,
+        metadata_filters: BTreeMap::new(),
+        ..options()
+    };
+    let mut hits = 0usize;
+    for query in vectors.iter().take(QUERIES) {
+        let result = index
+            .try_search_with_options("", Some(query), SearchMode::Vector, all_documents.clone())
+            .unwrap();
+        let report = &result.retrievers[0];
+        assert!(report.backend.contains("diskann"), "{}", report.backend);
+        assert!(report.fallback_reason_codes.is_empty());
+        let mut exact: Vec<(f64, usize)> = vectors
+            .iter()
+            .enumerate()
+            .map(|(id, vector)| {
+                let dot: f32 = vector.iter().zip(query).map(|(a, b)| a * b).sum();
+                let norm: f32 = vector.iter().map(|a| a * a).sum::<f32>().sqrt();
+                (f64::from(dot / norm), id)
+            })
+            .collect();
+        exact.sort_by(|left, right| right.0.total_cmp(&left.0));
+        let truth: std::collections::BTreeSet<String> = exact
+            .iter()
+            .take(10)
+            .map(|(_, id)| format!("{id:04}"))
+            .collect();
+        hits += result
+            .hits
+            .iter()
+            .filter(|hit| truth.contains(&hit.id))
+            .count();
+    }
+    let recall = hits as f64 / (QUERIES * 10) as f64;
+    assert!(recall >= 0.9, "recall@10 {recall}");
+    drop(index);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn spill_creation_never_removes_an_entry_it_did_not_create() {
+    let root = std::env::temp_dir().join(format!(
+        "hawdb-spill-owner-{}",
+        hawdb_core::generate_uuidv7().unwrap()
+    ));
+    std::fs::create_dir_all(&root).unwrap();
+    let lease = crate::out_of_core::SearchProjectionPublishLease::acquire(&root).unwrap();
+    let sentinel = root.join("search_rabitq.9.hawdb.source");
+    std::fs::write(&sentinel, b"not ours").unwrap();
+    let error = artifact::with_spill::<()>(&lease, "search_rabitq.9.hawdb.source", |_| {
+        panic!("the body must not run when the exclusive create fails")
+    })
+    .unwrap_err();
+    assert!(!error.to_string().is_empty());
+    assert_eq!(std::fs::read(&sentinel).unwrap(), b"not ours");
+    std::fs::remove_file(&sentinel).unwrap();
+
+    // After a successful create the file is removed on success, on failure
+    // (for example cancellation) and is gone for the next attempt.
+    for fail in [false, true] {
+        let outcome = artifact::with_spill(&lease, "search_rabitq.9.hawdb.source", |file| {
+            use std::io::Write;
+            file.write_all(b"spill")?;
+            if fail {
+                Err(HawDBError::Execution("cancelled".into()))
+            } else {
+                Ok(())
+            }
+        });
+        assert_eq!(outcome.is_err(), fail);
+        assert!(!sentinel.exists(), "spill must be removed (fail = {fail})");
+    }
+    drop(lease);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn spill_replaced_during_the_checkpoint_is_preserved_and_refuses_publication() {
+    let root = std::env::temp_dir().join(format!(
+        "hawdb-spill-replaced-{}",
+        hawdb_core::generate_uuidv7().unwrap()
+    ));
+    std::fs::create_dir_all(&root).unwrap();
+    let lease = crate::out_of_core::SearchProjectionPublishLease::acquire(&root).unwrap();
+    let name = "search_rabitq.9.hawdb.source";
+    let path = root.join(name);
+    let result = artifact::with_spill(&lease, name, |file| {
+        use std::io::Write;
+        file.write_all(b"ours")?;
+        // A same-named replacement appears between the write and the cleanup.
+        std::fs::remove_file(&path)?;
+        std::fs::write(&path, b"replacement")?;
+        Ok(())
+    });
+    let error = result.expect_err("a replaced spill must refuse publication");
+    assert!(
+        matches!(error, HawDBError::SearchProjectionIntegrity { .. }),
+        "damage to scratch space is a projection error, not a store failure: {error:?}"
+    );
+    assert_eq!(std::fs::read(&path).unwrap(), b"replacement");
+    drop(lease);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn spill_removed_during_the_checkpoint_refuses_publication() {
+    let root = std::env::temp_dir().join(format!(
+        "hawdb-spill-removed-{}",
+        hawdb_core::generate_uuidv7().unwrap()
+    ));
+    std::fs::create_dir_all(&root).unwrap();
+    let lease = crate::out_of_core::SearchProjectionPublishLease::acquire(&root).unwrap();
+    let name = "search_rabitq.9.hawdb.source";
+    let path = root.join(name);
+
+    // Unlinked without replacement during the body -> SearchProjectionIntegrity.
+    let result = artifact::with_spill(&lease, name, |file| {
+        use std::io::Write;
+        file.write_all(b"ours")?;
+        std::fs::remove_file(&path)?;
+        Ok(())
+    });
+    let error = result.expect_err("a missing spill must refuse publication");
+    match error {
+        HawDBError::SearchProjectionIntegrity { artifact, .. } => {
+            let artifact = artifact.expect("missing spill must identify the artifact");
+            assert_eq!(artifact.kind, "resident_diskann_source_spill");
+            assert_eq!(artifact.path, name);
+        }
+        other => panic!("missing scratch spill must not poison the store: {other:?}"),
+    }
+
+    // Unlinked in the window between identity validation and remove_child -> SearchProjectionIntegrity.
+    let unlink_path = path.clone();
+    artifact::tests::set_before_unlink(move |_| {
+        std::fs::remove_file(&unlink_path).unwrap();
+    });
+    let result = artifact::with_spill(&lease, name, |file| {
+        use std::io::Write;
+        file.write_all(b"ours")?;
+        Ok(())
+    });
+    let error = result.expect_err("a spill unlinked before remove_child must refuse publication");
+    match error {
+        HawDBError::SearchProjectionIntegrity { artifact, .. } => {
+            let artifact = artifact.expect("missing spill must identify the artifact");
+            assert_eq!(artifact.kind, "resident_diskann_source_spill");
+            assert_eq!(artifact.path, name);
+        }
+        other => panic!("missing scratch spill must not poison the store: {other:?}"),
+    }
+
+    // Prior body error still takes precedence over a missing spill.
+    let result = artifact::with_spill::<()>(&lease, name, |file| {
+        use std::io::Write;
+        file.write_all(b"ours")?;
+        std::fs::remove_file(&path)?;
+        Err(HawDBError::Execution("cancelled".into()))
+    });
+    assert!(
+        matches!(result, Err(HawDBError::Execution(ref message)) if message == "cancelled"),
+        "prior body error must take precedence: {result:?}"
+    );
+
+    // Non-NotFound I/O failures (for example a self-loop symlink) stay Storage.
+    let result = artifact::with_spill(&lease, name, |file| {
+        use std::io::Write;
+        file.write_all(b"ours")?;
+        std::fs::remove_file(&path)?;
+        std::os::unix::fs::symlink(name, &path)?;
+        Ok(())
+    });
+    assert!(
+        matches!(result, Err(HawDBError::Storage(_))),
+        "unrelated I/O failures must stay Storage: {result:?}"
+    );
+    std::fs::remove_file(&path).unwrap();
+
+    drop(lease);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn legacy_graphless_store_is_detected_and_repaired_by_a_governed_checkpoint() {
+    let root = std::env::temp_dir().join(format!(
+        "hawdb-graphless-repair-{}",
+        hawdb_core::generate_uuidv7().unwrap()
+    ));
+    let mut index = SearchIndex::open(&root).unwrap();
+    for id in 0..40 {
+        index
+            .upsert(document(id, Some(vec![1.0, id as f32])))
+            .unwrap();
+    }
+    // The legacy state: a RaBitQ-only artifact without an explicit RaBitQ choice.
+    index.set_rabitq_projection_build_options(Default::default());
+    index.checkpoint().unwrap();
+    drop(index);
+    let mut index = SearchIndex::open(&root).unwrap();
+    index.rabitq_checkpoint = None;
+    assert!(index.vector_graph_repair_needed().unwrap());
+    // A cancelled governed repair publishes nothing and the need persists.
+    let cancellation = hawdb_core::RuntimeCancellationToken::new();
+    cancellation.cancel();
+    let cancelled = hawdb_core::RuntimeTaskContext::without_deadline(cancellation);
+    assert!(index.repair_vector_graph_with_context(&cancelled).is_err());
+    assert!(index.vector_graph_repair_needed().unwrap());
+    let task = hawdb_core::RuntimeTaskContext::default();
+    assert!(index
+        .repair_vector_graph_with_context(&task)
+        .unwrap()
+        .is_some());
+    assert!(!index.vector_graph_repair_needed().unwrap());
+    assert!(index
+        .repair_vector_graph_with_context(&task)
+        .unwrap()
+        .is_none());
+    drop(index);
+    let index = SearchIndex::open(&root).unwrap();
+    assert!(!index.vector_graph_repair_needed().unwrap());
+    // After repair the reopened index navigates a persisted graph.
+    let result = index
+        .try_search_with_options("", Some(&[1.0, 0.0]), SearchMode::Vector, options())
+        .unwrap();
+    assert!(result.retrievers[0].backend.contains("diskann"));
+    assert!(result.retrievers[0].fallback_reason_codes.is_empty());
+    drop(index);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn a_spill_left_by_a_killed_checkpoint_is_swept_and_the_graph_is_correct() {
+    let root = std::env::temp_dir().join(format!(
+        "hawdb-spill-crash-{}",
+        hawdb_core::generate_uuidv7().unwrap()
+    ));
+    let mut index = SearchIndex::open(&root).unwrap();
+    let dimension = 16_384;
+    let mut vector = vec![0.0; dimension];
+    vector[0] = 1.0;
+    for id in 0..1024 {
+        index.upsert(document(id, Some(vector.clone()))).unwrap();
+    }
+    // The state a SIGKILL during graph construction leaves: a partial spill
+    // under the name the next checkpoint would use, and one under an older
+    // generation. Neither may survive, and neither may break the next build.
+    std::fs::write(root.join("search_rabitq.1.hawdb.source"), b"partial spill").unwrap();
+    std::fs::write(root.join("search_rabitq.7.hawdb.source"), b"older partial").unwrap();
+    let bystander = root.join("search_rabitq.1.hawdb.source.keep");
+    std::fs::write(&bystander, b"not a spill").unwrap();
+    index.checkpoint().unwrap();
+    for name in [
+        "search_rabitq.1.hawdb.source",
+        "search_rabitq.7.hawdb.source",
+    ] {
+        assert!(!root.join(name).exists(), "{name} must be swept");
+    }
+    assert!(bystander.exists(), "only exact spill names are swept");
+    drop(index);
+    let index = SearchIndex::open(&root).unwrap();
+    let result = index
+        .try_search_with_options("", Some(&vector), SearchMode::Vector, options())
+        .unwrap();
+    assert!(result.retrievers[0].backend.contains("diskann"));
+    assert_eq!(result.hits.len(), 8);
+    drop(index);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+/// The out-of-core writer spills DiskANN source vectors to
+/// `search_diskann_source.N.hawdb` inside its private
+/// `.search-generation.<pid>.<seq>.stage/`; a killed writer leaves that
+/// directory. The next open sweeps it (the dead-process stage sweep) and the
+/// projection keeps serving from its published generation.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_diskann_source_spill_of_a_killed_out_of_core_writer_is_swept_at_open() {
+    let root = std::env::temp_dir().join(format!(
+        "hawdb-oc-spill-crash-{}",
+        hawdb_core::generate_uuidv7().unwrap()
+    ));
+    let mut index = SearchIndex::open(&root).unwrap();
+    for id in 0..40 {
+        index
+            .upsert(document(id, Some(vec![1.0, id as f32])))
+            .unwrap();
+    }
+    index.checkpoint().unwrap();
+    drop(index);
+    // A real writer process, killed: its pid is dead once it is reaped.
+    let mut child = std::process::Command::new("sleep")
+        .arg("60")
+        .spawn()
+        .unwrap();
+    let dead = child.id();
+    child.kill().unwrap();
+    child.wait().unwrap();
+    let stage = root.join(format!(".search-generation.{dead}.1.stage"));
+    std::fs::create_dir_all(&stage).unwrap();
+    std::fs::write(
+        stage.join("search_diskann_source.9.hawdb"),
+        b"partial spill",
+    )
+    .unwrap();
+    // A live process's stage (this test process) is never touched.
+    let live = root.join(format!(".search-generation.{}.1.stage", std::process::id()));
+    std::fs::create_dir_all(&live).unwrap();
+    std::fs::write(live.join("search_diskann_source.9.hawdb"), b"in use").unwrap();
+
+    let index = SearchIndex::open(&root).unwrap();
+    assert!(!stage.exists(), "the dead writer's stage must be swept");
+    assert!(live.join("search_diskann_source.9.hawdb").exists());
+    let result = index
+        .try_search_with_options("", Some(&[1.0, 3.0]), SearchMode::Vector, options())
+        .unwrap();
+    assert!(!result.hits.is_empty());
+    drop(index);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn a_truncated_vector_artifact_counts_as_graphless_not_as_an_error() {
+    let root = std::env::temp_dir().join(format!(
+        "hawdb-truncated-artifact-{}",
+        hawdb_core::generate_uuidv7().unwrap()
+    ));
+    let mut index = SearchIndex::open(&root).unwrap();
+    index.upsert(document(0, Some(vec![1.0, 0.0]))).unwrap();
+    index.checkpoint().unwrap();
+    assert!(!index.vector_graph_repair_needed().unwrap());
+    let (_, artifact) = crate::latest_rabitq_artifact(&root).unwrap().unwrap();
+    std::fs::write(artifact, b"HD").unwrap();
+    assert!(index.vector_graph_repair_needed().unwrap());
+    drop(index);
+    std::fs::remove_dir_all(root).unwrap();
 }

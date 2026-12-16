@@ -412,11 +412,12 @@ includes lexical artifacts and any rewritten mutation closure. Reader, writer,
 output-artifact and operation-memory limits remain independent.
 
 Selection also respects the vector index build (#2098). A DiskANN output
-builds its complete graph in memory under `rabitq_build_memory_bytes` (128 MiB
-by default, about 4.36 KB per vector at d = 1024, so at most 30,775 vectors:
-two full 8,192-document segments merge, four do not) and refuses a larger
-source without a retry. A run is therefore eligible only if the stored
-vectors of its segments fit `DiskAnnIndex::build_memory_bound` for the build
+builds its graph over a read-only memory-mapped spill of the source vectors
+under `rabitq_build_memory_bytes` (128 MiB by default; the bound excludes the
+per-vector copy, so at most 556,902 vectors at d = 1024, where the build used
+to copy them onto the heap and fit only 30,775) and refuses a larger source
+without a retry. A run is therefore eligible only if the stored
+vectors of its segments fit `DiskAnnIndex::build_memory_bound_mapped` for the build
 options, the active backend (an inherited backend or vector index binding
 wins) and the embedding dimension, with the budget capped by what the task's
 memory reservation leaves beside `lexical_build_memory_bytes`. A window stops

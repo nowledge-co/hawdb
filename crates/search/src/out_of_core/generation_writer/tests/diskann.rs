@@ -518,6 +518,181 @@ fn graph_delta_refusal_keeps_the_old_complete_generation() {
 }
 
 #[test]
+fn a_replaced_source_spill_is_preserved_and_refuses_publication() {
+    let root = Directory(test_dir("default_diskann_spill_replaced"));
+    let mut writer = SearchOutOfCoreGenerationWriter::create(&root.0, Default::default()).unwrap();
+    for number in 0..4 {
+        writer
+            .push(row(number, Some(vec![1.0, number as f32])).into_document())
+            .unwrap();
+    }
+    // A same-named, same-sized replacement appears after the spill was
+    // written and before the writer maps it.
+    super::super::diskann::tests::set_before_map(|path| {
+        let size = std::fs::metadata(path).unwrap().len() as usize;
+        std::fs::remove_file(path).unwrap();
+        std::fs::write(path, vec![0x7f_u8; size]).unwrap();
+    });
+    let error = writer.finish().unwrap_err();
+    assert!(
+        matches!(error, HawDBError::SearchProjectionIntegrity { .. }),
+        "a replaced scratch spill is a projection error, not a store failure: {error:?}"
+    );
+    assert!(error.to_string().contains("replaced"), "{error}");
+    assert!(
+        SearchOutOfCoreReader::open(&root.0).is_err(),
+        "nothing may be published"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn a_removed_source_spill_refuses_publication() {
+    let root = Directory(test_dir("default_diskann_spill_removed"));
+    let mut writer = SearchOutOfCoreGenerationWriter::create(&root.0, Default::default()).unwrap();
+    for number in 0..4 {
+        writer
+            .push(row(number, Some(vec![1.0, number as f32])).into_document())
+            .unwrap();
+    }
+    // Only unlink the spill before mapping; the held handle still supplies
+    // valid bytes, and cleanup must classify the missing path as projection
+    // integrity without publishing a generation.
+    let seen_path = std::sync::Arc::new(std::sync::Mutex::new(None));
+    let seen_slot = seen_path.clone();
+    super::super::diskann::tests::set_before_map(move |path| {
+        *seen_slot.lock().unwrap() = Some(path.display().to_string());
+        std::fs::remove_file(path).unwrap();
+    });
+    let error = writer.finish().unwrap_err();
+    let expected_path = seen_path.lock().unwrap().take().unwrap();
+    match &error {
+        HawDBError::SearchProjectionIntegrity { artifact, .. } => {
+            let artifact = artifact
+                .as_ref()
+                .expect("missing spill must identify the artifact");
+            assert_eq!(artifact.kind, "diskann_source_spill");
+            assert_eq!(artifact.path, expected_path);
+        }
+        other => panic!("missing scratch spill must not poison the store: {other:?}"),
+    }
+    assert!(
+        SearchOutOfCoreReader::open(&root.0).is_err(),
+        "nothing may be published"
+    );
+    assert_eq!(stage_directories(&root.0), 0);
+
+    // Unlinked in the window between matches_native_path and remove_file -> SearchProjectionIntegrity.
+    let mut writer = SearchOutOfCoreGenerationWriter::create(&root.0, Default::default()).unwrap();
+    for number in 0..4 {
+        writer
+            .push(row(number, Some(vec![1.0, number as f32])).into_document())
+            .unwrap();
+    }
+    let seen_path = std::sync::Arc::new(std::sync::Mutex::new(None));
+    let seen_slot = seen_path.clone();
+    super::super::diskann::tests::set_before_remove(move |path| {
+        *seen_slot.lock().unwrap() = Some(path.display().to_string());
+        std::fs::remove_file(path).unwrap();
+    });
+    let error = writer.finish().unwrap_err();
+    let expected_path = seen_path.lock().unwrap().take().unwrap();
+    match &error {
+        HawDBError::SearchProjectionIntegrity { artifact, .. } => {
+            let artifact = artifact
+                .as_ref()
+                .expect("missing spill must identify the artifact");
+            assert_eq!(artifact.kind, "diskann_source_spill");
+            assert_eq!(artifact.path, expected_path);
+        }
+        other => panic!("missing scratch spill must not poison the store: {other:?}"),
+    }
+    assert!(
+        SearchOutOfCoreReader::open(&root.0).is_err(),
+        "nothing may be published"
+    );
+    assert_eq!(stage_directories(&root.0), 0);
+
+    // Unrelated I/O failures (a self-loop symlink) stay Storage and still publish nothing.
+    let mut writer = SearchOutOfCoreGenerationWriter::create(&root.0, Default::default()).unwrap();
+    for number in 0..4 {
+        writer
+            .push(row(number, Some(vec![1.0, number as f32])).into_document())
+            .unwrap();
+    }
+    super::super::diskann::tests::set_before_map(|path| {
+        let name = path.file_name().unwrap().to_owned();
+        std::fs::remove_file(path).unwrap();
+        std::os::unix::fs::symlink(name, path).unwrap();
+    });
+    let error = writer.finish().unwrap_err();
+    assert!(
+        matches!(error, HawDBError::Storage(_)),
+        "unrelated I/O failures must stay Storage: {error:?}"
+    );
+    assert!(
+        SearchOutOfCoreReader::open(&root.0).is_err(),
+        "nothing may be published"
+    );
+    assert_eq!(stage_directories(&root.0), 0);
+
+    // Missing spill on a delta leaves the prior generation published, and prior
+    // body error (cancellation) takes precedence over a missing spill.
+    let mut writer = SearchOutOfCoreGenerationWriter::create(&root.0, Default::default()).unwrap();
+    for number in 0..4 {
+        writer
+            .push(row(number, Some(vec![1.0, number as f32])).into_document())
+            .unwrap();
+    }
+    writer.finish().unwrap();
+    let reader = SearchOutOfCoreReader::open(&root.0).unwrap();
+    let update = SearchOutOfCoreGenerationWriter::prepare_delta(
+        &reader,
+        SearchProjectionDelta {
+            upserts: vec![row(4, Some(vec![1.0, 0.2]))],
+            ..Default::default()
+        },
+        Default::default(),
+    )
+    .unwrap();
+    super::super::diskann::tests::set_before_map(|path| {
+        std::fs::remove_file(path).unwrap();
+    });
+    let error = update.finish().unwrap_err();
+    assert!(
+        matches!(error, HawDBError::SearchProjectionIntegrity { .. }),
+        "missing delta spill must refuse publication: {error:?}"
+    );
+    let reopened = SearchOutOfCoreReader::open(&root.0).unwrap();
+    assert_eq!(reopened.generation(), reader.generation());
+    assert_eq!(stage_directories(&root.0), 0);
+
+    let task = RuntimeTaskContext::default();
+    let update = SearchOutOfCoreGenerationWriter::prepare_delta_with_context(
+        &reader,
+        SearchProjectionDelta {
+            upserts: vec![row(4, Some(vec![1.0, 0.2]))],
+            ..Default::default()
+        },
+        Default::default(),
+        task.clone(),
+    )
+    .unwrap();
+    super::super::diskann::tests::set_before_map(move |path| {
+        std::fs::remove_file(path).unwrap();
+        task.cancellation().cancel();
+    });
+    let error = update.finish().unwrap_err();
+    assert!(
+        error.to_string().contains("cancel"),
+        "prior body error must take precedence over missing spill: {error:?}"
+    );
+    let reopened = SearchOutOfCoreReader::open(&root.0).unwrap();
+    assert_eq!(reopened.generation(), reader.generation());
+    assert_eq!(stage_directories(&root.0), 0);
+}
+
+#[test]
 fn explicit_rabitq_backend_and_nondefault_parameters_survive_default_delta() {
     let root = Directory(test_dir("explicit_rabitq_delta"));
     let backend = VectorIndexBackend::RaBitQ {

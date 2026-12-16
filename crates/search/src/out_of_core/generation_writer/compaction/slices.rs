@@ -220,7 +220,7 @@ pub(super) mod unfinished_rounds {
         *count
     }
 
-    pub(in super::super) fn clear(root: &Path) {
+    pub(in crate::out_of_core::generation_writer) fn clear(root: &Path) {
         if let Ok(mut rounds) = ROUNDS.lock() {
             rounds.remove(root);
         }
@@ -230,6 +230,95 @@ pub(super) mod unfinished_rounds {
         ROUNDS
             .lock()
             .map_or(0, |rounds| rounds.get(root).copied().unwrap_or(0))
+    }
+}
+
+/// Retry backoff after a failed scheduled merge. Without it a merge that is
+/// cancelled or killed late (a long single-threaded build) is selected again,
+/// from scratch, on every maintenance tick and a device that is not left
+/// running long enough never finishes it while burning CPU each time. The
+/// n-th consecutive failure on a root delays the next attempt by
+/// `BASE * 2^(n-1)`, capped at `MAX`; a completed merge or an empty selection
+/// clears it. Per process, like `unfinished_rounds`: a restart forgets it, so
+/// after an app kill the first tick retries immediately (bounded work per
+/// attempt comes from `MAX_DISKANN_MERGE_VECTORS`).
+pub(in crate::out_of_core::generation_writer) mod backoff {
+    use hawdb_core::time::{Duration, Instant};
+    use std::collections::BTreeMap;
+    use std::path::{Path, PathBuf};
+    use std::sync::Mutex;
+
+    const BASE: Duration = Duration::from_secs(60);
+    const MAX: Duration = Duration::from_secs(4 * 60 * 60);
+    /// A failed round that spent less than this did no real work (a busy
+    /// publication lease, a refused admission, an early cancel): retrying it
+    /// is cheap and often needed at once, so it never starts a backoff.
+    const MIN_WORK: Duration = Duration::from_secs(5);
+
+    static FAILURES: Mutex<BTreeMap<PathBuf, (u64, Instant)>> = Mutex::new(BTreeMap::new());
+
+    #[cfg(test)]
+    thread_local! {
+        static BASE_OVERRIDE: std::cell::Cell<Option<Duration>> =
+            const { std::cell::Cell::new(Some(Duration::ZERO)) };
+    }
+
+    /// Tests default to no delay so back-to-back failing rounds stay
+    /// deterministic; a backoff test sets the real or a scaled base.
+    #[cfg(test)]
+    pub(in crate::out_of_core::generation_writer) fn set_base_for_test(base: Option<Duration>) {
+        BASE_OVERRIDE.with(|value| value.set(base));
+    }
+
+    pub(in crate::out_of_core::generation_writer) fn min_work() -> Duration {
+        #[cfg(test)]
+        if BASE_OVERRIDE.with(|value| value.get()).is_some() {
+            return Duration::ZERO;
+        }
+        MIN_WORK
+    }
+
+    fn base() -> Duration {
+        #[cfg(test)]
+        if let Some(base) = BASE_OVERRIDE.with(|value| value.get()) {
+            return base;
+        }
+        BASE
+    }
+
+    fn delay(failures: u64) -> Duration {
+        let exponent = failures.saturating_sub(1).min(20) as u32;
+        base().saturating_mul(1u32 << exponent).min(MAX)
+    }
+
+    pub(in crate::out_of_core::generation_writer) fn record_failure(root: &Path) -> u64 {
+        let Ok(mut failures) = FAILURES.lock() else {
+            return 0;
+        };
+        let entry = failures
+            .entry(root.to_path_buf())
+            .or_insert((0, Instant::now()));
+        entry.0 = entry.0.saturating_add(1);
+        entry.1 = Instant::now();
+        entry.0
+    }
+
+    pub(in crate::out_of_core::generation_writer) fn clear(root: &Path) {
+        if let Ok(mut failures) = FAILURES.lock() {
+            failures.remove(root);
+        }
+    }
+
+    /// `(failures, time left)` while the root is inside its backoff window.
+    pub(in crate::out_of_core::generation_writer) fn remaining(
+        root: &Path,
+    ) -> Option<(u64, Duration)> {
+        let failures = FAILURES.lock().ok()?;
+        let (count, at) = *failures.get(root)?;
+        delay(count)
+            .checked_sub(at.elapsed())
+            .filter(|left| !left.is_zero())
+            .map(|left| (count, left))
     }
 }
 

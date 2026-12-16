@@ -55,8 +55,111 @@ impl Default for DiskAnnBuildConfig {
 #[derive(Debug)]
 struct Node {
     id: u64,
-    vector: Vec<f32>,
     neighbors: Vec<u32>,
+}
+
+/// Raw little-endian `f32` vectors stored contiguously in a read-only mapped
+/// file, indexed by ordinal. The graph builder navigates them in place, so a
+/// build over a spilled source holds no per-vector heap copy: the kernel pages
+/// the file in and out of its page cache, outside the caller's working-memory
+/// budget.
+#[derive(Debug)]
+pub struct MappedVectors {
+    map: memmap2::Mmap,
+    offset: usize,
+    dimension: usize,
+    count: usize,
+}
+
+impl MappedVectors {
+    /// Validates that `map[offset..]` holds exactly `count` vectors of
+    /// `dimension` coordinates, 4-byte aligned, on a little-endian target.
+    ///
+    /// # Safety
+    /// The mapped file must stay immutable and unchanged for the lifetime of
+    /// this value (the caller owns the spill file exclusively).
+    pub unsafe fn new(
+        map: memmap2::Mmap,
+        offset: usize,
+        dimension: usize,
+        count: usize,
+    ) -> Result<Self> {
+        if !cfg!(target_endian = "little") {
+            return Err(configuration(
+                "mapped DiskANN vectors require a little-endian target",
+            ));
+        }
+        let bytes = count
+            .checked_mul(dimension)
+            .and_then(|coordinates| coordinates.checked_mul(size_of::<f32>()))
+            .ok_or_else(|| configuration("mapped DiskANN vector size overflow"))?;
+        let end = offset
+            .checked_add(bytes)
+            .ok_or_else(|| configuration("mapped DiskANN vector size overflow"))?;
+        if dimension == 0
+            || end != map.len()
+            || !(map.as_ptr() as usize + offset).is_multiple_of(align_of::<f32>())
+        {
+            return Err(configuration(
+                "mapped DiskANN vectors have a wrong length or alignment",
+            ));
+        }
+        Ok(Self {
+            map,
+            offset,
+            dimension,
+            count,
+        })
+    }
+
+    pub fn len(&self) -> usize {
+        self.count
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.count == 0
+    }
+
+    fn get(&self, ordinal: usize) -> Option<&[f32]> {
+        if ordinal >= self.count {
+            return None;
+        }
+        let start = self.offset + ordinal * self.dimension * size_of::<f32>();
+        // SAFETY: `new` proved the range lies inside the mapping, the base is
+        // 4-byte aligned, the target is little-endian, and every bit pattern
+        // is a valid `f32`; the mapping is immutable for `self`'s lifetime.
+        Some(unsafe {
+            std::slice::from_raw_parts(self.map.as_ptr().add(start).cast::<f32>(), self.dimension)
+        })
+    }
+}
+
+#[derive(Debug)]
+enum Vectors {
+    Owned(Vec<Vec<f32>>),
+    Mapped(MappedVectors),
+}
+
+impl Vectors {
+    fn get(&self, ordinal: usize) -> Option<&[f32]> {
+        match self {
+            Self::Owned(vectors) => vectors.get(ordinal).map(Vec::as_slice),
+            Self::Mapped(vectors) => vectors.get(ordinal),
+        }
+    }
+
+    fn heap_bytes(&self) -> usize {
+        match self {
+            Self::Owned(vectors) => {
+                vectors
+                    .iter()
+                    .map(|vector| vector.capacity() * size_of::<f32>())
+                    .sum::<usize>()
+                    + vectors.capacity() * size_of::<Vec<f32>>()
+            }
+            Self::Mapped(_) => 0,
+        }
+    }
 }
 
 /// A private, immutable graph builder result. Database CRUD publishes successor
@@ -67,6 +170,7 @@ pub struct DiskAnnIndex {
     metric: VectorDistance,
     config: DiskAnnBuildConfig,
     nodes: Vec<Node>,
+    vectors: Vectors,
     radii: Vec<f64>,
     /// A deterministic permutation supplies both insertion order and a directed
     /// connectivity backbone. Retaining one backbone edge prevents disconnection
@@ -158,6 +262,7 @@ impl DiskAnnIndex {
             metric,
             config,
             nodes: Vec::with_capacity(count),
+            vectors: Vectors::Owned(Vec::with_capacity(count)),
             radii: if config.lsg.is_some() {
                 vec![1.0; count]
             } else {
@@ -170,10 +275,96 @@ impl DiskAnnIndex {
             checkpoint(task)?;
             index.nodes.push(Node {
                 id,
-                vector,
+                neighbors: Vec::with_capacity(config.max_degree),
+            });
+            if let Vectors::Owned(vectors) = &mut index.vectors {
+                vectors.push(vector);
+            }
+        }
+        Self::finish_build(index, config, task, required)
+    }
+
+    /// Builds over vectors that stay in a read-only mapped spill file. Ordinal
+    /// `i` is the vector's graph ID, so the graph is identical to
+    /// `build` over `(i, vector_i)` entries. The per-vector copy is not part of
+    /// the working-memory bound (see [`Self::build_memory_bound_mapped`]).
+    pub fn build_mapped(
+        dimension: usize,
+        metric: VectorDistance,
+        vectors: MappedVectors,
+        config: DiskAnnBuildConfig,
+        task: Option<&RuntimeTaskContext>,
+    ) -> Result<Self> {
+        checkpoint(task)?;
+        validate_config(dimension, config)?;
+        let count = vectors.len();
+        if vectors.dimension != dimension {
+            return Err(configuration("mapped DiskANN vectors differ in dimension"));
+        }
+        if count > u32::MAX as usize {
+            return Err(configuration("DiskANN node count exceeds u32"));
+        }
+        let required = Self::build_memory_bound_mapped(count, dimension, config)?;
+        for ordinal in 0..count {
+            checkpoint(task)?;
+            let vector = vectors.get(ordinal).expect("validated mapped vector range");
+            validate_query(dimension, metric, vector, task)?;
+        }
+        let mut index = Self {
+            dimension,
+            metric,
+            config,
+            nodes: Vec::with_capacity(count),
+            vectors: Vectors::Mapped(vectors),
+            radii: if config.lsg.is_some() {
+                vec![1.0; count]
+            } else {
+                Vec::new()
+            },
+            order: (0..count as u32).collect(),
+            successor: vec![0; count],
+        };
+        for id in 0..count {
+            checkpoint(task)?;
+            index.nodes.push(Node {
+                id: id as u64,
                 neighbors: Vec::with_capacity(config.max_degree),
             });
         }
+        Self::finish_build(index, config, task, required)
+    }
+
+    /// Working-memory bound of [`Self::build_mapped`]: the owned bound minus
+    /// the per-vector heap copy.
+    pub fn build_memory_bound_mapped(
+        count: usize,
+        dimension: usize,
+        config: DiskAnnBuildConfig,
+    ) -> Result<usize> {
+        let owned = Self::build_memory_bound(
+            count,
+            dimension,
+            DiskAnnBuildConfig {
+                max_working_bytes: usize::MAX,
+                ..config
+            },
+        )?;
+        let vector_bytes = count
+            .checked_mul(dimension)
+            .and_then(|coordinates| coordinates.checked_mul(size_of::<f32>()))
+            .ok_or_else(|| configuration("DiskANN build memory bound overflow"))?;
+        let required = owned.saturating_sub(vector_bytes);
+        require_memory(required, config.max_working_bytes)?;
+        Ok(required)
+    }
+
+    fn finish_build(
+        mut index: Self,
+        config: DiskAnnBuildConfig,
+        task: Option<&RuntimeTaskContext>,
+        required: usize,
+    ) -> Result<Self> {
+        let count = index.nodes.len();
         // A fixed shuffle avoids a sorted-input graph while remaining replayable.
         let mut random = 0x9e37_79b9_7f4a_7c15u64;
         for position in (1..count).rev() {
@@ -295,9 +486,8 @@ impl DiskAnnIndex {
     }
 
     pub(super) fn vector(&self, ordinal: u32) -> Result<&[f32]> {
-        self.nodes
+        self.vectors
             .get(ordinal as usize)
-            .map(|node| node.vector.as_slice())
             .ok_or_else(|| corrupt("DiskANN ordinal is outside its pinned graph"))
     }
 
@@ -310,13 +500,11 @@ impl DiskAnnIndex {
             + self.nodes.capacity() * size_of::<Node>()
             + (self.order.capacity() + self.successor.capacity()) * size_of::<u32>()
             + self.radii.capacity() * size_of::<f64>()
+            + self.vectors.heap_bytes()
             + self
                 .nodes
                 .iter()
-                .map(|node| {
-                    node.vector.capacity() * size_of::<f32>()
-                        + node.neighbors.capacity() * size_of::<u32>()
-                })
+                .map(|node| node.neighbors.capacity() * size_of::<u32>())
                 .sum::<usize>()
     }
 
@@ -429,7 +617,7 @@ impl DiskAnnIndex {
         right: u32,
         task: Option<&RuntimeTaskContext>,
     ) -> Result<f64> {
-        let raw = self.distance(&self.nodes[left as usize].vector, right, task)?;
+        let raw = self.distance(self.vector(left)?, right, task)?;
         let squared = match self.metric {
             VectorDistance::Euclidean => raw * raw,
             // Squared Euclidean distance after unit normalization.
@@ -506,7 +694,7 @@ impl DiskAnnIndex {
                 if sample as usize == ordinal {
                     continue;
                 }
-                let raw = self.distance(&self.nodes[ordinal].vector, sample, task)?;
+                let raw = self.distance(self.vector(ordinal as u32)?, sample, task)?;
                 let radius = match self.metric {
                     VectorDistance::Euclidean => raw,
                     VectorDistance::Cosine => (2.0 * raw).sqrt(),
@@ -576,11 +764,8 @@ impl DiskAnnRead for DiskAnnIndex {
         ordinal: u32,
         task: Option<&RuntimeTaskContext>,
     ) -> Result<f64> {
-        let node = self
-            .nodes
-            .get(ordinal as usize)
-            .ok_or_else(|| corrupt("DiskANN ordinal is outside its pinned graph"))?;
-        distance(self.metric, query, &node.vector, task)
+        let vector = self.vector(ordinal)?;
+        distance(self.metric, query, vector, task)
     }
     fn distance_prepared(
         &self,
@@ -588,12 +773,9 @@ impl DiskAnnRead for DiskAnnIndex {
         ordinal: u32,
         task: Option<&RuntimeTaskContext>,
     ) -> Result<f64> {
-        let node = self
-            .nodes
-            .get(ordinal as usize)
-            .ok_or_else(|| corrupt("DiskANN ordinal is outside its pinned graph"))?;
+        let vector = self.vector(ordinal)?;
         with_distance_work(task, |checkpoint| {
-            query.distance_slices_with_work(self.metric, &node.vector, checkpoint)
+            query.distance_slices_with_work(self.metric, vector, checkpoint)
         })
     }
 }

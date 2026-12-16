@@ -319,6 +319,14 @@ impl File {
         }
     }
 
+    /// Whether this held file and `other` are the same native file (volume and
+    /// file ID), compared by handle without consulting any path.
+    pub fn same_native_file_as(&self, other: &File) -> io::Result<bool> {
+        let left = self.with_native(crate::native_file_identity::of_file)?;
+        let right = other.with_native(crate::native_file_identity::of_file)?;
+        Ok(left == right)
+    }
+
     pub fn sync_all(&self) -> io::Result<()> {
         self.synchronize(false)
     }

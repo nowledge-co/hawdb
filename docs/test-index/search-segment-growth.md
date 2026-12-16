@@ -37,8 +37,8 @@ published and rewritten):
   next segment ID stay correct.
 - `modelled_mem_cadence_stays_bounded_with_and_without_the_vector_bound`:
   the production selector (`compaction::choose`) over a modelled manifest for
-  two hours of Mem's cadence, a 120-a-tick spike, and a 30,775-vector DiskANN
-  bound (d = 1024 at 128 MiB). Runs in milliseconds; any profile.
+  two hours of Mem's cadence, a 120-a-tick spike, and a 556,902-vector DiskANN
+  bound (mapped build, d = 1024 at 128 MiB). Runs in milliseconds; any profile.
 - `diskann_terminal_segments_stay_bounded_by_the_data_at_1024_dimensions`:
   1024-d vectors with a DiskANN budget for six; no refused merge, and the
   count stays within `max(15, 2N/6 + 1)`.
