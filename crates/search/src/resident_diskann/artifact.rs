@@ -181,7 +181,7 @@ pub(super) fn with_spill<T>(
             return Ok(SpillCleanup::Replaced);
         }
         drop(named);
-        #[cfg(test)]
+        #[cfg(all(test, unix))]
         tests::before_unlink(name);
         match directory.remove_child(&context, name) {
             Ok(()) => Ok(SpillCleanup::Removed),
@@ -452,7 +452,7 @@ fn restore_error(error: ProjectionError) -> HawDBError {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 pub(super) mod tests {
     use std::cell::RefCell;
 

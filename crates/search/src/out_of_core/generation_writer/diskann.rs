@@ -246,7 +246,7 @@ impl DiskAnnArtifactBuilder {
             Err(error) => return Err(error.into()),
         }
         drop(spill_file);
-        #[cfg(test)]
+        #[cfg(all(test, unix))]
         tests::before_remove(self.spill_path.as_ref());
         match hawdb_storage::file_io::remove_file(self.spill_path.as_ref()) {
             Ok(()) => {}
@@ -319,6 +319,7 @@ pub(super) mod tests {
     type Hook = Box<dyn FnOnce(&Path)>;
     thread_local! {
         static BEFORE_MAP: RefCell<Option<Hook>> = const { RefCell::new(None) };
+        #[cfg(unix)]
         static BEFORE_REMOVE: RefCell<Option<Hook>> = const { RefCell::new(None) };
     }
 
@@ -334,10 +335,12 @@ pub(super) mod tests {
     }
 
     /// Run `hook` once with the spill path just before the writer unlinks it.
+    #[cfg(unix)]
     pub(in crate::out_of_core) fn set_before_remove(hook: impl FnOnce(&Path) + 'static) {
         BEFORE_REMOVE.with(|slot| *slot.borrow_mut() = Some(Box::new(hook)));
     }
 
+    #[cfg(unix)]
     pub(super) fn before_remove(path: &Path) {
         if let Some(hook) = BEFORE_REMOVE.with(|slot| slot.borrow_mut().take()) {
             hook(path);
