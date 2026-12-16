@@ -29,8 +29,10 @@ struct Consumer<'a, 'g> {
     /// The scheduled merge's QoS slices, admitted once per copied document.
     gate: Option<&'a mut SliceGate<'g>>,
     artifact_index: usize,
+    incremental_base_index: Option<usize>,
     content_segment_id: u64,
     external_vectors: Option<(crate::out_of_core::vector_segment::SegmentVectorIndex, u64)>,
+    base_vector_index: Option<crate::out_of_core::vector_segment::SegmentVectorIndex>,
     documents: usize,
     bytes: u64,
 }
@@ -71,6 +73,31 @@ impl selected_body::Consumer for Consumer<'_, '_> {
             receipt.header.header.embedding = Some(embedding);
             _embedding_lease = Some(lease);
         }
+        let has_embedding = receipt.header.header.embedding.is_some();
+        let base_ordinal =
+            if has_embedding && self.incremental_base_index == Some(self.artifact_index) {
+                let index = self
+                    .base_vector_index
+                    .as_ref()
+                    .or_else(|| self.external_vectors.as_ref().map(|(index, _)| index))
+                    .ok_or_else(|| HawDBError::SearchProjectionIntegrity {
+                        detail: "incremental DiskANN base vector directory is missing".into(),
+                        artifact: None,
+                    })?;
+                Some(
+                    index
+                        .lookup_ordinal(&receipt.header.header.id)?
+                        .ok_or_else(|| HawDBError::SearchProjectionIntegrity {
+                            detail: format!(
+                            "document {} is missing from incremental DiskANN base vector directory",
+                            receipt.header.header.id
+                        ),
+                            artifact: None,
+                        })?,
+                )
+            } else {
+                None
+            };
         self.writer.push_reader(
             receipt.header.header,
             RangeReader {
@@ -83,6 +110,11 @@ impl selected_body::Consumer for Consumer<'_, '_> {
                 expected_checksum: Some(receipt.body_checksum),
             },
         )?;
+        if let Some(old_ordinal) = base_ordinal {
+            self.writer.record_incremental_base_vector(old_ordinal)?;
+        } else if has_embedding {
+            self.writer.record_incremental_inserted_vector()?;
+        }
         self.documents = self
             .documents
             .checked_add(1)
@@ -102,6 +134,7 @@ pub(super) fn copy(
     memory: &BuildMemory,
     task: &RuntimeTaskContext,
     gate: Option<&mut SliceGate<'_>>,
+    incremental_base_index: Option<usize>,
 ) -> Result<SearchOutOfCoreMetrics> {
     let mut previous = None;
     let ordered = reader.segments[selection.start..selection.end]
@@ -113,7 +146,15 @@ pub(super) fn copy(
             ordered
         });
     if !ordered {
-        return merge::copy(reader, selection, writer, memory, task, gate);
+        return merge::copy(
+            reader,
+            selection,
+            writer,
+            memory,
+            task,
+            gate,
+            incremental_base_index,
+        );
     }
     let path = crate::build_memory::path::OwnedPath::join(
         &writer.stage.path,
@@ -134,8 +175,10 @@ pub(super) fn copy(
         task,
         gate,
         artifact_index: selection.start,
+        incremental_base_index,
         content_segment_id: 0,
         external_vectors: None,
+        base_vector_index: None,
         documents: 0,
         bytes: 0,
     };
@@ -150,6 +193,7 @@ pub(super) fn copy(
         for segment in &artifact.descriptor.segments {
             checkpoint(task)?;
             consumer.external_vectors = None;
+            consumer.base_vector_index = None;
             if artifact.vector_storage.is_deduplicated() {
                 consumer.external_vectors = Some(artifact.open_external_vector_index(
                     segment,
@@ -157,6 +201,17 @@ pub(super) fn copy(
                     memory,
                     task,
                 )?);
+            } else if incremental_base_index == Some(consumer.artifact_index) {
+                consumer.base_vector_index = Some(
+                    artifact
+                        .open_external_vector_index(
+                            segment,
+                            reader.manifest.embedding_dimension,
+                            memory,
+                            task,
+                        )?
+                        .0,
+                );
             }
             if previous_last.is_some_and(|previous| previous >= segment.first_document_id.as_str())
             {

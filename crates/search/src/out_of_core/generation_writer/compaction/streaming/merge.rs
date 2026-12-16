@@ -33,6 +33,8 @@ struct Capture<'a> {
     artifact_index: usize,
     content_segment_id: u64,
     external_vectors: Option<(crate::out_of_core::vector_segment::SegmentVectorIndex, u64)>,
+    base_vector_index: Option<crate::out_of_core::vector_segment::SegmentVectorIndex>,
+    base_ordinals: Option<std::io::BufWriter<File>>,
     documents: usize,
     spool_bytes: &'a mut u64,
     body_bytes: u64,
@@ -74,6 +76,32 @@ impl selected_body::Consumer for Capture<'_> {
         {
             receipt.header.header.embedding = Some(embedding);
             _embedding_lease = Some(lease);
+        }
+        if receipt.header.header.embedding.is_some()
+            && let Some(base_ordinals) = self.base_ordinals.as_mut()
+        {
+            let index = self
+                .base_vector_index
+                .as_ref()
+                .or_else(|| self.external_vectors.as_ref().map(|(index, _)| index))
+                .ok_or_else(|| HawDBError::SearchProjectionIntegrity {
+                    detail: "incremental DiskANN base vector directory is missing".into(),
+                    artifact: None,
+                })?;
+            let ordinal = index
+                .lookup_ordinal(&receipt.header.header.id)?
+                .ok_or_else(|| HawDBError::SearchProjectionIntegrity {
+                    detail: format!(
+                        "document {} is missing from incremental DiskANN base vector directory",
+                        receipt.header.header.id
+                    ),
+                    artifact: None,
+                })?;
+            let ordinal_u32 = u32::try_from(ordinal).map_err(|_| {
+                HawDBError::Storage("incremental DiskANN ordinal exceeds u32".into())
+            })?;
+            self.writer.stage.reserve_additional_disk(4)?;
+            base_ordinals.write_all(&ordinal_u32.to_le_bytes())?;
         }
         let binary_spool = self.writer.options.storage_format()
             != crate::out_of_core::SearchOutOfCoreStorageFormat::Compatible;
@@ -155,6 +183,7 @@ pub(super) fn copy(
     memory: &BuildMemory,
     task: &RuntimeTaskContext,
     mut gate: Option<&mut SliceGate<'_>>,
+    incremental_base_index: Option<usize>,
 ) -> Result<SearchOutOfCoreMetrics> {
     let body_path = crate::build_memory::path::OwnedPath::join(
         &writer.stage.path,
@@ -162,6 +191,17 @@ pub(super) fn copy(
         memory,
         task,
     )?;
+    let base_offset = incremental_base_index.and_then(|idx| idx.checked_sub(selection.start));
+    let base_ordinals_path = if base_offset.is_some() {
+        Some(crate::build_memory::path::OwnedPath::join(
+            &writer.stage.path,
+            Path::new("compaction-base-ordinals.bin"),
+            memory,
+            task,
+        )?)
+    } else {
+        None
+    };
     let fan_in = selection.end - selection.start;
     let mut sources = Vec::<Source>::new();
     let mut source_memory = memory.retained.reserve(0)?;
@@ -204,6 +244,22 @@ pub(super) fn copy(
             .create(true)
             .truncate(true)
             .open(&*body_path)?;
+        let base_ordinals = if base_offset == Some(ordinal) {
+            let ordinals_path = base_ordinals_path
+                .as_ref()
+                .expect("base_ordinals_path present when base_offset is Some");
+            let file = OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create_new(true)
+                .open(&**ordinals_path)?;
+            Some(std::io::BufWriter::with_capacity(
+                crate::build_memory::SPOOL_BUFFER_BYTES,
+                file,
+            ))
+        } else {
+            None
+        };
         let mut capture = Capture {
             body,
             output,
@@ -214,6 +270,8 @@ pub(super) fn copy(
             artifact_index: selection.start + ordinal,
             content_segment_id: artifact.content_segment_id,
             external_vectors: None,
+            base_vector_index: None,
+            base_ordinals,
             documents: 0,
             spool_bytes: &mut spool_bytes,
             body_bytes: 0,
@@ -221,6 +279,7 @@ pub(super) fn copy(
         for segment in &artifact.descriptor.segments {
             checkpoint(task)?;
             capture.external_vectors = None;
+            capture.base_vector_index = None;
             if artifact.vector_storage.is_deduplicated() {
                 capture.external_vectors = Some(artifact.open_external_vector_index(
                     segment,
@@ -228,6 +287,17 @@ pub(super) fn copy(
                     memory,
                     task,
                 )?);
+            } else if base_offset == Some(ordinal) {
+                capture.base_vector_index = Some(
+                    artifact
+                        .open_external_vector_index(
+                            segment,
+                            reader.manifest.embedding_dimension,
+                            memory,
+                            task,
+                        )?
+                        .0,
+                );
             }
             let range = segment.payload_range.ok_or_else(|| {
                 HawDBError::Storage("compaction source has no payload range".into())
@@ -273,6 +343,9 @@ pub(super) fn copy(
             .ok_or_else(|| HawDBError::Storage("compaction body bytes overflow".into()))?;
         let document_count = capture.documents;
         capture.output.flush()?;
+        if let Some(mut base_ordinals) = capture.base_ordinals.take() {
+            base_ordinals.flush()?;
+        }
         drop(capture);
         let mut cursor = SpoolSource {
             // Auxiliary producer custody remains tracked in #231/#232; this legacy path must migrate.
@@ -287,6 +360,15 @@ pub(super) fn copy(
         let head = cursor.next()?;
         sources.push(Source { cursor, head });
     }
+    let mut base_ordinals_reader = if let Some(ordinals_path) = base_ordinals_path.as_ref() {
+        let file = OpenOptions::new().read(true).open(&**ordinals_path)?;
+        Some(std::io::BufReader::with_capacity(
+            crate::build_memory::SPOOL_BUFFER_BYTES,
+            file,
+        ))
+    } else {
+        None
+    };
     loop {
         checkpoint(task)?;
         let Some(index) = sources
@@ -318,6 +400,7 @@ pub(super) fn copy(
             gate.admit(task)?;
         }
         let (header, body, bytes) = record.into_body()?;
+        let has_embedding = header.embedding.is_some();
         writer.push_admitted_reader(
             header,
             body,
@@ -326,6 +409,19 @@ pub(super) fn copy(
                 expected_checksum: None,
             },
         )?;
+        if has_embedding {
+            if base_offset == Some(index)
+                && let Some(ordinals_reader) = base_ordinals_reader.as_mut()
+            {
+                use std::io::Read as _;
+                let mut buf = [0u8; 4];
+                ordinals_reader.read_exact(&mut buf)?;
+                let old_ordinal = u32::from_le_bytes(buf);
+                writer.record_incremental_base_vector(u64::from(old_ordinal))?;
+            } else {
+                writer.record_incremental_inserted_vector()?;
+            }
+        }
         sources[index].head = sources[index].cursor.next()?;
     }
     metrics.hydration_segment_bytes_read = metrics.segment_bytes_read;

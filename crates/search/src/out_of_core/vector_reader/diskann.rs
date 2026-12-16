@@ -71,6 +71,10 @@ impl<R> GraphProjection<R> {
         self.graph.metadata().metric
     }
 
+    pub(super) fn base_source(&self) -> hawdb_vector_projection::diskann::DiskAnnBaseSource {
+        self.graph.base_source()
+    }
+
     pub(in crate::out_of_core) fn read_embedding_by_id(
         &self,
         id: u64,

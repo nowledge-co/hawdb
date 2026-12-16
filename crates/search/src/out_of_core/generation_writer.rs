@@ -315,6 +315,8 @@ pub struct SearchOutOfCoreGenerationWriter {
     resident_snapshot_absent: bool,
     drop_resident_snapshot: bool,
     mutations: Option<delta::mutation::Prepared>,
+    #[cfg(feature = "vector-search")]
+    incremental_diskann: Option<diskann::IncrementalDiskAnnPlan>,
     poisoned: bool,
     needs_chinese_analyzer: bool,
     task_context: RuntimeTaskContext,
@@ -376,6 +378,29 @@ impl SearchOutOfCoreGenerationWriter {
 
     pub(in crate::out_of_core) fn set_drop_resident_snapshot(&mut self, drop: bool) {
         self.drop_resident_snapshot = drop;
+    }
+
+    #[cfg(feature = "vector-search")]
+    pub(super) fn enable_incremental_diskann(&mut self, plan: diskann::IncrementalDiskAnnPlan) {
+        self.incremental_diskann = Some(plan);
+    }
+
+    pub(super) fn record_incremental_base_vector(&mut self, old_ordinal: u64) -> Result<()> {
+        #[cfg(feature = "vector-search")]
+        if let Some(plan) = self.incremental_diskann.as_mut() {
+            plan.record_base(old_ordinal)?;
+        }
+        #[cfg(not(feature = "vector-search"))]
+        let _ = old_ordinal;
+        Ok(())
+    }
+
+    pub(super) fn record_incremental_inserted_vector(&mut self) -> Result<()> {
+        #[cfg(feature = "vector-search")]
+        if let Some(plan) = self.incremental_diskann.as_mut() {
+            plan.record_inserted(&self.memory)?;
+        }
+        Ok(())
     }
 
     pub(in crate::out_of_core) fn check_expected_active_generation(&self) -> Result<()> {
@@ -639,6 +664,8 @@ impl SearchOutOfCoreGenerationWriter {
             resident_snapshot_absent: false,
             drop_resident_snapshot: false,
             mutations: None,
+            #[cfg(feature = "vector-search")]
+            incremental_diskann: None,
             poisoned: false,
             needs_chinese_analyzer: false,
             task_context,

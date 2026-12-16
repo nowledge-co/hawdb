@@ -688,6 +688,36 @@ impl SegmentVectorIndex {
         })
     }
 
+    fn lookup_row(&self, id: &str) -> Option<usize> {
+        if self.head.count == 0 {
+            return None;
+        }
+        let mut low = 0usize;
+        let mut high = self.head.count;
+        while low < high {
+            let mid = low + (high - low) / 2;
+            match self.head.id(mid).cmp(id) {
+                std::cmp::Ordering::Less => low = mid + 1,
+                std::cmp::Ordering::Greater => high = mid,
+                std::cmp::Ordering::Equal => return Some(mid),
+            }
+        }
+        None
+    }
+
+    /// Resolves the segment-wide vector ordinal for `id` from the checksummed
+    /// `HDVSEG02`/`HDVSEG03` ID directory without reading any vector payload rows.
+    pub(super) fn lookup_ordinal(&self, id: &str) -> Result<Option<u64>> {
+        let Some(row) = self.lookup_row(id) else {
+            return Ok(None);
+        };
+        let ordinal = self
+            .vector_ordinal_base
+            .checked_add(row as u64)
+            .ok_or_else(|| invalid(self.segment_id, "ordinal overflow"))?;
+        Ok(Some(ordinal))
+    }
+
     /// Resolves a single document's embedding on demand with bounded, admitted
     /// scratch memory (`dimension * 4` bytes).
     pub(super) fn lookup_embedding(
@@ -698,24 +728,7 @@ impl SegmentVectorIndex {
         mut read_external: impl FnMut(u64) -> Result<Vec<f32>>,
         memory: &crate::build_memory::BuildMemory,
     ) -> Result<Option<(Vec<f32>, hawdb_executor::QueryMemoryLease)>> {
-        if self.head.count == 0 {
-            return Ok(None);
-        }
-        let mut low = 0usize;
-        let mut high = self.head.count;
-        let mut found = None;
-        while low < high {
-            let mid = low + (high - low) / 2;
-            match self.head.id(mid).cmp(id) {
-                std::cmp::Ordering::Less => low = mid + 1,
-                std::cmp::Ordering::Greater => high = mid,
-                std::cmp::Ordering::Equal => {
-                    found = Some(mid);
-                    break;
-                }
-            }
-        }
-        let Some(row) = found else {
+        let Some(row) = self.lookup_row(id) else {
             return Ok(None);
         };
         let row_bytes = self.head.row_bytes();
