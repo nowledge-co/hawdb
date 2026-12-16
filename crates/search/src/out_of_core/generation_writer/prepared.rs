@@ -141,22 +141,49 @@ impl SearchOutOfCorePreparedGeneration {
     }
 
     fn publish_inner(
-        mut self,
+        self,
         held_lease: Option<&mut super::super::SearchProjectionPublishLease>,
         read_published_manifest: bool,
     ) -> Result<(
         SearchOutOfCoreGenerationBuildReport,
         Option<super::super::SearchOutOfCoreManifestBody>,
     )> {
-        let scope = io_phase::Scope::acquire(&self.writer.task_context, &self.writer.memory)?;
-        scope.install(&mut self.writer);
+        let Self {
+            content,
+            base,
+            generation,
+            mut writer,
+        } = self;
+        let scope = io_phase::Scope::acquire(&writer.task_context, &writer.memory)?;
+        scope.install(&mut writer);
+        let defer_cleanup = held_lease.is_none();
+        let (content, presealed) = match content {
+            Content::Single {
+                artifacts,
+                private_partition,
+            } => {
+                let presealed = if defer_cleanup {
+                    writer.prepare_presealed(generation, &artifacts)?
+                } else {
+                    None
+                };
+                (
+                    Content::Single {
+                        artifacts,
+                        private_partition,
+                    },
+                    presealed,
+                )
+            }
+            partitioned @ Content::Partitioned(_) => (partitioned, None),
+        };
         let mut acquired_lease = match held_lease {
             Some(_) => None,
             None => Some(
-                super::super::SearchProjectionPublishLease::acquire_with_context(
-                    &self.writer.root,
-                    &self.writer.memory,
-                    &self.writer.task_context,
+                super::super::SearchProjectionPublishLease::acquire_micro_commit_with_context(
+                    &writer.root,
+                    &writer.memory,
+                    &writer.task_context,
                 )?,
             ),
         };
@@ -166,25 +193,25 @@ impl SearchOutOfCorePreparedGeneration {
                 .as_mut()
                 .expect("acquired publish lease when none was supplied"),
         };
-        lease.prepare_cleanup_resources(&self.writer.memory, &self.writer.task_context)?;
-        let mut actual = self.base.validate(&self.writer)?;
-        if self.writer.drop_resident_snapshot {
-            self.writer.resident_snapshot = None;
-            self.writer.resident_snapshot_absent = true;
+        lease.prepare_cleanup_resources(&writer.memory, &writer.task_context)?;
+        let mut actual = base.validate(&writer)?;
+        if writer.drop_resident_snapshot {
+            writer.resident_snapshot = None;
+            writer.resident_snapshot_absent = true;
         } else {
-            self.writer.resident_snapshot = actual
+            writer.resident_snapshot = actual
                 .as_ref()
                 .and_then(|active| active.identity.resident_snapshot);
-            let initial = actual.is_none() && self.base.damaged.is_none();
+            let initial = actual.is_none() && base.damaged.is_none();
             let parent_absence = actual
                 .as_ref()
                 .is_some_and(|active| active.identity.resident_snapshot_absent);
-            self.writer.resident_snapshot_absent = if initial || parent_absence {
+            writer.resident_snapshot_absent = if initial || parent_absence {
                 lease.prove_resident_absence(
-                    &self.writer.root,
+                    &writer.root,
                     initial,
-                    &self.writer.memory,
-                    &self.writer.task_context,
+                    &writer.memory,
+                    &writer.task_context,
                 )?
             } else {
                 false
@@ -193,33 +220,36 @@ impl SearchOutOfCorePreparedGeneration {
         let post_publish_read = if read_published_manifest {
             Some((
                 context_memory::OwnedPath::copy(
-                    &self.writer.root,
-                    &self.writer.memory,
-                    &self.writer.task_context,
+                    &writer.root,
+                    &writer.memory,
+                    &writer.task_context,
                 )?,
-                self.writer.memory.clone(),
-                self.writer.task_context.clone(),
+                writer.memory.clone(),
+                writer.task_context.clone(),
             ))
         } else {
             None
         };
-        let report = match self.content {
+        let (mut report, deferred_cleanup) = match content {
             Content::Single {
                 artifacts,
                 private_partition,
             } => {
                 let active_manifest = actual.take();
-                self.writer.publish_artifacts(
-                    self.generation,
+                writer.publish_artifacts_under_lease(
+                    generation,
                     private_partition,
                     artifacts,
+                    presealed,
+                    defer_cleanup,
                     lease,
                     active_manifest,
                 )?
             }
             Content::Partitioned(report) => {
                 drop(actual);
-                initial::publish(self.writer, self.base.active, report, lease)?
+                drop(presealed);
+                (initial::publish(writer, base.active, report, lease)?, None)
             }
         };
         let published_manifest = if let Some((root, memory, task_context)) = post_publish_read {
@@ -240,6 +270,12 @@ impl SearchOutOfCorePreparedGeneration {
         } else {
             None
         };
+        // Release the publication lock before off-lease cleanup verification
+        // and file reclamation (#2379).
+        drop(acquired_lease);
+        if let Some(deferred) = deferred_cleanup {
+            deferred.finish(&mut report);
+        }
         Ok((report, published_manifest))
     }
 }
@@ -261,7 +297,17 @@ impl CapturedBase {
                     .and_then(|identity| identity.source_graph_commit_epoch);
                 let storage_format = identity.as_ref().map(|identity| identity.storage_format);
                 if let Some(expected) = writer.expected_active_generation {
-                    check_active(Some(expected), active)?;
+                    if matches!(
+                        writer.active_manifest_update,
+                        Some(ActiveManifestUpdate::Compact { .. })
+                    ) {
+                        match active {
+                            Some(actual) if actual >= expected => {}
+                            actual => check_active(Some(expected), actual)?,
+                        }
+                    } else {
+                        check_active(Some(expected), active)?;
+                    }
                 }
                 Ok(Self {
                     active,
@@ -329,6 +375,17 @@ impl CapturedBase {
         }
         let actual =
             discovery::active_manifest(&writer.root, &writer.memory, &writer.task_context)?;
+        if let Some(ActiveManifestUpdate::Compact {
+            expected_generation,
+            ..
+        }) = writer.active_manifest_update.as_ref()
+        {
+            match actual.as_ref().map(|active| active.identity.generation) {
+                Some(actual_gen) if actual_gen >= *expected_generation => {}
+                actual_gen => check_active(Some(*expected_generation), actual_gen)?,
+            }
+            return Ok(actual);
+        }
         check_active(
             self.active,
             actual.as_ref().map(|active| active.identity.generation),

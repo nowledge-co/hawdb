@@ -211,6 +211,16 @@ fn verify_closure(
     options: &ProjectionRecoveryOptions,
     task: Option<&RuntimeTaskContext>,
 ) -> Result<std::result::Result<ProjectionVerification, ProjectionDefect>> {
+    verify_closure_with_cache(root, manifest, options, task, false)
+}
+
+fn verify_closure_with_cache(
+    root: &Path,
+    manifest: &SearchOutOfCoreManifestBody,
+    options: &ProjectionRecoveryOptions,
+    task: Option<&RuntimeTaskContext>,
+    use_verified_cache: bool,
+) -> Result<std::result::Result<ProjectionVerification, ProjectionDefect>> {
     let files = closure_files(manifest);
     // Cheap pass first: existence and exact length of every artifact.
     for file in &files {
@@ -237,7 +247,7 @@ fn verify_closure(
         // Only a vanished file, a wrong length or a wrong digest is damage.
         // Failing to open or read the file (fd exhaustion, permissions,
         // transient EIO) says nothing about its content: it is an error.
-        match hash_file(&root.join(&file.name), file.object, task)? {
+        match hash_file(&root.join(&file.name), file.object, task, use_verified_cache)? {
             FileHash::Matches => hashed = hashed.saturating_add(file.object.byte_length),
             FileHash::Missing => return Ok(Err(defect(&file.name, "missing"))),
             FileHash::Length => return Ok(Err(defect(&file.name, "length"))),
@@ -270,6 +280,7 @@ fn hash_file(
     path: &Path,
     object: ArtifactObject,
     task: Option<&RuntimeTaskContext>,
+    use_verified_cache: bool,
 ) -> Result<FileHash> {
     use hawdb_storage::immutable_object::ObjectReferenceWriter;
     use std::io::Read;
@@ -282,6 +293,12 @@ fn hash_file(
     if file.metadata()?.len() != expected.byte_length {
         return Ok(FileHash::Length);
     }
+    if use_verified_cache
+        && hawdb_storage::immutable_object::verified_file_unchanged(expected, &file)
+    {
+        return Ok(FileHash::Matches);
+    }
+    let stamp = hawdb_storage::immutable_object::VerifiedFileStamp::capture(&file);
     // `ArtifactObject::reference` always yields format version 1 (checked when
     // the selector is decoded), and `new` only fails for version 0, so this
     // cannot fail for a decoded selector; it is not a damage signal either way.
@@ -311,10 +328,30 @@ fn hash_file(
         writer.write_all(&buffer[..read])?;
     }
     Ok(if writer.finish().ok() == Some(expected) {
+        if let Some(stamp) = stamp {
+            hawdb_storage::immutable_object::record_verified_file(expected, stamp, &file);
+        }
         FileHash::Matches
     } else {
         FileHash::Sha256
     })
+}
+
+/// Verifies every artifact of the active out-of-core closure without holding
+/// the publication lock and populates the per-process verified-file cache so
+/// the subsequent short-lease unlink pass reuses those hashes (#2379).
+pub(crate) fn verify_current_closure_for_cleanup(
+    root: &Path,
+    task: &RuntimeTaskContext,
+) -> Result<bool> {
+    let Some(Ok((_, current))) = read_selector(root, OUT_OF_CORE_MANIFEST_FILE)? else {
+        return Ok(false);
+    };
+    let full = ProjectionRecoveryOptions {
+        verify_budget_bytes: u64::MAX,
+        force_full_verify: true,
+    };
+    Ok(verify_closure_with_cache(root, &current, &full, Some(task), true)?.is_ok())
 }
 
 pub(super) fn closure_names(manifest: &SearchOutOfCoreManifestBody) -> BTreeSet<String> {
@@ -369,6 +406,7 @@ fn quarantine_unselected_newer_artifacts(
         .iter()
         .flat_map(|segment| [segment.generation, segment.objects.lexical_generation])
         .chain(restored.mutation_runs.iter().map(|run| run.generation))
+        .chain(std::iter::once(restored.generation))
         .max()
         .unwrap_or(restored.generation);
     let mut candidates: BTreeSet<String> = failed.map(closure_names).unwrap_or_default();

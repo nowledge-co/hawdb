@@ -2470,3 +2470,259 @@ fn fast_failures_do_not_back_off_under_the_production_rule() {
     drop(reader);
     fs::remove_dir_all(root).unwrap();
 }
+
+#[test]
+fn compaction_rebases_cleanly_over_concurrent_append_and_epoch_advance() {
+    let root = test_dir("compaction_rebase_append_epoch");
+    let mut index = crate::SearchIndex::open(&root).unwrap();
+    index
+        .apply_projection_delta(SearchProjectionDelta {
+            upserts: vec![appended_row(0)],
+            source_graph_commit_epoch: Some(10),
+            ..Default::default()
+        })
+        .unwrap();
+    index.checkpoint().unwrap();
+    drop(index);
+    for number in 1..4 {
+        append(&root, number);
+    }
+    let reader = SearchOutOfCoreReader::open(&root).unwrap();
+    assert_eq!(reader.source_graph_commit_epoch(), Some(10));
+
+    let compaction = super::super::compaction::prepare(
+        &reader,
+        policy(256 * 1024 * 1024),
+        Default::default(),
+        RuntimeTaskContext::default(),
+        None,
+        None,
+    )
+    .unwrap()
+    .expect("two level-0 segments qualify for merge");
+    let prepared = compaction.into_prepared().unwrap();
+
+    // While compaction's build is already prepared with its stage generation,
+    // append a trailing segment and advance epoch so commit rebases above both.
+    append(&root, 4);
+    let mid = SearchOutOfCoreReader::open(&root).unwrap();
+    mid.advance_source_graph_commit_epoch(11).unwrap();
+    let active_after = SearchOutOfCoreReader::open(&root).unwrap().generation();
+    drop(mid);
+
+    let report = prepared.publish().unwrap();
+    assert_eq!(report.generation, active_after + 1);
+    assert!(report.lexical_generation < report.generation);
+    assert_eq!(report.source_graph_commit_epoch, Some(11));
+
+    // Reopen and verify recovery + cleanup both work cleanly when
+    // manifest.generation > segment.generation.
+    let reopened = SearchOutOfCoreReader::open(&root).unwrap();
+    assert_eq!(reopened.generation(), active_after + 1);
+    assert!(reopened.manifest.segments[0].generation < reopened.generation());
+    assert_eq!(reopened.source_graph_commit_epoch(), Some(11));
+    assert_eq!(reopened.document_count(), 5);
+    assert_eq!(
+        reopened.manifest.segments.len(),
+        4,
+        "compacted pair + 2 unmerged + 1 concurrent append"
+    );
+    for id in [
+        "memory:000000".to_string(),
+        "memory:000001".to_string(),
+        "memory:000002".to_string(),
+        "memory:000003".to_string(),
+        "memory:000004".to_string(),
+    ] {
+        assert_eq!(
+            reopened
+                .hydrate_documents(std::slice::from_ref(&id))
+                .unwrap()
+                .documents
+                .len(),
+            1,
+            "missing document {id} after rebased compaction"
+        );
+    }
+    drop(reopened);
+    drop(reader);
+    let recovered =
+        crate::out_of_core::recovery::recover_out_of_core_projection(&root, Default::default())
+            .unwrap();
+    assert!(
+        matches!(
+            recovered,
+            crate::out_of_core::recovery::ProjectionRecovery::Healthy { .. }
+        ),
+        "{recovered:?}"
+    );
+    let _reclaim = crate::out_of_core::recovery::verify_current_and_reclaim_previous(&root).unwrap();
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn compaction_conflicts_without_resurrection_on_concurrent_update_and_delete_of_selected_docs() {
+    let root = append_only_root("compaction_conflict_update_delete", 4);
+    let reader = SearchOutOfCoreReader::open(&root).unwrap();
+    let compaction = super::super::compaction::prepare(
+        &reader,
+        policy(256 * 1024 * 1024),
+        Default::default(),
+        RuntimeTaskContext::default(),
+        None,
+        None,
+    )
+    .unwrap()
+    .expect("first pair of level-0 segments qualifies");
+
+    // Concurrently update `000001` and delete `document(0)` (both in [start..end]).
+    let mut updated = appended_row(1);
+    updated.title = "updated after prepare".into();
+    updated.body = "uniquesentineldeltaone".into();
+    let delta = SearchOutOfCoreGenerationWriter::prepare_delta(
+        &reader,
+        SearchProjectionDelta {
+            upserts: vec![updated.clone()],
+            deletes: vec![document(0).id.clone()],
+            ..Default::default()
+        },
+        Default::default(),
+    )
+    .unwrap();
+    delta.finish().unwrap();
+
+    // Compaction MUST return TransactionConflict rather than rebasing and
+    // resurrecting deleted `document(0)` or stale `000001`.
+    let conflict = compaction.finish().unwrap_err();
+    assert!(
+        matches!(conflict, HawDBError::TransactionConflict { .. }),
+        "expected TransactionConflict on concurrent mutation in compacted range, got {conflict:?}"
+    );
+
+    let after_conflict = SearchOutOfCoreReader::open(&root).unwrap();
+    assert_eq!(after_conflict.document_count(), 3);
+    let deleted_err = after_conflict
+        .hydrate_documents(std::slice::from_ref(&document(0).id))
+        .unwrap_err();
+    assert!(
+        matches!(deleted_err, HawDBError::Semantic(_)),
+        "expected Semantic missing-doc error for deleted document, got {deleted_err:?}"
+    );
+    let hydrated = after_conflict
+        .hydrate_documents(&["memory:000001".to_string()])
+        .unwrap();
+    assert_eq!(hydrated.documents.len(), 1);
+    assert_eq!(
+        hydrated.documents[0].content,
+        "uniquesentineldeltaone"
+    );
+
+    // Subsequent compaction on the updated manifest completes cleanly without resurrection.
+    let followup = SearchOutOfCoreGenerationWriter::compact_segments(
+        &after_conflict,
+        policy(256 * 1024 * 1024),
+        Default::default(),
+    )
+    .unwrap()
+    .expect("follow-up compaction succeeds");
+    assert!(followup.source_segment_count() >= 2);
+    let final_reader = SearchOutOfCoreReader::open(&root).unwrap();
+    assert_eq!(final_reader.document_count(), 3);
+    let deleted_final_err = final_reader
+        .hydrate_documents(std::slice::from_ref(&document(0).id))
+        .unwrap_err();
+    assert!(
+        matches!(deleted_final_err, HawDBError::Semantic(_)),
+        "deleted document resurrected: {deleted_final_err:?}"
+    );
+    let final_updated = final_reader
+        .hydrate_documents(&["memory:000001".to_string()])
+        .unwrap();
+    assert_eq!(
+        final_updated.documents[0].content,
+        "uniquesentineldeltaone"
+    );
+    #[cfg(feature = "full-text-search")]
+    {
+        let fresh = final_reader
+            .search_with_options(
+                "uniquesentineldeltaone",
+                None,
+                SearchMode::Text,
+                SearchQueryOptions {
+                    limit: 10,
+                    offset: 0,
+                    rank_window: None,
+                    fusion_weights: Default::default(),
+                    metadata_filters: Default::default(),
+                    policy_epoch: None,
+                },
+            )
+            .unwrap();
+        assert_eq!(fresh.result.hits.len(), 1);
+        assert_eq!(fresh.result.hits[0].id, "memory:000001");
+    }
+    drop(final_reader);
+    drop(after_conflict);
+    drop(reader);
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn allocation_initializes_above_residual_stage_generation_on_restart() {
+    let root = append_only_root("compaction_residual_stage_gen", 2);
+    let stage = root.join(".search-generation.999999.1.stage");
+    fs::create_dir_all(&stage).unwrap();
+    fs::write(stage.join("search_lexical.77.hawdb"), b"residual").unwrap();
+
+    append(&root, 2);
+    let reader = SearchOutOfCoreReader::open(&root).unwrap();
+    assert!(
+        reader.generation() >= 78,
+        "expected generation >= 78 above residual stage artifact, got {}",
+        reader.generation()
+    );
+    assert!(
+        reader.manifest.segments.last().unwrap().generation >= 78,
+        "expected segment generation >= 78"
+    );
+    drop(reader);
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn off_lease_cleanup_preserves_live_reader_pin_and_synced_selector_closure() {
+    let root = append_only_root("off_lease_cleanup_pins", 4);
+    let pinned_reader = SearchOutOfCoreReader::open(&root).unwrap();
+    let pinned_files: Vec<String> = pinned_reader
+        .manifest
+        .segments
+        .iter()
+        .map(|segment| segment.payload_file.clone())
+        .collect();
+    // Plant a SYNCED_SELECTOR_FILE pointing at the older pre-compaction closure (#2393).
+    let active_bytes = fs::read(root.join(OUT_OF_CORE_MANIFEST_FILE)).unwrap();
+    fs::write(root.join(crate::out_of_core::recovery::SYNCED_SELECTOR_FILE), &active_bytes).unwrap();
+
+    let report = SearchOutOfCoreGenerationWriter::compact_segments(
+        &pinned_reader,
+        policy(256 * 1024 * 1024),
+        Default::default(),
+    )
+    .unwrap()
+    .expect("compaction succeeds");
+    assert_eq!(report.source_segment_count(), 2);
+    for file in &pinned_files {
+        assert!(
+            root.join(file).exists(),
+            "off-lease cleanup deleted pinned/synced segment file {file}"
+        );
+    }
+    drop(pinned_reader);
+    fs::remove_file(root.join(crate::out_of_core::recovery::SYNCED_SELECTOR_FILE)).unwrap();
+    let reader = SearchOutOfCoreReader::open(&root).unwrap();
+    let retry = reader.retry_projection_cleanup(Default::default());
+    assert!(!retry.closure_unverified);
+    drop(reader);
+    fs::remove_dir_all(root).unwrap();
+}

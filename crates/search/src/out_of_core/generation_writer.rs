@@ -33,6 +33,7 @@ use crate::{
 use artifacts::SegmentArtifactBuilder;
 use hawdb_core::RuntimeTaskContext;
 use hawdb_executor::QueryMemoryLease;
+use publication::{preseal_stage, publish_presealed_generation, PresealedStage};
 use hawdb_storage::file_io::{self as fs, File, OpenOptions};
 #[cfg(test)]
 use publication::file_len_checksum;
@@ -58,7 +59,7 @@ mod delta;
 mod discovery;
 mod governed;
 mod initial;
-pub(super) mod io;
+pub(in crate::out_of_core) mod io;
 mod io_phase;
 pub(super) mod mutations;
 pub(super) mod unordered;
@@ -325,6 +326,7 @@ pub struct SearchOutOfCoreGenerationWriter {
     spool_memory: Option<QueryMemoryLease>,
     metadata_memory: QueryMemoryLease,
     last_id_memory: Option<QueryMemoryLease>,
+    reserved_generation: Option<discovery::ReservedGeneration>,
     // Private source handles and leases close before deferred cleanup.
     stage: StageDirectory,
 }
@@ -673,6 +675,7 @@ impl SearchOutOfCoreGenerationWriter {
             spool_memory: Some(spool_memory),
             metadata_memory,
             last_id_memory: None,
+            reserved_generation: None,
         })
     }
 
@@ -1099,32 +1102,39 @@ impl SearchOutOfCoreGenerationWriter {
         self.seal_input_spool()?;
         checkpoint(&self.task_context)?;
 
-        // Capture the selector and prospective names under publication authority.
-        // Concurrent candidates may use the same names only in distinct private
-        // stages. Activation checks this base again before touching real files.
+        // Capture the selector and allocate a monotonic, collision-free stage
+        // generation under a brief publication fence (#2379). Concurrent
+        // candidates use distinct in-flight generations inside private stages.
         let (base, generation) = {
-            let _acquired_lease = match held_lease {
+            let acquired_lease = match held_lease {
                 Some(_) => None,
-                None => Some(super::SearchProjectionPublishLease::acquire_with_context(
-                    &self.root,
-                    &self.memory,
-                    &self.task_context,
-                )?),
-            };
-            let base = prepared::CapturedBase::capture(&self)?;
-            let generation = match generation_override {
-                Some(generation) => generation,
-                None => match base.active {
-                    Some(active) => active.checked_add(1).ok_or_else(|| {
-                        HawDBError::Storage("search out-of-core generation overflow".into())
-                    })?,
-                    None => discovery::next(
+                None => Some(
+                    super::SearchProjectionPublishLease::acquire_micro_commit_with_context(
                         &self.root,
-                        self.max_lexical_manifest_bytes.get(),
                         &self.memory,
                         &self.task_context,
                     )?,
-                },
+                ),
+            };
+            let lease_ref = held_lease
+                .or(acquired_lease.as_ref())
+                .expect("publish lease held or acquired");
+            let base = prepared::CapturedBase::capture(&self)?;
+            let generation = match generation_override {
+                Some(generation) => generation,
+                None => {
+                    let (allocated, reserved) = discovery::allocate_generation(
+                        &self.root,
+                        lease_ref.source_identity(),
+                        base.active,
+                        self.max_lexical_manifest_bytes.get(),
+                        self.active_manifest_update.is_some(),
+                        &self.memory,
+                        &self.task_context,
+                    )?;
+                    self.reserved_generation = reserved;
+                    allocated
+                }
             };
             (base, generation)
         };
@@ -1177,14 +1187,63 @@ impl SearchOutOfCoreGenerationWriter {
         ))
     }
 
+    fn prepare_presealed(
+        &self,
+        generation: u64,
+        artifacts: &GenerationArtifacts,
+    ) -> Result<Option<PresealedStage>> {
+        checkpoint(&self.task_context)?;
+        let presealed = preseal_stage(
+            &self.stage.path,
+            generation,
+            &artifacts.segment.layout,
+            &artifacts.lexical_artifact_name,
+            artifacts.rabitq.as_ref(),
+            artifacts.segment.document_payload_bytes,
+            artifacts.segment.metadata_payload_bytes,
+            artifacts.segment.vector_payload_bytes,
+            self.mutations.as_ref(),
+            self.active_manifest_update.as_ref(),
+            &self.memory,
+            &self.task_context,
+        )?;
+        Ok(Some(presealed))
+    }
+
     fn publish_artifacts(
-        mut self,
+        self,
         generation: u64,
         private_partition: bool,
         artifacts: GenerationArtifacts,
         publication: &super::SearchProjectionPublishLease,
         active_manifest: Option<discovery::ActiveManifest>,
     ) -> Result<SearchOutOfCoreGenerationBuildReport> {
+        let (report, _) = self.publish_artifacts_under_lease(
+            generation,
+            private_partition,
+            artifacts,
+            None,
+            false,
+            publication,
+            active_manifest,
+        )?;
+        Ok(report)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn publish_artifacts_under_lease(
+        mut self,
+        generation: u64,
+        private_partition: bool,
+        artifacts: GenerationArtifacts,
+        presealed: Option<PresealedStage>,
+        defer_cleanup: bool,
+        publication: &super::SearchProjectionPublishLease,
+        active_manifest: Option<discovery::ActiveManifest>,
+    ) -> Result<(
+        SearchOutOfCoreGenerationBuildReport,
+        Option<DeferredOffLeasePublish>,
+    )> {
         let GenerationArtifacts {
             segment: segment_output,
             lexical_artifact_name,
@@ -1203,38 +1262,43 @@ impl SearchOutOfCoreGenerationWriter {
                 &self.task_context,
             )?)
         };
-        let published = publish_generation(
-            PublishGenerationInput {
-                root: &self.root,
-                stage: &self.stage.path,
-                resident_snapshot: self.resident_snapshot,
-                resident_snapshot_absent: self.resident_snapshot_absent,
-                generation,
-                document_count: self.document_count,
-                documents_digest: self.documents_digest.finish(),
-                active_manifest_update: self.active_manifest_update.as_ref(),
-                active_manifest,
-                mutations: self.mutations.as_ref(),
-                source_graph_commit_epoch: self.options.source_graph_commit_epoch,
-                import_source_graph_commit_epoch: self.options.import_source_graph_commit_epoch,
-                embedding_manifest: self.options.embedding_manifest.as_ref(),
-                vector_index_descriptor: self.options.vector_index_descriptor.as_ref(),
-                vector_scoring: self.options.vector_scoring,
-                embedding_dimension: self.embedding_dimension,
-                layout: &segment_output.layout,
-                descriptor_version: segment_output.descriptor_version,
-                lexical_artifact_name: &lexical_artifact_name,
-                rabitq: rabitq.as_ref(),
-                payload_bytes: segment_output.document_payload_bytes,
-                metadata_payload_bytes: segment_output.metadata_payload_bytes,
-                vector_payload_bytes: segment_output.vector_payload_bytes,
-                max_generation_bytes: self.options.max_generation_bytes.get(),
-                storage_format: self.options.storage_format(),
-                min_reader_version_floor: self.options.min_reader_version_floor(),
-            },
-            &self.memory,
-            &self.task_context,
-        )?;
+        let publish_input = PublishGenerationInput {
+            root: &self.root,
+            stage: &self.stage.path,
+            resident_snapshot: self.resident_snapshot,
+            resident_snapshot_absent: self.resident_snapshot_absent,
+            generation,
+            document_count: self.document_count,
+            documents_digest: self.documents_digest.finish(),
+            active_manifest_update: self.active_manifest_update.as_ref(),
+            active_manifest,
+            mutations: self.mutations.as_ref(),
+            source_graph_commit_epoch: self.options.source_graph_commit_epoch,
+            import_source_graph_commit_epoch: self.options.import_source_graph_commit_epoch,
+            embedding_manifest: self.options.embedding_manifest.as_ref(),
+            vector_index_descriptor: self.options.vector_index_descriptor.as_ref(),
+            vector_scoring: self.options.vector_scoring,
+            embedding_dimension: self.embedding_dimension,
+            layout: &segment_output.layout,
+            descriptor_version: segment_output.descriptor_version,
+            lexical_artifact_name: &lexical_artifact_name,
+            rabitq: rabitq.as_ref(),
+            payload_bytes: segment_output.document_payload_bytes,
+            metadata_payload_bytes: segment_output.metadata_payload_bytes,
+            vector_payload_bytes: segment_output.vector_payload_bytes,
+            max_generation_bytes: self.options.max_generation_bytes.get(),
+            storage_format: self.options.storage_format(),
+            min_reader_version_floor: self.options.min_reader_version_floor(),
+        };
+        let published = match presealed {
+            Some(presealed) => publish_presealed_generation(
+                publish_input,
+                presealed,
+                &self.memory,
+                &self.task_context,
+            )?,
+            None => publish_generation(publish_input, &self.memory, &self.task_context)?,
+        };
 
         let lexical_generation = published.lexical_generation;
         let content_bytes = |bytes| {
@@ -1267,31 +1331,8 @@ impl SearchOutOfCoreGenerationWriter {
         } else {
             true
         };
-        let cleanup_admission = self.memory.host_admission.as_deref().map(|permit| {
-            crate::build_memory::read::ReadAdmission {
-                memory: &self.memory,
-                task: &self.task_context,
-                permit: crate::build_memory::read::ReadPermit::Governed(permit),
-            }
-        });
-        let cleanup = cleanup.map(|cleanup| {
-            cleanup.run_under_publication_after_publish(
-                &self.root,
-                self.options.cleanup_options,
-                &self.task_context,
-                publication,
-                &self.options.analyzer_lexicon,
-                cleanup_admission.as_ref(),
-                &published.cleanup_hint,
-                keep_previous,
-            )
-        });
-
-        self.mutations.take();
-        self.active_manifest_update.take();
-        let cleanup_pending_stages = usize::from(self.stage.cleanup());
-        Ok(SearchOutOfCoreGenerationBuildReport {
-            generation,
+        let mut report = SearchOutOfCoreGenerationBuildReport {
+            generation: published.generation,
             lexical_generation,
             document_count: published.document_count,
             vector_document_count: self.vector_document_count,
@@ -1320,21 +1361,61 @@ impl SearchOutOfCoreGenerationWriter {
             manifest_bytes: published.manifest_bytes,
             generation_bytes: published.generation_bytes,
             published_content_segments: usize::from(published.content_published),
-            source_graph_commit_epoch: self.options.source_graph_commit_epoch,
+            source_graph_commit_epoch: published.source_graph_commit_epoch,
             embedding_dimension: self.embedding_dimension,
             resident_document_count: 0,
             active_manifest_published_last: true,
-            cleanup_deleted_files: cleanup.as_ref().map_or(0, |cleanup| cleanup.deleted_files),
-            cleanup_pending_files: cleanup.as_ref().map_or(0, |cleanup| cleanup.pending_files),
-            cleanup_pending_stages,
-            cleanup_retry_required: cleanup
-                .as_ref()
-                .is_some_and(|cleanup| cleanup.retry_required)
-                || cleanup_pending_stages != 0,
-            cleanup_closure_unverified: cleanup
-                .as_ref()
-                .is_some_and(|cleanup| cleanup.closure_unverified),
-        })
+            cleanup_deleted_files: 0,
+            cleanup_pending_files: 0,
+            cleanup_pending_stages: 0,
+            cleanup_retry_required: false,
+            cleanup_closure_unverified: false,
+        };
+        if defer_cleanup {
+            self.mutations.take();
+            self.active_manifest_update.take();
+            return Ok((
+                report,
+                Some(DeferredOffLeasePublish {
+                    writer: self,
+                    cleanup,
+                    cleanup_hint: published.cleanup_hint,
+                    keep_previous,
+                }),
+            ));
+        }
+        let cleanup_admission = self.memory.host_admission.as_deref().map(|permit| {
+            crate::build_memory::read::ReadAdmission {
+                memory: &self.memory,
+                task: &self.task_context,
+                permit: crate::build_memory::read::ReadPermit::Governed(permit),
+            }
+        });
+        let cleanup = cleanup.map(|cleanup| {
+            cleanup.run_under_publication_after_publish(
+                &self.root,
+                self.options.cleanup_options,
+                &self.task_context,
+                publication,
+                &self.options.analyzer_lexicon,
+                cleanup_admission.as_ref(),
+                &published.cleanup_hint,
+                keep_previous,
+            )
+        });
+
+        self.mutations.take();
+        self.active_manifest_update.take();
+        self.reserved_generation.take();
+        let cleanup_pending_stages = usize::from(self.stage.cleanup());
+        report.cleanup_deleted_files = cleanup.as_ref().map_or(0, |c| c.deleted_files);
+        report.cleanup_pending_files = cleanup.as_ref().map_or(0, |c| c.pending_files);
+        report.cleanup_pending_stages = cleanup_pending_stages;
+        report.cleanup_retry_required = cleanup.as_ref().is_some_and(|c| c.retry_required)
+            || cleanup_pending_stages != 0;
+        report.cleanup_closure_unverified =
+            cleanup.as_ref().is_some_and(|c| c.closure_unverified);
+        Ok((report, None))
     }
 
     fn build_artifacts(
@@ -1663,6 +1744,37 @@ impl SearchOutOfCoreGenerationWriter {
         self.metadata_fields.extend(header.metadata.into_keys());
         self.metadata_field_bytes = prepared.next_field_bytes;
         self.last_id_memory = Some(prepared.last_id_memory);
+    }
+}
+
+pub(super) struct DeferredOffLeasePublish {
+    writer: SearchOutOfCoreGenerationWriter,
+    cleanup: Option<PreparedCleanup>,
+    cleanup_hint: PublishedCleanupHint,
+    keep_previous: bool,
+}
+
+impl DeferredOffLeasePublish {
+    pub(super) fn finish(mut self, report: &mut SearchOutOfCoreGenerationBuildReport) {
+        let cleanup = self.cleanup.take().map(|cleanup| {
+            cleanup.run_off_lease_after_publish(
+                &self.writer.root,
+                self.writer.options.cleanup_options,
+                &self.writer.task_context,
+                &self.writer.options.analyzer_lexicon,
+                &self.cleanup_hint,
+                self.keep_previous,
+            )
+        });
+        self.writer.reserved_generation.take();
+        let cleanup_pending_stages = usize::from(self.writer.stage.cleanup());
+        report.cleanup_deleted_files = cleanup.as_ref().map_or(0, |c| c.deleted_files);
+        report.cleanup_pending_files = cleanup.as_ref().map_or(0, |c| c.pending_files);
+        report.cleanup_pending_stages = cleanup_pending_stages;
+        report.cleanup_retry_required = cleanup.as_ref().is_some_and(|c| c.retry_required)
+            || cleanup_pending_stages != 0;
+        report.cleanup_closure_unverified =
+            cleanup.as_ref().is_some_and(|c| c.closure_unverified);
     }
 }
 

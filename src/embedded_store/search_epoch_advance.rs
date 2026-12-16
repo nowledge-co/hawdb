@@ -18,7 +18,7 @@ impl EmbeddedStoreHandle {
         &self,
         target_graph_commit_epoch: u64,
     ) -> Result<SearchProjectionEpochAdvanceReport> {
-        let _permit = self.admit_typed_maintenance(RuntimeWorkPriority::Background, 0, 1)?;
+        let _permit = self.admit_metadata_epoch_advance()?;
         self.write_store()?
             .advance_search_projection_source_epoch(target_graph_commit_epoch)
     }
@@ -79,20 +79,36 @@ impl EmbeddedStore {
     ) -> Result<SearchProjectionEpochAdvanceReport> {
         let target = target_graph_commit_epoch;
         if self.incremental_search_enabled() {
-            // A previous response may have been lost after publication.
-            self.refresh_incremental_search_reader()?;
-            let projection = self.out_of_core_search_projection().ok_or_else(|| {
-                HawDBError::Semantic("incremental search maintenance is not configured".into())
-            })?;
-            let source = projection.reader.source_graph_commit_epoch();
-            let checked = self.verify_search_projection_epoch_range(source, target)?;
-            let result = projection.reader.advance_source_graph_commit_epoch(target);
-            // Refresh even on error: never infer rollback from an error alone.
-            self.refresh_incremental_search_reader()?;
-            let mut report = result?;
-            report.checked_change_log_entries = checked.checked_change_log_entries;
-            report.allowed_relational_change_count = checked.allowed_relational_change_count;
-            return Ok(report);
+            const MAX_REBASE_RETRIES: usize = 8;
+            for attempt in 0..=MAX_REBASE_RETRIES {
+                // A previous response may have been lost after publication.
+                self.refresh_incremental_search_reader()?;
+                let projection = self.out_of_core_search_projection().ok_or_else(|| {
+                    HawDBError::Semantic("incremental search maintenance is not configured".into())
+                })?;
+                let source = projection.reader.source_graph_commit_epoch();
+                let checked = self.verify_search_projection_epoch_range(source, target)?;
+                let result = projection.reader.advance_source_graph_commit_epoch(target);
+                // Refresh even on error: never infer rollback from an error alone.
+                self.refresh_incremental_search_reader()?;
+                match result {
+                    Ok(mut report) => {
+                        report.checked_change_log_entries = checked.checked_change_log_entries;
+                        report.allowed_relational_change_count =
+                            checked.allowed_relational_change_count;
+                        return Ok(report);
+                    }
+                    Err(HawDBError::TransactionConflict { .. })
+                        if attempt < MAX_REBASE_RETRIES =>
+                    {
+                        // Concurrent compaction published a new manifest between
+                        // refresh and selector commit; refresh and retry against
+                        // the new head under write_store exclusion (#2379).
+                        continue;
+                    }
+                    Err(error) => return Err(error),
+                }
+            }
         }
         let projection = require_search_projection_mut(&mut self.active_search_projection)?;
         let durable = projection

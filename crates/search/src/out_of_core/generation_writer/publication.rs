@@ -51,11 +51,44 @@ pub(super) enum ActiveManifestUpdate {
         first_segment_id: u64,
         last_segment_id: u64,
         segment_count: usize,
+        selected_segment_ids: Vec<u64>,
+        expected_mutation_run_generations: Vec<u64>,
         target_level: u32,
         expected_document_count: usize,
         expected_documents_digest: u64,
         mutation_rewrite: Option<CompactionMutationRewrite>,
     },
+}
+
+pub(super) struct PreencodedMutation {
+    file: Name,
+    len: u64,
+    checksum: u64,
+    reference: hawdb_storage::immutable_object::ObjectReference,
+    encoded: json::EncodedManifest,
+}
+
+pub(super) struct PresealedStage {
+    descriptor_file: Name,
+    payload_file: Name,
+    metadata_payload_file: Name,
+    vector_payload_file: Name,
+    layout_file: Name,
+    lexical_manifest_file: Name,
+    descriptor_seal: super::io::ArtifactSeal,
+    descriptor_checksum: u64,
+    payload_seal: super::io::ArtifactSeal,
+    metadata_seal: super::io::ArtifactSeal,
+    vector_seal: super::io::ArtifactSeal,
+    lexical_manifest_seal: super::io::ArtifactSeal,
+    lexical_manifest_checksum: u64,
+    lexical_artifact_seal: super::io::ArtifactSeal,
+    rabitq_seal: Option<super::io::ArtifactSeal>,
+    layout_len: u64,
+    layout_checksum: u64,
+    layout_reference: hawdb_storage::immutable_object::ObjectReference,
+    layout_bytes: json::EncodedManifest,
+    preencoded_mutation: Option<(u64, Option<PreencodedMutation>)>,
 }
 
 pub(super) struct PublishGenerationInput<'a> {
@@ -94,8 +127,10 @@ pub(crate) struct PublishedCleanupHint {
 }
 
 pub(super) struct PublishedGeneration {
+    pub(super) generation: u64,
     pub(super) content_published: bool,
     pub(super) lexical_generation: u64,
+    pub(super) source_graph_commit_epoch: Option<u64>,
     pub(super) manifest_bytes: u64,
     pub(super) generation_bytes: u64,
     pub(super) document_count: usize,
@@ -136,16 +171,35 @@ pub(super) fn publish_generation(
     task: &RuntimeTaskContext,
 ) -> Result<PublishedGeneration> {
     let root = input.root;
-    install_generation(input, memory, task)?.publish(root, memory, task)
+    install_generation(input, None, memory, task)?.publish(root, memory, task)
 }
 
-pub(super) fn install_generation(
+pub(super) fn publish_presealed_generation(
     input: PublishGenerationInput<'_>,
+    presealed: PresealedStage,
     memory: &BuildMemory,
     task: &RuntimeTaskContext,
-) -> Result<InstalledGeneration> {
+) -> Result<PublishedGeneration> {
+    let root = input.root;
+    install_generation(input, Some(presealed), memory, task)?.publish(root, memory, task)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn preseal_stage(
+    stage: &Path,
+    generation: u64,
+    layout: &SearchOutOfCoreLayoutBody,
+    lexical_artifact_name: &str,
+    rabitq: Option<&VectorGenerationArtifact>,
+    payload_bytes: u64,
+    metadata_payload_bytes: u64,
+    vector_payload_bytes: u64,
+    mutations: Option<&super::delta::mutation::Prepared>,
+    active_manifest_update: Option<&ActiveManifestUpdate>,
+    memory: &BuildMemory,
+    task: &RuntimeTaskContext,
+) -> Result<PresealedStage> {
     let io = GenerationIo::new(memory, task);
-    let generation = input.generation;
     let descriptor_file = Name::generated("search_projection_segments.", generation, memory, task)?;
     let payload_file = Name::generated(
         "search_projection_segment_payloads.",
@@ -174,28 +228,20 @@ pub(super) fn install_generation(
     let lexical_manifest_file =
         Name::generated("search_lexical.manifest.", generation, memory, task)?;
 
-    let descriptor_source = io.path(input.stage, Path::new(SEARCH_SEGMENT_DESCRIPTOR_FILE))?;
-    let payload_source = io.path(input.stage, Path::new(SEARCH_SEGMENT_PAYLOAD_FILE))?;
-    let metadata_source = io.path(input.stage, Path::new(STAGE_METADATA_FILE))?;
-    let vector_source = io.path(input.stage, Path::new(STAGE_VECTOR_FILE))?;
-    let lexical_artifact_source = io.path(input.stage, Path::new(input.lexical_artifact_name))?;
-    let lexical_manifest_source = io.path(input.stage, Path::new(LEXICAL_MANIFEST_FILE))?;
+    let descriptor_source = io.path(stage, Path::new(SEARCH_SEGMENT_DESCRIPTOR_FILE))?;
+    let payload_source = io.path(stage, Path::new(SEARCH_SEGMENT_PAYLOAD_FILE))?;
+    let metadata_source = io.path(stage, Path::new(STAGE_METADATA_FILE))?;
+    let vector_source = io.path(stage, Path::new(STAGE_VECTOR_FILE))?;
+    let lexical_artifact_source = io.path(stage, Path::new(lexical_artifact_name))?;
+    let lexical_manifest_source = io.path(stage, Path::new(LEXICAL_MANIFEST_FILE))?;
     let (descriptor_seal, descriptor_checksum) = io.seal_with_checksum(&descriptor_source)?;
-    let descriptor_len = descriptor_seal.length;
     let payload_seal = io.seal(&payload_source)?;
-    let payload_len = payload_seal.length;
     let metadata_seal = io.seal(&metadata_source)?;
-    let metadata_payload_len = metadata_seal.length;
     let vector_seal = io.seal(&vector_source)?;
-    let vector_payload_len = vector_seal.length;
     for (name, actual, expected) in [
-        ("document", payload_len, input.payload_bytes),
-        (
-            "metadata",
-            metadata_payload_len,
-            input.metadata_payload_bytes,
-        ),
-        ("vector", vector_payload_len, input.vector_payload_bytes),
+        ("document", payload_seal.length, payload_bytes),
+        ("metadata", metadata_seal.length, metadata_payload_bytes),
+        ("vector", vector_seal.length, vector_payload_bytes),
     ] {
         if actual != expected {
             return Err(HawDBError::Storage(format!(
@@ -205,31 +251,95 @@ pub(super) fn install_generation(
     }
     let (lexical_manifest_seal, lexical_manifest_checksum) =
         io.seal_with_checksum(&lexical_manifest_source)?;
-    let lexical_manifest_len = lexical_manifest_seal.length;
     let lexical_artifact_seal = io.seal(&lexical_artifact_source)?;
-    let lexical_artifact_len = lexical_artifact_seal.length;
-    let layout = json::prepare(
-        input.layout,
+    let rabitq_seal = rabitq
+        .map(|artifact| -> Result<_> {
+            let seal = io.seal(&io.path(stage, artifact.file_name.as_ref())?)?;
+            #[cfg(feature = "vector-search")]
+            super::super::vector_reader::remember_vector_checksum(
+                seal.reference,
+                artifact.artifact_checksum,
+            );
+            Ok(seal)
+        })
+        .transpose()?;
+    let prepared_layout = json::prepare(
+        layout,
         u64::MAX,
         Some(task),
         "search out-of-core layout",
     )?;
-    let compaction_rewrite = match input.active_manifest_update {
+    let layout_len = prepared_layout.len() as u64;
+    let layout_checksum = prepared_layout.checksum();
+    let layout_reference = prepared_layout.artifact_reference(task)?;
+    let layout_bytes = prepared_layout.encode(memory, task)?;
+
+    let preencoded_mutation = if mutations.is_some()
+        || matches!(
+            active_manifest_update,
+            Some(ActiveManifestUpdate::Compact {
+                mutation_rewrite: Some(_),
+                ..
+            })
+        ) {
+        Some((
+            generation,
+            preencode_mutation_body(
+                generation,
+                mutations,
+                active_manifest_update,
+                memory,
+                task,
+            )?,
+        ))
+    } else {
+        None
+    };
+
+    Ok(PresealedStage {
+        descriptor_file,
+        payload_file,
+        metadata_payload_file,
+        vector_payload_file,
+        layout_file,
+        lexical_manifest_file,
+        descriptor_seal,
+        descriptor_checksum,
+        payload_seal,
+        metadata_seal,
+        vector_seal,
+        lexical_manifest_seal,
+        lexical_manifest_checksum,
+        lexical_artifact_seal,
+        rabitq_seal,
+        layout_len,
+        layout_checksum,
+        layout_reference,
+        layout_bytes,
+        preencoded_mutation,
+    })
+}
+
+fn preencode_mutation_body(
+    generation: u64,
+    mutations: Option<&super::delta::mutation::Prepared>,
+    active_manifest_update: Option<&ActiveManifestUpdate>,
+    memory: &BuildMemory,
+    task: &RuntimeTaskContext,
+) -> Result<Option<PreencodedMutation>> {
+    let compaction_rewrite = match active_manifest_update {
         Some(ActiveManifestUpdate::Compact {
             mutation_rewrite, ..
         }) => mutation_rewrite.as_ref(),
         _ => None,
     };
-    let mutation_entries = input
-        .mutations
+    let mutation_entries = mutations
         .map(|mutation| mutation.entries.as_slice())
         .or_else(|| compaction_rewrite.map(|rewrite| rewrite.entries.as_slice()));
-    let mutation_analyzer_digest = input
-        .mutations
+    let mutation_analyzer_digest = mutations
         .map(|mutation| mutation.analyzer_digest)
         .or_else(|| compaction_rewrite.map(|rewrite| rewrite.analyzer_digest));
-    let mutation_max_run_bytes = input
-        .mutations
+    let mutation_max_run_bytes = mutations
         .map(|mutation| mutation.max_run_bytes)
         .or_else(|| compaction_rewrite.map(|rewrite| rewrite.max_run_bytes));
     if mutation_entries.is_some()
@@ -241,10 +351,15 @@ pub(super) fn install_generation(
     }
     let mutation_analyzer_digest = mutation_analyzer_digest.unwrap_or_default();
     let mutation_max_run_bytes = mutation_max_run_bytes.unwrap_or_default();
-    let mutation_name = mutation_entries
-        .filter(|entries| !entries.is_empty())
-        .map(|_| Name::generated("search_projection_mutation_run.", generation, memory, task))
-        .transpose()?;
+    let reopen_budget = mutations
+        .map(|mutation| &mutation.reopen_budget)
+        .or_else(|| compaction_rewrite.map(|rewrite| &rewrite.reopen_budget));
+    if let (Some(budget), Some(entries)) = (reopen_budget, mutation_entries) {
+        budget.admit_entries(entries)?;
+    }
+    let Some(entries) = mutation_entries.filter(|entries| !entries.is_empty()) else {
+        return Ok(None);
+    };
     #[derive(serde::Serialize)]
     struct MutationBody<'a> {
         format: &'static str,
@@ -252,32 +367,92 @@ pub(super) fn install_generation(
         analyzer_digest: u64,
         entries: &'a [crate::out_of_core::mutation_run::SearchMutationRunEntry],
     }
-    let mutation_body = mutation_entries
-        .filter(|entries| !entries.is_empty())
-        .map(|entries| MutationBody {
-            format: crate::out_of_core::mutation_run::MUTATION_RUN_FORMAT,
-            generation,
-            analyzer_digest: mutation_analyzer_digest,
-            entries,
-        });
-    let mutation_bytes = mutation_body
-        .as_ref()
-        .map(|body| {
-            json::prepare(
-                body,
-                mutation_max_run_bytes,
-                Some(task),
-                "search mutation run",
-            )
-        })
-        .transpose()?;
-    let reopen_budget = input
-        .mutations
-        .map(|mutation| &mutation.reopen_budget)
-        .or_else(|| compaction_rewrite.map(|rewrite| &rewrite.reopen_budget));
-    if let (Some(budget), Some(entries)) = (reopen_budget, mutation_entries) {
-        budget.admit_entries(entries)?;
-    }
+    let file = Name::generated("search_projection_mutation_run.", generation, memory, task)?;
+    let body = MutationBody {
+        format: crate::out_of_core::mutation_run::MUTATION_RUN_FORMAT,
+        generation,
+        analyzer_digest: mutation_analyzer_digest,
+        entries,
+    };
+    let prepared = json::prepare(
+        &body,
+        mutation_max_run_bytes,
+        Some(task),
+        "search mutation run",
+    )?;
+    let len = prepared.len() as u64;
+    let checksum = prepared.checksum();
+    let reference = prepared.artifact_reference(task)?;
+    let encoded = prepared.encode(memory, task)?;
+    Ok(Some(PreencodedMutation {
+        file,
+        len,
+        checksum,
+        reference,
+        encoded,
+    }))
+}
+
+pub(super) fn install_generation(
+    input: PublishGenerationInput<'_>,
+    presealed: Option<PresealedStage>,
+    memory: &BuildMemory,
+    task: &RuntimeTaskContext,
+) -> Result<InstalledGeneration> {
+    let io = GenerationIo::new(memory, task);
+    let stage_generation = input.generation;
+    let presealed = match presealed {
+        Some(presealed) => presealed,
+        None => preseal_stage(
+            input.stage,
+            stage_generation,
+            input.layout,
+            input.lexical_artifact_name,
+            input.rabitq,
+            input.payload_bytes,
+            input.metadata_payload_bytes,
+            input.vector_payload_bytes,
+            input.mutations,
+            input.active_manifest_update,
+            memory,
+            task,
+        )?,
+    };
+    let PresealedStage {
+        descriptor_file,
+        payload_file,
+        metadata_payload_file,
+        vector_payload_file,
+        layout_file,
+        lexical_manifest_file,
+        descriptor_seal,
+        descriptor_checksum,
+        payload_seal,
+        metadata_seal,
+        vector_seal,
+        lexical_manifest_seal,
+        lexical_manifest_checksum,
+        lexical_artifact_seal,
+        rabitq_seal,
+        layout_len,
+        layout_checksum,
+        layout_reference,
+        layout_bytes,
+        mut preencoded_mutation,
+    } = presealed;
+    let descriptor_len = descriptor_seal.length;
+    let payload_len = payload_seal.length;
+    let metadata_payload_len = metadata_seal.length;
+    let vector_payload_len = vector_seal.length;
+    let lexical_manifest_len = lexical_manifest_seal.length;
+    let lexical_artifact_len = lexical_artifact_seal.length;
+
+    let descriptor_source = io.path(input.stage, Path::new(SEARCH_SEGMENT_DESCRIPTOR_FILE))?;
+    let payload_source = io.path(input.stage, Path::new(SEARCH_SEGMENT_PAYLOAD_FILE))?;
+    let metadata_source = io.path(input.stage, Path::new(STAGE_METADATA_FILE))?;
+    let vector_source = io.path(input.stage, Path::new(STAGE_VECTOR_FILE))?;
+    let lexical_artifact_source = io.path(input.stage, Path::new(input.lexical_artifact_name))?;
+    let lexical_manifest_source = io.path(input.stage, Path::new(LEXICAL_MANIFEST_FILE))?;
     // Keep decoded ownership admitted after the branch moves its vectors into
     // the final manifest. This guard precedes every payload it accounts for.
     let mut _active_decode = None;
@@ -296,7 +471,16 @@ pub(super) fn install_generation(
         )?);
         SearchOutOfCoreManifestBody::decode_with_context(&active_bytes.bytes, Some(task))
     };
+    let max_epoch = |a: Option<u64>, b: Option<u64>| match (a, b) {
+        (Some(x), Some(y)) => Some(x.max(y)),
+        (Some(x), None) | (None, Some(x)) => Some(x),
+        (None, None) => None,
+    };
     let mut mutation_runs = Vec::new();
+    let mut rebased_extra_runs = Vec::new();
+    let mut commit_generation = stage_generation;
+    let mut published_source_epoch = input.source_graph_commit_epoch;
+    let mut published_import_epoch = input.import_source_graph_commit_epoch;
     let resident_snapshot = input.resident_snapshot;
     let resident_snapshot_absent = input.resident_snapshot_absent;
     let (mut segments, document_count, documents_digest, segment_id, level, compact_range) =
@@ -385,6 +569,8 @@ pub(super) fn install_generation(
                 first_segment_id,
                 last_segment_id,
                 segment_count,
+                selected_segment_ids,
+                expected_mutation_run_generations,
                 target_level,
                 expected_document_count,
                 expected_documents_digest,
@@ -396,32 +582,51 @@ pub(super) fn install_generation(
                     ));
                 }
                 let active = load_active(&mut _active_decode)?;
-                if active.generation != *expected_generation {
+                let rebased = active.generation != *expected_generation;
+                if active.generation < *expected_generation {
                     return Err(super::generation_changed(
                         *expected_generation,
                         active.generation,
                     ));
                 }
-                let start = active
+                let Some(start) = active
                     .segments
                     .iter()
                     .position(|segment| segment.segment_id == *first_segment_id)
-                    .ok_or_else(|| {
-                        HawDBError::Storage(
+                else {
+                    return if rebased {
+                        Err(super::generation_changed(
+                            *expected_generation,
+                            active.generation,
+                        ))
+                    } else {
+                        Err(HawDBError::Storage(
                             "search segment compaction first source segment is no longer active"
                                 .into(),
-                        )
-                    })?;
+                        ))
+                    };
+                };
                 let end = start.checked_add(*segment_count).ok_or_else(|| {
                     HawDBError::Storage("search segment compaction range overflows".into())
                 })?;
                 if end > active.segments.len()
                     || active.segments[end - 1].segment_id != *last_segment_id
+                    || !active.segments[start..end]
+                        .iter()
+                        .map(|segment| segment.segment_id)
+                        .eq(selected_segment_ids.iter().copied())
                 {
-                    return Err(HawDBError::Storage(
-                        "search segment compaction selection is no longer active and contiguous"
-                            .into(),
-                    ));
+                    return if rebased {
+                        Err(super::generation_changed(
+                            *expected_generation,
+                            active.generation,
+                        ))
+                    } else {
+                        Err(HawDBError::Storage(
+                            "search segment compaction selection is no longer active and contiguous"
+                                .into(),
+                        ))
+                    };
                 }
                 let selected = &active.segments[start..end];
                 // Crisis selection may cross levels, but only for a pair.
@@ -446,6 +651,59 @@ pub(super) fn install_generation(
                             .into(),
                     ));
                 }
+                if rebased {
+                    // Reject rebase if any baseline mutation run was rewritten/removed
+                    // or if any concurrently added mutation run retracts a document in
+                    // the compacted range [first_segment_id..=last_segment_id] (#2379).
+                    for expected_run_gen in expected_mutation_run_generations {
+                        if !active
+                            .mutation_runs
+                            .iter()
+                            .any(|run| run.generation == *expected_run_gen)
+                        {
+                            return Err(super::generation_changed(
+                                *expected_generation,
+                                active.generation,
+                            ));
+                        }
+                    }
+                    let selected_set: std::collections::BTreeSet<u64> =
+                        selected_segment_ids.iter().copied().collect();
+                    for run in &active.mutation_runs {
+                        if !expected_mutation_run_generations.contains(&run.generation) {
+                            if super::super::mutation_run::run_targets_any_segment(
+                                input.root,
+                                run,
+                                &selected_set,
+                                memory,
+                                task,
+                            )? {
+                                return Err(super::generation_changed(
+                                    *expected_generation,
+                                    active.generation,
+                                ));
+                            }
+                            if mutation_rewrite.is_some() {
+                                rebased_extra_runs.push(run.clone());
+                            }
+                        }
+                    }
+                }
+                commit_generation = active
+                    .generation
+                    .max(stage_generation.saturating_sub(1))
+                    .checked_add(1)
+                    .ok_or_else(|| {
+                        HawDBError::Storage("search out-of-core generation overflow".into())
+                    })?;
+                published_source_epoch = max_epoch(
+                    input.source_graph_commit_epoch,
+                    active.source_graph_commit_epoch,
+                );
+                published_import_epoch = max_epoch(
+                    input.import_source_graph_commit_epoch,
+                    active.import_source_graph_commit_epoch,
+                );
                 let segment_id = active
                     .segments
                     .iter()
@@ -494,29 +752,22 @@ pub(super) fn install_generation(
             payload: super::super::ArtifactObject::from_reference(payload_seal.reference)?,
             metadata: super::super::ArtifactObject::from_reference(metadata_seal.reference)?,
             vector: super::super::ArtifactObject::from_reference(vector_seal.reference)?,
-            layout: super::super::ArtifactObject::from_reference(layout.artifact_reference(task)?)?,
+            layout: super::super::ArtifactObject::from_reference(layout_reference)?,
             lexical_manifest: super::super::ArtifactObject::from_reference(
                 lexical_manifest_seal.reference,
             )?,
             lexical_payload: super::super::ArtifactObject::from_reference(
                 lexical_artifact_seal.reference,
             )?,
-            rabitq: input
-                .rabitq
-                .map(|artifact| -> Result<_> {
-                    let seal = io.seal(&io.path(input.stage, artifact.file_name.as_ref())?)?;
-                    #[cfg(feature = "vector-search")]
-                    super::super::vector_reader::remember_vector_checksum(
-                        seal.reference,
-                        artifact.artifact_checksum,
-                    );
+            rabitq: rabitq_seal
+                .map(|seal| {
                     super::super::ArtifactObject::from_reference(seal.reference)
                 })
                 .transpose()?,
         },
         segment_id,
         level,
-        generation,
+        generation: stage_generation,
         descriptor_file: descriptor_file.as_str().to_string(),
         descriptor_len,
         descriptor_checksum,
@@ -527,8 +778,8 @@ pub(super) fn install_generation(
         vector_payload_file: vector_payload_file.as_str().to_string(),
         vector_payload_len,
         layout_file: layout_file.as_str().to_string(),
-        layout_len: layout.len() as u64,
-        layout_checksum: layout.checksum(),
+        layout_len,
+        layout_checksum,
         lexical_manifest_file: lexical_manifest_file.as_str().to_string(),
         lexical_manifest_len,
         lexical_manifest_checksum,
@@ -590,8 +841,36 @@ pub(super) fn install_generation(
         None if !publish_content => {}
         None => segments.push(new_segment),
     }
-    let _mutation_reference_memory = match (&mutation_name, &mutation_bytes, mutation_entries) {
-        (Some(name), Some(encoded), Some(entries)) => {
+    let mutation_artifact = match preencoded_mutation.take() {
+        Some((encoded_gen, encoded)) if encoded_gen == commit_generation => encoded,
+        _ => preencode_mutation_body(
+            commit_generation,
+            input.mutations,
+            input.active_manifest_update,
+            memory,
+            task,
+        )?,
+    };
+    let compaction_rewrite = match input.active_manifest_update {
+        Some(ActiveManifestUpdate::Compact {
+            mutation_rewrite, ..
+        }) => mutation_rewrite.as_ref(),
+        _ => None,
+    };
+    let mutation_entries = input
+        .mutations
+        .map(|mutation| mutation.entries.as_slice())
+        .or_else(|| compaction_rewrite.map(|rewrite| rewrite.entries.as_slice()));
+    let mutation_analyzer_digest = input
+        .mutations
+        .map(|mutation| mutation.analyzer_digest)
+        .or_else(|| compaction_rewrite.map(|rewrite| rewrite.analyzer_digest))
+        .unwrap_or_default();
+    for extra in rebased_extra_runs {
+        mutation_runs.push(extra);
+    }
+    let _mutation_reference_memory = match (&mutation_artifact, mutation_entries) {
+        (Some(encoded), Some(entries)) => {
             let capacity = crate::build_memory::checked_add(mutation_runs.len(), 1)?
                 .max(mutation_runs.capacity());
             let lease = memory.retained.reserve(crate::build_memory::checked_add(
@@ -599,7 +878,7 @@ pub(super) fn install_generation(
                     capacity,
                     std::mem::size_of::<super::super::SearchOutOfCoreMutationRunManifest>(),
                 )?,
-                name.as_str().len(),
+                encoded.file.as_str().len(),
             )?)?;
             mutation_runs.try_reserve_exact(1).map_err(|error| {
                 HawDBError::or_stop(&error, || {
@@ -612,13 +891,11 @@ pub(super) fn install_generation(
                 ));
             }
             mutation_runs.push(super::super::SearchOutOfCoreMutationRunManifest {
-                object: super::super::ArtifactObject::from_reference(
-                    encoded.artifact_reference(task)?,
-                )?,
-                generation,
-                file: name.as_str().to_owned(),
-                len: encoded.len() as u64,
-                checksum: encoded.checksum(),
+                object: super::super::ArtifactObject::from_reference(encoded.reference)?,
+                generation: commit_generation,
+                file: encoded.file.as_str().to_owned(),
+                len: encoded.len,
+                checksum: encoded.checksum,
                 entry_count: entries.len(),
                 analyzer_digest: mutation_analyzer_digest,
             });
@@ -640,16 +917,16 @@ pub(super) fn install_generation(
         format: OUT_OF_CORE_FORMAT.to_string(),
         format_version: super::super::manifest_version::BASE_VERSION,
         min_reader_version: super::super::manifest_version::BASE_VERSION,
-        generation,
+        generation: commit_generation,
         resident_snapshot,
         resident_snapshot_absent,
         segments,
         mutation_runs,
         document_count,
         documents_digest,
-        source_graph_commit_epoch: input.source_graph_commit_epoch,
+        source_graph_commit_epoch: published_source_epoch,
         content_source_graph_commit_epoch: None,
-        import_source_graph_commit_epoch: input.import_source_graph_commit_epoch,
+        import_source_graph_commit_epoch: published_import_epoch,
         embedding_model: input
             .embedding_manifest
             .map(|manifest| manifest.model.clone()),
@@ -693,7 +970,7 @@ pub(super) fn install_generation(
         payload_len,
         metadata_payload_len,
         vector_payload_len,
-        layout.len() as u64,
+        layout_len,
         lexical_manifest_len,
         lexical_artifact_len,
         input.rabitq.map_or(0, |artifact| artifact.artifact_bytes),
@@ -708,11 +985,7 @@ pub(super) fn install_generation(
     })
     .checked_add(manifest.len() as u64)
     .and_then(|bytes| {
-        bytes.checked_add(
-            mutation_bytes
-                .as_ref()
-                .map_or(0, |encoded| encoded.len() as u64),
-        )
+        bytes.checked_add(mutation_artifact.as_ref().map_or(0, |encoded| encoded.len))
     })
     .ok_or_else(|| HawDBError::Storage("mutation generation size overflows".into()))?;
     if generation_bytes > input.max_generation_bytes {
@@ -722,7 +995,6 @@ pub(super) fn install_generation(
         )));
     }
 
-    let layout_bytes = layout.encode(memory, task)?;
     let manifest_bytes = manifest.encode(memory, task)?;
 
     let mut installed_root_entries = false;
@@ -764,77 +1036,91 @@ pub(super) fn install_generation(
         installed_root_entries = true;
 
         #[cfg(test)]
-        AFTER_CONTENT_INSTALL.with(|hook| {
+        let after_install_ran = AFTER_CONTENT_INSTALL.with(|hook| {
             let callback = hook.borrow_mut().take();
             if let Some(callback) = callback {
                 callback(input.root);
+                true
+            } else {
+                false
             }
         });
+        #[cfg(not(test))]
+        let after_install_ran = false;
+        let allow_cached = !after_install_ran;
 
-        io.verify_artifact(
+        io.verify_artifact_or_cached(
             &io.path(input.root, descriptor_file.as_ref())?,
             descriptor_len,
             objects.descriptor,
             Some(descriptor_checksum),
             "descriptor",
+            allow_cached,
         )?;
         if let Some(rabitq) = input.rabitq {
-            io.verify_artifact(
+            io.verify_artifact_or_cached(
                 &io.path(input.root, rabitq.file_name.as_ref())?,
                 rabitq.artifact_bytes,
                 objects.rabitq.expect("validated vector reference"),
                 Some(rabitq.artifact_checksum),
                 "RaBitQ artifact",
+                allow_cached,
             )?;
         }
-        io.verify_seal(
+        io.verify_seal_or_cached(
             &io.path(input.root, payload_file.as_ref())?,
             payload_seal,
             "document payload",
+            allow_cached,
         )?;
-        io.verify_seal(
+        io.verify_seal_or_cached(
             &io.path(input.root, metadata_payload_file.as_ref())?,
             metadata_seal,
             "metadata payload",
+            allow_cached,
         )?;
-        io.verify_seal(
+        io.verify_seal_or_cached(
             &io.path(input.root, vector_payload_file.as_ref())?,
             vector_seal,
             "vector payload",
+            allow_cached,
         )?;
-        io.verify_artifact(
+        io.verify_artifact_or_cached(
             &io.path(input.root, lexical_manifest_file.as_ref())?,
             lexical_manifest_len,
             objects.lexical_manifest,
             Some(lexical_manifest_checksum),
             "lexical manifest",
+            allow_cached,
         )?;
-        io.verify_seal(
+        io.verify_seal_or_cached(
             &io.path(input.root, Path::new(input.lexical_artifact_name))?,
             lexical_artifact_seal,
             "lexical artifact",
+            allow_cached,
         )?;
         io.verify_object(&io.path(input.root, layout_file.as_ref())?, objects.layout)?;
     }
-    if let (Some(name), Some(encoded)) = (&mutation_name, &mutation_bytes) {
-        let staged = io.path(input.stage, name.as_ref())?;
-        let published = io.path(input.root, name.as_ref())?;
+    if let Some(encoded) = &mutation_artifact {
+        let staged = io.path(input.stage, encoded.file.as_ref())?;
+        let published = io.path(input.root, encoded.file.as_ref())?;
         let mut file = io.native(&[&staged], || {
             hawdb_storage::file_io::OpenOptions::new()
                 .write(true)
                 .create_new(true)
                 .open(&*staged)
         })??;
-        encoded.write_to(&mut file, task)?;
+        use std::io::Write;
+        file.write_all(&encoded.encoded.bytes)?;
         file.sync_all()?;
         drop(file);
         io.link_no_dir_sync(&staged, &published)?;
         installed_root_entries = true;
         io.verify_artifact(
             &published,
-            encoded.len() as u64,
-            super::super::ArtifactObject::from_reference(encoded.artifact_reference(task)?)?,
-            Some(encoded.checksum()),
+            encoded.len,
+            super::super::ArtifactObject::from_reference(encoded.reference)?,
+            Some(encoded.checksum),
             "mutation run",
         )?;
     }
@@ -846,8 +1132,10 @@ pub(super) fn install_generation(
     }
 
     let publication = PublishedGeneration {
+        generation: commit_generation,
         content_published: publish_content,
         lexical_generation,
+        source_graph_commit_epoch: published_source_epoch,
         manifest_bytes: manifest_bytes.bytes.len() as u64,
         generation_bytes,
         document_count,

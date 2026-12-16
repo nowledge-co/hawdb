@@ -351,6 +351,13 @@ pub struct SearchOutOfCoreSegmentCompaction {
 }
 
 impl SearchOutOfCoreSegmentCompaction {
+    #[cfg(test)]
+    pub(super) fn into_prepared(
+        self,
+    ) -> Result<super::SearchOutOfCorePreparedGeneration> {
+        self.writer.prepare_publication()
+    }
+
     pub fn finish(self) -> Result<SearchOutOfCoreSegmentCompactionReport> {
         let build = window_throttle::observe(
             &self.root,
@@ -753,12 +760,24 @@ fn stage(
     // Keep dimension-only identity even when this batch has no vectors.
     writer.embedding_dimension = reader.manifest.embedding_dimension;
     writer.expected_active_generation = Some(reader.generation());
+    let selected_segment_ids = reader.manifest.segments[selection.start..selection.end]
+        .iter()
+        .map(|segment| segment.segment_id)
+        .collect();
+    let expected_mutation_run_generations = reader
+        .manifest
+        .mutation_runs
+        .iter()
+        .map(|run| run.generation)
+        .collect();
 
     writer.active_manifest_update = Some(ActiveManifestUpdate::Compact {
         expected_generation: reader.generation(),
         first_segment_id: selection.first_segment_id,
         last_segment_id: selection.last_segment_id,
         segment_count: selection.end - selection.start,
+        selected_segment_ids,
+        expected_mutation_run_generations,
         target_level: selection.target_level,
         expected_document_count: selection.logical_document_count,
         expected_documents_digest: selection.logical_documents_digest,

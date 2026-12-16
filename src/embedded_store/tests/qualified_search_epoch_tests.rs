@@ -256,6 +256,33 @@ fn qualified_out_of_core_open_refuses_a_graph_written_after_qualification_withou
     assert!(report.search_production_qualification_bound);
     assert!(!handle.storage_handle_poisoned().unwrap());
     drop(handle);
+
+    // Advance only the projection manifest generation via metadata epoch advance
+    // (`manifest.generation > segment.generation`) and confirm QualifiedOutOfCore
+    // open validation still succeeds cleanly (#2379 guardrail 2).
+    let epoch_only = {
+        let (writer, _) = EmbeddedStoreHandle::open_with_options(
+            EmbeddedStoreOpenOptions::graph_only(&graph_path, GraphMode::WritableCutover),
+        )
+        .unwrap();
+        writer
+            .query_with_report("CREATE (:Memory {id: 'epoch-only-advance'})")
+            .unwrap();
+        graph_epoch(&writer)
+    };
+    assert!(epoch_only > advanced_epoch);
+    let mut index = SearchIndex::open(&search_path).unwrap();
+    let advance_report = index.advance_source_graph_commit_epoch(epoch_only).unwrap();
+    assert!(advance_report.advanced);
+    drop(index);
+    let post_epoch_qualified = qualify(&search_path, root.join("spill"), epoch_only);
+    let (reopened_after_epoch, reopened_report) = EmbeddedStoreHandle::open_with_options(
+        qualified_options(&graph_path, &search_path, post_epoch_qualified),
+    )
+    .unwrap();
+    assert!(reopened_report.search_production_qualification_bound);
+    assert!(!reopened_after_epoch.storage_handle_poisoned().unwrap());
+    drop(reopened_after_epoch);
     std::fs::remove_dir_all(root).unwrap();
 }
 
