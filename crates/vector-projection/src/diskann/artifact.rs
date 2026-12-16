@@ -115,10 +115,103 @@ pub struct DiskAnnArtifactMetadata {
     pub entry_point: Option<u32>,
 }
 
+/// Shared, read-only mapped source handle for an already-verified `HDANN002`
+/// artifact. Cloning only increments the mapping reference count so
+/// incremental compaction can read base vectors and neighbor lists zero-copy.
+#[derive(Debug, Clone)]
+pub struct DiskAnnBaseSource {
+    contents: std::sync::Arc<Mmap>,
+    metadata: DiskAnnArtifactMetadata,
+}
+
+impl DiskAnnBaseSource {
+    pub fn metadata(&self) -> &DiskAnnArtifactMetadata {
+        &self.metadata
+    }
+
+    pub fn len(&self) -> usize {
+        self.metadata.node_count
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.metadata.node_count == 0
+    }
+
+    pub(super) fn record(&self, ordinal: u32) -> Result<&[u8]> {
+        if ordinal as usize >= self.metadata.node_count {
+            return Err(corrupt("DiskANN ordinal is outside its pinned graph"));
+        }
+        let stride = self.metadata.record_bytes()?;
+        let start = HEADER_BYTES + ordinal as usize * stride;
+        self.contents
+            .get(start..start + stride)
+            .ok_or_else(|| corrupt("DiskANN record exceeds its artifact"))
+    }
+
+    pub fn vector_slice(&self, ordinal: u32) -> Result<&[f32]> {
+        if !cfg!(target_endian = "little") {
+            return Err(configuration(
+                "mapped DiskANN vectors require a little-endian target",
+            ));
+        }
+        let dimension = self.metadata.dimension;
+        let record = self.record(ordinal)?;
+        let end = RECORD_PREFIX_BYTES + dimension * size_of::<f32>();
+        let bytes = record
+            .get(RECORD_PREFIX_BYTES..end)
+            .ok_or_else(|| corrupt("DiskANN record vector range exceeds record"))?;
+        if !(bytes.as_ptr() as usize).is_multiple_of(align_of::<f32>()) {
+            return Err(configuration(
+                "mapped DiskANN base vector has unaligned storage",
+            ));
+        }
+        // SAFETY: `FileDiskAnn::open_admitted_file` verified the complete
+        // length, checksum, and finiteness of every coordinate; alignment and
+        // endianness are checked above, and `Arc<Mmap>` keeps the mapping live
+        // and immutable for `&self`'s lifetime.
+        Ok(unsafe { std::slice::from_raw_parts(bytes.as_ptr().cast::<f32>(), dimension) })
+    }
+
+    pub(super) fn local_radius(&self, ordinal: u32) -> Result<f64> {
+        let record = self.record(ordinal)?;
+        let radius = read_f64(record, 8)?;
+        if !radius.is_finite() || radius <= 0.0 {
+            return Err(corrupt("DiskANN local radius must be positive and finite"));
+        }
+        Ok(radius)
+    }
+
+    pub(super) fn neighbors_into(&self, ordinal: u32, out: &mut Vec<u32>) -> Result<()> {
+        let record = self.record(ordinal)?;
+        let count = read_u32(record, 16)? as usize;
+        if count > self.metadata.max_degree || (self.metadata.node_count > 1 && count == 0) {
+            return Err(corrupt("DiskANN record degree exceeds its graph bound"));
+        }
+        let start = RECORD_PREFIX_BYTES + self.metadata.dimension * 4;
+        let bytes = record
+            .get(start..start + count * 4)
+            .ok_or_else(|| corrupt("DiskANN neighbor range exceeds record"))?;
+        out.clear();
+        out.reserve(count);
+        let mut previous = None;
+        for chunk in bytes.as_chunks::<4>().0 {
+            let neighbor = u32::from_le_bytes(*chunk);
+            if neighbor as usize >= self.metadata.node_count
+                || neighbor == ordinal
+                || previous.is_some_and(|prev| prev >= neighbor)
+            {
+                return Err(corrupt("DiskANN neighbor list is invalid"));
+            }
+            previous = Some(neighbor);
+            out.push(neighbor);
+        }
+        Ok(())
+    }
+}
+
 #[derive(Debug)]
 pub struct FileDiskAnn<R> {
-    contents: Mmap,
-    metadata: DiskAnnArtifactMetadata,
+    source: DiskAnnBaseSource,
     #[cfg(feature = "storage-io")]
     artifact_checksum: u32,
     _memory: R,
@@ -258,8 +351,10 @@ impl FileDiskAnn<()> {
         #[cfg(not(feature = "storage-io"))]
         let contents = unsafe { Mmap::map(&input)? };
         Ok(FileDiskAnn {
-            contents,
-            metadata,
+            source: DiskAnnBaseSource {
+                contents: std::sync::Arc::new(contents),
+                metadata,
+            },
             #[cfg(feature = "storage-io")]
             artifact_checksum: artifact_checksum.finish() as u32,
             _memory: memory,
@@ -268,23 +363,28 @@ impl FileDiskAnn<()> {
 }
 
 impl<R> FileDiskAnn<R> {
+    /// Clone a zero-copy, read-only mapping handle to this verified graph.
+    pub fn base_source(&self) -> DiskAnnBaseSource {
+        self.source.clone()
+    }
+
     /// Advises the OS to drop clean resident page-table entries for this
     /// immutable read-only DiskANN artifact mapping (`MADV_DONTNEED` on Unix).
     ///
-    /// Never applied to writable or private dirty mappings; `self.contents` is
+    /// Never applied to writable or private dirty mappings; `self.source.contents` is
     /// an immutable shared read-only `memmap2::Mmap`.
     pub fn release_pages(&self) {
-        crate::release_read_only_mapped_pages(&self.contents);
+        crate::release_read_only_mapped_pages(&self.source.contents);
     }
 
     #[cfg(all(test, target_os = "linux"))]
     pub(crate) fn mapped_range(&self) -> (usize, usize) {
-        let ptr = self.contents.as_ptr() as usize;
-        (ptr, ptr + self.contents.len())
+        let ptr = self.source.contents.as_ptr() as usize;
+        (ptr, ptr + self.source.contents.len())
     }
 
     pub fn metadata(&self) -> &DiskAnnArtifactMetadata {
-        &self.metadata
+        &self.source.metadata
     }
 
     /// Read the verified raw `f32` embedding for `id` directly from the mapped
@@ -344,7 +444,7 @@ impl<R> FileDiskAnn<R> {
     /// admitted verification. This grants no independent source authority.
     #[cfg(feature = "storage-io")]
     pub fn artifact_fingerprint(&self) -> (u64, u32) {
-        (self.contents.len() as u64, self.artifact_checksum)
+        (self.source.contents.len() as u64, self.artifact_checksum)
     }
 
     /// Copy a verified immutable graph into a private successor artifact.
@@ -358,14 +458,14 @@ impl<R> FileDiskAnn<R> {
         checkpoint(task)?;
         let metadata = DiskAnnArtifactMetadata {
             identity,
-            ..self.metadata
+            ..self.source.metadata
         };
         let header = metadata.encode()?;
         let mut checksum = Hasher::new();
         output.write_all(&header)?;
         checksum.update(&header);
-        for chunk in
-            self.contents[HEADER_BYTES..self.contents.len() - FOOTER_BYTES].chunks(VERIFY_BYTES)
+        for chunk in self.source.contents[HEADER_BYTES..self.source.contents.len() - FOOTER_BYTES]
+            .chunks(VERIFY_BYTES)
         {
             checkpoint(task)?;
             output.write_all(chunk)?;
@@ -378,14 +478,7 @@ impl<R> FileDiskAnn<R> {
     }
 
     fn record(&self, ordinal: u32) -> Result<&[u8]> {
-        if ordinal as usize >= self.metadata.node_count {
-            return Err(corrupt("DiskANN ordinal is outside its pinned graph"));
-        }
-        let stride = self.metadata.record_bytes()?;
-        let start = HEADER_BYTES + ordinal as usize * stride;
-        self.contents
-            .get(start..start + stride)
-            .ok_or_else(|| corrupt("DiskANN record exceeds its artifact"))
+        self.source.record(ordinal)
     }
 
     fn vector(
@@ -683,19 +776,19 @@ impl StreamingRecordValidator {
 
 impl<R> DiskAnnRead for FileDiskAnn<R> {
     fn len(&self) -> usize {
-        self.metadata.node_count
+        self.source.metadata.node_count
     }
     fn dimension(&self) -> usize {
-        self.metadata.dimension
+        self.source.metadata.dimension
     }
     fn metric(&self) -> VectorDistance {
-        self.metadata.metric
+        self.source.metadata.metric
     }
     fn max_degree(&self) -> usize {
-        self.metadata.max_degree
+        self.source.metadata.max_degree
     }
     fn entry_point(&self) -> Option<u32> {
-        self.metadata.entry_point
+        self.source.metadata.entry_point
     }
     fn ids_are_sorted(&self) -> bool {
         true

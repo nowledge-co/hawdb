@@ -4,6 +4,8 @@
 use super::*;
 use std::num::NonZeroUsize;
 
+mod incremental;
+
 /// Sampled local radii and the LS exponent affect construction, never queries.
 /// Radii are the mean Euclidean distances to the closest sampled neighbors.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -135,12 +137,19 @@ impl MappedVectors {
 }
 
 #[derive(Debug)]
-enum Vectors {
+enum IncrementalInserted {
     Owned(Vec<Vec<f32>>),
     Mapped(MappedVectors),
 }
 
-impl Vectors {
+impl IncrementalInserted {
+    fn len(&self) -> usize {
+        match self {
+            Self::Owned(vectors) => vectors.len(),
+            Self::Mapped(vectors) => vectors.len(),
+        }
+    }
+
     fn get(&self, ordinal: usize) -> Option<&[f32]> {
         match self {
             Self::Owned(vectors) => vectors.get(ordinal).map(Vec::as_slice),
@@ -158,6 +167,58 @@ impl Vectors {
                     + vectors.capacity() * size_of::<Vec<f32>>()
             }
             Self::Mapped(_) => 0,
+        }
+    }
+}
+
+#[derive(Debug)]
+struct IncrementalVectors {
+    base: DiskAnnBaseSource,
+    inserted: IncrementalInserted,
+    /// Maps each graph slot to its vector source: `< base.len()` reads
+    /// zero-copy from `base`, otherwise `inserted[slot - base.len()]`.
+    source_ordinals: Vec<u32>,
+}
+
+#[derive(Debug)]
+enum Vectors {
+    Owned(Vec<Vec<f32>>),
+    Mapped(MappedVectors),
+    Incremental(Box<IncrementalVectors>),
+}
+
+impl Vectors {
+    fn get(&self, ordinal: usize) -> Option<&[f32]> {
+        match self {
+            Self::Owned(vectors) => vectors.get(ordinal).map(Vec::as_slice),
+            Self::Mapped(vectors) => vectors.get(ordinal),
+            Self::Incremental(inc) => {
+                let &source = inc.source_ordinals.get(ordinal)?;
+                let base_len = inc.base.len();
+                if (source as usize) < base_len {
+                    inc.base.vector_slice(source).ok()
+                } else {
+                    inc.inserted.get(source as usize - base_len)
+                }
+            }
+        }
+    }
+
+    fn heap_bytes(&self) -> usize {
+        match self {
+            Self::Owned(vectors) => {
+                vectors
+                    .iter()
+                    .map(|vector| vector.capacity() * size_of::<f32>())
+                    .sum::<usize>()
+                    + vectors.capacity() * size_of::<Vec<f32>>()
+            }
+            Self::Mapped(_) => 0,
+            Self::Incremental(inc) => {
+                size_of::<IncrementalVectors>()
+                    + inc.source_ordinals.capacity() * size_of::<u32>()
+                    + inc.inserted.heap_bytes()
+            }
         }
     }
 }
@@ -541,26 +602,36 @@ impl DiskAnnIndex {
                 )?;
                 let neighbors = self.prune(ordinal, &scratch.visited, alpha, task)?;
                 self.nodes[ordinal as usize].neighbors = neighbors;
-                // Reverse links are pruned under the same metric and degree cap.
-                for position in 0..self.nodes[ordinal as usize].neighbors.len() {
-                    let other = self.nodes[ordinal as usize].neighbors[position];
-                    let mut candidates = Vec::with_capacity(config.max_degree + 1);
-                    candidates.extend_from_slice(&self.nodes[other as usize].neighbors);
-                    if candidates.contains(&ordinal) {
-                        continue;
-                    }
-                    candidates.push(ordinal);
-                    if candidates.len() < config.max_degree {
-                        // Room left: a reverse link is just appended (the
-                        // standard Vamana rule); only a full list is pruned.
-                        candidates.sort_unstable();
-                        self.nodes[other as usize].neighbors = candidates;
-                        continue;
-                    }
-                    self.nodes[other as usize].neighbors =
-                        self.prune(other, &candidates, alpha, task)?;
-                }
+                self.append_reverse_links(ordinal, config.max_degree, alpha, task)?;
             }
+        }
+        Ok(())
+    }
+
+    pub(super) fn append_reverse_links(
+        &mut self,
+        ordinal: u32,
+        max_degree: usize,
+        alpha: f64,
+        task: Option<&RuntimeTaskContext>,
+    ) -> Result<()> {
+        // Reverse links are pruned under the same metric and degree cap.
+        for position in 0..self.nodes[ordinal as usize].neighbors.len() {
+            let other = self.nodes[ordinal as usize].neighbors[position];
+            let mut candidates = Vec::with_capacity(max_degree + 1);
+            candidates.extend_from_slice(&self.nodes[other as usize].neighbors);
+            if candidates.contains(&ordinal) {
+                continue;
+            }
+            candidates.push(ordinal);
+            if candidates.len() < max_degree {
+                // Room left: a reverse link is just appended (the
+                // standard Vamana rule); only a full list is pruned.
+                candidates.sort_unstable();
+                self.nodes[other as usize].neighbors = candidates;
+                continue;
+            }
+            self.nodes[other as usize].neighbors = self.prune(other, &candidates, alpha, task)?;
         }
         Ok(())
     }
