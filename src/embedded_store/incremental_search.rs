@@ -1455,40 +1455,60 @@ impl EmbeddedStore {
         permit: std::sync::Arc<RuntimePermit>,
         caller: &RuntimeTaskContext,
     ) -> Result<SearchProjectionDeltaReport> {
-        // A previous response may have been lost after publication. Re-read the
-        // durable head before retrying instead of assuming that it rolled back.
-        self.refresh_incremental_search_reader()?;
-        let projection = self.out_of_core_search_projection_mut().ok_or_else(|| {
-            HawDBError::Semantic("incremental search maintenance is not configured".into())
-        })?;
-        let (_, options) = projection.maintenance.as_ref().ok_or_else(|| {
-            HawDBError::Semantic("qualified search cannot publish maintenance deltas".into())
-        })?;
-        // The configured working memory caps the permit's reservation. Owning
-        // the permit lets cleanup verify under it (#1755): a governor-bound
-        // task without its permit forms no read admission, so every embedded
-        // incremental publication used to refuse its generation cleanup.
-        // The caller's deadline and cancellation bound the build; the plain
-        // entry points pass a default context.
-        let task =
-            caller
-                .clone()
-                .with_memory_reservation(hawdb_core::RuntimeMemoryReservation::new(
-                    options.working_memory_bytes.get(),
-                    0,
-                ));
-        let result = SearchGenerationAdmission::from_permit(permit.clone())
-            .prepare_update_with_context(
-                &projection.reader,
-                delta,
-                options.build_options.clone(),
-                task,
-            )?
-            .finish();
-        self.refresh_incremental_search_reader()?;
-        let (report, _, _) = result?;
-        self.maybe_micro_compact_incremental_search(permit, caller);
-        Ok(report)
+        const MAX_COMPACTION_REBASE_RETRIES: usize = 4;
+        for attempt in 0..=MAX_COMPACTION_REBASE_RETRIES {
+            // A previous response may have been lost after publication. Re-read the
+            // durable head before retrying instead of assuming that it rolled back.
+            self.refresh_incremental_search_reader()?;
+            let result = {
+                let projection = self.out_of_core_search_projection_mut().ok_or_else(|| {
+                    HawDBError::Semantic("incremental search maintenance is not configured".into())
+                })?;
+                let (_, options) = projection.maintenance.as_ref().ok_or_else(|| {
+                    HawDBError::Semantic(
+                        "qualified search cannot publish maintenance deltas".into(),
+                    )
+                })?;
+                // The configured working memory caps the permit's reservation. Owning
+                // the permit lets cleanup verify under it (#1755): a governor-bound
+                // task without its permit forms no read admission, so every embedded
+                // incremental publication used to refuse its generation cleanup.
+                // The caller's deadline and cancellation bound the build; the plain
+                // entry points pass a default context.
+                let task = caller.clone().with_memory_reservation(
+                    hawdb_core::RuntimeMemoryReservation::new(
+                        options.working_memory_bytes.get(),
+                        0,
+                    ),
+                );
+                SearchGenerationAdmission::from_permit(permit.clone())
+                    .prepare_update_with_context(
+                        &projection.reader,
+                        delta.clone(),
+                        options.build_options.clone(),
+                        task,
+                    )?
+                    .finish()
+            };
+            self.refresh_incremental_search_reader()?;
+            match result {
+                Ok((report, _, _)) => {
+                    self.maybe_micro_compact_incremental_search(permit, caller);
+                    return Ok(report);
+                }
+                Err(HawDBError::TransactionConflict { ref key, .. })
+                    if key == "search projection base changed"
+                        && attempt < MAX_COMPACTION_REBASE_RETRIES =>
+                {
+                    // Background compaction published a new manifest generation
+                    // between refresh and commit under write_store exclusion;
+                    // refresh to the compacted head and rebuild the delta (#2379).
+                    continue;
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        unreachable!("compaction rebase retry loop always returns")
     }
 
     /// Best-effort bounded L0/L1 micro-compaction after burst incremental

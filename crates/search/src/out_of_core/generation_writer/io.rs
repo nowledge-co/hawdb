@@ -28,7 +28,8 @@ use hawdb_storage::durability::{
 };
 use hawdb_storage::file_io::{self as fs, File, OpenOptions};
 use hawdb_storage::immutable_object::{
-    record_verified_file, ObjectKind, ObjectReference, ObjectReferenceWriter, VerifiedFileStamp,
+    record_verified_file, verified_file_unchanged, ObjectKind, ObjectReference,
+    ObjectReferenceWriter, VerifiedFileStamp,
 };
 #[cfg(test)]
 use std::cell::Cell;
@@ -106,11 +107,15 @@ impl<'a> GenerationIo<'a> {
         Self { memory, task }
     }
 
-    pub(super) fn path(&self, root: &Path, name: &Path) -> Result<OwnedPath> {
+    pub(in crate::out_of_core) fn path(&self, root: &Path, name: &Path) -> Result<OwnedPath> {
         OwnedPath::join(root, name, self.memory, self.task)
     }
 
-    pub(super) fn native<T>(&self, paths: &[&Path], work: impl FnOnce() -> T) -> Result<T> {
+    pub(in crate::out_of_core) fn native<T>(
+        &self,
+        paths: &[&Path],
+        work: impl FnOnce() -> T,
+    ) -> Result<T> {
         checkpoint(self.task)?;
         let bytes = paths.iter().try_fold(0, |bytes, path| {
             checked_add(bytes, native_path::bytes(path)?)
@@ -193,7 +198,10 @@ impl<'a> GenerationIo<'a> {
     pub(in crate::out_of_core) fn seal(&self, path: &Path) -> Result<ArtifactSeal> {
         let _buffer = self.memory.spool.reserve(SPOOL_BUFFER_BYTES)?;
         let mut file = self.native(&[path], || File::open(path))??;
-        self.seal_file_admitted(&mut file)
+        let stamp = VerifiedFileStamp::capture(&file);
+        let seal = self.seal_file_admitted(&mut file)?;
+        remember_verified(seal.reference, stamp, &file);
+        Ok(seal)
     }
 
     /// Capture the staged checksum and producer reference from the same read.
@@ -201,8 +209,10 @@ impl<'a> GenerationIo<'a> {
         let _buffer = self.memory.spool.reserve(SPOOL_BUFFER_BYTES)?;
         let mut file = self.native(&[path], || File::open(path))??;
         let expected = file.metadata()?.len();
+        let stamp = VerifiedFileStamp::capture(&file);
         let mut checksum = Crc32cHasher::new();
         let seal = seal_reader(&mut file, expected, self.task, Some(&mut checksum))?;
+        remember_verified(seal.reference, stamp, &file);
         Ok((seal, checksum.finish()))
     }
 
@@ -278,6 +288,44 @@ impl<'a> GenerationIo<'a> {
             }
             Ok(())
         })
+    }
+
+    pub(super) fn verify_seal_or_cached(
+        &self,
+        path: &Path,
+        expected: ArtifactSeal,
+        name: &str,
+        allow_cached: bool,
+    ) -> Result<()> {
+        if allow_cached {
+            let file = self.native(&[path], || File::open(path))??;
+            if file.metadata()?.len() == expected.length
+                && verified_file_unchanged(expected.reference, &file)
+            {
+                return Ok(());
+            }
+        }
+        self.verify_seal(path, expected, name)
+    }
+
+    pub(super) fn verify_artifact_or_cached(
+        &self,
+        path: &Path,
+        expected_len: u64,
+        object: super::super::ArtifactObject,
+        expected_checksum: Option<u64>,
+        name: &str,
+        allow_cached: bool,
+    ) -> Result<()> {
+        if allow_cached {
+            let file = self.native(&[path], || File::open(path))??;
+            if file.metadata()?.len() == expected_len
+                && verified_file_unchanged(object.reference(), &file)
+            {
+                return Ok(());
+            }
+        }
+        self.verify_artifact(path, expected_len, object, expected_checksum, name)
     }
 
     /// Check both identities in one bounded read of the same installed file.

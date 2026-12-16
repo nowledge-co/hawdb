@@ -939,6 +939,39 @@ impl SearchMutationRun {
     }
 }
 
+pub(super) fn run_targets_any_segment(
+    root: &Path,
+    manifest: &SearchOutOfCoreMutationRunManifest,
+    selected_segment_ids: &BTreeSet<u64>,
+    memory: &crate::build_memory::BuildMemory,
+    task: &hawdb_core::RuntimeTaskContext,
+) -> Result<bool> {
+    if selected_segment_ids.is_empty() {
+        return Ok(false);
+    }
+    let io = super::generation_writer::io::GenerationIo::new(memory, task);
+    let path = io.path(root, Path::new(&manifest.file))?;
+    let file = io.native(&[&path], || hawdb_storage::file_io::File::open(&path))??;
+    let scalar = streaming::preflight(&file, manifest)?;
+    let working_bytes = usize::try_from(streaming::working_bytes(manifest.entry_count, scalar)?.max(8192))
+        .map_err(|_| HawDBError::Storage("search mutation-run budget exceeds usize".into()))?;
+    let _lease = memory.spool.reserve(working_bytes)?;
+    let file = terms::TermFile::new(file, Some(memory))?;
+    let envelope = streaming::decode(file, manifest, scalar)?;
+    if crate::build_control::json::checksum_with_context(&envelope.body, Some(task))?
+        != envelope.checksum
+    {
+        return Err(HawDBError::Storage(
+            "search mutation-run envelope checksum mismatch".to_string(),
+        ));
+    }
+    Ok(envelope
+        .body
+        .entries
+        .iter()
+        .any(|entry| selected_segment_ids.contains(&entry.target_segment_id)))
+}
+
 pub(super) fn validate_closure(
     manifest: &SearchOutOfCoreManifestBody,
     runs: &[SearchMutationRun],

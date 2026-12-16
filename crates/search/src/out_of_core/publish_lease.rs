@@ -17,11 +17,84 @@ use crate::build_control::checkpoint;
 use crate::build_memory::{path::OwnedPath, reserved::native_path, BuildMemory};
 use crate::error::{HawDBError, Result};
 use hawdb_core::RuntimeTaskContext;
-use hawdb_storage::file_io::{File, SourceDirectory, SourceDirectoryLockMode};
+use hawdb_storage::file_io::{
+    File, SourceDirectory, SourceDirectoryIdentity, SourceDirectoryLockMode,
+};
+use std::collections::BTreeMap;
 use std::fs::TryLockError;
 use std::path::Path;
+use std::sync::{Condvar, LazyLock, Mutex};
+use std::thread::ThreadId;
+use std::time::{Duration, Instant};
 
 pub(super) const SEARCH_PROJECTION_PUBLISH_LOCK_FILE: &str = ".search_projection.publish.lock";
+
+#[derive(Default)]
+struct MicroCommitWaiters {
+    holders: BTreeMap<SourceDirectoryIdentity, ThreadId>,
+}
+
+static MICRO_COMMIT_GATE: LazyLock<(Mutex<MicroCommitWaiters>, Condvar)> =
+    LazyLock::new(|| (Mutex::new(MicroCommitWaiters::default()), Condvar::new()));
+
+#[derive(Debug)]
+struct MicroCommitGuard {
+    identity: SourceDirectoryIdentity,
+}
+
+impl Drop for MicroCommitGuard {
+    fn drop(&mut self) {
+        let mut guard = MICRO_COMMIT_GATE
+            .0
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        guard.holders.remove(&self.identity);
+        MICRO_COMMIT_GATE.1.notify_all();
+    }
+}
+
+fn acquire_micro_commit_guard(
+    identity: SourceDirectoryIdentity,
+    task: &RuntimeTaskContext,
+) -> Result<Option<MicroCommitGuard>> {
+    const MAX_MICRO_COMMIT_WAIT: Duration = Duration::from_millis(500);
+    let current_tid = std::thread::current().id();
+    let deadline = Instant::now() + MAX_MICRO_COMMIT_WAIT;
+    let mut state = MICRO_COMMIT_GATE
+        .0
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    loop {
+        match state.holders.get(&identity).copied() {
+            None => {
+                state.holders.insert(identity, current_tid);
+                return Ok(Some(MicroCommitGuard { identity }));
+            }
+            Some(holder) if holder == current_tid => return Ok(None),
+            Some(_) => {
+                drop(state);
+                checkpoint(task)?;
+                state = MICRO_COMMIT_GATE
+                    .0
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner());
+                if !state.holders.contains_key(&identity) {
+                    continue;
+                }
+                let now = Instant::now();
+                if now >= deadline {
+                    return Ok(None);
+                }
+                let slice = (deadline - now).min(Duration::from_millis(5));
+                let (next_state, _) = MICRO_COMMIT_GATE
+                    .1
+                    .wait_timeout(state, slice)
+                    .unwrap_or_else(|error| error.into_inner());
+                state = next_state;
+            }
+        }
+    }
+}
 
 #[derive(Debug)]
 pub(crate) struct SearchProjectionPublishLease {
@@ -29,6 +102,9 @@ pub(crate) struct SearchProjectionPublishLease {
     // Close the descriptor before releasing process-local exclusion, including
     // platforms whose native record locks belong to the process.
     root: PublicationRegistration,
+    // Drop the micro-commit slot last so waiters wake only after both the OS
+    // lock and process registration have been released.
+    _micro_commit: Option<MicroCommitGuard>,
 }
 
 impl SearchProjectionPublishLease {
@@ -56,13 +132,36 @@ impl SearchProjectionPublishLease {
         Self::acquire_lock_with_context(root, &memory, &task)
     }
 
+    pub(crate) fn acquire_for_cleanup_with_context(
+        root: &Path,
+        memory: &BuildMemory,
+        task: &RuntimeTaskContext,
+    ) -> Result<Self> {
+        let context = hawdb_storage::file_descriptors::FileOpenContext::for_path(root)?;
+        let _operation = context.internal_operation()?;
+        let mut lease = Self::acquire_lock_with_mode(root, memory, task, true)?;
+        lease.prepare_cleanup_resources(memory, task)?;
+        Ok(lease)
+    }
+
     pub(crate) fn acquire_with_context(
         root: &Path,
         memory: &BuildMemory,
         task: &RuntimeTaskContext,
     ) -> Result<Self> {
-        let lease = Self::acquire_lock_with_context(root, memory, task)?;
+        let lease = Self::acquire_lock_with_mode(root, memory, task, false)?;
         // Check the binding under the same exclusion used by consumer owners.
+        super::super::consumer::require_unregistered_directory(root, memory, task)?;
+        checkpoint(task)?;
+        Ok(lease)
+    }
+
+    pub(crate) fn acquire_micro_commit_with_context(
+        root: &Path,
+        memory: &BuildMemory,
+        task: &RuntimeTaskContext,
+    ) -> Result<Self> {
+        let lease = Self::acquire_lock_with_mode(root, memory, task, true)?;
         super::super::consumer::require_unregistered_directory(root, memory, task)?;
         checkpoint(task)?;
         Ok(lease)
@@ -72,6 +171,15 @@ impl SearchProjectionPublishLease {
         root: &Path,
         memory: &BuildMemory,
         task: &RuntimeTaskContext,
+    ) -> Result<Self> {
+        Self::acquire_lock_with_mode(root, memory, task, false)
+    }
+
+    fn acquire_lock_with_mode(
+        root: &Path,
+        memory: &BuildMemory,
+        task: &RuntimeTaskContext,
+        wait_micro_commit: bool,
     ) -> Result<Self> {
         checkpoint(task)?;
         let _root_scratch = memory.spool.reserve(native_path::bytes(root)?)?;
@@ -87,7 +195,12 @@ impl SearchProjectionPublishLease {
         let _native = memory.spool.reserve(native_path::bytes(&lock_path)?)?;
         // A held lease surfaces as the typed, retryable `ProjectionBusy`;
         // callers must never mistake a concurrent publisher for corruption.
-        let lease = Self::acquire_captured(directory, memory, task)?;
+        let lease = Self::acquire_captured_with_mode(
+            directory,
+            memory,
+            task,
+            wait_micro_commit,
+        )?;
         #[cfg(test)]
         tests::after_lock(root);
         // Legacy path entry additionally checks its original label. Native
@@ -104,7 +217,21 @@ impl SearchProjectionPublishLease {
         memory: &BuildMemory,
         task: &RuntimeTaskContext,
     ) -> Result<Self> {
+        Self::acquire_captured_with_mode(directory, memory, task, false)
+    }
+
+    fn acquire_captured_with_mode(
+        directory: SourceDirectory,
+        memory: &BuildMemory,
+        task: &RuntimeTaskContext,
+        wait_micro_commit: bool,
+    ) -> Result<Self> {
         checkpoint(task)?;
+        let micro_commit = if wait_micro_commit {
+            acquire_micro_commit_guard(directory.identity(), task)?
+        } else {
+            None
+        };
         let context = directory.operation_context();
         let _operation = context.internal_operation()?;
         let registered = PublicationRegistration::acquire(directory, memory, task)?;
@@ -124,6 +251,7 @@ impl SearchProjectionPublishLease {
         let lease = Self {
             lock_file,
             root: registered,
+            _micro_commit: micro_commit,
         };
         lease.root.with_directory(|directory| -> Result<()> {
             if !directory.matches_child_file(

@@ -191,7 +191,11 @@ impl SearchIndex {
             ));
         }
         let advance_from = admit_target(source, target)?;
-        let _lease = SearchProjectionPublishLease::acquire(&path)?;
+        let task = hawdb_core::RuntimeTaskContext::default();
+        let memory = crate::build_memory::BuildMemory::new(&task)?;
+        let _lease = SearchProjectionPublishLease::acquire_micro_commit_with_context(
+            &path, &memory, &task,
+        )?;
         let Some((bytes, active)) = read_active(&path)? else {
             return Err(uncheckpointed(
                 "the resident projection has never been checkpointed",
@@ -266,7 +270,11 @@ impl SearchOutOfCoreReader {
         target: u64,
     ) -> Result<SearchProjectionEpochAdvanceReport> {
         let advance_from = admit_target(self.manifest.source_graph_commit_epoch, target)?;
-        let _lease = SearchProjectionPublishLease::acquire(&self.root)?;
+        let task = hawdb_core::RuntimeTaskContext::default();
+        let memory = crate::build_memory::BuildMemory::new(&task)?;
+        let _lease = SearchProjectionPublishLease::acquire_micro_commit_with_context(
+            &self.root, &memory, &task,
+        )?;
         let Some((_, active)) = read_active(&self.root)? else {
             return Err(HawDBError::StorageIntegrity(
                 "search out-of-core selector disappeared under its reader".into(),

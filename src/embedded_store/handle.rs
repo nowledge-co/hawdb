@@ -2960,6 +2960,29 @@ impl EmbeddedStoreHandle {
         )
     }
 
+    /// Lightweight Background admission for metadata-only epoch advances
+    /// (writing only a few kilobytes of manifest selector without segment/vector
+    /// builds or bulk I/O). Retains `Background` memory-pressure shedding while
+    /// avoiding contention against bulk compaction's `background_io_depth = 1`
+    /// and 256 MiB working-memory reservation (#2379).
+    pub(super) fn admit_metadata_epoch_advance(&self) -> Result<RuntimePermit> {
+        self.run_requested_search_projection_checkpoint();
+        let governor = {
+            let store = self.read_store()?;
+            store.graph.runtime_governor().clone()
+        };
+        admit_runtime(
+            &governor,
+            RuntimeWorkRequest::new(RuntimeWorkPriority::Background, RuntimeWorkKind::Maintenance)
+                .with_cpu_slots(0)
+                .with_memory_bytes(64 << 10)
+                .with_io_slots(0)
+                .with_blocking(false)
+                .with_label("embedded_metadata_epoch_advance"),
+            &RuntimeTaskContext::default(),
+        )
+    }
+
     pub(super) fn admit_typed_maintenance_context(
         &self,
         priority: RuntimeWorkPriority,
