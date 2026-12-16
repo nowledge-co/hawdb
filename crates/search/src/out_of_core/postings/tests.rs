@@ -223,6 +223,7 @@ fn candidates(
         CandidateFilter {
             predicates: &predicates,
             eligible: None,
+            overlay: None,
         },
         &mut report,
         &mut metrics,

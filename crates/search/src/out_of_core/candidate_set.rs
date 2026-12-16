@@ -21,6 +21,7 @@ pub(super) mod tests;
 pub(super) struct CandidateFilter<'a> {
     pub(super) predicates: &'a hawdb_optimizer_predicate::SearchPredicateSet,
     pub(super) eligible: Option<&'a hawdb_executor::vector_eligibility::VectorEligibleDomain<'a>>,
+    pub(super) overlay: Option<&'a SearchOutOfCoreDeltaOverlay>,
 }
 
 impl SearchOutOfCoreReader {
@@ -54,7 +55,9 @@ impl SearchOutOfCoreReader {
 
         if predicates.is_empty() && self.visibility.is_empty() && eligibility.is_none() {
             report.field_summaries = field_pruning.into_reports(output)?;
-            return Ok(CandidateSet::All(self.manifest.document_count));
+            return Ok(CandidateSet::All(
+                self.effective_document_count(filter.overlay),
+            ));
         }
 
         let mut block_memory = context
@@ -134,6 +137,9 @@ impl SearchOutOfCoreReader {
                     if !self
                         .visibility
                         .is_visible(artifact.content_segment_id, &document.id)
+                        || filter
+                            .overlay
+                            .is_some_and(|overlay| overlay.is_superseded(&document.id))
                     {
                         return Ok(());
                     }

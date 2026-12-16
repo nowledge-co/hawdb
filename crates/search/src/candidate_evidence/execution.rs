@@ -79,7 +79,7 @@ impl SearchOutOfCoreReader {
         request: &SearchCandidateRequest,
         execution: VectorSearchExecutionOptions<'_>,
     ) -> Result<SearchCandidateOutput> {
-        self.search_candidates_with_report_execution(request, execution, None)
+        self.search_candidates_with_report_execution(None, request, execution, None)
     }
 
     /// Bind candidate evidence while charging the caller's admitted working memory.
@@ -92,11 +92,33 @@ impl SearchOutOfCoreReader {
         execution: VectorSearchExecutionOptions<'_>,
         permit: &hawdb_qos::RuntimePermit,
     ) -> Result<SearchCandidateOutput> {
-        self.search_candidates_with_report_execution(request, execution, Some(permit))
+        self.search_candidates_with_report_execution(None, request, execution, Some(permit))
+    }
+
+    #[doc(hidden)]
+    pub fn search_candidates_with_overlay_report_context(
+        &self,
+        overlay: Option<&crate::SearchOutOfCoreDeltaOverlay>,
+        request: &SearchCandidateRequest,
+        execution: VectorSearchExecutionOptions<'_>,
+    ) -> Result<SearchCandidateOutput> {
+        self.search_candidates_with_report_execution(overlay, request, execution, None)
+    }
+
+    #[doc(hidden)]
+    pub fn search_candidates_with_overlay_report_admitted(
+        &self,
+        overlay: Option<&crate::SearchOutOfCoreDeltaOverlay>,
+        request: &SearchCandidateRequest,
+        execution: VectorSearchExecutionOptions<'_>,
+        permit: &hawdb_qos::RuntimePermit,
+    ) -> Result<SearchCandidateOutput> {
+        self.search_candidates_with_report_execution(overlay, request, execution, Some(permit))
     }
 
     fn search_candidates_with_report_execution(
         &self,
+        overlay: Option<&crate::SearchOutOfCoreDeltaOverlay>,
         request: &SearchCandidateRequest,
         execution: VectorSearchExecutionOptions<'_>,
         permit: Option<&hawdb_qos::RuntimePermit>,
@@ -104,7 +126,8 @@ impl SearchOutOfCoreReader {
         let compression = effective_search_candidate_mode(request);
         let execution = request.vector_execution_options(execution)?;
         let output = match permit {
-            Some(permit) => self.search_with_options_admitted(
+            Some(permit) => self.search_with_options_overlay_admitted(
+                overlay,
                 &request.query_text,
                 request.query_embedding.as_deref(),
                 request.mode,
@@ -116,7 +139,8 @@ impl SearchOutOfCoreReader {
                 },
                 permit,
             )?,
-            None => self.search_with_options_compressed_vector_projection_execution_options(
+            None => self.search_with_options_compressed_overlay_execution_options(
+                overlay,
                 &request.query_text,
                 request.query_embedding.as_deref(),
                 request.mode,

@@ -271,7 +271,8 @@ pub use lexical_readiness::{
 pub use lexical_source_policy::SearchLexicalSourcePolicy;
 pub use lexical_term_policy::SearchLexicalTermPolicy;
 pub use out_of_core::{
-    GovernedSearchGenerationUpdate, GovernedSearchGenerationWriter, PreparedSearchPublication,
+    GovernedSearchGenerationUpdate, GovernedSearchGenerationWriter, OverlayApplyReport,
+    PreparedSearchPublication,
     ScheduledSearchOutOfCoreSegmentCompactionReport, SearchAdmittedConsumerDocuments,
     SearchBaselineComparisonLimits, SearchBaselineComparisonReport, SearchBodyReadOptions,
     SearchComparedConsumerDocuments, SearchContentVerificationReport, SearchGenerationAdmission,
@@ -279,7 +280,8 @@ pub use out_of_core::{
     SearchMetadataInspectionReport, SearchMutationInspectionInput, SearchMutationInspectionStep,
     SearchMutationSortStep, SearchMutationSortStepLimits, SearchMutationSortStepUsage,
     SearchOutOfCoreBaselineComparison, SearchOutOfCoreCandidate, SearchOutOfCoreConfig,
-    SearchOutOfCoreDeltaComparison, SearchOutOfCoreDocumentLookup, SearchOutOfCoreExecutionContext,
+    SearchOutOfCoreDeltaComparison, SearchOutOfCoreDeltaOverlay, SearchOutOfCoreDocumentLookup,
+    SearchOutOfCoreExecutionContext,
     SearchOutOfCoreGenerationBuildOptions, SearchOutOfCoreGenerationBuildReport,
     SearchOutOfCoreGenerationUpdate, SearchOutOfCoreGenerationWriter,
     SearchOutOfCoreHydrationOutput, SearchOutOfCoreMetrics, SearchOutOfCoreMutationWriter,
@@ -6612,7 +6614,7 @@ fn metadata_predicate_pushdown(
     SearchMetadataPredicatePushdown { predicates, report }
 }
 
-fn search_document_matches_predicates(
+pub(crate) fn search_document_matches_predicates(
     document: &SearchDocument,
     predicates: &SearchPredicateSet,
 ) -> bool {
@@ -8518,7 +8520,7 @@ mod vector_metric_tests;
 /// One prepared query shared by a scoring phase. Keep legacy nonfinite behavior
 /// at this private boundary; public projection distances validate finite inputs.
 #[derive(Clone, Copy)]
-struct VectorRelevanceQuery<'a> {
+pub(crate) struct VectorRelevanceQuery<'a> {
     query: &'a [f32],
     metric: hawdb_core::VectorDistance,
     scoring: SearchVectorScoring,
@@ -8538,7 +8540,7 @@ impl<'a> VectorRelevanceQuery<'a> {
         }
     }
 
-    fn with_work(
+    pub(crate) fn with_work(
         query: &'a [f32],
         metric: hawdb_core::VectorDistance,
         mut checkpoint: impl FnMut() -> Result<()>,
@@ -8580,7 +8582,7 @@ impl<'a> VectorRelevanceQuery<'a> {
         }
     }
 
-    fn with_scoring(mut self, scoring: SearchVectorScoring) -> Self {
+    pub(crate) fn with_scoring(mut self, scoring: SearchVectorScoring) -> Self {
         self.scoring = scoring;
         self
     }
@@ -8603,7 +8605,7 @@ impl<'a> VectorRelevanceQuery<'a> {
     }
 
     /// Facade relevance in [0, 1]; `None` when the pair has no defined score.
-    fn score(&self, embedding: &[f32]) -> Option<f64> {
+    pub(crate) fn score(&self, embedding: &[f32]) -> Option<f64> {
         if self.scoring == SearchVectorScoring::LinearSquaredL2 {
             return self.scoring.ranking_score(self.query, embedding);
         }

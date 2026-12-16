@@ -575,10 +575,10 @@ impl Posting {
 }
 
 #[derive(Debug)]
-struct DeltaDocument {
-    document_len: u32,
-    frequencies: BTreeMap<String, u32>,
-    resident_bytes: u64,
+pub(crate) struct DeltaDocument {
+    pub(crate) document_len: u32,
+    pub(crate) frequencies: BTreeMap<String, u32>,
+    pub(crate) resident_bytes: u64,
     base: Option<Arc<BaseDocumentTerms>>,
 }
 
@@ -796,7 +796,7 @@ impl LexicalMiniDelta {
     }
 }
 
-fn analyze_delta_document(
+pub(crate) fn analyze_delta_document(
     document: &SearchDocument,
     analyzer: &SearchAnalyzerLexicon,
     config: LexicalProjectionConfig,
@@ -1170,8 +1170,76 @@ impl LexicalCorpusStatistics {
         Ok(())
     }
 
-    pub(super) const fn document_count(&self) -> usize {
+    pub(crate) fn retract_term_sets<'a>(
+        &mut self,
+        retractions: impl Iterator<Item = (u32, &'a BTreeSet<String>)>,
+    ) -> Result<()> {
+        let invalid = || HawDBError::Storage("invalid lexical corpus retraction".into());
+        let mut staged = self.clone();
+        for (length, terms) in retractions {
+            let count = staged.document_count.checked_sub(1).ok_or_else(invalid)?;
+            let total_len = staged
+                .total_document_len
+                .checked_sub(u64::from(length))
+                .ok_or_else(invalid)?;
+            for term in terms {
+                if let Some(frequency) = staged.document_frequencies.get_mut(term) {
+                    *frequency = frequency.checked_sub(1).ok_or_else(invalid)?;
+                }
+            }
+            if staged
+                .document_frequencies
+                .values()
+                .any(|frequency| *frequency > count as u64)
+                || (count == 0 && total_len != 0)
+            {
+                return Err(invalid());
+            }
+            staged.document_count = count;
+            staged.total_document_len = total_len;
+        }
+        *self = staged;
+        Ok(())
+    }
+
+    pub(crate) const fn document_count(&self) -> usize {
         self.document_count
+    }
+
+    pub(crate) fn average_document_len(&self) -> f64 {
+        if self.document_count == 0 {
+            0.0
+        } else {
+            self.total_document_len as f64 / self.document_count as f64
+        }
+    }
+
+    pub(crate) fn add_overlay_document_terms(
+        &mut self,
+        document_len: u32,
+        query_terms: &BTreeSet<String>,
+        term_frequencies: &BTreeMap<String, u32>,
+    ) -> Result<()> {
+        self.document_count = self
+            .document_count
+            .checked_add(1)
+            .ok_or_else(|| HawDBError::Storage("lexical corpus document count overflow".into()))?;
+        self.total_document_len = self
+            .total_document_len
+            .checked_add(u64::from(document_len))
+            .ok_or_else(|| HawDBError::Storage("lexical corpus length overflow".into()))?;
+        for term in query_terms {
+            if term_frequencies.contains_key(term) {
+                let entry = self
+                    .document_frequencies
+                    .entry(term.clone())
+                    .or_insert(0);
+                *entry = entry.checked_add(1).ok_or_else(|| {
+                    HawDBError::Storage("lexical corpus document frequency overflow".into())
+                })?;
+            }
+        }
+        Ok(())
     }
 
     pub(crate) fn document_frequency(&self, term: &str) -> u64 {
@@ -3286,11 +3354,16 @@ fn query_term<T: Borrow<str>>(term: &T) -> &str {
 
 /// The scorer shared with the SQL search index access path
 /// (`hawdb_executor::bm25`): the same operations in the same order.
-fn idf(document_count: usize, document_frequency: usize) -> f64 {
+pub(crate) fn idf(document_count: usize, document_frequency: usize) -> f64 {
     hawdb_executor::bm25::idf(document_count as u64, document_frequency as u64)
 }
 
-fn bm25_term_score(idf: f64, frequency: u32, document_len: u32, average_len: f64) -> f64 {
+pub(crate) fn bm25_term_score(
+    idf: f64,
+    frequency: u32,
+    document_len: u32,
+    average_len: f64,
+) -> f64 {
     hawdb_executor::bm25::term_score(
         idf,
         f64::from(frequency),

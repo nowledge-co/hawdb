@@ -213,12 +213,13 @@ impl SearchOutOfCoreReader {
         Ok(terms)
     }
 
-    /// Corpus statistics over every live segment, net of visible retractions.
+    /// Corpus statistics over every live segment, net of visible retractions and pending overlay.
     fn query_statistics(
         &self,
         terms: &BTreeSet<String>,
         context: Option<QueryContext<'_>>,
         cache: Option<&PostingBlockCache>,
+        overlay: Option<&SearchOutOfCoreDeltaOverlay>,
     ) -> Result<QueryStatistics> {
         let mut accounted = context
             .map(|context| {
@@ -272,6 +273,9 @@ impl SearchOutOfCoreReader {
                 statistics.retract_streamed(retractions)?;
             }
         }
+        if let Some(overlay) = overlay {
+            overlay.add_lexical_statistics(terms, statistics)?;
+        }
         Ok(match (accounted, ordinary) {
             (Some(accounted), _) => QueryStatistics::Accounted(accounted),
             (None, Some(ordinary)) => QueryStatistics::Ordinary(ordinary),
@@ -281,10 +285,20 @@ impl SearchOutOfCoreReader {
 
     /// Fits analyzed terms to the scored-term cap by keeping the lowest
     /// live-corpus document frequencies, which are the terms BM25 weighs most.
+    #[cfg(test)]
     pub(super) fn select_query_terms(
         &self,
         terms: &mut BTreeSet<String>,
         context: Option<QueryContext<'_>>,
+    ) -> Result<QueryTermSelection> {
+        self.select_query_terms_with_overlay(terms, context, None)
+    }
+
+    pub(super) fn select_query_terms_with_overlay(
+        &self,
+        terms: &mut BTreeSet<String>,
+        context: Option<QueryContext<'_>>,
+        overlay: Option<&SearchOutOfCoreDeltaOverlay>,
     ) -> Result<QueryTermSelection> {
         let limit = self.primary_segment().lexical_projection.max_query_terms();
         if terms.len() <= limit.get() {
@@ -297,7 +311,7 @@ impl SearchOutOfCoreReader {
                 .lexical_projection
                 .query_term_policy(),
         )?;
-        let statistics = self.query_statistics(terms, context, None)?;
+        let statistics = self.query_statistics(terms, context, None, overlay)?;
         let statistics = statistics.get();
         retain_most_selective_terms(
             terms,
@@ -310,6 +324,7 @@ impl SearchOutOfCoreReader {
         )
     }
 
+    #[cfg(test)]
     pub(super) fn query_text_scores(
         &self,
         terms: &BTreeSet<String>,
@@ -319,13 +334,38 @@ impl SearchOutOfCoreReader {
         metrics: &mut SearchOutOfCoreMetrics,
         context: Option<QueryContext<'_>>,
     ) -> Result<TextScores> {
+        let predicates = hawdb_optimizer_predicate::SearchPredicateSet::default();
+        self.query_text_scores_with_overlay(
+            terms,
+            retained_limit,
+            prune,
+            candidates,
+            &predicates,
+            None,
+            metrics,
+            context,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn query_text_scores_with_overlay(
+        &self,
+        terms: &BTreeSet<String>,
+        retained_limit: Option<usize>,
+        prune: bool,
+        candidates: &CandidateSet<'_>,
+        predicates: &hawdb_optimizer_predicate::SearchPredicateSet,
+        overlay: Option<&SearchOutOfCoreDeltaOverlay>,
+        metrics: &mut SearchOutOfCoreMetrics,
+        context: Option<QueryContext<'_>>,
+    ) -> Result<TextScores> {
         let cache_budget = context.map_or(
             self.config.max_vector_search_working_bytes.get(),
             |context| context.memory.available_bytes(),
         );
         let cache = PostingBlockCache::new(cache_budget);
         let _reclaimer = context.map(|context| cache.register_with_account(context.memory));
-        let statistics = self.query_statistics(terms, context, Some(&cache))?;
+        let statistics = self.query_statistics(terms, context, Some(&cache), overlay)?;
         let statistics = statistics.get();
         let mut output = TextScores {
             values: BTreeMap::new(),
@@ -370,7 +410,8 @@ impl SearchOutOfCoreReader {
                 context.checkpoint()?;
             }
             let allowed = |id: &str| {
-                Ok(self.visibility.is_visible(segment.content_segment_id, id)
+                Ok(!overlay.is_some_and(|overlay| overlay.is_superseded(id))
+                    && self.visibility.is_visible(segment.content_segment_id, id)
                     && PostingBlockCache::reclaim_on_refusal(Some(&cache), || {
                         candidates.contains(id, metrics)
                     })?)
@@ -458,6 +499,19 @@ impl SearchOutOfCoreReader {
                 }
                 output.values.insert(id, score);
             }
+        }
+        if let Some(overlay) = overlay {
+            overlay.score_text_into(
+                terms,
+                statistics,
+                predicates,
+                retained.as_mut(),
+                &mut output.values,
+                &mut output.matching_count,
+                output._memory.as_mut(),
+                &cache,
+                context,
+            )?;
         }
         cache.clear();
         if let Some(retained) = retained {

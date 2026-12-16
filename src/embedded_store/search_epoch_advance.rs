@@ -79,6 +79,56 @@ impl EmbeddedStore {
     ) -> Result<SearchProjectionEpochAdvanceReport> {
         let target = target_graph_commit_epoch;
         if self.incremental_search_enabled() {
+            if self.has_pending_search_delta_batch() {
+                self.graph.check_runtime_context(&RuntimeTaskContext::default())?;
+                let projection = self.out_of_core_search_projection_mut().ok_or_else(|| {
+                    HawDBError::Semantic("incremental search maintenance is not configured".into())
+                })?;
+                let source = projection
+                    .pending_overlay
+                    .as_deref()
+                    .and_then(|overlay| overlay.source_graph_commit_epoch())
+                    .or_else(|| projection.reader.source_graph_commit_epoch());
+                if let Some(current) = source
+                    && target == current
+                {
+                    return Ok(SearchProjectionEpochAdvanceReport {
+                        source_graph_commit_epoch_before: current,
+                        source_graph_commit_epoch_after: current,
+                        advanced: false,
+                        projection_generation: projection.reader.generation(),
+                        content_source_graph_commit_epoch: projection
+                            .reader
+                            .source_graph_commit_epoch()
+                            .unwrap_or(0),
+                        metadata_bytes_written: 0,
+                        checked_change_log_entries: 0,
+                        allowed_relational_change_count: 0,
+                    });
+                }
+                let checked = self.verify_search_projection_epoch_range(source, target)?;
+                let projection = self.out_of_core_search_projection_mut().ok_or_else(|| {
+                    HawDBError::Semantic("incremental search maintenance is not configured".into())
+                })?;
+                let generation = projection.reader.generation();
+                let disk_epoch = projection.reader.source_graph_commit_epoch().unwrap_or(0);
+                let batch = projection
+                    .pending_batch
+                    .as_mut()
+                    .expect("has_pending_search_delta_batch guarantees pending_batch");
+                batch.overlay.set_source_graph_commit_epoch(Some(target));
+                projection.pending_overlay = Some(Arc::new(batch.overlay.clone()));
+                return Ok(SearchProjectionEpochAdvanceReport {
+                    source_graph_commit_epoch_before: source.unwrap_or(0),
+                    source_graph_commit_epoch_after: target,
+                    advanced: source != Some(target),
+                    projection_generation: generation,
+                    content_source_graph_commit_epoch: disk_epoch,
+                    metadata_bytes_written: 0,
+                    checked_change_log_entries: checked.checked_change_log_entries,
+                    allowed_relational_change_count: checked.allowed_relational_change_count,
+                });
+            }
             const MAX_REBASE_RETRIES: usize = 8;
             for attempt in 0..=MAX_REBASE_RETRIES {
                 // A previous response may have been lost after publication.

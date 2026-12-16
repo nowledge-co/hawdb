@@ -55,7 +55,7 @@ mod artifacts;
 mod compaction;
 mod consumer;
 mod context_memory;
-mod delta;
+pub(in crate::out_of_core) mod delta;
 mod discovery;
 mod governed;
 mod initial;

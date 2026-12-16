@@ -38,9 +38,20 @@ impl SearchOutOfCoreReader {
         task: &RuntimeTaskContext,
         visitor: &mut dyn FnMut(&SearchDocument) -> Result<()>,
     ) -> Result<SearchProjectionScanReport> {
+        self.visit_projection_documents_with_overlay(None, budget, task, visitor)
+    }
+
+    #[doc(hidden)]
+    pub fn visit_projection_documents_with_overlay(
+        &self,
+        overlay: Option<&SearchOutOfCoreDeltaOverlay>,
+        budget: SearchProjectionScanBudget,
+        task: &RuntimeTaskContext,
+        visitor: &mut dyn FnMut(&SearchDocument) -> Result<()>,
+    ) -> Result<SearchProjectionScanReport> {
         budget.validate()?;
         checkpoint(task)?;
-        budget.check(self.document_count(), 0)?;
+        budget.check(self.effective_document_count(overlay), 0)?;
         let memory = BuildMemory::new(task)?;
         let probe_bytes = self.segments.iter().try_fold(0, |maximum, artifact| {
             artifact
@@ -52,9 +63,9 @@ impl SearchOutOfCoreReader {
         // that capacity before any probe, not merely the payload decoder below.
         let preflight = {
             let _probe_memory = memory.input.reserve(probe_bytes)?;
-            self.scan_projection_pass(budget, task, &memory, None)?
+            self.scan_projection_pass(overlay, budget, task, &memory, None)?
         };
-        let emitted = self.scan_projection_pass(budget, task, &memory, Some(visitor))?;
+        let emitted = self.scan_projection_pass(overlay, budget, task, &memory, Some(visitor))?;
         if emitted != preflight {
             return Err(invalid("held projection changed between scan passes"));
         }
@@ -68,6 +79,7 @@ impl SearchOutOfCoreReader {
 
     fn scan_projection_pass(
         &self,
+        overlay: Option<&SearchOutOfCoreDeltaOverlay>,
         budget: SearchProjectionScanBudget,
         task: &RuntimeTaskContext,
         memory: &BuildMemory,
@@ -156,8 +168,8 @@ impl SearchOutOfCoreReader {
                             if physical_rows == 1 && id != segment.first_document_id {
                                 return Err(invalid("first ID differs from descriptor"));
                             }
-                            let visible =
-                                self.visibility.is_visible(artifact.content_segment_id, &id);
+                            let visible = self.visibility.is_visible(artifact.content_segment_id, &id)
+                                && !overlay.is_some_and(|overlay| overlay.is_superseded(&id));
                             if visible {
                                 rows = add(rows, 1)?;
                                 bytes = add(bytes, logical_bytes)?;
@@ -219,7 +231,19 @@ impl SearchOutOfCoreReader {
                 )?;
             }
         }
-        if rows != self.document_count() {
+        if let Some(overlay) = overlay {
+            for document in overlay.live_documents() {
+                checkpoint(task)?;
+                let logical_bytes = payload_bytes(document)?;
+                rows = add(rows, 1)?;
+                bytes = add(bytes, logical_bytes)?;
+                budget.check(rows, bytes)?;
+                if let Some(visitor) = visitor.as_mut() {
+                    visitor(document)?;
+                }
+            }
+        }
+        if rows != self.effective_document_count(overlay) {
             return Err(invalid("live inventory differs from manifest"));
         }
         checkpoint(task)?;

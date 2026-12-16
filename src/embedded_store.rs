@@ -125,7 +125,7 @@ pub use hawdb_readiness::{ReadinessAreaMap, ReadinessAreaSummary};
 
 pub use incremental_search::{
     IncrementalSearchMaintenanceOptions, SearchMaintenanceAdmission, SearchMaintenancePriority,
-    SearchProjectionCheckpoint, SearchProjectionDurability,
+    SearchProjectionBatchPublishOptions, SearchProjectionCheckpoint, SearchProjectionDurability,
 };
 pub use registered_search::{
     DefinedSearchProjectionConsumer, PreparedSearchProjectionConsumerUpdate,
@@ -1836,8 +1836,11 @@ pub struct SearchProjection {
 #[derive(Debug)]
 pub struct OutOfCoreSearchProjection {
     reader: Arc<SearchOutOfCoreReader>,
+    pending_overlay: Option<Arc<crate::search::SearchOutOfCoreDeltaOverlay>>,
     maintenance: Option<(PathBuf, IncrementalSearchMaintenanceOptions)>,
+    pending_batch: Option<incremental_search::PendingSearchDeltaBatch>,
     /// Present when the projection defers its syncs to checkpoints (#27).
+    /// Declared last so `Drop` runs flush/cleanup before scope deregistration.
     deferred_sync: Option<Arc<incremental_search::DeferredProjectionSync>>,
 }
 
@@ -1870,7 +1873,9 @@ impl OutOfCoreSearchProjection {
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
         Ok(Self {
             reader: Arc::new(SearchOutOfCoreReader::open(path)?),
+            pending_overlay: None,
             maintenance: None,
+            pending_batch: None,
             deferred_sync: None,
         })
     }
@@ -1878,7 +1883,9 @@ impl OutOfCoreSearchProjection {
     pub fn open_with_config(path: impl AsRef<Path>, config: SearchOutOfCoreConfig) -> Result<Self> {
         Ok(Self {
             reader: Arc::new(SearchOutOfCoreReader::open_with_config(path, config)?),
+            pending_overlay: None,
             maintenance: None,
+            pending_batch: None,
             deferred_sync: None,
         })
     }
@@ -1919,16 +1926,33 @@ impl OutOfCoreSearchProjection {
         &self.reader
     }
 
+    pub(super) fn visit_projection_documents(
+        &self,
+        budget: crate::search::SearchProjectionScanBudget,
+        task: &RuntimeTaskContext,
+        visitor: &mut dyn FnMut(&SearchDocument) -> Result<()>,
+    ) -> Result<crate::search::SearchProjectionScanReport> {
+        self.reader.visit_projection_documents_with_overlay(
+            self.pending_overlay.as_deref(),
+            budget,
+            task,
+            visitor,
+        )
+    }
+
     fn read_snapshot(&self) -> Self {
         Self {
             reader: Arc::clone(&self.reader),
+            pending_overlay: self.pending_overlay.clone(),
             maintenance: None,
+            pending_batch: None,
             deferred_sync: None,
         }
     }
 
     pub fn freshness(&self) -> SearchProjectionFreshness {
-        self.reader.projection_freshness()
+        self.reader
+            .projection_freshness_with_overlay(self.pending_overlay.as_deref())
     }
 
     fn runtime_admission_memory_bytes(
@@ -1949,7 +1973,8 @@ impl OutOfCoreSearchProjection {
         &self,
         document_ids: &[String],
     ) -> Result<SearchOutOfCoreHydrationOutput> {
-        self.reader.hydrate_documents(document_ids)
+        self.reader
+            .hydrate_documents_with_overlay(self.pending_overlay.as_deref(), document_ids)
     }
 
     /// See [`SearchOutOfCoreReader::lookup_documents`].
@@ -1957,7 +1982,8 @@ impl OutOfCoreSearchProjection {
         &self,
         document_ids: &[String],
     ) -> Result<SearchOutOfCoreDocumentLookup> {
-        self.reader.lookup_documents(document_ids)
+        self.reader
+            .lookup_documents_with_overlay(self.pending_overlay.as_deref(), document_ids)
     }
 
     pub fn search_candidates(
@@ -1979,8 +2005,11 @@ impl OutOfCoreSearchProjection {
         request: &SearchCandidateRequest,
         vector_execution_options: VectorSearchExecutionOptions<'_>,
     ) -> Result<OutOfCoreSearchCandidateOutput> {
-        self.reader
-            .search_candidates_with_report_context(request, vector_execution_options)
+        self.reader.search_candidates_with_overlay_report_context(
+            self.pending_overlay.as_deref(),
+            request,
+            vector_execution_options,
+        )
     }
 
     /// See [`SearchOutOfCoreReader::exact_vector_search_capacity`].
@@ -2006,7 +2035,8 @@ impl OutOfCoreSearchProjection {
         vector_execution_options: VectorSearchExecutionOptions<'_>,
         permit: &RuntimePermit,
     ) -> Result<OutOfCoreSearchCandidateOutput> {
-        self.reader.search_candidates_with_report_admitted(
+        self.reader.search_candidates_with_overlay_report_admitted(
+            self.pending_overlay.as_deref(),
             request,
             vector_execution_options,
             permit,

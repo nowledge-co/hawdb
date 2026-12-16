@@ -18,6 +18,7 @@ pub struct EmbeddedStoreHandle {
     // concurrent apply is refused at once instead of timing out on the
     // database lease.
     pub(super) system_schema_apply: Arc<Mutex<()>>,
+    pub(super) batch_publish_enabled: bool,
     // Per-handle test hook shared across clones of this EmbeddedStoreHandle
     // only, so concurrent checkpoints on unrelated handles never observe or
     // consume another test's hook.
@@ -500,7 +501,6 @@ impl<'a> EmbeddedReadSnapshot<'a> {
                 projection.visit_projection_documents(budget, &self.task_context, &mut visitor)?
             }
             Some(SearchProjectionRef::OutOfCore(projection)) => projection
-                .reader()
                 .visit_projection_documents(budget, &self.task_context, &mut visitor)?,
             None => {
                 return Err(HawDBError::Execution(
@@ -591,6 +591,7 @@ impl<'a> EmbeddedReadSnapshot<'a> {
 
 impl EmbeddedStoreHandle {
     pub fn new(store: EmbeddedStore) -> Result<Self> {
+        let batch_publish_enabled = store.batch_publish_enabled();
         let published_read = PublishedCanonicalRead::capture(&store)?;
         let inner = Arc::new(crate::DatabasePublicationOwner::new(store));
         let published_read = Arc::new(RwLock::new(Some(published_read)));
@@ -608,6 +609,7 @@ impl EmbeddedStoreHandle {
             published_read,
             read_publication_failed,
             system_schema_apply: Arc::new(Mutex::new(())),
+            batch_publish_enabled,
             #[cfg(test)]
             off_lock_checkpoint_after_prepare_hook: Arc::new(OffLockAfterPrepareHookSlot::default()),
         })
@@ -1311,7 +1313,10 @@ impl EmbeddedStoreHandle {
         let task = permit.bind_task_context(task_context.clone());
         enum Source {
             Resident(crate::search::SearchProjectionIdBatch),
-            OutOfCore(Arc<crate::search::SearchOutOfCoreReader>),
+            OutOfCore(
+                Arc<crate::search::SearchOutOfCoreReader>,
+                Option<Arc<crate::search::SearchOutOfCoreDeltaOverlay>>,
+            ),
         }
         let source = {
             let published = self.lock_published_read()?;
@@ -1340,17 +1345,23 @@ impl EmbeddedStoreHandle {
                         .snapshot()
                         .list_projection_ids(kinds, after, limit, &task, &permit)?,
                 ),
-                Some(PublishedSearchProjection::OutOfCore(projection)) => {
-                    Source::OutOfCore(Arc::clone(&projection.reader))
-                }
+                Some(PublishedSearchProjection::OutOfCore(projection)) => Source::OutOfCore(
+                    Arc::clone(&projection.reader),
+                    projection.pending_overlay.clone(),
+                ),
                 None => unreachable!("validated search projection is present"),
             }
         };
         let batch = match source {
             Source::Resident(batch) => batch,
-            Source::OutOfCore(projection) => {
-                projection.list_projection_ids(kinds, after, limit, &task, &permit)?
-            }
+            Source::OutOfCore(projection, overlay) => projection.list_projection_ids_with_overlay(
+                overlay.as_deref(),
+                kinds,
+                after,
+                limit,
+                &task,
+                &permit,
+            )?,
         };
         task.checkpoint().map_err(HawDBError::RuntimeTaskStopped)?;
         let next = if batch.has_more {
@@ -1741,18 +1752,10 @@ impl EmbeddedStoreHandle {
         &self,
         delta: SearchProjectionDelta,
     ) -> Result<SearchProjectionDeltaReport> {
-        let admission =
-            self.admit_search_projection_maintenance(search_projection_delta_bytes(&delta))?;
-        let mut store = self.write_store()?;
-        if store.incremental_search_enabled() {
-            store.apply_incremental_search_delta(
-                delta,
-                admission.permit(),
-                &RuntimeTaskContext::default(),
-            )
-        } else {
-            store.apply_search_projection_delta_and_checkpoint(delta)
-        }
+        self.apply_search_projection_delta_and_checkpoint_with_admission(
+            delta,
+            &SearchMaintenanceAdmission::default(),
+        )
     }
 
     /// [`Self::apply_search_projection_delta_and_checkpoint`] under a caller
@@ -1776,6 +1779,26 @@ impl EmbeddedStoreHandle {
         admission: &SearchMaintenanceAdmission,
     ) -> Result<SearchProjectionDeltaReport> {
         let task = admission.task_context();
+        if self.batch_publish_enabled {
+            let (mut report, should_flush) = {
+                let mut store = self.write_store_with_task(&task)?;
+                store.stage_incremental_search_delta(
+                    delta,
+                    admission.priority.work_priority(),
+                    &task,
+                )?
+            };
+            if should_flush
+                && let Some(flush_report) = self.flush_search_projection_with_admission(admission)?
+            {
+                report.after_document_count = flush_report.after_document_count;
+                report.source_graph_commit_epoch_after = flush_report.source_graph_commit_epoch_after;
+                report.source_graph_commit_epoch_updated |=
+                    flush_report.source_graph_commit_epoch_updated;
+                report.projection_cleanup = flush_report.projection_cleanup;
+            }
+            return Ok(report);
+        }
         let maintenance = self.admit_search_projection_maintenance_context(
             admission.priority.work_priority(),
             search_projection_delta_bytes(&delta),

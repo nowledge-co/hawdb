@@ -60,6 +60,8 @@ fn next_out_of_core_reader_id() -> u64 {
 
 mod admitted_root;
 mod candidate_set;
+mod delta_overlay;
+pub use delta_overlay::{OverlayApplyReport, SearchOutOfCoreDeltaOverlay};
 mod query_memory;
 mod query_output;
 pub use query_output::{SearchQueryError, SearchQueryResult, SearchRetainedOutput};
@@ -2893,6 +2895,19 @@ impl SearchOutOfCoreReader {
         task: &hawdb_core::RuntimeTaskContext,
         permit: &hawdb_qos::RuntimePermit,
     ) -> Result<SearchProjectionIdBatch> {
+        self.list_projection_ids_with_overlay(None, kinds, after, limit, task, permit)
+    }
+
+    #[doc(hidden)]
+    pub fn list_projection_ids_with_overlay(
+        &self,
+        overlay: Option<&SearchOutOfCoreDeltaOverlay>,
+        kinds: &BTreeSet<SearchProjectionKind>,
+        after: Option<&str>,
+        limit: usize,
+        task: &hawdb_core::RuntimeTaskContext,
+        permit: &hawdb_qos::RuntimePermit,
+    ) -> Result<SearchProjectionIdBatch> {
         task.checkpoint().map_err(HawDBError::RuntimeTaskStopped)?;
         let wanted = limit.saturating_add(1);
         let mut ids = BTreeMap::<String, hawdb_qos::RuntimeRetainedMemory>::new();
@@ -2910,7 +2925,8 @@ impl SearchOutOfCoreReader {
                     {
                         return Ok(false);
                     }
-                    if !self.visibility.is_visible(segment.content_segment_id, id)
+                    if overlay.is_some_and(|overlay| overlay.is_superseded(id))
+                        || !self.visibility.is_visible(segment.content_segment_id, id)
                         || !projection_id_page::requested_kind(id, kinds)
                     {
                         return Ok(true);
@@ -2930,6 +2946,25 @@ impl SearchOutOfCoreReader {
                     Ok(true)
                 },
             )?;
+        }
+        if let Some(overlay) = overlay {
+            for document in overlay.live_documents_after(kinds, after) {
+                task.checkpoint().map_err(HawDBError::RuntimeTaskStopped)?;
+                if ids.len() == wanted
+                    && ids
+                        .last_key_value()
+                        .is_some_and(|(largest, _)| document.id.as_str() > largest.as_str())
+                {
+                    break;
+                }
+                let memory = permit
+                    .reserve_retained_memory(u64::try_from(document.id.len()).unwrap_or(u64::MAX))
+                    .map_err(HawDBError::from)?;
+                ids.insert(document.id.clone(), memory);
+                if ids.len() > wanted {
+                    ids.pop_last();
+                }
+            }
         }
         task.checkpoint().map_err(HawDBError::RuntimeTaskStopped)?;
         Ok(projection_id_page::finish_ids(
@@ -3301,14 +3336,62 @@ impl SearchOutOfCoreReader {
         Ok(())
     }
 
+    #[doc(hidden)]
+    pub fn effective_document_count(&self, overlay: Option<&SearchOutOfCoreDeltaOverlay>) -> usize {
+        let Some(overlay) = overlay else {
+            return self.manifest.document_count;
+        };
+        self.manifest
+            .document_count
+            .saturating_sub(overlay.superseded_disk_count())
+            .saturating_add(overlay.live_count())
+    }
+
+    #[doc(hidden)]
+    pub fn publish_delta_for_shutdown(
+        &self,
+        delta: crate::SearchProjectionDelta,
+        options: SearchOutOfCoreGenerationBuildOptions,
+    ) -> Result<()> {
+        generation_writer::delta::SearchOutOfCoreGenerationUpdate::prepare(
+            self,
+            delta,
+            options,
+            hawdb_core::RuntimeTaskContext::default(),
+        )?
+        .prepare_publication()?
+        .publish()?;
+        Ok(())
+    }
+
     pub fn projection_freshness(&self) -> SearchProjectionFreshness {
+        self.projection_freshness_with_overlay(None)
+    }
+
+    #[doc(hidden)]
+    pub fn projection_freshness_with_overlay(
+        &self,
+        overlay: Option<&SearchOutOfCoreDeltaOverlay>,
+    ) -> SearchProjectionFreshness {
         let read_marker = |name| {
             read_marker_lines_bounded(&self.root.join(name), MAX_MARKER_BYTES)
                 .unwrap_or_else(|error| vec![format!("failed to read marker {name}: {error}")])
         };
         let full_reindex_reasons = read_marker(FULL_REINDEX_MARKER);
         let metadata_repair_reasons = read_marker(METADATA_REPAIR_MARKER);
-        self.freshness_with_markers(full_reindex_reasons, metadata_repair_reasons)
+        let mut freshness =
+            self.freshness_with_markers(full_reindex_reasons, metadata_repair_reasons);
+        if let Some(overlay) = overlay.filter(|overlay| !overlay.is_empty()) {
+            freshness.document_count = self.effective_document_count(Some(overlay));
+            freshness.has_uncheckpointed_changes = true;
+            if let Some(epoch) = overlay.source_graph_commit_epoch() {
+                freshness.source_graph_commit_epoch = Some(epoch);
+            }
+            if freshness.embedding_dimension.is_none() {
+                freshness.embedding_dimension = overlay.embedding_dimension();
+            }
+        }
+        freshness
     }
 
     fn freshness_with_markers(
@@ -3469,6 +3552,29 @@ impl SearchOutOfCoreReader {
         execution: SearchOutOfCoreExecutionContext<'_>,
         permit: &hawdb_qos::RuntimePermit,
     ) -> Result<SearchOutOfCoreOutput> {
+        self.search_with_options_overlay_admitted(
+            None,
+            query_text,
+            query_embedding,
+            mode,
+            options,
+            execution,
+            permit,
+        )
+    }
+
+    #[doc(hidden)]
+    #[allow(clippy::too_many_arguments)]
+    pub fn search_with_options_overlay_admitted(
+        &self,
+        overlay: Option<&SearchOutOfCoreDeltaOverlay>,
+        query_text: &str,
+        query_embedding: Option<&[f32]>,
+        mode: SearchMode,
+        options: SearchQueryOptions,
+        execution: SearchOutOfCoreExecutionContext<'_>,
+        permit: &hawdb_qos::RuntimePermit,
+    ) -> Result<SearchOutOfCoreOutput> {
         let task = execution
             .vector_execution_options
             .task_context
@@ -3480,7 +3586,8 @@ impl SearchOutOfCoreReader {
         let working =
             query_memory::Working::new(execution.vector_execution_options.max_working_bytes, task)?;
         let io = crate::build_memory::read::QueryIoScope::acquire(task)?;
-        let mut output = self.search_hits(
+        let mut output = self.search_hits_with_overlay(
+            overlay,
             query_text,
             query_embedding,
             mode,
@@ -3496,6 +3603,33 @@ impl SearchOutOfCoreReader {
         )?;
         output.metrics.query_memory_peak_bytes = working.peak_bytes();
         Ok(output)
+    }
+
+    #[doc(hidden)]
+    #[allow(clippy::too_many_arguments)]
+    pub fn search_with_options_compressed_overlay_execution_options(
+        &self,
+        overlay: Option<&SearchOutOfCoreDeltaOverlay>,
+        query_text: &str,
+        query_embedding: Option<&[f32]>,
+        mode: SearchMode,
+        options: SearchQueryOptions,
+        compressed_vector_search_mode: CompressedVectorSearchMode,
+        vector_execution_options: VectorSearchExecutionOptions<'_>,
+    ) -> Result<SearchOutOfCoreOutput> {
+        self.search_hits_with_overlay(
+            overlay,
+            query_text,
+            query_embedding,
+            mode,
+            options,
+            SearchOutOfCoreExecutionContext {
+                access_control: None,
+                compressed_vector_search_mode,
+                vector_execution_options,
+            },
+            SearchHitHydration::Documents,
+        )
     }
 
     /// The largest eligible-set size an exact vector-only read under
@@ -3592,6 +3726,15 @@ impl SearchOutOfCoreReader {
         &self,
         document_ids: &[String],
     ) -> Result<SearchOutOfCoreHydrationOutput> {
+        self.hydrate_documents_with_overlay(None, document_ids)
+    }
+
+    #[doc(hidden)]
+    pub fn hydrate_documents_with_overlay(
+        &self,
+        overlay: Option<&SearchOutOfCoreDeltaOverlay>,
+        document_ids: &[String],
+    ) -> Result<SearchOutOfCoreHydrationOutput> {
         let requested = document_ids.iter().cloned().collect::<BTreeSet<_>>();
         // A repeated id is a malformed request, not storage damage.
         if requested.len() != document_ids.len() {
@@ -3599,12 +3742,42 @@ impl SearchOutOfCoreReader {
                 "search hydration document ids must be unique".to_string(),
             ));
         }
+        if document_ids.len() > self.config.max_hydrated_documents.get() {
+            return Err(hydrated_documents_refusal(
+                "search hydration by id",
+                document_ids.len(),
+                self.config.max_hydrated_documents.get(),
+                format!(
+                    "search hydration by id requires {} documents, exceeding {}",
+                    document_ids.len(),
+                    self.config.max_hydrated_documents
+                ),
+            ));
+        }
+        let mut disk_requested = BTreeSet::new();
+        for id in &requested {
+            if let Some(entry) = overlay.and_then(|overlay| overlay.document(id)) {
+                if entry.is_none() {
+                    return Err(DocumentTargetRequest::ById
+                        .unknown_document(id)
+                        .expect("ById always produces an error"));
+                }
+            } else {
+                disk_requested.insert(id.clone());
+            }
+        }
         let mut metrics = SearchOutOfCoreMetrics::default();
-        let mut hydrated =
-            self.load_document_targets(&requested, &mut metrics, DocumentTargetRequest::ById)?;
+        let mut hydrated = if disk_requested.is_empty() {
+            BTreeMap::new()
+        } else {
+            self.load_document_targets(&disk_requested, &mut metrics, DocumentTargetRequest::ById)?
+        };
         let documents = document_ids
             .iter()
             .map(|id| {
+                if let Some(doc) = overlay.and_then(|overlay| overlay.live_document(id)) {
+                    return Ok(doc.clone());
+                }
                 hydrated
                     .remove(id)
                     .map(|target| target.document)
@@ -3634,6 +3807,15 @@ impl SearchOutOfCoreReader {
         &self,
         document_ids: &[String],
     ) -> Result<SearchOutOfCoreDocumentLookup> {
+        self.lookup_documents_with_overlay(None, document_ids)
+    }
+
+    #[doc(hidden)]
+    pub fn lookup_documents_with_overlay(
+        &self,
+        overlay: Option<&SearchOutOfCoreDeltaOverlay>,
+        document_ids: &[String],
+    ) -> Result<SearchOutOfCoreDocumentLookup> {
         let requested = document_ids.iter().cloned().collect::<BTreeSet<_>>();
         // A repeated id is a malformed request, as in hydration by id.
         if requested.len() != document_ids.len() {
@@ -3641,15 +3823,44 @@ impl SearchOutOfCoreReader {
                 "search lookup document ids must be unique".to_string(),
             ));
         }
+        if document_ids.len() > self.config.max_hydrated_documents.get() {
+            return Err(hydrated_documents_refusal(
+                "search lookup by id",
+                document_ids.len(),
+                self.config.max_hydrated_documents.get(),
+                format!(
+                    "search lookup by id requires {} documents, exceeding {}",
+                    document_ids.len(),
+                    self.config.max_hydrated_documents
+                ),
+            ));
+        }
+        let mut disk_requested = BTreeSet::new();
+        for id in &requested {
+            if overlay.and_then(|overlay| overlay.document(id)).is_none() {
+                disk_requested.insert(id.clone());
+            }
+        }
         let mut metrics = SearchOutOfCoreMetrics::default();
-        let mut found = self.load_document_targets(
-            &requested,
-            &mut metrics,
-            DocumentTargetRequest::LookupById,
-        )?;
+        let mut found = if disk_requested.is_empty() {
+            BTreeMap::new()
+        } else {
+            self.load_document_targets(
+                &disk_requested,
+                &mut metrics,
+                DocumentTargetRequest::LookupById,
+            )?
+        };
         let mut documents = Vec::with_capacity(found.len());
         let mut missing_document_ids = Vec::new();
         for id in document_ids {
+            if let Some(entry) = overlay.and_then(|overlay| overlay.document(id)) {
+                match entry {
+                    Some(doc) => documents.push(doc.clone()),
+                    None => missing_document_ids.push(id.clone()),
+                }
+                continue;
+            }
             match found.remove(id) {
                 Some(target) => documents.push(target.document),
                 None => missing_document_ids.push(id.clone()),
@@ -3749,6 +3960,7 @@ impl SearchOutOfCoreReader {
         execution: SearchOutOfCoreExecutionContext<'_>,
     ) -> Result<SearchOutOfCoreOutput<SearchOutOfCoreCandidate>> {
         self.search_with_materializer(
+            None,
             query_text,
             query_embedding,
             mode,
@@ -3792,7 +4004,8 @@ impl SearchOutOfCoreReader {
         execution: SearchOutOfCoreExecutionContext<'_>,
         hydration: SearchHitHydration,
     ) -> Result<SearchOutOfCoreOutput> {
-        self.search_hits(
+        self.search_hits_with_overlay(
+            None,
             query_text,
             query_embedding,
             mode,
@@ -3810,7 +4023,8 @@ impl SearchOutOfCoreReader {
         options: SearchQueryOptions,
         execution: impl Into<query_memory::Execution<'execution>>,
     ) -> Result<SearchOutOfCoreOutput> {
-        self.search_hits(
+        self.search_hits_with_overlay(
+            None,
             query_text,
             query_embedding,
             mode,
@@ -3820,8 +4034,31 @@ impl SearchOutOfCoreReader {
         )
     }
 
+    #[cfg(test)]
     fn search_hits<'execution>(
         &self,
+        query_text: &str,
+        query_embedding: Option<&[f32]>,
+        mode: SearchMode,
+        options: SearchQueryOptions,
+        execution: impl Into<query_memory::Execution<'execution>>,
+        hydration: SearchHitHydration,
+    ) -> Result<SearchOutOfCoreOutput> {
+        self.search_hits_with_overlay(
+            None,
+            query_text,
+            query_embedding,
+            mode,
+            options,
+            execution,
+            hydration,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn search_hits_with_overlay<'execution>(
+        &self,
+        overlay: Option<&SearchOutOfCoreDeltaOverlay>,
         query_text: &str,
         query_embedding: Option<&[f32]>,
         mode: SearchMode,
@@ -3841,6 +4078,7 @@ impl SearchOutOfCoreReader {
             ));
         }
         self.search_with_materializer(
+            overlay,
             query_text,
             query_embedding,
             mode,
@@ -3852,8 +4090,10 @@ impl SearchOutOfCoreReader {
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn search_with_materializer<'execution, H>(
         &self,
+        overlay: Option<&SearchOutOfCoreDeltaOverlay>,
         query_text: &str,
         query_embedding: Option<&[f32]>,
         mode: SearchMode,
@@ -3940,9 +4180,18 @@ impl SearchOutOfCoreReader {
         let policy_epoch = access_control
             .map(|access_control| access_control.policy_epoch)
             .or(options.policy_epoch);
+        let overlay = overlay.filter(|overlay| !overlay.is_empty());
+        let total_document_count = self.effective_document_count(overlay);
+        let effective_embedding_dimension = self
+            .manifest
+            .embedding_dimension
+            .or_else(|| overlay.and_then(SearchOutOfCoreDeltaOverlay::embedding_dimension));
+        let effective_source_epoch = overlay
+            .and_then(SearchOutOfCoreDeltaOverlay::source_graph_commit_epoch)
+            .or(self.manifest.source_graph_commit_epoch);
         let mut normalized_terms = self.query_terms(query_text, query)?;
         let term_selection = (mode != SearchMode::Vector)
-            .then(|| self.select_query_terms(&mut normalized_terms.values, query))
+            .then(|| self.select_query_terms_with_overlay(&mut normalized_terms.values, query, overlay))
             .transpose()?
             .filter(|selection| selection.reduced());
         let query_terms = &normalized_terms.values;
@@ -3954,6 +4203,7 @@ impl SearchOutOfCoreReader {
             candidate_set::CandidateFilter {
                 predicates: &predicate_pushdown.predicates,
                 eligible: None,
+                overlay,
             },
             &mut predicate_pushdown.report,
             &mut metrics,
@@ -3961,18 +4211,22 @@ impl SearchOutOfCoreReader {
             scratch,
             output_memory,
         )?;
-        let filtered_document_count = candidate_set.cardinality();
+        let filtered_document_count = match &candidate_set {
+            CandidateSet::All(count) => *count,
+            CandidateSet::Spilled(_) => candidate_set.cardinality().saturating_add(
+                overlay.map_or(0, |overlay| {
+                    overlay.matching_predicates_count(&predicate_pushdown.predicates)
+                }),
+            ),
+        };
         let candidate_report = SearchCandidateSetReport {
             id_space: output_memory.text("search_projection_document_id")?,
             representation: output_memory.text(candidate_set.representation())?,
             cardinality: filtered_document_count,
             exact: true,
-            snapshot_source_graph_commit_epoch: self.manifest.source_graph_commit_epoch,
+            snapshot_source_graph_commit_epoch: effective_source_epoch,
             policy_epoch,
-            filtered_out_count: self
-                .manifest
-                .document_count
-                .saturating_sub(filtered_document_count),
+            filtered_out_count: total_document_count.saturating_sub(filtered_document_count),
             metadata_filters: output_memory.map(&options.metadata_filters)?,
             metadata_predicate_pushdown: predicate_pushdown.report,
         };
@@ -3998,7 +4252,7 @@ impl SearchOutOfCoreReader {
 
         let mut vector_fallback_reason_codes = Vec::new();
         let mut vector_fallback_reasons = Vec::new();
-        let vector_available = match (query_embedding, self.manifest.embedding_dimension) {
+        let vector_available = match (query_embedding, effective_embedding_dimension) {
             (Some(vector), Some(dimension)) if vector.len() == dimension => true,
             (Some(vector), Some(dimension)) => {
                 output_memory.push(
@@ -4040,11 +4294,13 @@ impl SearchOutOfCoreReader {
             SearchMode::Vector => Some(0),
         };
         let text = if text_available && mode != SearchMode::Vector {
-            Some(self.query_text_scores(
+            Some(self.query_text_scores_with_overlay(
                 query_terms,
                 retained_text_limit,
                 mode == SearchMode::Hybrid,
                 &candidate_set,
+                &predicate_pushdown.predicates,
+                overlay,
                 &mut metrics,
                 query,
             )?)
@@ -4085,6 +4341,8 @@ impl SearchOutOfCoreReader {
                     #[cfg(feature = "vector-search")]
                     candidate_window: options.rank_window,
                     query,
+                    overlay,
+                    predicates: &predicate_pushdown.predicates,
                 },
                 &mut metrics,
             )?
@@ -4113,7 +4371,7 @@ impl SearchOutOfCoreReader {
             name: output_memory.text("vector")?,
             backend: output_memory.text(&vector_scan.backend)?,
             backend_selection_reason: None,
-            estimated_raw_vector_bytes: self.manifest.embedding_dimension.map(|dimension| {
+            estimated_raw_vector_bytes: effective_embedding_dimension.map(|dimension| {
                 (dimension as u64)
                     .saturating_mul(std::mem::size_of::<f32>() as u64)
                     .saturating_mul(filtered_document_count as u64)
@@ -4291,16 +4549,27 @@ impl SearchOutOfCoreReader {
             }
         }
         let page_candidates = &scored_candidates.values;
-        let projection_freshness = if immutable_freshness {
+        let mut projection_freshness = if immutable_freshness {
             // Born construction checked the actual native directory. Saved
             // paths and later unrelated marker files cannot redirect this view.
             output_memory.immutable_freshness(self)?
         } else if output.is_some() {
-            output_memory.freshness(&self.projection_freshness())?
+            output_memory.freshness(&self.projection_freshness_with_overlay(overlay))?
         } else {
-            self.projection_freshness()
+            self.projection_freshness_with_overlay(overlay)
         };
+        if immutable_freshness && let Some(overlay) = overlay {
+            projection_freshness.document_count = total_document_count;
+            projection_freshness.has_uncheckpointed_changes = true;
+            if let Some(epoch) = overlay.source_graph_commit_epoch() {
+                projection_freshness.source_graph_commit_epoch = Some(epoch);
+            }
+            if projection_freshness.embedding_dimension.is_none() {
+                projection_freshness.embedding_dimension = overlay.embedding_dimension();
+            }
+        }
         let hydration = HitHydrationContext {
+            overlay,
             query_terms,
             query_embedding,
             mode,
@@ -4334,7 +4603,7 @@ impl SearchOutOfCoreReader {
         };
         let empty_state = query_output::report::Empty {
             empty: hits.is_empty(),
-            documents: self.manifest.document_count,
+            documents: total_document_count,
             filtered: filtered_document_count,
             total: total_hits,
             page: SearchPageWindow {
@@ -4365,7 +4634,7 @@ impl SearchOutOfCoreReader {
                 candidate_set: candidate_report,
                 rank_window: options.rank_window,
                 fusion_weights: options.fusion_weights,
-                document_count: self.manifest.document_count,
+                document_count: total_document_count,
                 filtered_document_count,
                 projection_freshness,
             },
@@ -4409,10 +4678,21 @@ impl SearchOutOfCoreReader {
                 && candidate.vector_score == 0.0
         };
         let needs_any_embedding = candidates.iter().any(candidate_needs_embedding);
-        let mut hydrated = if !matches {
+        let disk_candidates: Vec<SearchScoredCandidate> = if let Some(overlay) = context.overlay {
+            candidates
+                .iter()
+                .filter(|candidate| !overlay.is_superseded(&candidate.id))
+                .cloned()
+                .collect()
+        } else {
+            candidates.to_vec()
+        };
+        let mut hydrated = if disk_candidates.is_empty() {
+            HydratedHits::Empty
+        } else if !matches {
             HydratedHits::Sidecars(hydration::sidecar::load(
                 self,
-                candidates,
+                &disk_candidates,
                 metrics,
                 context.query,
                 context.mode,
@@ -4420,7 +4700,7 @@ impl SearchOutOfCoreReader {
         } else {
             HydratedHits::Documents(hydration::query::Loaded::new(
                 self,
-                candidates,
+                &disk_candidates,
                 metrics,
                 context.query,
                 needs_any_embedding,
@@ -4443,13 +4723,21 @@ impl SearchOutOfCoreReader {
         let mut matched_span_count = 0usize;
         let mut matched_span_bytes = 0u64;
         for candidate in candidates {
-            let document = hydrated.remove(&candidate.id).ok_or_else(|| {
-                HawDBError::Storage(format!(
-                    "search candidate {} was not found during late hydration",
-                    candidate.id
-                ))
-            })?;
-            let document: &SearchDocument = &document;
+            let disk_doc;
+            let document: &SearchDocument = if let Some(doc) = context
+                .overlay
+                .and_then(|overlay| overlay.live_document(&candidate.id))
+            {
+                doc
+            } else {
+                disk_doc = hydrated.remove(&candidate.id).ok_or_else(|| {
+                    HawDBError::Storage(format!(
+                        "search candidate {} was not found during late hydration",
+                        candidate.id
+                    ))
+                })?;
+                &disk_doc
+            };
             let vector_score = if context.mode == SearchMode::Text {
                 0.0
             } else if !candidate_needs_embedding(candidate) {
@@ -7148,6 +7436,7 @@ fn append_sidecar_payload_with_context(
 }
 
 enum HydratedHits {
+    Empty,
     Documents(hydration::query::Loaded),
     Sidecars(hydration::sidecar::Hits),
 }
@@ -7170,6 +7459,7 @@ impl std::ops::Deref for HydratedHit {
 impl HydratedHits {
     fn remove(&mut self, id: &str) -> Option<HydratedHit> {
         match self {
+            Self::Empty => None,
             Self::Documents(loaded) => loaded.remove(id).map(HydratedHit::Document),
             Self::Sidecars(hits) => hits.values.remove(id).map(HydratedHit::Sidecar),
         }
@@ -7177,6 +7467,7 @@ impl HydratedHits {
 }
 
 struct HitHydrationContext<'a> {
+    overlay: Option<&'a SearchOutOfCoreDeltaOverlay>,
     query_terms: &'a BTreeSet<String>,
     query_embedding: Option<&'a [f32]>,
     mode: SearchMode,
@@ -7652,6 +7943,8 @@ mod tests {
     mod bm25_windows;
     #[cfg(feature = "full-text-search")]
     mod candidate_budget;
+    #[cfg(all(feature = "full-text-search", feature = "vector-search"))]
+    mod delta_overlay;
     #[cfg(feature = "full-text-search")]
     mod long_query;
     mod reader_admission;
