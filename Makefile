@@ -39,6 +39,10 @@ FUZZ_OPTIMIZER_ARGS ?=
 FUZZ_STORAGE_ARGS ?=
 FUZZ_APPEND_ARGS ?=
 FUZZ_PARSER_ARGS ?=
+FUZZ_WAL_TAIL_ARGS ?=
+FUZZ_DURABILITY_ARGS ?=
+FUZZ_MVCC_ARGS ?=
+FUZZ_MVCC_PESSIMISTIC_CASES ?= 32
 
 FUZZ_CASES_ARG = $(if $(strip $(FUZZ_CASES)),--cases $(FUZZ_CASES),)
 FUZZ_CASE_INDEX_ARG = $(if $(strip $(FUZZ_CASE_INDEX)),--case-index $(FUZZ_CASE_INDEX),)
@@ -64,15 +68,18 @@ FUZZ_CAMPAIGN_EXECUTION_ARGS = $(strip \
 	mvcc-fuzz \
 	fuzz-append \
 	fuzz-append-resume \
+	fuzz-durability \
 	fuzz-help \
+	fuzz-mvcc \
 	fuzz-optimizer \
 	fuzz-optimizer-resume \
 	fuzz-parser \
 	fuzz-smoke \
 	fuzz-storage \
-	fuzz-test
+	fuzz-test \
+	fuzz-wal-tail
 
-fuzz: fuzz-optimizer fuzz-storage fuzz-append fuzz-parser
+fuzz: fuzz-optimizer fuzz-storage fuzz-append fuzz-parser fuzz-wal-tail fuzz-durability fuzz-mvcc
 
 shiro: shiro-fuzz
 
@@ -100,6 +107,20 @@ fuzz-append:
 fuzz-append-resume: FUZZ_RESUME := 1
 fuzz-append-resume: fuzz-append
 
+fuzz-wal-tail:
+	$(BAZEL) run --//:compression_test_support=true //tools/shiro:shiro_storage -- --wal-tail $(FUZZ_COMMON_ARGS) $(FUZZ_WAL_TAIL_ARGS)
+
+fuzz-durability:
+	HAWDB_DURABILITY_FUZZ_SEED=$(FUZZ_SEED) \
+	HAWDB_DURABILITY_FUZZ_CASES=$(or $(strip $(FUZZ_CASES)),64) \
+	HAWDB_DURABILITY_FUZZ_CASE_INDEX=$(strip $(FUZZ_CASE_INDEX)) \
+	HAWDB_DURABILITY_FUZZ_LOG_DIRECTORY="$(FUZZ_LOG_DIRECTORY)" \
+	$(BAZEL) run --//:compression_test_support=true //crates/storage:hawdb_storage_durability_fuzz_tests $(if $(strip $(FUZZ_DURABILITY_ARGS)),-- $(FUZZ_DURABILITY_ARGS),)
+
+fuzz-mvcc:
+	$(BAZEL) run --//:compression_test_support=true //tools/mvcc-fuzz:hawdb_mvcc_fuzz -- run --seed $(FUZZ_SEED) --cases $(or $(strip $(FUZZ_CASES)),128) --log-directory "$(FUZZ_LOG_DIRECTORY)" $(FUZZ_PRINT_REPORT_ARG) $(FUZZ_MVCC_ARGS)
+	$(BAZEL) run --//:compression_test_support=true //tools/mvcc-fuzz:hawdb_mvcc_fuzz -- run --mode pessimistic --seed $(FUZZ_SEED) --cases $(FUZZ_MVCC_PESSIMISTIC_CASES) --log-directory "$(FUZZ_LOG_DIRECTORY)" $(FUZZ_PRINT_REPORT_ARG) $(FUZZ_MVCC_ARGS)
+
 fuzz-smoke:
 	$(BAZEL) test --//:compression_test_support=true //:hawdb_linux_ci_fuzz_smoke_test
 
@@ -121,6 +142,9 @@ fuzz-help:
 		'  make fuzz-storage            Run the storage corruption campaign.' \
 		'  make fuzz-append             Run the Strict Append state-machine campaign.' \
 		'  make fuzz-append-resume      Resume the matching Strict Append campaign.' \
+		'  make fuzz-wal-tail           Run the WAL-tail truncation/recovery campaign.' \
+		'  make fuzz-durability         Run the seeded power-loss cascade & full-disk campaign.' \
+		'  make fuzz-mvcc               Run the optimistic + pessimistic MVCC campaign.' \
 		'  make fuzz-smoke              Run the Bazel fuzz smoke test.' \
 		'  make fuzz-test               Run the Bazel fuzz regression suite.' \
 		'' \
