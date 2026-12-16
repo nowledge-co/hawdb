@@ -1,6 +1,6 @@
 # Disk capacity admission and recovery (#2175)
 
-Owner: `pressure::disk_capacity::tests`; `error::disk_capacity::tests`; `store::tests`; `store::durable::wal::tests`; `ownership::tests::read_only_lock_fallback_classifies_storage_full_quota_and_read_only_fs`; `api::tests::storage_recovery::wal_tail`; `api::tests::concurrent_transactions::serializable`
+Owner: `pressure::disk_capacity::tests`; `error::disk_capacity::tests`; `store::tests`; `store::durable::wal::tests`; `ownership::tests::read_only_lock_fallback_classifies_storage_full_quota_and_read_only_fs`; `ownership::tests::missing_lock_storage_full_refuses_ordinary_open_and_preserves_cross_process_exclusion`; `api::tests::storage_recovery::wal_tail`; `api::tests::concurrent_transactions::serializable`
 Lane: `//crates/storage:hawdb_storage_tests`; `//crates/core:hawdb_core_tests`; `//:hawdb_unit_recovery_tests`; `//:hawdb_unit_concurrent_tests`
 Replay: `cargo test --locked -p hawdb-storage --lib disk_capacity`; `cargo test --locked -p hawdb-core --lib disk_capacity`; `cargo test --locked -p hawdb --lib group_sync_failure`
 
@@ -49,5 +49,8 @@ Additional full-disk wedge/power-loss hardening regressions in `hawdb-storage`:
   verifies `GraphStore::checkpoint_disk_capacity_refusal` matches
   `FreeSpaceReserve`, `DiskCapacityState::{Low,Stopped}`, and `ProbeUnavailable`.
 - `ownership::tests::read_only_lock_fallback_classifies_storage_full_quota_and_read_only_fs`
-  verifies read-only ownership lock fallback recognizes `StorageFull`,
-  `QuotaExceeded`, `ReadOnlyFilesystem`, and `PermissionDenied`.
+  and `ownership::tests::missing_lock_storage_full_refuses_ordinary_open_and_preserves_cross_process_exclusion`
+  verify existing-lock `ReadExisting` fallback recognizes `StorageFull`,
+  `QuotaExceeded`, `ReadOnlyFilesystem`, and `PermissionDenied` while keeping
+  cross-process mutual exclusion, and refusing ordinary opens when a missing
+  lock sidecar cannot be created under `StorageFull`.

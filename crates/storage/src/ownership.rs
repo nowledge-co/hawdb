@@ -210,6 +210,8 @@ type OwnershipHook = std::cell::RefCell<Option<Box<dyn FnOnce()>>>;
 thread_local! {
     static AFTER_CAPTURE: OwnershipHook = const { std::cell::RefCell::new(None) };
     static AFTER_LOCK_CLOSE: OwnershipHook = const { std::cell::RefCell::new(None) };
+    static FAIL_NEXT_LOCK_CREATE: std::cell::Cell<Option<io::ErrorKind>> =
+        const { std::cell::Cell::new(None) };
 }
 
 #[derive(Debug)]
@@ -230,7 +232,7 @@ impl Drop for ProcessRegistration {
     }
 }
 
-pub(crate) fn is_read_only_lock_fallback_error(error: &io::Error) -> bool {
+fn is_read_only_lock_fallback_error(error: &io::Error) -> bool {
     fn kind_allows_fallback(kind: io::ErrorKind) -> bool {
         matches!(
             kind,
@@ -261,23 +263,30 @@ pub(crate) fn is_read_only_lock_fallback_error(error: &io::Error) -> bool {
 
 fn open_lock_file(directory: &SourceDirectory) -> io::Result<File> {
     let context = directory.operation_context();
-    directory
-        .open_database_ownership_lock(&context, SourceDirectoryLockMode::ReadWriteCreate)
-        .or_else(|error| {
-            if is_read_only_lock_fallback_error(&error) {
-                directory
-                    .open_database_ownership_lock(&context, SourceDirectoryLockMode::ReadExisting)
-                    .map_err(|fallback_error| {
-                        if fallback_error.kind() == io::ErrorKind::NotFound {
-                            error
-                        } else {
-                            fallback_error
-                        }
-                    })
-            } else {
-                Err(error)
-            }
-        })
+    #[cfg(test)]
+    let created = if let Some(kind) = FAIL_NEXT_LOCK_CREATE.with(|slot| slot.replace(None)) {
+        Err(io::Error::from(kind))
+    } else {
+        directory.open_database_ownership_lock(&context, SourceDirectoryLockMode::ReadWriteCreate)
+    };
+    #[cfg(not(test))]
+    let created =
+        directory.open_database_ownership_lock(&context, SourceDirectoryLockMode::ReadWriteCreate);
+    created.or_else(|error| {
+        if is_read_only_lock_fallback_error(&error) {
+            directory
+                .open_database_ownership_lock(&context, SourceDirectoryLockMode::ReadExisting)
+                .map_err(|fallback_error| {
+                    if fallback_error.kind() == io::ErrorKind::NotFound {
+                        error
+                    } else {
+                        fallback_error
+                    }
+                })
+        } else {
+            Err(error)
+        }
+    })
 }
 
 fn open_lock_file_read_only(directory: &SourceDirectory) -> io::Result<Option<File>> {
@@ -621,6 +630,133 @@ mod tests {
             assert_eq!(lease.graph_binding_identity().unwrap(), None);
         }
 
+        fs::remove_dir_all(path).unwrap();
+    }
+
+    #[test]
+    fn child_attempts_database_directory_lease_expecting_busy() {
+        let Some(database_path) = std::env::var_os(CHILD_DATABASE_PATH) else {
+            return;
+        };
+        let error = DatabaseDirectoryLease::acquire(Path::new(&database_path)).unwrap_err();
+        assert!(
+            matches!(error, DatabaseDirectoryLeaseError::AlreadyOpen),
+            "expected AlreadyOpen from child writer, got {error:?}"
+        );
+    }
+
+    #[test]
+    fn missing_lock_storage_full_refuses_ordinary_open_and_preserves_cross_process_exclusion() {
+        use crate::config::{DurabilityPolicy, RecoveryMode};
+        use crate::schema::Catalog;
+        use crate::store::{GraphStore, WalReplayConfig};
+        use hawdb_core::error::DiskCapacityErrorKind;
+        use hawdb_core::{HawDBError, Value};
+        use std::collections::BTreeMap;
+
+        let path = unique_test_dir("missing_lock_enospc_exclusion");
+        fs::create_dir_all(&path).unwrap();
+        {
+            let mut catalog = Catalog::default();
+            let mut store = GraphStore::open(&path, &mut catalog).unwrap();
+            store
+                .create_node(
+                    &mut catalog,
+                    "Record",
+                    BTreeMap::from([("id".into(), Value::Int(1))]),
+                )
+                .unwrap();
+            store.checkpoint(&catalog).unwrap();
+        }
+        // Remove the lock sidecar to exercise missing-lock creation under ENOSPC.
+        let lock_path = path.join(super::DATABASE_DIRECTORY_LOCK_FILE);
+        fs::remove_file(&lock_path).unwrap();
+
+        let read_only_config = WalReplayConfig {
+            recovery_mode: RecoveryMode::Strict,
+            ..WalReplayConfig::default()
+        };
+
+        // 1. Missing lock + ENOSPC must refuse ordinary read-only open with
+        // typed StorageFull instead of opening an unguarded reader.
+        super::FAIL_NEXT_LOCK_CREATE.with(|slot| slot.set(Some(std::io::ErrorKind::StorageFull)));
+        let error = {
+            let mut catalog = Catalog::default();
+            GraphStore::open_read_only_with_durability_and_replay_config(
+                &path,
+                &mut catalog,
+                DurabilityPolicy::default(),
+                read_only_config,
+            )
+            .unwrap_err()
+        };
+        assert!(
+            matches!(
+                error,
+                HawDBError::DiskCapacity(ref capacity)
+                    if capacity.kind == DiskCapacityErrorKind::StorageFull
+            ),
+            "missing lock under ENOSPC must refuse with StorageFull, got {error:?}"
+        );
+        assert_eq!(error.sqlstate(), Some("53100"));
+        assert!(!lock_path.exists());
+
+        // 2. Once space returns, another process can acquire and hold the
+        // store, and an ordinary reader in this process is excluded.
+        let ready_path = path.join("writer.ready");
+        let mut child = Command::new(std::env::current_exe().unwrap())
+            .arg("--exact")
+            .arg("ownership::tests::child_holds_database_directory_lease")
+            .arg("--nocapture")
+            .env(CHILD_DATABASE_PATH, &path)
+            .env(CHILD_READY_PATH, &ready_path)
+            .stdin(Stdio::piped())
+            .spawn()
+            .unwrap();
+        wait_for_path_or_child_exit(&ready_path, &mut child);
+        let busy = {
+            let mut catalog = Catalog::default();
+            GraphStore::open_read_only_with_durability_and_replay_config(
+                &path,
+                &mut catalog,
+                DurabilityPolicy::default(),
+                read_only_config,
+            )
+            .unwrap_err()
+        };
+        assert!(
+            busy.to_string().contains("already open"),
+            "reader must observe cross-process writer lease: {busy}"
+        );
+        child.stdin.take().unwrap().write_all(b"1").unwrap();
+        assert!(child.wait().unwrap().success());
+        assert!(lock_path.exists());
+
+        // 3. When the lock sidecar already exists, ENOSPC on ReadWriteCreate
+        // falls back to ReadExisting and still excludes a writer in another
+        // process for the lifetime of the reader.
+        super::FAIL_NEXT_LOCK_CREATE.with(|slot| slot.set(Some(std::io::ErrorKind::StorageFull)));
+        let mut catalog = Catalog::default();
+        let reader = GraphStore::open_read_only_with_durability_and_replay_config(
+            &path,
+            &mut catalog,
+            DurabilityPolicy::default(),
+            read_only_config,
+        )
+        .unwrap();
+        assert_eq!(reader.scan_nodes(None).count(), 1);
+        let status = Command::new(std::env::current_exe().unwrap())
+            .arg("--exact")
+            .arg("ownership::tests::child_attempts_database_directory_lease_expecting_busy")
+            .arg("--nocapture")
+            .env(CHILD_DATABASE_PATH, &path)
+            .status()
+            .unwrap();
+        assert!(
+            status.success(),
+            "child writer must be excluded while fallback reader holds existing lock"
+        );
+        drop(reader);
         fs::remove_dir_all(path).unwrap();
     }
 
