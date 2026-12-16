@@ -190,6 +190,37 @@ fn large_record_is_rejected_without_materializing_its_hex_copy() {
 }
 
 #[test]
+fn default_record_admission_counts_binary_spool_bytes() {
+    let root = test_dir("default_binary_record_admission");
+    let source = SearchDocument {
+        id: "a".into(),
+        title: "b".into(),
+        content: "\u{e9}".into(),
+        embedding: Some(vec![1.0, 0.25]),
+        metadata: BTreeMap::from([("k".into(), "v".into())]),
+    };
+    // 44 fixed bytes, 4 UTF-8 bytes, two f32s and one length-prefixed pair.
+    const BYTES: u64 = 44 + 4 + 8 + 10;
+    let mut options = SearchOutOfCoreGenerationBuildOptions {
+        max_record_bytes: NonZeroU64::new(BYTES - 1).unwrap(),
+        max_logical_document_bytes: NonZeroU64::new(BYTES).unwrap(),
+        ..Default::default()
+    };
+    let mut rejected = SearchOutOfCoreGenerationWriter::create(&root, options.clone()).unwrap();
+    let error = rejected.push(source.clone()).unwrap_err();
+    assert!(error.to_string().contains("encoded bytes"), "{error}");
+    drop(rejected);
+
+    options.max_record_bytes = NonZeroU64::new(BYTES).unwrap();
+    let mut writer = SearchOutOfCoreGenerationWriter::create(&root, options).unwrap();
+    writer.push(source).unwrap();
+    let report = writer.finish().unwrap();
+    assert_eq!(report.logical_document_bytes, BYTES);
+    assert_eq!(report.peak_record_bytes, BYTES);
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
 fn record_admission_checks_all_byte_limits_before_encoding() {
     use crate::document_encoding::{ENCODING_ATTEMPTS, STREAMING_ATTEMPTS};
 
