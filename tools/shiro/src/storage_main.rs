@@ -737,7 +737,7 @@ mod tests {
     fn search_record_admission_seeded_campaign_preserves_published_generation() {
         use hawdb::{
             SearchOutOfCoreGenerationBuildOptions, SearchOutOfCoreGenerationWriter,
-            SearchOutOfCoreReader,
+            SearchOutOfCoreReader, SearchOutOfCoreStorageFormat as Format,
         };
         use std::num::NonZeroU64;
 
@@ -758,7 +758,7 @@ mod tests {
         }
 
         // Independent size oracle for the existing hex/tab/comma wire format.
-        fn encoded_bytes(document: &SearchDocument) -> u64 {
+        fn compatible_bytes(document: &SearchDocument) -> u64 {
             let text_bytes = document.id.len() + document.title.len() + document.content.len();
             let vector_bytes = document.embedding.as_ref().map_or(0, |values| {
                 values
@@ -776,8 +776,24 @@ mod tests {
             (9 + 2 * text_bytes + vector_bytes + metadata_bytes) as u64
         }
 
-        let workspace = unique_workspace().unwrap();
-        for case in 0..48 {
+        // Count wire fields independently of the writer's admission calculation.
+        fn binary_bytes(document: &SearchDocument) -> u64 {
+            // Magic, ID/title lengths, body length, vector/metadata counts, digest pair.
+            const FIXED_BYTES: usize = 4 + 4 + 4 + 8 + 4 + 4 + 16;
+            let text = document.id.len() + document.title.len() + document.content.len();
+            let vector = document
+                .embedding
+                .as_ref()
+                .map_or(0, |values| 4 * values.len());
+            let metadata = document
+                .metadata
+                .iter()
+                .map(|(key, value)| 8 + key.len() + value.len())
+                .sum::<usize>();
+            (FIXED_BYTES + text + vector + metadata) as u64
+        }
+
+        fn check_case(workspace: &Path, format: Format, case: u64) {
             let mut rng = DeterministicRng::new(mix_seed(392, case));
             let document = SearchDocument {
                 id: format!("record-{case}"),
@@ -788,18 +804,35 @@ mod tests {
                     .map(|field| (format!("field-{field}-{}", text(&mut rng)), text(&mut rng)))
                     .collect(),
             };
-            let bytes = encoded_bytes(&document);
-            let root = workspace.join(format!("case-{case}"));
+            let bytes = match format {
+                Format::Compatible => compatible_bytes(&document),
+                Format::MetadataBlocks | Format::CompactDeduplicated => binary_bytes(&document),
+            };
+            let root = workspace.join(format!("{format:?}-{case}"));
             let options = SearchOutOfCoreGenerationBuildOptions {
                 max_record_bytes: NonZeroU64::new(bytes).unwrap(),
                 max_logical_document_bytes: NonZeroU64::new(bytes).unwrap(),
                 ..Default::default()
             };
-            let mut writer =
-                SearchOutOfCoreGenerationWriter::create(&root, options.clone()).unwrap();
+            let create_writer = |options| {
+                let writer = SearchOutOfCoreGenerationWriter::create(&root, options).unwrap();
+                match format {
+                    // Exercise the actual default, including any future drift to a different encoding.
+                    Format::CompactDeduplicated => writer,
+                    Format::Compatible | Format::MetadataBlocks => {
+                        writer.with_storage_format(format)
+                    }
+                }
+            };
+            let mut writer = create_writer(options.clone());
             writer.push(document.clone()).unwrap();
             let report = writer.finish().unwrap();
-            assert_eq!(report.logical_document_bytes, bytes, "case {case}");
+            assert_eq!(
+                report.logical_document_bytes, bytes,
+                "{format:?} case {case}"
+            );
+
+            assert_eq!(report.peak_record_bytes, bytes, "{format:?} case {case}");
 
             let mut rejected_options = options;
             match case % 3 {
@@ -813,16 +846,22 @@ mod tests {
                         NonZeroU64::new(report.spool_bytes - 1).unwrap()
                 }
             }
-            let mut rejected =
-                SearchOutOfCoreGenerationWriter::create(&root, rejected_options).unwrap();
-            assert!(rejected.push(document.clone()).is_err(), "case {case}");
+            let mut rejected = create_writer(rejected_options);
+            assert!(
+                rejected.push(document.clone()).is_err(),
+                "{format:?} case {case}"
+            );
             assert!(rejected
                 .finish()
                 .unwrap_err()
                 .to_string()
                 .contains("poisoned"));
             let reader = SearchOutOfCoreReader::open(&root).unwrap();
-            assert_eq!(reader.generation(), report.generation, "case {case}");
+            assert_eq!(
+                reader.generation(),
+                report.generation,
+                "{format:?} case {case}"
+            );
             assert_eq!(
                 reader
                     .hydrate_documents(std::slice::from_ref(&document.id))
@@ -835,6 +874,18 @@ mod tests {
                 .file_name()
                 .to_string_lossy()
                 .starts_with(".search-generation.")));
+        }
+
+        assert_eq!(Format::default(), Format::CompactDeduplicated);
+        let workspace = unique_workspace().unwrap();
+        for format in [
+            Format::CompactDeduplicated,
+            Format::MetadataBlocks,
+            Format::Compatible,
+        ] {
+            for case in 0..48 {
+                check_case(&workspace, format, case);
+            }
         }
         fs::remove_dir_all(workspace).unwrap();
     }

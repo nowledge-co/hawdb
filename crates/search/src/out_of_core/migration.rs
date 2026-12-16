@@ -4,12 +4,12 @@
 //! Explicit, authorized storage-format migration for out-of-core search projections.
 //!
 //! Supported formats:
-//! - [`SearchOutOfCoreStorageFormat::Compatible`] (`min_reader_version <= 4`, default):
+//! - [`SearchOutOfCoreStorageFormat::Compatible`] (`min_reader_version <= 4`):
 //!   `blocks1` content blocks with inline embeddings, `stream1` hex-TSV metadata,
 //!   `HDPOST02` postings, and `HDVSEG02` raw vector sidecars.
 //! - [`SearchOutOfCoreStorageFormat::MetadataBlocks`] (`min_reader_version = 5`, Wave C2):
 //!   block-framed binary `HDMBLK01` metadata + compact `HDPOST03` bitset/u8 postings.
-//! - [`SearchOutOfCoreStorageFormat::CompactDeduplicated`] (`min_reader_version = 6`, Wave C2 + C3):
+//! - [`SearchOutOfCoreStorageFormat::CompactDeduplicated`] (`min_reader_version = 6`, Wave C2 + C3, default for new projections):
 //!   block-framed binary `HDMBLK01` metadata + compact `HDPOST03` postings +
 //!   deduplicated vector storage (`HDCBLK01` with `FLAG_EXTERNAL_EMBEDDINGS` and,
 //!   when `HDANN002` is present, ID-only `HDVSEG03`).
