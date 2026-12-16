@@ -223,24 +223,41 @@ impl DiskAnnArtifactBuilder {
         // The graph no longer references the mapping: drop it, then the spill.
         drop(index);
         // Unlink only the file this stage created: a name that now resolves to
-        // another native file is a replacement, which is preserved, and the
-        // generation is not published. The stage directory is private to this
-        // writer and is removed wholesale by the failed-build cleanup (or, after
-        // a crash, by the dead-process stage sweep), so "preserved" means this
-        // writer never unlinks the replacement itself, not that it outlives the
-        // stage.
-        if !spill_file.matches_native_path(self.spill_path.as_ref())? {
-            return Err(HawDBError::SearchProjectionIntegrity {
-                detail: "DiskANN source spill was replaced during the build; replacement preserved"
-                    .into(),
-                artifact: Some(hawdb_core::SearchProjectionArtifact {
-                    kind: "diskann_source_spill".into(),
-                    path: self.spill_path.as_ref().display().to_string(),
-                }),
-            });
+        // another native file is a replacement, which is preserved, and either a
+        // replacement or a missing name prevents the generation from being
+        // published. The stage directory is private to this writer and is
+        // removed wholesale by the failed-build cleanup (or, after a crash, by
+        // the dead-process stage sweep), so "preserved" means this writer never
+        // unlinks the replacement itself, not that it outlives the stage.
+        match spill_file.matches_native_path(self.spill_path.as_ref()) {
+            Ok(true) => {}
+            Ok(false) => {
+                return Err(spill_integrity_error(
+                    "DiskANN source spill was replaced during the build; replacement preserved",
+                    self.spill_path.as_ref(),
+                ));
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return Err(spill_integrity_error(
+                    "DiskANN source spill was removed during the build",
+                    self.spill_path.as_ref(),
+                ));
+            }
+            Err(error) => return Err(error.into()),
         }
         drop(spill_file);
-        hawdb_storage::file_io::remove_file(self.spill_path.as_ref())?;
+        #[cfg(test)]
+        tests::before_remove(self.spill_path.as_ref());
+        match hawdb_storage::file_io::remove_file(self.spill_path.as_ref()) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return Err(spill_integrity_error(
+                    "DiskANN source spill was removed before cleanup",
+                    self.spill_path.as_ref(),
+                ));
+            }
+            Err(error) => return Err(error.into()),
+        }
         let (artifact_bytes, artifact_checksum) =
             super::publication::file_len_checksum_with_context(
                 &self.path,
@@ -259,6 +276,16 @@ impl DiskAnnArtifactBuilder {
             peak_build_working_bytes: self.peak_bytes,
             diskann_source_digest: Some(source_digest),
         }))
+    }
+}
+
+pub(super) fn spill_integrity_error(detail: &str, spill_path: &std::path::Path) -> HawDBError {
+    HawDBError::SearchProjectionIntegrity {
+        detail: detail.into(),
+        artifact: Some(hawdb_core::SearchProjectionArtifact {
+            kind: "diskann_source_spill".into(),
+            path: spill_path.display().to_string(),
+        }),
     }
 }
 
@@ -292,6 +319,7 @@ pub(super) mod tests {
     type Hook = Box<dyn FnOnce(&Path)>;
     thread_local! {
         static BEFORE_MAP: RefCell<Option<Hook>> = const { RefCell::new(None) };
+        static BEFORE_REMOVE: RefCell<Option<Hook>> = const { RefCell::new(None) };
     }
 
     /// Run `hook` once with the spill path just before the writer maps it.
@@ -301,6 +329,17 @@ pub(super) mod tests {
 
     pub(super) fn before_map(path: &Path) {
         if let Some(hook) = BEFORE_MAP.with(|slot| slot.borrow_mut().take()) {
+            hook(path);
+        }
+    }
+
+    /// Run `hook` once with the spill path just before the writer unlinks it.
+    pub(in crate::out_of_core) fn set_before_remove(hook: impl FnOnce(&Path) + 'static) {
+        BEFORE_REMOVE.with(|slot| *slot.borrow_mut() = Some(Box::new(hook)));
+    }
+
+    pub(super) fn before_remove(path: &Path) {
+        if let Some(hook) = BEFORE_REMOVE.with(|slot| slot.borrow_mut().take()) {
             hook(path);
         }
     }

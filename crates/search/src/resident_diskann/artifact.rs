@@ -159,32 +159,58 @@ pub(super) fn with_spill<T>(
     })?;
     let result = body(&mut spill);
     // Unlink only the file this checkpoint created: a name that now resolves
-    // to a different native file (a replacement) is preserved and reported as
-    // damage to the projection's scratch space, never as a canonical-store
-    // failure (it does not poison the host).
-    let replaced = std::cell::Cell::new(false);
-    let removed = publication.with_captured_directory(|directory| {
+    // to a different native file (a replacement) is preserved, and either a
+    // replacement or a missing name is reported as damage to the projection's
+    // scratch space, never as a canonical-store failure (neither poisons the
+    // host).
+    enum SpillCleanup {
+        Removed,
+        Replaced,
+        Missing,
+    }
+    let cleanup = publication.with_captured_directory(|directory| {
         let context = directory.operation_context();
-        let named = directory.open_child(&context, name)?;
+        let named = match directory.open_child(&context, name) {
+            Ok(named) => named,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(SpillCleanup::Missing);
+            }
+            Err(error) => return Err(error),
+        };
         if !spill.same_native_file_as(&named)? {
-            replaced.set(true);
-            return Ok(());
+            return Ok(SpillCleanup::Replaced);
         }
         drop(named);
-        directory.remove_child(&context, name)
+        #[cfg(test)]
+        tests::before_unlink(name);
+        match directory.remove_child(&context, name) {
+            Ok(()) => Ok(SpillCleanup::Removed),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(SpillCleanup::Missing),
+            Err(error) => Err(error),
+        }
     });
     let value = result?;
-    removed?;
-    if replaced.get() {
-        return Err(HawDBError::SearchProjectionIntegrity {
-            detail: "spill file was replaced during the checkpoint; replacement preserved".into(),
-            artifact: Some(hawdb_core::SearchProjectionArtifact {
-                kind: "resident_diskann_source_spill".into(),
-                path: name.into(),
-            }),
-        });
+    match cleanup? {
+        SpillCleanup::Removed => Ok(value),
+        SpillCleanup::Replaced => Err(spill_integrity_error(
+            "spill file was replaced during the checkpoint; replacement preserved",
+            name,
+        )),
+        SpillCleanup::Missing => Err(spill_integrity_error(
+            "spill file was removed during the checkpoint",
+            name,
+        )),
     }
-    Ok(value)
+}
+
+fn spill_integrity_error(detail: &str, name: &str) -> HawDBError {
+    HawDBError::SearchProjectionIntegrity {
+        detail: detail.into(),
+        artifact: Some(hawdb_core::SearchProjectionArtifact {
+            kind: "resident_diskann_source_spill".into(),
+            path: name.into(),
+        }),
+    }
 }
 
 /// Writes every embedding as raw little-endian `f32` into `spill` and returns a
@@ -423,5 +449,26 @@ fn restore_error(error: ProjectionError) -> HawDBError {
             HawDBError::StorageIntegrity(format!("resident graph: {error}"))
         }
         error => projection_error(error),
+    }
+}
+
+#[cfg(test)]
+pub(super) mod tests {
+    use std::cell::RefCell;
+
+    type Hook = Box<dyn FnOnce(&str)>;
+    thread_local! {
+        static BEFORE_UNLINK: RefCell<Option<Hook>> = const { RefCell::new(None) };
+    }
+
+    /// Run `hook` once with the spill name just before `with_spill` unlinks it.
+    pub(in crate::resident_diskann) fn set_before_unlink(hook: impl FnOnce(&str) + 'static) {
+        BEFORE_UNLINK.with(|slot| *slot.borrow_mut() = Some(Box::new(hook)));
+    }
+
+    pub(super) fn before_unlink(name: &str) {
+        if let Some(hook) = BEFORE_UNLINK.with(|slot| slot.borrow_mut().take()) {
+            hook(name);
+        }
     }
 }

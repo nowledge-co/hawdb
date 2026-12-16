@@ -1435,6 +1435,85 @@ fn spill_replaced_during_the_checkpoint_is_preserved_and_refuses_publication() {
     std::fs::remove_dir_all(root).unwrap();
 }
 
+#[cfg(unix)]
+#[test]
+fn spill_removed_during_the_checkpoint_refuses_publication() {
+    let root = std::env::temp_dir().join(format!(
+        "hawdb-spill-removed-{}",
+        hawdb_core::generate_uuidv7().unwrap()
+    ));
+    std::fs::create_dir_all(&root).unwrap();
+    let lease = crate::out_of_core::SearchProjectionPublishLease::acquire(&root).unwrap();
+    let name = "search_rabitq.9.hawdb.source";
+    let path = root.join(name);
+
+    // Unlinked without replacement during the body -> SearchProjectionIntegrity.
+    let result = artifact::with_spill(&lease, name, |file| {
+        use std::io::Write;
+        file.write_all(b"ours")?;
+        std::fs::remove_file(&path)?;
+        Ok(())
+    });
+    let error = result.expect_err("a missing spill must refuse publication");
+    match error {
+        HawDBError::SearchProjectionIntegrity { artifact, .. } => {
+            let artifact = artifact.expect("missing spill must identify the artifact");
+            assert_eq!(artifact.kind, "resident_diskann_source_spill");
+            assert_eq!(artifact.path, name);
+        }
+        other => panic!("missing scratch spill must not poison the store: {other:?}"),
+    }
+
+    // Unlinked in the window between identity validation and remove_child -> SearchProjectionIntegrity.
+    let unlink_path = path.clone();
+    artifact::tests::set_before_unlink(move |_| {
+        std::fs::remove_file(&unlink_path).unwrap();
+    });
+    let result = artifact::with_spill(&lease, name, |file| {
+        use std::io::Write;
+        file.write_all(b"ours")?;
+        Ok(())
+    });
+    let error = result.expect_err("a spill unlinked before remove_child must refuse publication");
+    match error {
+        HawDBError::SearchProjectionIntegrity { artifact, .. } => {
+            let artifact = artifact.expect("missing spill must identify the artifact");
+            assert_eq!(artifact.kind, "resident_diskann_source_spill");
+            assert_eq!(artifact.path, name);
+        }
+        other => panic!("missing scratch spill must not poison the store: {other:?}"),
+    }
+
+    // Prior body error still takes precedence over a missing spill.
+    let result = artifact::with_spill::<()>(&lease, name, |file| {
+        use std::io::Write;
+        file.write_all(b"ours")?;
+        std::fs::remove_file(&path)?;
+        Err(HawDBError::Execution("cancelled".into()))
+    });
+    assert!(
+        matches!(result, Err(HawDBError::Execution(ref message)) if message == "cancelled"),
+        "prior body error must take precedence: {result:?}"
+    );
+
+    // Non-NotFound I/O failures (for example a self-loop symlink) stay Storage.
+    let result = artifact::with_spill(&lease, name, |file| {
+        use std::io::Write;
+        file.write_all(b"ours")?;
+        std::fs::remove_file(&path)?;
+        std::os::unix::fs::symlink(name, &path)?;
+        Ok(())
+    });
+    assert!(
+        matches!(result, Err(HawDBError::Storage(_))),
+        "unrelated I/O failures must stay Storage: {result:?}"
+    );
+    std::fs::remove_file(&path).unwrap();
+
+    drop(lease);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
 #[test]
 fn legacy_graphless_store_is_detected_and_repaired_by_a_governed_checkpoint() {
     let root = std::env::temp_dir().join(format!(
