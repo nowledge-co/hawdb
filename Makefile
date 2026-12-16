@@ -115,7 +115,7 @@ fuzz-durability:
 	HAWDB_DURABILITY_FUZZ_CASES=$(or $(strip $(FUZZ_CASES)),64) \
 	HAWDB_DURABILITY_FUZZ_CASE_INDEX=$(strip $(FUZZ_CASE_INDEX)) \
 	HAWDB_DURABILITY_FUZZ_LOG_DIRECTORY="$(FUZZ_LOG_DIRECTORY)" \
-	$(BAZEL) run --//:compression_test_support=true //crates/storage:hawdb_storage_durability_fuzz_tests -- store::randomized_durability::tests::randomized_durability_campaign --exact --ignored --nocapture $(FUZZ_DURABILITY_ARGS)
+	$(BAZEL) run --//:compression_test_support=true //crates/storage:hawdb_storage_durability_fuzz_tests $(if $(strip $(FUZZ_DURABILITY_ARGS)),-- $(FUZZ_DURABILITY_ARGS),)
 
 fuzz-mvcc:
 	$(BAZEL) run --//:compression_test_support=true //tools/mvcc-fuzz:hawdb_mvcc_fuzz -- run --seed $(FUZZ_SEED) --cases $(or $(strip $(FUZZ_CASES)),128) --log-directory "$(FUZZ_LOG_DIRECTORY)" $(FUZZ_PRINT_REPORT_ARG) $(FUZZ_MVCC_ARGS)

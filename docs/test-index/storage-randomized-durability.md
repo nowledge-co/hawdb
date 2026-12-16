@@ -1,6 +1,6 @@
 # Seeded randomized power-loss cascade and full-disk recovery
 
-Owner: `store::randomized_durability::tests::randomized_power_loss_cascade_pr_smoke`; `store::randomized_durability::tests::randomized_full_disk_recovery_pr_smoke`; `store::randomized_durability::tests::randomized_durability_campaign` (`#[ignore]`)
+Owner: `store::randomized_durability::tests::smoke_indices_replay_identical_kind_and_seed_in_campaign`; `store::randomized_durability::tests::randomized_power_loss_cascade_pr_smoke`; `store::randomized_durability::tests::randomized_full_disk_recovery_pr_smoke`; `store::randomized_durability::tests::randomized_durability_campaign` (`#[ignore]`)
 Lane: `//crates/storage:hawdb_storage_tests` (fast PR smoke in existing Prow crate presubmit and Windows native storage shards); `//crates/storage:hawdb_storage_durability_fuzz_tests` (`tags = ["manual"]`, invoked by `make fuzz-durability` and Prow `periodic-hawdb-daily-fuzz`)
 Replay: `cargo test --locked -p hawdb-storage --lib -- store::randomized_durability::tests::`; `HAWDB_DURABILITY_FUZZ_SEED=7 HAWDB_DURABILITY_FUZZ_CASES=16 cargo test --locked -p hawdb-storage --lib -- store::randomized_durability::tests::randomized_durability_campaign --exact --ignored --nocapture`
 

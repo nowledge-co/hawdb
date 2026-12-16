@@ -668,19 +668,120 @@ fn run_full_disk_case(case_seed: u64) -> Result<Vec<String>, String> {
     Ok(trace)
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DurabilityCaseKind {
+    PowerLossCascade,
+    FullDiskRecovery,
+}
+
+impl DurabilityCaseKind {
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::PowerLossCascade => "power_loss_cascade",
+            Self::FullDiskRecovery => "full_disk_recovery",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ScheduledDurabilityCase {
+    campaign_index: usize,
+    kind: DurabilityCaseKind,
+    case_seed: u64,
+}
+
+fn schedule_case(campaign_seed: u64, campaign_index: usize) -> ScheduledDurabilityCase {
+    let kind = if campaign_index.is_multiple_of(2) {
+        DurabilityCaseKind::PowerLossCascade
+    } else {
+        DurabilityCaseKind::FullDiskRecovery
+    };
+    ScheduledDurabilityCase {
+        campaign_index,
+        kind,
+        case_seed: mix_seed(campaign_seed, campaign_index),
+    }
+}
+
+fn run_scheduled_case(case: ScheduledDurabilityCase) -> Result<Vec<String>, String> {
+    match case.kind {
+        DurabilityCaseKind::PowerLossCascade => run_power_loss_cascade_case(case.case_seed),
+        DurabilityCaseKind::FullDiskRecovery => run_full_disk_case(case.case_seed),
+    }
+}
+
+fn replay_command(campaign_seed: u64, campaign_index: usize) -> String {
+    format!("make fuzz-durability FUZZ_SEED={campaign_seed} FUZZ_CASE_INDEX={campaign_index}")
+}
+
+const POWER_LOSS_SMOKE_INDICES: [usize; 6] = [0, 2, 4, 6, 8, 10];
+const FULL_DISK_SMOKE_INDICES: [usize; 8] = [1, 3, 5, 7, 9, 11, 13, 15];
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    /// Verifies that every PR smoke case uses the exact same campaign index,
+    /// kind, and derived seed that `make fuzz-durability FUZZ_SEED=...
+    /// FUZZ_CASE_INDEX=...` executes on replay.
+    #[test]
+    fn smoke_indices_replay_identical_kind_and_seed_in_campaign() {
+        for &campaign_index in &POWER_LOSS_SMOKE_INDICES {
+            let scheduled = schedule_case(DEFAULT_CAMPAIGN_SEED, campaign_index);
+            assert_eq!(scheduled.kind, DurabilityCaseKind::PowerLossCascade);
+            assert_eq!(
+                scheduled.case_seed,
+                mix_seed(DEFAULT_CAMPAIGN_SEED, campaign_index)
+            );
+            let cmd = replay_command(DEFAULT_CAMPAIGN_SEED, scheduled.campaign_index);
+            let parsed_index: usize = cmd
+                .rsplit("FUZZ_CASE_INDEX=")
+                .next()
+                .expect("replay command includes FUZZ_CASE_INDEX")
+                .parse()
+                .expect("numeric campaign index");
+            assert_eq!(
+                schedule_case(DEFAULT_CAMPAIGN_SEED, parsed_index),
+                scheduled
+            );
+        }
+        for &campaign_index in &FULL_DISK_SMOKE_INDICES {
+            let scheduled = schedule_case(DEFAULT_CAMPAIGN_SEED, campaign_index);
+            assert_eq!(scheduled.kind, DurabilityCaseKind::FullDiskRecovery);
+            assert_eq!(
+                scheduled.case_seed,
+                mix_seed(DEFAULT_CAMPAIGN_SEED, campaign_index)
+            );
+            let cmd = replay_command(DEFAULT_CAMPAIGN_SEED, scheduled.campaign_index);
+            let parsed_index: usize = cmd
+                .rsplit("FUZZ_CASE_INDEX=")
+                .next()
+                .expect("replay command includes FUZZ_CASE_INDEX")
+                .parse()
+                .expect("numeric campaign index");
+            assert_eq!(
+                schedule_case(DEFAULT_CAMPAIGN_SEED, parsed_index),
+                scheduled
+            );
+        }
+        assert_eq!(
+            POWER_LOSS_SMOKE_INDICES.len() + FULL_DISK_SMOKE_INDICES.len(),
+            14
+        );
+    }
+
     /// Fast deterministic PR-CI smoke over seeded cascading power-loss cuts.
     #[test]
     fn randomized_power_loss_cascade_pr_smoke() {
-        for case_index in 0..6 {
-            let case_seed = mix_seed(DEFAULT_CAMPAIGN_SEED, case_index);
-            if let Err(detail) = run_power_loss_cascade_case(case_seed) {
+        for &campaign_index in &POWER_LOSS_SMOKE_INDICES {
+            let case = schedule_case(DEFAULT_CAMPAIGN_SEED, campaign_index);
+            assert_eq!(case.kind, DurabilityCaseKind::PowerLossCascade);
+            if let Err(detail) = run_scheduled_case(case) {
                 panic!(
-                    "power-loss cascade failed (seed={DEFAULT_CAMPAIGN_SEED}, case_index={case_index}, case_seed={case_seed}): {detail}\nreplay: make fuzz-durability FUZZ_SEED={DEFAULT_CAMPAIGN_SEED} FUZZ_CASE_INDEX={}",
-                    case_index * 2
+                    "power-loss cascade failed (seed={DEFAULT_CAMPAIGN_SEED}, campaign_index={}, case_seed={}): {detail}\nreplay: {}",
+                    case.campaign_index,
+                    case.case_seed,
+                    replay_command(DEFAULT_CAMPAIGN_SEED, case.campaign_index),
                 );
             }
         }
@@ -690,12 +791,15 @@ mod tests {
     /// and rollback sequences.
     #[test]
     fn randomized_full_disk_recovery_pr_smoke() {
-        for case_index in 0..8 {
-            let case_seed = mix_seed(DEFAULT_CAMPAIGN_SEED, case_index);
-            if let Err(detail) = run_full_disk_case(case_seed) {
+        for &campaign_index in &FULL_DISK_SMOKE_INDICES {
+            let case = schedule_case(DEFAULT_CAMPAIGN_SEED, campaign_index);
+            assert_eq!(case.kind, DurabilityCaseKind::FullDiskRecovery);
+            if let Err(detail) = run_scheduled_case(case) {
                 panic!(
-                    "full-disk recovery failed (seed={DEFAULT_CAMPAIGN_SEED}, case_index={case_index}, case_seed={case_seed}): {detail}\nreplay: make fuzz-durability FUZZ_SEED={DEFAULT_CAMPAIGN_SEED} FUZZ_CASE_INDEX={}",
-                    case_index * 2 + 1
+                    "full-disk recovery failed (seed={DEFAULT_CAMPAIGN_SEED}, campaign_index={}, case_seed={}): {detail}\nreplay: {}",
+                    case.campaign_index,
+                    case.case_seed,
+                    replay_command(DEFAULT_CAMPAIGN_SEED, case.campaign_index),
                 );
             }
         }
@@ -734,39 +838,26 @@ mod tests {
         let mut full_disk_cases = 0usize;
         let mut failures = Vec::new();
 
-        for index in &indexes {
-            let case_seed = mix_seed(seed, *index);
-            let (kind, outcome) = if index % 2 == 0 {
-                power_loss_cases += 1;
-                (
-                    "power_loss_cascade",
-                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                        run_power_loss_cascade_case(case_seed)
-                    })),
-                )
-            } else {
-                full_disk_cases += 1;
-                (
-                    "full_disk_recovery",
-                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                        run_full_disk_case(case_seed)
-                    })),
-                )
-            };
+        for &campaign_index in &indexes {
+            let case = schedule_case(seed, campaign_index);
+            match case.kind {
+                DurabilityCaseKind::PowerLossCascade => power_loss_cases += 1,
+                DurabilityCaseKind::FullDiskRecovery => full_disk_cases += 1,
+            }
+            let outcome =
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run_scheduled_case(case)));
             let error = match outcome {
                 Ok(Ok(_)) => None,
                 Ok(Err(detail)) => Some(detail),
-                Err(_) => Some(format!("{kind} panicked")),
+                Err(_) => Some(format!("{} panicked", case.kind.as_str())),
             };
             if let Some(detail) = error {
                 failures.push(serde_json::json!({
-                    "index": index,
-                    "case_seed": case_seed,
-                    "kind": kind,
+                    "index": case.campaign_index,
+                    "case_seed": case.case_seed,
+                    "kind": case.kind.as_str(),
                     "detail": detail,
-                    "reproduction_command": format!(
-                        "make fuzz-durability FUZZ_SEED={seed} FUZZ_CASE_INDEX={index}"
-                    ),
+                    "reproduction_command": replay_command(seed, case.campaign_index),
                 }));
             }
         }
