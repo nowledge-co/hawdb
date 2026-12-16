@@ -1877,3 +1877,55 @@ fn mapped_vector_build_is_byte_identical_to_the_owned_build() {
     drop(mapped);
     std::fs::remove_file(path).unwrap();
 }
+
+#[test]
+fn prune_caps_candidate_pool_at_build_beam() {
+    let entries = vec![
+        (0, vec![0.0, 0.0]),
+        (1, vec![1.0, 0.0]),
+        (2, vec![2.0, 0.0]),
+        (3, vec![3.0, 0.0]),
+        (4, vec![4.0, 0.0]),
+        (5, vec![0.0, 5.0]),
+        (6, vec![0.0, 6.0]),
+    ];
+    let config = DiskAnnBuildConfig {
+        max_degree: 3,
+        build_beam: 4,
+        alpha: 1.2,
+        max_working_bytes: usize::MAX,
+        ..Default::default()
+    };
+    let index =
+        DiskAnnIndex::build(2, VectorDistance::Euclidean, entries.clone(), config, None).unwrap();
+    // Pruning just `[1]` returns `1` plus the mandatory successor backbone for `0`.
+    let base = index.prune(0, &[1], 1.2, None).unwrap();
+    let far = if base.contains(&5) { 6 } else { 5 };
+    // `2, 3, 4` are occluded by `1`, while `far` is orthogonal and unoccluded.
+    // Because `build_beam = 4` keeps only `[1, 2, 3, 4]`, `far` is excluded.
+    let pruned = index.prune(0, &[1, 2, 3, 4, far], 1.2, None).unwrap();
+    assert!(pruned.contains(&1));
+    assert!(!pruned.contains(&far));
+
+    // Raising `build_beam` from 4 to 5 admits `far` into the prune pool.
+    let wider_beam = DiskAnnIndex::build(
+        2,
+        VectorDistance::Euclidean,
+        entries,
+        DiskAnnBuildConfig {
+            max_degree: 3,
+            build_beam: 5,
+            alpha: 1.2,
+            max_working_bytes: usize::MAX,
+            ..Default::default()
+        },
+        None,
+    )
+    .unwrap();
+    let wider_base = wider_beam.prune(0, &[1], 1.2, None).unwrap();
+    let wider_far = if wider_base.contains(&5) { 6 } else { 5 };
+    let admitted = wider_beam
+        .prune(0, &[1, 2, 3, 4, wider_far], 1.2, None)
+        .unwrap();
+    assert!(admitted.contains(&wider_far));
+}
