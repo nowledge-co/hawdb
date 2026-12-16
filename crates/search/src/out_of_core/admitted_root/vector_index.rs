@@ -203,6 +203,7 @@ impl OpenedRoot {
                 crate::out_of_core::candidate_set::CandidateFilter {
                     predicates: &predicates.predicates,
                     eligible: request.eligible,
+                    overlay: None,
                 },
                 &mut predicates.report,
                 &mut metrics,

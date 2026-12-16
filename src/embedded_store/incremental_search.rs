@@ -249,6 +249,100 @@ impl Drop for DeferredProjectionSync {
     }
 }
 
+/// Opt-in bounded in-memory batching of incremental search-projection delta
+/// publications when [`SearchProjectionDurability::AtCheckpoint`] is enabled
+/// (#2418).
+///
+/// Disabled by default (`IncrementalSearchMaintenanceOptions::batch_publish`
+/// is `None`). Configuring `Some(...)` together with
+/// [`SearchProjectionDurability::PerPublish`] is rejected explicitly.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SearchProjectionBatchPublishOptions {
+    /// Maximum buffered delta operation count before automatically flushing a
+    /// new search generation (default `64`).
+    pub max_pending_operations: std::num::NonZeroUsize,
+    /// Maximum estimated in-memory pending overlay bytes accounted to
+    /// `RuntimeGovernor` before automatically flushing (default `4 MiB`).
+    pub max_pending_bytes: NonZeroU64,
+    /// Maximum age of the oldest pending write before the next write flushes
+    /// synchronously (default `100 ms`; no background threads).
+    pub max_pending_age: std::time::Duration,
+}
+
+impl Default for SearchProjectionBatchPublishOptions {
+    fn default() -> Self {
+        Self {
+            max_pending_operations: std::num::NonZeroUsize::new(64).unwrap(),
+            max_pending_bytes: NonZeroU64::new(4 * 1024 * 1024).unwrap(),
+            max_pending_age: std::time::Duration::from_millis(100),
+        }
+    }
+}
+
+impl SearchProjectionBatchPublishOptions {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn with_max_pending_operations(mut self, operations: std::num::NonZeroUsize) -> Self {
+        self.max_pending_operations = operations;
+        self
+    }
+
+    pub fn with_max_pending_bytes(mut self, bytes: NonZeroU64) -> Self {
+        self.max_pending_bytes = bytes;
+        self
+    }
+
+    pub fn with_max_pending_age(mut self, age: std::time::Duration) -> Self {
+        self.max_pending_age = age;
+        self
+    }
+}
+
+#[derive(Default)]
+pub(super) struct PendingSearchDeltaBatch {
+    pub(super) overlay: crate::search::SearchOutOfCoreDeltaOverlay,
+    pub(super) operation_count: usize,
+    pub(super) oldest_write_at: Option<std::time::Instant>,
+    pub(super) memory_leases: Vec<hawdb_qos::RuntimeRetainedMemory>,
+    pub(super) leased_bytes: u64,
+}
+
+impl std::fmt::Debug for PendingSearchDeltaBatch {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("PendingSearchDeltaBatch")
+            .field("operation_count", &self.operation_count)
+            .field("resident_bytes", &self.overlay.resident_bytes())
+            .field("live_count", &self.overlay.live_count())
+            .field("leased_bytes", &self.leased_bytes)
+            .finish()
+    }
+}
+
+impl PendingSearchDeltaBatch {
+    pub(super) fn is_empty(&self) -> bool {
+        self.operation_count == 0 && self.overlay.is_empty()
+    }
+
+    pub(super) fn should_flush(
+        &self,
+        options: &SearchProjectionBatchPublishOptions,
+        now: std::time::Instant,
+    ) -> bool {
+        if self.is_empty() {
+            return false;
+        }
+        self.operation_count >= options.max_pending_operations.get()
+            || u64::try_from(self.overlay.resident_bytes()).unwrap_or(u64::MAX)
+                >= options.max_pending_bytes.get()
+            || self.oldest_write_at.is_some_and(|oldest| {
+                now.saturating_duration_since(oldest) >= options.max_pending_age
+            })
+    }
+}
+
 /// Explicit development maintenance for an already bootstrapped projection.
 /// This mode does not certify production serving or authorize storage cutover.
 ///
@@ -269,6 +363,10 @@ pub struct IncrementalSearchMaintenanceOptions {
     /// With `AtCheckpoint`: the same for the total size of unsynced files
     /// (default 64 MiB).
     pub max_unsynced_bytes: NonZeroU64,
+    /// Opt-in bounded in-memory batching of incremental delta publications
+    /// (default `None`, preserving per-call generation publication). Only valid
+    /// when `projection_durability == SearchProjectionDurability::AtCheckpoint`.
+    pub batch_publish: Option<SearchProjectionBatchPublishOptions>,
 }
 
 impl Default for IncrementalSearchMaintenanceOptions {
@@ -280,6 +378,7 @@ impl Default for IncrementalSearchMaintenanceOptions {
             projection_durability: SearchProjectionDurability::PerPublish,
             max_unsynced_publications: NonZeroU64::new(256).unwrap(),
             max_unsynced_bytes: NonZeroU64::new(64 * 1024 * 1024).unwrap(),
+            batch_publish: None,
         }
     }
 }
@@ -322,7 +421,22 @@ impl IncrementalSearchMaintenanceOptions {
         self
     }
 
+    /// Enables opt-in bounded in-memory delta batching (`#2418`, requires
+    /// [`SearchProjectionDurability::AtCheckpoint`]).
+    pub fn with_batch_publish(mut self, options: SearchProjectionBatchPublishOptions) -> Self {
+        self.batch_publish = Some(options);
+        self
+    }
+
     pub(super) fn validate(&self) -> Result<()> {
+        if self.batch_publish.is_some()
+            && self.projection_durability != SearchProjectionDurability::AtCheckpoint
+        {
+            return Err(HawDBError::Semantic(
+                "IncrementalSearchMaintenanceOptions.batch_publish requires SearchProjectionDurability::AtCheckpoint"
+                    .into(),
+            ));
+        }
         if self.build_options.source_graph_commit_epoch.is_some()
             || self
                 .build_options
@@ -533,8 +647,10 @@ impl PreflightedIncrementalSearchMigration {
         Ok((
             OutOfCoreSearchProjection {
                 reader: Arc::new(reader),
+                pending_overlay: None,
                 deferred_sync,
                 maintenance: Some((self.path, self.options)),
+                pending_batch: None,
             },
             report,
         ))
@@ -608,9 +724,23 @@ impl OutOfCoreSearchProjection {
         }
         Ok(Self {
             reader: Arc::new(reader),
+            pending_overlay: None,
             deferred_sync,
             maintenance: Some((path.to_path_buf(), options)),
+            pending_batch: None,
         })
+    }
+
+    pub(super) fn batch_publish_options(&self) -> Option<&SearchProjectionBatchPublishOptions> {
+        self.maintenance
+            .as_ref()
+            .and_then(|(_, options)| options.batch_publish.as_ref())
+    }
+
+    pub(super) fn has_pending_batch(&self) -> bool {
+        self.pending_batch
+            .as_ref()
+            .is_some_and(|batch| !batch.is_empty())
     }
 
     fn refresh_reader(&mut self) -> Result<crate::search::SearchOutOfCoreRefreshReport> {
@@ -654,10 +784,11 @@ impl EmbeddedStore {
         }
     }
 
-    /// The epoch a checkpoint taken now covers: the projection's source epoch,
-    /// else the graph's (flagged unknown, so it is never offered as a catch-up
-    /// start).
-    fn covered_search_epoch(&self) -> Option<(u64, bool)> {
+    /// The epoch a checkpoint taken now covers: the on-disk published
+    /// projection's source epoch (never un-flushed in-memory `pending_overlay`
+    /// batches), else the graph's (flagged unknown, so it is never offered as a
+    /// catch-up start).
+    pub(super) fn covered_search_epoch(&self) -> Option<(u64, bool)> {
         let projection = self.out_of_core_search_projection()?;
         match projection.reader.source_graph_commit_epoch() {
             Some(epoch) => Some((epoch, true)),
@@ -671,7 +802,99 @@ impl EmbeddedStore {
     }
 }
 
+impl Drop for OutOfCoreSearchProjection {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            return;
+        }
+        let Some((_, options)) = self.maintenance.as_ref() else {
+            return;
+        };
+        let Some(mut batch) = self.pending_batch.take() else {
+            return;
+        };
+        if batch.is_empty() {
+            return;
+        }
+        self.pending_overlay = None;
+        if let Ok(delta) = batch.overlay.to_search_projection_delta(Some(&self.reader)) {
+            if !delta.upserts.is_empty() || !delta.deletes.is_empty() {
+                if self
+                    .reader
+                    .publish_delta_for_shutdown(delta, options.build_options.clone())
+                    .is_ok()
+                {
+                    let _ = SearchOutOfCoreReader::refresh_shared(&mut self.reader);
+                }
+            } else if let Some(target) = delta.source_graph_commit_epoch
+                && Some(target) > self.reader.source_graph_commit_epoch()
+                && self.reader.advance_source_graph_commit_epoch(target).is_ok()
+            {
+                let _ = SearchOutOfCoreReader::refresh_shared(&mut self.reader);
+            }
+        }
+        batch.memory_leases.clear();
+        if let Some(sync) = self.deferred_sync.take()
+            && sync.scope.pending() != (0, 0)
+        {
+            let _ = sync.checkpoint(
+                self.reader
+                    .source_graph_commit_epoch()
+                    .map(|epoch| (epoch, true)),
+            );
+        }
+    }
+}
+
 impl EmbeddedStoreHandle {
+    /// Publishes any buffered in-memory search projection deltas (#2418) to a
+    /// new out-of-core generation on disk and atomically swaps readers. Returns
+    /// `Ok(None)` when no pending deltas are buffered.
+    pub fn flush_search_projection(&self) -> Result<Option<SearchProjectionDeltaReport>> {
+        self.flush_search_projection_with_admission(&SearchMaintenanceAdmission::default())
+    }
+
+    /// [`Self::flush_search_projection`] with explicit [`SearchMaintenanceAdmission`].
+    pub fn flush_search_projection_with_admission(
+        &self,
+        admission: &SearchMaintenanceAdmission,
+    ) -> Result<Option<SearchProjectionDeltaReport>> {
+        let task = admission.task_context();
+        self.flush_search_projection_with_task(admission.priority.work_priority(), &task)
+    }
+
+    /// Reads any pending batch resident size from the lock-free published snapshot
+    /// (`published_read`) without contending on the store's `read_store()` lock
+    /// or bypassing caller deadlines when `write_store()` is held.
+    pub(super) fn pending_search_overlay_bytes(&self) -> Result<Option<usize>> {
+        if !self.batch_publish_enabled {
+            return Ok(None);
+        }
+        let published = self.lock_published_read()?;
+        Ok(published.as_ref().and_then(|entry| match entry.search_projection.as_ref() {
+            Some(PublishedSearchProjection::OutOfCore(projection)) => projection
+                .pending_overlay
+                .as_deref()
+                .filter(|overlay| !overlay.is_empty())
+                .map(crate::search::SearchOutOfCoreDeltaOverlay::resident_bytes),
+            _ => None,
+        }))
+    }
+
+    pub(super) fn flush_search_projection_with_task(
+        &self,
+        priority: RuntimeWorkPriority,
+        task: &RuntimeTaskContext,
+    ) -> Result<Option<SearchProjectionDeltaReport>> {
+        let Some(estimated_bytes) = self.pending_search_overlay_bytes()? else {
+            return Ok(None);
+        };
+        let maintenance =
+            self.admit_search_projection_maintenance_context(priority, estimated_bytes, task)?;
+        let mut store = self.write_store_with_task(task)?;
+        store.flush_incremental_search_with_permit(maintenance.permit(), task)
+    }
+
     /// Makes the search projection durable up to now and records its active
     /// generation as the last durable one (#27).
     ///
@@ -695,6 +918,14 @@ impl EmbeddedStoreHandle {
         &self,
         foreground: bool,
     ) -> Result<SearchProjectionCheckpoint> {
+        if self.pending_search_overlay_bytes()?.is_some() {
+            let admission = if foreground {
+                SearchMaintenanceAdmission::new().foreground()
+            } else {
+                SearchMaintenanceAdmission::new()
+            };
+            self.flush_search_projection_with_admission(&admission)?;
+        }
         let (sync, covered_epoch) = {
             let store = self.read_store()?;
             (
@@ -1051,6 +1282,9 @@ impl EmbeddedStoreHandle {
         hint: hawdb_qos::BackgroundWorkHint,
         task: RuntimeTaskContext,
     ) -> Result<crate::search::ScheduledSearchOutOfCoreSegmentCompactionReport> {
+        if self.pending_search_overlay_bytes()?.is_some() {
+            self.flush_search_projection_with_task(RuntimeWorkPriority::Background, &task)?;
+        }
         let (reader, options, scheduler, (governor, request)) = {
             let mut store = self.write_store_with_task(&task)?;
             store.graph.check_runtime_context(&task)?;
@@ -1233,18 +1467,6 @@ impl EmbeddedStoreHandle {
         &self,
     ) -> Result<Option<crate::search::SearchProjectionSegmentCounts>> {
         Ok(self.read_store()?.search_projection_segment_counts())
-    }
-
-    /// Admits a search delta publication (labelled `search_delta`).
-    pub(super) fn admit_search_projection_maintenance(
-        &self,
-        input_bytes: usize,
-    ) -> Result<SearchProjectionMaintenanceAdmission> {
-        self.admit_search_projection_maintenance_context(
-            RuntimeWorkPriority::Background,
-            input_bytes,
-            &RuntimeTaskContext::default(),
-        )
     }
 
     /// Admits search projection maintenance under the caller's admission
@@ -1447,6 +1669,229 @@ impl EmbeddedStore {
         self.incremental_search_memory_bytes() != 0
     }
 
+    pub(super) fn batch_publish_enabled(&self) -> bool {
+        self.out_of_core_search_projection()
+            .is_some_and(|projection| projection.batch_publish_options().is_some())
+    }
+
+    pub(super) fn has_pending_search_delta_batch(&self) -> bool {
+        self.out_of_core_search_projection()
+            .is_some_and(OutOfCoreSearchProjection::has_pending_batch)
+    }
+
+    pub(super) fn stage_incremental_search_delta(
+        &mut self,
+        delta: SearchProjectionDelta,
+        priority: RuntimeWorkPriority,
+        caller: &RuntimeTaskContext,
+    ) -> Result<(SearchProjectionDeltaReport, bool)> {
+        caller.checkpoint().map_err(HawDBError::RuntimeTaskStopped)?;
+        let governor = self.graph.runtime_governor().clone();
+        if governor.snapshot().resources.memory.pressure == RuntimeMemoryPressure::Critical {
+            return Err(HawDBError::RuntimeAdmissionRefused(
+                RuntimeAdmissionRefusal::new("memory_pressure", 1, 0, true)
+                    .with_context("staged search delta buffer refused under critical memory pressure"),
+            ));
+        }
+        if !self.has_pending_search_delta_batch() {
+            self.refresh_incremental_search_reader()?;
+        }
+        let projection = self.out_of_core_search_projection_mut().ok_or_else(|| {
+            HawDBError::Semantic("incremental search maintenance is not configured".into())
+        })?;
+        let batch_options = projection
+            .maintenance
+            .as_ref()
+            .and_then(|(_, options)| options.batch_publish.as_ref())
+            .cloned()
+            .ok_or_else(|| {
+                HawDBError::Semantic("search projection batch publish is not enabled".into())
+            })?;
+        let build_options = projection
+            .maintenance
+            .as_ref()
+            .expect("batch publish implies maintenance")
+            .1
+            .build_options
+            .clone();
+        let before_document_count = projection
+            .reader
+            .effective_document_count(projection.pending_overlay.as_deref());
+        let current_leased = projection
+            .pending_batch
+            .as_ref()
+            .map_or(0, |batch| batch.leased_bytes);
+        let mut staged_overlay = projection
+            .pending_batch
+            .as_ref()
+            .map(|batch| batch.overlay.clone())
+            .unwrap_or_default();
+        let overlay_report = staged_overlay.validate_and_apply(
+            delta,
+            &projection.reader,
+            &build_options,
+            caller,
+        )?;
+        let new_resident = u64::try_from(staged_overlay.resident_bytes()).unwrap_or(u64::MAX);
+        let extra_bytes = new_resident.saturating_sub(current_leased);
+        let extra_lease = if extra_bytes > 0 {
+            Some(
+                governor
+                    .reserve_retained_memory(priority, extra_bytes)
+                    .map_err(HawDBError::from)?,
+            )
+        } else {
+            None
+        };
+        let batch = projection
+            .pending_batch
+            .get_or_insert_with(PendingSearchDeltaBatch::default);
+        batch.overlay = staged_overlay;
+        batch.operation_count = batch
+            .operation_count
+            .saturating_add(overlay_report.operation_count);
+        batch
+            .oldest_write_at
+            .get_or_insert_with(std::time::Instant::now);
+        if let Some(lease) = extra_lease {
+            batch.memory_leases.push(lease);
+            batch.leased_bytes = batch.leased_bytes.saturating_add(extra_bytes);
+        }
+        let after_document_count = projection
+            .reader
+            .effective_document_count(Some(&batch.overlay));
+        let should_flush = batch.should_flush(&batch_options, std::time::Instant::now());
+        projection.pending_overlay = Some(Arc::new(batch.overlay.clone()));
+        let report = SearchProjectionDeltaReport {
+            artifact_type: "search_projection".to_string(),
+            name: "search_projection".to_string(),
+            action: if overlay_report.deleted_documents > 0 {
+                "buffered_delta_mutation"
+            } else {
+                "buffered_segment_append"
+            }
+            .to_string(),
+            before_document_count,
+            after_document_count,
+            upserted_documents: overlay_report.upserted_documents,
+            deleted_documents: overlay_report.deleted_documents,
+            operation_count: overlay_report.operation_count,
+            source_graph_commit_epoch_before: overlay_report.source_graph_commit_epoch_before,
+            source_graph_commit_epoch_after: overlay_report.source_graph_commit_epoch_after,
+            source_graph_commit_epoch_updated: overlay_report.source_graph_commit_epoch_updated,
+            projection_cleanup: None,
+        };
+        Ok((report, should_flush))
+    }
+
+    pub(super) fn merge_flush_delta_report(
+        report: &mut SearchProjectionDeltaReport,
+        flush_report: SearchProjectionDeltaReport,
+    ) {
+        report.after_document_count = flush_report.after_document_count;
+        report.source_graph_commit_epoch_after = flush_report.source_graph_commit_epoch_after;
+        report.source_graph_commit_epoch_updated |= flush_report.source_graph_commit_epoch_updated;
+        report.projection_cleanup = flush_report.projection_cleanup;
+    }
+
+    pub(super) fn apply_batched_search_projection_delta(
+        &mut self,
+        delta: SearchProjectionDelta,
+    ) -> Result<SearchProjectionDeltaReport> {
+        let task = RuntimeTaskContext::default();
+        let (mut report, should_flush) =
+            self.stage_incremental_search_delta(delta, RuntimeWorkPriority::Background, &task)?;
+        if should_flush {
+            let estimated_bytes = self
+                .out_of_core_search_projection()
+                .and_then(|projection| projection.pending_batch.as_ref())
+                .map_or(0, |batch| batch.overlay.resident_bytes());
+            let permit = self.admit_incremental_search_maintenance(
+                estimated_bytes,
+                "search_delta_batch_flush",
+            )?;
+            if let Some(flush_report) =
+                self.flush_incremental_search_with_permit(std::sync::Arc::new(permit), &task)?
+            {
+                Self::merge_flush_delta_report(&mut report, flush_report);
+            }
+        }
+        Ok(report)
+    }
+
+    pub(super) fn flush_incremental_search_with_permit(
+        &mut self,
+        permit: std::sync::Arc<RuntimePermit>,
+        caller: &RuntimeTaskContext,
+    ) -> Result<Option<SearchProjectionDeltaReport>> {
+        if !self.has_pending_search_delta_batch() {
+            return Ok(None);
+        }
+        self.refresh_incremental_search_reader()?;
+        let delta = {
+            let projection = self.out_of_core_search_projection().ok_or_else(|| {
+                HawDBError::Semantic("incremental search maintenance is not configured".into())
+            })?;
+            let Some(batch) = projection.pending_batch.as_ref().filter(|b| !b.is_empty()) else {
+                return Ok(None);
+            };
+            batch
+                .overlay
+                .to_search_projection_delta(Some(&projection.reader))?
+        };
+        if delta.upserts.is_empty() && delta.deletes.is_empty() {
+            let (before_count, reader_epoch, generation) = {
+                let projection = self.out_of_core_search_projection().ok_or_else(|| {
+                    HawDBError::Semantic("incremental search maintenance is not configured".into())
+                })?;
+                (
+                    projection.reader.document_count(),
+                    projection.reader.source_graph_commit_epoch(),
+                    projection.reader.generation(),
+                )
+            };
+            let mut epoch_updated = false;
+            if let Some(target) = delta.source_graph_commit_epoch
+                && Some(target) > reader_epoch
+            {
+                let advance_res = {
+                    let projection = self.out_of_core_search_projection().unwrap();
+                    projection.reader.advance_source_graph_commit_epoch(target)
+                };
+                self.refresh_incremental_search_reader()?;
+                advance_res?;
+                epoch_updated = true;
+            }
+            if let Some(projection) = self.out_of_core_search_projection_mut() {
+                projection.pending_batch = None;
+                projection.pending_overlay = None;
+            }
+            let _ = generation;
+            return Ok(Some(SearchProjectionDeltaReport {
+                artifact_type: "search_projection".to_string(),
+                name: "search_projection".to_string(),
+                action: "incremental_batch_coalesced_empty".to_string(),
+                before_document_count: before_count,
+                after_document_count: before_count,
+                upserted_documents: 0,
+                deleted_documents: 0,
+                operation_count: 0,
+                source_graph_commit_epoch_before: reader_epoch,
+                source_graph_commit_epoch_after: delta.source_graph_commit_epoch.or(reader_epoch),
+                source_graph_commit_epoch_updated: epoch_updated,
+                projection_cleanup: None,
+            }));
+        }
+        let report =
+            self.apply_incremental_search_delta_inner(delta, permit.clone(), caller, false)?;
+        if let Some(projection) = self.out_of_core_search_projection_mut() {
+            projection.pending_batch = None;
+            projection.pending_overlay = None;
+        }
+        self.maybe_micro_compact_incremental_search(permit, caller);
+        Ok(Some(report))
+    }
+
     /// `permit` must be the maintenance admission that covers this delta; it
     /// governs the build, the publication and its generation cleanup.
     pub(super) fn apply_incremental_search_delta(
@@ -1454,6 +1899,16 @@ impl EmbeddedStore {
         delta: SearchProjectionDelta,
         permit: std::sync::Arc<RuntimePermit>,
         caller: &RuntimeTaskContext,
+    ) -> Result<SearchProjectionDeltaReport> {
+        self.apply_incremental_search_delta_inner(delta, permit, caller, true)
+    }
+
+    fn apply_incremental_search_delta_inner(
+        &mut self,
+        delta: SearchProjectionDelta,
+        permit: std::sync::Arc<RuntimePermit>,
+        caller: &RuntimeTaskContext,
+        micro_compact: bool,
     ) -> Result<SearchProjectionDeltaReport> {
         const MAX_COMPACTION_REBASE_RETRIES: usize = 4;
         for attempt in 0..=MAX_COMPACTION_REBASE_RETRIES {
@@ -1493,7 +1948,9 @@ impl EmbeddedStore {
             self.refresh_incremental_search_reader()?;
             match result {
                 Ok((report, _, _)) => {
-                    self.maybe_micro_compact_incremental_search(permit, caller);
+                    if micro_compact {
+                        self.maybe_micro_compact_incremental_search(permit, caller);
+                    }
                     return Ok(report);
                 }
                 Err(HawDBError::TransactionConflict { ref key, .. })
@@ -1613,6 +2070,9 @@ impl EmbeddedStore {
             return Err(HawDBError::Semantic(
                 "incremental catch-up requires nonzero change, projection and batch limits".into(),
             ));
+        }
+        if self.has_pending_search_delta_batch() {
+            self.flush_incremental_search_with_permit(permit.clone(), caller)?;
         }
         self.refresh_incremental_search_reader()?;
         let projection = self.out_of_core_search_projection().ok_or_else(|| {

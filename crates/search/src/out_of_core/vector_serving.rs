@@ -13,8 +13,8 @@
 // limitations under the License.
 
 use super::{
-    BoundedScoreCollector, CandidateSet, SearchOutOfCoreMetrics, SearchOutOfCoreReader,
-    MAX_SCORE_ENTRIES_OPTION,
+    BoundedScoreCollector, CandidateSet, SearchOutOfCoreDeltaOverlay, SearchOutOfCoreMetrics,
+    SearchOutOfCoreReader, MAX_SCORE_ENTRIES_OPTION,
 };
 use crate::build_memory::{checked_add as add, ID_SET_ENTRY_BYTES, ID_SET_ROOT_BYTES};
 use crate::error::{HawDBError, Result};
@@ -22,6 +22,7 @@ use crate::lexical_projection::QueryContext;
 use crate::{CompressedVectorSearchMode, SearchFallbackReasonCode, VectorRelevanceQuery};
 use hawdb_core::{ResourceBudgetError, ResourceBudgetKind, ResourceBudgetScope};
 use hawdb_executor::QueryMemoryLease;
+use hawdb_optimizer_predicate::SearchPredicateSet;
 #[cfg(feature = "vector-search")]
 use std::cmp::{Ordering, Reverse};
 #[cfg(feature = "vector-search")]
@@ -339,6 +340,8 @@ pub(super) struct RerankPolicy<'a> {
     pub(super) metric: hawdb_core::VectorDistance,
     pub(super) score: RerankScore,
     pub(super) query: Option<QueryContext<'a>>,
+    pub(super) overlay: Option<&'a SearchOutOfCoreDeltaOverlay>,
+    pub(super) predicates: Option<&'a SearchPredicateSet>,
 }
 
 /// How exact reranked distances are reported. The shared collector maximizes.
@@ -413,6 +416,8 @@ pub(super) struct ScanOptions<'a> {
     #[cfg(feature = "vector-search")]
     pub(super) candidate_window: Option<usize>,
     pub(super) query: Option<QueryContext<'a>>,
+    pub(super) overlay: Option<&'a SearchOutOfCoreDeltaOverlay>,
+    pub(super) predicates: &'a SearchPredicateSet,
 }
 
 impl SearchOutOfCoreReader {
@@ -513,6 +518,8 @@ impl SearchOutOfCoreReader {
                 metric: request.descriptor.distance(),
                 score: RerankScore::NegatedDistance,
                 query: Some(query),
+                overlay: None,
+                predicates: None,
             },
         )
         .map_err(RabitqScanError::into_error)
@@ -565,6 +572,8 @@ impl SearchOutOfCoreReader {
                     vector_execution_options,
                     metrics,
                     options.query,
+                    options.overlay,
+                    options.predicates,
                 );
             }
             // A per-query window replaces the default navigation window; the
@@ -577,10 +586,16 @@ impl SearchOutOfCoreReader {
                             .beam_width
                             .min(self.config.max_vector_candidates.get())
                     });
-            let candidate_limit = retained_limit
+            let base_candidate_limit = retained_limit
                 .unwrap_or(1)
                 .max(options.candidate_window.unwrap_or(0))
                 .max(navigation_window);
+            let overlay_headroom = options
+                .overlay
+                .map_or(0, SearchOutOfCoreDeltaOverlay::superseded_disk_count);
+            let candidate_limit = base_candidate_limit
+                .saturating_add(overlay_headroom)
+                .min(self.config.max_vector_candidates.get().max(base_candidate_limit));
             return self
                 .scan_rabitq_vector_scores(
                     query_embedding,
@@ -593,6 +608,8 @@ impl SearchOutOfCoreReader {
                         metric,
                         score: RerankScore::Relevance,
                         query: options.query,
+                        overlay: options.overlay,
+                        predicates: Some(options.predicates),
                     },
                 )
                 .map_err(RabitqScanError::into_error);
@@ -607,6 +624,8 @@ impl SearchOutOfCoreReader {
                     vector_execution_options,
                     metrics,
                     options.query,
+                    options.overlay,
+                    options.predicates,
                 )?;
                 // A default (non-exact) query over vector layers without a
                 // DiskANN graph is an exact scan; never leave that silent.
@@ -641,6 +660,8 @@ impl SearchOutOfCoreReader {
                             metric,
                             score: RerankScore::Relevance,
                             query: options.query,
+                            overlay: options.overlay,
+                            predicates: Some(options.predicates),
                         },
                     ) {
                         Ok(scan) => return Ok(scan),
@@ -653,6 +674,8 @@ impl SearchOutOfCoreReader {
                                 vector_execution_options,
                                 metrics,
                                 options.query,
+                                options.overlay,
+                                options.predicates,
                             )?;
                             scan.fallback_reason_codes
                                 .push(SearchFallbackReasonCode::CompressedVectorBudgetExceeded);
@@ -676,6 +699,8 @@ impl SearchOutOfCoreReader {
                     vector_execution_options,
                     metrics,
                     options.query,
+                    options.overlay,
+                    options.predicates,
                 )?;
                 scan.fallback_reason_codes
                     .push(SearchFallbackReasonCode::CompressedVectorProjectionUnavailable);
@@ -706,6 +731,8 @@ impl SearchOutOfCoreReader {
                                 metric,
                                 score: RerankScore::Relevance,
                                 query: options.query,
+                                overlay: options.overlay,
+                                predicates: Some(options.predicates),
                             },
                         )
                         .map_err(RabitqScanError::into_error);
@@ -718,6 +745,7 @@ impl SearchOutOfCoreReader {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn scan_scalar_vector_scores(
         &self,
         query_embedding: &[f32],
@@ -726,6 +754,8 @@ impl SearchOutOfCoreReader {
         vector_execution_options: super::VectorSearchExecutionOptions<'_>,
         metrics: &mut SearchOutOfCoreMetrics,
         context: Option<QueryContext<'_>>,
+        overlay: Option<&SearchOutOfCoreDeltaOverlay>,
+        predicates: &SearchPredicateSet,
     ) -> Result<VectorScoreScan> {
         let task_context = vector_execution_options.task_context;
         let metric = self.vector_metric()?;
@@ -829,7 +859,8 @@ impl SearchOutOfCoreReader {
                     metrics,
                     context,
                     |_, id| {
-                        Ok(self.visibility.is_visible(artifact.content_segment_id, id)
+                        Ok(!overlay.is_some_and(|overlay| overlay.is_superseded(id))
+                            && self.visibility.is_visible(artifact.content_segment_id, id)
                             && candidate_set.contains(id, &mut candidate_metrics)?)
                     },
                     score,
@@ -843,6 +874,17 @@ impl SearchOutOfCoreReader {
                     .candidate_bytes_read
                     .saturating_add(candidate_metrics.candidate_bytes_read);
             }
+        }
+        if let Some(overlay) = overlay {
+            overlay.score_vectors_into(
+                query_embedding,
+                metric,
+                self.vector_scoring(),
+                predicates,
+                &mut collector,
+                &mut vector_document_count,
+                task_context,
+            )?;
         }
         let matching_count = collector.matching_count;
         let scores = collector.finish()?;
@@ -990,7 +1032,17 @@ impl SearchOutOfCoreReader {
                         .is_some_and(|projection| projection.is_diskann())
                 })
             })
-            .map(NearestDistances::new);
+            .map(|limit| {
+                NearestDistances::new(
+                    limit
+                        .saturating_add(
+                            policy
+                                .overlay
+                                .map_or(0, SearchOutOfCoreDeltaOverlay::superseded_disk_count),
+                        )
+                        .min(self.config.max_vector_candidates.get().max(limit)),
+                )
+            });
         let mut vector_document_count = 0usize;
         let mut generated_candidate_count = 0usize;
         let mut candidate_scan_worker_count = 0usize;
@@ -1229,6 +1281,7 @@ impl SearchOutOfCoreReader {
         .with_scoring(self.vector_scoring());
         let mut raw_segment_scan_count = 0usize;
         let mut reranked_candidate_count = 0usize;
+        let mut skipped_superseded_count = 0usize;
         let mut diskann_embedding = Vec::new();
         let mut selected_start = 0usize;
         while selected_start < selected.len() {
@@ -1262,6 +1315,13 @@ impl SearchOutOfCoreReader {
                             .expect("checked logical_id is present");
                         if let Some(lease) = &mut selected_id_memory {
                             lease.shrink(logical_id.len());
+                        }
+                        if policy
+                            .overlay
+                            .is_some_and(|overlay| overlay.is_superseded(&logical_id))
+                        {
+                            skipped_superseded_count = skipped_superseded_count.saturating_add(1);
+                            continue;
                         }
                         let found = projection
                             .read_diskann_embedding(
@@ -1329,6 +1389,14 @@ impl SearchOutOfCoreReader {
                         policy.query,
                         selected_segment.iter().map(|candidate| candidate.ordinal),
                         |ordinal, id| {
+                            if policy
+                                .overlay
+                                .is_some_and(|overlay| overlay.is_superseded(id))
+                            {
+                                skipped_superseded_count =
+                                    skipped_superseded_count.saturating_add(1);
+                                return Ok(());
+                            }
                             let found = projection
                                 .read_diskann_embedding(ordinal, &mut diskann_embedding, task_context)
                                 .expect("checked DiskANN projection")
@@ -1398,6 +1466,12 @@ impl SearchOutOfCoreReader {
                         },
                         |document| {
                             reranked_candidate_count += 1;
+                            if policy
+                                .overlay
+                                .is_some_and(|overlay| overlay.is_superseded(&document.id))
+                            {
+                                return Ok(());
+                            }
                             vector_bytes = vector_bytes.saturating_add(
                                 (document.embedding.len() as u64).saturating_mul(4),
                             );
@@ -1438,6 +1512,12 @@ impl SearchOutOfCoreReader {
                             .saturating_mul(std::mem::size_of::<f32>() as u64),
                     );
                     reranked_candidate_count = reranked_candidate_count.saturating_add(1);
+                    if policy
+                        .overlay
+                        .is_some_and(|overlay| overlay.is_superseded(&document.id))
+                    {
+                        continue;
+                    }
                     if let Some(score) =
                         rerank_score(&query_scorer, &document.embedding, policy.score, || {
                             checkpoint_vector_task(task_context)
@@ -1449,12 +1529,25 @@ impl SearchOutOfCoreReader {
             }
             selected_start = selected_end;
         }
-        if reranked_candidate_count != selected.len() {
+        if reranked_candidate_count.saturating_add(skipped_superseded_count) != selected.len() {
             return Err(HawDBError::Storage(format!(
                 "search RaBitQ raw rerank hydrated {reranked_candidate_count} of {} candidates",
                 selected.len()
             ))
             .into());
+        }
+        if let Some(overlay) = policy.overlay {
+            let empty_predicates = SearchPredicateSet::default();
+            let predicates = policy.predicates.unwrap_or(&empty_predicates);
+            overlay.score_vectors_into(
+                query_embedding,
+                policy.metric,
+                self.vector_scoring(),
+                predicates,
+                &mut collector,
+                &mut vector_document_count,
+                task_context,
+            )?;
         }
         let diskann = self
             .segments

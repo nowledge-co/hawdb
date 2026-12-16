@@ -41,7 +41,7 @@ pub struct SearchOutOfCoreGenerationUpdate {
 }
 
 impl SearchOutOfCoreGenerationUpdate {
-    pub(super) fn prepare(
+    pub(in crate::out_of_core) fn prepare(
         reader: &SearchOutOfCoreReader,
         delta: SearchProjectionDelta,
         options: SearchOutOfCoreGenerationBuildOptions,
@@ -311,7 +311,7 @@ impl SearchOutOfCorePreparedUpdate {
     }
 }
 
-fn validate_delta_ids(
+pub(in crate::out_of_core) fn validate_delta_ids(
     upserts: &[SearchDocument],
     deletes: &[String],
     task: &RuntimeTaskContext,
