@@ -4711,6 +4711,10 @@ mod snapshot_retention_tests;
 #[path = "store/block_checkpoint_tests.rs"]
 mod block_checkpoint_tests;
 
+#[cfg(all(test, not(target_arch = "wasm32")))]
+#[path = "store/randomized_durability.rs"]
+mod randomized_durability;
+
 #[cfg(test)]
 mod tests {
     mod id_eq_mutation;
