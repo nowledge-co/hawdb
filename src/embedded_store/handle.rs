@@ -1791,11 +1791,7 @@ impl EmbeddedStoreHandle {
             if should_flush
                 && let Some(flush_report) = self.flush_search_projection_with_admission(admission)?
             {
-                report.after_document_count = flush_report.after_document_count;
-                report.source_graph_commit_epoch_after = flush_report.source_graph_commit_epoch_after;
-                report.source_graph_commit_epoch_updated |=
-                    flush_report.source_graph_commit_epoch_updated;
-                report.projection_cleanup = flush_report.projection_cleanup;
+                EmbeddedStore::merge_flush_delta_report(&mut report, flush_report);
             }
             return Ok(report);
         }

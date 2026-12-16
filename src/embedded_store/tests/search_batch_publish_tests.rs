@@ -804,3 +804,88 @@ fn auto_flush_on_checkpoint_drop_and_compaction() {
     drop(handle2);
     std::fs::remove_dir_all(root).unwrap();
 }
+
+#[test]
+fn covered_search_epoch_ignores_unflushed_pending_overlay_and_direct_store_respects_batch() {
+    let (root, graph, search) = fixture_dirs("covered_epoch_and_direct");
+    let base_epoch = bootstrap_store(
+        &graph,
+        &search,
+        vec![mem_row("b0", "base", "base token", vec![1.0, 0.0, 0.0, 0.0], "s1")],
+    );
+
+    let handle = open_handle(
+        &graph,
+        &search,
+        SearchProjectionDurability::AtCheckpoint,
+        Some(SearchProjectionBatchPublishOptions::default()),
+    );
+    let base_gen = handle.search_projection_generation().unwrap().unwrap();
+    assert_eq!(
+        handle.read_store().unwrap().covered_search_epoch(),
+        Some((base_epoch, true))
+    );
+
+    // Stage an un-flushed write advancing source_graph_commit_epoch in memory only.
+    handle
+        .apply_search_projection_delta_and_checkpoint(SearchProjectionDelta {
+            upserts: vec![mem_row(
+                "mem1",
+                "mem1",
+                "zephyrepochonly",
+                vec![0.0, 1.0, 0.0, 0.0],
+                "s1",
+            )],
+            source_graph_commit_epoch: Some(base_epoch + 5),
+            ..Default::default()
+        })
+        .unwrap();
+    // covered_search_epoch() must report ONLY the on-disk reader epoch, never pending_overlay!
+    assert_eq!(
+        handle.read_store().unwrap().covered_search_epoch(),
+        Some((base_epoch, true))
+    );
+
+    // Calling EmbeddedStore::apply_search_projection_delta_and_checkpoint directly must
+    // stage into the active pending_batch rather than bypassing it.
+    {
+        let mut store = handle.write_store().unwrap();
+        store
+            .apply_search_projection_delta_and_checkpoint(SearchProjectionDelta {
+                upserts: vec![mem_row(
+                    "direct1",
+                    "direct1",
+                    "zephyrepochonly directonly",
+                    vec![0.0, 0.0, 1.0, 0.0],
+                    "s1",
+                )],
+                source_graph_commit_epoch: Some(base_epoch + 6),
+                ..Default::default()
+            })
+            .unwrap();
+    }
+    assert_eq!(handle.search_projection_generation().unwrap().unwrap(), base_gen);
+    assert_eq!(
+        handle.read_store().unwrap().covered_search_epoch(),
+        Some((base_epoch, true))
+    );
+    let buffered = handle
+        .search_candidates(&SearchCandidateRequest::text("zephyrepochonly", 5))
+        .unwrap()
+        .into_bounded();
+    let buffered_ids: BTreeSet<_> = buffered.result.hits.iter().map(|h| h.id.clone()).collect();
+    assert_eq!(
+        buffered_ids,
+        BTreeSet::from(["memory:direct1".to_string(), "memory:mem1".to_string()])
+    );
+
+    handle.flush_search_projection().unwrap();
+    assert!(handle.search_projection_generation().unwrap().unwrap() > base_gen);
+    assert_eq!(
+        handle.read_store().unwrap().covered_search_epoch(),
+        Some((base_epoch + 6, true))
+    );
+
+    drop(handle);
+    std::fs::remove_dir_all(root).unwrap();
+}

@@ -530,6 +530,129 @@ fn compact_deduplicated_diskann_overlay_merges_hits() {
     assert!(!ids.contains(&"memory:d001"));
     assert_eq!(out.result.total_hits, 31); // 32 - 1 deleted
 
+    // Re-open with tight max_vector_candidates == default beam_width (10):
+    // DiskANN + active overlay must clamp candidate_limit cleanly instead of failing with Semantic.
+    let tight_reader = SearchOutOfCoreReader::open_with_config(
+        &root,
+        SearchOutOfCoreConfig {
+            max_vector_candidates: NonZeroUsize::new(10).unwrap(),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let tight_out = tight_reader
+        .search_candidates_with_overlay_report_context(
+            Some(&overlay),
+            &SearchCandidateRequest::vector(vec![1.0, 0.0, 0.0, 0.0], 3),
+            Default::default(),
+        )
+        .unwrap()
+        .into_bounded();
+    let tight_ids: Vec<_> = tight_out.result.hits.iter().map(|h| h.id.as_str()).collect();
+    assert_eq!(tight_ids[0], "memory:o999");
+    assert!(!tight_ids.contains(&"memory:d000"));
+    assert!(!tight_ids.contains(&"memory:d001"));
+
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[cfg(feature = "vector-search")]
+#[test]
+fn compressed_preferred_and_required_succeed_with_active_overlay() {
+    let root = test_dir("overlay_compressed_modes");
+    let build_options = SearchOutOfCoreGenerationBuildOptions {
+        vector_backend: None,
+        source_graph_commit_epoch: Some(7),
+        embedding_manifest: Some(crate::SearchEmbeddingManifest {
+            model: "test-model".to_string(),
+            version: None,
+            dimension: 4,
+        }),
+        rabitq_bit_width: hawdb_vector_projection::RaBitQBitWidth::One,
+        ..Default::default()
+    };
+    let mut writer = SearchOutOfCoreGenerationWriter::create(&root, build_options.clone()).unwrap();
+    for i in 0..24 {
+        let doc = crate::SearchDocument {
+            id: format!("memory:d{i:03}"),
+            title: format!("doc {i}"),
+            content: "rabitq base doc".to_string(),
+            embedding: Some(vec![1.0, (i as f32) * 0.05, 0.0, 0.0]),
+            metadata: Default::default(),
+        };
+        writer.push(doc).unwrap();
+    }
+    writer.finish().unwrap();
+
+    let reader = SearchOutOfCoreReader::open_with_config(
+        &root,
+        SearchOutOfCoreConfig {
+            max_vector_candidates: NonZeroUsize::new(16).unwrap(),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let mut overlay = SearchOutOfCoreDeltaOverlay::default();
+    let task = hawdb_core::RuntimeTaskContext::default();
+    overlay
+        .validate_and_apply(
+            SearchProjectionDelta {
+                upserts: vec![
+                    row(
+                        SearchProjectionKind::Memory,
+                        "d000",
+                        "moved",
+                        "moved",
+                        Some(vec![0.0, 0.0, 1.0, 0.0]),
+                        "s1",
+                    ),
+                    row(
+                        SearchProjectionKind::Memory,
+                        "o999",
+                        "winner",
+                        "winner",
+                        Some(vec![1.0, 0.0, 0.0, 0.0]),
+                        "s1",
+                    ),
+                ],
+                deletes: vec!["memory:d001".to_string()],
+                max_operations: None,
+                source_graph_commit_epoch: Some(8),
+            },
+            &reader,
+            &build_options,
+            &task,
+        )
+        .unwrap();
+
+    for mode in [
+        crate::CompressedVectorSearchMode::Preferred,
+        crate::CompressedVectorSearchMode::Required,
+    ] {
+        let output = reader
+            .search_with_options_compressed_overlay_execution_options(
+                Some(&overlay),
+                "",
+                Some(&[1.0, 0.0, 0.0, 0.0]),
+                crate::SearchMode::Vector,
+                crate::SearchQueryOptions {
+                    limit: 3,
+                    offset: 0,
+                    rank_window: None,
+                    fusion_weights: Default::default(),
+                    metadata_filters: Default::default(),
+                    policy_epoch: None,
+                },
+                mode,
+                crate::VectorSearchExecutionOptions::default(),
+            )
+            .unwrap();
+        let ids: Vec<_> = output.result.hits.iter().map(|h| h.id.as_str()).collect();
+        assert_eq!(ids[0], "memory:o999");
+        assert!(!ids.contains(&"memory:d000"));
+        assert!(!ids.contains(&"memory:d001"));
+    }
+
     fs::remove_dir_all(root).unwrap();
 }
 

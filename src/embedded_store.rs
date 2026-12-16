@@ -3315,6 +3315,9 @@ impl EmbeddedStore {
         delta: SearchProjectionDelta,
     ) -> Result<SearchProjectionDeltaReport> {
         if self.incremental_search_enabled() {
+            if self.batch_publish_enabled() {
+                return self.apply_batched_search_projection_delta(delta);
+            }
             let permit = self.admit_incremental_search_maintenance(
                 search_projection_delta_bytes(&delta),
                 "search_delta",

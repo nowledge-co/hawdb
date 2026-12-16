@@ -784,17 +784,13 @@ impl EmbeddedStore {
         }
     }
 
-    /// The epoch a checkpoint taken now covers: the projection's source epoch,
-    /// else the graph's (flagged unknown, so it is never offered as a catch-up
-    /// start).
-    fn covered_search_epoch(&self) -> Option<(u64, bool)> {
+    /// The epoch a checkpoint taken now covers: the on-disk published
+    /// projection's source epoch (never un-flushed in-memory `pending_overlay`
+    /// batches), else the graph's (flagged unknown, so it is never offered as a
+    /// catch-up start).
+    pub(super) fn covered_search_epoch(&self) -> Option<(u64, bool)> {
         let projection = self.out_of_core_search_projection()?;
-        match projection
-            .pending_overlay
-            .as_deref()
-            .and_then(|overlay| overlay.source_graph_commit_epoch())
-            .or_else(|| projection.reader.source_graph_commit_epoch())
-        {
+        match projection.reader.source_graph_commit_epoch() {
             Some(epoch) => Some((epoch, true)),
             None => self
                 .graph
@@ -1786,6 +1782,41 @@ impl EmbeddedStore {
             projection_cleanup: None,
         };
         Ok((report, should_flush))
+    }
+
+    pub(super) fn merge_flush_delta_report(
+        report: &mut SearchProjectionDeltaReport,
+        flush_report: SearchProjectionDeltaReport,
+    ) {
+        report.after_document_count = flush_report.after_document_count;
+        report.source_graph_commit_epoch_after = flush_report.source_graph_commit_epoch_after;
+        report.source_graph_commit_epoch_updated |= flush_report.source_graph_commit_epoch_updated;
+        report.projection_cleanup = flush_report.projection_cleanup;
+    }
+
+    pub(super) fn apply_batched_search_projection_delta(
+        &mut self,
+        delta: SearchProjectionDelta,
+    ) -> Result<SearchProjectionDeltaReport> {
+        let task = RuntimeTaskContext::default();
+        let (mut report, should_flush) =
+            self.stage_incremental_search_delta(delta, RuntimeWorkPriority::Background, &task)?;
+        if should_flush {
+            let estimated_bytes = self
+                .out_of_core_search_projection()
+                .and_then(|projection| projection.pending_batch.as_ref())
+                .map_or(0, |batch| batch.overlay.resident_bytes());
+            let permit = self.admit_incremental_search_maintenance(
+                estimated_bytes,
+                "search_delta_batch_flush",
+            )?;
+            if let Some(flush_report) =
+                self.flush_incremental_search_with_permit(std::sync::Arc::new(permit), &task)?
+            {
+                Self::merge_flush_delta_report(&mut report, flush_report);
+            }
+        }
+        Ok(report)
     }
 
     pub(super) fn flush_incremental_search_with_permit(

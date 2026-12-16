@@ -586,15 +586,16 @@ impl SearchOutOfCoreReader {
                             .beam_width
                             .min(self.config.max_vector_candidates.get())
                     });
-            let candidate_limit = retained_limit
+            let base_candidate_limit = retained_limit
                 .unwrap_or(1)
                 .max(options.candidate_window.unwrap_or(0))
-                .max(navigation_window)
-                .saturating_add(
-                    options
-                        .overlay
-                        .map_or(0, SearchOutOfCoreDeltaOverlay::entry_count),
-                );
+                .max(navigation_window);
+            let overlay_headroom = options
+                .overlay
+                .map_or(0, SearchOutOfCoreDeltaOverlay::superseded_disk_count);
+            let candidate_limit = base_candidate_limit
+                .saturating_add(overlay_headroom)
+                .min(self.config.max_vector_candidates.get().max(base_candidate_limit));
             return self
                 .scan_rabitq_vector_scores(
                     query_embedding,
@@ -655,15 +656,7 @@ impl SearchOutOfCoreReader {
                         vector_execution_options,
                         metrics,
                         RerankPolicy {
-                            candidate_limit: self
-                                .config
-                                .max_vector_candidates
-                                .get()
-                                .saturating_add(
-                                    options
-                                        .overlay
-                                        .map_or(0, SearchOutOfCoreDeltaOverlay::entry_count),
-                                ),
+                            candidate_limit: self.config.max_vector_candidates.get(),
                             metric,
                             score: RerankScore::Relevance,
                             query: options.query,
@@ -734,15 +727,7 @@ impl SearchOutOfCoreReader {
                             vector_execution_options,
                             metrics,
                             RerankPolicy {
-                                candidate_limit: self
-                                    .config
-                                    .max_vector_candidates
-                                    .get()
-                                    .saturating_add(
-                                        options
-                                            .overlay
-                                            .map_or(0, SearchOutOfCoreDeltaOverlay::entry_count),
-                                    ),
+                                candidate_limit: self.config.max_vector_candidates.get(),
                                 metric,
                                 score: RerankScore::Relevance,
                                 query: options.query,
@@ -1049,11 +1034,13 @@ impl SearchOutOfCoreReader {
             })
             .map(|limit| {
                 NearestDistances::new(
-                    limit.saturating_add(
-                        policy
-                            .overlay
-                            .map_or(0, SearchOutOfCoreDeltaOverlay::entry_count),
-                    ),
+                    limit
+                        .saturating_add(
+                            policy
+                                .overlay
+                                .map_or(0, SearchOutOfCoreDeltaOverlay::superseded_disk_count),
+                        )
+                        .min(self.config.max_vector_candidates.get().max(limit)),
                 )
             });
         let mut vector_document_count = 0usize;
