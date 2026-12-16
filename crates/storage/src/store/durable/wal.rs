@@ -341,10 +341,11 @@ impl DurableStore {
         pressure_signals: StoragePressureSignals,
     ) -> Result<()> {
         debug_assert!(!payloads.is_empty());
-        // The file header is written only for the first record. Encoding it on
-        // every append allocated and checksummed 28 bytes that were discarded.
-        let header_bytes = (self.wal_bytes == 0)
-            .then(|| encode_binary_wal_header(self.wal_generation, self.wal_replay_start_lsn));
+        let initial_header_bytes = if self.wal_bytes == 0 {
+            WAL_BINARY_FILE_HEADER_BYTES as u64
+        } else {
+            0
+        };
         let mut position = self
             .wal_bytes
             .saturating_sub(WAL_BINARY_FILE_HEADER_BYTES as u64);
@@ -357,10 +358,8 @@ impl DurableStore {
             framed_records.push(framed);
         }
         let started = std::time::Instant::now();
-        let byte_count = total_record_bytes as u64
-            + header_bytes
-                .as_ref()
-                .map_or(0, |header| header.len() as u64);
+        let record_bytes = total_record_bytes as u64;
+        let byte_count = record_bytes.saturating_add(initial_header_bytes);
         self.ensure_wal_admission(
             self.wal_bytes.saturating_add(byte_count),
             byte_count,
@@ -369,6 +368,34 @@ impl DurableStore {
         // Native ownership checks and namespace barriers may open temporary
         // handles. Fund those before any record bytes can reach the WAL.
         let _descriptors = self.reserve_wal_operation_resources()?;
+        if self.wal_bytes == 0 {
+            // Atomically publish a synced 28-byte WAL header before creating
+            // any `.sync` fence or appending the first record. Otherwise power
+            // loss or ENOSPC mid-header can leave a 0..27 byte or zero-filled
+            // `wal.0.hawdb` that fails closed on reopen with `MissingHeader`/
+            // `HeaderTorn`.
+            self.prepare_wal_generation_with_start_lsn(
+                self.wal_generation,
+                self.wal_replay_start_lsn,
+            )
+            .map_err(|error| {
+                if matches!(error, HawDBError::DiskCapacity(_)) {
+                    let message = format!("WAL header initialization failed: {error}");
+                    error.with_storage_outcome(
+                        "wal_header_prepare",
+                        hawdb_core::error::DiskCapacityRecovery::RetryAfterSpaceAvailable,
+                        message,
+                    )
+                } else {
+                    error
+                }
+            })?;
+            self.wal_bytes = WAL_BINARY_FILE_HEADER_BYTES as u64;
+            self.wal_free_space_probe.wal_bytes_since_probe = self
+                .wal_free_space_probe
+                .wal_bytes_since_probe
+                .saturating_add(WAL_BINARY_FILE_HEADER_BYTES as u64);
+        }
         self.begin_relaxed_wal_interval()?;
         process_crash_failpoint("before_wal_append");
         let sync_deferred = self.wal_sync_group.is_some();
@@ -385,9 +412,6 @@ impl DurableStore {
                 }
                 let write_result: Result<()> = (|| {
                     let mut writer = file.file();
-                    if let Some(header_bytes) = &header_bytes {
-                        writer.write_all(header_bytes)?;
-                    }
                     #[cfg(any(test, feature = "test-support", debug_assertions))]
                     {
                         if std::env::var(crate::store::PROCESS_CRASH_POINT_ENV).as_deref()
@@ -518,11 +542,11 @@ impl DurableStore {
             if self.durability == DurabilityPolicy::SyncOnEveryWrite && !sync_deferred {
                 self.advance_known_durable_commit_epoch(self.wal_commit_epoch);
             }
-            self.wal_bytes = self.wal_bytes.saturating_add(byte_count);
+            self.wal_bytes = self.wal_bytes.saturating_add(record_bytes);
             self.wal_free_space_probe.wal_bytes_since_probe = self
                 .wal_free_space_probe
                 .wal_bytes_since_probe
-                .saturating_add(byte_count);
+                .saturating_add(record_bytes);
             if let Some(group) = &mut self.wal_sync_group {
                 group.record_entry(byte_count);
             }
@@ -789,6 +813,19 @@ impl DurableStore {
         ))
     }
 
+    pub(in crate::store) fn available_storage_space_for_checkpoint(&self) -> Option<u64> {
+        #[cfg(test)]
+        {
+            self.wal_free_space_probe
+                .available_bytes_override
+                .or_else(|| available_storage_space(&self.root_path))
+        }
+        #[cfg(not(test))]
+        {
+            available_storage_space(&self.root_path)
+        }
+    }
+
     fn available_space_for_wal_admission(&mut self) -> Result<u64> {
         let probe_required = self.wal_free_space_probe.last_available_bytes.is_none()
             || self.wal_free_space_probe.wal_bytes_since_probe
@@ -847,13 +884,18 @@ impl DurableStore {
             // Includes Windows directory/identity reopen and rollback checks.
             4
         } else {
-            usize::from(self.wal_append_file.is_none())
+            let base = usize::from(self.wal_append_file.is_none())
                 + usize::from(!self.wal_namespace_known_durable)
                 + if self.durability == DurabilityPolicy::SyncOnCheckpoint || has_fence {
                     3
                 } else {
                     0
-                }
+                };
+            if self.wal_bytes == 0 {
+                base.max(2)
+            } else {
+                base
+            }
         };
         (needed != 0)
             .then(|| self.project_files.reserve_admission(needed))
@@ -976,17 +1018,39 @@ impl DurableStore {
     }
 
     pub(in crate::store) fn prepare_wal_generation(&self, generation: u64) -> Result<()> {
+        self.prepare_wal_generation_with_start_lsn(generation, self.next_lsn)
+    }
+
+    fn prepare_wal_generation_with_start_lsn(&self, generation: u64, start_lsn: u64) -> Result<()> {
+        struct TemporaryFileGuard<'a> {
+            path: &'a std::path::Path,
+            armed: bool,
+        }
+        impl Drop for TemporaryFileGuard<'_> {
+            fn drop(&mut self) {
+                if self.armed {
+                    let _ = fs::remove_file(self.path);
+                }
+            }
+        }
+
         // New WAL generations always use the binary format; an existing
         // text database therefore upgrades at its next checkpoint.
         let wal_path = self.root_path.join(wal_generation_file(generation));
         let tmp_path = wal_path.with_extension("hawdb.tmp");
-        let header = encode_binary_wal_header(generation, self.next_lsn);
+        let header = encode_binary_wal_header(generation, start_lsn);
+        let mut cleanup = TemporaryFileGuard {
+            path: &tmp_path,
+            armed: false,
+        };
         {
             let mut file = File::create(&tmp_path)?;
+            cleanup.armed = true;
             file.write_all(&header)?;
             file.sync_all()?;
         }
         durable_replace_file(&tmp_path, &wal_path)?;
+        cleanup.armed = false;
         Ok(())
     }
 }
@@ -1360,6 +1424,220 @@ mod tests {
             assert_eq!(recovered.scan_nodes(None).count(), 1);
             drop(recovered);
             std::fs::remove_dir_all(root).unwrap();
+        }
+    }
+
+    #[test]
+    fn initial_manifest_enospc_cleans_temporary_and_allows_retry() {
+        use crate::artifact_files::has_storage_artifacts;
+        use crate::file_io::write_probe::NativeWriteProbe;
+        use hawdb_core::error::DiskCapacityErrorKind;
+
+        let root = path();
+        std::fs::create_dir_all(&root).unwrap();
+        let error = {
+            let _probe = NativeWriteProbe::arm("manifest.hawdb.tmp", Some(1));
+            let mut catalog = Catalog::default();
+            GraphStore::open(&root, &mut catalog).unwrap_err()
+        };
+        assert!(
+            matches!(error, HawDBError::DiskCapacity(ref error) if error.kind == DiskCapacityErrorKind::StorageFull),
+            "expected StorageFull DiskCapacity error, got {error:?}"
+        );
+        assert!(
+            !root.join("manifest.hawdb.tmp").exists(),
+            "failed initial manifest write must not leak manifest.hawdb.tmp"
+        );
+        assert!(
+            !has_storage_artifacts(&root).unwrap(),
+            "failed initial open must leave directory clean for retry"
+        );
+
+        let mut catalog = Catalog::default();
+        let mut store = GraphStore::open(&root, &mut catalog).unwrap();
+        store
+            .create_node(
+                &mut catalog,
+                "Record",
+                BTreeMap::from([("id".into(), Value::Int(1))]),
+            )
+            .unwrap();
+        store.checkpoint(&catalog).unwrap();
+        drop(store);
+
+        let mut catalog = Catalog::default();
+        let reopened = GraphStore::open(&root, &mut catalog).unwrap();
+        assert_eq!(reopened.scan_nodes(None).count(), 1);
+        drop(reopened);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn initial_wal_header_enospc_cleans_temporary_and_keeps_handle_writable() {
+        use crate::file_io::write_probe::NativeWriteProbe;
+        use hawdb_core::error::{DiskCapacityErrorKind, DiskCapacityRecovery};
+
+        let root = path();
+        let mut catalog = Catalog::default();
+        let mut store = GraphStore::open(&root, &mut catalog).unwrap();
+        let wal_path = store.durable.as_ref().unwrap().wal_path.clone();
+        let tmp_path = wal_path.with_extension("hawdb.tmp");
+
+        let error = {
+            let _probe = NativeWriteProbe::arm("wal.0.hawdb.tmp", Some(1));
+            store
+                .create_node(
+                    &mut catalog,
+                    "Record",
+                    BTreeMap::from([("id".into(), Value::Int(1))]),
+                )
+                .unwrap_err()
+        };
+        assert!(
+            matches!(
+                error,
+                HawDBError::DiskCapacity(ref error)
+                    if error.kind == DiskCapacityErrorKind::StorageFull
+                        && error.recovery == DiskCapacityRecovery::RetryAfterSpaceAvailable
+            ),
+            "expected retryable StorageFull during WAL header prepare, got {error:?}"
+        );
+        assert!(!store.storage_handle_poisoned());
+        store.ensure_usable().unwrap();
+        assert!(!wal_path.exists());
+        assert!(!tmp_path.exists());
+        assert_eq!(store.durable.as_ref().unwrap().wal_bytes, 0);
+
+        store
+            .create_node(
+                &mut catalog,
+                "Record",
+                BTreeMap::from([("id".into(), Value::Int(1))]),
+            )
+            .unwrap();
+        drop(store);
+
+        let mut catalog = Catalog::default();
+        let reopened = GraphStore::open(&root, &mut catalog).unwrap();
+        assert_eq!(reopened.scan_nodes(None).count(), 1);
+        drop(reopened);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn initial_wal_power_loss_never_leaves_missing_or_torn_header() {
+        use crate::file_descriptors::ProjectFileDescriptors;
+        use crate::power_loss::image::{CrashPlan, ImageLimits, PersistOperation};
+        use crate::power_loss::{IoEvent, ObservationBoundary, ObservationPoint, PowerLossModel};
+
+        for durability in [
+            DurabilityPolicy::SyncOnEveryWrite,
+            DurabilityPolicy::SyncOnCheckpoint,
+        ] {
+            for boundary in [ObservationBoundary::Before, ObservationBoundary::After] {
+                let anchor = path();
+                let root = anchor.join("db");
+                let files =
+                    ProjectFileDescriptors::acquire_with_capacity_limit(&anchor, 64, true).unwrap();
+                let model = PowerLossModel::attach(&files, ImageLimits::default()).unwrap();
+                model
+                    .observe(ObservationPoint {
+                        event: IoEvent::Rename,
+                        relative_path: std::path::PathBuf::from("db/wal.0.hawdb"),
+                        boundary,
+                        skip_matches: 0,
+                        include_descendants: false,
+                        keep_last: false,
+                    })
+                    .unwrap();
+
+                let mut catalog = Catalog::default();
+                let mut store =
+                    GraphStore::open_with_durability(&root, &mut catalog, durability).unwrap();
+                store
+                    .create_node(
+                        &mut catalog,
+                        "Record",
+                        BTreeMap::from([("id".into(), Value::Int(1))]),
+                    )
+                    .unwrap();
+                let observed = model.take_observation().unwrap().expect("wal rename cut");
+                let final_capture = model.capture().unwrap();
+                drop(store);
+                drop(model);
+                drop(files);
+
+                let cuts = [
+                    (format!("wal_rename_{boundary:?}"), observed),
+                    ("after_first_write".to_string(), final_capture),
+                ];
+                for (label, snapshot) in cuts {
+                    let persist_all = snapshot.persist_all_plan();
+                    let mut plans = vec![CrashPlan::default(), persist_all.clone()];
+                    if persist_all.persistence.len() > 1 {
+                        plans.push(CrashPlan {
+                            persistence: persist_all.persistence.iter().rev().cloned().collect(),
+                        });
+                    }
+                    for op in &persist_all.persistence {
+                        plans.push(CrashPlan {
+                            persistence: vec![op.clone()],
+                        });
+                    }
+                    if let Ok(writes) =
+                        snapshot.uncovered_writes(std::path::Path::new("db/wal.0.hawdb"))
+                    {
+                        for write in writes {
+                            if write.length > 1 {
+                                plans.push(CrashPlan {
+                                    persistence: vec![PersistOperation::TornWrite {
+                                        operation: write.operation,
+                                        bytes: 0..(write.length / 2),
+                                    }],
+                                });
+                            }
+                        }
+                    }
+                    for (index, plan) in plans.into_iter().enumerate() {
+                        let image = snapshot.crash(&plan).unwrap();
+                        let dir = path();
+                        image.materialize(&dir).unwrap();
+                        let recovered_root = dir.join("db");
+                        if !recovered_root.exists() {
+                            std::fs::remove_dir_all(&dir).unwrap();
+                            continue;
+                        }
+                        let mut catalog = Catalog::default();
+                        let reopened = GraphStore::open_with_durability(
+                            &recovered_root,
+                            &mut catalog,
+                            durability,
+                        )
+                        .unwrap_or_else(|error| {
+                            panic!(
+                                "initial WAL recovery failed for durability={durability:?}, cut={label}, plan={index}: {error}"
+                            )
+                        });
+                        let count = reopened.scan_nodes(None).count();
+                        assert!(
+                            count <= 1,
+                            "unexpected node count {count} for durability={durability:?}, cut={label}"
+                        );
+                        if durability == DurabilityPolicy::SyncOnEveryWrite
+                            && label == "after_first_write"
+                            && index == 0
+                        {
+                            assert_eq!(
+                                count, 1,
+                                "acknowledged sync commit must survive power loss"
+                            );
+                        }
+                        drop(reopened);
+                        std::fs::remove_dir_all(&dir).unwrap();
+                    }
+                }
+                std::fs::remove_dir_all(&anchor).unwrap();
+            }
         }
     }
 }

@@ -744,6 +744,16 @@ impl DurableStore {
             None => {
                 let lease = if relational_only_v9_recovery {
                     DatabaseDirectoryLease::acquire_read_only(path)
+                } else if read_only {
+                    match DatabaseDirectoryLease::acquire(path) {
+                        Ok(lease) => Ok(lease),
+                        Err(crate::ownership::DatabaseDirectoryLeaseError::OpenLockFile(error))
+                            if crate::ownership::is_read_only_lock_fallback_error(&error) =>
+                        {
+                            DatabaseDirectoryLease::acquire_read_only(path)
+                        }
+                        Err(error) => Err(error),
+                    }
                 } else {
                     DatabaseDirectoryLease::acquire(path)
                 }

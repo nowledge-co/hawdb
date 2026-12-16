@@ -208,19 +208,39 @@ impl CheckpointPreparation {
                 "checkpoint preparation was already consumed".into(),
             ));
         }
-        let result = self.source.prepare_checkpoint_with_maintenance_inner(
-            &self.catalog,
-            DerivedArtifactBuildConfig::default(),
-            None,
-            None,
-            work,
-            &mut self.plan,
-        );
+        let result = self
+            .source
+            .prepare_checkpoint_with_maintenance_inner(
+                &self.catalog,
+                DerivedArtifactBuildConfig::default(),
+                None,
+                None,
+                work,
+                &mut self.plan,
+            )
+            .map_err(downgrade_checkpoint_preparation_disk_capacity_error);
         self.source.poison_on_storage_error(&result);
         if matches!(result, Ok(Some(_))) {
             self.finished = true;
         }
         result
+    }
+}
+
+/// Checkpoint preparation writes only private staging files and unreferenced
+/// candidate objects; it never mutates the live manifest, WAL, or branch head.
+/// A `DiskCapacity` failure (`StorageFull` / `QuotaExceeded`) during
+/// preparation therefore does not invalidate the live handle (#2217).
+fn downgrade_checkpoint_preparation_disk_capacity_error(error: HawDBError) -> HawDBError {
+    if matches!(error, HawDBError::DiskCapacity(_)) {
+        let message = error.to_string();
+        error.with_storage_outcome(
+            "checkpoint_prepare",
+            hawdb_core::error::DiskCapacityRecovery::RetryAfterSpaceAvailable,
+            message,
+        )
+    } else {
+        error
     }
 }
 use crate::relational::decode_relational_checkpoint_file_with_work_context;
@@ -1044,14 +1064,16 @@ impl GraphStore {
         work: &crate::background::CheckpointWorkContext,
     ) -> Result<Option<PreparedCheckpoint>> {
         let _descriptor_operation = self.internal_descriptor_operation()?;
-        let result = self.prepare_checkpoint_with_maintenance_inner(
-            catalog,
-            build_config,
-            exact_overflow,
-            row_compaction,
-            work,
-            &mut PreparationPlan::default(),
-        );
+        let result = self
+            .prepare_checkpoint_with_maintenance_inner(
+                catalog,
+                build_config,
+                exact_overflow,
+                row_compaction,
+                work,
+                &mut PreparationPlan::default(),
+            )
+            .map_err(downgrade_checkpoint_preparation_disk_capacity_error);
         self.poison_on_storage_error(&result);
         result
     }
@@ -2469,6 +2491,54 @@ impl GraphStore {
                 .relational_index_shadow
                 .residency_report(self.commit_epoch),
         }
+    }
+
+    /// Returns a typed, non-poisoning refusal when disk capacity or free-space
+    /// headroom forbids starting a background checkpoint (matching the
+    /// disk-capacity guards in [`StoragePressureSnapshot::recommends_checkpoint`]).
+    #[doc(hidden)]
+    pub fn checkpoint_disk_capacity_refusal(&self) -> Option<HawDBError> {
+        let durable = self.durable.as_ref()?;
+        let estimated_temp_bytes = self
+            .estimated_logical_record_bytes()
+            .saturating_add(self.relational_state.estimated_checkpoint_bytes())
+            .saturating_mul(CHECKPOINT_TEMPORARY_SPACE_MULTIPLIER)
+            .max(MIN_CHECKPOINT_TEMPORARY_SPACE_BYTES);
+        if let Some(capacity) = durable.disk_capacity_snapshot(estimated_temp_bytes)
+            && capacity.state != crate::pressure::DiskCapacityState::Healthy
+        {
+            return Some(HawDBError::DiskCapacity(
+                hawdb_core::error::DiskCapacityError {
+                    kind: if capacity.observation_known {
+                        hawdb_core::error::DiskCapacityErrorKind::Admission
+                    } else {
+                        hawdb_core::error::DiskCapacityErrorKind::ProbeUnavailable
+                    },
+                    recovery: hawdb_core::error::DiskCapacityRecovery::RetryAfterSpaceAvailable,
+                    operation: "checkpoint_disk_capacity_admission".into(),
+                    os_code: None,
+                    message: format!(
+                        "automatic checkpoint refused by disk capacity policy: {capacity:?}"
+                    ),
+                },
+            ));
+        }
+        if let Some(available) = durable.available_storage_space_for_checkpoint()
+            && available < estimated_temp_bytes
+        {
+            return Some(HawDBError::DiskCapacity(
+                hawdb_core::error::DiskCapacityError {
+                    kind: hawdb_core::error::DiskCapacityErrorKind::Admission,
+                    recovery: hawdb_core::error::DiskCapacityRecovery::RetryAfterSpaceAvailable,
+                    operation: "checkpoint_temporary_space_admission".into(),
+                    os_code: None,
+                    message: format!(
+                        "automatic checkpoint refused by free space reserve: available_free_space_bytes={available}, estimated_checkpoint_temporary_bytes={estimated_temp_bytes}"
+                    ),
+                },
+            ));
+        }
+        None
     }
 
     pub fn storage_pressure_snapshot(

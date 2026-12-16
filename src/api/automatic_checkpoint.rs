@@ -3553,6 +3553,14 @@ fn prepare(
             capability: hawdb_core::RuntimeCapability::BackgroundMaintenance,
         });
     }
+    if let Some(error) = source.store.checkpoint_disk_capacity_refusal() {
+        report.operation_failed = true;
+        if let Some(preparing) = source.preparing.take() {
+            drop(preparing);
+            report.discard_cleanup_pending = true;
+        }
+        return Err(error);
+    }
     if source.preparing.is_some() {
         report.planning_cache_hits += 1;
         return continue_preparation(source, scheduler, task, report);
@@ -3724,7 +3732,7 @@ fn queued_admission_error(
 /// scalar planning estimate remain, so the next round re-prepares from
 /// scratch. Other deferrals (execution slots, cancellation) keep the frame.
 fn release_denied_preparation(source: &mut Source, report: &mut PreparationReport) {
-    if report.memory_denied()
+    if (report.memory_denied() || report.operation_failed)
         && let Some(preparing) = source.preparing.take()
     {
         drop(preparing);

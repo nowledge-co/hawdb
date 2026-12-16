@@ -1,6 +1,6 @@
 # Disk capacity admission and recovery (#2175)
 
-Owner: `pressure::disk_capacity::tests`; `error::disk_capacity::tests`; `store::tests`; `store::durable::wal::tests`; `api::tests::storage_recovery::wal_tail`; `api::tests::concurrent_transactions::serializable`
+Owner: `pressure::disk_capacity::tests`; `error::disk_capacity::tests`; `store::tests`; `store::durable::wal::tests`; `ownership::tests::read_only_lock_fallback_classifies_storage_full_quota_and_read_only_fs`; `api::tests::storage_recovery::wal_tail`; `api::tests::concurrent_transactions::serializable`
 Lane: `//crates/storage:hawdb_storage_tests`; `//crates/core:hawdb_core_tests`; `//:hawdb_unit_recovery_tests`; `//:hawdb_unit_concurrent_tests`
 Replay: `cargo test --locked -p hawdb-storage --lib disk_capacity`; `cargo test --locked -p hawdb-core --lib disk_capacity`; `cargo test --locked -p hawdb --lib group_sync_failure`
 
@@ -36,3 +36,18 @@ metrics and complete-transaction recovery assertions. Owner:
 The core capacity family also checks SQLSTATE independently of recovery:
 `53000` admission, `53100` full/quota, `53400` configured storage limits and
 `58030` probe failure, with negative controls for prose and unmapped errors.
+
+Additional full-disk wedge/power-loss hardening regressions in `hawdb-storage`:
+- `store::durable::wal::tests::initial_manifest_enospc_cleans_temporary_and_allows_retry`
+  verifies failed initial `manifest.hawdb.tmp` creation cleans up the temporary
+  file so subsequent opens are not permanently blocked.
+- `store::durable::wal::tests::initial_wal_header_enospc_cleans_temporary_and_keeps_handle_writable`
+  and `store::durable::wal::tests::initial_wal_power_loss_never_leaves_missing_or_torn_header`
+  verify atomic 28-byte `wal.0.hawdb` header publication under `StorageFull` and
+  `PowerLossModel` cuts across both durability policies.
+- `store::tests::checkpoint_disk_capacity_refusal_matches_free_space_and_policy`
+  verifies `GraphStore::checkpoint_disk_capacity_refusal` matches
+  `FreeSpaceReserve`, `DiskCapacityState::{Low,Stopped}`, and `ProbeUnavailable`.
+- `ownership::tests::read_only_lock_fallback_classifies_storage_full_quota_and_read_only_fs`
+  verifies read-only ownership lock fallback recognizes `StorageFull`,
+  `QuotaExceeded`, `ReadOnlyFilesystem`, and `PermissionDenied`.

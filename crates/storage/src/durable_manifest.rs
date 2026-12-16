@@ -1628,10 +1628,27 @@ impl DurableManifest {
     }
 
     pub fn write(&self, path: &Path) -> Result<()> {
+        struct TemporaryFileGuard<'a> {
+            path: &'a Path,
+            armed: bool,
+        }
+        impl Drop for TemporaryFileGuard<'_> {
+            fn drop(&mut self) {
+                if self.armed {
+                    let _ = fs::remove_file(self.path);
+                }
+            }
+        }
+
         let data = self.encode();
         let tmp_path = path.with_extension("hawdb.tmp");
+        let mut cleanup = TemporaryFileGuard {
+            path: &tmp_path,
+            armed: false,
+        };
         {
             let mut file = File::create(&tmp_path)?;
+            cleanup.armed = true;
             file.write_all(data.as_bytes())?;
             file.sync_all()?;
         }
@@ -1639,12 +1656,14 @@ impl DurableManifest {
         if FAIL_SYNC_AFTER_RENAME.with(|armed| armed.replace(false)) {
             // The rename lands; the parent directory barrier then fails.
             fs::rename(&tmp_path, path)?;
+            cleanup.armed = false;
             return Err(std::io::Error::other(
                 "injected manifest directory sync failure after rename",
             )
             .into());
         }
         durable_replace_file(&tmp_path, path)?;
+        cleanup.armed = false;
         Ok(())
     }
 }

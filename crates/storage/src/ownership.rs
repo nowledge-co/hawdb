@@ -230,14 +230,50 @@ impl Drop for ProcessRegistration {
     }
 }
 
+pub(crate) fn is_read_only_lock_fallback_error(error: &io::Error) -> bool {
+    fn kind_allows_fallback(kind: io::ErrorKind) -> bool {
+        matches!(
+            kind,
+            io::ErrorKind::PermissionDenied
+                | io::ErrorKind::ReadOnlyFilesystem
+                | io::ErrorKind::StorageFull
+                | io::ErrorKind::QuotaExceeded
+        )
+    }
+    fn chain_allows_fallback(mut current: Option<&(dyn Error + 'static)>) -> bool {
+        while let Some(source) = current {
+            if let Some(io_error) = source.downcast_ref::<io::Error>() {
+                if kind_allows_fallback(io_error.kind()) {
+                    return true;
+                }
+                if let Some(inner) = io_error.get_ref()
+                    && chain_allows_fallback(Some(inner))
+                {
+                    return true;
+                }
+            }
+            current = source.source();
+        }
+        false
+    }
+    chain_allows_fallback(Some(error))
+}
+
 fn open_lock_file(directory: &SourceDirectory) -> io::Result<File> {
     let context = directory.operation_context();
     directory
         .open_database_ownership_lock(&context, SourceDirectoryLockMode::ReadWriteCreate)
         .or_else(|error| {
-            if error.kind() == io::ErrorKind::PermissionDenied {
+            if is_read_only_lock_fallback_error(&error) {
                 directory
                     .open_database_ownership_lock(&context, SourceDirectoryLockMode::ReadExisting)
+                    .map_err(|fallback_error| {
+                        if fallback_error.kind() == io::ErrorKind::NotFound {
+                            error
+                        } else {
+                            fallback_error
+                        }
+                    })
             } else {
                 Err(error)
             }
@@ -586,5 +622,37 @@ mod tests {
         }
 
         fs::remove_dir_all(path).unwrap();
+    }
+
+    #[test]
+    fn read_only_lock_fallback_classifies_storage_full_quota_and_read_only_fs() {
+        for kind in [
+            std::io::ErrorKind::PermissionDenied,
+            std::io::ErrorKind::ReadOnlyFilesystem,
+            std::io::ErrorKind::StorageFull,
+            std::io::ErrorKind::QuotaExceeded,
+        ] {
+            let direct = std::io::Error::from(kind);
+            assert!(
+                super::is_read_only_lock_fallback_error(&direct),
+                "expected fallback for {kind:?}"
+            );
+            let wrapped = std::io::Error::other(std::io::Error::from(kind));
+            assert!(
+                super::is_read_only_lock_fallback_error(&wrapped),
+                "expected fallback for wrapped {kind:?}"
+            );
+        }
+        for kind in [
+            std::io::ErrorKind::NotFound,
+            std::io::ErrorKind::InvalidInput,
+            std::io::ErrorKind::BrokenPipe,
+        ] {
+            let error = std::io::Error::from(kind);
+            assert!(
+                !super::is_read_only_lock_fallback_error(&error),
+                "did not expect fallback for {kind:?}"
+            );
+        }
     }
 }
