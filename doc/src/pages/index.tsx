@@ -19,101 +19,176 @@ import Link from '@docusaurus/Link';
 import useDocusaurusContext from '@docusaurus/useDocusaurusContext';
 import Layout from '@theme/Layout';
 import clsx from 'clsx';
+import MemphisGraph from '@site/src/components/MemphisGraph';
 import styles from './index.module.css';
 
-interface GuideCard {
-  tag: string;
-  title: string;
-  description: string;
-  to: string;
-  tone: string;
-}
-
-const PILLARS: GuideCard[] = [
+const PILLARS = [
   {
-    tag: 'Start',
-    title: 'Quick Start',
-    description:
-      'Open a database in Rust or Python, run parameterized Cypher and SQL, and configure host-provided compression.',
-    to: '/get-started/',
+    tag: 'Graph · Cypher',
     tone: styles.toneSun,
-  },
-  {
-    tag: 'Graph',
-    title: 'Property Graph & Cypher',
-    description:
-      'Parameterized Cypher clauses, variable-length trails, bounded shortest paths, and rebuildable graph analytics.',
+    title: 'Property graph & Cypher',
+    body: 'Store connected entities and relationships on one crash-safe graph. Query with parameterized Cypher, variable-length trails, shortest paths, and graph analytics.',
     to: '/develop/graph-cypher/',
+    link: 'Explore Cypher & graph',
+  },
+  {
+    tag: 'SQL · PostgreSQL',
     tone: styles.toneLilac,
-  },
-  {
-    tag: 'Relational',
-    title: 'PostgreSQL-Dialect SQL',
-    description:
-      'Tables, keyless tables, strict-append event logs, CTEs, exact DECIMAL/NUMERIC, and synchronous materialized views.',
+    title: 'PostgreSQL-dialect SQL',
+    body: 'Run relational tables and append-only event logs on the same handle and transaction model — with CTEs, subqueries, exact NUMERIC, timestamps, and indexes.',
     to: '/develop/sql/',
-    tone: styles.toneSky,
+    link: 'Explore SQL support',
   },
   {
-    tag: 'Retrieval',
-    title: 'Search, Vectors & Pipeline',
-    description:
-      'BM25 lexical search, Filtered DiskANN & RaBitQ vector retrieval, and the 6-stage retrieve_knowledge pipeline.',
-    to: '/develop/retrieval-pipeline/',
-    tone: styles.toneMint,
-  },
-  {
-    tag: 'Agents',
-    title: 'Transactions & Branches',
-    description:
-      'MVCC snapshot isolation and durable copy-on-write branches that isolate agent work without copying parent data.',
-    to: '/develop/transactions-and-branches/',
+    tag: 'Vector · BM25',
     tone: styles.toneCoral,
+    title: 'Vector & full-text search',
+    body: 'Combine filtered DiskANN and RaBitQ vector retrieval with BM25 lexical search over graph and SQL data — all rebuildable from canonical state.',
+    to: '/develop/search-and-vectors/',
+    link: 'Explore search projections',
   },
   {
-    tag: 'Reference',
-    title: 'Code-Generated Reference',
-    description:
-      'DatabaseConfig fields, Cargo feature flags, LogicalType variants, scalar functions, and persistent format constants.',
-    to: '/reference/configuration/',
-    tone: styles.toneSun,
+    tag: 'Live views · Sync',
+    tone: styles.toneSky,
+    title: 'Synchronous materialized views',
+    body: "Maintain filtered projections and grouped COUNT, SUM, MIN, and MAX summaries inside the base table's commit — zero refresh jobs, zero async lag, indexed reads.",
+    to: '/develop/materialized-views/',
+    link: 'Explore live views',
   },
 ];
 
-const ECOSYSTEM: GuideCard[] = [
+const HIGHLIGHTS = [
   {
-    tag: 'SDKs',
-    title: 'Language Bindings',
-    description:
-      'Rust, Python (+SQLAlchemy), Bun, Node.js/Electron, Go, Swift/iOS, C/C++, MoonBit, and experimental WebAssembly.',
-    to: '/bindings/',
-    tone: styles.toneSky,
+    title: 'Durable branches for agents',
+    body: 'Spin up writable copy-on-write branches sharing sealed parent data. Agents isolate graph, SQL, and schema work without disturbing main.',
+    to: '/develop/transactions-and-branches/',
+    link: 'Transactions & branches',
   },
   {
-    tag: 'Frameworks',
-    title: 'AI Integrations',
-    description:
-      'Use HawDB with LlamaIndex, LangChain, RAGFlow, and Dify as an embedded graph and hybrid context store.',
-    to: '/integrations/',
-    tone: styles.toneMint,
-  },
-  {
-    tag: 'Operations',
-    title: 'Storage & Durability',
-    description:
-      'WAL policies (SyncOnEveryWrite vs SyncOnCheckpoint), checkpoints, QoS budgets, and logical dumps for upgrades.',
-    to: '/operations/storage-and-durability/',
-    tone: styles.toneLilac,
-  },
-  {
-    tag: 'Internals',
-    title: 'Architecture & Verification',
-    description:
-      'Shared Cascades-style optimizer, crate boundaries, TLA+ models, and Shiro multi-oracle differential fuzzing.',
+    title: 'Shared Cascades-style optimizer',
+    body: 'Cypher and SQL plan through one shared memo with plan caching, early predicate pushdown, and EXPLAIN inspection.',
     to: '/architecture/',
-    tone: styles.toneCoral,
+    link: 'Architecture & verification',
+  },
+  {
+    title: 'Crash-safe, single-process storage',
+    body: 'WAL commits sync on every write by default, backed by compact copy-on-write checkpoints, native backups, and verifiable logical dumps.',
+    to: '/operations/storage-and-durability/',
+    link: 'Storage & durability',
+  },
+  {
+    title: 'Fail-closed resource budgets',
+    body: 'Reads enforce explicit row, payload, and memory budgets under local QoS admission — over-budget requests fail cleanly rather than truncating context.',
+    to: '/develop/budgets-and-limits/',
+    link: 'Budgets & result limits',
+  },
+  {
+    title: 'SQL full-text & exact math',
+    body: 'Add BM25 text_search indexes directly on SQL columns, use exact DECIMAL/NUMERIC arithmetic up to 38 digits, and store keyless tables.',
+    to: '/develop/sql-search-indexes/',
+    link: 'SQL search indexes',
+  },
+  {
+    title: 'Verified by TLA+ & fuzzing',
+    body: 'Executable TLA+ models check storage publication, MVCC, and retrieval invariants alongside continuous SQL and Cypher differential fuzzing.',
+    to: '/architecture/',
+    link: 'Verification & Shiro',
   },
 ];
+
+const PIPELINE = [
+  {
+    stage: 'search_candidate',
+    body: 'Lexical or vector hits from the published search projection.',
+  },
+  {
+    stage: 'metadata_filter',
+    body: 'Relevance predicates on projection metadata.',
+  },
+  {
+    stage: 'authorized_graph_expand',
+    body: 'Neighborhood expansion that rechecks scope on canonical nodes.',
+  },
+  {
+    stage: 'rerank',
+    body: 'Max, a weighted sum, or a host-supplied ScoringSpec with decay.',
+  },
+  {
+    stage: 'top_k',
+    body: 'Truncate before any output entity is built.',
+  },
+  {
+    stage: 'canonical_hydration',
+    body: 'Identity, properties, and graph context from the pinned snapshot.',
+  },
+];
+
+const DIRECTORY = [
+  {
+    title: 'About & Compatibility',
+    desc: 'Features, PostgreSQL & openCypher compatibility, and scope.',
+    to: '/overview/',
+  },
+  {
+    title: 'Quick Start & Import',
+    desc: 'Rust, Python, hybrid workloads, and LOAD CSV import.',
+    to: '/get-started/',
+  },
+  {
+    title: 'Developer Guide',
+    desc: 'SQL sessions, temporal types, search indexes, and budgets.',
+    to: '/develop/',
+  },
+  {
+    title: 'Bindings & Integrations',
+    desc: 'Rust, Python, Bun, Node.js, Go, Swift, C, MoonBit, AI frameworks.',
+    to: '/bindings/',
+  },
+  {
+    title: 'Operations & Upgrades',
+    desc: 'Durability policies, logical dumps, compression, and builds.',
+    to: '/operations/backup-and-upgrade/',
+  },
+  {
+    title: 'Best Practices & Tuning',
+    desc: 'Plan caching, EXPLAIN, profiles, and write durability trade-offs.',
+    to: '/best-practices/',
+  },
+  {
+    title: 'Troubleshooting',
+    desc: 'Writer leases, format mismatches, budget errors, and diagnostics.',
+    to: '/troubleshoot/',
+  },
+  {
+    title: 'Code-Generated Reference',
+    desc: 'DatabaseConfig, Cargo features, LogicalType, functions, format.',
+    to: '/reference/configuration/',
+  },
+];
+
+const HERO_CYPHER = `MATCH (h:Hawk)-[:HUNTS]->(p:Prey)
+WHERE h.wingspan_cm > 100
+RETURN h.name AS hawk, p.name AS prey
+ORDER BY h.wingspan_cm DESC`;
+
+const MV_SQL = `CREATE MATERIALIZED VIEW sightings_by_hawk AS
+SELECT hawk, COUNT(*) AS sightings
+FROM sightings
+GROUP BY hawk;
+
+CREATE INDEX idx_sightings_by_hawk
+ON sightings_by_hawk (hawk);
+
+-- Base write and view update share one commit:
+INSERT INTO sightings (id, hawk, spotted_at)
+VALUES (3, 'Aurelia', '2026-10-29');
+
+SELECT hawk, sightings
+FROM sightings_by_hawk
+ORDER BY hawk;
+
+-- Aurelia | 2
+-- Talon   | 1`;
 
 export default function Home(): React.ReactElement {
   const {siteConfig} = useDocusaurusContext();
@@ -121,96 +196,255 @@ export default function Home(): React.ReactElement {
   const formatVersion = String(
     siteConfig.customFields?.persistentFormatVersion ?? '',
   );
+  const repoUrl = String(
+    siteConfig.customFields?.repoUrl ?? 'https://github.com/nowledge-co/hawdb',
+  );
+  const mainSiteUrl = String(
+    siteConfig.customFields?.mainSiteUrl ?? 'https://hawdb.ai',
+  );
 
   return (
     <Layout
-      title="HawDB Documentation"
-      description={siteConfig.tagline}
+      title="HawDB Docs — Embedded Graph, SQL, Vector & Materialized Views"
+      description="Official documentation for HawDB, an embedded Rust database unifying property graph, PostgreSQL SQL, vector & full-text search, and synchronous materialized views."
     >
       <header className={styles.hero}>
-        <div className={styles.heroInner}>
-          <span className={styles.eyebrow}>
-            HawDB v{version} · Format v{formatVersion} · Apache-2.0
-          </span>
-          <h1 className={styles.title}>
-            Embedded context layer for{' '}
-            <span className={styles.titleAccent}>AI agents</span>
-          </h1>
-          <p className={styles.lead}>
-            HawDB is a single-process embedded Rust database that unifies
-            property graph (Cypher), PostgreSQL-dialect SQL, vector and BM25
-            full-text search, synchronous materialized views, and durable
-            copy-on-write branches on one canonical snapshot and transaction
-            boundary.
-          </p>
-          <div className={styles.actions}>
-            <Link className={styles.btnPrimary} to="/get-started/">
-              Get Started
-            </Link>
-            <Link className={styles.btnSecondary} to="/overview/">
-              What is HawDB?
-            </Link>
-            <Link className={styles.btnSecondary} to="/reference/configuration/">
-              API &amp; Config Reference
-            </Link>
+        <div className={styles.container}>
+          <div className={styles.heroGrid}>
+            <div>
+              <p className={styles.eyebrow}>
+                Graph · SQL · Vector · Materialized Views · Rust
+              </p>
+              <h1 className={styles.title}>
+                The context layer,
+                <br />
+                <em className={styles.titleHighlight}>inside your process.</em>
+              </h1>
+              <p className={styles.lead}>
+                HawDB unifies property graph, PostgreSQL SQL, vector &amp;
+                full-text search, and synchronous materialized views in one
+                embedded Rust database. Connect entities, documents, and events
+                on a shared snapshot — no separate server, no sync jobs.
+              </p>
+              <div className={styles.actions}>
+                <Link className={styles.btnPrimary} to="/get-started/">
+                  Get Started
+                </Link>
+                <a
+                  className={styles.btnSecondary}
+                  href={`${mainSiteUrl}/playground/`}
+                >
+                  Run in your browser
+                </a>
+                <a
+                  className={styles.btnGhost}
+                  href={repoUrl}
+                  target="_blank"
+                  rel="noreferrer"
+                >
+                  View on GitHub
+                </a>
+              </div>
+              <p className={styles.metaLine}>
+                <a
+                  href={`${repoUrl}/releases/tag/v${version}`}
+                  target="_blank"
+                  rel="noreferrer"
+                >
+                  HawDB {version}
+                </a>{' '}
+                · Format v{formatVersion} · Apache-2.0 · Single-process embedded
+                Rust engine.
+              </p>
+            </div>
+            <MemphisGraph />
+          </div>
+
+          <div className={clsx(styles.codeWindow, styles.heroCode)}>
+            <div className={styles.codeTitlebar}>
+              <span className={styles.dotCoral} />
+              <span className={styles.dotSun} />
+              <span className={styles.dotMint} />
+              <span style={{marginLeft: '0.35rem'}}>cypher</span>
+            </div>
+            <pre>
+              <code>{HERO_CYPHER}</code>
+            </pre>
           </div>
         </div>
       </header>
 
       <main>
-        <section className={styles.section}>
-          <h2 className={styles.sectionHeading}>Core guides</h2>
-          <div className={styles.grid}>
-            {PILLARS.map((card) => (
-              <Link
-                key={card.to}
-                to={card.to}
-                className={clsx(styles.card, card.tone)}
-              >
-                <span className={styles.cardTag}>{card.tag}</span>
-                <h3 className={styles.cardTitle}>{card.title}</h3>
-                <p className={styles.cardBody}>{card.description}</p>
-              </Link>
-            ))}
-          </div>
-        </section>
-
-        <section className={styles.section}>
-          <h2 className={styles.sectionHeading}>Ecosystem &amp; operations</h2>
-          <div className={styles.grid}>
-            {ECOSYSTEM.map((card) => (
-              <Link
-                key={card.to}
-                to={card.to}
-                className={clsx(styles.card, card.tone)}
-              >
-                <span className={styles.cardTag}>{card.tag}</span>
-                <h3 className={styles.cardTitle}>{card.title}</h3>
-                <p className={styles.cardBody}>{card.description}</p>
-              </Link>
-            ))}
-          </div>
-        </section>
-
-        <section className={styles.section}>
-          <div className={styles.aiBanner}>
-            <div>
-              <h2 className={styles.sectionHeading} style={{marginBottom: '0.35rem'}}>
-                Reading with an AI agent?
-              </h2>
-              <p>
-                Every documentation page is also published as clean Markdown. Use{' '}
-                <code>/llms.txt</code> for the index or <code>/llms-full.txt</code>{' '}
-                for the full documentation bundle.
-              </p>
+        <section className={clsx(styles.band, styles.bandMint)}>
+          <div className={styles.container}>
+            <p className={styles.kicker}>Four core workloads</p>
+            <h2 className={styles.sectionTitle}>
+              Graph, SQL, vector search, and materialized views — side by side
+            </h2>
+            <p className={styles.sectionLead}>
+              One embedded engine and one commit boundary, instead of stitching
+              together a graph store, a SQL database, a vector index, and a
+              summary worker.
+            </p>
+            <div className={styles.pillarGrid}>
+              {PILLARS.map((pillar) => (
+                <article
+                  key={pillar.to}
+                  className={clsx(styles.pillarCard, pillar.tone)}
+                >
+                  <span className={styles.pillarTag}>{pillar.tag}</span>
+                  <h3 className={styles.cardTitle}>{pillar.title}</h3>
+                  <p className={styles.cardBody}>{pillar.body}</p>
+                  <Link className={styles.cardLink} to={pillar.to}>
+                    {pillar.link} →
+                  </Link>
+                </article>
+              ))}
             </div>
-            <div className={styles.actions} style={{marginTop: 0}}>
-              <a className={styles.btnSecondary} href="/llms.txt">
-                llms.txt
-              </a>
-              <a className={styles.btnSecondary} href="/llms-full.txt">
-                llms-full.txt
-              </a>
+          </div>
+        </section>
+
+        <section className={clsx(styles.band, styles.bandLilac)}>
+          <div className={clsx(styles.container, styles.splitGrid)}>
+            <div>
+              <p className={styles.kicker}>Synchronous materialized views</p>
+              <h2 className={styles.sectionTitle}>
+                Write the fact.
+                <br />
+                Read the updated summary.
+              </h2>
+              <p className={styles.sectionLead}>
+                Materialized views update synchronously inside the base
+                table&apos;s transaction. Inserts, updates, upserts, and deletes
+                keep summaries current before commit returns — no refresh job,
+                no stale cache, and full rollback safety.
+              </p>
+              <p className={styles.sectionLead} style={{fontSize: '0.92rem'}}>
+                Supports filtered projections, grouped or ungrouped{' '}
+                <code>COUNT</code>, <code>SUM</code>, <code>MIN</code>, and{' '}
+                <code>MAX</code> aggregates, plus secondary or unique indexes
+                directly on view columns.
+              </p>
+              <div className={styles.inlineLinks}>
+                <a
+                  className={styles.cardLink}
+                  style={{marginTop: 0}}
+                  href={`${mainSiteUrl}/playground/#q=${encodeURIComponent(
+                    'SELECT hawk, sightings FROM sightings_by_hawk ORDER BY hawk',
+                  )}`}
+                >
+                  Query a live view in the playground →
+                </a>
+                <Link
+                  className={styles.cardLink}
+                  style={{marginTop: 0, color: 'var(--haw-ink)'}}
+                  to="/develop/materialized-views/"
+                >
+                  Read the view guide →
+                </Link>
+              </div>
+            </div>
+            <div className={styles.codeWindow}>
+              <div className={styles.codeTitlebar}>
+                <span>sql · transactional materialized views</span>
+              </div>
+              <pre>
+                <code>{MV_SQL}</code>
+              </pre>
+            </div>
+          </div>
+        </section>
+
+        <section className={styles.band}>
+          <div className={styles.container}>
+            <h2 className={styles.sectionTitle}>
+              Built for agents and embedded apps
+            </h2>
+            <p className={styles.sectionLead}>
+              Copy-on-write branching, bounded execution, and formal
+              verification under the same engine.
+            </p>
+            <div className={styles.cardGridThree}>
+              {HIGHLIGHTS.map((item, idx) => (
+                <article key={item.title} className={styles.capabilityCard}>
+                  <span className={styles.marker} aria-hidden="true">
+                    {String(idx + 1).padStart(2, '0')}
+                  </span>
+                  <h3 className={styles.cardTitle}>{item.title}</h3>
+                  <p className={styles.cardBody} style={{marginTop: '0.45rem'}}>
+                    {item.body}
+                  </p>
+                  <Link className={styles.cardLink} to={item.to}>
+                    {item.link} →
+                  </Link>
+                </article>
+              ))}
+            </div>
+          </div>
+        </section>
+
+        <section className={clsx(styles.band, styles.bandMint)}>
+          <div className={styles.container}>
+            <h2 className={styles.sectionTitle}>Context, in one pipeline</h2>
+            <p className={styles.sectionLead}>
+              <code>retrieve_knowledge</code> runs one fixed pipeline against a
+              pinned snapshot — filtering search hits, expanding the authorized
+              graph, reranking, and hydrating bounded context without partial
+              results.
+            </p>
+            <ol className={styles.pipelineList}>
+              {PIPELINE.map((step, idx) => (
+                <li key={step.stage} className={styles.pipelineCard}>
+                  <p className={styles.pipelineNumber}>
+                    {String(idx + 1).padStart(2, '0')}
+                  </p>
+                  <p className={styles.pipelineStage}>{step.stage}</p>
+                  <p className={styles.cardBody}>{step.body}</p>
+                </li>
+              ))}
+            </ol>
+            <div className={styles.inlineLinks}>
+              <Link className={styles.cardLink} to="/develop/retrieval-pipeline/">
+                Read the retrieval pipeline guide →
+              </Link>
+            </div>
+          </div>
+        </section>
+
+        <section className={clsx(styles.band, styles.bandSun)}>
+          <div className={styles.container}>
+            <p className={styles.kicker} style={{background: 'var(--haw-surface)'}}>
+              Browse documentation
+            </p>
+            <h2 className={styles.sectionTitle}>Explore by topic</h2>
+            <div className={styles.directoryGrid}>
+              {DIRECTORY.map((item) => (
+                <Link
+                  key={item.to}
+                  to={item.to}
+                  className={styles.directoryCard}
+                >
+                  <strong>{item.title} →</strong>
+                  <span>{item.desc}</span>
+                </Link>
+              ))}
+            </div>
+
+            <div className={styles.aiRow}>
+              <p>
+                <strong>Reading with an AI agent?</strong> Every page is also
+                served as clean Markdown. Fetch <code>/llms.txt</code> for the
+                structured index or <code>/llms-full.txt</code> for the complete
+                documentation bundle.
+              </p>
+              <div className={styles.actions} style={{marginTop: 0}}>
+                <a className={styles.btnGhost} href="/llms.txt">
+                  llms.txt
+                </a>
+                <a className={styles.btnGhost} href="/llms-full.txt">
+                  llms-full.txt
+                </a>
+              </div>
             </div>
           </div>
         </section>

@@ -274,25 +274,66 @@ def parse_default_impl(source: str, struct_name: str) -> dict[str, str]:
 
 
 def parse_enum_variants(source: str, enum_name: str) -> list[tuple[str, list[str]]]:
-    """Parse variants and leading `///` doc comments from a Rust enum."""
+    """Parse variants (including multi-line tuple/struct variants) and `///` docs."""
     match = re.search(rf"\bpub enum {re.escape(enum_name)}\s*\{{", source)
     if not match:
         raise ValueError(f"enum {enum_name} not found")
     body = extract_brace_block(source, match.end() - 1)
     variants: list[tuple[str, list[str]]] = []
     doc_lines: list[str] = []
+    pending: list[str] = []
+    depth = 0
+
     for raw_line in body.splitlines():
         stripped = raw_line.strip()
+        if depth > 0:
+            code_part = stripped.split("//", 1)[0].strip()
+            if code_part:
+                pending.append(code_part)
+                depth += code_part.count("{") + code_part.count("(")
+                depth -= code_part.count("}") + code_part.count(")")
+            if depth <= 0 and (not code_part or code_part.endswith(",") or stripped.endswith(",")):
+                variant = re.sub(r"\s+", " ", " ".join(pending)).rstrip(",").strip()
+                if variant:
+                    variants.append((variant, doc_lines))
+                pending = []
+                doc_lines = []
+                depth = 0
+            continue
+
         if stripped.startswith("///"):
             doc_lines.append(stripped[3:].strip())
         elif stripped.startswith("#[") or not stripped or stripped.startswith("//"):
             continue
         else:
-            variant = stripped.rstrip(",").strip()
-            if variant:
-                variants.append((variant, doc_lines))
+            code_part = stripped.split("//", 1)[0].strip()
+            if not code_part:
+                continue
+            delta = code_part.count("{") + code_part.count("(") - code_part.count("}") - code_part.count(")")
+            if delta > 0:
+                pending = [code_part]
+                depth = delta
+            else:
+                variant = code_part.rstrip(",").strip()
+                if variant:
+                    variants.append((variant, doc_lines))
                 doc_lines = []
+
+    if pending:
+        variant = re.sub(r"\s+", " ", " ".join(pending)).rstrip(",").strip()
+        if variant:
+            variants.append((variant, doc_lines))
     return variants
+
+
+def parse_impl_method_body(source: str, type_name: str, method_name: str) -> str:
+    """Return the body of `fn <method_name>` inside `impl <type_name> { ... }`."""
+    for match in re.finditer(rf"\bimpl\s+{re.escape(type_name)}\s*\{{", source):
+        impl_body = extract_brace_block(source, match.end() - 1)
+        body = parse_method_body(impl_body, method_name)
+        if body:
+            return body
+    return ""
 
 
 def parse_method_body(source: str, method_name: str) -> str:
@@ -700,6 +741,158 @@ def render_faq(faqs: list[dict[str, str]]) -> str:
     return "\n".join(lines)
 
 
+SYSTEM_TABLE_NOTES: dict[str, str] = {
+    "system.tables": "Registered graph labels, relationship types, and relational tables.",
+    "system.vector_columns": "Declared `VECTOR(n)` columns and their dimensions.",
+    "system.properties": "Schema property definitions across labels, relationship types, and tables.",
+    "system.indexes": "Declared secondary, unique, search, and projection indexes and their states.",
+    "system.constraints": "Declared primary-key, unique, and foreign-key constraints.",
+    "system.append_tables": "Strict-append event tables and their partition/order key definitions.",
+    "system.append_storage": "Storage residency and segment statistics for strict-append tables.",
+    "system.runtime_status": "Current runtime status and readiness snapshot.",
+    "system.runtime_capabilities": "Compiled and runtime-enabled capability flags.",
+    "system.graph_statistics": "Stored graph label and relationship count statistics.",
+    "system.projected_graphs": "Active in-memory CSR/CSC projected graphs for analytics.",
+    "system.search_projection_changefeed": "Search projection changefeed lag and generation status.",
+    "system.plan_cache": "Plan cache entry counts, hits, misses, bypasses, evictions, and charged bytes.",
+    "system.slow_queries": "Recent queries exceeding `slow_query_log_threshold_micros`.",
+    "system.statement_summary": "Aggregated execution and latency summaries by normalized statement.",
+    "information_schema.tables": "SQL-standard table and materialized-view listing (omits SQL search indexes).",
+    "information_schema.columns": "SQL-standard visible column listing (omits internal MV columns).",
+    "pg_catalog.pg_tables": "PostgreSQL-compatible table listing (also accessible unqualified as `pg_tables`).",
+    "pg_catalog.pg_indexes": "PostgreSQL-compatible index listing, including `CREATE SEARCH INDEX` definitions (also accessible as `pg_indexes`).",
+}
+
+SYS_ARM_RE = re.compile(
+    r'\(\s*(?:Some\("([^"]+)"\)|None)\s*,\s*"([^"]+)"\s*\)\s*=>\s*\{?\s*Ok\(SystemTable::(\w+)\)',
+)
+
+
+def render_system_catalogs(system_sql_src: str) -> str:
+    fn_match = re.search(r"\bfn\s+system_table\b[^{]*\{", system_sql_src)
+    if not fn_match:
+        raise ValueError("fn system_table not found in crates/system-sql/src/lib.rs")
+    fn_body = extract_brace_block(system_sql_src, fn_match.end() - 1)
+
+    qualified: list[tuple[str, str, str]] = []
+    aliases: dict[str, list[str]] = defaultdict(list)
+    for schema, name, variant in SYS_ARM_RE.findall(fn_body):
+        if schema:
+            qualified.append((schema, name, variant))
+        else:
+            aliases[variant].append(name)
+
+    consts = {
+        m.group(2): (m.group(3).strip(), re.sub(r"\s+", " ", m.group(4)).strip())
+        for m in PUB_CONST_RE.finditer(system_sql_src)
+    }
+
+    lines = [
+        "---",
+        "title: System Catalogs & Virtual Views",
+        "description: Read-only virtual SQL catalog views under system, information_schema, and pg_catalog in HawDB.",
+        "sidebar_position: 7",
+        "---",
+        "",
+        "# System Catalogs & Virtual Views",
+        "",
+        "HawDB exposes bounded, read-only virtual catalog views under `system`, `information_schema`, and `pg_catalog` over the live database snapshot. Query them with standard `SELECT` statements through `query_sql` or `Database::sql_session()`.",
+        "",
+        banner(["crates/system-sql/src/lib.rs"]),
+        "## Virtual catalog tables",
+        "",
+        f"Total registered virtual views: **{len(qualified)}**.",
+        "",
+        "| Schema | View | Unqualified alias | Description |",
+        "| --- | --- | --- | --- |",
+    ]
+    for schema, name, variant in qualified:
+        full = f"{schema}.{name}"
+        alias_str = ", ".join(f"`{a}`" for a in aliases.get(variant, [])) or "—"
+        note = escape_table_cell(SYSTEM_TABLE_NOTES.get(full, f"`SystemTable::{variant}`."))
+        lines.append(f"| `{schema}` | `{full}` | {alias_str} | {note} |")
+
+    lines.extend(
+        [
+            "",
+            "## Diagnostic defaults & protocol constants",
+            "",
+            "| Constant | Type | Value |",
+            "| --- | --- | --- |",
+        ]
+    )
+    for name in (
+        "DEFAULT_SLOW_QUERY_LOG_CAPACITY",
+        "DEFAULT_SLOW_QUERY_LOG_THRESHOLD_MICROS",
+        "DEFAULT_STATEMENT_SUMMARY_CAPACITY",
+        "SLOW_QUERY_LOG_EVENT_PROTOCOL",
+    ):
+        if name in consts:
+            ty, val = consts[name]
+            lines.append(f"| `{name}` | `{ty}` | `{escape_table_cell(val)}` |")
+    lines.append("")
+    return "\n".join(lines)
+
+
+def render_errors(root: Path) -> str:
+    error_dir = root / "crates/core/src/error"
+    files = sorted(error_dir.glob("*.rs"))
+    sources = [f"crates/core/src/error/{f.name}" for f in files]
+
+    lines = [
+        "---",
+        "title: Error Codes & Classifications",
+        "description: Structured error enums, stable snake_case binding codes, and semantics generated from crates/core/src/error/*.rs.",
+        "sidebar_position: 8",
+        "---",
+        "",
+        "# Error Codes & Classifications",
+        "",
+        "HawDB carries typed, structured error classifications on `HawDBError` variants so hosts and language bindings can distinguish retryable conflicts, admission refusals, budget limits, and format mismatches without parsing error strings.",
+        "",
+        banner(["crates/core/src/error/*.rs"]),
+    ]
+
+    enum_re = re.compile(
+        r"((?:^[ \t]*///[^\n]*\n)*)(?:^[ \t]*#\[[^\n]*\]\n)*^[ \t]*pub enum (\w+)\s*\{",
+        re.MULTILINE,
+    )
+    for path in files:
+        src = path.read_text(encoding="utf-8")
+        rel = f"crates/core/src/error/{path.name}"
+        for match in enum_re.finditer(src):
+            raw_doc = match.group(1)
+            enum_name = match.group(2)
+            enum_doc_lines = [
+                ln.strip()[3:].strip() for ln in raw_doc.splitlines() if ln.strip().startswith("///")
+            ]
+            variants = parse_enum_variants(src, enum_name)
+            as_str_body = parse_impl_method_body(src, enum_name, "as_str")
+            codes = dict(STRING_CONST_RE.findall(as_str_body))
+
+            lines.extend([f"## `{enum_name}`", ""])
+            if enum_doc_lines:
+                lines.extend([clean_doc(enum_doc_lines), ""])
+            lines.extend(
+                [
+                    f"Source: `{rel}`.",
+                    "",
+                    "| Variant | Stable code (`as_str`) | Description |",
+                    "| --- | --- | --- |",
+                ]
+            )
+            for variant, vdoc in variants:
+                ident = re.match(r"(\w+)", variant).group(1)
+                display_variant = variant if len(variant) <= 48 else f"{ident} {{ ... }}"
+                code = f"`{codes[ident]}`" if ident in codes else "—"
+                desc = clean_doc(vdoc) or "—"
+                lines.append(f"| `{escape_table_cell(display_variant)}` | {code} | {desc} |")
+            lines.append("")
+
+    _ = sources
+    return "\n".join(lines)
+
+
 def build_outputs(root: Path) -> dict[Path, str]:
     cargo = tomllib.loads((root / "Cargo.toml").read_text(encoding="utf-8"))
     pkg = cargo["package"]
@@ -711,6 +904,7 @@ def build_outputs(root: Path) -> dict[Path, str]:
 
     config_src = (root / "src/api/config.rs").read_text(encoding="utf-8")
     logical_type_src = (root / "crates/core/src/logical_type.rs").read_text(encoding="utf-8")
+    system_sql_src = (root / "crates/system-sql/src/lib.rs").read_text(encoding="utf-8")
     limit_inventory = json.loads(
         (root / "docs/query-limit-reports.json").read_text(encoding="utf-8")
     )
@@ -740,6 +934,8 @@ def build_outputs(root: Path) -> dict[Path, str]:
             format_version, format_rows
         ),
         root / "doc/docs/reference/query-limits.md": render_query_limits(limit_inventory),
+        root / "doc/docs/reference/system-catalogs.md": render_system_catalogs(system_sql_src),
+        root / "doc/docs/reference/errors.md": render_errors(root),
         root / "doc/docs/faq.md": render_faq(faqs),
     }
 

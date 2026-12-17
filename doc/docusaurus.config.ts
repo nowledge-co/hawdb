@@ -92,7 +92,7 @@ const baseStructuredData = {
 const config: Config = {
   title: 'HawDB Docs',
   tagline:
-    'Documentation for HawDB — the AI-native embedded Rust database unifying Cypher, SQL, vector & BM25 search, materialized views, and durable agent branches.',
+    'HawDB unifies property graph, PostgreSQL SQL, vector & full-text search, and synchronous materialized views in one embedded Rust database.',
   favicon: 'img/favicon.svg',
 
   url: SITE_URL,
@@ -289,9 +289,15 @@ const config: Config = {
         },
         {
           type: 'doc',
-          docId: 'develop/graph-cypher',
+          docId: 'develop/index',
           position: 'left',
           label: 'Develop',
+        },
+        {
+          type: 'doc',
+          docId: 'operations/storage-and-durability',
+          position: 'left',
+          label: 'Operations',
         },
         {
           type: 'doc',

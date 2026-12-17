@@ -24,6 +24,14 @@ Both Cypher and PostgreSQL-dialect SQL compile into a **shared Cascades-style op
 - **MVCC fuzzing:** Standalone transactional fuzzing harness under `tools/mvcc-fuzz/` (`make mvcc-fuzz`).
 - **Power-loss & crash recovery qualification:** Models lost unsynchronized writes, torn writes, and write reordering across WAL, catalog, head, checkpoint, and GC boundaries.
 
+## Layered architecture
+
+Explore each layer of the engine in detail:
+
+- [Query & Optimizer Layer](/architecture/query-layer/) — Cypher/SQL parsing, binding, shared Cascades memo, plan cache, `EXPLAIN`, and virtual catalogs.
+- [Transaction & Branch Layer](/architecture/transaction-layer/) — Single-writer lease, MVCC snapshots, `commit_epoch`, WAL durability barriers, and copy-on-write branches.
+- [Storage & Projection Layer](/architecture/storage-layer/) — Canonical graph segments, RowPage, strict-append logs, checkpoints, `manifest.hawdb`, and derived projections.
+
 ## Deep-dive engineering specs
 
 Internal normative specs and qualification reports remain in the repository's `docs/` directory:

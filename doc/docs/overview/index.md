@@ -41,6 +41,6 @@ host process (embedded library · single writer lease · local QoS & memory budg
 
 ## Next steps
 
-- Follow the [Quick Start](/get-started/) to open a database in Rust or Python.
-- Review [Scope & Limitations](/overview/scope-and-limits/) before adopting HawDB in production.
-- Explore the [Configuration Reference](/reference/configuration/) and [Cargo Feature Flags](/reference/feature-flags/), both generated directly from repository sources.
+- Follow the [Quick Start](/get-started/) to open a database in Rust or Python, then [Explore Hybrid Workloads](/get-started/explore-workloads/).
+- Check [Features](/overview/features/), [PostgreSQL & openCypher Compatibility](/overview/compatibility/), and [Scope & Limitations](/overview/scope-and-limits/).
+- Explore the [Configuration Reference](/reference/configuration/) and [Cargo Feature Flags](/reference/feature-flags/), generated directly from repository sources.
