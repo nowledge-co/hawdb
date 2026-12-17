@@ -242,13 +242,13 @@ impl ColumnarAggregateExecutor {
         }
         self.row_count = self.row_count.saturating_add(1);
         if self.row_count == self.batch_rows {
-            self.consume_batch()?;
+            self.consume_batch(true)?;
         }
         Ok(())
     }
 
     pub fn finish(mut self) -> Result<Vec<(String, Value)>> {
-        self.consume_batch()?;
+        self.consume_batch(false)?;
         self.projections
             .into_iter()
             .map(|projection| {
@@ -268,7 +268,7 @@ impl ColumnarAggregateExecutor {
             .collect()
     }
 
-    fn consume_batch(&mut self) -> Result<()> {
+    fn consume_batch(&mut self, reallocate_buffers: bool) -> Result<()> {
         if self.row_count == 0 {
             return Ok(());
         }
@@ -319,7 +319,9 @@ impl ColumnarAggregateExecutor {
             }
         }
         drop(batch);
-        self.buffers = create_buffers(&self.projections, self.batch_rows);
+        if reallocate_buffers {
+            self.buffers = create_buffers(&self.projections, self.batch_rows);
+        }
         self.row_count = 0;
         Ok(())
     }

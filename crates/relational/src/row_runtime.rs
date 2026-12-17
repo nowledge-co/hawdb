@@ -352,6 +352,7 @@ pub struct RelationalRowRuntime<'a> {
     limits: RelationalRowPageSnapshotReadLimits,
     hydration: RefCell<RelationalHydrationBudget>,
     evidence: RefCell<RelationalRowExecutionEvidence>,
+    recorded_identity: Cell<Option<RelationalRowPageReadViewIdentity>>,
     projection_pages: Cell<usize>,
     task: &'a RuntimeTaskContext,
     projection: Option<ProjectionRelationalRuntime<'a>>,
@@ -445,6 +446,7 @@ impl<'a> RelationalRowRuntime<'a> {
                     .map(|evidence| evidence.3),
                 ..RelationalRowExecutionEvidence::default()
             }),
+            recorded_identity: Cell::new(None),
             projection_pages: Cell::new(0),
             task,
             projection,
@@ -1562,30 +1564,22 @@ impl<'a> RelationalRowRuntime<'a> {
         overlay_resident_bytes: usize,
     ) -> Result<()> {
         let mut evidence = self.evidence.borrow_mut();
-        let observed = (
-            Some(identity.base_generation),
-            identity.delta_generation,
-            Some(identity.base_commit_epoch),
-            Some(identity.visible_commit_epoch),
-            Some(identity.root_set_digest.to_string()),
-        );
-        let expected = (
-            evidence.base_generation,
-            evidence.delta_generation,
-            evidence.base_commit_epoch,
-            evidence.visible_commit_epoch,
-            evidence.root_set_digest.clone(),
-        );
-        if evidence.base_generation.is_some() && expected != observed {
-            return Err(HawDBError::StorageIntegrity(
-                "relational row view identity changed within one SQL statement".to_string(),
-            ));
+        match self.recorded_identity.get() {
+            Some(expected) if expected == identity => {}
+            Some(_) => {
+                return Err(HawDBError::StorageIntegrity(
+                    "relational row view identity changed within one SQL statement".to_string(),
+                ));
+            }
+            None => {
+                self.recorded_identity.set(Some(identity));
+                evidence.base_generation = Some(identity.base_generation);
+                evidence.delta_generation = identity.delta_generation;
+                evidence.base_commit_epoch = Some(identity.base_commit_epoch);
+                evidence.visible_commit_epoch = Some(identity.visible_commit_epoch);
+                evidence.root_set_digest = Some(identity.root_set_digest.to_string());
+            }
         }
-        evidence.base_generation = observed.0;
-        evidence.delta_generation = observed.1;
-        evidence.base_commit_epoch = observed.2;
-        evidence.visible_commit_epoch = observed.3;
-        evidence.root_set_digest = observed.4;
         add_counter(
             &mut evidence.descriptor_reads,
             demand.descriptor_reads,

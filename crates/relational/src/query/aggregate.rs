@@ -17,7 +17,7 @@ use std::collections::hash_map::RandomState;
 use std::collections::HashMap;
 use std::hash::{BuildHasher, BuildHasherDefault, Hash, Hasher};
 
-use super::expression::resolve_column_with_type;
+use super::expression::{insert_output, resolve_column_with_type};
 use super::{
     aggregate_group_base_memory_bytes, bind_bound, charge_aggregate_memory, map_payload_bytes,
     push_relational_output, relational_locator_layout,
@@ -276,11 +276,7 @@ pub(super) fn execute_aggregate_select<'a>(
         let mut row = Row::new();
         for projection in projections {
             let (name, value) = projection.finish()?;
-            if row.insert(name.clone(), value).is_some() {
-                return Err(HawDBError::Semantic(format!(
-                    "relational projection contains duplicate output column {name}"
-                )));
-            }
+            insert_output(&mut row, name, value)?;
         }
         payload_bytes = payload_bytes.saturating_add(map_payload_bytes(&row));
         if payload_bytes > limits.max_output_payload_bytes {
@@ -712,11 +708,7 @@ pub(super) fn emit_aggregate_group(
     let mut row = Row::new();
     for projection in projections {
         let (name, value) = projection.finish()?;
-        if row.insert(name.clone(), value).is_some() {
-            return Err(HawDBError::Semantic(format!(
-                "relational projection contains duplicate output column {name}"
-            )));
-        }
+        insert_output(&mut row, name, value)?;
     }
     push_relational_output(row, output, payload_bytes, limits)?;
     Ok(output.len() < requested && output.len() < detection_limit)
