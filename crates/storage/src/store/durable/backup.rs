@@ -626,15 +626,40 @@ impl DurableStore {
                 (false, None) => {}
             }
             let mut files = Vec::with_capacity(sources.len());
+            let mut nested_dirs = BTreeSet::new();
             for (name, source) in sources {
                 let target = backup_entry_path(destination, &name)?;
                 if let Some(parent) = target.parent() {
                     fs::create_dir_all(parent)?;
+                    let mut dir = parent;
+                    while dir != destination {
+                        if !nested_dirs.insert(dir.to_path_buf()) {
+                            break;
+                        }
+                        let Some(ancestor) = dir.parent() else {
+                            break;
+                        };
+                        dir = ancestor;
+                    }
                 }
                 files.push(copy_backup_file(&source, &target, &name)?);
             }
             if self.branch_runtime.is_some() {
                 files.push(self.write_checkpoint_backup_wal(destination)?);
+            }
+            // Persist nested backup subdirectories bottom-up before publishing
+            // `backup.hawdb`, so power loss cannot retain the manifest while
+            // dropping subdirectory entries (e.g. `objects/checkpoint-block/`).
+            let mut ordered_dirs: Vec<PathBuf> = nested_dirs.into_iter().collect();
+            ordered_dirs.sort_by(|left, right| {
+                right
+                    .components()
+                    .count()
+                    .cmp(&left.components().count())
+                    .then_with(|| left.cmp(right))
+            });
+            for dir in &ordered_dirs {
+                crate::durability::sync_directory(dir)?;
             }
             files.sort_by(|left, right| left.name.cmp(&right.name));
             validate_backup_files(destination, &files, generation)?;
@@ -645,6 +670,12 @@ impl DurableStore {
                 files,
             )?;
             sync_parent_dir(&destination.join(BACKUP_MANIFEST_FILE))?;
+            // Persist the newly created backup directory entry in its parent.
+            let destination_parent = match destination.parent() {
+                Some(parent) if !parent.as_os_str().is_empty() => parent,
+                _ => Path::new("."),
+            };
+            crate::durability::sync_directory(destination_parent)?;
             let total_bytes = backup_manifest
                 .files
                 .iter()

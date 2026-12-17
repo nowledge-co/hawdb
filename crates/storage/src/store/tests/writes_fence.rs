@@ -346,3 +346,80 @@ fn backup_destination_failure_keeps_source_writable_and_retry_succeeds() {
         std::fs::remove_dir_all(directory).unwrap();
     }
 }
+
+/// A `StorageFull` failure during checkpoint preparation (whether explicit or
+/// background) leaves the published state untouched: it returns a typed
+/// `DiskCapacity` error with `RetryAfterSpaceAvailable`, keeps the handle
+/// unpoisoned and unfenced for reads and writes, and lets a later checkpoint
+/// succeed once space is available.
+#[test]
+fn checkpoint_preparation_storage_full_does_not_poison_live_handle() {
+    use crate::file_io::write_probe::NativeWriteProbe;
+    use hawdb_core::error::{DiskCapacityErrorKind, DiskCapacityRecovery};
+
+    let path = unique_test_dir("writes_fence_checkpoint_prep_enospc");
+    let mut catalog = Catalog::default();
+    let mut store = GraphStore::open(&path, &mut catalog).unwrap();
+    store
+        .create_node(&mut catalog, "Memory", memory(1))
+        .unwrap();
+
+    let explicit_error = {
+        let _probe = NativeWriteProbe::arm("checkpoint.1.hawdb.tmp", Some(1));
+        store.checkpoint(&catalog).unwrap_err()
+    };
+    assert!(
+        matches!(
+            explicit_error,
+            HawDBError::DiskCapacity(ref error)
+                if error.kind == DiskCapacityErrorKind::StorageFull
+                    && error.recovery == DiskCapacityRecovery::RetryAfterSpaceAvailable
+        ),
+        "expected retryable StorageFull from explicit checkpoint prepare, got {explicit_error:?}"
+    );
+    assert!(!store.storage_handle_poisoned());
+    assert_eq!(store.writes_fenced(), None);
+    store.ensure_usable().unwrap();
+    assert_eq!(memories(&store, &catalog), 1);
+
+    // Background checkpoint preparation shares `integrity_poisoned` with the
+    // live store; ENOSPC during its private preparation must not poison live
+    // reads or writes either.
+    let mut preparation = store
+        .begin_checkpoint_preparation(&catalog)
+        .unwrap()
+        .unwrap();
+    let background_error = {
+        let _probe = NativeWriteProbe::arm("checkpoint.1.hawdb.tmp", Some(1));
+        preparation
+            .prepare_with_work_context(&crate::background::CheckpointWorkContext::default())
+            .unwrap_err()
+    };
+    drop(preparation);
+    assert!(
+        matches!(
+            background_error,
+            HawDBError::DiskCapacity(ref error)
+                if error.kind == DiskCapacityErrorKind::StorageFull
+                    && error.recovery == DiskCapacityRecovery::RetryAfterSpaceAvailable
+        ),
+        "expected retryable StorageFull from background checkpoint prepare, got {background_error:?}"
+    );
+    assert!(!store.storage_handle_poisoned());
+    assert_eq!(store.writes_fenced(), None);
+    store.ensure_usable().unwrap();
+    assert_eq!(memories(&store, &catalog), 1);
+
+    // Subsequent writes and a retried checkpoint succeed on the same handle.
+    store
+        .create_node(&mut catalog, "Memory", memory(2))
+        .unwrap();
+    store.checkpoint(&catalog).unwrap();
+    drop(store);
+
+    let mut catalog = Catalog::default();
+    let reopened = GraphStore::open(&path, &mut catalog).unwrap();
+    assert_eq!(memories(&reopened, &catalog), 2);
+    drop(reopened);
+    std::fs::remove_dir_all(path).unwrap();
+}

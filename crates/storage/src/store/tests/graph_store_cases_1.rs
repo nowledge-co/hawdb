@@ -8067,6 +8067,102 @@ fn disk_capacity_policy_refuses_without_mutation_and_recovers_without_reopen() {
 }
 
 #[test]
+fn checkpoint_disk_capacity_refusal_matches_free_space_and_policy() {
+    use crate::pressure::DiskCapacityPolicy;
+    use hawdb_core::error::{DiskCapacityErrorKind, DiskCapacityRecovery};
+
+    let path = unique_test_dir("checkpoint_disk_capacity_refusal");
+    let mut catalog = Catalog::default();
+    let mut store = GraphStore::open_with_durability_and_replay_config(
+        &path,
+        &mut catalog,
+        DurabilityPolicy::default(),
+        WalReplayConfig {
+            disk_capacity_policy: Some(DiskCapacityPolicy::new(1, 2, 3, None).unwrap()),
+            ..WalReplayConfig::default()
+        },
+    )
+    .unwrap();
+    let set_samples = |store: &mut GraphStore, policy_avail: Option<u64>, fs_avail: u64| {
+        let durable = store.durable.as_mut().unwrap();
+        durable.disk_capacity_sample_override =
+            Some(policy_avail.map(|bytes| (bytes, 100_000_000)));
+        durable.set_wal_available_space_override(fs_avail);
+    };
+
+    set_samples(&mut store, Some(50_000_000), 50_000_000);
+    store
+        .create_node(&mut catalog, "Memory", properties([("id", Value::Int(1))]))
+        .unwrap();
+    assert!(store.checkpoint_disk_capacity_refusal().is_none());
+
+    // Unknown observations retain the previous state, even when it was healthy.
+    set_samples(&mut store, None, 50_000_000);
+    for refusal in [
+        store.checkpoint_disk_capacity_refusal(),
+        store.checkpoint_resume_disk_capacity_refusal(),
+    ] {
+        assert!(matches!(
+            refusal,
+            Some(HawDBError::DiskCapacity(error))
+                if error.kind == DiskCapacityErrorKind::ProbeUnavailable
+        ));
+    }
+
+    // A fresh estimate would push this sample below the 2% warning threshold.
+    // A continuation uses the current free bytes without a second deduction.
+    set_samples(&mut store, Some(2_010_000), 50_000_000);
+    assert!(store.checkpoint_resume_disk_capacity_refusal().is_none());
+    assert!(store.checkpoint_disk_capacity_refusal().is_some());
+
+    // FreeSpaceReserve below temporary checkpoint requirement refuses without
+    // poisoning.
+    set_samples(&mut store, Some(50_000_000), 0);
+    assert!(matches!(
+        store.checkpoint_disk_capacity_refusal(),
+        Some(HawDBError::DiskCapacity(error))
+            if error.kind == DiskCapacityErrorKind::Admission
+                && error.recovery == DiskCapacityRecovery::RetryAfterSpaceAvailable
+    ));
+
+    assert!(store.checkpoint_resume_disk_capacity_refusal().is_some());
+
+    // DiskCapacityState::Low and Stopped both refuse background checkpoints.
+    set_samples(&mut store, Some(1_500_000), 50_000_000);
+    assert!(store.checkpoint_resume_disk_capacity_refusal().is_some());
+    assert!(matches!(
+        store.checkpoint_disk_capacity_refusal(),
+        Some(HawDBError::DiskCapacity(error))
+            if error.kind == DiskCapacityErrorKind::Admission
+                && error.recovery == DiskCapacityRecovery::RetryAfterSpaceAvailable
+    ));
+    set_samples(&mut store, Some(500_000), 50_000_000);
+    assert!(store.checkpoint_resume_disk_capacity_refusal().is_some());
+    assert!(matches!(
+        store.checkpoint_disk_capacity_refusal(),
+        Some(HawDBError::DiskCapacity(error))
+            if error.kind == DiskCapacityErrorKind::Admission
+                && error.recovery == DiskCapacityRecovery::RetryAfterSpaceAvailable
+    ));
+
+    // ProbeUnavailable refuses cleanly.
+    set_samples(&mut store, None, 50_000_000);
+    assert!(matches!(
+        store.checkpoint_disk_capacity_refusal(),
+        Some(HawDBError::DiskCapacity(error))
+            if error.kind == DiskCapacityErrorKind::ProbeUnavailable
+                && error.recovery == DiskCapacityRecovery::RetryAfterSpaceAvailable
+    ));
+
+    // Recovering above recovery_pct re-enables checkpoints.
+    set_samples(&mut store, Some(50_000_000), 50_000_000);
+    assert!(store.checkpoint_disk_capacity_refusal().is_none());
+    assert!(!store.storage_handle_poisoned());
+    drop(store);
+    fs::remove_dir_all(path).unwrap();
+}
+
+#[test]
 fn prepare_checkpoint_wal_tail_rechunks_large_suffix_transaction() {
     use crate::artifact_files::wal_generation_file;
     use crate::wal::{WalCursorEvent, WalOpenOutcome, WalRecordCursor};

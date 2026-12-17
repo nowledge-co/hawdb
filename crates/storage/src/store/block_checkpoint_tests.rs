@@ -418,3 +418,80 @@ fn block_checkpoint_mem_shaped_cow_measurement() {
     drop(store);
     std::fs::remove_dir_all(path).unwrap();
 }
+
+#[test]
+fn block_checkpoint_backup_persists_nested_directories_and_parent_across_power_loss() {
+    use crate::file_descriptors::ProjectFileDescriptors;
+    use crate::power_loss::image::{CrashPlan, ImageLimits};
+    use crate::power_loss::PowerLossModel;
+
+    let anchor = unique_dir("backup-power-loss");
+    let source = anchor.join("source");
+    let backup = anchor.join("backup");
+    let files = ProjectFileDescriptors::acquire_with_capacity_limit(&anchor, 64, true).unwrap();
+    let model = PowerLossModel::attach(&files, ImageLimits::default()).unwrap();
+
+    let mut catalog = Catalog::default();
+    let mut store = GraphStore::open_with_durability_and_replay_config(
+        &source,
+        &mut catalog,
+        DurabilityPolicy::default(),
+        block_config(),
+    )
+    .unwrap();
+    let node = store
+        .create_node(
+            &mut catalog,
+            "Document",
+            BTreeMap::from([("body".to_string(), Value::String("durable-backup".into()))]),
+        )
+        .unwrap();
+    store.checkpoint(&catalog).unwrap();
+    store.backup_to(&catalog, &backup).unwrap();
+    let captured = model.capture().unwrap();
+    drop(store);
+    drop(model);
+    drop(files);
+
+    // Losing every unsynchronized operation after `backup_to` acknowledges must
+    // still preserve `backup/` in its parent directory and nested
+    // `objects/checkpoint-block/` subdirectories.
+    let crashed = captured.crash(&CrashPlan::default()).unwrap();
+    let materialized = unique_dir("backup-power-loss-image");
+    let restored = unique_dir("backup-power-loss-restored");
+    crashed.materialize(&materialized).unwrap();
+    let crashed_backup = materialized.join("backup");
+    assert!(crashed_backup.is_dir(), "backup dir entry lost in parent");
+    assert!(
+        crashed_backup
+            .join("objects")
+            .join("checkpoint-block")
+            .is_dir(),
+        "nested backup subdirectory lost across power loss"
+    );
+    restore_storage_backup(&crashed_backup, &restored).unwrap();
+
+    let mut catalog = Catalog::default();
+    let reopened = GraphStore::open_with_durability_and_replay_config(
+        &restored,
+        &mut catalog,
+        DurabilityPolicy::default(),
+        reopen_config(),
+    )
+    .unwrap();
+    assert_eq!(
+        reopened
+            .canonical_base
+            .as_ref()
+            .unwrap()
+            .get_node(node)
+            .unwrap()
+            .unwrap()
+            .properties["body"],
+        Value::String("durable-backup".into())
+    );
+    drop(reopened);
+    std::fs::remove_dir_all(anchor).unwrap();
+    std::fs::remove_dir_all(materialized).unwrap();
+    std::fs::remove_dir_all(restored).unwrap();
+}

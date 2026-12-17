@@ -189,7 +189,7 @@ pub(super) struct DurableStore {
 struct WalFreeSpaceProbeState {
     last_available_bytes: Option<u64>,
     wal_bytes_since_probe: u64,
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     available_bytes_override: Option<u64>,
     #[cfg(test)]
     probe_count: u64,
