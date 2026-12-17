@@ -62,7 +62,7 @@ if command -v taskset >/dev/null 2>&1 && taskset -c 0 true >/dev/null 2>&1; then
   PIN_PREFIX=(taskset -c 0)
 fi
 
-"${PIN_PREFIX[@]}" "${BIN}" \
+${PIN_PREFIX[@]+"${PIN_PREFIX[@]}"} "${BIN}" \
   --scale "${SCALE}" \
   --rounds "${ROUNDS}" \
   --idle-secs "${IDLE_SECS}" \

@@ -139,9 +139,11 @@ fn print_summary_table(out: &BenchmarkOutput) {
         kib_to_mib(out.summary.warm_rss_file_kib),
     );
     println!(
-        "writes: PerPublish p50={:.3}ms p95={:.3}ms | BatchPublish op_p50={:.3}ms p95={:.3}ms (txn={:.3}ms, overlay={:.3}ms) e2e_125={:.2}ms final_ckpt={:.2}ms",
+        "writes: PerPublish op_p50={:.3}ms p95={:.3}ms (txn={:.3}ms, proj={:.3}ms) | BatchPublish op_p50={:.3}ms p95={:.3}ms (txn={:.3}ms, overlay={:.3}ms) e2e_125={:.2}ms final_ckpt={:.2}ms",
         out.summary.per_publish_p50_ms,
         out.summary.per_publish_p95_ms,
+        out.summary.per_publish_graph_txn_p50_ms,
+        out.summary.per_publish_projection_p50_ms,
         out.summary.batch_publish_op_p50_ms,
         out.summary.batch_publish_op_p95_ms,
         out.summary.batch_publish_graph_txn_p50_ms,

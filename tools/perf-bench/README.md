@@ -18,6 +18,8 @@ Environment variables:
 - `HAWDB_PERF_SEED`: u64 deterministic seed (default `0x48415744425f5045`)
 - `CARGO_BUILD_JOBS`: optional Cargo `-j` job count
 
+Both burst write modes (`PerPublish` and `AtCheckpoint + BatchPublish`) execute the same per-operation durable graph WAL `fsync` (`CREATE (:Memory ...)`) followed by `apply_search_projection_delta_and_checkpoint`, giving apples-to-apples end-to-end write latency and disk-plane parity.
+
 ## Direct Usage
 
 ```bash

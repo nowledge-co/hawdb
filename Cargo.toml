@@ -16,6 +16,7 @@ exclude = [
   "/tools/shiro/**",
   "/tools/query-workloads/**",
   "/tools/query-lab/**",
+  "/tools/perf-bench/**",
   "/tests/pg-regress/**",
   "/tests/zstd-consumer/**",
   "/tests/compression-consumer/**",

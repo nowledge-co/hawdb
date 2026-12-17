@@ -108,6 +108,8 @@ pub struct PerPublishBurstResult {
     pub n_ops: usize,
     pub p50_wall_ms: f64,
     pub p95_wall_ms: f64,
+    pub graph_txn_ms_p50: f64,
+    pub projection_publish_ms_p50: f64,
     pub total_wall_ms: f64,
     pub p50_cpu_ms: f64,
     pub visibility_lex_ok: usize,
@@ -182,6 +184,8 @@ pub struct SummaryMetrics {
     pub warm_rss_file_kib: f64,
     pub per_publish_p50_ms: f64,
     pub per_publish_p95_ms: f64,
+    pub per_publish_graph_txn_p50_ms: f64,
+    pub per_publish_projection_p50_ms: f64,
     pub batch_publish_op_p50_ms: f64,
     pub batch_publish_op_p95_ms: f64,
     pub batch_publish_graph_txn_p50_ms: f64,
@@ -551,13 +555,26 @@ fn run_per_publish_round(
     let deltas = build_deltas(&corpus.burst_ops);
     let mut op_wall = Vec::with_capacity(deltas.len());
     let mut op_cpu = Vec::with_capacity(deltas.len());
+    let mut txn_ms = Vec::with_capacity(deltas.len());
+    let mut pub_ms = Vec::with_capacity(deltas.len());
     let tb0 = Instant::now();
-    for d in deltas {
+    for (opi, d) in deltas.into_iter().enumerate() {
         let oc0 = read_cpu_ns();
         let ot0 = Instant::now();
+        let tx0 = Instant::now();
+        handle
+            .transaction(&[NowledgeGraphStatement {
+                cypher: format!("CREATE (:Memory {{id: 'pp-burst-{opi}'}})"),
+                parameters: BTreeMap::new(),
+            }])
+            .expect("per_publish graph WAL commit");
+        txn_ms.push(tx0.elapsed().as_secs_f64() * 1000.0);
+
+        let ap0 = Instant::now();
         handle
             .apply_search_projection_delta_and_checkpoint(d)
             .expect("per_publish burst delta");
+        pub_ms.push(ap0.elapsed().as_secs_f64() * 1000.0);
         op_wall.push(ot0.elapsed().as_secs_f64() * 1000.0);
         op_cpu.push(read_cpu_ns().saturating_sub(oc0) as f64 / 1e6);
     }
@@ -568,12 +585,15 @@ fn run_per_publish_round(
     let planes = disk_planes_deduped(run_dir);
     let _ = std::fs::remove_dir_all(run_dir);
 
-    op_wall.sort_by(|a, b| a.total_cmp(b));
-    op_cpu.sort_by(|a, b| a.total_cmp(b));
+    for v in [&mut op_wall, &mut op_cpu, &mut txn_ms, &mut pub_ms] {
+        v.sort_by(|a, b| a.total_cmp(b));
+    }
     let burst = PerPublishBurstResult {
         n_ops: op_wall.len(),
         p50_wall_ms: r3(pct(&op_wall, 0.50)),
         p95_wall_ms: r3(pct(&op_wall, 0.95)),
+        graph_txn_ms_p50: r3(pct(&txn_ms, 0.50)),
+        projection_publish_ms_p50: r3(pct(&pub_ms, 0.50)),
         total_wall_ms: r2(total_wall_ms),
         p50_cpu_ms: r3(pct(&op_cpu, 0.50)),
         visibility_lex_ok: vis_lex,
@@ -883,6 +903,18 @@ fn build_summary(rounds: &[RoundResult]) -> SummaryMetrics {
             &rounds
                 .iter()
                 .map(|r| r.burst_per_publish.p95_wall_ms)
+                .collect::<Vec<_>>(),
+        )),
+        per_publish_graph_txn_p50_ms: r3(median(
+            &rounds
+                .iter()
+                .map(|r| r.burst_per_publish.graph_txn_ms_p50)
+                .collect::<Vec<_>>(),
+        )),
+        per_publish_projection_p50_ms: r3(median(
+            &rounds
+                .iter()
+                .map(|r| r.burst_per_publish.projection_publish_ms_p50)
                 .collect::<Vec<_>>(),
         )),
         batch_publish_op_p50_ms: r3(median(
