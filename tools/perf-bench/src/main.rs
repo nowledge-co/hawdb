@@ -36,7 +36,7 @@ fn parse_args() -> Result<Args, String> {
     let mut idle_secs = 5u64;
     let mut seed = 0x4841_5744_425F_5045_u64;
     let mut commit = "unknown".to_string();
-    let mut workdir = std::env::temp_dir().join(format!("hawdb_perf_{}", std::process::id()));
+    let mut workdir = std::env::temp_dir();
     let mut json_out = PathBuf::from("./artifacts/hawdb-perf/result.json");
     let mut junit_out = PathBuf::from("./artifacts/junit-hawdb-perf.xml");
 
@@ -152,7 +152,7 @@ fn print_summary_table(out: &BenchmarkOutput) {
         out.summary.batch_publish_final_ckpt_ms,
     );
     println!(
-        "queries (median): case | p50_ms | p95_ms | recall@10 | overlay64_p50_ms | terms_reduced"
+        "queries (median): case | p50_ms | p95_ms | recall@10 | overlay64_p50_ms | terms_reduced | dup_hits"
     );
     for qk in QUERY_CASES {
         let q = &out.summary.queries[qk];
@@ -161,10 +161,11 @@ fn print_summary_table(out: &BenchmarkOutput) {
             .recall_at_10
             .map_or_else(|| "-".to_string(), |r| format!("{r:.4}"));
         println!(
-            "  {qk:<24} | {p50:>7.3} | {p95:>7.3} | {rec:>9} | {ov:>16.3} | {red:.0}",
+            "  {qk:<24} | {p50:>7.3} | {p95:>7.3} | {rec:>9} | {ov:>16.3} | {red:>13.0} | {dup}",
             p50 = q.p50_ms,
             p95 = q.p95_ms,
-            red = q.terms_reduced_count_median
+            red = q.terms_reduced_count_median,
+            dup = q.duplicate_hits_total
         );
     }
 }

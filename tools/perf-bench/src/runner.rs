@@ -31,10 +31,60 @@ use hawdb::{
 use serde::Serialize;
 use std::collections::{BTreeMap, HashSet};
 use std::num::{NonZeroU64, NonZeroUsize};
-use std::path::Path;
-use std::time::{Duration, Instant};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const HYBRID_WINDOW: usize = 50;
+static RUN_DIR_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+/// Exclusively owned temporary directory created atomically under a caller-supplied
+/// parent so pre-existing siblings (`base_store`, `idle_run`, `run_*`) are never
+/// overwritten or deleted.
+#[derive(Debug)]
+pub struct ExclusiveRunDir {
+    path: PathBuf,
+}
+
+impl ExclusiveRunDir {
+    /// Ensures `parent` exists and atomically creates a unique child directory
+    /// under `parent` via `mkdir` (`AlreadyExists` retries).
+    pub fn create_under(parent: &Path) -> std::io::Result<Self> {
+        std::fs::create_dir_all(parent)?;
+        let pid = std::process::id();
+        for _ in 0..1024 {
+            let seq = RUN_DIR_COUNTER.fetch_add(1, Ordering::Relaxed);
+            let nanos = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0);
+            let candidate = parent.join(format!(".hawdb-perf-run-{pid}-{nanos}-{seq}"));
+            match std::fs::create_dir(&candidate) {
+                Ok(()) => return Ok(Self { path: candidate }),
+                Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(err) => return Err(err),
+            }
+        }
+        Err(std::io::Error::new(
+            std::io::ErrorKind::AlreadyExists,
+            format!(
+                "exhausted unique run directory attempts under {}",
+                parent.display()
+            ),
+        ))
+    }
+
+    /// Returns the path of the exclusively owned run directory.
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for ExclusiveRunDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.path);
+    }
+}
 
 pub const QUERY_CASES: [&str; 6] = [
     "vec_unfiltered",
@@ -101,6 +151,7 @@ pub struct QueryCaseMetrics {
     pub recall_at_10: Option<f64>,
     pub non_empty_rate: f64,
     pub terms_reduced_count: usize,
+    pub duplicate_hits_count: usize,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -171,6 +222,7 @@ pub struct QuerySummary {
     pub recall_at_10: Option<f64>,
     pub terms_reduced_count_median: f64,
     pub non_empty_rate_min: f64,
+    pub duplicate_hits_total: usize,
 }
 
 #[derive(Debug, Serialize)]
@@ -247,7 +299,7 @@ fn build_deltas(burst_ops: &[BurstOp]) -> Vec<SearchProjectionDelta> {
 }
 
 fn copy_dir_recursive(src: &Path, dst: &Path) -> std::io::Result<()> {
-    std::fs::create_dir_all(dst)?;
+    std::fs::create_dir(dst)?;
     for entry in std::fs::read_dir(src)? {
         let entry = entry?;
         let ty = entry.file_type()?;
@@ -288,13 +340,28 @@ fn exec_query(handle: &EmbeddedStoreHandle, req: &SearchCandidateRequest) -> (Ve
         .expect("query snapshot")
 }
 
-fn recall_at_k(got: &[String], gt: &[String]) -> f64 {
+/// Returns `true` if any ID appears more than once in `ids`.
+pub fn has_duplicate_ids(ids: &[String]) -> bool {
+    let mut seen = HashSet::with_capacity(ids.len());
+    ids.iter().any(|id| !seen.insert(id.as_str()))
+}
+
+/// Computes deduplicated `recall@k` (`|distinct(got) ∩ distinct(gt)| / |distinct(gt)|`)
+/// and reports whether `got` contained any duplicate returned IDs.
+pub fn score_recall_at_k(got: &[String], gt: &[String]) -> (f64, bool) {
+    let mut seen_got = HashSet::with_capacity(got.len());
+    let mut has_duplicates = false;
+    for id in got {
+        if !seen_got.insert(id.as_str()) {
+            has_duplicates = true;
+        }
+    }
     if gt.is_empty() {
-        return 1.0;
+        return (1.0, has_duplicates);
     }
     let gt_set: HashSet<&str> = gt.iter().map(String::as_str).collect();
-    let hits = got.iter().filter(|id| gt_set.contains(id.as_str())).count();
-    hits as f64 / gt.len() as f64
+    let hits = seen_got.iter().filter(|id| gt_set.contains(*id)).count();
+    (hits as f64 / gt_set.len() as f64, has_duplicates)
 }
 
 fn run_query_suite(
@@ -308,6 +375,7 @@ fn run_query_suite(
         let mut recalls = Vec::new();
         let mut non_empty = 0usize;
         let mut terms_reduced_count = 0usize;
+        let mut duplicate_hits_count = 0usize;
         let mut cpu_start = 0u64;
         let mut started = false;
 
@@ -369,11 +437,26 @@ fn run_query_suite(
                 if reduced {
                     terms_reduced_count += 1;
                 }
-                match case {
-                    "vec_unfiltered" => recalls.push(recall_at_k(&ids, &q.gt_vec_unfiltered)),
-                    "vec_filter_role_user" => recalls.push(recall_at_k(&ids, &q.gt_vec_role_user)),
-                    "vec_filter_thread_id" => recalls.push(recall_at_k(&ids, &q.gt_vec_thread_id)),
-                    _ => {}
+                let has_dups = match case {
+                    "vec_unfiltered" => {
+                        let (rec, dups) = score_recall_at_k(&ids, &q.gt_vec_unfiltered);
+                        recalls.push(rec);
+                        dups
+                    }
+                    "vec_filter_role_user" => {
+                        let (rec, dups) = score_recall_at_k(&ids, &q.gt_vec_role_user);
+                        recalls.push(rec);
+                        dups
+                    }
+                    "vec_filter_thread_id" => {
+                        let (rec, dups) = score_recall_at_k(&ids, &q.gt_vec_thread_id);
+                        recalls.push(rec);
+                        dups
+                    }
+                    _ => has_duplicate_ids(&ids),
+                };
+                if has_dups {
+                    duplicate_hits_count += 1;
                 }
             }
         }
@@ -397,6 +480,7 @@ fn run_query_suite(
                 recall_at_10,
                 non_empty_rate: r4(non_empty as f64 / n),
                 terms_reduced_count,
+                duplicate_hits_count,
             },
         );
     }
@@ -430,11 +514,9 @@ fn verify_visibility(
 }
 
 fn run_bulk(corpus: &Corpus, base_dir: &Path) -> BulkResult {
-    if base_dir.exists() {
-        std::fs::remove_dir_all(base_dir).expect("clean base_dir");
-    }
+    std::fs::create_dir(base_dir).expect("create exclusive base_dir");
     let search_dir = base_dir.join("search_projection");
-    std::fs::create_dir_all(&search_dir).expect("create search_dir");
+    std::fs::create_dir(&search_dir).expect("create search_dir");
 
     let mut sdocs: Vec<SearchDocument> = corpus
         .docs
@@ -480,11 +562,8 @@ fn run_bulk(corpus: &Corpus, base_dir: &Path) -> BulkResult {
     }
 }
 
-fn run_idle(base_dir: &Path, workdir: &Path, idle_secs: u64) -> IdleResult {
-    let db_dir = workdir.join("idle_run");
-    if db_dir.exists() {
-        std::fs::remove_dir_all(&db_dir).expect("clean idle_run");
-    }
+fn run_idle(base_dir: &Path, run_root: &Path, idle_secs: u64) -> IdleResult {
+    let db_dir = run_root.join("idle_run");
     copy_dir_recursive(base_dir, &db_dir).expect("copy base_db for idle");
     let opts = EmbeddedStoreOpenOptions::with_search_projection(
         db_dir.join("graph"),
@@ -527,9 +606,6 @@ fn run_per_publish_round(
     run_dir: &Path,
     run_exact: bool,
 ) -> PerPublishRoundOutput {
-    if run_dir.exists() {
-        std::fs::remove_dir_all(run_dir).expect("clean per_publish run_dir");
-    }
     copy_dir_recursive(base_dir, run_dir).expect("copy base for per_publish");
 
     let cpu0 = read_cpu_ns();
@@ -617,9 +693,6 @@ fn run_batch_publish_round(
     base_dir: &Path,
     run_dir: &Path,
 ) -> BatchPublishBurstResult {
-    if run_dir.exists() {
-        std::fs::remove_dir_all(run_dir).expect("clean batch_publish run_dir");
-    }
     copy_dir_recursive(base_dir, run_dir).expect("copy base for batch_publish");
 
     let opts = EmbeddedStoreOpenOptions::with_search_projection(
@@ -733,9 +806,6 @@ fn run_batch_publish_round(
 }
 
 fn run_overlay_64_round(corpus: &Corpus, base_dir: &Path, run_dir: &Path) -> Overlay64Result {
-    if run_dir.exists() {
-        std::fs::remove_dir_all(run_dir).expect("clean overlay run_dir");
-    }
     copy_dir_recursive(base_dir, run_dir).expect("copy base for overlay_64");
 
     let batch_opts = SearchProjectionBatchPublishOptions::new()
@@ -804,7 +874,8 @@ fn run_overlay_64_round(corpus: &Corpus, base_dir: &Path, run_dir: &Path) -> Ove
     }
 }
 
-fn build_summary(rounds: &[RoundResult]) -> SummaryMetrics {
+/// Aggregates round-level metrics into summary medians and totals.
+pub fn build_summary(rounds: &[RoundResult]) -> SummaryMetrics {
     let mut queries = BTreeMap::new();
     let mut overlay_64_p50_ms = BTreeMap::new();
     for case in QUERY_CASES {
@@ -828,6 +899,10 @@ fn build_summary(rounds: &[RoundResult]) -> SummaryMetrics {
             .iter()
             .map(|r| r.queries_default[case].non_empty_rate)
             .fold(f64::INFINITY, f64::min);
+        let duplicate_hits_total: usize = rounds
+            .iter()
+            .map(|r| r.queries_default[case].duplicate_hits_count)
+            .sum();
         queries.insert(
             case.to_string(),
             QuerySummary {
@@ -840,6 +915,7 @@ fn build_summary(rounds: &[RoundResult]) -> SummaryMetrics {
                 },
                 terms_reduced_count_median: median(&reds),
                 non_empty_rate_min: min_ne,
+                duplicate_hits_total,
             },
         );
 
@@ -958,7 +1034,8 @@ fn build_summary(rounds: &[RoundResult]) -> SummaryMetrics {
     }
 }
 
-fn evaluate_junit(out: &BenchmarkOutput) -> (Vec<JunitCase>, bool) {
+/// Evaluates benchmark correctness gates into JUnit test cases.
+pub fn evaluate_junit(out: &BenchmarkOutput) -> (Vec<JunitCase>, bool) {
     let mut cases = Vec::new();
     let cls = format!("hawdb_perf.{}", out.meta.scale);
 
@@ -978,16 +1055,37 @@ fn evaluate_junit(out: &BenchmarkOutput) -> (Vec<JunitCase>, bool) {
         )),
     });
 
-    // 2. Queries + Recall@10 + #2438 MostSelective long-query term reduction
+    // 2. Queries + Recall@10 + duplicate ID guard + #2438 MostSelective long-query term reduction
     let mut q_failures = Vec::new();
     for (qk, qs) in &out.summary.queries {
         if qs.non_empty_rate_min < 1.0 {
             q_failures.push(format!("{qk} non_empty_rate={}", qs.non_empty_rate_min));
         }
+        if qs.duplicate_hits_total > 0 {
+            q_failures.push(format!(
+                "{qk} duplicate_hits_total={} > 0",
+                qs.duplicate_hits_total
+            ));
+        }
         if let Some(rec) = qs.recall_at_10
             && rec < 0.95
         {
             q_failures.push(format!("{qk} recall_at_10={rec} < 0.95"));
+        }
+    }
+    for r in &out.rounds {
+        for (qk, qm) in r
+            .queries_exact
+            .iter()
+            .flat_map(|m| m.iter())
+            .chain(r.overlay_64.queries_64_pending.iter())
+        {
+            if qm.duplicate_hits_count > 0 {
+                q_failures.push(format!(
+                    "round {} {qk} duplicate_hits_count={} > 0",
+                    r.round, qm.duplicate_hits_count
+                ));
+            }
         }
     }
     let fts_red = out.summary.queries["fts_only"].terms_reduced_count_median;
@@ -1099,18 +1197,19 @@ fn evaluate_junit(out: &BenchmarkOutput) -> (Vec<JunitCase>, bool) {
 /// plus evaluated JUnit cases.
 pub fn run_benchmark(cfg: &RunConfig) -> (BenchmarkOutput, Vec<JunitCase>, bool) {
     hawdb_binding_zstd::install();
-    std::fs::create_dir_all(&cfg.workdir).expect("create workdir");
+    let run_root =
+        ExclusiveRunDir::create_under(&cfg.workdir).expect("create exclusive run workdir");
 
     let corpus = generate_corpus(cfg.scale, cfg.seed);
-    let base_dir = cfg.workdir.join("base_store");
+    let base_dir = run_root.path().join("base_store");
     let bulk = run_bulk(&corpus, &base_dir);
-    let idle = run_idle(&base_dir, &cfg.workdir, cfg.idle_secs);
+    let idle = run_idle(&base_dir, run_root.path(), cfg.idle_secs);
 
     let mut rounds = Vec::with_capacity(cfg.rounds);
     for r in 1..=cfg.rounds {
-        let pp_dir = cfg.workdir.join(format!("run_pp_{r}"));
-        let bp_dir = cfg.workdir.join(format!("run_bp_{r}"));
-        let ov_dir = cfg.workdir.join(format!("run_ov_{r}"));
+        let pp_dir = run_root.path().join(format!("run_pp_{r}"));
+        let bp_dir = run_root.path().join(format!("run_bp_{r}"));
+        let ov_dir = run_root.path().join(format!("run_ov_{r}"));
         let pp = run_per_publish_round(&corpus, &base_dir, &pp_dir, r == 1);
         let burst_batch_publish = run_batch_publish_round(&corpus, &base_dir, &bp_dir);
         let overlay_64 = run_overlay_64_round(&corpus, &base_dir, &ov_dir);
@@ -1127,7 +1226,7 @@ pub fn run_benchmark(cfg: &RunConfig) -> (BenchmarkOutput, Vec<JunitCase>, bool)
             overlay_64,
         });
     }
-    let _ = std::fs::remove_dir_all(&base_dir);
+    drop(run_root);
 
     let summary = build_summary(&rounds);
     let output = BenchmarkOutput {

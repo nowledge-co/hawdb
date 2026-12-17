@@ -20,6 +20,8 @@ Environment variables:
 
 Both burst write modes (`PerPublish` and `AtCheckpoint + BatchPublish`) execute the same per-operation durable graph WAL `fsync` (`CREATE (:Memory ...)`) followed by `apply_search_projection_delta_and_checkpoint`, giving apples-to-apples end-to-end write latency and disk-plane parity.
 
+`--workdir` sets the parent directory under which the runner atomically creates and cleans up an exclusive `.hawdb-perf-run-*` subdirectory per run without touching pre-existing sibling directories.
+
 ## Direct Usage
 
 ```bash
