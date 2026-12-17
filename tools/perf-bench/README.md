@@ -1,0 +1,28 @@
+# hawdb-perf-bench
+
+Self-contained single-thread automated performance benchmark for HawDB (`CompactDeduplicated` default layout, `MostSelective` lexical query term policy, `PerPublish` and `AtCheckpoint + BatchPublish` write paths).
+
+## CI Entrypoint
+
+```bash
+tools/perf-bench/run-ci.sh
+```
+
+Environment variables:
+- `ARTIFACTS`: output root (default `./artifacts`). Writes:
+  - `${ARTIFACTS}/hawdb-perf/result.json`
+  - `${ARTIFACTS}/junit-hawdb-perf.xml`
+- `HAWDB_PERF_SCALE`: `1k`, `10k` (default), or `100k`
+- `HAWDB_PERF_ROUNDS`: measured rounds per run (default `3`)
+- `HAWDB_PERF_IDLE_SECS`: idle dwell seconds (default `5`)
+- `HAWDB_PERF_SEED`: u64 deterministic seed (default `0x48415744425f5045`)
+- `CARGO_BUILD_JOBS`: optional Cargo `-j` job count
+
+## Direct Usage
+
+```bash
+cargo run --manifest-path tools/perf-bench/Cargo.toml --release -- \
+  --scale 10k --rounds 3 \
+  --json-out ./artifacts/hawdb-perf/result.json \
+  --junit-out ./artifacts/junit-hawdb-perf.xml
+```
