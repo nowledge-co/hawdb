@@ -43,8 +43,31 @@ concurrency:
 jobs:
   build:
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: read
+    outputs:
+      doc_changed: ${{ steps.scope.outputs.doc_changed }}
     steps:
       - uses: actions/checkout@v4
+
+      - name: Check whether doc/ changed
+        id: scope
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EVENT_NAME: ${{ github.event_name }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          REPO: ${{ github.repository }}
+        run: |
+          if [ "$EVENT_NAME" = "pull_request" ]; then
+            if gh api "repos/${REPO}/pulls/${PR_NUMBER}/files" --paginate --jq '.[].filename' | grep -q '^doc/'; then
+              echo "doc_changed=true" >> "$GITHUB_OUTPUT"
+            else
+              echo "doc_changed=false" >> "$GITHUB_OUTPUT"
+            fi
+          else
+            echo "doc_changed=true" >> "$GITHUB_OUTPUT"
+          fi
 
       - uses: actions/setup-python@v5
         with:
@@ -103,6 +126,110 @@ jobs:
           name: hawdb-docs-build
           path: doc/build
           retention-days: 7
+
+  preview:
+    needs: build
+    if: >-
+      github.event_name == 'pull_request' &&
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      needs.build.outputs.doc_changed == 'true'
+    runs-on: ubuntu-latest
+    environment: preview
+    permissions:
+      contents: read
+      pull-requests: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Check Cloudflare credentials are configured
+        id: creds
+        env:
+          CF_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CF_ACCOUNT: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+        run: |
+          if [ -n "$CF_TOKEN" ] && [ -n "$CF_ACCOUNT" ]; then
+            echo "present=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "present=false" >> "$GITHUB_OUTPUT"
+            echo "::notice::Skipping PR preview: configure CLOUDFLARE_API_TOKEN and CLOUDFLARE_ACCOUNT_ID in the preview environment or repository secrets."
+          fi
+
+      - name: Download docs build artifact
+        if: steps.creds.outputs.present == 'true'
+        uses: actions/download-artifact@v4
+        with:
+          name: hawdb-docs-build
+          path: doc/build
+
+      - uses: pnpm/action-setup@v4
+        if: steps.creds.outputs.present == 'true'
+        with:
+          version: 10
+
+      - uses: actions/setup-node@v4
+        if: steps.creds.outputs.present == 'true'
+        with:
+          node-version: 22
+          cache: 'pnpm'
+          cache-dependency-path: doc/pnpm-lock.yaml
+
+      - name: Install locked Wrangler CLI
+        if: steps.creds.outputs.present == 'true'
+        working-directory: doc
+        run: pnpm install --frozen-lockfile --ignore-scripts
+
+      - name: Upload Cloudflare Workers preview version
+        id: upload
+        if: steps.creds.outputs.present == 'true'
+        working-directory: doc
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          WRANGLER_HIDE_BANNER: 'true'
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -o pipefail
+          alias="pr-${PR_NUMBER}"
+          short_sha="${HEAD_SHA:0:9}"
+          output="$(pnpm exec wrangler versions upload \
+            --preview-alias "$alias" \
+            --message "PR #${PR_NUMBER} (${short_sha})" 2>&1 | tee /dev/stderr)"
+          alias_url="$(printf '%s\n' "$output" | sed -nE 's/.*Preview Alias URL:[[:space:]]*(https:\/\/[^[:space:]]+).*/\1/p' | tail -n 1)"
+          version_url="$(printf '%s\n' "$output" | sed -nE 's/.*Version Preview URL:[[:space:]]*(https:\/\/[^[:space:]]+).*/\1/p' | tail -n 1)"
+          echo "alias_url=${alias_url}" >> "$GITHUB_OUTPUT"
+          echo "version_url=${version_url}" >> "$GITHUB_OUTPUT"
+
+      - name: Comment preview URL on PR
+        if: steps.creds.outputs.present == 'true' && (steps.upload.outputs.alias_url != '' || steps.upload.outputs.version_url != '')
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          ALIAS_URL: ${{ steps.upload.outputs.alias_url }}
+          VERSION_URL: ${{ steps.upload.outputs.version_url }}
+        run: |
+          marker="<!-- hawdb-docs-preview -->"
+          short_sha="${HEAD_SHA:0:9}"
+          primary_url="${ALIAS_URL:-$VERSION_URL}"
+          body="${marker}
+          ### Docs Preview
+
+          - **Preview URL:** ${primary_url}
+          - **Commit:** \`${short_sha}\`
+          "
+          if [ -n "$VERSION_URL" ] && [ "$VERSION_URL" != "$primary_url" ]; then
+            body="${body}- **Version URL:** ${VERSION_URL}
+          "
+          fi
+          existing_id="$(gh api "repos/${REPO}/issues/${PR_NUMBER}/comments" --paginate \
+            --jq ".[] | select(.body | contains(\"${marker}\")) | .id" | head -n 1)"
+          if [ -n "$existing_id" ]; then
+            gh api -X PATCH "repos/${REPO}/issues/comments/${existing_id}" -f body="$body" > /dev/null
+          else
+            gh api -X POST "repos/${REPO}/issues/${PR_NUMBER}/comments" -f body="$body" > /dev/null
+          fi
 
   deploy:
     needs: build
