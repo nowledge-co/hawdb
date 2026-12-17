@@ -936,3 +936,57 @@ fn racing_publisher_gets_retryable_projection_busy_and_retry_publishes() {
         );
     }
 }
+
+#[test]
+fn validate_delta_ids_is_allocation_free_and_honors_cancellation() {
+    let _serial = crate::test_allocation::serial();
+    let deletes: Vec<String> = (0..16_384).map(|i| format!("memory:{i:06}")).collect();
+    let task = RuntimeTaskContext::default();
+    let (result, peak) =
+        crate::test_allocation::measure(|| validate_delta_ids(&[], &deletes, &task));
+    assert!(result.is_ok(), "{result:?}");
+    assert_eq!(peak, 0, "sorted writer validation must not allocate");
+
+    let cancelled_task = RuntimeTaskContext::default();
+    cancelled_task.cancellation().cancel();
+    let (cancelled, cancel_peak) =
+        crate::test_allocation::measure(|| validate_delta_ids(&[], &deletes, &cancelled_task));
+    assert!(
+        matches!(cancelled, Err(HawDBError::RuntimeTaskStopped(_))),
+        "{cancelled:?}"
+    );
+    assert_eq!(cancel_peak, 0);
+
+    // Error precedence: empty delete before duplicate upsert before overlap.
+    let doc = |id: &str| SearchDocument {
+        id: id.to_string(),
+        title: String::new(),
+        content: String::new(),
+        embedding: None,
+        metadata: BTreeMap::new(),
+    };
+    let dup_upserts = vec![doc("a"), doc("a")];
+    let empty_and_overlap_deletes = vec![String::new(), "a".to_string()];
+    let err = validate_delta_ids(&dup_upserts, &empty_and_overlap_deletes, &task)
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("must not be empty"), "{err}");
+
+    let dup_deletes = vec!["a".to_string(), "a".to_string()];
+    let err = validate_delta_ids(&dup_upserts, &dup_deletes, &task)
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("duplicate upsert"), "{err}");
+
+    let single_upsert = vec![doc("a")];
+    let err = validate_delta_ids(&single_upsert, &dup_deletes, &task)
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("duplicate delete"), "{err}");
+
+    let overlap_delete = vec!["a".to_string()];
+    let err = validate_delta_ids(&single_upsert, &overlap_delete, &task)
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("both upsert and delete"), "{err}");
+}

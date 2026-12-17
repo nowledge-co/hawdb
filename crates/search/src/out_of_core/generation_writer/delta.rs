@@ -316,12 +316,13 @@ pub(in crate::out_of_core) fn validate_delta_ids(
     deletes: &[String],
     task: &RuntimeTaskContext,
 ) -> Result<()> {
-    let upsert_ids: Vec<&str> = upserts
-        .iter()
-        .map(|document| document.id.as_str())
-        .collect();
-    let delete_ids: Vec<&str> = deletes.iter().map(String::as_str).collect();
-    validate_delta_id_slices(&upsert_ids, &delete_ids, task)
+    validate_sorted_delta_ids(
+        upserts.len(),
+        |index| upserts[index].id.as_str(),
+        deletes.len(),
+        |index| deletes[index].as_str(),
+        task,
+    )
 }
 
 pub(in crate::out_of_core) fn validate_delta_id_slices(
@@ -329,26 +330,54 @@ pub(in crate::out_of_core) fn validate_delta_id_slices(
     deletes: &[&str],
     task: &RuntimeTaskContext,
 ) -> Result<()> {
+    validate_sorted_delta_ids(
+        upserts.len(),
+        |index| upserts[index],
+        deletes.len(),
+        |index| deletes[index],
+        task,
+    )
+}
+
+fn validate_sorted_delta_ids<'a, U, D>(
+    upsert_len: usize,
+    upsert_id: U,
+    delete_len: usize,
+    delete_id: D,
+    task: &RuntimeTaskContext,
+) -> Result<()>
+where
+    U: Fn(usize) -> &'a str,
+    D: Fn(usize) -> &'a str,
+{
     checkpoint(task)?;
-    for id in upserts.iter().chain(deletes.iter()) {
+    for index in 0..upsert_len {
         checkpoint(task)?;
-        if id.is_empty() {
+        if upsert_id(index).is_empty() {
             return Err(HawDBError::Storage(
                 "search generation delta document ids must not be empty".into(),
             ));
         }
     }
-    for pair in upserts.windows(2) {
+    for index in 0..delete_len {
         checkpoint(task)?;
-        if pair[0] == pair[1] {
+        if delete_id(index).is_empty() {
+            return Err(HawDBError::Storage(
+                "search generation delta document ids must not be empty".into(),
+            ));
+        }
+    }
+    for index in 1..upsert_len {
+        checkpoint(task)?;
+        if upsert_id(index - 1) == upsert_id(index) {
             return Err(HawDBError::Storage(
                 "search generation delta contains duplicate upsert ids".into(),
             ));
         }
     }
-    for pair in deletes.windows(2) {
+    for index in 1..delete_len {
         checkpoint(task)?;
-        if pair[0] == pair[1] {
+        if delete_id(index - 1) == delete_id(index) {
             return Err(HawDBError::Storage(
                 "search generation delta contains duplicate delete ids".into(),
             ));
@@ -356,15 +385,16 @@ pub(in crate::out_of_core) fn validate_delta_id_slices(
     }
     let mut upsert_index = 0usize;
     let mut delete_index = 0usize;
-    while upsert_index < upserts.len() && delete_index < deletes.len() {
+    while upsert_index < upsert_len && delete_index < delete_len {
         checkpoint(task)?;
-        match upserts[upsert_index].cmp(deletes[delete_index]) {
+        let left = upsert_id(upsert_index);
+        let right = delete_id(delete_index);
+        match left.cmp(right) {
             std::cmp::Ordering::Less => upsert_index = upsert_index.saturating_add(1),
             std::cmp::Ordering::Greater => delete_index = delete_index.saturating_add(1),
             std::cmp::Ordering::Equal => {
                 return Err(HawDBError::Storage(format!(
-                    "search generation delta contains both upsert and delete for {}",
-                    deletes[delete_index]
+                    "search generation delta contains both upsert and delete for {right}"
                 )));
             }
         }
