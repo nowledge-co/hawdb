@@ -199,21 +199,6 @@ impl JoinAdapter<'_, '_, '_> {
         self.hash_state.hash_one(id)
     }
 
-    fn append(&mut self, row: &Binding) -> Result<AdmittedHashJoinControl> {
-        if self.output.push_cloned(row, self.emit)? == BatchControl::Stop {
-            return Ok(AdmittedHashJoinControl::Stop);
-        }
-        self.emitted += 1;
-        if self.output.is_full() && self.output.emit(self.emit)? == BatchControl::Stop {
-            return Ok(AdmittedHashJoinControl::Stop);
-        }
-        Ok(if self.limit.is_reached(self.emitted) {
-            AdmittedHashJoinControl::Stop
-        } else {
-            AdmittedHashJoinControl::Continue
-        })
-    }
-
     fn append_owned(&mut self, row: Binding) -> Result<AdmittedHashJoinControl> {
         if self.output.push(row, self.emit)? == BatchControl::Stop {
             return Ok(AdmittedHashJoinControl::Stop);
@@ -308,7 +293,7 @@ impl JoinAdapter<'_, '_, '_> {
             row.relationships.discard(name);
             row.values.insert(name.clone(), Value::Null);
         }
-        self.append(&row)
+        self.append_owned(row)
     }
 }
 
@@ -424,6 +409,7 @@ pub(super) fn stream_graph_match_hash_join(
         program: &build,
         placed,
         prepared_predicate: build_prepared_predicate,
+        resolved_labels: super::precompute_match_labels(context.catalog, &build),
         deferred: Cell::new(false),
         store,
         context: context.into(),

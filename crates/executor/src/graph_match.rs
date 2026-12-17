@@ -207,10 +207,12 @@ pub(crate) fn stream_graph_match(
             Some(&account),
         )
     });
+    let resolved_labels = precompute_match_labels(context.catalog, program);
     let runtime = MatchRuntime {
         program,
         placed,
         prepared_predicate,
+        resolved_labels,
         deferred: Cell::new(false),
         store,
         context: context.into(),
@@ -394,10 +396,12 @@ pub(crate) fn visit_correlated_matches(
             Some(account),
         )
     });
+    let resolved_labels = precompute_match_labels(context.catalog, program);
     let runtime = MatchRuntime {
         program,
         placed: PlacedPredicate::new(program)?,
         prepared_predicate,
+        resolved_labels,
         deferred: Cell::new(false),
         store,
         context,
@@ -410,6 +414,24 @@ pub(crate) fn visit_correlated_matches(
     };
     let (mut binding, _leases) = runtime.prepare(Cow::Borrowed(input.row), input.identities)?;
     runtime.visit(0, &mut binding, &mut BTreeSet::new(), emit)
+}
+
+pub(super) fn precompute_match_labels<'a>(
+    catalog: &hawdb_core::Catalog,
+    program: &'a GraphMatchProgram,
+) -> BTreeMap<&'a str, Option<Vec<hawdb_core::LabelId>>> {
+    let mut resolved = BTreeMap::new();
+    for step in &program.steps {
+        let label = match step {
+            GraphMatchStep::Node(pattern) => pattern.label.as_str(),
+            GraphMatchStep::Expand { target, .. } => target.label.as_str(),
+            GraphMatchStep::ShortestPath(_) => continue,
+        };
+        resolved
+            .entry(label)
+            .or_insert_with(|| label_ids_for_pattern(catalog, label));
+    }
+    resolved
 }
 
 /// The incoming row of a correlated match. An import whose column has an
@@ -459,6 +481,7 @@ struct MatchRuntime<'a> {
     program: &'a GraphMatchProgram,
     placed: PlacedPredicate<'a>,
     prepared_predicate: Option<crate::expression::PreparedPredicate<'a>>,
+    resolved_labels: BTreeMap<&'a str, Option<Vec<hawdb_core::LabelId>>>,
     /// Set while the current partial candidate carries an early conjunct
     /// whose evaluation failed. Its descendants then skip early filtering
     /// and evaluate the whole predicate after the last step, so a candidate
@@ -498,6 +521,12 @@ enum Target {
 }
 
 impl MatchRuntime<'_> {
+    fn labels_for(&self, label: &str) -> Option<&[hawdb_core::LabelId]> {
+        self.resolved_labels
+            .get(label)
+            .and_then(|ids| ids.as_deref())
+    }
+
     /// The properties a node variable's reads are limited to, if any.
     fn projection(&self, variable: &str) -> Option<&BTreeSet<String>> {
         if self.scoring {
@@ -810,8 +839,8 @@ impl MatchRuntime<'_> {
                 if row.values.get(&pattern.variable) == Some(&Value::Null) {
                     return Ok(ScanControl::Continue);
                 }
-                let labels = label_ids_for_pattern(self.context.catalog, &pattern.label);
-                let label = labels.as_deref().and_then(|labels| {
+                let labels = self.labels_for(&pattern.label);
+                let label = labels.and_then(|labels| {
                     if let [label] = labels {
                         Some(*label)
                     } else {
@@ -987,11 +1016,11 @@ impl MatchRuntime<'_> {
                     Some([]) => {
                         // No named type exists, so only a zero-hop trail matches.
                         if *min_hops == 0 {
-                            let labels = label_ids_for_pattern(self.context.catalog, &target.label);
+                            let labels = self.labels_for(&target.label);
                             return visit_zero_hop_expand_target(
                                 self.store,
                                 source_id,
-                                labels.as_deref(),
+                                labels,
                                 *max_hops,
                                 self.adjacency_memory(),
                                 self.context.task_context,
@@ -1011,7 +1040,7 @@ impl MatchRuntime<'_> {
                     }
                     rel_type_ids => rel_type_ids,
                 };
-                let labels = label_ids_for_pattern(self.context.catalog, &target.label);
+                let labels = self.labels_for(&target.label);
                 // A bound target is compared by id and matched against its
                 // bound record; reading it again would return the same node.
                 let bound_target = row.nodes.get(&target.variable).map(|node| node.id);
@@ -1044,7 +1073,7 @@ impl MatchRuntime<'_> {
                             source: source_id,
                             rel_type_ids,
                             direction: *direction,
-                            target_label_ids: labels.as_deref(),
+                            target_label_ids: labels,
                             min_hops: *min_hops,
                             max_hops: *max_hops,
                         },
@@ -1117,7 +1146,7 @@ impl MatchRuntime<'_> {
                                     None => match self.read_target(
                                         &target.variable,
                                         neighbor,
-                                        labels.as_deref(),
+                                        labels,
                                         0,
                                     )? {
                                         Some((node, allocation)) => {
@@ -1202,7 +1231,7 @@ impl MatchRuntime<'_> {
                                 EdgeTarget {
                                     conjuncts: edge_conjuncts,
                                     pattern: target,
-                                    labels: labels.as_deref(),
+                                    labels,
                                     neighbor: bound_target.is_none().then_some(neighbor),
                                     edge_bytes,
                                 },
@@ -1633,10 +1662,8 @@ impl MatchRuntime<'_> {
     }
 
     fn node_matches(&self, pattern: &GraphMatchNode, node: &NodeRecord) -> bool {
-        node_matches_label_pattern(
-            node,
-            label_ids_for_pattern(self.context.catalog, &pattern.label).as_deref(),
-        ) && properties_match(&pattern.properties, &node.properties)
+        node_matches_label_pattern(node, self.labels_for(&pattern.label))
+            && properties_match(&pattern.properties, &node.properties)
     }
 }
 
