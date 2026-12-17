@@ -58,15 +58,15 @@ fn run() -> Result<bool, String> {
     let workspace =
         unique_workspace().map_err(|error| format!("create storage fuzz workspace: {error}"))?;
     let fixture = workspace.join("fixture");
-    let targets = if options.wal_tail || options.row_page_compaction {
-        Vec::new()
+    let (targets, active_wal) = if options.wal_tail || options.row_page_compaction {
+        (Vec::new(), None)
     } else {
-        create_fixture(&fixture)?;
+        let active_wal = create_fixture(&fixture)?;
         let targets = parser_targets(&fixture)?;
         if targets.is_empty() {
             return Err("generated fixture contains no parser targets".to_string());
         }
-        targets
+        (targets, Some(active_wal))
     };
 
     let indexes = options.case_index.map_or_else(
@@ -106,7 +106,17 @@ fn run() -> Result<bool, String> {
             ));
             report
         } else {
-            run_case(&workspace, &fixture, &targets, options.seed, index)?
+            let active_wal = active_wal
+                .as_ref()
+                .ok_or_else(|| "generated fixture is missing active WAL boundaries".to_string())?;
+            run_case(
+                &workspace,
+                &fixture,
+                &targets,
+                active_wal,
+                options.seed,
+                index,
+            )?
         };
         success &= report["success"].as_bool() == Some(true);
         cases.push(report);
@@ -148,6 +158,7 @@ fn run_case(
     workspace: &Path,
     fixture: &Path,
     targets: &[PathBuf],
+    active_wal: &ActiveWalBoundaries,
     campaign_seed: u64,
     index: usize,
 ) -> Result<JsonValue, String> {
@@ -163,9 +174,9 @@ fn run_case(
         .next()
         .and_then(|component| component.as_os_str().to_str())
         .ok_or_else(|| "parser target has no subsystem".to_string())?;
-    let allow_wal_tail_repair = is_wal_target(target);
+    let expected_recovery = expected_graph_recovery(active_wal, target, &mutation);
     let outcome = catch_unwind(AssertUnwindSafe(|| match subsystem {
-        "graph" => validate_graph_fixture(&case_root.join("graph"), allow_wal_tail_repair),
+        "graph" => validate_graph_fixture(&case_root.join("graph"), expected_recovery),
         "search" => validate_search_fixture(&case_root.join("search")),
         _ => Err(ValidationError::Rejected(format!(
             "unknown parser target subsystem '{subsystem}'"
@@ -220,7 +231,7 @@ fn run_case(
         "case_seed": case_seed,
         "target": target.to_string_lossy(),
         "subsystem": subsystem,
-        "mutation": mutation,
+        "mutation": mutation.json(),
         "result_kind": result_kind,
         "artifact_directory": (!case_success).then_some(&case_root),
         "detail": detail,
@@ -238,19 +249,164 @@ enum ValidationError {
     Mismatch(String),
 }
 
-fn is_wal_target(target: &Path) -> bool {
-    target
-        .file_name()
-        .and_then(|name| name.to_str())
-        .is_some_and(|name| name.starts_with("wal.") && name.ends_with(".hawdb"))
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ActiveWalBoundaries {
+    target: PathBuf,
+    header_len: u64,
+    record1_end: u64,
+    record2_end: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ExpectedGraphPrefix {
+    CheckpointOnly,
+    CheckpointAndWalMem,
+    FullFixture,
+}
+
+impl ExpectedGraphPrefix {
+    fn has_wal_memory(self) -> bool {
+        matches!(self, Self::CheckpointAndWalMem | Self::FullFixture)
+    }
+
+    fn expected_memory_count(self) -> usize {
+        if self.has_wal_memory() {
+            2
+        } else {
+            1
+        }
+    }
+
+    fn expected_append_rows(self) -> usize {
+        match self {
+            Self::CheckpointOnly | Self::CheckpointAndWalMem => 64,
+            Self::FullFixture => 72,
+        }
+    }
+
+    fn expected_wal_record_count(self) -> usize {
+        match self {
+            Self::CheckpointOnly => 0,
+            Self::CheckpointAndWalMem => 1,
+            Self::FullFixture => 2,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ExpectedGraphRecovery {
+    prefix: ExpectedGraphPrefix,
+    expect_torn_tail_repaired: bool,
+    expected_retained_wal_len: u64,
+    expected_discarded_tail_bytes: u64,
+}
+
+impl ExpectedGraphRecovery {
+    fn clean_full(wal_bytes: u64) -> Self {
+        Self {
+            prefix: ExpectedGraphPrefix::FullFixture,
+            expect_torn_tail_repaired: false,
+            expected_retained_wal_len: wal_bytes,
+            expected_discarded_tail_bytes: 0,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct FileMutation {
+    kind: &'static str,
+    offset: usize,
+    length: usize,
+    original_bytes: usize,
+    mutated_bytes: usize,
+    first_changed_offset: Option<usize>,
+}
+
+impl FileMutation {
+    fn json(&self) -> JsonValue {
+        json!({
+            "kind": self.kind,
+            "offset": self.offset,
+            "length": self.length,
+            "original_bytes": self.original_bytes,
+            "mutated_bytes": self.mutated_bytes,
+        })
+    }
+}
+
+/// Derives the exact surviving graph fixture prefix and WAL repair bounds
+/// independently from the pristine fixture WAL boundaries and the mutated byte
+/// range. Returns `None` when any open must fail closed (header damage).
+fn expected_graph_recovery(
+    active_wal: &ActiveWalBoundaries,
+    target: &Path,
+    mutation: &FileMutation,
+) -> Option<ExpectedGraphRecovery> {
+    if target != active_wal.target {
+        return Some(ExpectedGraphRecovery::clean_full(active_wal.record2_end));
+    }
+    let Some(first_change) = mutation.first_changed_offset else {
+        // An overwrite that wrote identical bytes leaves the WAL untouched.
+        return Some(ExpectedGraphRecovery::clean_full(active_wal.record2_end));
+    };
+    let first_change = first_change as u64;
+    let mutated_len = mutation.mutated_bytes as u64;
+    if first_change < active_wal.header_len {
+        return None;
+    }
+    if first_change < active_wal.record1_end {
+        if first_change == active_wal.header_len && mutated_len == active_wal.header_len {
+            return Some(ExpectedGraphRecovery {
+                prefix: ExpectedGraphPrefix::CheckpointOnly,
+                expect_torn_tail_repaired: false,
+                expected_retained_wal_len: active_wal.header_len,
+                expected_discarded_tail_bytes: 0,
+            });
+        }
+        return Some(ExpectedGraphRecovery {
+            prefix: ExpectedGraphPrefix::CheckpointOnly,
+            expect_torn_tail_repaired: true,
+            expected_retained_wal_len: active_wal.header_len,
+            expected_discarded_tail_bytes: mutated_len.saturating_sub(active_wal.header_len),
+        });
+    }
+    if first_change < active_wal.record2_end {
+        if first_change == active_wal.record1_end && mutated_len == active_wal.record1_end {
+            return Some(ExpectedGraphRecovery {
+                prefix: ExpectedGraphPrefix::CheckpointAndWalMem,
+                expect_torn_tail_repaired: false,
+                expected_retained_wal_len: active_wal.record1_end,
+                expected_discarded_tail_bytes: 0,
+            });
+        }
+        return Some(ExpectedGraphRecovery {
+            prefix: ExpectedGraphPrefix::CheckpointAndWalMem,
+            expect_torn_tail_repaired: true,
+            expected_retained_wal_len: active_wal.record1_end,
+            expected_discarded_tail_bytes: mutated_len.saturating_sub(active_wal.record1_end),
+        });
+    }
+    // Both complete WAL records are untouched; only trailing bytes after
+    // record 2 were appended.
+    Some(ExpectedGraphRecovery {
+        prefix: ExpectedGraphPrefix::FullFixture,
+        expect_torn_tail_repaired: true,
+        expected_retained_wal_len: active_wal.record2_end,
+        expected_discarded_tail_bytes: mutated_len.saturating_sub(active_wal.record2_end),
+    })
 }
 
 fn validate_graph_fixture(
     path: &Path,
-    allow_wal_tail_repair: bool,
+    expected: Option<ExpectedGraphRecovery>,
 ) -> Result<JsonValue, ValidationError> {
     let mut database = Database::open(path)
         .map_err(|error| ValidationError::Rejected(format!("graph open failed: {error}")))?;
+    let expected = expected.ok_or_else(|| {
+        ValidationError::Mismatch(
+            "database opened despite a mutation inside the active WAL header".to_string(),
+        )
+    })?;
     let scrub = database.scrub_storage().map_err(|error| {
         ValidationError::Rejected(format!("graph integrity scrub failed: {error}"))
     })?;
@@ -262,17 +418,11 @@ fn validate_graph_fixture(
     let recovery = database.storage_recovery_report().map_err(|error| {
         ValidationError::Rejected(format!("graph recovery report failed: {error}"))
     })?;
-    validate_recovery_evidence(&recovery, scrub.wal_bytes, allow_wal_tail_repair)?;
+    validate_recovery_evidence(&recovery, scrub.wal_bytes, expected)?;
 
     validate_memory_title(&mut database, "checkpoint", "checkpoint payload")?;
     let has_wal_memory = validate_optional_memory_title(&mut database, "wal", "wal payload")?;
-    let expected_memory_count = if has_wal_memory { 2 } else { 1 };
     let actual_memory_count = count_memories(&mut database)?;
-    if actual_memory_count != expected_memory_count {
-        return Err(ValidationError::Mismatch(format!(
-            "Memory node count was {actual_memory_count} instead of {expected_memory_count}"
-        )));
-    }
 
     let partition = RelationalKey(vec![RelationalValue::Text("alpha".to_string())]);
     let append = database
@@ -281,8 +431,9 @@ fn validate_graph_fixture(
             ValidationError::Rejected(format!("append partition hydration failed: {error}"))
         })?;
     validate_graph_fixture_prefix(
-        recovery.torn_tail_repaired,
+        expected.prefix,
         has_wal_memory,
+        actual_memory_count,
         append.rows.len(),
         scrub.wal_record_count,
     )?;
@@ -330,21 +481,34 @@ fn validate_graph_fixture(
 fn validate_recovery_evidence(
     recovery: &hawdb::StorageRecoveryReport,
     scrub_wal_bytes: u64,
-    allow_wal_tail_repair: bool,
+    expected: ExpectedGraphRecovery,
 ) -> Result<(), ValidationError> {
-    if !recovery.torn_tail_repaired {
-        if recovery.wal_repair.is_some() || recovery.discarded_wal_tail_bytes != 0 {
+    if recovery.torn_tail_repaired != expected.expect_torn_tail_repaired {
+        return Err(ValidationError::Mismatch(format!(
+            "recovery reported torn_tail_repaired={}, expected {}",
+            recovery.torn_tail_repaired, expected.expect_torn_tail_repaired
+        )));
+    }
+    if scrub_wal_bytes != expected.expected_retained_wal_len {
+        return Err(ValidationError::Mismatch(format!(
+            "scrub WAL length was {scrub_wal_bytes}, expected {}",
+            expected.expected_retained_wal_len
+        )));
+    }
+    if recovery.discarded_wal_tail_bytes != expected.expected_discarded_tail_bytes {
+        return Err(ValidationError::Mismatch(format!(
+            "recovery discarded {} WAL tail bytes, expected {}",
+            recovery.discarded_wal_tail_bytes, expected.expected_discarded_tail_bytes
+        )));
+    }
+    if !expected.expect_torn_tail_repaired {
+        if recovery.wal_repair.is_some() {
             return Err(ValidationError::Mismatch(
-                "recovery report contained WAL repair metadata without torn_tail_repaired"
+                "recovery report contained wal_repair metadata when no tail repair was expected"
                     .to_string(),
             ));
         }
         return Ok(());
-    }
-    if !allow_wal_tail_repair {
-        return Err(ValidationError::Mismatch(
-            "unexpected automatic WAL tail repair for non-WAL mutation target".to_string(),
-        ));
     }
     let repair = recovery.wal_repair.as_ref().ok_or_else(|| {
         ValidationError::Mismatch(
@@ -356,18 +520,16 @@ fn validate_recovery_evidence(
             "torn_tail_repaired was reported without torn_tail_reason".to_string(),
         ));
     }
-    if recovery.discarded_wal_tail_bytes == 0
-        || repair.discarded_wal_tail_bytes != recovery.discarded_wal_tail_bytes
-    {
+    if repair.discarded_wal_tail_bytes != expected.expected_discarded_tail_bytes {
         return Err(ValidationError::Mismatch(format!(
-            "inconsistent discarded WAL tail bytes: report={}, repair={}",
-            recovery.discarded_wal_tail_bytes, repair.discarded_wal_tail_bytes
+            "wal_repair discarded {} tail bytes, expected {}",
+            repair.discarded_wal_tail_bytes, expected.expected_discarded_tail_bytes
         )));
     }
-    if repair.retained_wal_len != scrub_wal_bytes {
+    if repair.retained_wal_len != expected.expected_retained_wal_len {
         return Err(ValidationError::Mismatch(format!(
-            "repaired WAL retained length {} did not match scrub WAL length {scrub_wal_bytes}",
-            repair.retained_wal_len
+            "wal_repair retained {} bytes, expected {}",
+            repair.retained_wal_len, expected.expected_retained_wal_len
         )));
     }
     let audit_path = repair.evidence_directory.join(&repair.repair_record_file);
@@ -389,45 +551,47 @@ fn validate_recovery_evidence(
             ))
         })?
         .len();
-    if quarantine_len != repair.discarded_wal_tail_bytes {
+    if quarantine_len != expected.expected_discarded_tail_bytes {
         return Err(ValidationError::Mismatch(format!(
-            "WAL repair quarantine length {quarantine_len} did not match discarded tail bytes {}",
-            repair.discarded_wal_tail_bytes
+            "WAL repair quarantine length {quarantine_len} did not match expected discarded tail bytes {}",
+            expected.expected_discarded_tail_bytes
         )));
     }
     Ok(())
 }
 
 fn validate_graph_fixture_prefix(
-    torn_tail_repaired: bool,
+    expected_prefix: ExpectedGraphPrefix,
     has_wal_memory: bool,
+    actual_memory_count: usize,
     append_row_count: usize,
     wal_record_count: usize,
 ) -> Result<(), ValidationError> {
-    if !torn_tail_repaired {
-        if !has_wal_memory {
-            return Err(ValidationError::Mismatch(
-                "Memory 'wal' returned 0 rows instead of 1".to_string(),
-            ));
-        }
-        if append_row_count != 72 {
-            return Err(ValidationError::Mismatch(format!(
-                "append partition returned {append_row_count} rows instead of 72"
-            )));
-        }
-        if wal_record_count != 2 {
-            return Err(ValidationError::Mismatch(format!(
-                "clean graph fixture reported {wal_record_count} WAL records instead of 2"
-            )));
-        }
-        return Ok(());
+    let expected_has_wal = expected_prefix.has_wal_memory();
+    if has_wal_memory != expected_has_wal {
+        return Err(ValidationError::Mismatch(format!(
+            "Memory 'wal' presence was {has_wal_memory}, expected {expected_has_wal} for {expected_prefix:?}"
+        )));
     }
-    match (has_wal_memory, append_row_count, wal_record_count) {
-        (false, 64, 0) | (true, 64, 1) | (true, 72, 2) => Ok(()),
-        _ => Err(ValidationError::Mismatch(format!(
-            "repaired WAL state did not match any atomic fixture prefix: has_wal_memory={has_wal_memory}, append_rows={append_row_count}, wal_records={wal_record_count}"
-        ))),
+    let expected_memories = expected_prefix.expected_memory_count();
+    if actual_memory_count != expected_memories {
+        return Err(ValidationError::Mismatch(format!(
+            "Memory node count was {actual_memory_count} instead of {expected_memories} for {expected_prefix:?}"
+        )));
     }
+    let expected_rows = expected_prefix.expected_append_rows();
+    if append_row_count != expected_rows {
+        return Err(ValidationError::Mismatch(format!(
+            "append partition returned {append_row_count} rows instead of {expected_rows} for {expected_prefix:?}"
+        )));
+    }
+    let expected_records = expected_prefix.expected_wal_record_count();
+    if wal_record_count != expected_records {
+        return Err(ValidationError::Mismatch(format!(
+            "graph scrub reported {wal_record_count} WAL records instead of {expected_records} for {expected_prefix:?}"
+        )));
+    }
+    Ok(())
 }
 
 fn validate_optional_memory_title(
@@ -553,7 +717,7 @@ fn validate_search_hits(mode: &str, hits: &[hawdb::SearchHit]) -> Result<(), Val
     )))
 }
 
-fn create_fixture(root: &Path) -> Result<(), String> {
+fn create_fixture(root: &Path) -> Result<ActiveWalBoundaries, String> {
     let graph_path = root.join("graph");
     let mut database = Database::open(&graph_path).map_err(|error| error.to_string())?;
     database
@@ -573,9 +737,17 @@ fn create_fixture(root: &Path) -> Result<(), String> {
         })
         .map_err(|error| error.to_string())?;
     database.checkpoint().map_err(|error| error.to_string())?;
+    let after_checkpoint = database
+        .scrub_storage()
+        .map_err(|error| error.to_string())?;
+    let wal_sizes_after_checkpoint = collect_wal_sizes(root)?;
     database
         .query("CREATE (:Memory {id: 'wal', title: 'wal payload'})")
         .map_err(|error| error.to_string())?;
+    let after_record1 = database
+        .scrub_storage()
+        .map_err(|error| error.to_string())?;
+    let wal_sizes_after_record1 = collect_wal_sizes(root)?;
     database
         .append_transaction(AppendTransaction {
             writes: vec![AppendWrite::Append {
@@ -584,7 +756,29 @@ fn create_fixture(root: &Path) -> Result<(), String> {
             }],
         })
         .map_err(|error| error.to_string())?;
+    let after_record2 = database
+        .scrub_storage()
+        .map_err(|error| error.to_string())?;
+    let wal_sizes_after_record2 = collect_wal_sizes(root)?;
     drop(database);
+
+    if after_checkpoint.wal_record_count != 0
+        || after_record1.wal_record_count != 1
+        || after_record2.wal_record_count != 2
+        || after_checkpoint.wal_bytes == 0
+        || after_checkpoint.wal_bytes >= after_record1.wal_bytes
+        || after_record1.wal_bytes >= after_record2.wal_bytes
+    {
+        return Err(format!(
+            "unexpected fixture WAL boundaries: checkpoint=({}, {}), record1=({}, {}), record2=({}, {})",
+            after_checkpoint.wal_record_count,
+            after_checkpoint.wal_bytes,
+            after_record1.wal_record_count,
+            after_record1.wal_bytes,
+            after_record2.wal_record_count,
+            after_record2.wal_bytes
+        ));
+    }
 
     let search_path = root.join("search");
     let mut search = SearchIndex::open(&search_path).map_err(|error| error.to_string())?;
@@ -601,7 +795,49 @@ fn create_fixture(root: &Path) -> Result<(), String> {
         })
         .map_err(|error| error.to_string())?;
     search.checkpoint().map_err(|error| error.to_string())?;
-    Ok(())
+
+    let mut active_wals = wal_sizes_after_record2
+        .iter()
+        .filter(|(target, len_after_record2)| {
+            wal_sizes_after_checkpoint.get(*target).copied() == Some(after_checkpoint.wal_bytes)
+                && wal_sizes_after_record1.get(*target).copied() == Some(after_record1.wal_bytes)
+                && **len_after_record2 == after_record2.wal_bytes
+        })
+        .map(|(target, _)| target.clone())
+        .collect::<Vec<_>>();
+    if active_wals.len() != 1 {
+        return Err(format!(
+            "expected exactly one active WAL growing {} -> {} -> {}, found {:?}",
+            after_checkpoint.wal_bytes,
+            after_record1.wal_bytes,
+            after_record2.wal_bytes,
+            active_wals
+        ));
+    }
+    let target = active_wals.pop().expect("active WAL target checked above");
+    Ok(ActiveWalBoundaries {
+        target,
+        header_len: after_checkpoint.wal_bytes,
+        record1_end: after_record1.wal_bytes,
+        record2_end: after_record2.wal_bytes,
+    })
+}
+
+fn collect_wal_sizes(root: &Path) -> Result<BTreeMap<PathBuf, u64>, String> {
+    let mut sizes = BTreeMap::new();
+    for target in parser_targets(root)? {
+        let is_wal = target
+            .file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(|name| name.starts_with("wal.") && name.ends_with(".hawdb"));
+        if is_wal {
+            let len = fs::metadata(root.join(&target))
+                .map_err(|error| error.to_string())?
+                .len();
+            sizes.insert(target, len);
+        }
+    }
+    Ok(sizes)
 }
 
 fn append_schema() -> AppendTableSchema {
@@ -672,9 +908,10 @@ fn collect_targets(root: &Path, path: &Path, targets: &mut Vec<PathBuf>) -> Resu
     Ok(())
 }
 
-fn mutate_file(path: &Path, rng: &mut DeterministicRng) -> Result<JsonValue, String> {
-    let mut bytes = fs::read(path).map_err(|error| error.to_string())?;
-    let original_len = bytes.len();
+fn mutate_file(path: &Path, rng: &mut DeterministicRng) -> Result<FileMutation, String> {
+    let original = fs::read(path).map_err(|error| error.to_string())?;
+    let mut bytes = original.clone();
+    let original_len = original.len();
     let mutation_kind = rng.next_u64() % 4;
     let (kind, offset, length) = match mutation_kind {
         0 if !bytes.is_empty() => {
@@ -703,14 +940,20 @@ fn mutate_file(path: &Path, rng: &mut DeterministicRng) -> Result<JsonValue, Str
             ("append", offset, length)
         }
     };
+    let first_changed_offset = original
+        .iter()
+        .zip(bytes.iter())
+        .position(|(before, after)| before != after)
+        .or_else(|| (original.len() != bytes.len()).then_some(original.len().min(bytes.len())));
     fs::write(path, &bytes).map_err(|error| error.to_string())?;
-    Ok(json!({
-        "kind": kind,
-        "offset": offset,
-        "length": length,
-        "original_bytes": original_len,
-        "mutated_bytes": bytes.len(),
-    }))
+    Ok(FileMutation {
+        kind,
+        offset,
+        length,
+        original_bytes: original_len,
+        mutated_bytes: bytes.len(),
+        first_changed_offset,
+    })
 }
 
 fn copy_tree(source: &Path, destination: &Path) -> Result<(), String> {
@@ -1249,9 +1492,13 @@ mod tests {
     #[test]
     fn clean_fixture_passes_targeted_hydration() {
         let workspace = unique_workspace().unwrap();
-        create_fixture(&workspace).unwrap();
+        let active_wal = create_fixture(&workspace).unwrap();
 
-        let report = validate_graph_fixture(&workspace.join("graph"), false).unwrap();
+        let report = validate_graph_fixture(
+            &workspace.join("graph"),
+            Some(ExpectedGraphRecovery::clean_full(active_wal.record2_end)),
+        )
+        .unwrap();
         assert_eq!(report["graph"]["memory_count"], 2);
         assert_eq!(report["graph"]["append_row_count"], 72);
         assert_eq!(report["recovery"]["torn_tail_repaired"], false);
@@ -1263,7 +1510,7 @@ mod tests {
     #[test]
     fn targeted_hydration_detects_wrong_fixture_content() {
         let workspace = unique_workspace().unwrap();
-        create_fixture(&workspace).unwrap();
+        let active_wal = create_fixture(&workspace).unwrap();
         let mut database = Database::open(workspace.join("graph")).unwrap();
         database
             .query("CREATE (:Memory {id: 'checkpoint', title: 'duplicate payload'})")
@@ -1271,7 +1518,10 @@ mod tests {
         drop(database);
 
         assert!(matches!(
-            validate_graph_fixture(&workspace.join("graph"), false),
+            validate_graph_fixture(
+                &workspace.join("graph"),
+                Some(ExpectedGraphRecovery::clean_full(active_wal.record2_end)),
+            ),
             Err(ValidationError::Mismatch(_))
         ));
 
@@ -1279,71 +1529,140 @@ mod tests {
     }
 
     #[test]
-    fn wal_tail_mutations_recover_to_atomic_prefixes_with_durable_evidence() {
+    fn wal_tail_mutations_recover_to_exact_expected_prefixes_with_durable_evidence() {
         let workspace = unique_workspace().unwrap();
         let fixture = workspace.join("fixture");
-        create_fixture(&fixture).unwrap();
-        let targets = parser_targets(&fixture).unwrap();
-        let wal_target = targets
-            .iter()
-            .filter(|target| is_wal_target(target))
-            .max_by_key(|target| fs::metadata(fixture.join(target)).unwrap().len())
-            .expect("fixture must contain an active WAL target");
-        let original_wal = fs::read(fixture.join(wal_target)).unwrap();
-        assert!(
-            original_wal.len() > 200,
-            "expected active WAL {} to hold both post-checkpoint records, got {} bytes",
-            wal_target.display(),
-            original_wal.len()
-        );
+        let active_wal = create_fixture(&fixture).unwrap();
+        let original_wal = fs::read(fixture.join(&active_wal.target)).unwrap();
+        assert_eq!(original_wal.len() as u64, active_wal.record2_end);
 
-        // Prefix 1: truncate inside WAL record 2 (append 8 rows) -> 2 memories, 64 rows, 1 WAL record.
+        // Prefix 1: truncate inside WAL record 2 -> must preserve record 1 (2 memories, 64 rows, 1 WAL record).
+        let cut_in_record2 = (active_wal.record2_end - 40) as usize;
+        assert!(cut_in_record2 as u64 > active_wal.record1_end);
+        let mutation_prefix1 = FileMutation {
+            kind: "truncate",
+            offset: cut_in_record2,
+            length: original_wal.len() - cut_in_record2,
+            original_bytes: original_wal.len(),
+            mutated_bytes: cut_in_record2,
+            first_changed_offset: Some(cut_in_record2),
+        };
+        let expected_prefix1 =
+            expected_graph_recovery(&active_wal, &active_wal.target, &mutation_prefix1);
         let case_prefix1 = workspace.join("prefix-1");
         copy_tree(&fixture, &case_prefix1).unwrap();
         fs::write(
-            case_prefix1.join(wal_target),
-            &original_wal[..original_wal.len() - 40],
+            case_prefix1.join(&active_wal.target),
+            &original_wal[..cut_in_record2],
         )
         .unwrap();
-        let report = validate_graph_fixture(&case_prefix1.join("graph"), true).unwrap();
+        let report = validate_graph_fixture(&case_prefix1.join("graph"), expected_prefix1).unwrap();
         assert_eq!(report["recovery"]["torn_tail_repaired"], true);
+        assert_eq!(
+            report["recovery"]["discarded_wal_tail_bytes"],
+            cut_in_record2 as u64 - active_wal.record1_end
+        );
+        assert_eq!(report["graph"]["memory_count"], 2);
+        assert_eq!(report["graph"]["append_row_count"], 64);
+        assert_eq!(report["integrity"]["wal_record_count"], 1);
+        assert_eq!(report["integrity"]["wal_bytes"], active_wal.record1_end);
+
+        // Exact boundary truncation at end of record 1 -> clean open without torn-tail repair.
+        let exact_record1 = active_wal.record1_end as usize;
+        let mutation_exact1 = FileMutation {
+            kind: "truncate",
+            offset: exact_record1,
+            length: original_wal.len() - exact_record1,
+            original_bytes: original_wal.len(),
+            mutated_bytes: exact_record1,
+            first_changed_offset: Some(exact_record1),
+        };
+        let expected_exact1 =
+            expected_graph_recovery(&active_wal, &active_wal.target, &mutation_exact1);
+        let case_exact1 = workspace.join("exact-1");
+        copy_tree(&fixture, &case_exact1).unwrap();
+        fs::write(
+            case_exact1.join(&active_wal.target),
+            &original_wal[..exact_record1],
+        )
+        .unwrap();
+        let report = validate_graph_fixture(&case_exact1.join("graph"), expected_exact1).unwrap();
+        assert_eq!(report["recovery"]["torn_tail_repaired"], false);
+        assert_eq!(report["recovery"]["discarded_wal_tail_bytes"], 0);
         assert_eq!(report["graph"]["memory_count"], 2);
         assert_eq!(report["graph"]["append_row_count"], 64);
         assert_eq!(report["integrity"]["wal_record_count"], 1);
 
-        // Prefix 0: truncate inside WAL record 1 (wal Memory) -> 1 memory, 64 rows, 0 WAL records.
+        // Prefix 0: truncate inside WAL record 1 -> 1 memory, 64 rows, 0 WAL records.
+        let cut_in_record1 = (active_wal.header_len + 16) as usize;
+        assert!((cut_in_record1 as u64) < active_wal.record1_end);
+        let mutation_prefix0 = FileMutation {
+            kind: "truncate",
+            offset: cut_in_record1,
+            length: original_wal.len() - cut_in_record1,
+            original_bytes: original_wal.len(),
+            mutated_bytes: cut_in_record1,
+            first_changed_offset: Some(cut_in_record1),
+        };
+        let expected_prefix0 =
+            expected_graph_recovery(&active_wal, &active_wal.target, &mutation_prefix0);
         let case_prefix0 = workspace.join("prefix-0");
         copy_tree(&fixture, &case_prefix0).unwrap();
-        fs::write(case_prefix0.join(wal_target), &original_wal[..96]).unwrap();
-        let report = validate_graph_fixture(&case_prefix0.join("graph"), true).unwrap();
+        fs::write(
+            case_prefix0.join(&active_wal.target),
+            &original_wal[..cut_in_record1],
+        )
+        .unwrap();
+        let report = validate_graph_fixture(&case_prefix0.join("graph"), expected_prefix0).unwrap();
         assert_eq!(report["recovery"]["torn_tail_repaired"], true);
+        assert_eq!(
+            report["recovery"]["discarded_wal_tail_bytes"],
+            cut_in_record1 as u64 - active_wal.header_len
+        );
         assert_eq!(report["graph"]["memory_count"], 1);
         assert_eq!(report["graph"]["append_row_count"], 64);
         assert_eq!(report["integrity"]["wal_record_count"], 0);
+        assert_eq!(report["integrity"]["wal_bytes"], active_wal.header_len);
 
-        // Prefix 2: trailing bytes appended after WAL record 2 -> 2 memories, 72 rows, 2 WAL records.
+        // Prefix 2: append 5 junk bytes after record 2 -> must preserve both original records and original retained length.
+        let mutation_append = FileMutation {
+            kind: "append",
+            offset: original_wal.len(),
+            length: 5,
+            original_bytes: original_wal.len(),
+            mutated_bytes: original_wal.len() + 5,
+            first_changed_offset: Some(original_wal.len()),
+        };
+        let expected_append =
+            expected_graph_recovery(&active_wal, &active_wal.target, &mutation_append);
         let case_prefix2 = workspace.join("prefix-2");
         copy_tree(&fixture, &case_prefix2).unwrap();
         let mut with_tail = original_wal.clone();
         with_tail.extend_from_slice(b"junk!");
-        fs::write(case_prefix2.join(wal_target), &with_tail).unwrap();
-        let report = validate_graph_fixture(&case_prefix2.join("graph"), true).unwrap();
+        fs::write(case_prefix2.join(&active_wal.target), &with_tail).unwrap();
+        let report = validate_graph_fixture(&case_prefix2.join("graph"), expected_append).unwrap();
         assert_eq!(report["recovery"]["torn_tail_repaired"], true);
         assert_eq!(report["recovery"]["discarded_wal_tail_bytes"], 5);
         assert_eq!(report["graph"]["memory_count"], 2);
         assert_eq!(report["graph"]["append_row_count"], 72);
         assert_eq!(report["integrity"]["wal_record_count"], 2);
+        assert_eq!(report["integrity"]["wal_bytes"], active_wal.record2_end);
 
         // Non-WAL targets must never silently accept an automatic WAL tail repair.
+        let non_wal_expected = expected_graph_recovery(
+            &active_wal,
+            Path::new("graph/catalog.hawdb"),
+            &mutation_prefix1,
+        );
         let case_disallowed = workspace.join("disallowed");
         copy_tree(&fixture, &case_disallowed).unwrap();
         fs::write(
-            case_disallowed.join(wal_target),
-            &original_wal[..original_wal.len() - 40],
+            case_disallowed.join(&active_wal.target),
+            &original_wal[..cut_in_record2],
         )
         .unwrap();
         assert!(matches!(
-            validate_graph_fixture(&case_disallowed.join("graph"), false),
+            validate_graph_fixture(&case_disallowed.join("graph"), non_wal_expected),
             Err(ValidationError::Mismatch(_))
         ));
 
@@ -1351,52 +1670,204 @@ mod tests {
     }
 
     #[test]
-    fn graph_fixture_prefix_validator_rejects_partial_or_out_of_order_states() {
-        assert!(validate_graph_fixture_prefix(false, true, 72, 2).is_ok());
-        assert!(validate_graph_fixture_prefix(false, true, 64, 1).is_err());
-        assert!(validate_graph_fixture_prefix(false, false, 64, 0).is_err());
+    fn oracle_rejects_shorter_internally_consistent_repairs() {
+        let workspace = unique_workspace().unwrap();
+        let fixture = workspace.join("fixture");
+        let active_wal = create_fixture(&fixture).unwrap();
+        let original_wal = fs::read(fixture.join(&active_wal.target)).unwrap();
 
-        for valid in [(false, 64, 0), (true, 64, 1), (true, 72, 2)] {
-            assert!(validate_graph_fixture_prefix(true, valid.0, valid.1, valid.2).is_ok());
-        }
-        for invalid in [
-            (false, 72, 2),
-            (false, 72, 1),
-            (true, 68, 1),
-            (true, 64, 2),
-            (false, 64, 1),
-            (true, 63, 0),
+        // Negative control 1 (append of 5 junk bytes): a shorter, internally consistent
+        // repair that drops untouched record 2 (leaving 1 WAL record, 2 memories, 64 rows,
+        // and valid audit/quarantine files) must be rejected as Mismatch.
+        let append_mutation = FileMutation {
+            kind: "append",
+            offset: original_wal.len(),
+            length: 5,
+            original_bytes: original_wal.len(),
+            mutated_bytes: original_wal.len() + 5,
+            first_changed_offset: Some(original_wal.len()),
+        };
+        let append_expected =
+            expected_graph_recovery(&active_wal, &active_wal.target, &append_mutation);
+        assert_eq!(
+            append_expected,
+            Some(ExpectedGraphRecovery {
+                prefix: ExpectedGraphPrefix::FullFixture,
+                expect_torn_tail_repaired: true,
+                expected_retained_wal_len: active_wal.record2_end,
+                expected_discarded_tail_bytes: 5,
+            })
+        );
+        let shorter_for_append = workspace.join("shorter-append");
+        copy_tree(&fixture, &shorter_for_append).unwrap();
+        fs::write(
+            shorter_for_append.join(&active_wal.target),
+            &original_wal[..(active_wal.record2_end - 40) as usize],
+        )
+        .unwrap();
+        assert!(matches!(
+            validate_graph_fixture(&shorter_for_append.join("graph"), append_expected),
+            Err(ValidationError::Mismatch(_))
+        ));
+
+        // Negative control 2 (cut inside record 2): a shorter, internally consistent
+        // repair that also drops untouched record 1 (leaving 0 WAL records, 1 memory,
+        // 64 rows, and valid audit/quarantine files) must be rejected as Mismatch.
+        let cut_in_record2 = (active_wal.record2_end - 40) as usize;
+        let cut2_mutation = FileMutation {
+            kind: "truncate",
+            offset: cut_in_record2,
+            length: original_wal.len() - cut_in_record2,
+            original_bytes: original_wal.len(),
+            mutated_bytes: cut_in_record2,
+            first_changed_offset: Some(cut_in_record2),
+        };
+        let cut2_expected =
+            expected_graph_recovery(&active_wal, &active_wal.target, &cut2_mutation);
+        assert_eq!(
+            cut2_expected,
+            Some(ExpectedGraphRecovery {
+                prefix: ExpectedGraphPrefix::CheckpointAndWalMem,
+                expect_torn_tail_repaired: true,
+                expected_retained_wal_len: active_wal.record1_end,
+                expected_discarded_tail_bytes: cut_in_record2 as u64 - active_wal.record1_end,
+            })
+        );
+        let shorter_for_cut2 = workspace.join("shorter-cut2");
+        copy_tree(&fixture, &shorter_for_cut2).unwrap();
+        fs::write(
+            shorter_for_cut2.join(&active_wal.target),
+            &original_wal[..(active_wal.header_len + 16) as usize],
+        )
+        .unwrap();
+        assert!(matches!(
+            validate_graph_fixture(&shorter_for_cut2.join("graph"), cut2_expected),
+            Err(ValidationError::Mismatch(_))
+        ));
+
+        // Header damage must yield None so any unexpected open is Mismatch.
+        let header_cut = FileMutation {
+            kind: "truncate",
+            offset: 8,
+            length: original_wal.len() - 8,
+            original_bytes: original_wal.len(),
+            mutated_bytes: 8,
+            first_changed_offset: Some(8),
+        };
+        assert_eq!(
+            expected_graph_recovery(&active_wal, &active_wal.target, &header_cut),
+            None
+        );
+
+        let _ = fs::remove_dir_all(workspace);
+    }
+
+    #[test]
+    fn graph_fixture_prefix_validator_rejects_mismatched_states() {
+        assert!(
+            validate_graph_fixture_prefix(ExpectedGraphPrefix::FullFixture, true, 2, 72, 2).is_ok()
+        );
+        assert!(validate_graph_fixture_prefix(
+            ExpectedGraphPrefix::CheckpointAndWalMem,
+            true,
+            2,
+            64,
+            1
+        )
+        .is_ok());
+        assert!(validate_graph_fixture_prefix(
+            ExpectedGraphPrefix::CheckpointOnly,
+            false,
+            1,
+            64,
+            0
+        )
+        .is_ok());
+        for (expected, has_wal, memories, rows, records) in [
+            (ExpectedGraphPrefix::FullFixture, true, 2, 64, 1),
+            (ExpectedGraphPrefix::FullFixture, false, 1, 64, 0),
+            (ExpectedGraphPrefix::CheckpointAndWalMem, false, 1, 64, 0),
+            (ExpectedGraphPrefix::CheckpointAndWalMem, true, 2, 68, 1),
+            (ExpectedGraphPrefix::CheckpointAndWalMem, true, 2, 64, 2),
+            (ExpectedGraphPrefix::CheckpointOnly, false, 1, 72, 2),
+            (ExpectedGraphPrefix::CheckpointOnly, true, 2, 64, 1),
+            (ExpectedGraphPrefix::CheckpointOnly, false, 2, 64, 0),
         ] {
             assert!(matches!(
-                validate_graph_fixture_prefix(true, invalid.0, invalid.1, invalid.2),
+                validate_graph_fixture_prefix(expected, has_wal, memories, rows, records),
                 Err(ValidationError::Mismatch(_))
             ));
         }
     }
 
     #[test]
-    fn daily_fuzz_wal_truncation_seeds_pass_under_auto_repair() {
+    fn daily_fuzz_wal_truncation_seeds_repair_exact_record_one_prefix() {
         let workspace = unique_workspace().unwrap();
         let fixture = workspace.join("fixture");
-        create_fixture(&fixture).unwrap();
+        let active_wal = create_fixture(&fixture).unwrap();
         let targets = parser_targets(&fixture).unwrap();
-        let wal_index = targets
-            .iter()
-            .position(|target| is_wal_target(target))
-            .expect("fixture must contain a WAL target");
+        let active_wal_str = active_wal.target.to_string_lossy().to_string();
 
         for seed in [20261214u64, 20261215, 20261216] {
-            for index in [wal_index, 57] {
-                let case_workspace = workspace.join(format!("seed-{seed}-case-{index}"));
-                fs::create_dir_all(&case_workspace).unwrap();
-                let report = run_case(&case_workspace, &fixture, &targets, seed, index).unwrap();
-                assert_eq!(
-                    report["success"], true,
-                    "seed {seed} index {index} report: {report}"
-                );
-                assert_ne!(report["result_kind"], "silent_corruption");
-            }
+            let case_workspace = workspace.join(format!("seed-{seed}-case-57"));
+            fs::create_dir_all(&case_workspace).unwrap();
+            let report =
+                run_case(&case_workspace, &fixture, &targets, &active_wal, seed, 57).unwrap();
+            assert_eq!(report["target"], active_wal_str, "seed {seed}: {report}");
+            assert_eq!(
+                report["mutation"]["kind"], "truncate",
+                "seed {seed}: {report}"
+            );
+            assert_eq!(report["success"], true, "seed {seed}: {report}");
+            assert_eq!(
+                report["result_kind"], "repaired_wal_tail",
+                "seed {seed}: {report}"
+            );
+            assert_eq!(
+                report["validation"]["integrity"]["wal_record_count"], 1,
+                "seed {seed}: {report}"
+            );
+            assert_eq!(
+                report["validation"]["integrity"]["wal_bytes"], active_wal.record1_end,
+                "seed {seed}: {report}"
+            );
+            assert_eq!(
+                report["validation"]["graph"]["memory_count"], 2,
+                "seed {seed}: {report}"
+            );
+            assert_eq!(
+                report["validation"]["graph"]["append_row_count"], 64,
+                "seed {seed}: {report}"
+            );
+            assert_eq!(
+                report["validation"]["recovery"]["torn_tail_repaired"], true,
+                "seed {seed}: {report}"
+            );
+            let mutated_bytes = report["mutation"]["mutated_bytes"].as_u64().unwrap();
+            assert_eq!(
+                report["validation"]["recovery"]["discarded_wal_tail_bytes"],
+                mutated_bytes - active_wal.record1_end,
+                "seed {seed}: {report}"
+            );
         }
+
+        // Unrelated WAL corruption (seed 20261213 index 57 bit_flip inside record 2)
+        // must still be rejected cleanly.
+        let reject_workspace = workspace.join("seed-20261213-case-57");
+        fs::create_dir_all(&reject_workspace).unwrap();
+        let rejected = run_case(
+            &reject_workspace,
+            &fixture,
+            &targets,
+            &active_wal,
+            20261213,
+            57,
+        )
+        .unwrap();
+        assert_eq!(rejected["target"], active_wal_str);
+        assert_eq!(rejected["mutation"]["kind"], "bit_flip");
+        assert_eq!(rejected["success"], true);
+        assert_eq!(rejected["result_kind"], "rejected");
 
         let _ = fs::remove_dir_all(workspace);
     }
