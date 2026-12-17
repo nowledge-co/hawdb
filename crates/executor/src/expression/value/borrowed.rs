@@ -366,17 +366,10 @@ fn evaluate_scoped<'a>(
             arguments,
             pattern,
         } => {
-            let mut allocation = account
-                .map(|a| a.reserve(std::mem::size_of::<Value>()))
-                .transpose()?;
-            let value = if arguments.len() <= 4 {
+            if arguments.len() <= 4 {
                 let mut stack_values: [Option<ProjectedValue<'_>>; 4] = [None, None, None, None];
                 for (slot, argument) in stack_values.iter_mut().zip(arguments.iter()) {
-                    let evaluated = evaluate(argument)?;
-                    if let Value::String(text) = evaluated.as_ref() {
-                        work.charge(text.len())?;
-                    }
-                    *slot = Some(evaluated);
+                    *slot = Some(evaluate(argument)?);
                 }
                 let mut stack_refs: [&Value; 4] = [&Value::Null; 4];
                 for (dest, slot) in stack_refs
@@ -384,9 +377,16 @@ fn evaluate_scoped<'a>(
                     .zip(stack_values.iter())
                     .take(arguments.len())
                 {
-                    *dest = slot.as_ref().expect("evaluated argument").as_ref();
+                    let value_ref = slot.as_ref().expect("evaluated argument").as_ref();
+                    if let Value::String(text) = value_ref {
+                        work.charge(text.len())?;
+                    }
+                    *dest = value_ref;
                 }
-                function.apply_prepared(
+                let mut allocation = account
+                    .map(|a| a.reserve(std::mem::size_of::<Value>()))
+                    .transpose()?;
+                let value = function.apply_prepared(
                     &stack_refs[..arguments.len()],
                     pattern.as_deref(),
                     |bytes| {
@@ -396,29 +396,39 @@ fn evaluate_scoped<'a>(
                             None => work.charge_unaccounted(bytes),
                         }
                     },
-                )?
+                )?;
+                Ok(ProjectedValue {
+                    value: Cow::Owned(value),
+                    _allocation: allocation,
+                })
             } else {
-                let mut values = Vec::with_capacity(arguments.len());
-                for argument in arguments {
-                    let evaluated = evaluate(argument)?;
-                    if let Value::String(text) = evaluated.as_ref() {
+                let values = arguments
+                    .iter()
+                    .map(&evaluate)
+                    .collect::<Result<Vec<_>>>()?;
+                let mut refs = Vec::with_capacity(values.len());
+                for value in &values {
+                    let value_ref = value.as_ref();
+                    if let Value::String(text) = value_ref {
                         work.charge(text.len())?;
                     }
-                    values.push(evaluated);
+                    refs.push(value_ref);
                 }
-                let refs = values.iter().map(AsRef::as_ref).collect::<Vec<_>>();
-                function.apply_prepared(&refs, pattern.as_deref(), |bytes| {
+                let mut allocation = account
+                    .map(|a| a.reserve(std::mem::size_of::<Value>()))
+                    .transpose()?;
+                let value = function.apply_prepared(&refs, pattern.as_deref(), |bytes| {
                     work.charge(bytes.saturating_add(1))?;
                     match &mut allocation {
                         Some(lease) => lease.grow(bytes),
                         None => work.charge_unaccounted(bytes),
                     }
-                })?
-            };
-            Ok(ProjectedValue {
-                value: Cow::Owned(value),
-                _allocation: allocation,
-            })
+                })?;
+                Ok(ProjectedValue {
+                    value: Cow::Owned(value),
+                    _allocation: allocation,
+                })
+            }
         }
         ProjectionExpression::Conversion { function, argument } => {
             conversion(*function, evaluate(argument)?.as_ref(), account, work)

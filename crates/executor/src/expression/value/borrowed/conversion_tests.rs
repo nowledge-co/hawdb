@@ -117,3 +117,54 @@ fn unaccounted_conversion_output_is_bounded_before_allocation() {
         "{error}"
     );
 }
+
+#[test]
+fn string_function_evaluates_all_arguments_before_charging_work() {
+    let catalog = Catalog::default();
+    let empty = Binding::values(BTreeMap::new());
+    let long = ProjectionExpression::Literal(Value::String("abcdef".to_string()));
+    let failing = ProjectionExpression::StringFunction {
+        function: hawdb_core::StringFunction::Trim,
+        arguments: Vec::new(),
+        pattern: None,
+    };
+
+    for arguments in [
+        vec![long.clone(), failing.clone()],
+        vec![
+            long.clone(),
+            ProjectionExpression::Literal(Value::Null),
+            ProjectionExpression::Literal(Value::Null),
+            ProjectionExpression::Literal(Value::Null),
+            failing,
+        ],
+    ] {
+        let work = ListWork::default();
+        work.charge(MAX_LIST_EXPRESSION_WORK - 1).unwrap();
+        let expr = ProjectionExpression::StringFunction {
+            function: hawdb_core::StringFunction::Trim,
+            arguments,
+            pattern: None,
+        };
+        let error = evaluate_scoped(&expr, &catalog, &empty, None, None, &work, None)
+            .err()
+            .expect("failing later argument must error before charging earlier string");
+        assert!(
+            !error.to_string().contains("work limit"),
+            "expected later argument error before work-limit error, got: {error}"
+        );
+    }
+
+    // Without a failing later argument, the exact same remaining budget still rejects.
+    let work = ListWork::default();
+    work.charge(MAX_LIST_EXPRESSION_WORK - 1).unwrap();
+    let expr = ProjectionExpression::StringFunction {
+        function: hawdb_core::StringFunction::Trim,
+        arguments: vec![long],
+        pattern: None,
+    };
+    let error = evaluate_scoped(&expr, &catalog, &empty, None, None, &work, None)
+        .err()
+        .expect("oversized string must still hit work limit");
+    assert!(error.to_string().contains("work limit"), "{error}");
+}
