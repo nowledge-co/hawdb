@@ -19,9 +19,26 @@ use std::cmp::Ordering;
 use std::collections::BinaryHeap;
 
 pub const EMBEDDING_DIM: usize = 1024;
+/// Canonical default PRNG seed shared by `hawdb-perf-bench` and `run-ci.sh` (`0x48415744425f5045`).
+pub const DEFAULT_SEED: u64 = 0x4841_5744_425F_5045;
 const NUM_CLUSTERS: usize = 32;
 const EN_VOCAB_SIZE: usize = 512;
 const CJK_VOCAB_SIZE: usize = 256;
+
+/// Parses a `u64` benchmark seed from either decimal or `0x`/`0X`-prefixed hexadecimal.
+pub fn parse_seed(raw: &str) -> Result<u64, String> {
+    let trimmed = raw.trim();
+    if let Some(hex) = trimmed
+        .strip_prefix("0x")
+        .or_else(|| trimmed.strip_prefix("0X"))
+    {
+        u64::from_str_radix(hex, 16).map_err(|e| format!("invalid hex --seed '{raw}': {e}"))
+    } else {
+        trimmed
+            .parse::<u64>()
+            .map_err(|e| format!("invalid --seed '{raw}': {e}"))
+    }
+}
 
 /// Supported dataset scales for the synthetic benchmark corpus.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

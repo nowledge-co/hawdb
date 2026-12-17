@@ -238,12 +238,15 @@ pub struct SummaryMetrics {
     pub per_publish_p95_ms: f64,
     pub per_publish_graph_txn_p50_ms: f64,
     pub per_publish_projection_p50_ms: f64,
+    pub per_publish_total_wall_ms: f64,
     pub batch_publish_op_p50_ms: f64,
     pub batch_publish_op_p95_ms: f64,
     pub batch_publish_graph_txn_p50_ms: f64,
     pub batch_publish_overlay_push_p50_ms: f64,
     pub batch_publish_total_wall_ms: f64,
     pub batch_publish_final_ckpt_ms: f64,
+    pub batch_publish_durable_lag_p50_ms: f64,
+    pub batch_publish_durable_lag_p95_ms: f64,
     pub queries: BTreeMap<String, QuerySummary>,
     pub overlay_64_p50_ms: BTreeMap<String, f64>,
 }
@@ -993,6 +996,12 @@ pub fn build_summary(rounds: &[RoundResult]) -> SummaryMetrics {
                 .map(|r| r.burst_per_publish.projection_publish_ms_p50)
                 .collect::<Vec<_>>(),
         )),
+        per_publish_total_wall_ms: r2(median(
+            &rounds
+                .iter()
+                .map(|r| r.burst_per_publish.total_wall_ms)
+                .collect::<Vec<_>>(),
+        )),
         batch_publish_op_p50_ms: r3(median(
             &rounds
                 .iter()
@@ -1027,6 +1036,18 @@ pub fn build_summary(rounds: &[RoundResult]) -> SummaryMetrics {
             &rounds
                 .iter()
                 .map(|r| r.burst_batch_publish.final_checkpoint_ms)
+                .collect::<Vec<_>>(),
+        )),
+        batch_publish_durable_lag_p50_ms: r3(median(
+            &rounds
+                .iter()
+                .map(|r| r.burst_batch_publish.durable_lag_ms_p50)
+                .collect::<Vec<_>>(),
+        )),
+        batch_publish_durable_lag_p95_ms: r3(median(
+            &rounds
+                .iter()
+                .map(|r| r.burst_batch_publish.durable_lag_ms_p95)
                 .collect::<Vec<_>>(),
         )),
         queries,
@@ -1078,6 +1099,7 @@ pub fn evaluate_junit(out: &BenchmarkOutput) -> (Vec<JunitCase>, bool) {
             .queries_exact
             .iter()
             .flat_map(|m| m.iter())
+            .chain(r.overlay_64.queries_0_pending.iter())
             .chain(r.overlay_64.queries_64_pending.iter())
         {
             if qm.duplicate_hits_count > 0 {
@@ -1118,7 +1140,7 @@ pub fn evaluate_junit(out: &BenchmarkOutput) -> (Vec<JunitCase>, bool) {
     cases.push(JunitCase {
         name: "burst_write_per_publish".to_string(),
         classname: cls.clone(),
-        time_secs: out.summary.per_publish_p50_ms * 0.125,
+        time_secs: out.summary.per_publish_total_wall_ms / 1000.0,
         failure_message: pp_fail.map(|r| {
             format!(
                 "round {} visibility failed: lex {}/{} vec {}/{}",
@@ -1130,8 +1152,10 @@ pub fn evaluate_junit(out: &BenchmarkOutput) -> (Vec<JunitCase>, bool) {
             )
         }),
         system_out: Some(format!(
-            "p50_ms={:.3} p95_ms={:.3}",
-            out.summary.per_publish_p50_ms, out.summary.per_publish_p95_ms
+            "p50_ms={:.3} p95_ms={:.3} total_wall_ms={:.2}",
+            out.summary.per_publish_p50_ms,
+            out.summary.per_publish_p95_ms,
+            out.summary.per_publish_total_wall_ms
         )),
     });
 
@@ -1157,8 +1181,11 @@ pub fn evaluate_junit(out: &BenchmarkOutput) -> (Vec<JunitCase>, bool) {
             )
         }),
         system_out: Some(format!(
-            "op_p50_ms={:.3} total_wall_ms={:.2}",
-            out.summary.batch_publish_op_p50_ms, out.summary.batch_publish_total_wall_ms
+            "op_p50_ms={:.3} total_wall_ms={:.2} durable_lag_p50_ms={:.3} durable_lag_p95_ms={:.3}",
+            out.summary.batch_publish_op_p50_ms,
+            out.summary.batch_publish_total_wall_ms,
+            out.summary.batch_publish_durable_lag_p50_ms,
+            out.summary.batch_publish_durable_lag_p95_ms
         )),
     });
 

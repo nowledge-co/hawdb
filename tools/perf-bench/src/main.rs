@@ -14,7 +14,7 @@
 
 //! CLI entrypoint for `hawdb-perf-bench`.
 
-use hawdb_perf_bench::corpus::Scale;
+use hawdb_perf_bench::corpus::{parse_seed, Scale, DEFAULT_SEED};
 use hawdb_perf_bench::junit::render_junit_xml;
 use hawdb_perf_bench::runner::{run_benchmark, BenchmarkOutput, RunConfig, QUERY_CASES};
 use std::path::PathBuf;
@@ -34,7 +34,7 @@ fn parse_args() -> Result<Args, String> {
     let mut scale = Scale::K10;
     let mut rounds = 3usize;
     let mut idle_secs = 5u64;
-    let mut seed = 0x4841_5744_425F_5045_u64;
+    let mut seed = DEFAULT_SEED;
     let mut commit = "unknown".to_string();
     let mut workdir = std::env::temp_dir();
     let mut json_out = PathBuf::from("./artifacts/hawdb-perf/result.json");
@@ -60,11 +60,7 @@ fn parse_args() -> Result<Args, String> {
                     .parse::<u64>()
                     .map_err(|e| format!("invalid --idle-secs: {e}"))?;
             }
-            "--seed" => {
-                seed = val()?
-                    .parse::<u64>()
-                    .map_err(|e| format!("invalid --seed: {e}"))?;
-            }
+            "--seed" => seed = parse_seed(&val()?)?,
             "--commit" => commit = val()?,
             "--workdir" => workdir = PathBuf::from(val()?),
             "--json-out" => json_out = PathBuf::from(val()?),
@@ -139,17 +135,20 @@ fn print_summary_table(out: &BenchmarkOutput) {
         kib_to_mib(out.summary.warm_rss_file_kib),
     );
     println!(
-        "writes: PerPublish op_p50={:.3}ms p95={:.3}ms (txn={:.3}ms, proj={:.3}ms) | BatchPublish op_p50={:.3}ms p95={:.3}ms (txn={:.3}ms, overlay={:.3}ms) e2e_125={:.2}ms final_ckpt={:.2}ms",
+        "writes: PerPublish op_p50={:.3}ms p95={:.3}ms (txn={:.3}ms, proj={:.3}ms) total_wall={:.2}ms | BatchPublish op_p50={:.3}ms p95={:.3}ms (txn={:.3}ms, overlay={:.3}ms) total_wall={:.2}ms final_ckpt={:.2}ms lag_p50={:.2}ms lag_p95={:.2}ms",
         out.summary.per_publish_p50_ms,
         out.summary.per_publish_p95_ms,
         out.summary.per_publish_graph_txn_p50_ms,
         out.summary.per_publish_projection_p50_ms,
+        out.summary.per_publish_total_wall_ms,
         out.summary.batch_publish_op_p50_ms,
         out.summary.batch_publish_op_p95_ms,
         out.summary.batch_publish_graph_txn_p50_ms,
         out.summary.batch_publish_overlay_push_p50_ms,
         out.summary.batch_publish_total_wall_ms,
         out.summary.batch_publish_final_ckpt_ms,
+        out.summary.batch_publish_durable_lag_p50_ms,
+        out.summary.batch_publish_durable_lag_p95_ms,
     );
     println!(
         "queries (median): case | p50_ms | p95_ms | recall@10 | overlay64_p50_ms | terms_reduced | dup_hits"

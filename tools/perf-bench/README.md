@@ -15,7 +15,7 @@ Environment variables:
 - `HAWDB_PERF_SCALE`: `1k`, `10k` (default), or `100k`
 - `HAWDB_PERF_ROUNDS`: measured rounds per run (default `3`)
 - `HAWDB_PERF_IDLE_SECS`: idle dwell seconds (default `5`)
-- `HAWDB_PERF_SEED`: u64 deterministic seed (default `0x48415744425f5045`)
+- `HAWDB_PERF_SEED`: optional u64 deterministic seed (decimal or `0x`-prefixed hex; omitted by default so `hawdb-perf-bench` uses its built-in default `5206538594899939397` / `0x48415744425f5045`)
 - `CARGO_BUILD_JOBS`: optional Cargo `-j` job count
 
 Both burst write modes (`PerPublish` and `AtCheckpoint + BatchPublish`) execute the same per-operation durable graph WAL `fsync` (`CREATE (:Memory ...)`) followed by `apply_search_projection_delta_and_checkpoint`, giving apples-to-apples end-to-end write latency and disk-plane parity.

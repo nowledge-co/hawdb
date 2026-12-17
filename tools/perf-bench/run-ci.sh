@@ -25,7 +25,6 @@ JUNIT_OUT="${ARTIFACTS_DIR}/junit-hawdb-perf.xml"
 SCALE="${HAWDB_PERF_SCALE:-10k}"
 ROUNDS="${HAWDB_PERF_ROUNDS:-3}"
 IDLE_SECS="${HAWDB_PERF_IDLE_SECS:-5}"
-SEED="${HAWDB_PERF_SEED:-5206540328311312453}"
 
 HAWDB_COMMIT="$(git rev-parse HEAD 2>/dev/null || echo "unknown")"
 
@@ -62,13 +61,18 @@ if command -v taskset >/dev/null 2>&1 && taskset -c 0 true >/dev/null 2>&1; then
   PIN_PREFIX=(taskset -c 0)
 fi
 
-${PIN_PREFIX[@]+"${PIN_PREFIX[@]}"} "${BIN}" \
-  --scale "${SCALE}" \
-  --rounds "${ROUNDS}" \
-  --idle-secs "${IDLE_SECS}" \
-  --seed "${SEED}" \
-  --commit "${HAWDB_COMMIT}" \
-  --workdir "${TMP_WORKDIR}" \
-  --json-out "${JSON_OUT}" \
-  --junit-out "${JUNIT_OUT}" \
-  "$@"
+CMD=(
+  "${BIN}"
+  --scale "${SCALE}"
+  --rounds "${ROUNDS}"
+  --idle-secs "${IDLE_SECS}"
+  --commit "${HAWDB_COMMIT}"
+  --workdir "${TMP_WORKDIR}"
+  --json-out "${JSON_OUT}"
+  --junit-out "${JUNIT_OUT}"
+)
+if [[ -n "${HAWDB_PERF_SEED:-}" ]]; then
+  CMD+=(--seed "${HAWDB_PERF_SEED}")
+fi
+
+${PIN_PREFIX[@]+"${PIN_PREFIX[@]}"} "${CMD[@]}" "$@"

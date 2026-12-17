@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use hawdb_perf_bench::corpus::{generate_corpus, Scale, EMBEDDING_DIM};
+use hawdb_perf_bench::corpus::{generate_corpus, parse_seed, Scale, DEFAULT_SEED, EMBEDDING_DIM};
 use hawdb_perf_bench::junit::{render_junit_xml, JunitCase};
 use hawdb_perf_bench::metrics::{disk_planes_deduped, DiskPlanes, ProcStatus};
 use hawdb_perf_bench::runner::{
@@ -107,22 +107,81 @@ fn end_to_end_1k_smoke_emits_valid_json_and_junit() {
         scale: Scale::K1,
         rounds: 1,
         idle_secs: 0,
-        seed: 5206540328311312453,
+        seed: DEFAULT_SEED,
         hawdb_commit: "smoke-test".to_string(),
         workdir: workdir.clone(),
     };
     let (out, cases, all_ok) = run_benchmark(&cfg);
     assert!(all_ok, "expected all smoke assertions to pass: {cases:?}");
+    assert_eq!(out.meta.seed, DEFAULT_SEED);
     assert_eq!(out.meta.vector_source, "synthetic-deterministic");
     assert_eq!(out.meta.embedding_dim, 1024);
     assert!(out.meta.disk_deduped_inodes);
     assert_eq!(out.meta.storage_format, "CompactDeduplicated");
     assert_eq!(out.rounds.len(), 1);
+    let pp_case = cases
+        .iter()
+        .find(|c| c.name == "burst_write_per_publish")
+        .unwrap();
+    assert!(
+        (pp_case.time_secs - out.summary.per_publish_total_wall_ms / 1000.0).abs() < 1e-6,
+        "JUnit PerPublish time_secs must equal measured total_wall_ms / 1000"
+    );
     let xml = render_junit_xml("hawdb-perf", &cases);
     assert!(xml.contains(r#"failures="0""#));
     let json_val = serde_json::to_value(&out).unwrap();
     assert_eq!(json_val["meta"]["doc_count"], 1000);
     let _ = fs::remove_dir_all(&workdir);
+}
+
+#[test]
+fn default_seed_and_wrapper_parity() {
+    assert_eq!(DEFAULT_SEED, 5_206_538_594_899_939_397);
+    assert_eq!(parse_seed("0x48415744425f5045").unwrap(), DEFAULT_SEED);
+    assert_eq!(parse_seed("0X48415744425F5045").unwrap(), DEFAULT_SEED);
+    assert_eq!(parse_seed(&DEFAULT_SEED.to_string()).unwrap(), DEFAULT_SEED);
+    assert!(parse_seed("not-a-seed").is_err());
+
+    let dir = std::env::temp_dir().join(format!("perf_bench_seed_cli_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    let json_out = dir.join("result.json");
+    let junit_out = dir.join("junit.xml");
+
+    // Direct CLI invocation without --seed must emit DEFAULT_SEED in meta.seed.
+    let status = std::process::Command::new(env!("CARGO_BIN_EXE_hawdb-perf-bench"))
+        .args([
+            "--scale",
+            "1k",
+            "--rounds",
+            "1",
+            "--idle-secs",
+            "0",
+            "--workdir",
+        ])
+        .arg(&dir)
+        .arg("--json-out")
+        .arg(&json_out)
+        .arg("--junit-out")
+        .arg(&junit_out)
+        .status()
+        .expect("run hawdb-perf-bench binary");
+    assert!(status.success(), "direct CLI run failed: {status}");
+    let raw = fs::read_to_string(&json_out).unwrap();
+    let parsed: serde_json::Value = serde_json::from_str(&raw).unwrap();
+    assert_eq!(parsed["meta"]["seed"].as_u64(), Some(DEFAULT_SEED));
+
+    // run-ci.sh must only forward --seed when HAWDB_PERF_SEED is explicitly set.
+    let script = fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/run-ci.sh")).unwrap();
+    assert!(
+        script.contains(r#"if [[ -n "${HAWDB_PERF_SEED:-}" ]]; then"#),
+        "run-ci.sh must conditionally pass --seed only when HAWDB_PERF_SEED is set"
+    );
+    assert!(
+        !script.contains("5206540328311312453"),
+        "run-ci.sh must not hardcode a stale fallback seed"
+    );
+    let _ = fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -141,7 +200,7 @@ fn exclusive_workdir_preserves_existing_sentinel_files_across_runs() {
         scale: Scale::K1,
         rounds: 1,
         idle_secs: 0,
-        seed: 5206540328311312453,
+        seed: DEFAULT_SEED,
         hawdb_commit: "sentinel-test".to_string(),
         workdir: parent.clone(),
     };
@@ -179,24 +238,9 @@ fn exclusive_workdir_preserves_existing_sentinel_files_across_runs() {
     let _ = fs::remove_dir_all(&parent);
 }
 
-#[test]
-fn recall_deduplicates_hits_and_fails_junit_on_repeated_ids() {
-    let gt: Vec<String> = (0..10).map(|i| format!("doc-{i}")).collect();
-    let repeated_got: Vec<String> = vec!["doc-0".to_string(); 10];
-    let (recall, has_dups) = score_recall_at_k(&repeated_got, &gt);
-    assert!(
-        (recall - 0.1).abs() < 1e-12,
-        "expected 0.1 recall, got {recall}"
-    );
-    assert!(has_dups, "expected duplicate returned IDs to be flagged");
-
-    let (full_recall, no_dups) = score_recall_at_k(&gt, &gt);
-    assert!((full_recall - 1.0).abs() < 1e-12);
-    assert!(!no_dups);
-
+fn make_clean_benchmark_fixture(per_publish_total_wall_ms: f64) -> BenchmarkOutput {
     let mut qmap = BTreeMap::new();
     for case in QUERY_CASES {
-        let is_vec_unfiltered = case == "vec_unfiltered";
         qmap.insert(
             case.to_string(),
             QueryCaseMetrics {
@@ -205,16 +249,14 @@ fn recall_deduplicates_hits_and_fails_junit_on_repeated_ids() {
                 p95_ms: 2.0,
                 mean_ms: 1.2,
                 cpu_ms_per_req: 1.1,
-                recall_at_10: if is_vec_unfiltered {
-                    Some(recall)
-                } else if case.starts_with("vec_") {
+                recall_at_10: if case.starts_with("vec_") {
                     Some(1.0)
                 } else {
                     None
                 },
                 non_empty_rate: 1.0,
                 terms_reduced_count: if case == "fts_only" { 2 } else { 0 },
-                duplicate_hits_count: usize::from(is_vec_unfiltered && has_dups),
+                duplicate_hits_count: 0,
             },
         );
     }
@@ -228,12 +270,12 @@ fn recall_deduplicates_hits_and_fails_junit_on_repeated_ids() {
         queries_default: qmap.clone(),
         queries_exact: None,
         burst_per_publish: PerPublishBurstResult {
-            n_ops: 10,
+            n_ops: 125,
             p50_wall_ms: 1.0,
             p95_wall_ms: 2.0,
             graph_txn_ms_p50: 0.5,
             projection_publish_ms_p50: 0.5,
-            total_wall_ms: 10.0,
+            total_wall_ms: per_publish_total_wall_ms,
             p50_cpu_ms: 1.0,
             visibility_lex_ok: 10,
             visibility_vec_ok: 10,
@@ -241,14 +283,14 @@ fn recall_deduplicates_hits_and_fails_junit_on_repeated_ids() {
             disk_planes_after: DiskPlanes::default(),
         },
         burst_batch_publish: BatchPublishBurstResult {
-            n_ops: 10,
+            n_ops: 125,
             p50_wall_ms: 1.0,
             p95_wall_ms: 2.0,
             graph_txn_ms_p50: 0.5,
             projection_publish_ms_p50: 0.2,
             writes_only_wall_ms: 5.0,
             final_checkpoint_ms: 5.0,
-            total_wall_ms: 10.0,
+            total_wall_ms: 250.0,
             flush_generations: 1,
             durable_lag_ms_p50: 5.0,
             durable_lag_ms_p95: 8.0,
@@ -271,16 +313,13 @@ fn recall_deduplicates_hits_and_fails_junit_on_repeated_ids() {
     };
     let rounds = vec![round];
     let summary = build_summary(&rounds);
-    assert_eq!(summary.queries["vec_unfiltered"].duplicate_hits_total, 1);
-    assert_eq!(summary.queries["vec_unfiltered"].recall_at_10, Some(0.1));
-
-    let out = BenchmarkOutput {
+    BenchmarkOutput {
         meta: BenchmarkMeta {
-            hawdb_commit: "neg-fixture".to_string(),
+            hawdb_commit: "fixture".to_string(),
             scale: "1k".to_string(),
             doc_count: 1000,
             rounds: 1,
-            seed: 1,
+            seed: DEFAULT_SEED,
             vector_source: "synthetic-deterministic",
             embedding_dim: 1024,
             disk_deduped_inodes: true,
@@ -312,12 +351,56 @@ fn recall_deduplicates_hits_and_fails_junit_on_repeated_ids() {
         },
         summary,
         rounds,
-    };
+    }
+}
+
+#[test]
+fn recall_deduplicates_hits_and_fails_junit_on_repeated_ids() {
+    let gt: Vec<String> = (0..10).map(|i| format!("doc-{i}")).collect();
+    let repeated_got: Vec<String> = vec!["doc-0".to_string(); 10];
+    let (recall, has_dups) = score_recall_at_k(&repeated_got, &gt);
+    assert!(
+        (recall - 0.1).abs() < 1e-12,
+        "expected 0.1 recall, got {recall}"
+    );
+    assert!(has_dups, "expected duplicate returned IDs to be flagged");
+
+    let (full_recall, no_dups) = score_recall_at_k(&gt, &gt);
+    assert!((full_recall - 1.0).abs() < 1e-12);
+    assert!(!no_dups);
+
+    let mut out = make_clean_benchmark_fixture(1234.5);
+    let m = out.rounds[0]
+        .queries_default
+        .get_mut("vec_unfiltered")
+        .unwrap();
+    m.recall_at_10 = Some(recall);
+    m.duplicate_hits_count = usize::from(has_dups);
+    out.summary = build_summary(&out.rounds);
+
+    assert_eq!(
+        out.summary.queries["vec_unfiltered"].duplicate_hits_total,
+        1
+    );
+    assert_eq!(
+        out.summary.queries["vec_unfiltered"].recall_at_10,
+        Some(0.1)
+    );
+    assert_eq!(out.summary.per_publish_total_wall_ms, 1234.5);
 
     let (cases, all_ok) = evaluate_junit(&out);
     assert!(
         !all_ok,
         "expected duplicate/low-recall fixture to fail gate"
+    );
+    let pp_case = cases
+        .iter()
+        .find(|c| c.name == "burst_write_per_publish")
+        .unwrap();
+    assert!(
+        (pp_case.time_secs - 1.2345).abs() < 1e-6,
+        "expected measured PerPublish total_wall_ms / 1000, got {}",
+        pp_case.time_secs
     );
     let q_case = cases
         .iter()
@@ -328,4 +411,33 @@ fn recall_deduplicates_hits_and_fails_junit_on_repeated_ids() {
     assert!(msg.contains("recall_at_10=0.1 < 0.95"), "msg={msg}");
     let xml = render_junit_xml("hawdb-perf", &cases);
     assert!(xml.contains(r#"failures="1""#), "xml={xml}");
+}
+
+#[test]
+fn evaluate_junit_fails_when_duplicates_only_in_overlay_0_pending() {
+    let mut out = make_clean_benchmark_fixture(500.0);
+    let (_, baseline_ok) = evaluate_junit(&out);
+    assert!(baseline_ok, "baseline fixture must pass all JUnit gates");
+
+    out.rounds[0]
+        .overlay_64
+        .queries_0_pending
+        .get_mut("vec_unfiltered")
+        .unwrap()
+        .duplicate_hits_count = 1;
+
+    let (cases, all_ok) = evaluate_junit(&out);
+    assert!(
+        !all_ok,
+        "duplicates in overlay_64.queries_0_pending must fail gate"
+    );
+    let q_case = cases
+        .iter()
+        .find(|c| c.name == "queries_recall_and_most_selective")
+        .unwrap();
+    let msg = q_case.failure_message.as_deref().unwrap();
+    assert!(
+        msg.contains("round 1 vec_unfiltered duplicate_hits_count=1 > 0"),
+        "msg={msg}"
+    );
 }
