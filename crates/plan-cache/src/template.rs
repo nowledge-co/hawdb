@@ -842,7 +842,7 @@ fn parameter_marker(name: &str, value: &Value, path: &[usize]) -> Value {
     }
 }
 
-fn marker_name_and_path(value: &Value) -> Option<(&str, Vec<usize>)> {
+fn marker_name_and_path(value: &Value) -> Option<(&str, &[Value])> {
     let Value::Map(values) = value else {
         return None;
     };
@@ -855,14 +855,13 @@ fn marker_name_and_path(value: &Value) -> Option<(&str, Vec<usize>)> {
     let Value::List(path) = values.get(PARAMETER_SLOT_PATH_KEY)? else {
         return None;
     };
-    let path = path
+    if !path
         .iter()
-        .map(|index| match index {
-            Value::Int(index) if *index >= 0 => usize::try_from(*index).ok(),
-            _ => None,
-        })
-        .collect::<Option<Vec<_>>>()?;
-    Some((name, path))
+        .all(|index| matches!(index, Value::Int(index) if *index >= 0 && usize::try_from(*index).is_ok()))
+    {
+        return None;
+    }
+    Some((name, path.as_slice()))
 }
 
 fn value_contains_marker(value: &Value, name: &str) -> bool {
@@ -2019,12 +2018,22 @@ fn bind_values(values: &mut [Value], parameters: BindingAction<'_>) -> Result<()
 fn resolve_parameter_marker<'a>(
     parameters: &'a BTreeMap<String, Value>,
     name: &str,
-    path: Vec<usize>,
+    path: &[Value],
 ) -> Result<&'a Value> {
     let mut bound = parameters
         .get(name)
         .ok_or_else(|| HawDBError::Semantic(format!("missing parameter '${name}'")))?;
-    for index in path {
+    for step in path {
+        let Value::Int(index) = step else {
+            return Err(HawDBError::Semantic(format!(
+                "parameter '${name}' changed shape while binding a cached plan"
+            )));
+        };
+        let index = usize::try_from(*index).map_err(|_| {
+            HawDBError::Semantic(format!(
+                "parameter '${name}' changed shape while binding a cached plan"
+            ))
+        })?;
         let Value::List(values) = bound else {
             return Err(HawDBError::Semantic(format!(
                 "parameter '${name}' changed shape while binding a cached plan"

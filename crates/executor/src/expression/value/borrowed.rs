@@ -366,30 +366,69 @@ fn evaluate_scoped<'a>(
             arguments,
             pattern,
         } => {
-            let values = arguments
-                .iter()
-                .map(&evaluate)
-                .collect::<Result<Vec<_>>>()?;
-            for value in &values {
-                if let Value::String(text) = value.as_ref() {
-                    work.charge(text.len())?;
+            if arguments.len() <= 4 {
+                let mut stack_values: [Option<ProjectedValue<'_>>; 4] = [None, None, None, None];
+                for (slot, argument) in stack_values.iter_mut().zip(arguments.iter()) {
+                    *slot = Some(evaluate(argument)?);
                 }
+                let mut stack_refs: [&Value; 4] = [&Value::Null; 4];
+                for (dest, slot) in stack_refs
+                    .iter_mut()
+                    .zip(stack_values.iter())
+                    .take(arguments.len())
+                {
+                    let value_ref = slot.as_ref().expect("evaluated argument").as_ref();
+                    if let Value::String(text) = value_ref {
+                        work.charge(text.len())?;
+                    }
+                    *dest = value_ref;
+                }
+                let mut allocation = account
+                    .map(|a| a.reserve(std::mem::size_of::<Value>()))
+                    .transpose()?;
+                let value = function.apply_prepared(
+                    &stack_refs[..arguments.len()],
+                    pattern.as_deref(),
+                    |bytes| {
+                        work.charge(bytes.saturating_add(1))?;
+                        match &mut allocation {
+                            Some(lease) => lease.grow(bytes),
+                            None => work.charge_unaccounted(bytes),
+                        }
+                    },
+                )?;
+                Ok(ProjectedValue {
+                    value: Cow::Owned(value),
+                    _allocation: allocation,
+                })
+            } else {
+                let values = arguments
+                    .iter()
+                    .map(&evaluate)
+                    .collect::<Result<Vec<_>>>()?;
+                let mut refs = Vec::with_capacity(values.len());
+                for value in &values {
+                    let value_ref = value.as_ref();
+                    if let Value::String(text) = value_ref {
+                        work.charge(text.len())?;
+                    }
+                    refs.push(value_ref);
+                }
+                let mut allocation = account
+                    .map(|a| a.reserve(std::mem::size_of::<Value>()))
+                    .transpose()?;
+                let value = function.apply_prepared(&refs, pattern.as_deref(), |bytes| {
+                    work.charge(bytes.saturating_add(1))?;
+                    match &mut allocation {
+                        Some(lease) => lease.grow(bytes),
+                        None => work.charge_unaccounted(bytes),
+                    }
+                })?;
+                Ok(ProjectedValue {
+                    value: Cow::Owned(value),
+                    _allocation: allocation,
+                })
             }
-            let refs = values.iter().map(AsRef::as_ref).collect::<Vec<_>>();
-            let mut allocation = account
-                .map(|a| a.reserve(std::mem::size_of::<Value>()))
-                .transpose()?;
-            let value = function.apply_prepared(&refs, pattern.as_deref(), |bytes| {
-                work.charge(bytes.saturating_add(1))?;
-                match &mut allocation {
-                    Some(lease) => lease.grow(bytes),
-                    None => work.charge_unaccounted(bytes),
-                }
-            })?;
-            Ok(ProjectedValue {
-                value: Cow::Owned(value),
-                _allocation: allocation,
-            })
         }
         ProjectionExpression::Conversion { function, argument } => {
             conversion(*function, evaluate(argument)?.as_ref(), account, work)
@@ -825,9 +864,27 @@ fn evaluate_scoped<'a>(
             let name_matches =
                 match binding_property(binding, &expression.variable, &expression.name_property) {
                     Some(Value::String(name)) => {
-                        let lowered = lowered(name, account)?;
-                        lowered.as_ref() == &expression.raw_query
-                            || lowered.as_ref() == &expression.normalized_query
+                        if name.is_ascii() {
+                            let matches_value = |target: &Value| {
+                                matches!(
+                                    target,
+                                    Value::String(expected)
+                                        if name.len() == expected.len()
+                                            && name
+                                                .bytes()
+                                                .zip(expected.bytes())
+                                                .all(|(actual, expected)| {
+                                                    actual.to_ascii_lowercase() == expected
+                                                })
+                                )
+                            };
+                            matches_value(&expression.raw_query)
+                                || matches_value(&expression.normalized_query)
+                        } else {
+                            let lowered = lowered(name, account)?;
+                            lowered.as_ref() == &expression.raw_query
+                                || lowered.as_ref() == &expression.normalized_query
+                        }
                     }
                     None | Some(Value::Null) => false,
                     Some(value) => {

@@ -121,7 +121,40 @@ pub(crate) fn push_borrowed_projection_filtered<'a>(
 }
 
 const SMALL_PROJECTION_CAPACITY: usize = 8;
-type SmallProjectionValues<'a> = Vec<ProjectedValue<'a>>;
+
+struct SmallProjectionValues<'a> {
+    slots: [Option<ProjectedValue<'a>>; SMALL_PROJECTION_CAPACITY],
+    len: usize,
+}
+
+impl<'a> SmallProjectionValues<'a> {
+    fn new() -> Self {
+        Self {
+            slots: std::array::from_fn(|_| None),
+            len: 0,
+        }
+    }
+
+    fn push(&mut self, value: ProjectedValue<'a>) {
+        debug_assert!(self.len < SMALL_PROJECTION_CAPACITY);
+        self.slots[self.len] = Some(value);
+        self.len += 1;
+    }
+
+    fn iter(&self) -> impl Iterator<Item = &ProjectedValue<'a>> {
+        self.slots[..self.len].iter().map(|slot| {
+            slot.as_ref()
+                .expect("SmallProjectionValues slot initialized")
+        })
+    }
+
+    fn into_iter(self) -> impl Iterator<Item = ProjectedValue<'a>> {
+        self.slots
+            .into_iter()
+            .take(self.len)
+            .map(|slot| slot.expect("SmallProjectionValues slot initialized"))
+    }
+}
 
 /// Validated small, simple projections with unique output names.
 /// Duplicate aliases retain the general projection's suffix allocation rules.
@@ -158,7 +191,7 @@ impl<'plan> SmallBorrowedProjection<'plan> {
             // Preserve the existing conservative workspace allowance, including
             // its refusal boundary, while avoiding its temporary owned map.
             preparation_bytes: projection_preparation_bytes(items, None).max(
-                std::mem::size_of::<SmallProjectionValues<'_>>().saturating_add(
+                std::mem::size_of::<Vec<ProjectedValue<'_>>>().saturating_add(
                     items
                         .len()
                         .saturating_mul(std::mem::size_of::<ProjectedValue<'_>>()),
@@ -180,7 +213,7 @@ impl<'plan> SmallBorrowedProjection<'plan> {
             output,
             || {
                 let layout = working.reserve(self.preparation_bytes)?;
-                let mut values: SmallProjectionValues<'a> = Vec::with_capacity(self.items.len());
+                let mut values = SmallProjectionValues::new();
                 for item in self.items {
                     values.push(evaluate(&item.expression)?);
                 }
@@ -191,7 +224,7 @@ impl<'plan> SmallBorrowedProjection<'plan> {
                     &empty,
                     self.items
                         .iter()
-                        .zip(values)
+                        .zip(values.iter())
                         .map(|(item, value)| (item.name.as_str(), value.as_ref())),
                 )
             },
@@ -223,7 +256,7 @@ impl<'plan> SmallBorrowedProjection<'plan> {
             output,
             || {
                 let layout = working.reserve(self.preparation_bytes)?;
-                let mut values: SmallProjectionValues<'a> = Vec::with_capacity(self.items.len());
+                let mut values = SmallProjectionValues::new();
                 for item in self.items {
                     values.push(evaluate(&item.expression)?);
                 }
@@ -234,7 +267,7 @@ impl<'plan> SmallBorrowedProjection<'plan> {
                     &empty,
                     self.items
                         .iter()
-                        .zip(values)
+                        .zip(values.iter())
                         .map(|(item, value)| (item.name.as_str(), value.as_ref())),
                 )
             },
