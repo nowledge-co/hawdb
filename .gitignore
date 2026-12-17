@@ -32,3 +32,4 @@ gha-creds-*.json
 /doc/build/
 /doc/.docusaurus/
 /doc/.cache-loader/
+/doc/.wrangler/

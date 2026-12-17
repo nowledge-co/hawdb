@@ -2,6 +2,7 @@
   "$schema": "node_modules/wrangler/config-schema.json",
   "name": "hawdb-docs",
   "compatibility_date": "2026-12-17",
+  "preview_urls": true,
   "assets": {
     "directory": "./build",
     "not_found_handling": "404-page",
