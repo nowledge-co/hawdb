@@ -725,6 +725,7 @@ fn cleanup_uses_one_captured_namespace_with_scratch_probe(retry: bool, check_scr
         retained_rabitq: current.rabitq_generations,
         out_of_core_discovery_failed: false,
         rabitq_discovery_failed: false,
+        unnumbered_resident_aliases_obsolete: false,
     };
     let foreign_directory_before = std::fs::metadata(&fixture.root)
         .unwrap()

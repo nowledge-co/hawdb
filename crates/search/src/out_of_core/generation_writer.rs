@@ -1800,13 +1800,18 @@ pub(super) fn retire_resident_snapshot_after_publish(
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
         Err(error) => return Err(error.into()),
     }
+    if !super::captured_selectors_allow_retiring_resident_aliases(publication) {
+        return Ok(false);
+    }
     publication.with_eviction_unlink_lock(|| -> Result<()> {
         publication.with_captured_directory(|directory| -> Result<()> {
             let context = directory.operation_context();
-            match directory.remove_child(&context, crate::SEARCH_SNAPSHOT_FILE) {
-                Ok(()) => {}
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                Err(error) => return Err(error.into()),
+            for alias in super::RESIDENT_COMPATIBILITY_ALIASES {
+                match directory.remove_child(&context, alias) {
+                    Ok(()) => {}
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(error) => return Err(error.into()),
+                }
             }
             for entry in std::fs::read_dir(root)? {
                 let entry = entry?;

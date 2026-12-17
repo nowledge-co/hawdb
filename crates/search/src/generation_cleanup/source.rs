@@ -61,6 +61,10 @@ impl<'a> VerifiedRetention<'a> {
                     out_of_core_discovery_failed: false,
                     rabitq_discovery_failed: !resident_vector_absence_verified
                         && (!resident_vector_receipt_verified || rabitq.is_none()),
+                    unnumbered_resident_aliases_obsolete:
+                        crate::out_of_core::captured_selectors_allow_retiring_resident_aliases(
+                            publication,
+                        ),
                 }
             });
         Ok(Self {
@@ -144,6 +148,18 @@ impl<'a> CleanupSource<'a> {
     ) -> Option<io::Result<()>> {
         self.publication.with_eviction_unlink_lock(|| {
             if self.publication.protects(candidate.artifact_key()) {
+                None
+            } else {
+                Some(remove())
+            }
+        })
+    }
+    pub(super) fn try_remove_unnumbered_alias(
+        &self,
+        remove: impl FnOnce() -> io::Result<()>,
+    ) -> Option<io::Result<()>> {
+        self.publication.with_eviction_unlink_lock(|| {
+            if self.publication.has_readers() {
                 None
             } else {
                 Some(remove())

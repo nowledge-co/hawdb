@@ -6936,6 +6936,83 @@ fn publish_out_of_core_projection(
     })
 }
 
+/// Unnumbered v1 compatibility alias filenames linked alongside a resident
+/// snapshot by [`resident_aliases`]. Safe to retire only once no active or
+/// retained fallback selector relies on a resident snapshot or names them.
+pub(crate) const RESIDENT_COMPATIBILITY_ALIASES: [&str; 4] = [
+    crate::SEARCH_SNAPSHOT_FILE,
+    SEARCH_SEGMENT_PAYLOAD_FILE,
+    SEARCH_SEGMENT_DESCRIPTOR_FILE,
+    MANIFEST_FILE,
+];
+
+pub(crate) fn is_resident_compatibility_alias(name: &str) -> bool {
+    RESIDENT_COMPATIBILITY_ALIASES.contains(&name)
+}
+
+fn manifest_allows_retiring_resident_aliases(manifest: &SearchOutOfCoreManifestBody) -> bool {
+    manifest.resident_snapshot.is_none()
+        && manifest.resident_snapshot_absent
+        && !manifest.segments.iter().any(|segment| {
+            [
+                segment.descriptor_file.as_str(),
+                segment.payload_file.as_str(),
+                segment.metadata_payload_file.as_str(),
+                segment.vector_payload_file.as_str(),
+                segment.layout_file.as_str(),
+                segment.lexical_manifest_file.as_str(),
+            ]
+            .into_iter()
+            .chain(segment.rabitq_artifact_file.as_deref())
+            .any(is_resident_compatibility_alias)
+        })
+        && !manifest
+            .mutation_runs
+            .iter()
+            .any(|run| is_resident_compatibility_alias(&run.file))
+}
+
+/// Returns `true` only when no reader holds `publication`, the active selector
+/// exists and decodes cleanly, and every present selector (active, `.prev`,
+/// `.synced`) proves `resident_snapshot` is absent and names none of the
+/// unnumbered compatibility aliases.
+pub(crate) fn captured_selectors_allow_retiring_resident_aliases(
+    publication: &SearchProjectionPublishLease,
+) -> bool {
+    if publication.has_readers() {
+        return false;
+    }
+    let read_selector = |name: &str| -> Result<Option<SearchOutOfCoreManifestBody>> {
+        let file = match publication.open_captured_child(name) {
+            Ok(file) => file,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(error.into()),
+        };
+        let bytes = crate::bounded_file::read_bounded_open_file(
+            file,
+            name,
+            MAX_OUT_OF_CORE_MANIFEST_BYTES,
+        )?;
+        SearchOutOfCoreManifestBody::decode(&bytes).map(Some)
+    };
+    let Ok(Some(active)) = read_selector(OUT_OF_CORE_MANIFEST_FILE) else {
+        return false;
+    };
+    if !manifest_allows_retiring_resident_aliases(&active) {
+        return false;
+    }
+    for fallback in [PREVIOUS_MANIFEST_FILE, SYNCED_MANIFEST_FILE] {
+        match read_selector(fallback) {
+            Ok(Some(manifest)) if !manifest_allows_retiring_resident_aliases(&manifest) => {
+                return false;
+            }
+            Ok(Some(_) | None) => {}
+            Err(_) => return false,
+        }
+    }
+    true
+}
+
 /// Current (unsuffixed) names and the generation names they alias, in the
 /// order a resident checkpoint installs them after its selector.
 fn resident_aliases(generation: u64) -> [(&'static str, String); 4] {
