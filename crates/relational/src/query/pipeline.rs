@@ -888,26 +888,22 @@ fn bind_multi_predicates_for_output_schema(
 }
 
 pub(super) fn typed_row_set_locator(row: &BoundRow<'_>) -> Result<RelationalRowSetLocator> {
-    row.bindings
-        .iter()
-        .enumerate()
-        .map(|(table_id, binding)| {
-            binding
-                .primary_key()
-                .cloned()
-                .map(|primary_key| {
-                    u32::try_from(table_id)
-                        .map(|table_id| RelationalRowLocator::new(table_id, primary_key))
-                        .map_err(|_| {
-                            HawDBError::Execution(
-                                "typed relational locator table count exceeds u32".to_string(),
-                            )
-                        })
-                })
-                .transpose()
-        })
-        .collect::<Result<Vec<_>>>()
-        .map(RelationalRowSetLocator::new)
+    let mut locators = Vec::with_capacity(row.bindings.len());
+    for (table_id, binding) in row.bindings.iter().enumerate() {
+        let locator = match binding.primary_key() {
+            Some(primary_key) => {
+                let table_id = u32::try_from(table_id).map_err(|_| {
+                    HawDBError::Execution(
+                        "typed relational locator table count exceeds u32".to_string(),
+                    )
+                })?;
+                Some(RelationalRowLocator::new(table_id, primary_key.clone()))
+            }
+            None => None,
+        };
+        locators.push(locator);
+    }
+    Ok(RelationalRowSetLocator::new(locators))
 }
 
 pub(super) fn project_typed_locator(
