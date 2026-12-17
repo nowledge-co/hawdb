@@ -1,0 +1,84 @@
+name: Docs
+
+on:
+  pull_request:
+    paths:
+      - 'doc/**'
+      - 'scripts/generate-docs.py'
+      - 'scripts/generate-docs.test.py'
+      - 'Cargo.toml'
+      - 'src/api/config.rs'
+      - 'crates/core/src/logical_type.rs'
+      - 'crates/core/src/string_function.rs'
+      - 'crates/core/src/numeric_function.rs'
+      - 'crates/core/src/list_function.rs'
+      - 'crates/core/src/conversion_function.rs'
+      - 'docs/persistent-format.lock'
+      - 'docs/query-limit-reports.json'
+      - '.github/workflows/docs.yml'
+  push:
+    branches: [main]
+    paths:
+      - 'doc/**'
+      - 'scripts/generate-docs.py'
+      - 'Cargo.toml'
+      - 'src/api/config.rs'
+      - 'crates/core/src/logical_type.rs'
+      - 'crates/core/src/string_function.rs'
+      - 'crates/core/src/numeric_function.rs'
+      - 'crates/core/src/list_function.rs'
+      - 'crates/core/src/conversion_function.rs'
+      - 'docs/persistent-format.lock'
+      - 'docs/query-limit-reports.json'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: docs-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Verify generated reference docs
+        run: |
+          python3 scripts/generate-docs.test.py
+          python3 scripts/generate-docs.py --check
+
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 10
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: 'pnpm'
+          cache-dependency-path: doc/pnpm-lock.yaml
+
+      - name: Install docs dependencies
+        working-directory: doc
+        run: pnpm install --frozen-lockfile
+
+      - name: Typecheck docs
+        working-directory: doc
+        run: pnpm typecheck
+
+      - name: Build docs
+        working-directory: doc
+        run: pnpm build
+
+      - name: Verify GEO and SEO build outputs
+        run: |
+          test -f doc/build/sitemap.xml
+          test -f doc/build/robots.txt
+          test -f doc/build/404.html
+          test -f doc/build/llms.txt
+          test -f doc/build/llms-full.txt

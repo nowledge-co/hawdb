@@ -29,6 +29,13 @@ excludes = [
     "**/_build/**",
     "**/.mooncakes/**",
     "examples/wasm-playground/pkg/**",
+    # Docusaurus dependencies, build outputs, JSONC config, and static assets.
+    "doc/node_modules/**",
+    "doc/build/**",
+    "doc/.docusaurus/**",
+    "doc/.cache-loader/**",
+    "doc/wrangler.jsonc",
+    "doc/static/img/**",
 ]
 
 [[rules]]

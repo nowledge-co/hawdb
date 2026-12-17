@@ -1,0 +1,231 @@
+/*
+ * Copyright 2026 Nowledge
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+.hero {
+  position: relative;
+  overflow: hidden;
+  padding: 4.25rem 1.5rem 3.5rem;
+  border-bottom: 2px solid var(--haw-line);
+  background: var(--haw-ground);
+}
+
+.heroInner {
+  max-width: 72rem;
+  margin: 0 auto;
+  display: grid;
+  gap: 1.5rem;
+}
+
+.eyebrow {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.5rem;
+  justify-self: start;
+  padding: 0.35rem 0.7rem;
+  border: 2px solid var(--haw-line);
+  border-radius: 0.35rem;
+  background: var(--haw-mint);
+  color: var(--haw-ink);
+  font-family: var(--ifm-font-family-monospace);
+  font-size: 0.75rem;
+  font-weight: 700;
+  letter-spacing: 0.05em;
+  text-transform: uppercase;
+  box-shadow: 3px 3px 0 var(--haw-line);
+}
+
+.title {
+  margin: 0;
+  max-width: 18ch;
+  font-size: clamp(2.25rem, 5vw, 3.75rem);
+  line-height: 1.06;
+  letter-spacing: -0.03em;
+  color: var(--haw-ink);
+}
+
+.titleAccent {
+  color: var(--haw-accent);
+}
+
+.lead {
+  margin: 0;
+  max-width: 62ch;
+  font-size: 1.125rem;
+  line-height: 1.65;
+  color: var(--haw-ink-muted);
+}
+
+.actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.85rem;
+  margin-top: 0.25rem;
+}
+
+.btnPrimary,
+.btnSecondary {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 0.7rem 1.25rem;
+  border: 2px solid var(--haw-line);
+  border-radius: 0.55rem;
+  font-family: var(--ifm-heading-font-family);
+  font-weight: 700;
+  font-size: 0.95rem;
+  text-decoration: none;
+  box-shadow: 4px 4px 0 var(--haw-line);
+  transition: transform 0.12s ease, box-shadow 0.12s ease;
+}
+
+.btnPrimary {
+  background: var(--haw-accent);
+  color: #fffaf1;
+}
+
+.btnPrimary:hover {
+  color: #fffaf1;
+  background: var(--haw-accent-strong);
+  transform: translate(-1px, -1px);
+  box-shadow: 5px 5px 0 var(--haw-line);
+  text-decoration: none;
+}
+
+.btnSecondary {
+  background: var(--haw-surface);
+  color: var(--haw-ink);
+}
+
+.btnSecondary:hover {
+  color: var(--haw-ink);
+  background: var(--haw-sun-soft);
+  transform: translate(-1px, -1px);
+  box-shadow: 5px 5px 0 var(--haw-line);
+  text-decoration: none;
+}
+
+.section {
+  max-width: 72rem;
+  margin: 0 auto;
+  padding: 3rem 1.5rem;
+}
+
+.sectionHeading {
+  margin: 0 0 1.25rem;
+  font-size: 1.5rem;
+}
+
+.grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(16rem, 1fr));
+  gap: 1.15rem;
+}
+
+.card {
+  display: grid;
+  align-content: start;
+  gap: 0.65rem;
+  padding: 1.25rem;
+  border: 2px solid var(--haw-line);
+  border-radius: 0.75rem;
+  background: var(--haw-surface);
+  color: var(--haw-ink);
+  text-decoration: none;
+  box-shadow: 4px 4px 0 var(--haw-line);
+  transition: transform 0.12s ease, box-shadow 0.12s ease;
+}
+
+.card:hover {
+  color: var(--haw-ink);
+  text-decoration: none;
+  transform: translate(-2px, -2px);
+  box-shadow: 6px 6px 0 var(--haw-line);
+}
+
+.toneSun {
+  background: var(--haw-sun-soft);
+}
+
+.toneLilac {
+  background: var(--haw-lilac-soft);
+}
+
+.toneMint {
+  background: var(--haw-mint);
+}
+
+.toneSky {
+  background: var(--haw-sky);
+}
+
+.toneCoral {
+  background: var(--haw-coral-soft);
+}
+
+.cardTag {
+  justify-self: start;
+  padding: 0.2rem 0.5rem;
+  border: 2px solid var(--haw-line);
+  border-radius: 0.25rem;
+  background: var(--haw-surface);
+  font-family: var(--ifm-font-family-monospace);
+  font-size: 0.7rem;
+  font-weight: 700;
+  letter-spacing: 0.05em;
+  text-transform: uppercase;
+}
+
+.cardTitle {
+  margin: 0;
+  font-size: 1.1rem;
+  line-height: 1.3;
+}
+
+.cardBody {
+  margin: 0;
+  font-size: 0.92rem;
+  line-height: 1.55;
+  color: var(--haw-ink-muted);
+}
+
+.aiBanner {
+  margin-top: 0.5rem;
+  padding: 1.25rem 1.5rem;
+  border: 2px solid var(--haw-line);
+  border-radius: 0.75rem;
+  background: var(--haw-surface);
+  box-shadow: 4px 4px 0 var(--haw-lilac);
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 1rem;
+}
+
+.aiBanner p {
+  margin: 0;
+  max-width: 58ch;
+  color: var(--haw-ink-muted);
+  font-size: 0.95rem;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .btnPrimary,
+  .btnSecondary,
+  .card {
+    transition: none;
+  }
+}
