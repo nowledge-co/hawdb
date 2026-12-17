@@ -1173,16 +1173,14 @@ impl EmbeddedStoreHandle {
         &self,
         policy: Option<crate::DiskCapacityPolicy>,
     ) -> Result<()> {
-        self.write_store()?.set_disk_capacity_policy(policy);
-        Ok(())
+        self.write_store()?.set_disk_capacity_policy(policy)
     }
 
     pub fn set_disk_capacity_observer(
         &self,
         observer: Option<Arc<dyn crate::DiskCapacityObserver>>,
     ) -> Result<()> {
-        self.write_store()?.set_disk_capacity_observer(observer);
-        Ok(())
+        self.write_store()?.set_disk_capacity_observer(observer)
     }
 
     pub fn disk_capacity_snapshot(&self) -> Result<Option<crate::DiskCapacitySnapshot>> {

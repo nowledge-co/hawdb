@@ -3485,17 +3485,20 @@ impl EmbeddedStore {
         self.graph.database().disk_capacity_policy()
     }
 
-    pub fn set_disk_capacity_policy(&mut self, policy: Option<crate::DiskCapacityPolicy>) {
-        self.graph.database_mut().set_disk_capacity_policy(policy);
+    pub fn set_disk_capacity_policy(
+        &mut self,
+        policy: Option<crate::DiskCapacityPolicy>,
+    ) -> Result<()> {
+        self.graph.database_mut().set_disk_capacity_policy(policy)
     }
 
     pub fn set_disk_capacity_observer(
         &mut self,
         observer: Option<Arc<dyn crate::DiskCapacityObserver>>,
-    ) {
+    ) -> Result<()> {
         self.graph
             .database_mut()
-            .set_disk_capacity_observer(observer);
+            .set_disk_capacity_observer(observer)
     }
 
     pub fn disk_capacity_snapshot(&self) -> Result<Option<crate::DiskCapacitySnapshot>> {

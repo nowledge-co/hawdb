@@ -479,27 +479,29 @@ impl Database {
     pub fn set_disk_capacity_policy(
         &mut self,
         policy: Option<hawdb_storage::pressure::DiskCapacityPolicy>,
-    ) {
-        self.config.disk_capacity_policy = policy;
-        if let Some(mut runtime) = self.runtime.peek_mut() {
+    ) -> Result<()> {
+        if let Some(mut runtime) = self.runtime.try_peek_mut()? {
             runtime.store.set_disk_capacity_policy(policy);
         }
         if let Some(pending) = self.runtime.pending_mut() {
             pending.config.disk_capacity_policy = policy;
         }
+        self.config.disk_capacity_policy = policy;
+        Ok(())
     }
 
     pub fn set_disk_capacity_observer(
         &mut self,
         observer: Option<Arc<dyn hawdb_storage::pressure::DiskCapacityObserver>>,
-    ) {
-        if let Some(runtime) = self.runtime.peek() {
+    ) -> Result<()> {
+        if let Some(runtime) = self.runtime.try_peek()? {
             runtime.store.set_disk_capacity_observer(observer.clone());
         }
         if let Some(pending) = self.runtime.pending_mut() {
             pending.disk_capacity_observer = observer.clone();
         }
         self.disk_capacity_observer = observer;
+        Ok(())
     }
 
     pub fn disk_capacity_snapshot(

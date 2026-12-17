@@ -72,18 +72,22 @@ fn oversized_single_request_refusal_does_not_latch_global_wal_hysteresis() {
 
     let root = unique_embedded_store_test_dir("disk_capacity_single_request_no_latch");
     let options =
-        EmbeddedStoreOpenOptions::graph_only(root.join("graph"), GraphMode::WritableCutover)
-            .with_disk_capacity_policy(DiskCapacityPolicy::new(1, 2, 3, None).unwrap());
+        EmbeddedStoreOpenOptions::graph_only(root.join("graph"), GraphMode::WritableCutover);
     let (handle, _) = EmbeddedStoreHandle::open_with_options(options).unwrap();
+    // Install the synthetic sample before enabling the uncapped policy so the
+    // test is independent of the host disk's ambient free percentage.
+    handle
+        .set_disk_capacity_sample_override(Some(Some((2_500_000, 100_000_000))))
+        .unwrap();
+    handle
+        .set_disk_capacity_policy(Some(DiskCapacityPolicy::new(1, 2, 3, None).unwrap()))
+        .unwrap();
     let observer = Arc::new(RecordingDiskCapacityObserver::default());
     handle
         .set_disk_capacity_observer(Some(observer.clone()))
         .unwrap();
 
     // Volume is at 2.5% (Healthy, between warning 2% and recovery 3%).
-    handle
-        .set_disk_capacity_sample_override(Some(Some((2_500_000, 100_000_000))))
-        .unwrap();
     assert_eq!(
         handle.disk_capacity_snapshot().unwrap().unwrap().state,
         DiskCapacityState::Healthy

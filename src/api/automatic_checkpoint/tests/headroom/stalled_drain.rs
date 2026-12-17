@@ -153,3 +153,135 @@ fn stalled_drain_keeps_writers_below_the_limit_and_refuses_them_busy() {
         rows
     );
 }
+
+#[cfg(feature = "test-support")]
+#[test]
+fn stalled_drain_refuses_disk_capacity_policy_update_without_splitting_config_and_store() {
+    use crate::{DiskCapacityErrorKind, DiskCapacityPolicy, DiskCapacityRecovery};
+
+    let fixture = Fixture::new();
+    let (mut db, suspension, mut next) = seeded(&fixture);
+    assert_eq!(db.disk_capacity_policy(), None);
+    assert_eq!(
+        db.runtime.peek().unwrap().store.disk_capacity_policy(),
+        None
+    );
+
+    let control = db.runtime.checkpoint_control_for_test();
+    let (probe, paused, resume) = pause();
+    let (waiting, fenced) = mpsc::channel();
+    {
+        let mut state = control.lock().unwrap();
+        state.catch_up_probe = Some(probe);
+        state.frontend_wait_probe = Some(waiting);
+    }
+    drop(suspension);
+    paused.recv_timeout(Duration::from_secs(15)).unwrap();
+
+    // Drive writes until the capacity fence engages, then expire that write's
+    // wait with the controlled clock so the fence stays active while catch-up
+    // remains paused.
+    let (finished, outcome) = mpsc::channel();
+    let writer = std::thread::spawn(move || {
+        let error = loop {
+            if let Err(error) = create(&mut db, next) {
+                break error;
+            }
+            next += 1;
+            assert!(next < 320, "the writer was never fenced");
+        };
+        finished.send(()).unwrap();
+        (db, next, error)
+    });
+    let waits = || control.lock().unwrap().report.capacity_fence_waits;
+    while waits() == 0 {
+        assert_eq!(
+            fenced.recv_timeout(Duration::from_secs(15)).unwrap(),
+            Phase::Preparing
+        );
+    }
+    let mut now = Instant::now();
+    control.set_frontend_time(now);
+    now += PREPARATION_CAPACITY_WAIT_LIMIT;
+    control.set_frontend_time(now);
+    outcome.recv_timeout(Duration::from_secs(15)).unwrap();
+    let (mut db, next, write_error) = writer.join().unwrap();
+    assert!(
+        matches!(
+            write_error,
+            HawDBError::BranchBusy {
+                resource: AUTOMATIC_CHECKPOINT_CAPACITY,
+                ..
+            }
+        ),
+        "{write_error:?}"
+    );
+
+    // While the stalled drain still holds the fence, updating the disk-capacity
+    // policy must fail with retryable BranchBusy and leave both Database config
+    // and live GraphStore policy unchanged (no silent split-brain).
+    while fenced.try_recv().is_ok() {}
+    let policy = DiskCapacityPolicy::new(1, 2, 3, None).unwrap();
+    let (policy_done, policy_outcome) = mpsc::channel();
+    let updater = std::thread::spawn(move || {
+        let result = db.set_disk_capacity_policy(Some(policy));
+        policy_done.send(()).unwrap();
+        (db, result)
+    });
+    assert_eq!(
+        fenced.recv_timeout(Duration::from_secs(15)).unwrap(),
+        Phase::Preparing
+    );
+    now += PREPARATION_CAPACITY_WAIT_LIMIT;
+    control.set_frontend_time(now);
+    policy_outcome
+        .recv_timeout(Duration::from_secs(15))
+        .unwrap();
+    let (mut db, update_result) = updater.join().unwrap();
+    let update_error = update_result.unwrap_err();
+    assert!(
+        matches!(
+            update_error,
+            HawDBError::BranchBusy {
+                resource: AUTOMATIC_CHECKPOINT_CAPACITY,
+                ..
+            }
+        ),
+        "{update_error:?}"
+    );
+    assert!(update_error.is_retryable());
+    assert_eq!(db.disk_capacity_policy(), None);
+    assert_eq!(
+        db.runtime.peek().unwrap().store.disk_capacity_policy(),
+        None
+    );
+
+    // Release the drain, let publication finish, then retry policy installation.
+    control.lock().unwrap().catch_up_probe = None;
+    resume.send(()).unwrap();
+    wait_for(&db, |report| report.completed_checkpoints >= 1);
+
+    db.set_disk_capacity_policy(Some(policy)).unwrap();
+    assert_eq!(db.disk_capacity_policy(), Some(policy));
+    assert_eq!(
+        db.runtime.peek().unwrap().store.disk_capacity_policy(),
+        Some(policy)
+    );
+
+    // The installed policy must actively refuse WAL writes under a Stopped sample,
+    // then admit them again once space recovers.
+    db.set_disk_capacity_sample_override(Some(Some((500_000, 100_000_000))));
+    let stopped_error = create(&mut db, next).unwrap_err();
+    assert!(
+        matches!(
+            stopped_error,
+            HawDBError::DiskCapacity(ref error)
+                if error.kind == DiskCapacityErrorKind::Admission
+                    && error.recovery == DiskCapacityRecovery::RetryAfterSpaceAvailable
+        ),
+        "{stopped_error:?}"
+    );
+
+    db.set_disk_capacity_sample_override(Some(Some((5_000_000, 100_000_000))));
+    create(&mut db, next).unwrap();
+}
