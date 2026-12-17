@@ -1165,6 +1165,41 @@ impl EmbeddedStoreHandle {
         Ok(())
     }
 
+    pub fn disk_capacity_policy(&self) -> Result<Option<crate::DiskCapacityPolicy>> {
+        Ok(self.read_store()?.disk_capacity_policy())
+    }
+
+    pub fn set_disk_capacity_policy(
+        &self,
+        policy: Option<crate::DiskCapacityPolicy>,
+    ) -> Result<()> {
+        self.write_store()?.set_disk_capacity_policy(policy);
+        Ok(())
+    }
+
+    pub fn set_disk_capacity_observer(
+        &self,
+        observer: Option<Arc<dyn crate::DiskCapacityObserver>>,
+    ) -> Result<()> {
+        self.write_store()?.set_disk_capacity_observer(observer);
+        Ok(())
+    }
+
+    pub fn disk_capacity_snapshot(&self) -> Result<Option<crate::DiskCapacitySnapshot>> {
+        self.read_store()?.disk_capacity_snapshot()
+    }
+
+    #[cfg(feature = "test-support")]
+    #[doc(hidden)]
+    pub fn set_disk_capacity_sample_override(
+        &self,
+        sample: Option<Option<(u64, u64)>>,
+    ) -> Result<()> {
+        self.write_store()?
+            .set_disk_capacity_sample_override(sample);
+        Ok(())
+    }
+
     pub fn query_with_report_options(
         &self,
         cypher: &str,

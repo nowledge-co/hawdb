@@ -59,6 +59,8 @@ pub(super) struct DeferredBranchAdmission {
     pub(super) durability: DurabilityPolicy,
     pub(super) scheduler: LocalQosScheduler,
     pub(super) telemetry: Option<Arc<dyn TelemetrySink>>,
+    pub(super) disk_capacity_observer:
+        Option<Arc<dyn hawdb_storage::pressure::DiskCapacityObserver>>,
     pub(super) governor: Option<hawdb_qos::RuntimeGovernor>,
 }
 
@@ -706,6 +708,11 @@ fn recover_default_branch(
         &mut candidate.runtime.get_mut()?.store,
         pending.telemetry.clone(),
     );
+    candidate
+        .runtime
+        .get_mut()?
+        .store
+        .set_disk_capacity_observer(pending.disk_capacity_observer.clone());
     let admitted = candidate.runtime.into_admitted()?;
     let retirement = if pending.config.read_only {
         None

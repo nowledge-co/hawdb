@@ -597,6 +597,15 @@ impl EmbeddedStoreOpenOptions {
         self
     }
 
+    /// Configures the opt-in volume disk-capacity admission policy without
+    /// replacing other fields in [`Self::database_config`].
+    pub fn with_disk_capacity_policy(mut self, policy: crate::DiskCapacityPolicy) -> Self {
+        self.database_config
+            .get_or_insert_with(DatabaseConfig::default)
+            .disk_capacity_policy = Some(policy);
+        self
+    }
+
     /// Declares, once for this open, the relational tables whose rows never
     /// feed the search projection, for example host import bookkeeping such as
     /// `content_migration_state`. Only
@@ -3470,6 +3479,35 @@ impl EmbeddedStore {
         if let Some(search_projection) = self.search_projection_mut() {
             search_projection.set_telemetry_sink(telemetry);
         }
+    }
+
+    pub fn disk_capacity_policy(&self) -> Option<crate::DiskCapacityPolicy> {
+        self.graph.database().disk_capacity_policy()
+    }
+
+    pub fn set_disk_capacity_policy(&mut self, policy: Option<crate::DiskCapacityPolicy>) {
+        self.graph.database_mut().set_disk_capacity_policy(policy);
+    }
+
+    pub fn set_disk_capacity_observer(
+        &mut self,
+        observer: Option<Arc<dyn crate::DiskCapacityObserver>>,
+    ) {
+        self.graph
+            .database_mut()
+            .set_disk_capacity_observer(observer);
+    }
+
+    pub fn disk_capacity_snapshot(&self) -> Result<Option<crate::DiskCapacitySnapshot>> {
+        self.graph.database().disk_capacity_snapshot()
+    }
+
+    #[cfg(feature = "test-support")]
+    #[doc(hidden)]
+    pub fn set_disk_capacity_sample_override(&mut self, sample: Option<Option<(u64, u64)>>) {
+        self.graph
+            .database_mut()
+            .set_disk_capacity_sample_override(sample);
     }
 
     pub fn storage_recovery_report(&self) -> Result<EmbeddedStorageRecoveryReport> {

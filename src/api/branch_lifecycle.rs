@@ -573,6 +573,7 @@ impl Database {
             candidate.set_runtime_governor(governor.clone());
         }
         candidate.set_telemetry_sink(self.telemetry.clone());
+        candidate.set_disk_capacity_observer(self.disk_capacity_observer.clone());
         if !candidate.config.read_only {
             candidate
                 .complete_required_relational_row_checkpoint("branch selection")

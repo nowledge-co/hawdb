@@ -68,6 +68,7 @@ impl Database {
             derived_artifact_jobs: hawdb_artifact::DerivedArtifactJobQueue::default(),
             derived_artifact_root_pins: BTreeMap::new(),
             telemetry: None,
+            disk_capacity_observer: None,
             runtime_governor: None,
             synchronous_schema_checkpoint_memory: Default::default(),
             retained_runtime: Arc::new(retained_query::RetainedRuntime::default()),
@@ -276,6 +277,7 @@ impl Database {
             derived_artifact_jobs: hawdb_artifact::DerivedArtifactJobQueue::default(),
             derived_artifact_root_pins: BTreeMap::new(),
             telemetry: None,
+            disk_capacity_observer: None,
             runtime_governor: None,
             synchronous_schema_checkpoint_memory: Default::default(),
             retained_runtime: Arc::new(retained_query::RetainedRuntime::default()),
@@ -375,6 +377,7 @@ impl Database {
                     durability,
                     scheduler: local_qos_scheduler.clone(),
                     telemetry: None,
+                    disk_capacity_observer: None,
                     governor: None,
                 },
                 project,
@@ -393,6 +396,7 @@ impl Database {
             derived_artifact_jobs: hawdb_artifact::DerivedArtifactJobQueue::default(),
             derived_artifact_root_pins: BTreeMap::new(),
             telemetry: None,
+            disk_capacity_observer: None,
             runtime_governor: None,
             synchronous_schema_checkpoint_memory: Default::default(),
             retained_runtime: Arc::new(retained_query::RetainedRuntime::default()),
@@ -466,6 +470,62 @@ impl Database {
 
     pub fn telemetry_sink_configured(&self) -> bool {
         self.telemetry.is_some()
+    }
+
+    pub fn disk_capacity_policy(&self) -> Option<hawdb_storage::pressure::DiskCapacityPolicy> {
+        self.config.disk_capacity_policy
+    }
+
+    pub fn set_disk_capacity_policy(
+        &mut self,
+        policy: Option<hawdb_storage::pressure::DiskCapacityPolicy>,
+    ) {
+        self.config.disk_capacity_policy = policy;
+        if let Some(mut runtime) = self.runtime.peek_mut() {
+            runtime.store.set_disk_capacity_policy(policy);
+        }
+        if let Some(pending) = self.runtime.pending_mut() {
+            pending.config.disk_capacity_policy = policy;
+        }
+    }
+
+    pub fn set_disk_capacity_observer(
+        &mut self,
+        observer: Option<Arc<dyn hawdb_storage::pressure::DiskCapacityObserver>>,
+    ) {
+        if let Some(runtime) = self.runtime.peek() {
+            runtime.store.set_disk_capacity_observer(observer.clone());
+        }
+        if let Some(pending) = self.runtime.pending_mut() {
+            pending.disk_capacity_observer = observer.clone();
+        }
+        self.disk_capacity_observer = observer;
+    }
+
+    pub fn disk_capacity_snapshot(
+        &self,
+    ) -> Result<Option<hawdb_storage::pressure::DiskCapacitySnapshot>> {
+        Ok(self.runtime.get()?.store.disk_capacity_snapshot())
+    }
+
+    #[cfg(all(test, feature = "test-support"))]
+    pub(crate) fn ensure_disk_capacity_admits_write(
+        &self,
+        operation: &str,
+        estimated_bytes: u64,
+    ) -> Result<()> {
+        self.runtime
+            .get()?
+            .store
+            .ensure_disk_capacity_admits_write(operation, estimated_bytes)
+    }
+
+    #[cfg(feature = "test-support")]
+    #[doc(hidden)]
+    pub fn set_disk_capacity_sample_override(&mut self, sample: Option<Option<(u64, u64)>>) {
+        if let Ok(mut runtime) = self.runtime.get_mut() {
+            runtime.store.set_disk_capacity_sample_override(sample);
+        }
     }
 
     pub fn operations_telemetry_readiness(

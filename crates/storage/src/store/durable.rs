@@ -179,9 +179,14 @@ pub(super) struct DurableStore {
     /// Persistent property projection builds refused by a budget (#2019).
     pub(super) property_projection_budget_refusals: Arc<PropertyProjectionBudgetRefusals>,
     wal_free_space_probe: WalFreeSpaceProbeState,
-    disk_capacity_policy: Option<hawdb_storage::pressure::DiskCapacityPolicy>,
-    #[cfg(test)]
+    disk_capacity_policy:
+        Arc<std::sync::RwLock<(Option<hawdb_storage::pressure::DiskCapacityPolicy>, u64)>>,
+    #[cfg(any(test, feature = "test-support"))]
     pub(super) disk_capacity_sample_override: Option<Option<(u64, u64)>>,
+    #[cfg(any(test, feature = "test-support"))]
+    pub(super) destination_capacity_sample_override: Option<Option<(u64, u64)>>,
+    #[cfg(test)]
+    pub(super) backup_capacity_sample_override: Option<Option<(u64, u64)>>,
     disk_capacity_monitor: Arc<hawdb_storage::pressure::disk_capacity::DiskCapacityMonitor>,
 }
 
@@ -961,15 +966,59 @@ impl DurableStore {
             )),
             property_projection_budget_refusals: Arc::default(),
             wal_free_space_probe: WalFreeSpaceProbeState::default(),
-            disk_capacity_policy,
-            disk_capacity_monitor: Arc::default(),
+            disk_capacity_policy: Arc::new(std::sync::RwLock::new((disk_capacity_policy, 0))),
             #[cfg(test)]
+            backup_capacity_sample_override: None,
+            disk_capacity_monitor: Arc::default(),
+            #[cfg(any(test, feature = "test-support"))]
             disk_capacity_sample_override: None,
+            #[cfg(any(test, feature = "test-support"))]
+            destination_capacity_sample_override: None,
         })
     }
 
     pub(super) fn root_path(&self) -> &Path {
         &self.root_path
+    }
+
+    pub(super) fn disk_capacity_policy(
+        &self,
+    ) -> Option<hawdb_storage::pressure::DiskCapacityPolicy> {
+        self.disk_capacity_policy
+            .read()
+            .unwrap_or_else(|error| error.into_inner())
+            .0
+    }
+
+    pub(super) fn disk_capacity_policy_with_generation(
+        &self,
+    ) -> Option<(hawdb_storage::pressure::DiskCapacityPolicy, u64)> {
+        let guard = self
+            .disk_capacity_policy
+            .read()
+            .unwrap_or_else(|error| error.into_inner());
+        guard.0.map(|policy| (policy, guard.1))
+    }
+
+    pub(super) fn set_disk_capacity_policy(
+        &mut self,
+        policy: Option<hawdb_storage::pressure::DiskCapacityPolicy>,
+    ) {
+        let mut guard = self
+            .disk_capacity_policy
+            .write()
+            .unwrap_or_else(|error| error.into_inner());
+        let generation = self.disk_capacity_monitor.reset();
+        *guard = (policy, generation);
+        drop(guard);
+        self.wal_free_space_probe.last_available_bytes = None;
+    }
+
+    pub(super) fn set_disk_capacity_observer(
+        &self,
+        observer: Option<Arc<dyn hawdb_storage::pressure::DiskCapacityObserver>>,
+    ) {
+        self.disk_capacity_monitor.set_observer(observer);
     }
 
     pub(super) fn reserve_branch_admission_resources(

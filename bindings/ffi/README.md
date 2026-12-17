@@ -137,6 +137,13 @@ The on-disk format carries no compatibility promise until HawDB declares one.
   a read-only open of a database with pending system-schema migrations is
   `system_schema_upgrade_required`, which is not a storage failure and keeps
   its previous message text: open the database writable to upgrade;
+  a disk-capacity admission refusal, `ENOSPC`/`EDQUOT` failure, or failed
+  free-space probe is `disk_capacity` (not automatically `"retryable"`, since
+  recovery requires freeing space externally or reopening) and adds a
+  `"disk_capacity"` object with `kind` (`admission`, `storage_full`,
+  `quota_exceeded`, or `probe_unavailable`), `recovery`
+  (`retry_after_space_available` or `reopen_required`), `operation`,
+  `sqlstate`, and `os_code` (nullable);
   `invalid_argument` marks caller-side contract violations,
   `transaction_open` / `no_transaction` transaction-state misuse, and `panic`
   a contained Rust panic.
@@ -299,6 +306,7 @@ before the database path is touched.
 | `max_read_result_payload_bytes` | integer > 0 | `67108864` (64 MiB) | `DatabaseConfig::max_read_result_payload_bytes` |
 | `relational_monotonic_append_fast_path` | bool | `false` | `DatabaseConfig::relational_monotonic_append_fast_path` |
 | `release_mapped_pages_after_search` | bool | `false` | `DatabaseConfig::release_mapped_pages_after_search` |
+| `disk_capacity_policy` | `{"stop_percent", "warning_percent", "recovery_percent", "max_bytes"?}` or `null` | `null` (disabled) | `DatabaseConfig::disk_capacity_policy` |
 
 ```json
 {"durability": "sync_on_checkpoint", "relational_monotonic_append_fast_path": true,

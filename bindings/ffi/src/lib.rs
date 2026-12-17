@@ -222,6 +222,9 @@ struct FfiError {
     /// `wal_limit_exceeded` refusal: its JSON key and object. Boxed to keep
     /// the error small.
     storage_limit: Option<Box<(&'static str, serde_json::Value)>>,
+    /// The typed metadata of a `disk_capacity` refusal or I/O failure. Boxed
+    /// to keep the error small.
+    disk_capacity: Option<Box<hawdb::DiskCapacityError>>,
 }
 
 impl FfiError {
@@ -236,6 +239,7 @@ impl FfiError {
             reason_fields: None,
             live_overlay_limit: None,
             storage_limit: None,
+            disk_capacity: None,
         }
     }
 
@@ -249,6 +253,7 @@ impl FfiError {
             reason_fields: None,
             live_overlay_limit: None,
             storage_limit: None,
+            disk_capacity: None,
         }
     }
 
@@ -262,6 +267,7 @@ impl FfiError {
             reason_fields: None,
             live_overlay_limit: None,
             storage_limit: None,
+            disk_capacity: None,
         }
     }
 
@@ -274,6 +280,7 @@ impl FfiError {
             reason_fields: None,
             live_overlay_limit: None,
             storage_limit: None,
+            disk_capacity: None,
         }
     }
 
@@ -307,6 +314,10 @@ impl FfiError {
                 EmbeddedQueryError::Database(inner) => storage_limit(inner),
                 _ => None,
             },
+            disk_capacity: match error {
+                EmbeddedQueryError::Database(inner) => disk_capacity_error(inner),
+                _ => None,
+            },
         }
     }
 
@@ -319,6 +330,7 @@ impl FfiError {
             reason_fields: reason_fields(error),
             live_overlay_limit: live_overlay_limit(error),
             storage_limit: storage_limit(error),
+            disk_capacity: disk_capacity_error(error),
         }
     }
 }
@@ -358,6 +370,13 @@ fn reason_fields(error: &HawDBError) -> Option<Box<ReasonFields>> {
 fn live_overlay_limit(error: &HawDBError) -> Option<Box<hawdb::LiveOverlayLimitError>> {
     match error {
         HawDBError::LiveOverlayLimitExceeded { limit, .. } => Some(limit.clone()),
+        _ => None,
+    }
+}
+
+fn disk_capacity_error(error: &HawDBError) -> Option<Box<hawdb::DiskCapacityError>> {
+    match error {
+        HawDBError::DiskCapacity(capacity) => Some(Box::new(capacity.clone())),
         _ => None,
     }
 }
@@ -469,9 +488,7 @@ unsafe fn clear_buffer(out: *mut HawdbBuffer) {
 /// Deliver `error` through `err_out` as `{"kind", "message"}` JSON.
 /// A NULL `err_out` discards it.
 ///
-/// # Safety
-/// `err_out` must be NULL or point to writable [`HawdbBuffer`] storage.
-unsafe fn set_error(err_out: *mut HawdbBuffer, error: FfiError) {
+fn error_to_json(error: FfiError) -> serde_json::Value {
     let mut payload = json!({ "kind": error.kind, "message": error.message });
     // Additive: only retryable errors carry the key, so every other error
     // keeps its existing shape. Absent means not retryable.
@@ -504,7 +521,30 @@ unsafe fn set_error(err_out: *mut HawdbBuffer, error: FfiError) {
         let (key, value) = *limit;
         payload[key] = value;
     }
-    unsafe { set_buffer(err_out, payload) };
+    if let Some(capacity) = error.disk_capacity {
+        payload["disk_capacity"] = json!({
+            "kind": match capacity.kind {
+                hawdb::DiskCapacityErrorKind::Admission => "admission",
+                hawdb::DiskCapacityErrorKind::StorageFull => "storage_full",
+                hawdb::DiskCapacityErrorKind::QuotaExceeded => "quota_exceeded",
+                hawdb::DiskCapacityErrorKind::ProbeUnavailable => "probe_unavailable",
+            },
+            "recovery": match capacity.recovery {
+                hawdb::DiskCapacityRecovery::RetryAfterSpaceAvailable => "retry_after_space_available",
+                hawdb::DiskCapacityRecovery::ReopenRequired => "reopen_required",
+            },
+            "operation": capacity.operation,
+            "sqlstate": capacity.sqlstate(),
+            "os_code": capacity.os_code,
+        });
+    }
+    payload
+}
+
+/// # Safety
+/// `err_out` must be NULL or point to writable [`HawdbBuffer`] storage.
+unsafe fn set_error(err_out: *mut HawdbBuffer, error: FfiError) {
+    unsafe { set_buffer(err_out, error_to_json(error)) };
 }
 
 /// A borrowed `(ptr, len)` string argument at the FFI boundary.
@@ -882,6 +922,9 @@ fn counters_to_json(counters: &hawdb::QueryCounters) -> serde_json::Value {
 /// - `"release_mapped_pages_after_search": bool` (default false). Opt-in
 ///   advisory release (`MADV_DONTNEED` on Unix) of clean resident pages mapped
 ///   from immutable read-only vector artifacts after each vector search.
+/// - `"disk_capacity_policy": {"stop_percent", "warning_percent", "recovery_percent", "max_bytes"?} | null`
+///   (default null). Opt-in volume free-space admission thresholds (`0 < stop <
+///   warning < recovery <= 100` and optional nonzero `max_bytes` cap).
 ///
 /// A read that exceeds a budget fails (`read_budget_exceeded`, or
 /// `resource_budget_exceeded` with a `resource_budget` object) rather than
@@ -1253,37 +1296,7 @@ pub unsafe extern "C" fn hawdb_version(out: *mut HawdbBuffer) {
 }
 
 fn error_to_json_string(error: FfiError) -> String {
-    let mut payload = json!({ "kind": error.kind, "message": error.message });
-    if error.retryable {
-        payload["retryable"] = json!(true);
-    }
-    if let Some(budget) = error.resource_budget {
-        payload["resource_budget"] = budget;
-    }
-    if let Some(fields) = error.reason_fields {
-        payload["reason"] = json!(fields.reason);
-        if let Some(path) = fields.path {
-            payload["path"] = json!(path);
-        }
-    }
-    if let Some(limit) = error.live_overlay_limit {
-        payload["live_overlay_limit"] = json!({
-            "overlay": limit.overlay.as_str(),
-            "single_commit": limit.single_commit,
-            "commit_entries": limit.commit_entries,
-            "commit_bytes": limit.commit_bytes,
-            "commit_is_lower_bound": limit.commit_is_lower_bound,
-            "retained_entries": limit.retained_entries,
-            "retained_bytes": limit.retained_bytes,
-            "max_entries": limit.max_entries,
-            "max_bytes": limit.max_bytes,
-        });
-    }
-    if let Some(limit) = error.storage_limit {
-        let (key, value) = *limit;
-        payload[key] = value;
-    }
-    payload.to_string()
+    error_to_json(error).to_string()
 }
 
 /// Rust-only direct bridge for native bindings (such as `hawdb-node`) that

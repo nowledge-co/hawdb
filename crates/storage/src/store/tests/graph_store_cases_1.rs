@@ -8004,6 +8004,110 @@ fn out_of_core_index_reads_find_materialized_base_nodes() {
 }
 
 #[test]
+fn disk_capacity_observer_runtime_policy_update_and_backup_admission() {
+    use crate::pressure::{
+        DiskCapacityObserver, DiskCapacityPolicy, DiskCapacityState, DiskCapacityTransition,
+    };
+    use hawdb_core::error::{DiskCapacityErrorKind, DiskCapacityRecovery};
+    use std::sync::{Arc, Mutex};
+
+    #[derive(Debug, Default)]
+    struct Observer(Mutex<Vec<DiskCapacityTransition>>);
+
+    impl DiskCapacityObserver for Observer {
+        fn on_transition(&self, transition: DiskCapacityTransition) {
+            self.0.lock().unwrap().push(transition);
+        }
+    }
+
+    let root = unique_test_dir("disk_capacity_observer_backup");
+    let db_path = root.join("db");
+    let backup_path = root.join("backup");
+    let mut catalog = Catalog::default();
+    let mut store = GraphStore::open(&db_path, &mut catalog).unwrap();
+    store
+        .create_node(&mut catalog, "Memory", properties([("id", Value::Int(1))]))
+        .unwrap();
+    store.checkpoint(&catalog).unwrap();
+
+    let observer = Arc::new(Observer::default());
+    store.set_disk_capacity_observer(Some(observer.clone()));
+    store.set_disk_capacity_policy(Some(DiskCapacityPolicy::new(1, 2, 3, None).unwrap()));
+    assert_eq!(
+        store.disk_capacity_policy(),
+        Some(DiskCapacityPolicy::new(1, 2, 3, None).unwrap())
+    );
+
+    let set_sample = |store: &mut GraphStore, available: Option<u64>| {
+        let durable = store.durable.as_mut().unwrap();
+        durable.disk_capacity_sample_override = Some(available.map(|bytes| (bytes, 100_000_000)));
+        durable.set_wal_available_space_override(100_000_000);
+    };
+
+    // A healthy source must not admit a backup on a stopped destination.
+    set_sample(&mut store, Some(5_000_000));
+    assert_eq!(store.disk_capacity_snapshot().unwrap().state, DiskCapacityState::Healthy);
+    store.durable.as_mut().unwrap().backup_capacity_sample_override = Some(Some((500_000, 100_000_000)));
+    let error = store.backup_to(&catalog, &backup_path).unwrap_err();
+    assert!(
+        matches!(
+            &error,
+            HawDBError::DiskCapacity(error)
+                if error.kind == DiskCapacityErrorKind::Admission
+                    && error.recovery == DiskCapacityRecovery::RetryAfterSpaceAvailable
+                    && error.operation == "storage_backup"
+        ),
+        "unexpected backup refusal: {error:?}"
+    );
+    assert!(
+        !backup_path.exists(),
+        "refused backup must not create destination directory"
+    );
+
+    store.durable.as_mut().unwrap().backup_capacity_sample_override = Some(None);
+    assert!(matches!(store.backup_to(&catalog, &backup_path),
+        Err(HawDBError::DiskCapacity(error)) if error.kind == DiskCapacityErrorKind::ProbeUnavailable));
+    assert!(!backup_path.exists());
+
+    // A healthy external volume can receive an emergency backup. Its sample
+    // must not clear the stopped source or trigger source observer events.
+    set_sample(&mut store, Some(500_000));
+    assert_eq!(store.disk_capacity_snapshot().unwrap().state, DiskCapacityState::Stopped);
+    store.durable.as_mut().unwrap().backup_capacity_sample_override = Some(Some((5_000_000, 100_000_000)));
+    store.backup_to(&catalog, &backup_path).unwrap();
+    assert!(backup_path.exists());
+    assert_eq!(store.disk_capacity_snapshot().unwrap().state, DiskCapacityState::Stopped);
+
+    set_sample(&mut store, Some(5_000_000));
+    assert_eq!(store.disk_capacity_snapshot().unwrap().state, DiskCapacityState::Healthy);
+
+    // Tightening policy at runtime resets hysteresis and transitions to Low.
+    store.set_disk_capacity_policy(Some(DiskCapacityPolicy::new(1, 10, 20, None).unwrap()));
+    let snapshot = store.disk_capacity_snapshot().unwrap();
+    assert_eq!(snapshot.state, DiskCapacityState::Low);
+
+    let states: Vec<(DiskCapacityState, DiskCapacityState)> = observer
+        .0
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|transition| (transition.previous, transition.current))
+        .collect();
+    assert_eq!(
+        states,
+        vec![
+            (DiskCapacityState::Unknown, DiskCapacityState::Healthy),
+            (DiskCapacityState::Healthy, DiskCapacityState::Stopped),
+            (DiskCapacityState::Stopped, DiskCapacityState::Healthy),
+            (DiskCapacityState::Unknown, DiskCapacityState::Low),
+        ]
+    );
+
+    drop(store);
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
 fn disk_capacity_policy_refuses_without_mutation_and_recovers_without_reopen() {
     use crate::pressure::{DiskCapacityPolicy, DiskCapacityState};
     use hawdb_core::error::{DiskCapacityErrorKind, DiskCapacityRecovery};

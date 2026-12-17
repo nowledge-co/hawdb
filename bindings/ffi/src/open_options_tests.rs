@@ -136,6 +136,12 @@ fn every_option_maps_to_its_typed_field() {
         "max_read_result_payload_bytes": 8_388_608,
         "relational_monotonic_append_fast_path": true,
         "release_mapped_pages_after_search": true,
+        "disk_capacity_policy": {
+            "stop_percent": 5,
+            "warning_percent": 10,
+            "recovery_percent": 15,
+            "max_bytes": 1073741824,
+        },
     }))
     .unwrap();
     assert_eq!(open.durability, DurabilityPolicy::SyncOnCheckpoint);
@@ -146,6 +152,25 @@ fn every_option_maps_to_its_typed_field() {
     assert_eq!(open.config.max_read_result_payload_bytes, Some(8_388_608));
     assert!(open.config.relational_monotonic_append_fast_path);
     assert!(open.config.release_mapped_pages_after_search);
+    assert_eq!(
+        open.config.disk_capacity_policy,
+        Some(hawdb::DiskCapacityPolicy::new(5, 10, 15, Some(1_073_741_824)).unwrap())
+    );
+
+    let uncapped = applied(json!({
+        "disk_capacity_policy": {
+            "stop_percent": 1,
+            "warning_percent": 2,
+            "recovery_percent": 3,
+        }
+    }))
+    .unwrap();
+    assert_eq!(
+        uncapped.config.disk_capacity_policy,
+        Some(hawdb::DiskCapacityPolicy::new(1, 2, 3, None).unwrap())
+    );
+    let disabled = applied(json!({"disk_capacity_policy": null})).unwrap();
+    assert_eq!(disabled.config.disk_capacity_policy, None);
 
     let explicit_default = applied(json!({"durability": "sync_on_every_write"})).unwrap();
     assert_eq!(
@@ -234,6 +259,26 @@ fn unknown_keys_and_invalid_values_are_rejected() {
             json!({"readOnly": true}),
             "unknown open option \"readOnly\"",
         ),
+        (
+            json!({"disk_capacity_policy": true}),
+            "\"disk_capacity_policy\" must be a JSON object or null",
+        ),
+        (
+            json!({"disk_capacity_policy": {"stop_percent": 1, "warning_percent": 2, "recovery_percent": 3, "extra": 1}}),
+            "unknown disk_capacity_policy option \"extra\"",
+        ),
+        (
+            json!({"disk_capacity_policy": {"stop_percent": 5, "warning_percent": 5, "recovery_percent": 10}}),
+            "\"disk_capacity_policy\": disk capacity requires",
+        ),
+        (
+            json!({"disk_capacity_policy": {"stop_percent": 1, "warning_percent": 2, "recovery_percent": 3, "max_bytes": 0}}),
+            "\"disk_capacity_policy\": disk capacity requires",
+        ),
+        (
+            json!({"disk_capacity_policy": {"stop_percent": 1, "warning_percent": 2}}),
+            "\"disk_capacity_policy.recovery_percent\" must be an integer between 0 and 100",
+        ),
     ] {
         let error = applied(options.clone()).err().unwrap_or_else(|| {
             panic!("{options} should be rejected");
@@ -267,7 +312,7 @@ fn open_options_reach_the_opened_database() {
     let directory = TestDirectory::new("applied");
     let db = open(
         &directory.database(),
-        r#"{"durability":"sync_on_checkpoint","max_read_result_rows":2,"max_read_result_payload_bytes":8388608,"relational_monotonic_append_fast_path":true,"release_mapped_pages_after_search":true}"#,
+        r#"{"durability":"sync_on_checkpoint","max_read_result_rows":2,"max_read_result_payload_bytes":8388608,"relational_monotonic_append_fast_path":true,"release_mapped_pages_after_search":true,"disk_capacity_policy":{"stop_percent":1,"warning_percent":2,"recovery_percent":3,"max_bytes":65536}}"#,
     )
     .unwrap();
     let applied = config(db);
@@ -275,6 +320,10 @@ fn open_options_reach_the_opened_database() {
     assert_eq!(applied.max_read_result_payload_bytes, Some(8_388_608));
     assert!(applied.relational_monotonic_append_fast_path);
     assert!(applied.release_mapped_pages_after_search);
+    assert_eq!(
+        applied.disk_capacity_policy,
+        Some(hawdb::DiskCapacityPolicy::new(1, 2, 3, Some(65_536)).unwrap())
+    );
     let branch = sql(db, "SHOW CURRENT BRANCH", json!([])).unwrap();
     let durability = branch["columns"]
         .as_array()

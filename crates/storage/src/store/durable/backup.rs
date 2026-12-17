@@ -31,8 +31,8 @@ use crate::store::{
     property_projection_artifact_generation_file, property_projection_manifest_generation_file,
     property_spill_artifact_generation_file, property_spill_manifest_generation_file,
     relational_checkpoint_generation_file, sync_parent_dir, validate_backup_files,
-    validate_new_backup_destination, wal_generation_file, BackupManifest, BACKUP_MANIFEST_FILE,
-    MANIFEST_FILE, STABLE_ID_MAPPING_FILE,
+    wal_generation_file, BackupManifest, BACKUP_MANIFEST_FILE, MANIFEST_FILE,
+    STABLE_ID_MAPPING_FILE,
 };
 use hawdb_storage::backup::{backup_entry_path, logical_backup_name};
 use hawdb_storage::{
@@ -359,7 +359,18 @@ impl DurableStore {
                 "storage must have a published checkpoint before backup".to_string(),
             ));
         }
-        validate_new_backup_destination(&self.root_path, destination)?;
+        let parent = crate::backup::validated_backup_parent(&self.root_path, destination)?;
+        if let Some(policy) = self.disk_capacity_policy() {
+            // Backup volumes need not share the source WAL's hysteresis or observer.
+            let probe = || crate::pressure::disk_capacity::probe(&parent);
+            #[cfg(test)]
+            let sample = self.backup_capacity_sample_override.unwrap_or_else(probe);
+            #[cfg(not(test))]
+            let sample = probe();
+            let capacity = crate::pressure::disk_capacity::DiskCapacityMonitor::default()
+                .observe(policy, sample);
+            Self::check_disk_capacity("storage_backup", capacity)?;
+        }
         fs::create_dir(destination)?;
 
         let result = (|| {
