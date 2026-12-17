@@ -690,12 +690,16 @@ pub(super) fn projected_value(position: usize, binding: &Binding<'_>) -> Result<
 }
 
 pub(super) fn insert_output(output: &mut Row, name: String, value: Value) -> Result<()> {
-    if output.insert(name.clone(), value).is_some() {
-        return Err(HawDBError::Semantic(format!(
-            "relational projection contains duplicate output column {name}"
-        )));
+    match output.entry(name) {
+        std::collections::btree_map::Entry::Vacant(slot) => {
+            slot.insert(value);
+            Ok(())
+        }
+        std::collections::btree_map::Entry::Occupied(slot) => Err(HawDBError::Semantic(format!(
+            "relational projection contains duplicate output column {}",
+            slot.key()
+        ))),
     }
-    Ok(())
 }
 
 pub(super) fn account_intermediate(total: &mut usize, rows: usize, limit: usize) -> Result<()> {
