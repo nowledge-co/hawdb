@@ -16,7 +16,7 @@
 //! (#2418). Preserves read-your-writes across text, vector, hybrid, hydration,
 //! lookup, scan, and ID-page APIs without publishing a disk generation per write.
 
-use super::generation_writer::delta::validate_delta_ids;
+use super::generation_writer::delta::validate_delta_id_slices;
 use super::{
     BoundedScoreCollector, DocumentTargetRequest, SearchOutOfCoreMetrics, SearchOutOfCoreReader,
 };
@@ -172,11 +172,11 @@ impl SearchOutOfCoreDeltaOverlay {
         after: Option<&str>,
     ) -> impl Iterator<Item = &SearchDocument> {
         let start = match after {
-            Some(after) => std::ops::Bound::Excluded(after.to_string()),
+            Some(after) => std::ops::Bound::Excluded(after),
             None => std::ops::Bound::Unbounded,
         };
         self.entries
-            .range::<String, _>((start, std::ops::Bound::Unbounded))
+            .range::<str, _>((start, std::ops::Bound::Unbounded))
             .filter_map(move |(_, entry)| {
                 let doc = entry.as_ref()?;
                 kinds.contains(&doc.kind).then_some(&doc.document)
@@ -230,7 +230,6 @@ impl SearchOutOfCoreDeltaOverlay {
             .embedding_dimension
             .or(self.embedding_dimension);
         let mut prepared_upserts = Vec::with_capacity(delta.upserts.len());
-        let mut converted_docs = Vec::with_capacity(delta.upserts.len());
         for row in delta.upserts {
             task.checkpoint().map_err(HawDBError::RuntimeTaskStopped)?;
             let kind = row.kind;
@@ -280,7 +279,6 @@ impl SearchOutOfCoreDeltaOverlay {
                 .saturating_add(external_id.len())
                 .saturating_add(source_id.as_ref().map_or(0, String::len))
                 .saturating_add(MAP_ENTRY_BYTES);
-            converted_docs.push(document.clone());
             prepared_upserts.push(Arc::new(OverlayDocument {
                 document,
                 kind,
@@ -292,38 +290,38 @@ impl SearchOutOfCoreDeltaOverlay {
             }));
         }
 
-        let mut sorted_docs = converted_docs;
-        sorted_docs.sort_by(|left, right| left.id.cmp(&right.id));
-        let mut sorted_deletes = delta.deletes.clone();
-        sorted_deletes.sort();
-        validate_delta_ids(&sorted_docs, &sorted_deletes, task)?;
+        let mut sorted_upsert_ids: Vec<&str> = prepared_upserts
+            .iter()
+            .map(|entry| entry.document.id.as_str())
+            .collect();
+        sorted_upsert_ids.sort_unstable();
+        let mut sorted_delete_ids: Vec<&str> = delta.deletes.iter().map(String::as_str).collect();
+        sorted_delete_ids.sort_unstable();
+        validate_delta_id_slices(&sorted_upsert_ids, &sorted_delete_ids, task)?;
 
-        let mut pending_probe_ids = BTreeSet::new();
-        for doc in &sorted_docs {
-            if !self.disk_retractions.contains_key(&doc.id) && !self.entries.contains_key(&doc.id) {
-                pending_probe_ids.insert(doc.id.clone());
+        let mut pending_probe_ids: BTreeSet<&str> = BTreeSet::new();
+        for &id in &sorted_upsert_ids {
+            if !self.disk_retractions.contains_key(id) && !self.entries.contains_key(id) {
+                pending_probe_ids.insert(id);
             }
         }
-        for id in &sorted_deletes {
+        for &id in &sorted_delete_ids {
             if !self.disk_retractions.contains_key(id) && !self.entries.contains_key(id) {
-                pending_probe_ids.insert(id.clone());
+                pending_probe_ids.insert(id);
             }
         }
         let mut new_retractions = Vec::new();
         if !pending_probe_ids.is_empty() && !reader.segments.is_empty() {
-            let probe_slices = pending_probe_ids
-                .iter()
-                .map(String::as_str)
-                .collect::<Vec<_>>();
+            let probe_slices: Vec<&str> = pending_probe_ids.iter().copied().collect();
             let routes = reader.segments_for_documents_with_context(
                 &probe_slices,
                 None,
                 &mut SearchOutOfCoreMetrics::default(),
             )?;
             let mut present_on_disk = BTreeSet::new();
-            for (id, route) in pending_probe_ids.iter().zip(routes.routes) {
+            for (&id, route) in pending_probe_ids.iter().zip(routes.routes) {
                 if route.is_some() {
-                    present_on_disk.insert(id.clone());
+                    present_on_disk.insert(id.to_owned());
                 }
             }
             if !present_on_disk.is_empty() {
@@ -585,7 +583,7 @@ impl SearchOutOfCoreDeltaOverlay {
             if let Some(score) = query_scorer.score(embedding)
                 && score > 0.0
             {
-                collector.push(entry.document.id.clone(), score)?;
+                collector.push_borrowed(&entry.document.id, score)?;
             }
         }
         Ok(())
