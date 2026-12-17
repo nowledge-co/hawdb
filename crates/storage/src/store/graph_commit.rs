@@ -626,15 +626,20 @@ impl GraphStore {
             self.validate_version_writes(&version_writes, read_epoch)?;
         }
         // Read-only summaries enter only after final writer validation.
-        let mut with_read_summaries = version_writes.clone();
-        let relational_summaries_fit = self
-            .extend_relational_read_invalidation_stamps(
-                staged_relational_state.as_ref(),
-                staged_relational_index_capture.as_ref(),
-                staged_relational_row_capture.as_ref(),
-                &mut with_read_summaries,
-            )
-            .is_ok();
+        let mut with_read_summaries = self
+            .tracks_read_dependencies()
+            .then(|| version_writes.clone());
+        let relational_summaries_fit = match with_read_summaries.as_mut() {
+            Some(summaries) => self
+                .extend_relational_read_invalidation_stamps(
+                    staged_relational_state.as_ref(),
+                    staged_relational_index_capture.as_ref(),
+                    staged_relational_row_capture.as_ref(),
+                    summaries,
+                )
+                .is_ok(),
+            None => true,
+        };
         let staged_relational_index_publication = self.stage_relational_index_live_publication(
             next_commit_epoch,
             staged_relational_index_capture,
@@ -696,12 +701,16 @@ impl GraphStore {
         // publish the permanently reserved ReadBarrier instead. The writer's
         // destination keys still require normal pre-WAL admission.
         let fine_summaries_fit = relational_summaries_fit
-            && self
-                .extend_read_invalidation_stamps(&working_catalog, &ops, &mut with_read_summaries)
-                .is_ok();
+            && match with_read_summaries.as_mut() {
+                Some(summaries) => self
+                    .extend_read_invalidation_stamps(&working_catalog, &ops, summaries)
+                    .is_ok(),
+                None => true,
+            };
+        let staged_source = with_read_summaries.as_ref().unwrap_or(&version_writes);
         let mut staged_versions = fine_summaries_fit
             .then(|| {
-                self.stage_version_index(&with_read_summaries, next_commit_epoch, false)
+                self.stage_version_index(staged_source, next_commit_epoch, false)
                     .ok()
             })
             .flatten();
@@ -709,7 +718,7 @@ impl GraphStore {
             self.reclaim_version_history();
             if fine_summaries_fit {
                 staged_versions = self
-                    .stage_version_index(&with_read_summaries, next_commit_epoch, false)
+                    .stage_version_index(staged_source, next_commit_epoch, false)
                     .ok();
             }
         }

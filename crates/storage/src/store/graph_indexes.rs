@@ -1217,12 +1217,25 @@ impl GraphStore {
         if self.canonical_base_out_of_core {
             return self.validate_out_of_core_record_changes(catalog, ops);
         }
+        let touched = wal_ops_touched_records(ops);
+        if touched.is_some()
+            && catalog.unique_constraints().next().is_none()
+            && catalog.relationship_unique_constraints().next().is_none()
+            && catalog.node_property_exists_constraints().next().is_none()
+            && catalog
+                .relationship_property_exists_constraints()
+                .next()
+                .is_none()
+            && catalog.property_descriptors().next().is_none()
+        {
+            return Ok(());
+        }
         let mut nodes = self.nodes.clone();
         let mut relationships = self.relationships.clone();
         for op in ops {
             apply_wal_op_to_snapshot(catalog, &mut nodes, &mut relationships, op);
         }
-        match wal_ops_touched_records(ops) {
+        match touched {
             // Pure graph-data commits validate only the records they touched:
             // pre-existing records were already valid and unchanged.
             Some(touched) => {
