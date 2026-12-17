@@ -195,12 +195,7 @@ impl SearchProjectionPublishLease {
         let _native = memory.spool.reserve(native_path::bytes(&lock_path)?)?;
         // A held lease surfaces as the typed, retryable `ProjectionBusy`;
         // callers must never mistake a concurrent publisher for corruption.
-        let lease = Self::acquire_captured_with_mode(
-            directory,
-            memory,
-            task,
-            wait_micro_commit,
-        )?;
+        let lease = Self::acquire_captured_with_mode(directory, memory, task, wait_micro_commit)?;
         #[cfg(test)]
         tests::after_lock(root);
         // Legacy path entry additionally checks its original label. Native

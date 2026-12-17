@@ -60,9 +60,7 @@ impl Drop for ReservedGeneration {
     }
 }
 
-pub(in crate::out_of_core) fn max_manifest_generation(
-    body: &SearchOutOfCoreManifestBody,
-) -> u64 {
+pub(in crate::out_of_core) fn max_manifest_generation(body: &SearchOutOfCoreManifestBody) -> u64 {
     body.segments
         .iter()
         .flat_map(|segment| [segment.generation, segment.objects.lexical_generation])
@@ -221,7 +219,8 @@ fn max_disk_generation(
             continue;
         }
         if let Ok(bytes) = io.read(&path, MAX_OUT_OF_CORE_MANIFEST_BYTES)
-            && let Ok(body) = SearchOutOfCoreManifestBody::decode_with_context(&bytes.bytes, Some(task))
+            && let Ok(body) =
+                SearchOutOfCoreManifestBody::decode_with_context(&bytes.bytes, Some(task))
         {
             max_gen = max_gen.max(max_manifest_generation(&body));
         }

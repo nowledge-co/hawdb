@@ -17,7 +17,9 @@
 //! lookup, scan, and ID-page APIs without publishing a disk generation per write.
 
 use super::generation_writer::delta::validate_delta_ids;
-use super::{BoundedScoreCollector, DocumentTargetRequest, SearchOutOfCoreMetrics, SearchOutOfCoreReader};
+use super::{
+    BoundedScoreCollector, DocumentTargetRequest, SearchOutOfCoreMetrics, SearchOutOfCoreReader,
+};
 use crate::build_memory::{
     checked_add, document_bytes, MAP_ENTRY_BYTES, SCORE_MAP_ENTRY_BYTES, SET_ENTRY_BYTES,
 };
@@ -362,7 +364,9 @@ impl SearchOutOfCoreDeltaOverlay {
 
         // Commit phase: all validation succeeded cleanly; mutate atomically.
         for (id, retraction) in new_retractions {
-            self.resident_bytes = self.resident_bytes.saturating_add(retraction.resident_bytes);
+            self.resident_bytes = self
+                .resident_bytes
+                .saturating_add(retraction.resident_bytes);
             self.disk_retractions.insert(id, retraction);
         }
         for id in delta.deletes {
@@ -522,9 +526,9 @@ impl SearchOutOfCoreDeltaOverlay {
                     PostingBlockCache::reclaim_on_refusal(Some(cache), || {
                         collector.push(entry.document.id.clone(), score)
                     })?;
-                    *matching_count = matching_count
-                        .checked_add(1)
-                        .ok_or_else(|| HawDBError::Storage("search text match count overflow".into()))?;
+                    *matching_count = matching_count.checked_add(1).ok_or_else(|| {
+                        HawDBError::Storage("search text match count overflow".into())
+                    })?;
                 } else {
                     if let Some(memory) = values_memory.as_deref_mut() {
                         PostingBlockCache::reclaim_on_refusal(Some(cache), || {
@@ -535,9 +539,9 @@ impl SearchOutOfCoreDeltaOverlay {
                         })?;
                     }
                     values.insert(entry.document.id.clone(), score);
-                    *matching_count = matching_count
-                        .checked_add(1)
-                        .ok_or_else(|| HawDBError::Storage("search text match count overflow".into()))?;
+                    *matching_count = matching_count.checked_add(1).ok_or_else(|| {
+                        HawDBError::Storage("search text match count overflow".into())
+                    })?;
                 }
             }
         }

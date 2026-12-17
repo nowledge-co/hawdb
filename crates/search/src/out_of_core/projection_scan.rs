@@ -168,8 +168,9 @@ impl SearchOutOfCoreReader {
                             if physical_rows == 1 && id != segment.first_document_id {
                                 return Err(invalid("first ID differs from descriptor"));
                             }
-                            let visible = self.visibility.is_visible(artifact.content_segment_id, &id)
-                                && !overlay.is_some_and(|overlay| overlay.is_superseded(&id));
+                            let visible =
+                                self.visibility.is_visible(artifact.content_segment_id, &id)
+                                    && !overlay.is_some_and(|overlay| overlay.is_superseded(&id));
                             if visible {
                                 rows = add(rows, 1)?;
                                 bytes = add(bytes, logical_bytes)?;

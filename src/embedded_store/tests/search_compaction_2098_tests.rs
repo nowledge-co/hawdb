@@ -1299,7 +1299,9 @@ fn issue_2379_compaction_must_not_cause_reader_unavailable_window_during_concurr
 #[cfg(feature = "background-maintenance")]
 #[test]
 fn issue_2379_pure_readers_without_concurrent_writes_stay_available() {
-    use crate::{EmbeddedReadSnapshotBudget, IncrementalSearchMaintenanceOptions, RuntimeTaskContext};
+    use crate::{
+        EmbeddedReadSnapshotBudget, IncrementalSearchMaintenanceOptions, RuntimeTaskContext,
+    };
     use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
     use std::sync::Arc;
     use std::time::Duration;
@@ -1401,8 +1403,8 @@ fn issue_2379_pure_readers_without_concurrent_writes_stay_available() {
 #[test]
 fn issue_2379_compaction_must_not_block_concurrent_foreground_deltas_or_conflict() {
     use crate::{
-        EmbeddedReadSnapshotBudget, IncrementalSearchMaintenanceOptions,
-        SearchMaintenanceAdmission, RuntimeTaskContext,
+        EmbeddedReadSnapshotBudget, IncrementalSearchMaintenanceOptions, RuntimeTaskContext,
+        SearchMaintenanceAdmission,
     };
     use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
     use std::sync::Arc;
@@ -1712,12 +1714,21 @@ fn issue_2379_concurrent_update_delete_in_compacted_range_never_resurrects() {
     assert_eq!(counts.document_count(), 78);
 
     // Verify updated documents have only new content, deleted documents never resurrect.
-    let updated_keys: Vec<String> = updated_ids.iter().map(|id| format!("memory:m{id}")).collect();
-    let updated_docs = handle.search_projection_documents(&updated_keys, 16).unwrap();
+    let updated_keys: Vec<String> = updated_ids
+        .iter()
+        .map(|id| format!("memory:m{id}"))
+        .collect();
+    let updated_docs = handle
+        .search_projection_documents(&updated_keys, 16)
+        .unwrap();
     assert_eq!(updated_docs.len(), updated_ids.len());
     for id in &updated_ids {
         let new_hits = text_hits(&handle, &alpha_tag("newtok", *id));
-        assert_eq!(new_hits, vec![format!("memory:m{id}")], "missing updated doc {id}");
+        assert_eq!(
+            new_hits,
+            vec![format!("memory:m{id}")],
+            "missing updated doc {id}"
+        );
 
         let old_hits = text_hits(&handle, &alpha_tag("oldtok", *id));
         assert!(old_hits.is_empty(), "stale token resurrected for {id}");
@@ -1730,7 +1741,10 @@ fn issue_2379_concurrent_update_delete_in_compacted_range_never_resurrects() {
             "deleted document {key} resurrected or unexpected result: {hydrated:?}"
         );
         let del_hits = text_hits(&handle, &alpha_tag("oldtok", *id));
-        assert!(del_hits.is_empty(), "deleted doc {id} found in lexical search");
+        assert!(
+            del_hits.is_empty(),
+            "deleted doc {id} found in lexical search"
+        );
     }
 
     // Reopen through IncrementalMaintenance and OutOfCoreSearchProjection after

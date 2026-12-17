@@ -500,8 +500,9 @@ impl<'a> EmbeddedReadSnapshot<'a> {
             Some(SearchProjectionRef::Resident(projection)) => {
                 projection.visit_projection_documents(budget, &self.task_context, &mut visitor)?
             }
-            Some(SearchProjectionRef::OutOfCore(projection)) => projection
-                .visit_projection_documents(budget, &self.task_context, &mut visitor)?,
+            Some(SearchProjectionRef::OutOfCore(projection)) => {
+                projection.visit_projection_documents(budget, &self.task_context, &mut visitor)?
+            }
             None => {
                 return Err(HawDBError::Execution(
                     "bounded projection scan requires exactly one pinned Search projection".into(),
@@ -1789,7 +1790,8 @@ impl EmbeddedStoreHandle {
                 )?
             };
             if should_flush
-                && let Some(flush_report) = self.flush_search_projection_with_admission(admission)?
+                && let Some(flush_report) =
+                    self.flush_search_projection_with_admission(admission)?
             {
                 EmbeddedStore::merge_flush_delta_report(&mut report, flush_report);
             }
@@ -2992,12 +2994,15 @@ impl EmbeddedStoreHandle {
         };
         admit_runtime(
             &governor,
-            RuntimeWorkRequest::new(RuntimeWorkPriority::Background, RuntimeWorkKind::Maintenance)
-                .with_cpu_slots(0)
-                .with_memory_bytes(64 << 10)
-                .with_io_slots(0)
-                .with_blocking(false)
-                .with_label("embedded_metadata_epoch_advance"),
+            RuntimeWorkRequest::new(
+                RuntimeWorkPriority::Background,
+                RuntimeWorkKind::Maintenance,
+            )
+            .with_cpu_slots(0)
+            .with_memory_bytes(64 << 10)
+            .with_io_slots(0)
+            .with_blocking(false)
+            .with_label("embedded_metadata_epoch_advance"),
             &RuntimeTaskContext::default(),
         )
     }

@@ -1230,10 +1230,7 @@ impl LexicalCorpusStatistics {
             .ok_or_else(|| HawDBError::Storage("lexical corpus length overflow".into()))?;
         for term in query_terms {
             if term_frequencies.contains_key(term) {
-                let entry = self
-                    .document_frequencies
-                    .entry(term.clone())
-                    .or_insert(0);
+                let entry = self.document_frequencies.entry(term.clone()).or_insert(0);
                 *entry = entry.checked_add(1).ok_or_else(|| {
                     HawDBError::Storage("lexical corpus document frequency overflow".into())
                 })?;

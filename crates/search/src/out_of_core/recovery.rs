@@ -247,7 +247,12 @@ fn verify_closure_with_cache(
         // Only a vanished file, a wrong length or a wrong digest is damage.
         // Failing to open or read the file (fd exhaustion, permissions,
         // transient EIO) says nothing about its content: it is an error.
-        match hash_file(&root.join(&file.name), file.object, task, use_verified_cache)? {
+        match hash_file(
+            &root.join(&file.name),
+            file.object,
+            task,
+            use_verified_cache,
+        )? {
             FileHash::Matches => hashed = hashed.saturating_add(file.object.byte_length),
             FileHash::Missing => return Ok(Err(defect(&file.name, "missing"))),
             FileHash::Length => return Ok(Err(defect(&file.name, "length"))),

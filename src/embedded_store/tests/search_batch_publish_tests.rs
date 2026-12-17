@@ -21,8 +21,8 @@ use crate::search::{
     SearchOutOfCoreSegmentCompactionPolicy, SearchProjectionKind, SearchProjectionRow,
 };
 use crate::{
-    EmbeddedReadSnapshotBudget, EmbeddedStoreHandle, EmbeddedStoreOpenOptions, GraphMode, HawDBError,
-    IncrementalSearchMaintenanceOptions, RuntimeGovernor, RuntimeGovernorConfig,
+    EmbeddedReadSnapshotBudget, EmbeddedStoreHandle, EmbeddedStoreOpenOptions, GraphMode,
+    HawDBError, IncrementalSearchMaintenanceOptions, RuntimeGovernor, RuntimeGovernorConfig,
     RuntimeTaskContext, SearchCandidateRequest, SearchProjectionBatchPublishOptions,
     SearchProjectionDelta, SearchProjectionDurability, SearchProjectionRelationalDelta,
 };
@@ -61,7 +61,11 @@ fn fixture_dirs(name: &str) -> (PathBuf, PathBuf, PathBuf) {
     (root, graph, search)
 }
 
-fn bootstrap_store(graph_path: &Path, search_path: &Path, initial: Vec<SearchProjectionRow>) -> u64 {
+fn bootstrap_store(
+    graph_path: &Path,
+    search_path: &Path,
+    initial: Vec<SearchProjectionRow>,
+) -> u64 {
     let mut db = Database::open(graph_path).unwrap();
     db.query("CREATE (:Memory {id: 'base0', title: 'base', content: 'base_only'})")
         .unwrap();
@@ -95,9 +99,12 @@ fn open_handle(
     if let Some(bp) = batch_publish {
         maintenance = maintenance.with_batch_publish(bp);
     }
-    let options =
-        EmbeddedStoreOpenOptions::with_search_projection(graph_path, search_path, GraphMode::WritableCutover)
-            .with_incremental_search_maintenance(maintenance);
+    let options = EmbeddedStoreOpenOptions::with_search_projection(
+        graph_path,
+        search_path,
+        GraphMode::WritableCutover,
+    )
+    .with_incremental_search_maintenance(maintenance);
     EmbeddedStoreHandle::open_with_options(options).unwrap().0
 }
 
@@ -107,7 +114,13 @@ fn per_publish_rejects_batch_publish_and_at_checkpoint_defaults_off() {
     let epoch = bootstrap_store(
         &graph,
         &search,
-        vec![mem_row("b0", "seed", "initial seed doc", vec![1.0, 0.0, 0.0, 0.0], "s1")],
+        vec![mem_row(
+            "b0",
+            "seed",
+            "initial seed doc",
+            vec![1.0, 0.0, 0.0, 0.0],
+            "s1",
+        )],
     );
 
     // 1. PerPublish + batch_publish MUST fail explicitly (never silently ignored).
@@ -125,7 +138,12 @@ fn per_publish_rejects_batch_publish_and_at_checkpoint_defaults_off() {
     assert!(matches!(err, HawDBError::Semantic(_)));
 
     // 2. AtCheckpoint with default (batch_publish = None) preserves per-call publish.
-    let handle = open_handle(&graph, &search, SearchProjectionDurability::AtCheckpoint, None);
+    let handle = open_handle(
+        &graph,
+        &search,
+        SearchProjectionDurability::AtCheckpoint,
+        None,
+    );
     let gen0 = handle.search_projection_generation().unwrap().unwrap();
     handle
         .apply_search_projection_delta_and_checkpoint(SearchProjectionDelta {
@@ -141,7 +159,10 @@ fn per_publish_rejects_batch_publish_and_at_checkpoint_defaults_off() {
         })
         .unwrap();
     let gen1 = handle.search_projection_generation().unwrap().unwrap();
-    assert!(gen1 > gen0, "default AtCheckpoint must publish immediately per call");
+    assert!(
+        gen1 > gen0,
+        "default AtCheckpoint must publish immediately per call"
+    );
     drop(handle);
     std::fs::remove_dir_all(root).unwrap();
 }
@@ -152,7 +173,13 @@ fn triggers_on_op_count_byte_limit_age_and_explicit_flush_with_governor_accounti
     let epoch = bootstrap_store(
         &graph,
         &search,
-        vec![mem_row("b0", "seed", "base content", vec![1.0, 0.0, 0.0, 0.0], "s1")],
+        vec![mem_row(
+            "b0",
+            "seed",
+            "base content",
+            vec![1.0, 0.0, 0.0, 0.0],
+            "s1",
+        )],
     );
 
     let governor = RuntimeGovernor::detect(
@@ -244,7 +271,13 @@ fn triggers_on_op_count_byte_limit_age_and_explicit_flush_with_governor_accounti
     let g2 = handle.search_projection_generation().unwrap().unwrap();
     handle
         .apply_search_projection_delta_and_checkpoint(SearchProjectionDelta {
-            upserts: vec![mem_row("age1", "age1", "age buffered", vec![1.0, 1.0, 0.0, 0.0], "s1")],
+            upserts: vec![mem_row(
+                "age1",
+                "age1",
+                "age buffered",
+                vec![1.0, 1.0, 0.0, 0.0],
+                "s1",
+            )],
             ..Default::default()
         })
         .unwrap();
@@ -252,7 +285,13 @@ fn triggers_on_op_count_byte_limit_age_and_explicit_flush_with_governor_accounti
     std::thread::sleep(std::time::Duration::from_millis(35));
     handle
         .apply_search_projection_delta_and_checkpoint(SearchProjectionDelta {
-            upserts: vec![mem_row("age2", "age2", "age flush", vec![1.0, 2.0, 0.0, 0.0], "s1")],
+            upserts: vec![mem_row(
+                "age2",
+                "age2",
+                "age flush",
+                vec![1.0, 2.0, 0.0, 0.0],
+                "s1",
+            )],
             ..Default::default()
         })
         .unwrap();
@@ -268,7 +307,13 @@ fn triggers_on_op_count_byte_limit_age_and_explicit_flush_with_governor_accounti
     let g3 = handle.search_projection_generation().unwrap().unwrap();
     handle
         .apply_search_projection_delta_and_checkpoint(SearchProjectionDelta {
-            upserts: vec![mem_row("exp1", "exp1", "explicit flush body", vec![0.0, 0.0, 1.0, 0.0], "s1")],
+            upserts: vec![mem_row(
+                "exp1",
+                "exp1",
+                "explicit flush body",
+                vec![0.0, 0.0, 1.0, 0.0],
+                "s1",
+            )],
             ..Default::default()
         })
         .unwrap();
@@ -287,10 +332,34 @@ fn intra_batch_folding_and_parity_before_and_after_flush_and_reopen() {
         &graph,
         &search,
         vec![
-            mem_row("base_keep", "base keep", "shared disk term", vec![0.2, 0.8, 0.0, 0.0], "s1"),
-            mem_row("disk_upd", "disk old", "shared obsolete text", vec![0.1, 0.9, 0.0, 0.0], "s1"),
-            mem_row("disk_del", "disk gone", "shared tombstone", vec![0.99, 0.01, 0.0, 0.0], "s1"),
-            mem_row("disk_reins", "disk v1", "shared v1", vec![0.0, 0.0, 1.0, 0.0], "s2"),
+            mem_row(
+                "base_keep",
+                "base keep",
+                "shared disk term",
+                vec![0.2, 0.8, 0.0, 0.0],
+                "s1",
+            ),
+            mem_row(
+                "disk_upd",
+                "disk old",
+                "shared obsolete text",
+                vec![0.1, 0.9, 0.0, 0.0],
+                "s1",
+            ),
+            mem_row(
+                "disk_del",
+                "disk gone",
+                "shared tombstone",
+                vec![0.99, 0.01, 0.0, 0.0],
+                "s1",
+            ),
+            mem_row(
+                "disk_reins",
+                "disk v1",
+                "shared v1",
+                vec![0.0, 0.0, 1.0, 0.0],
+                "s2",
+            ),
         ],
     );
 
@@ -306,8 +375,20 @@ fn intra_batch_folding_and_parity_before_and_after_flush_and_reopen() {
     handle
         .apply_search_projection_delta_and_checkpoint(SearchProjectionDelta {
             upserts: vec![
-                mem_row("ins_upd", "v1", "shared draft", vec![0.3, 0.7, 0.0, 0.0], "s1"),
-                mem_row("ins_del", "ephemeral", "shared vanish", vec![0.9, 0.1, 0.0, 0.0], "s1"),
+                mem_row(
+                    "ins_upd",
+                    "v1",
+                    "shared draft",
+                    vec![0.3, 0.7, 0.0, 0.0],
+                    "s1",
+                ),
+                mem_row(
+                    "ins_del",
+                    "ephemeral",
+                    "shared vanish",
+                    vec![0.9, 0.1, 0.0, 0.0],
+                    "s1",
+                ),
             ],
             deletes: vec!["memory:disk_del".into(), "memory:disk_reins".into()],
             ..Default::default()
@@ -346,14 +427,22 @@ fn intra_batch_folding_and_parity_before_and_after_flush_and_reopen() {
         .unwrap();
 
     // Still un-flushed in memory!
-    assert_eq!(handle.search_projection_generation().unwrap().unwrap(), gen_before);
+    assert_eq!(
+        handle.search_projection_generation().unwrap().unwrap(),
+        gen_before
+    );
 
     let assert_state = |h: &EmbeddedStoreHandle, phase: &str| {
         let text_out = h
             .search_candidates(&SearchCandidateRequest::text("beacon", 10))
             .unwrap()
             .into_bounded();
-        let text_ids: BTreeSet<_> = text_out.result.hits.iter().map(|hit| hit.id.clone()).collect();
+        let text_ids: BTreeSet<_> = text_out
+            .result
+            .hits
+            .iter()
+            .map(|hit| hit.id.clone())
+            .collect();
         assert_eq!(
             text_ids,
             BTreeSet::from([
@@ -365,19 +454,38 @@ fn intra_batch_folding_and_parity_before_and_after_flush_and_reopen() {
         );
         // Deleted doc must NOT resurrect; obsolete body from pre-update must NOT match.
         let obsolete = h
-            .search_candidates(&SearchCandidateRequest::text("tombstone obsolete vanish", 10))
+            .search_candidates(&SearchCandidateRequest::text(
+                "tombstone obsolete vanish",
+                10,
+            ))
             .unwrap()
             .into_bounded();
-        assert!(obsolete.result.hits.is_empty(), "phase={phase} resurrected or stale");
+        assert!(
+            obsolete.result.hits.is_empty(),
+            "phase={phase} resurrected or stale"
+        );
 
         let vec_out = h
-            .search_candidates(&SearchCandidateRequest::vector(vec![1.0, 0.0, 0.0, 0.0], 10))
+            .search_candidates(&SearchCandidateRequest::vector(
+                vec![1.0, 0.0, 0.0, 0.0],
+                10,
+            ))
             .unwrap()
             .into_bounded();
-        let vec_ids: Vec<_> = vec_out.result.hits.iter().map(|hit| hit.id.as_str()).collect();
+        let vec_ids: Vec<_> = vec_out
+            .result
+            .hits
+            .iter()
+            .map(|hit| hit.id.as_str())
+            .collect();
         assert_eq!(
             vec_ids,
-            vec!["memory:ins_upd", "memory:disk_upd", "memory:disk_reins", "memory:base_keep"],
+            vec![
+                "memory:ins_upd",
+                "memory:disk_upd",
+                "memory:disk_reins",
+                "memory:base_keep"
+            ],
             "phase={phase} vec ordering & total_hits"
         );
 
@@ -450,7 +558,13 @@ fn fail_fast_and_flush_io_failure_preserve_pending_visibility() {
     bootstrap_store(
         &graph,
         &search,
-        vec![mem_row("b0", "base", "base doc", vec![1.0, 0.0, 0.0, 0.0], "s1")],
+        vec![mem_row(
+            "b0",
+            "base",
+            "base doc",
+            vec![1.0, 0.0, 0.0, 0.0],
+            "s1",
+        )],
     );
 
     let handle = open_handle(
@@ -463,7 +577,13 @@ fn fail_fast_and_flush_io_failure_preserve_pending_visibility() {
 
     handle
         .apply_search_projection_delta_and_checkpoint(SearchProjectionDelta {
-            upserts: vec![mem_row("p1", "pending1", "buffered alpha", vec![0.0, 1.0, 0.0, 0.0], "s1")],
+            upserts: vec![mem_row(
+                "p1",
+                "pending1",
+                "buffered alpha",
+                vec![0.0, 1.0, 0.0, 0.0],
+                "s1",
+            )],
             ..Default::default()
         })
         .unwrap();
@@ -479,7 +599,13 @@ fn fail_fast_and_flush_io_failure_preserve_pending_visibility() {
 
     let bad_nan = handle
         .apply_search_projection_delta_and_checkpoint(SearchProjectionDelta {
-            upserts: vec![mem_row("p_nan", "nan", "nan", vec![f32::NAN, 1.0, 0.0, 0.0], "s1")],
+            upserts: vec![mem_row(
+                "p_nan",
+                "nan",
+                "nan",
+                vec![f32::NAN, 1.0, 0.0, 0.0],
+                "s1",
+            )],
             ..Default::default()
         })
         .unwrap_err();
@@ -599,7 +725,10 @@ fn batch_publish_crash_child_helper() {
         .unwrap();
 
     // Epoch honesty checks BEFORE crash:
-    assert_eq!(handle.search_projection_generation().unwrap().unwrap(), gen_before);
+    assert_eq!(
+        handle.search_projection_generation().unwrap().unwrap(),
+        gen_before
+    );
     assert_eq!(
         handle.search_projection_synced_epoch().unwrap().unwrap(),
         durable_before
@@ -610,7 +739,10 @@ fn batch_publish_crash_child_helper() {
         .into_bounded();
     assert_eq!(search_out.result.hits.len(), 2);
     assert_eq!(
-        search_out.result.projection_freshness.source_graph_commit_epoch,
+        search_out
+            .result
+            .projection_freshness
+            .source_graph_commit_epoch,
         Some(latest_epoch)
     );
     assert_eq!(
@@ -642,7 +774,13 @@ fn epoch_honesty_and_crash_recovers_pending_from_graph_wal_without_rebuild() {
     let base_epoch = bootstrap_store(
         &graph,
         &search,
-        vec![mem_row("b0", "base", "base_only", vec![1.0, 0.0, 0.0, 0.0], "s1")],
+        vec![mem_row(
+            "b0",
+            "base",
+            "base_only",
+            vec![1.0, 0.0, 0.0, 0.0],
+            "s1",
+        )],
     );
 
     let status = std::process::Command::new(std::env::current_exe().unwrap())
@@ -654,27 +792,25 @@ fn epoch_honesty_and_crash_recovers_pending_from_graph_wal_without_rebuild() {
         .env(CRASH_SEARCH_ENV, &search)
         .output()
         .unwrap();
-    assert!(
-        !status.status.success(),
-        "child must terminate via abort()"
-    );
+    assert!(!status.status.success(), "child must terminate via abort()");
 
-    let options =
-        EmbeddedStoreOpenOptions::with_search_projection(&graph, &search, GraphMode::WritableCutover)
-            .with_incremental_search_maintenance(
-                IncrementalSearchMaintenanceOptions::new()
-                    .with_projection_durability(SearchProjectionDurability::AtCheckpoint)
-                    .with_batch_publish(SearchProjectionBatchPublishOptions::default()),
-            );
+    let options = EmbeddedStoreOpenOptions::with_search_projection(
+        &graph,
+        &search,
+        GraphMode::WritableCutover,
+    )
+    .with_incremental_search_maintenance(
+        IncrementalSearchMaintenanceOptions::new()
+            .with_projection_durability(SearchProjectionDurability::AtCheckpoint)
+            .with_batch_publish(SearchProjectionBatchPublishOptions::default()),
+    );
     let (handle, open_report) = EmbeddedStoreHandle::open_with_options(options).unwrap();
     assert!(open_report.search_projection_opened);
-    assert!(
-        handle
-            .runtime_status()
-            .unwrap()
-            .search_projection_refresh_failure
-            .is_none()
-    );
+    assert!(handle
+        .runtime_status()
+        .unwrap()
+        .search_projection_refresh_failure
+        .is_none());
     assert_eq!(
         handle.search_projection_synced_epoch().unwrap(),
         Some(base_epoch)
@@ -719,7 +855,13 @@ fn auto_flush_on_checkpoint_drop_and_compaction() {
     bootstrap_store(
         &graph,
         &search,
-        vec![mem_row("b0", "base", "base token", vec![1.0, 0.0, 0.0, 0.0], "s1")],
+        vec![mem_row(
+            "b0",
+            "base",
+            "base token",
+            vec![1.0, 0.0, 0.0, 0.0],
+            "s1",
+        )],
     );
 
     // 1. Clean Drop auto-flushes buffered writes!
@@ -769,7 +911,10 @@ fn auto_flush_on_checkpoint_drop_and_compaction() {
             ..Default::default()
         })
         .unwrap();
-    assert_eq!(handle2.search_projection_generation().unwrap().unwrap(), g_ckpt);
+    assert_eq!(
+        handle2.search_projection_generation().unwrap().unwrap(),
+        g_ckpt
+    );
     handle2.checkpoint_search_projection().unwrap();
     assert!(handle2.search_projection_generation().unwrap().unwrap() > g_ckpt);
 
@@ -811,7 +956,13 @@ fn covered_search_epoch_ignores_unflushed_pending_overlay_and_direct_store_respe
     let base_epoch = bootstrap_store(
         &graph,
         &search,
-        vec![mem_row("b0", "base", "base token", vec![1.0, 0.0, 0.0, 0.0], "s1")],
+        vec![mem_row(
+            "b0",
+            "base",
+            "base token",
+            vec![1.0, 0.0, 0.0, 0.0],
+            "s1",
+        )],
     );
 
     let handle = open_handle(
@@ -864,7 +1015,10 @@ fn covered_search_epoch_ignores_unflushed_pending_overlay_and_direct_store_respe
             })
             .unwrap();
     }
-    assert_eq!(handle.search_projection_generation().unwrap().unwrap(), base_gen);
+    assert_eq!(
+        handle.search_projection_generation().unwrap().unwrap(),
+        base_gen
+    );
     assert_eq!(
         handle.read_store().unwrap().covered_search_epoch(),
         Some((base_epoch, true))
