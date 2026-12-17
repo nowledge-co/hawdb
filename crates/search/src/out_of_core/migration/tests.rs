@@ -2281,9 +2281,15 @@ fn compact_deduplicated_migration_retires_legacy_resident_snapshot() {
         .manifest
         .resident_snapshot
         .expect("checkpointed search projection must carry a legacy resident_snapshot");
-    let before_snapshot_file = crate::resident_snapshot_file(before_reader.manifest.generation);
+    let before_generation = before_reader.manifest.generation;
+    let before_snapshot_file = crate::resident_snapshot_file(before_generation);
     assert!(!before_reader.manifest.resident_snapshot_absent);
-    assert!(dir.0.join(crate::SEARCH_SNAPSHOT_FILE).exists());
+    for alias in crate::out_of_core::RESIDENT_COMPATIBILITY_ALIASES {
+        assert!(
+            dir.0.join(alias).exists(),
+            "expected v1 resident compatibility alias {alias} before migration"
+        );
+    }
     assert!(dir.0.join(&before_snapshot_file).exists());
     drop(before_reader);
 
@@ -2298,7 +2304,7 @@ fn compact_deduplicated_migration_retires_legacy_resident_snapshot() {
     };
     let before_bytes = dir_bytes(&dir.0);
 
-    // Pre-publish failure leaves the legacy snapshot and selector intact.
+    // Pre-publish failure leaves the legacy snapshot, aliases, and selector intact.
     inject_fail_before_publish(true);
     let failed = open_migrated(
         &dir.0,
@@ -2308,11 +2314,16 @@ fn compact_deduplicated_migration_retires_legacy_resident_snapshot() {
         ),
     );
     assert!(failed.is_err());
-    assert!(dir.0.join(crate::SEARCH_SNAPSHOT_FILE).exists());
+    for alias in crate::out_of_core::RESIDENT_COMPATIBILITY_ALIASES {
+        assert!(
+            dir.0.join(alias).exists(),
+            "pre-publish failure must keep v1 alias {alias}"
+        );
+    }
     assert!(dir.0.join(&before_snapshot_file).exists());
 
-    // Migration to CompactDeduplicated drops resident_snapshot and reclaims both
-    // the unsuffixed alias and generation-scoped snapshot file on disk.
+    // Migration to CompactDeduplicated drops resident_snapshot and reclaims all
+    // unsuffixed v1 compatibility aliases as well as the old generation's files.
     let (after_reader, report) = open_migrated(
         &dir.0,
         &SearchStorageMigrationOptions::new(
@@ -2325,8 +2336,21 @@ fn compact_deduplicated_migration_retires_legacy_resident_snapshot() {
     assert_eq!(report.document_count, docs.len());
     assert!(after_reader.manifest.resident_snapshot.is_none());
     assert!(after_reader.manifest.resident_snapshot_absent);
-    assert!(!dir.0.join(crate::SEARCH_SNAPSHOT_FILE).exists());
+    for alias in crate::out_of_core::RESIDENT_COMPATIBILITY_ALIASES {
+        assert!(
+            !dir.0.join(alias).exists(),
+            "migrated root must not leave orphan v1 alias {alias}"
+        );
+    }
     assert!(!dir.0.join(&before_snapshot_file).exists());
+    assert!(
+        !dir.0
+            .join(format!(
+                "search_projection_segment_payloads.{before_generation}.hawdb"
+            ))
+            .exists(),
+        "old generation segment payload must be cleaned up"
+    );
     let after_bytes = dir_bytes(&dir.0);
     assert!(
         after_bytes < before_bytes,
@@ -2338,6 +2362,11 @@ fn compact_deduplicated_migration_retires_legacy_resident_snapshot() {
     );
     drop(after_reader);
 
+    // Reopening from scratch reads all documents losslessly without any unnumbered alias.
+    let reopened = SearchOutOfCoreReader::open(&dir.0).unwrap();
+    assert_documents_bit_exact(&reopened.hydrate_documents(&ids).unwrap().documents, &docs);
+    drop(reopened);
+
     // Re-running migration is now an idempotent no-op.
     let (_, noop) = open_migrated(
         &dir.0,
@@ -2348,6 +2377,220 @@ fn compact_deduplicated_migration_retires_legacy_resident_snapshot() {
     )
     .unwrap();
     assert!(!noop.migrated);
+}
+
+#[test]
+fn unnumbered_v1_aliases_preserved_until_active_and_fallbacks_retire_resident_state() {
+    use crate::generation_cleanup::{
+        once::PreparedCleanup, SearchProjectionCleanupOptions, SearchProjectionCleanupState,
+    };
+
+    let docs = sample_documents(16, 32);
+    let ids: Vec<String> = docs.iter().map(|d| d.id.clone()).collect();
+    let dir = TempDir::new("v1-aliases-cleanup-guard");
+    let mut index = crate::SearchIndex::open(&dir.0).unwrap();
+    for doc in &docs {
+        index.upsert(doc.clone()).unwrap();
+    }
+    index.checkpoint().unwrap();
+    drop(index);
+
+    let v1_manifest_bytes = std::fs::read(dir.0.join(OUT_OF_CORE_MANIFEST_FILE)).unwrap();
+
+    // Negative check 1: while still on v1 Compatible (FullResidencyMaintenance),
+    // cleanup passes must never delete any of the four unnumbered aliases.
+    {
+        let publication = SearchProjectionPublishLease::acquire_for_cleanup(&dir.0).unwrap();
+        assert!(!captured_selectors_allow_retiring_resident_aliases(
+            &publication
+        ));
+        let task = RuntimeTaskContext::default();
+        let memory = crate::build_memory::BuildMemory::new(&task).unwrap();
+        let once_report = PreparedCleanup::prepare(&dir.0, &memory, &task)
+            .unwrap()
+            .run_under_publication(
+                &dir.0,
+                SearchProjectionCleanupOptions::default(),
+                &task,
+                &publication,
+                &Default::default(),
+                None,
+            );
+        assert_eq!(once_report.deleted_files, 0);
+        let retry_report = SearchProjectionCleanupState::default().run_under_publication(
+            &dir.0,
+            SearchProjectionCleanupOptions::default(),
+            &publication,
+            &Default::default(),
+            None,
+        );
+        assert_eq!(retry_report.deleted_files, 0);
+    }
+    for alias in crate::out_of_core::RESIDENT_COMPATIBILITY_ALIASES {
+        assert!(
+            dir.0.join(alias).exists(),
+            "v1 Compatible root must keep {alias}"
+        );
+    }
+    // Reopening via SearchIndex still reads all documents cleanly.
+    let reopened_v1 = crate::SearchIndex::open(&dir.0).unwrap();
+    assert_eq!(reopened_v1.document_count(), docs.len());
+    drop(reopened_v1);
+
+    // Migrate to CompactDeduplicated, then simulate leftover orphan aliases from
+    // an older binary alongside a retained v1 fallback selector (.prev / .synced).
+    let (migrated_reader, report) = open_migrated(
+        &dir.0,
+        &SearchStorageMigrationOptions::new(
+            SearchOutOfCoreStorageFormat::CompactDeduplicated,
+            true,
+        ),
+    )
+    .unwrap();
+    assert!(report.migrated);
+    drop(migrated_reader);
+    for alias in crate::out_of_core::RESIDENT_COMPATIBILITY_ALIASES {
+        assert!(!dir.0.join(alias).exists(), "migration must retire {alias}");
+    }
+
+    // Simulate the three non-snapshot compatibility aliases left orphaned by
+    // pre-#2485 binaries that unlinked only `search_projection.hawdb`.
+    let orphan_aliases = [
+        crate::SEARCH_SEGMENT_PAYLOAD_FILE,
+        crate::SEARCH_SEGMENT_DESCRIPTOR_FILE,
+        crate::lexical_projection::MANIFEST_FILE,
+    ];
+    for alias in orphan_aliases {
+        std::fs::write(dir.0.join(alias), b"legacy alias bytes").unwrap();
+    }
+
+    // Negative check 2: if a fallback selector (.prev or .synced) still points
+    // to a v1 generation, cleanup must preserve all unnumbered aliases.
+    for fallback in [PREVIOUS_MANIFEST_FILE, SYNCED_MANIFEST_FILE] {
+        std::fs::write(dir.0.join(fallback), &v1_manifest_bytes).unwrap();
+        let publication = SearchProjectionPublishLease::acquire_for_cleanup(&dir.0).unwrap();
+        assert!(!captured_selectors_allow_retiring_resident_aliases(
+            &publication
+        ));
+        let retry_report = SearchProjectionCleanupState::default().run_under_publication(
+            &dir.0,
+            SearchProjectionCleanupOptions::default(),
+            &publication,
+            &Default::default(),
+            None,
+        );
+        assert_eq!(retry_report.deleted_files, 0);
+        for alias in orphan_aliases {
+            assert!(
+                dir.0.join(alias).exists(),
+                "fallback {fallback} referencing v1 must keep {alias}"
+            );
+        }
+        std::fs::remove_file(dir.0.join(fallback)).unwrap();
+    }
+
+    // Negative check 3: even when all selectors are CompactDeduplicated, an open
+    // governed/admitted reader (`has_readers() == true`) defers alias deletion.
+    let governor = crate::build_memory::read::tests::governor();
+    let permit = governor
+        .try_admit(
+            hawdb_qos::RuntimeWorkRequest::background_maintenance(8 << 20).with_io_wave_slots(1),
+        )
+        .unwrap();
+    let task = permit.bind_task_context(Default::default());
+    let memory = crate::build_memory::BuildMemory::new(&task).unwrap();
+    let admission = crate::build_memory::read::ReadAdmission {
+        memory: &memory,
+        task: &task,
+        permit: crate::build_memory::read::ReadPermit::Governed(&permit),
+    };
+    let project = hawdb_storage::file_descriptors::ProjectFileDescriptors::acquire(
+        &dir.0,
+        hawdb_storage::file_descriptors::DEFAULT_MAX_OPEN_FILES,
+    )
+    .unwrap();
+    let live_reader =
+        crate::out_of_core::admitted_root::open(crate::out_of_core::admitted_root::OpenContext {
+            root: &dir.0,
+            config: SearchOutOfCoreConfig::default(),
+            analyzer_lexicon: crate::SearchAnalyzerLexicon::default(),
+            lexical_term_policy: crate::SearchLexicalTermPolicy::default(),
+            lexical_source_policy: crate::SearchLexicalSourcePolicy::default(),
+            admission: Some(&admission),
+            project: Some(&project),
+            max_artifact_read_bytes: 32 << 20,
+            publication: None,
+            stationary: None,
+            expected_stationary_manifest: None,
+            allow_under_exclusive_migration: false,
+        })
+        .unwrap();
+    {
+        let publication = SearchProjectionPublishLease::acquire_for_cleanup(&dir.0).unwrap();
+        assert!(publication.has_readers());
+        assert!(!captured_selectors_allow_retiring_resident_aliases(
+            &publication
+        ));
+        let retry_report = SearchProjectionCleanupState::default().run_under_publication(
+            &dir.0,
+            SearchProjectionCleanupOptions::default(),
+            &publication,
+            &Default::default(),
+            None,
+        );
+        assert_eq!(retry_report.deleted_files, 0);
+        for alias in orphan_aliases {
+            assert!(dir.0.join(alias).exists());
+        }
+    }
+    drop(live_reader);
+    drop(memory);
+    drop(task);
+    drop(permit);
+    drop(project);
+    drop(governor);
+
+    // Negative check 4: if an active CompactDeduplicated manifest explicitly
+    // references an unnumbered alias in its segment list, keep all aliases.
+    let active_bytes = std::fs::read(dir.0.join(OUT_OF_CORE_MANIFEST_FILE)).unwrap();
+    let mut patched = SearchOutOfCoreManifestBody::decode(&active_bytes).unwrap();
+    let original_payload_file = patched.segments[0].payload_file.clone();
+    patched.segments[0].payload_file = crate::SEARCH_SEGMENT_PAYLOAD_FILE.to_string();
+    assert!(!crate::out_of_core::manifest_allows_retiring_resident_aliases(&patched));
+    patched.segments[0].payload_file = original_payload_file;
+    assert!(crate::out_of_core::manifest_allows_retiring_resident_aliases(&patched));
+
+    // Positive check: once all selectors are CompactDeduplicated (no v1 fallback)
+    // and no readers hold the root, cleanup reclaims all leftover orphan aliases.
+    {
+        let publication = SearchProjectionPublishLease::acquire_for_cleanup(&dir.0).unwrap();
+        assert!(captured_selectors_allow_retiring_resident_aliases(
+            &publication
+        ));
+        let retry_report = SearchProjectionCleanupState::default().run_under_publication(
+            &dir.0,
+            SearchProjectionCleanupOptions::default(),
+            &publication,
+            &Default::default(),
+            None,
+        );
+        assert_eq!(
+            retry_report.deleted_files, 3,
+            "retry_report={retry_report:?}"
+        );
+        assert!(
+            !retry_report.retry_required,
+            "unexpected retry_required: {retry_report:?}"
+        );
+    }
+    for alias in crate::out_of_core::RESIDENT_COMPATIBILITY_ALIASES {
+        assert!(
+            !dir.0.join(alias).exists(),
+            "orphan alias {alias} must be reclaimed once safe"
+        );
+    }
+    let reopened = SearchOutOfCoreReader::open(&dir.0).unwrap();
+    assert_documents_bit_exact(&reopened.hydrate_documents(&ids).unwrap().documents, &docs);
 }
 
 #[test]

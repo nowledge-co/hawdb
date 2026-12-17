@@ -214,6 +214,9 @@ pub(super) struct SearchProjectionGenerations {
     pub rabitq_remove_all: bool,
     pub out_of_core_discovery_failed: bool,
     pub rabitq_discovery_failed: bool,
+    /// True only when all active and retained selectors prove no unnumbered v1
+    /// compatibility alias is referenced or needed and no readers are attached.
+    pub unnumbered_resident_aliases_obsolete: bool,
 }
 
 #[derive(Debug, Default)]
@@ -395,9 +398,22 @@ impl SearchProjectionCleanupState {
             );
         }
 
+        let mut deferred_aliases = 0usize;
         let scan = source::visit_names(root, source, &mut |name| {
             report.scanned_entries = report.scanned_entries.saturating_add(1);
             let Some(candidate) = CleanupCandidate::parse(name.to_string()) else {
+                if is_obsolete_unnumbered_alias(name, &generations) {
+                    report.eligible_files = report.eligible_files.saturating_add(1);
+                    if !process_unnumbered_alias(
+                        name,
+                        delete_limit,
+                        source,
+                        &mut report,
+                        &mut remove,
+                    ) {
+                        deferred_aliases = deferred_aliases.saturating_add(1);
+                    }
+                }
                 return Ok(());
             };
             if generations.rabitq_discovery_failed
@@ -433,9 +449,11 @@ impl SearchProjectionCleanupState {
         report.pending_after = pending.len();
         report.deferred_files = report
             .pending_after
-            .saturating_add(report.queue_overflow_files);
+            .saturating_add(report.queue_overflow_files)
+            .saturating_add(deferred_aliases);
         report.retry_required = report.pending_after > 0
             || report.queue_overflow_files > 0
+            || deferred_aliases > 0
             || report.generation_discovery_failures > 0
             || report.scan_failures > 0;
         self.pending = pending;
@@ -601,6 +619,53 @@ fn process_candidate<F>(
             report.delete_failures = report.delete_failures.saturating_add(1);
             record_failure(report, io_error_code(&error));
             defer_candidate(candidate, capacity, pending, report);
+        }
+    }
+}
+
+pub(super) fn is_obsolete_unnumbered_alias(
+    name: &str,
+    generations: &SearchProjectionGenerations,
+) -> bool {
+    !generations.out_of_core_discovery_failed
+        && generations.unnumbered_resident_aliases_obsolete
+        && crate::out_of_core::is_resident_compatibility_alias(name)
+}
+
+fn process_unnumbered_alias<F>(
+    name: &str,
+    delete_limit: usize,
+    source: Option<source::CleanupSource<'_>>,
+    report: &mut SearchProjectionCleanupReport,
+    remove: &mut F,
+) -> bool
+where
+    F: FnMut(&str) -> io::Result<()>,
+{
+    if report.delete_attempts >= delete_limit {
+        return false;
+    }
+    let outcome = match source {
+        Some(source) => match source.try_remove_unnumbered_alias(|| remove(name)) {
+            Some(outcome) => outcome,
+            None => return false,
+        },
+        None => remove(name),
+    };
+    report.delete_attempts = report.delete_attempts.saturating_add(1);
+    match outcome {
+        Ok(()) => {
+            report.deleted_files = report.deleted_files.saturating_add(1);
+            true
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            report.already_absent_files = report.already_absent_files.saturating_add(1);
+            true
+        }
+        Err(error) => {
+            report.delete_failures = report.delete_failures.saturating_add(1);
+            record_failure(report, io_error_code(&error));
+            false
         }
     }
 }

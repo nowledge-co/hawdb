@@ -136,7 +136,9 @@ impl PreparedCleanup {
             out_of_core_discovery_failed: false,
             rabitq_discovery_failed: !published.resident_snapshot_absent
                 && (!published.has_resident_snapshot || rabitq.is_none()),
+            unnumbered_resident_aliases_obsolete: false,
         };
+        let check_aliases = published.resident_snapshot_absent && !publication.has_readers();
         let mut needs_full_cleanup = false;
         let scan = publication.with_captured_directory(|directory| {
             directory
@@ -151,6 +153,11 @@ impl PreparedCleanup {
                         ));
                     }
                     let Some(candidate) = CleanupCandidate::parse(name) else {
+                        if check_aliases
+                            && crate::out_of_core::is_resident_compatibility_alias(name)
+                        {
+                            needs_full_cleanup = true;
+                        }
                         return Ok(());
                     };
                     if candidate.is_obsolete_with_previous_retention(&generations, keep_previous)
@@ -225,6 +232,7 @@ impl PreparedCleanup {
             out_of_core_discovery_failed: false,
             rabitq_discovery_failed: !published.resident_snapshot_absent
                 && (!published.has_resident_snapshot || rabitq.is_none()),
+            unnumbered_resident_aliases_obsolete: false,
         };
         let mut needs_full_cleanup = false;
         let scan_entries = hawdb_storage::file_io::read_dir(root);
@@ -252,6 +260,12 @@ impl PreparedCleanup {
                 continue;
             };
             let Some(candidate) = CleanupCandidate::parse(name) else {
+                if published.resident_snapshot_absent
+                    && crate::out_of_core::is_resident_compatibility_alias(name)
+                {
+                    needs_full_cleanup = true;
+                    break;
+                }
                 continue;
             };
             if candidate.is_obsolete_with_previous_retention(&generations, keep_previous)
@@ -502,6 +516,28 @@ impl PreparedCleanup {
                 ));
             }
             let Some(candidate) = CleanupCandidate::parse(name) else {
+                if super::is_obsolete_unnumbered_alias(name, &generations) {
+                    if attempts == options.max_delete_attempts.get() {
+                        result.defer(options);
+                        return Ok(());
+                    }
+                    let removal = match source {
+                        Some(source) => match source.try_remove_unnumbered_alias(|| remove(name)) {
+                            Some(outcome) => outcome,
+                            None => {
+                                result.defer(options);
+                                return Ok(());
+                            }
+                        },
+                        None => remove(name),
+                    };
+                    attempts += 1;
+                    match removal {
+                        Ok(()) => result.deleted_files = result.deleted_files.saturating_add(1),
+                        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                        Err(_) => result.defer(options),
+                    }
+                }
                 return Ok(());
             };
             if generations.rabitq_discovery_failed
