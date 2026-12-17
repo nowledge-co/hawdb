@@ -480,6 +480,39 @@ fn encode_op_frame(
     out: &mut Vec<u8>,
     buffers: &mut MessageEncodeBuffers,
 ) -> Result<()> {
+    let direct_record = match op {
+        WalOp::Relational { record } => Some((OP_RELATIONAL, record.as_ref())),
+        WalOp::RelationalSnapshot { record } => Some((OP_RELATIONAL_SNAPSHOT, record.as_ref())),
+        WalOp::Append { record } => Some((OP_APPEND, record.as_ref())),
+        _ => None,
+    };
+    if let Some((op_code, record)) = direct_record {
+        // Matches `encode_len_field(1, record, body)`: field tag `(1 << 3) | WIRE_TYPE_LEN`
+        // is a single byte (0x0a), followed by varint(record.len()) and `record`.
+        let mut prefix = [0u8; 11];
+        prefix[0] = ((1_u8) << 3) | WIRE_TYPE_LEN;
+        let mut prefix_len = 1_usize;
+        let mut remaining = record.len() as u64;
+        loop {
+            let mut byte = (remaining & 0x7f) as u8;
+            remaining >>= 7;
+            if remaining != 0 {
+                byte |= 0x80;
+            }
+            prefix[prefix_len] = byte;
+            prefix_len += 1;
+            if remaining == 0 {
+                break;
+            }
+        }
+        let body_len = prefix_len + record.len();
+        out.reserve(10 + 10 + body_len);
+        encode_varint_u64(op_code, out);
+        encode_varint_u64(body_len as u64, out);
+        out.extend_from_slice(&prefix[..prefix_len]);
+        out.extend_from_slice(record);
+        return Ok(());
+    }
     buffers.body.clear();
     let op_code = encode_op_body_into(
         op,

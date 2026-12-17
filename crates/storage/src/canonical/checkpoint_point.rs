@@ -96,21 +96,25 @@ impl CanonicalSegmentReader {
             .with_content_digest(descriptor.content_digest);
             // Reuse the captured-handle reader. Its admitted input and scratch
             // survive the framing walk and bypass the serving segment cache.
-            let bytes: Vec<u8> = if self.blocks.is_some() {
+            let segment_bytes;
+            let checkpoint_bytes;
+            let bytes: &[u8] = if self.blocks.is_some() {
                 work.checkpoint()?;
-                self.checkpoint_segment_bytes(&descriptor)?.to_vec()
+                segment_bytes = self.checkpoint_segment_bytes(&descriptor)?;
+                &segment_bytes
             } else {
-                self.range_reader
+                checkpoint_bytes = self
+                    .range_reader
                     .checkpoint_range_with_work_context(&range, work)
                     .map_err(|error| match error {
                         CheckpointRangeReadError::Read(error) => CanonicalSegmentError::Read(error),
                         CheckpointRangeReadError::Work(error) => CanonicalSegmentError::Work(error),
-                    })?
-                    .to_vec()
+                    })?;
+                &checkpoint_bytes
             };
             let mut found = None;
             decode_segment_records_control(
-                &bytes,
+                bytes,
                 self.manifest.generation,
                 &descriptor,
                 |record_id, payload| {
