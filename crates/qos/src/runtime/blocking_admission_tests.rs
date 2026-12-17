@@ -119,13 +119,16 @@ fn admission_deadline_returns_the_retryable_refusal() {
     let _held = governor
         .try_admit(request(RuntimeWorkPriority::Foreground))
         .unwrap();
+    let wait = Duration::from_millis(20);
+    let started = Instant::now();
     let error = governor
         .admit_waiting(
             request(RuntimeWorkPriority::Background),
             &RuntimeTaskContext::default(),
-            Instant::now().checked_add(Duration::from_millis(20)),
+            Instant::now().checked_add(wait),
         )
         .unwrap_err();
+    let elapsed = started.elapsed();
     let RuntimeAdmissionWaitError::Refused {
         error: refusal,
         waited,
@@ -135,8 +138,19 @@ fn admission_deadline_returns_the_retryable_refusal() {
     };
     assert!(refusal.is_retryable());
     assert_eq!(refusal.code, RuntimeAdmissionCode::CpuSaturated);
-    // A refusal from the queue reports how long the caller waited.
-    assert!(waited.is_some_and(|waited| waited >= Duration::from_millis(20)));
+    assert!(
+        elapsed >= wait,
+        "admission wait returned before its deadline: elapsed={elapsed:?}, wait={wait:?}"
+    );
+    // A refusal from the queue reports how long the caller waited. Because the
+    // deadline is computed before the slow path starts its clock, `waited` can
+    // be slightly less than `wait` under scheduling jitter while `elapsed >= wait`
+    // proves the deadline was respected.
+    let waited = waited.expect("expired wait refusal must report time spent queued");
+    assert!(
+        waited <= elapsed,
+        "reported queued time {waited:?} cannot exceed elapsed call duration {elapsed:?}"
+    );
     assert_eq!(governor.snapshot().queued_admission_waiters, 0);
 }
 

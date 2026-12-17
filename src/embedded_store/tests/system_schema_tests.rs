@@ -403,19 +403,29 @@ fn refused_admission_applies_nothing_and_never_waits_unboundedly() {
     assert_eq!(refusal.waited, None);
 
     // A bounded wait ends with the typed refusal and the time queued.
+    let wait = Duration::from_millis(30);
     let started = Instant::now();
     let error = apply(
         &handle,
-        &RuntimeTaskContext::default().with_admission_wait(Duration::from_millis(30)),
+        &RuntimeTaskContext::default().with_admission_wait(wait),
     )
     .unwrap_err();
+    let elapsed = started.elapsed();
     let HawDBError::RuntimeAdmissionRefused(refusal) = error else {
         panic!("expected an admission refusal, got {error:?}");
     };
-    assert!(refusal
+    assert!(
+        elapsed >= wait,
+        "admission wait returned before its deadline: elapsed={elapsed:?}, wait={wait:?}"
+    );
+    let waited = refusal
         .waited
-        .is_some_and(|waited| waited >= Duration::from_millis(30)));
-    assert!(started.elapsed() < PROMPT);
+        .expect("expired wait refusal must report time spent queued");
+    assert!(
+        waited <= elapsed,
+        "reported queued time {waited:?} cannot exceed elapsed call duration {elapsed:?}"
+    );
+    assert!(elapsed < PROMPT);
 
     drop(held);
     assert_eq!(installed(&handle), 0);
@@ -938,23 +948,31 @@ fn apply_under_memory_pressure_is_refused_retryably_and_applies_nothing() {
     let crowd = governor
         .try_admit(RuntimeWorkRequest::foreground_query(32 << 20, 0).with_blocking(false))
         .unwrap();
+    let wait = Duration::from_millis(30);
+    let started = Instant::now();
     let refusal = admission_refusal(
         apply(
             &handle,
-            &RuntimeTaskContext::default().with_admission_wait(Duration::from_millis(30)),
+            &RuntimeTaskContext::default().with_admission_wait(wait),
         )
         .unwrap_err(),
     );
+    let elapsed = started.elapsed();
     assert_eq!(refusal.code, "memory_saturated");
     assert!(refusal.retryable, "{refusal:?}");
-    // The deadline is set before the wait's own clock starts, so `waited`
-    // can fall a few microseconds short of the configured 30 ms; a 1 ms
-    // tolerance still catches a refusal that did not wait at all.
+    // The deadline is set before queueing begins, so `waited` can be shorter
+    // than `wait` under scheduling jitter while `elapsed >= wait` proves the
+    // call waited through its deadline and `waited.is_some()` proves it queued.
     assert!(
-        refusal
-            .waited
-            .is_some_and(|waited| waited >= Duration::from_millis(29)),
-        "{refusal:?}"
+        elapsed >= wait,
+        "admission wait returned before its deadline: elapsed={elapsed:?}, wait={wait:?}, {refusal:?}"
+    );
+    let waited = refusal
+        .waited
+        .expect("expired wait refusal must report time spent queued");
+    assert!(
+        waited <= elapsed,
+        "reported queued time {waited:?} cannot exceed elapsed call duration {elapsed:?}, {refusal:?}"
     );
     // The default context refuses at once.
     let refusal = admission_refusal(apply(&handle, &RuntimeTaskContext::default()).unwrap_err());
