@@ -42,11 +42,13 @@ pub fn stream_scoring_rerank_batches(
     emit: &mut dyn FnMut(BindingBatch) -> Result<BatchControl>,
 ) -> Result<BatchControl> {
     stream_scoring_batches(
-        input,
-        score_column,
-        ScoringEvaluator::Legacy(spec),
-        crate::scoring::reference_time_millis(),
-        limit,
+        ScoringBatchSpec {
+            input,
+            score_column,
+            spec: ScoringEvaluator::Legacy(spec),
+            reference_time: crate::scoring::reference_time_millis(),
+            limit,
+        },
         source,
         context,
         execution_limit,
@@ -67,11 +69,13 @@ pub fn stream_scoring_program_batches(
     emit: &mut dyn FnMut(BindingBatch) -> Result<BatchControl>,
 ) -> Result<BatchControl> {
     stream_scoring_batches(
-        input,
-        score_column,
-        ScoringEvaluator::Program(program),
-        reference_time_millis,
-        limit,
+        ScoringBatchSpec {
+            input,
+            score_column,
+            spec: ScoringEvaluator::Program(program),
+            reference_time: reference_time_millis,
+            limit,
+        },
         source,
         context,
         execution_limit,
@@ -116,18 +120,28 @@ impl ScoringEvaluator<'_> {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn stream_scoring_batches(
-    input: &PhysicalPlan,
-    score_column: &str,
-    spec: ScoringEvaluator<'_>,
+struct ScoringBatchSpec<'a> {
+    input: &'a PhysicalPlan,
+    score_column: &'a str,
+    spec: ScoringEvaluator<'a>,
     reference_time: u64,
     limit: usize,
+}
+
+fn stream_scoring_batches(
+    scoring: ScoringBatchSpec<'_>,
     source: &mut dyn BindingBatchSource,
     context: BatchExecutionContext<'_>,
     execution_limit: ExecutionLimit,
     emit: &mut dyn FnMut(BindingBatch) -> Result<BatchControl>,
 ) -> Result<BatchControl> {
+    let ScoringBatchSpec {
+        input,
+        score_column,
+        spec,
+        reference_time,
+        limit,
+    } = scoring;
     runtime_checkpoint(context.task_context)?;
     if let ScoringEvaluator::Legacy(spec) = spec {
         spec.validate().map_err(|error| {

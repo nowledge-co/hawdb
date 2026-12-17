@@ -161,7 +161,7 @@ impl HostMemoryDetector {
 }
 
 #[cfg(target_vendor = "apple")]
-#[allow(unsafe_code, reason = "Apple host Mach port lookup FFI")]
+#[expect(unsafe_code, reason = "Apple host Mach port lookup FFI")]
 fn apple_host_port() -> libc::mach_port_t {
     unsafe extern "C" {
         fn mach_host_self() -> libc::mach_port_t;
@@ -176,7 +176,7 @@ fn apple_host_port() -> libc::mach_port_t {
 }
 
 #[cfg(target_vendor = "apple")]
-#[allow(unsafe_code, reason = "Apple HW_MEMSIZE sysctl FFI")]
+#[expect(unsafe_code, reason = "Apple HW_MEMSIZE sysctl FFI")]
 fn apple_total_memory_bytes() -> Result<u64, HostMemoryError> {
     use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -208,7 +208,7 @@ fn apple_total_memory_bytes() -> Result<u64, HostMemoryError> {
 }
 
 #[cfg(target_vendor = "apple")]
-#[allow(unsafe_code, reason = "Apple sysconf page-size FFI")]
+#[expect(unsafe_code, reason = "Apple sysconf page-size FFI")]
 fn apple_page_size_bytes() -> Result<u64, HostMemoryError> {
     use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -234,7 +234,7 @@ fn apple_page_size_bytes() -> Result<u64, HostMemoryError> {
 }
 
 #[cfg(target_vendor = "apple")]
-#[allow(unsafe_code, reason = "Apple host_statistics64 VM counters FFI")]
+#[expect(unsafe_code, reason = "Apple host_statistics64 VM counters FFI")]
 fn apple_sample_memory(
     host_port: libc::mach_port_t,
     total_bytes: u64,
@@ -345,7 +345,7 @@ fn read_linux_meminfo() -> io::Result<Option<HostMemorySample>> {
 }
 
 #[cfg(any(target_os = "linux", target_os = "android"))]
-#[allow(unsafe_code, reason = "Linux sysinfo fallback FFI")]
+#[expect(unsafe_code, reason = "Linux sysinfo fallback FFI")]
 fn linux_sample_memory() -> Result<HostMemorySample, HostMemoryError> {
     if let Ok(Some(sample)) = read_linux_meminfo() {
         return Ok(sample);
@@ -373,7 +373,7 @@ fn linux_sample_memory() -> Result<HostMemorySample, HostMemoryError> {
 }
 
 #[cfg(windows)]
-#[allow(unsafe_code, reason = "Windows GlobalMemoryStatusEx FFI")]
+#[expect(unsafe_code, reason = "Windows GlobalMemoryStatusEx FFI")]
 fn windows_sample_memory() -> Result<HostMemorySample, HostMemoryError> {
     use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
 
@@ -393,7 +393,7 @@ fn windows_sample_memory() -> Result<HostMemorySample, HostMemoryError> {
 }
 
 #[cfg(target_os = "freebsd")]
-#[allow(unsafe_code, reason = "FreeBSD sysconf page-size FFI")]
+#[expect(unsafe_code, reason = "FreeBSD sysconf page-size FFI")]
 fn freebsd_page_size_bytes() -> Result<u64, HostMemoryError> {
     // SAFETY: sysconf(_SC_PAGESIZE) is side-effect free.
     let page_size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
@@ -404,7 +404,7 @@ fn freebsd_page_size_bytes() -> Result<u64, HostMemoryError> {
 }
 
 #[cfg(target_os = "freebsd")]
-#[allow(unsafe_code, reason = "FreeBSD sysctlbyname memory counters FFI")]
+#[expect(unsafe_code, reason = "FreeBSD sysctlbyname memory counters FFI")]
 fn freebsd_sysctl<T: Copy>(name: &std::ffi::CStr, out: &mut T) -> bool {
     let mut size = std::mem::size_of::<T>();
     // SAFETY: name is a valid NUL-terminated C string and out points to a writable T of size bytes.

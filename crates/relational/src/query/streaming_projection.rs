@@ -18,32 +18,40 @@ use super::{
     AccountedRelationalLocatorBatch, BatchControl, Binding, BindingId, BoundRow,
     BoundStreamingPredicate, BoundStreamingProjection, ColumnarBatch, HawDBError, PlannedJoin,
     QueryMemoryClass, QueryMemoryLedger, QueryRows, QueryRowsBuilder, QuerySchema,
-    RelationalBaseAccess, RelationalIndexRuntime, RelationalOperatorId,
-    RelationalPhysicalJoinExecution, RelationalPipelineState, RelationalQueryLimits,
-    RelationalRowLocator, RelationalRowRuntime, RelationalState, RelationalTableSchema, Result,
-    SelectStatement, StreamingProjectionOutput, Value, RELATIONAL_ROW_LOCATOR_SLOT,
+    RelationalBaseAccess, RelationalOperatorId, RelationalPhysicalJoinExecution,
+    RelationalPipelineState, RelationalQueryLimits, RelationalRowLocator, RelationalRowRuntime,
+    RelationalState, RelationalTableSchema, Result, SelectStatement, StreamingProjectionOutput,
+    Value, RELATIONAL_ROW_LOCATOR_SLOT,
 };
 
-#[allow(clippy::too_many_arguments)]
 pub(super) fn execute_ordered_index_projection<'a>(
-    select: &'a SelectStatement,
     output_schema: &QuerySchema,
-    parameters: &[Value],
-    state: &'a RelationalState,
-    base_schema: &'a RelationalTableSchema,
-    base_qualifier: &'a str,
-    base_access: &RelationalBaseAccess,
-    pipeline: &mut RelationalPipelineState<'_>,
-    index_runtime: &RelationalIndexRuntime<
+    scan: super::RelationalQueryScanContext<
         'a,
+        '_,
+        '_,
         impl crate::index_runtime::RelationalIndexStoreReader,
     >,
-    row_runtime: &RelationalRowRuntime<'a>,
-    limits: RelationalQueryLimits,
-    execution_memory: &hawdb_executor::ExecutionMemoryConfig,
-    memory_ledger: &QueryMemoryLedger,
-    subquery_filter: Option<&super::RelationalSubqueryFilter<'_>>,
+    pipeline: &mut RelationalPipelineState<'_>,
+    env: super::RelationalExecutionEnv<'_>,
 ) -> Result<StreamingProjectionOutput> {
+    let super::RelationalQueryScanContext {
+        select,
+        parameters,
+        state,
+        base_schema,
+        base_qualifier,
+        base_access,
+        index_runtime,
+        row_runtime,
+        subquery_filter,
+        ..
+    } = scan;
+    let super::RelationalExecutionEnv {
+        limits,
+        execution_memory,
+        memory_ledger,
+    } = env;
     if subquery_filter.is_some() {
         return Err(HawDBError::Execution(
             "subquery predicates cannot use ordered-index projection".into(),
@@ -233,27 +241,31 @@ pub(super) fn execute_ordered_index_projection<'a>(
     })
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(super) fn execute_streaming_projection<'a>(
-    select: &'a SelectStatement,
     output_schema: &QuerySchema,
-    parameters: &[Value],
-    state: &'a RelationalState,
-    base_schema: &'a RelationalTableSchema,
-    base_qualifier: &'a str,
-    base_access: &RelationalBaseAccess,
-    joins: &'a [PlannedJoin<'a>],
-    tree_execution: Option<&RelationalPhysicalJoinExecution<'a>>,
-    pipeline: &mut RelationalPipelineState<'_>,
-    index_runtime: &RelationalIndexRuntime<
+    scan: super::RelationalQueryScanContext<
         'a,
+        '_,
+        '_,
         impl crate::index_runtime::RelationalIndexStoreReader,
     >,
-    row_runtime: &RelationalRowRuntime<'a>,
+    pipeline: &mut RelationalPipelineState<'_>,
     limits: RelationalQueryLimits,
     memory_ledger: &QueryMemoryLedger,
-    subquery_filter: Option<&super::RelationalSubqueryFilter<'_>>,
 ) -> Result<StreamingProjectionOutput> {
+    let super::RelationalQueryScanContext {
+        select,
+        parameters,
+        state,
+        base_schema,
+        base_qualifier,
+        base_access,
+        joins,
+        tree_execution,
+        row_runtime,
+        subquery_filter,
+        ..
+    } = scan;
     if subquery_filter.is_none()
         && tree_execution.is_none_or(|execution| execution.tree.root.relation_count() == 1)
         && joins.is_empty()
@@ -320,84 +332,70 @@ pub(super) fn execute_streaming_projection<'a>(
     let mut payload_bytes = 0usize;
     let copies = super::projection_memory::copy_account(memory_ledger);
     if requested != 0 {
-        visit_relational_rows(
-            select,
-            parameters,
-            state,
-            base_schema,
-            base_qualifier,
-            base_access,
-            joins,
-            tree_execution,
-            pipeline,
-            index_runtime,
-            row_runtime,
-            subquery_filter,
-            &mut |row| {
-                if offset != 0 {
-                    offset -= 1;
-                    return Ok(true);
-                }
-                let emitted = if bound_projection.is_some() {
-                    fast_output_rows
-                } else {
-                    output.len()
+        visit_relational_rows(scan, pipeline, &mut |row| {
+            if offset != 0 {
+                offset -= 1;
+                return Ok(true);
+            }
+            let emitted = if bound_projection.is_some() {
+                fast_output_rows
+            } else {
+                output.len()
+            };
+            if emitted >= requested {
+                return Ok(false);
+            }
+            if emitted >= limits.max_output_rows {
+                return Err(HawDBError::read_budget_exceeded(
+                    hawdb_core::ReadBudgetResource::Rows,
+                    limits.max_output_rows,
+                    format!(
+                        "relational SQL output exceeds max_output_rows {}",
+                        limits.max_output_rows
+                    ),
+                ));
+            }
+            if let (Some(projection), Some(builder)) =
+                (bound_projection.as_ref(), fast_output.as_mut())
+            {
+                let resolve = |binding_idx: usize, ordinal: usize| {
+                    row.bindings[binding_idx]
+                        .value(ordinal)
+                        .map(hawdb_storage::relational::RelationalValue::as_ref)
                 };
-                if emitted >= requested {
-                    return Ok(false);
-                }
-                if emitted >= limits.max_output_rows {
-                    return Err(HawDBError::read_budget_exceeded(
-                        hawdb_core::ReadBudgetResource::Rows,
-                        limits.max_output_rows,
-                        format!(
-                            "relational SQL output exceeds max_output_rows {}",
-                            limits.max_output_rows
-                        ),
-                    ));
-                }
-                if let (Some(projection), Some(builder)) =
-                    (bound_projection.as_ref(), fast_output.as_mut())
-                {
-                    let resolve = |binding_idx: usize, ordinal: usize| {
-                        row.bindings[binding_idx]
-                            .value(ordinal)
-                            .map(hawdb_storage::relational::RelationalValue::as_ref)
-                    };
-                    let _copies = projection.admit_copy_with(&resolve, &copies)?;
-                    projection.project_into_with(
-                        &resolve,
-                        builder,
-                        &mut payload_bytes,
-                        limits.max_output_payload_bytes,
-                    )?;
-                    fast_output_rows = fast_output_rows.saturating_add(1);
-                    return Ok(fast_output_rows < requested);
-                }
-                let _copies = super::projection_memory::admit_ordinary(
-                    select,
-                    &row,
-                    parameters,
-                    &copies,
-                    usize::MAX,
-                    false,
+                let _copies = projection.admit_copy_with(&resolve, &copies)?;
+                projection.project_into_with(
+                    &resolve,
+                    builder,
+                    &mut payload_bytes,
+                    limits.max_output_payload_bytes,
                 )?;
-                let projected = project_bound_row(&row, &select.projection, parameters)?;
-                payload_bytes = payload_bytes.saturating_add(map_payload_bytes(&projected));
-                if payload_bytes > limits.max_output_payload_bytes {
-                    return Err(HawDBError::read_budget_exceeded(
-                        hawdb_core::ReadBudgetResource::PayloadBytes,
-                        limits.max_output_payload_bytes,
-                        format!(
-                            "relational SQL output exceeds max_output_payload_bytes {}",
-                            limits.max_output_payload_bytes
-                        ),
-                    ));
-                }
-                output.push(projected);
-                Ok(output.len() < requested)
-            },
-        )?;
+                fast_output_rows = fast_output_rows.saturating_add(1);
+                return Ok(fast_output_rows < requested);
+            }
+            let _copies = super::projection_memory::admit_ordinary(
+                select,
+                &row,
+                parameters,
+                &copies,
+                usize::MAX,
+                false,
+            )?;
+            let projected = project_bound_row(&row, &select.projection, parameters)?;
+            payload_bytes = payload_bytes.saturating_add(map_payload_bytes(&projected));
+            if payload_bytes > limits.max_output_payload_bytes {
+                return Err(HawDBError::read_budget_exceeded(
+                    hawdb_core::ReadBudgetResource::PayloadBytes,
+                    limits.max_output_payload_bytes,
+                    format!(
+                        "relational SQL output exceeds max_output_payload_bytes {}",
+                        limits.max_output_payload_bytes
+                    ),
+                ));
+            }
+            output.push(projected);
+            Ok(output.len() < requested)
+        })?;
     }
     let rows = match fast_output {
         Some(builder) => builder.finish(),

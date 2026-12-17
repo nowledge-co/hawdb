@@ -278,13 +278,15 @@ impl<'runtime, R: ExternalOrderRecord> ExternalTopN<'runtime, R> {
                 let (run, peak) = merge_run_pair::<R>(
                     left,
                     right,
-                    self.retained,
-                    self.operator,
-                    self.file_operator,
-                    self.memory,
-                    blocking_account.clone(),
-                    spill_budget,
-                    self.task_context,
+                    RunPairMergeContext {
+                        retained: self.retained,
+                        operator: self.operator,
+                        file_operator: self.file_operator,
+                        memory: self.memory,
+                        blocking_account: blocking_account.clone(),
+                        spill_budget,
+                        task_context: self.task_context,
+                    },
                 )?;
                 merge_peak_bytes.fetch_max(peak, std::sync::atomic::Ordering::Relaxed);
                 Ok(run)
@@ -349,18 +351,30 @@ impl<'runtime, R: ExternalOrderRecord> ExternalTopN<'runtime, R> {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn merge_run_pair<R: ExternalOrderRecord>(
-    left: &SpillRun,
-    right: &SpillRun,
+struct RunPairMergeContext<'a> {
     retained: usize,
     operator: &'static str,
     file_operator: &'static str,
-    memory: &ExecutionMemoryConfig,
+    memory: &'a ExecutionMemoryConfig,
     blocking_account: QueryMemoryAccount,
-    spill_budget: &SpillBudgetTracker,
-    task_context: Option<&RuntimeTaskContext>,
+    spill_budget: &'a SpillBudgetTracker,
+    task_context: Option<&'a RuntimeTaskContext>,
+}
+
+fn merge_run_pair<R: ExternalOrderRecord>(
+    left: &SpillRun,
+    right: &SpillRun,
+    context: RunPairMergeContext<'_>,
 ) -> Result<(SpillRun, usize)> {
+    let RunPairMergeContext {
+        retained,
+        operator,
+        file_operator,
+        memory,
+        blocking_account,
+        spill_budget,
+        task_context,
+    } = context;
     let workspace = crate::spill::workspace::MergeWorkspace::new(
         spill_budget,
         [left, right].into_iter(),

@@ -438,10 +438,12 @@ fn three_pass_artifacts(
     };
     let lexical = LexicalProjectionWriter::new(config).write_scanned(
         &input.stage.path,
-        generation,
-        input.options.source_graph_commit_epoch,
-        lexical_analyzer_digest(&input.options.analyzer_lexicon),
-        input.documents_digest.finish(),
+        crate::lexical_projection::LexicalProjectionIdentity {
+            generation,
+            source_graph_commit_epoch: input.options.source_graph_commit_epoch,
+            analyzer_digest: lexical_analyzer_digest(&input.options.analyzer_lexicon),
+            documents_digest: input.documents_digest.finish(),
+        },
         |consume| source.scan(&mut |ordinal, document| consume(ordinal, &document)),
         &input.options.analyzer_lexicon,
     )?;

@@ -150,17 +150,28 @@ fn retained_bytes(body: &ManifestBody, task: &RuntimeTaskContext) -> Result<usiz
     Ok(bytes)
 }
 
-#[allow(clippy::too_many_arguments)]
+pub(super) struct FinishContext<'a> {
+    pub paths: &'a Paths,
+    pub artifact_reference: hawdb_storage::immutable_object::ObjectReference,
+    pub config: LexicalProjectionConfig,
+    pub sync_parent_dir: bool,
+    pub memory: &'a BuildMemory,
+    pub task: &'a RuntimeTaskContext,
+}
+
 pub(super) fn finish(
     input_body: ManifestBody,
     directory_memory: DirectoryMemory,
-    paths: &Paths,
-    artifact_reference: hawdb_storage::immutable_object::ObjectReference,
-    config: LexicalProjectionConfig,
-    sync_parent_dir: bool,
-    memory: &BuildMemory,
-    task: &RuntimeTaskContext,
+    context: FinishContext<'_>,
 ) -> Result<Arc<LexicalProjectionReader>> {
+    let FinishContext {
+        paths,
+        artifact_reference,
+        config,
+        sync_parent_dir,
+        memory,
+        task,
+    } = context;
     // Locals drop before parameters: the original directory is always owned
     // until after its payload is destroyed, including during failed encoding.
     let body = input_body;
@@ -226,12 +237,17 @@ pub(super) fn finish(
     let mut reader = LexicalProjectionReader::load_decoded_manifest(
         super::ManifestFile::Path(&paths.artifact_tmp),
         decoded,
-        identity.0,
-        identity.1,
-        identity.2,
-        config,
-        Some((memory, task)),
-        Some(output_memory),
+        super::ManifestLoadContext {
+            identity: super::ManifestIdentity {
+                source_graph_commit_epoch: identity.0,
+                analyzer_digest: identity.1,
+                documents_digest: identity.2,
+            },
+            config,
+            build: Some((memory, task)),
+            build_memory: Some(output_memory),
+            captured_object: None,
+        },
     )?
     .ok_or_else(|| HawDBError::Storage("built lexical projection identity mismatch".into()))?;
     Arc::get_mut(&mut reader)

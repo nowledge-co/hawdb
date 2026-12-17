@@ -2181,16 +2181,9 @@ impl GraphStore {
             DurableOpenMode::CreateIfMissing => {
                 DurableStore::open(path.as_ref(), durability, replay_config)?
             }
-            DurableOpenMode::ExistingOnly => DurableStore::open_existing_only(
-                path.as_ref(),
-                durability,
-                replay_config.segment_cache_capacity_bytes,
-                replay_config.max_graph_manifest_open_bytes,
-                replay_config.max_bytes,
-                replay_config.max_record_bytes,
-                replay_config.max_batch_operations,
-                replay_config.relational_only_v9_recovery,
-            )?,
+            DurableOpenMode::ExistingOnly => {
+                DurableStore::open_existing_only(path.as_ref(), durability, replay_config)?
+            }
         };
         let durable_manifest_open_micros = elapsed_micros(durable_manifest_open_started);
         let (mut store, _) = Self::finish_open(

@@ -88,7 +88,7 @@ pub(crate) fn memory_limit_from_job_flags(
 /// Detects host logical processor count, honoring all Windows processor groups
 /// (>64 logical CPUs) when available.
 #[cfg(windows)]
-#[allow(unsafe_code, reason = "Windows processor-group count FFI")]
+#[expect(unsafe_code, reason = "Windows processor-group count FFI")]
 pub(crate) fn detect_host_parallelism() -> NonZeroUsize {
     const ALL_PROCESSOR_GROUPS: u16 = 0xFFFF;
     #[link(name = "kernel32")]
@@ -103,7 +103,7 @@ pub(crate) fn detect_host_parallelism() -> NonZeroUsize {
 }
 
 #[cfg(windows)]
-#[allow(unsafe_code, reason = "Windows Job Object query FFI")]
+#[expect(unsafe_code, reason = "Windows Job Object query FFI")]
 pub(crate) fn detect_job_limits(host_parallelism: NonZeroUsize) -> WindowsJobSnapshot {
     use std::ffi::c_void;
 

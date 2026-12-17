@@ -201,17 +201,21 @@ pub fn execute_mutation_counted(
     } = plan
     {
         return execute_set_node_properties_return_with_limits(
-            variable,
-            label,
-            predicate.as_ref(),
-            assignments,
-            returns,
+            SetNodePropertiesReturnSpec {
+                variable,
+                label,
+                predicate: predicate.as_ref(),
+                assignments,
+                returns,
+            },
             catalog,
             store,
-            limits,
-            output_limits,
-            memory,
-            task_context,
+            SetNodePropertiesReturnContext {
+                limits,
+                output_limits,
+                memory,
+                task_context,
+            },
         );
     }
     match mutation_command(plan) {
@@ -1100,20 +1104,40 @@ enum NodeMutationPreflightAction {
     Delete { detach: bool },
 }
 
-#[allow(clippy::too_many_arguments)]
-fn execute_set_node_properties_return_with_limits(
-    variable: &str,
-    label: &str,
-    predicate: Option<&Predicate>,
-    assignments: &[hawdb_plan_cypher::SetAssignment],
-    returns: &SetNodePropertiesReturnMode,
-    catalog: &mut Catalog,
-    store: &mut dyn GraphExecutionWrite,
+struct SetNodePropertiesReturnSpec<'a> {
+    variable: &'a str,
+    label: &'a str,
+    predicate: Option<&'a Predicate>,
+    assignments: &'a [hawdb_plan_cypher::SetAssignment],
+    returns: &'a SetNodePropertiesReturnMode,
+}
+
+struct SetNodePropertiesReturnContext<'a> {
     limits: MutationLimits,
     output_limits: OutputLimits,
-    memory: &ExecutionMemoryConfig,
-    task_context: Option<&RuntimeTaskContext>,
+    memory: &'a ExecutionMemoryConfig,
+    task_context: Option<&'a RuntimeTaskContext>,
+}
+
+fn execute_set_node_properties_return_with_limits(
+    spec: SetNodePropertiesReturnSpec<'_>,
+    catalog: &mut Catalog,
+    store: &mut dyn GraphExecutionWrite,
+    context: SetNodePropertiesReturnContext<'_>,
 ) -> Result<MutationExecution> {
+    let SetNodePropertiesReturnSpec {
+        variable,
+        label,
+        predicate,
+        assignments,
+        returns,
+    } = spec;
+    let SetNodePropertiesReturnContext {
+        limits,
+        output_limits,
+        memory,
+        task_context,
+    } = context;
     let assignments = assignments
         .iter()
         .map(node_set_assignment)

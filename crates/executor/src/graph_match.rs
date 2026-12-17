@@ -175,7 +175,16 @@ pub(crate) fn stream_graph_match(
         && context.observer.seed_graph_scoring_input().is_none()
     {
         return hash_join::stream_graph_match_hash_join(
-            program, join, input, source, store, context, limit, emit,
+            hash_join::GraphMatchHashJoinSpec {
+                program,
+                join,
+                input,
+            },
+            source,
+            store,
+            context,
+            limit,
+            emit,
         );
     }
     let account = context.operator_account("GraphMatchExec state");
@@ -436,6 +445,13 @@ fn validate_program(program: &GraphMatchProgram) -> Result<()> {
         }
     }
     Ok(())
+}
+
+struct BoundNodeStep<'a> {
+    index: usize,
+    variable: &'a str,
+    node: NodeRecord,
+    hop: Option<usize>,
 }
 
 struct MatchRuntime<'a> {
@@ -735,17 +751,20 @@ impl MatchRuntime<'_> {
         self.candidate.map_or(Ok(()), |candidate| candidate())
     }
 
+    fn predicate_context(&self) -> crate::expression::PredicateEvaluationContext<'_> {
+        crate::expression::PredicateEvaluationContext {
+            catalog: self.context.catalog,
+            store: self.store,
+            observer: self.context.observer,
+            adjacency_memory: self.adjacency_memory(),
+            task_context: self.context.task_context,
+            prepared: self.prepared_predicate.as_ref(),
+        }
+    }
+
     fn conjunct_holds(&self, conjunct: &Predicate, row: &Binding) -> Result<bool> {
-        crate::expression::evaluate_predicate_with_prepared_context(
-            conjunct,
-            self.prepared_predicate.as_ref(),
-            self.context.catalog,
-            self.store,
-            row,
-            self.context.observer,
-            self.adjacency_memory(),
-            self.context.task_context,
-        )
+        let context = self.predicate_context();
+        crate::expression::evaluate_predicate_with_prepared_context(conjunct, row, &context)
     }
 
     /// Accepts a complete match. Conjuncts that ran early were true, so the
@@ -762,16 +781,8 @@ impl MatchRuntime<'_> {
         if conjuncts.is_empty() {
             return Ok(true);
         }
-        crate::expression::evaluate_conjunction_with_prepared_context(
-            conjuncts,
-            self.prepared_predicate.as_ref(),
-            self.context.catalog,
-            self.store,
-            row,
-            self.context.observer,
-            self.adjacency_memory(),
-            self.context.task_context,
-        )
+        let context = self.predicate_context();
+        crate::expression::evaluate_conjunction_with_prepared_context(conjuncts, row, &context)
     }
 
     fn visit_step(
@@ -833,12 +844,14 @@ impl MatchRuntime<'_> {
                         return Ok(ScanControl::Continue);
                     }
                     self.visit_bound(
-                        index,
+                        BoundNodeStep {
+                            index,
+                            variable: &pattern.variable,
+                            node,
+                            hop: None,
+                        },
                         row,
                         used,
-                        &pattern.variable,
-                        node,
-                        None,
                         &mut |row| {
                             matched.set(matched.get().saturating_add(1));
                             emit(row)
@@ -1269,20 +1282,22 @@ impl MatchRuntime<'_> {
         control
     }
 
-    /// Binds `variable` to `node` in the row for the rest of the pattern,
-    /// then restores the row. With seed scoring the extended row is a copy
-    /// carrying the hop annotation `hop`.
-    #[allow(clippy::too_many_arguments)]
+    /// Binds `step.variable` to `step.node` in the row for the rest of the
+    /// pattern, then restores the row. With seed scoring the extended row is a
+    /// copy carrying the hop annotation `step.hop`.
     fn visit_bound(
         &self,
-        index: usize,
+        step: BoundNodeStep<'_>,
         row: &mut Binding,
         used: &mut BTreeSet<RelId>,
-        variable: &str,
-        node: NodeRecord,
-        hop: Option<usize>,
         emit: &mut dyn FnMut(&Binding) -> Result<ScanControl>,
     ) -> Result<ScanControl> {
+        let BoundNodeStep {
+            index,
+            variable,
+            node,
+            hop,
+        } = step;
         if self.scoring {
             let _lease = self.source_account.reserve(
                 binding_memory_bytes(row)
@@ -1604,7 +1619,17 @@ impl MatchRuntime<'_> {
                 node
             }
         };
-        self.visit_bound(index, row, used, &pattern.variable, node, Some(hop), emit)
+        self.visit_bound(
+            BoundNodeStep {
+                index,
+                variable: &pattern.variable,
+                node,
+                hop: Some(hop),
+            },
+            row,
+            used,
+            emit,
+        )
     }
 
     fn node_matches(&self, pattern: &GraphMatchNode, node: &NodeRecord) -> bool {

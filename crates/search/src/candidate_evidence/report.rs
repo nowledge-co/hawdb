@@ -615,15 +615,17 @@ impl SearchCandidateReadinessReport {
         let blocker_codes = search_candidate_readiness_blocker_codes(
             &candidate_report,
             options,
-            metadata_pushdown_ready,
-            segment_descriptor_ready,
-            text_retriever_ready,
-            vector_retriever_ready,
-            source_chunk_identity_ready,
-            fail_soft_observed,
-            projection_marker_status_visible,
-            projection_watermark_ready,
-            embedding_identity_ready,
+            SearchCandidateReadinessChecks {
+                metadata_pushdown_ready,
+                segment_descriptor_ready,
+                text_retriever_ready,
+                vector_retriever_ready,
+                source_chunk_identity_ready,
+                fail_soft_observed,
+                projection_marker_status_visible,
+                projection_watermark_ready,
+                embedding_identity_ready,
+            },
         );
 
         Self {
@@ -818,10 +820,7 @@ pub fn search_candidate_report(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn search_candidate_readiness_blocker_codes(
-    candidate_report: &SearchCandidateReport,
-    options: &SearchCandidateReadinessOptions,
+struct SearchCandidateReadinessChecks {
     metadata_pushdown_ready: bool,
     segment_descriptor_ready: bool,
     text_retriever_ready: bool,
@@ -831,6 +830,12 @@ fn search_candidate_readiness_blocker_codes(
     projection_marker_status_visible: bool,
     projection_watermark_ready: bool,
     embedding_identity_ready: bool,
+}
+
+fn search_candidate_readiness_blocker_codes(
+    candidate_report: &SearchCandidateReport,
+    options: &SearchCandidateReadinessOptions,
+    checks: SearchCandidateReadinessChecks,
 ) -> Vec<String> {
     let mut blockers = BTreeSet::new();
 
@@ -844,35 +849,35 @@ fn search_candidate_readiness_blocker_codes(
         if candidate_report.metadata_filter_count == 0 {
             blockers.insert("search_candidate_metadata_filter_missing");
         }
-        if !metadata_pushdown_ready {
+        if !checks.metadata_pushdown_ready {
             blockers.insert("search_candidate_metadata_filter_not_fully_pushed");
         }
     }
     if candidate_report.residual_predicate_count > 0 {
         blockers.insert("search_candidate_metadata_filter_residual");
     }
-    if options.require_segment_descriptor && !segment_descriptor_ready {
+    if options.require_segment_descriptor && !checks.segment_descriptor_ready {
         blockers.insert("search_candidate_segment_descriptor_not_used");
     }
-    if options.require_text_retriever && !text_retriever_ready {
+    if options.require_text_retriever && !checks.text_retriever_ready {
         blockers.insert("search_candidate_text_retriever_unavailable");
     }
-    if options.require_vector_retriever && !vector_retriever_ready {
+    if options.require_vector_retriever && !checks.vector_retriever_ready {
         blockers.insert("search_candidate_vector_retriever_unavailable");
     }
-    if options.require_source_chunk_identity && !source_chunk_identity_ready {
+    if options.require_source_chunk_identity && !checks.source_chunk_identity_ready {
         blockers.insert("search_candidate_source_chunk_identity_missing");
     }
-    if options.require_fail_soft_observation && !fail_soft_observed {
+    if options.require_fail_soft_observation && !checks.fail_soft_observed {
         blockers.insert("search_candidate_fail_soft_not_observed");
     }
-    if options.require_projection_marker_status && !projection_marker_status_visible {
+    if options.require_projection_marker_status && !checks.projection_marker_status_visible {
         blockers.insert("search_candidate_projection_marker_status_missing");
     }
-    if options.require_projection_watermark && !projection_watermark_ready {
+    if options.require_projection_watermark && !checks.projection_watermark_ready {
         blockers.insert("search_candidate_projection_watermark_missing");
     }
-    if options.require_embedding_identity && !embedding_identity_ready {
+    if options.require_embedding_identity && !checks.embedding_identity_ready {
         blockers.insert("search_candidate_embedding_identity_not_ready");
     }
 

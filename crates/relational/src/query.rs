@@ -86,7 +86,7 @@ use access::RelationalProjectionAccessPlanning;
 use access::{
     bound_join_key, choose_base_access, choose_join_access, collect_conjunctive_join_equalities,
     predicate_is_covered_by_access, projection_access_planning, visit_base_entries,
-    visit_join_entries, RelationalBaseAccessPlanning,
+    visit_join_entries, RelationalBaseAccessPlanning, RelationalJoinAccessPlanning,
 };
 
 mod aggregate;
@@ -150,8 +150,8 @@ use pipeline::{
     project_typed_locator, relational_locator_layout, relational_physical_join_plan_locator_layout,
     typed_row_set_locator, visit_prepared_physical_join_plan_node, visit_relational_rows,
     with_typed_locator_bound_row_for_scan, with_typed_locator_bound_row_mode,
-    AccountedRelationalLocatorBatch, PlannedJoin, RelationalPipelineState,
-    RELATIONAL_ROW_LOCATOR_SLOT,
+    AccountedRelationalLocatorBatch, PhysicalJoinTreeContext, PlannedJoin, RelationalExecutionEnv,
+    RelationalPipelineState, RelationalQueryScanContext, RELATIONAL_ROW_LOCATOR_SLOT,
 };
 
 mod preparation;

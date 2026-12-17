@@ -1278,6 +1278,46 @@ enum ManifestFile<'a> {
     Held(File),
 }
 
+#[derive(Clone, Copy)]
+struct ManifestIdentity {
+    source_graph_commit_epoch: Option<u64>,
+    analyzer_digest: u64,
+    documents_digest: u64,
+}
+
+struct ManifestLoadContext<'a> {
+    identity: ManifestIdentity,
+    config: LexicalProjectionConfig,
+    build: Option<(&'a BuildMemory, &'a RuntimeTaskContext)>,
+    build_memory: Option<QueryMemoryLease>,
+    captured_object: Option<hawdb_storage::immutable_object::ObjectReference>,
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct LexicalProjectionIdentity {
+    pub generation: u64,
+    pub source_graph_commit_epoch: Option<u64>,
+    pub analyzer_digest: u64,
+    pub documents_digest: u64,
+}
+
+#[cfg(test)]
+struct ScoreTestOptions<'a> {
+    delta: &'a LexicalMiniDelta,
+    max_term_bytes: NonZeroU64,
+    retained_score_limit: Option<usize>,
+    global_statistics: Option<&'a LexicalCorpusStatistics>,
+    prune_blocks: bool,
+}
+
+struct DocumentScoreContext<'a> {
+    stream_idf: &'a [f64],
+    delta: &'a LexicalMiniDelta,
+    global_statistics: Option<&'a LexicalCorpusStatistics>,
+    average_document_len: f64,
+    reuse_filter: bool,
+}
+
 impl LexicalProjectionReader {
     pub(super) fn retained_capacity_bytes(&self) -> usize {
         self.manifest.blocks.iter().fold(
@@ -1404,12 +1444,17 @@ impl LexicalProjectionReader {
         Self::load_decoded_manifest(
             ManifestFile::Held(artifact),
             manifest,
-            expected_source_epoch,
-            expected_analyzer_digest,
-            expected_documents_digest,
-            config,
-            None,
-            None,
+            ManifestLoadContext {
+                identity: ManifestIdentity {
+                    source_graph_commit_epoch: expected_source_epoch,
+                    analyzer_digest: expected_analyzer_digest,
+                    documents_digest: expected_documents_digest,
+                },
+                config,
+                build: None,
+                build_memory: None,
+                captured_object: None,
+            },
         )
     }
 
@@ -1495,12 +1540,17 @@ impl LexicalProjectionReader {
         Self::load_decoded_manifest(
             source,
             manifest,
-            expected_source_epoch,
-            expected_analyzer_digest,
-            expected_documents_digest,
-            config,
-            None,
-            None,
+            ManifestLoadContext {
+                identity: ManifestIdentity {
+                    source_graph_commit_epoch: expected_source_epoch,
+                    analyzer_digest: expected_analyzer_digest,
+                    documents_digest: expected_documents_digest,
+                },
+                config,
+                build: None,
+                build_memory: None,
+                captured_object: None,
+            },
         )
     }
 
@@ -1526,62 +1576,42 @@ impl LexicalProjectionReader {
                 "captured lexical generation mismatch".into(),
             ));
         }
-        Self::load_decoded_manifest_with_object(
+        Self::load_decoded_manifest(
             ManifestFile::Held(file),
             manifest,
-            expected_source_epoch,
-            expected_analyzer_digest,
-            expected_documents_digest,
-            config,
-            None,
-            None,
-            captured_object,
+            ManifestLoadContext {
+                identity: ManifestIdentity {
+                    source_graph_commit_epoch: expected_source_epoch,
+                    analyzer_digest: expected_analyzer_digest,
+                    documents_digest: expected_documents_digest,
+                },
+                config,
+                build: None,
+                build_memory: None,
+                captured_object,
+            },
         )
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn load_decoded_manifest(
         artifact_file: ManifestFile<'_>,
         decoded: ManifestBody,
-        expected_source_epoch: Option<u64>,
-        expected_analyzer_digest: u64,
-        expected_documents_digest: u64,
-        config: LexicalProjectionConfig,
-        context: Option<(&BuildMemory, &RuntimeTaskContext)>,
-        build_memory: Option<QueryMemoryLease>,
+        load: ManifestLoadContext<'_>,
     ) -> Result<Option<Arc<Self>>> {
-        Self::load_decoded_manifest_with_object(
-            artifact_file,
-            decoded,
-            expected_source_epoch,
-            expected_analyzer_digest,
-            expected_documents_digest,
+        let ManifestLoadContext {
+            identity,
             config,
-            context,
+            build: context,
             build_memory,
-            None,
-        )
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn load_decoded_manifest_with_object(
-        artifact_file: ManifestFile<'_>,
-        decoded: ManifestBody,
-        expected_source_epoch: Option<u64>,
-        expected_analyzer_digest: u64,
-        expected_documents_digest: u64,
-        config: LexicalProjectionConfig,
-        context: Option<(&BuildMemory, &RuntimeTaskContext)>,
-        build_memory: Option<QueryMemoryLease>,
-        captured_object: Option<hawdb_storage::immutable_object::ObjectReference>,
-    ) -> Result<Option<Arc<Self>>> {
+            captured_object,
+        } = load;
         // Bind after the lease so the decoded payload drops first on every early return.
         let manifest = decoded;
         let task = context.map(|(_, task)| task);
         task.map_or(Ok(()), checkpoint)?;
-        if manifest.source_graph_commit_epoch != expected_source_epoch
-            || manifest.analyzer_digest != expected_analyzer_digest
-            || manifest.documents_digest != expected_documents_digest
+        if manifest.source_graph_commit_epoch != identity.source_graph_commit_epoch
+            || manifest.analyzer_digest != identity.analyzer_digest
+            || manifest.documents_digest != identity.documents_digest
         {
             return Ok(None);
         }
@@ -1932,11 +1962,13 @@ impl LexicalProjectionReader {
     ) -> Result<LexicalQueryReport> {
         self.score_with_term_limit_and_statistics(
             query_terms,
-            delta,
-            max_term_bytes,
-            retained_score_limit,
-            None,
-            false,
+            ScoreTestOptions {
+                delta,
+                max_term_bytes,
+                retained_score_limit,
+                global_statistics: None,
+                prune_blocks: false,
+            },
             allowed,
         )
     }
@@ -1957,25 +1989,22 @@ impl LexicalProjectionReader {
     ) -> Result<LexicalQueryReport> {
         self.score_with_term_limit_and_statistics(
             query_terms,
-            &LexicalMiniDelta::default(),
-            max_term_bytes,
-            retained_score_limit,
-            Some(statistics),
-            prune_blocks,
+            ScoreTestOptions {
+                delta: &LexicalMiniDelta::default(),
+                max_term_bytes,
+                retained_score_limit,
+                global_statistics: Some(statistics),
+                prune_blocks,
+            },
             allowed,
         )
     }
 
-    #[allow(clippy::too_many_arguments)]
     #[cfg(test)]
     fn score_with_term_limit_and_statistics(
         &self,
         query_terms: &BTreeSet<String>,
-        delta: &LexicalMiniDelta,
-        max_term_bytes: NonZeroU64,
-        retained_score_limit: Option<usize>,
-        global_statistics: Option<&LexicalCorpusStatistics>,
-        prune_blocks: bool,
+        options: ScoreTestOptions<'_>,
         allowed: impl FnMut(&str) -> Result<bool>,
     ) -> Result<LexicalQueryReport> {
         self.score_accounted(
@@ -1983,11 +2012,11 @@ impl LexicalProjectionReader {
             ScoringInputs {
                 posting_cache: None,
                 complete_candidate_limit: None,
-                delta,
-                max_term_bytes,
-                retained_score_limit,
-                global_statistics,
-                prune_blocks,
+                delta: options.delta,
+                max_term_bytes: options.max_term_bytes,
+                retained_score_limit: options.retained_score_limit,
+                global_statistics: options.global_statistics,
+                prune_blocks: options.prune_blocks,
                 context: None,
             },
             allowed,
@@ -2301,12 +2330,14 @@ impl LexicalProjectionReader {
                     document_id,
                     document_len,
                     &[(0, posting)],
-                    &[term_idf],
-                    delta,
-                    global_statistics,
-                    average_document_len,
+                    DocumentScoreContext {
+                        stream_idf: &[term_idf],
+                        delta,
+                        global_statistics,
+                        average_document_len,
+                        reuse_filter,
+                    },
                     &mut allowed,
-                    reuse_filter,
                     &mut collector,
                 )?;
             }
@@ -2467,12 +2498,14 @@ impl LexicalProjectionReader {
                     document_id,
                     document_len,
                     &group,
-                    &stream_idf,
-                    delta,
-                    global_statistics,
-                    average_document_len,
+                    DocumentScoreContext {
+                        stream_idf: &stream_idf,
+                        delta,
+                        global_statistics,
+                        average_document_len,
+                        reuse_filter,
+                    },
                     &mut allowed,
-                    reuse_filter,
                     &mut collector,
                 )?;
             }
@@ -3381,22 +3414,17 @@ fn bm25_term_upper_bound(idf: f64, max_frequency: u32, average_len: f64) -> f64 
 }
 
 /// Scores one document from the postings every stream holds for it.
-#[allow(clippy::too_many_arguments)]
 #[inline]
 fn score_document(
     document_id: &str,
     document_len: u32,
     postings: &[(usize, QueryPosting)],
-    stream_idf: &[f64],
-    delta: &LexicalMiniDelta,
-    global_statistics: Option<&LexicalCorpusStatistics>,
-    average_document_len: f64,
+    context: DocumentScoreContext<'_>,
     allowed: &mut impl FnMut(&str) -> Result<bool>,
-    reuse_filter: bool,
     collector: &mut ScoreCollector<'_>,
 ) -> Result<()> {
     let mut score = 0.0;
-    let overridden = global_statistics.is_none() && delta.overrides(document_id);
+    let overridden = context.global_statistics.is_none() && context.delta.overrides(document_id);
     let mut eligibility = None;
     for (index, posting) in postings {
         validate_posting_length(posting, document_len)?;
@@ -3410,7 +3438,7 @@ fn score_document(
             }
             None => {
                 let value = query_context::allowed(collector.context, document_id, allowed)?;
-                if reuse_filter {
+                if context.reuse_filter {
                     eligibility = Some(value);
                 }
                 value
@@ -3418,10 +3446,10 @@ fn score_document(
         };
         if allowed {
             score += bm25_term_score(
-                stream_idf[*index],
+                context.stream_idf[*index],
                 posting.tf,
                 document_len,
-                average_document_len,
+                context.average_document_len,
             );
         }
     }
@@ -3650,10 +3678,12 @@ impl<'workspace> LexicalProjectionWriter<'workspace> {
         }
         self.write_scanned(
             root,
-            generation,
-            source_graph_commit_epoch,
-            analyzer_digest,
-            documents_digest,
+            LexicalProjectionIdentity {
+                generation,
+                source_graph_commit_epoch,
+                analyzer_digest,
+                documents_digest,
+            },
             |consumer| {
                 for (ordinal, document) in documents.enumerate() {
                     let ordinal = u64::try_from(ordinal).map_err(|_| {
@@ -3667,17 +3697,14 @@ impl<'workspace> LexicalProjectionWriter<'workspace> {
         )
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub(super) fn write_scanned<D: DocumentSource>(
         &self,
         root: &Path,
-        generation: u64,
-        source_graph_commit_epoch: Option<u64>,
-        analyzer_digest: u64,
-        documents_digest: u64,
+        identity: LexicalProjectionIdentity,
         scan: impl FnOnce(&mut dyn FnMut(u64, &D) -> Result<()>) -> Result<()>,
         analyzer: &SearchAnalyzerLexicon,
     ) -> Result<Arc<LexicalProjectionReader>> {
+        let generation = identity.generation;
         let (memory, task) = self.context()?;
         checkpoint(&task)?;
         let manifest_name = if self.generation_manifest {
@@ -3777,10 +3804,10 @@ impl<'workspace> LexicalProjectionWriter<'workspace> {
         let manifest = ManifestBody {
             format: "HAWDB_LEXICAL_MANIFEST_V2".to_string(),
             layout: "HAWDB_LEXICAL_ORDINAL_FST_V1".to_string(),
-            generation,
-            source_graph_commit_epoch,
-            analyzer_digest,
-            documents_digest,
+            generation: identity.generation,
+            source_graph_commit_epoch: identity.source_graph_commit_epoch,
+            analyzer_digest: identity.analyzer_digest,
+            documents_digest: identity.documents_digest,
             artifact_file: std::mem::take(&mut paths.artifact_name),
             artifact_len: artifact.len,
             artifact_checksum: artifact.checksum,
@@ -3795,12 +3822,14 @@ impl<'workspace> LexicalProjectionWriter<'workspace> {
         let reader = build_manifest::finish(
             manifest,
             artifact.memory,
-            &paths,
-            artifact.object,
-            self.config,
-            self.sync_parent_dir,
-            &memory,
-            &task,
+            build_manifest::FinishContext {
+                paths: &paths,
+                artifact_reference: artifact.object,
+                config: self.config,
+                sync_parent_dir: self.sync_parent_dir,
+                memory: &memory,
+                task: &task,
+            },
         )?;
         artifact_guard.disarm();
         Ok(reader)

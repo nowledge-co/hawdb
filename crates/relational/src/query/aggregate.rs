@@ -25,13 +25,11 @@ use super::{
     typed_row_set_locator, visit_relational_rows, with_typed_locator_bound_row_mode,
     AggregateProjectionState, BTreeMap, BatchControl, BlockingExecutionContext, Catalog,
     ColumnarAggregateExecutor, DistinctAggregateValueBatchSource, ExecutionLimit, ExternalTopN,
-    HawDBError, OperatorMemoryTracker, PlannedJoin, QueryMemoryClass, QueryMemoryLedger, QueryRows,
-    QuerySchema, RelationalAccessPathDescriptor, RelationalBaseAccess, RelationalBlockingObserver,
-    RelationalIndexRuntime, RelationalJoinPlanningOutcome, RelationalPhysicalJoinExecution,
-    RelationalPipelineState, RelationalQueryLimits, RelationalQueryOutput, RelationalRowRuntime,
-    RelationalSortKey, RelationalSortRecord, RelationalSqlStageTimings, RelationalState,
-    RelationalTableSchema, RelationalValue, Result, Row, SelectStatement, SqlColumnRef,
-    SqlNullOrder, SqlOrderDirection, SqlPredicate, Value,
+    HawDBError, OperatorMemoryTracker, QueryMemoryClass, QueryMemoryLedger, QueryRows, QuerySchema,
+    RelationalAccessPathDescriptor, RelationalBlockingObserver, RelationalJoinPlanningOutcome,
+    RelationalPipelineState, RelationalQueryLimits, RelationalQueryOutput, RelationalSortKey,
+    RelationalSortRecord, RelationalSqlStageTimings, RelationalState, RelationalValue, Result, Row,
+    SelectStatement, SqlColumnRef, SqlNullOrder, SqlOrderDirection, SqlPredicate, Value,
 };
 pub(super) use crate::field_plan::single_count_distinct_column;
 
@@ -79,80 +77,68 @@ pub(super) fn finish_fromless_group(
     Ok((row, report))
 }
 
-#[allow(clippy::too_many_arguments)]
+pub(super) struct AggregateAccessMetadata<'a> {
+    pub(super) access_path: RelationalAccessPathDescriptor,
+    pub(super) join_access_paths: Vec<RelationalAccessPathDescriptor>,
+    pub(super) join_planning: &'a RelationalJoinPlanningOutcome,
+}
+
+struct SingleCountDistinctTarget<'a> {
+    column: &'a SqlColumnRef,
+    output_name: String,
+    filter: Option<&'a SqlPredicate>,
+}
+
 pub(super) fn execute_aggregate_select<'a>(
-    select: &'a SelectStatement,
     output_schema: &QuerySchema,
-    parameters: &'a [Value],
-    state: &'a RelationalState,
-    base_schema: &'a RelationalTableSchema,
-    base_qualifier: &'a str,
-    base_access: &'a RelationalBaseAccess,
-    joins: &'a [PlannedJoin<'a>],
-    tree_execution: Option<&RelationalPhysicalJoinExecution<'a>>,
-    pipeline: &mut RelationalPipelineState<'a>,
-    index_runtime: &RelationalIndexRuntime<
+    scan: super::RelationalQueryScanContext<
         'a,
+        '_,
+        '_,
         impl crate::index_runtime::RelationalIndexStoreReader,
     >,
-    row_runtime: &RelationalRowRuntime<'a>,
-    limits: RelationalQueryLimits,
-    execution_memory: &hawdb_executor::ExecutionMemoryConfig,
-    memory_ledger: &QueryMemoryLedger,
-    access_path: RelationalAccessPathDescriptor,
-    join_access_paths: Vec<RelationalAccessPathDescriptor>,
-    join_planning: &RelationalJoinPlanningOutcome,
-    subquery_filter: Option<&super::RelationalSubqueryFilter<'_>>,
+    pipeline: &mut RelationalPipelineState<'a>,
+    env: super::RelationalExecutionEnv<'_>,
+    metadata: AggregateAccessMetadata<'_>,
 ) -> Result<RelationalQueryOutput> {
+    let super::RelationalQueryScanContext {
+        select,
+        parameters,
+        state,
+        base_schema,
+        base_qualifier,
+        joins,
+        index_runtime,
+        row_runtime,
+        ..
+    } = scan;
+    let super::RelationalExecutionEnv {
+        limits,
+        execution_memory,
+        memory_ledger,
+    } = env;
     if let Some((column, output_name, filter)) = single_count_distinct_column(select) {
         return execute_single_count_distinct(
-            select,
             output_schema,
-            column,
-            output_name,
-            filter,
-            parameters,
-            state,
-            base_schema,
-            base_qualifier,
-            base_access,
-            joins,
-            tree_execution,
+            SingleCountDistinctTarget {
+                column,
+                output_name,
+                filter,
+            },
+            scan,
             pipeline,
-            index_runtime,
-            row_runtime,
-            limits,
-            execution_memory,
-            memory_ledger,
-            access_path,
-            join_access_paths,
-            join_planning,
-            subquery_filter,
+            env,
+            metadata,
         );
     }
     if !select.group_by.is_empty() {
-        return execute_grouped_aggregate(
-            select,
-            output_schema,
-            parameters,
-            state,
-            base_schema,
-            base_qualifier,
-            base_access,
-            joins,
-            tree_execution,
-            pipeline,
-            index_runtime,
-            row_runtime,
-            limits,
-            execution_memory,
-            memory_ledger,
-            access_path,
-            join_access_paths,
-            join_planning,
-            subquery_filter,
-        );
+        return execute_grouped_aggregate(output_schema, scan, pipeline, env, metadata);
     }
+    let AggregateAccessMetadata {
+        access_path,
+        join_access_paths,
+        join_planning,
+    } = metadata;
     if !select.order_by.is_empty() || select.distinct {
         return Err(HawDBError::Semantic(
             "aggregate SELECT does not yet support statement DISTINCT or ORDER BY".to_string(),
@@ -178,25 +164,11 @@ pub(super) fn execute_aggregate_select<'a>(
         );
         charge_aggregate_memory(aggregate.blocking_state_bytes(), &mut memory_tracker)?;
         let mut aggregate_input_rows = 0usize;
-        visit_relational_rows(
-            select,
-            parameters,
-            state,
-            base_schema,
-            base_qualifier,
-            base_access,
-            joins,
-            tree_execution,
-            pipeline,
-            index_runtime,
-            row_runtime,
-            subquery_filter,
-            &mut |row| {
-                aggregate_input_rows = aggregate_input_rows.saturating_add(1);
-                aggregate.push(|column| resolve_column(&row, column))?;
-                Ok(true)
-            },
-        )?;
+        visit_relational_rows(scan, pipeline, &mut |row| {
+            aggregate_input_rows = aggregate_input_rows.saturating_add(1);
+            aggregate.push(|column| resolve_column(&row, column))?;
+            Ok(true)
+        })?;
         pipeline.finish()?;
         let intermediate_rows = pipeline.intermediate_rows;
         let finished = aggregate.finish()?;
@@ -263,30 +235,16 @@ pub(super) fn execute_aggregate_select<'a>(
         aggregate_group_base_memory_bytes(&[], &group),
         &mut memory_tracker,
     )?;
-    visit_relational_rows(
-        select,
-        parameters,
-        state,
-        base_schema,
-        base_qualifier,
-        base_access,
-        joins,
-        tree_execution,
-        pipeline,
-        index_runtime,
-        row_runtime,
-        subquery_filter,
-        &mut |row| {
-            aggregate_input_rows = aggregate_input_rows.saturating_add(1);
-            for projection in &mut group {
-                let delta = projection
-                    .update(&|column| resolve_column_with_type(&row, column), parameters)?;
-                memory_tracker.release(delta.released_bytes);
-                charge_aggregate_memory(delta.added_bytes, &mut memory_tracker)?;
-            }
-            Ok(true)
-        },
-    )?;
+    visit_relational_rows(scan, pipeline, &mut |row| {
+        aggregate_input_rows = aggregate_input_rows.saturating_add(1);
+        for projection in &mut group {
+            let delta =
+                projection.update(&|column| resolve_column_with_type(&row, column), parameters)?;
+            memory_tracker.release(delta.released_bytes);
+            charge_aggregate_memory(delta.added_bytes, &mut memory_tracker)?;
+        }
+        Ok(true)
+    })?;
     pipeline.finish()?;
     let intermediate_rows = pipeline.intermediate_rows;
     if 1 > limits.max_intermediate_rows {
@@ -359,34 +317,47 @@ pub(super) fn execute_aggregate_select<'a>(
     })
 }
 
-#[allow(clippy::too_many_arguments)]
-pub(super) fn execute_single_count_distinct<'a>(
-    select: &'a SelectStatement,
+fn execute_single_count_distinct<'a>(
     output_schema: &QuerySchema,
-    column: &'a SqlColumnRef,
-    output_name: String,
-    filter: Option<&'a SqlPredicate>,
-    parameters: &'a [Value],
-    state: &'a RelationalState,
-    base_schema: &'a RelationalTableSchema,
-    base_qualifier: &'a str,
-    base_access: &'a RelationalBaseAccess,
-    joins: &'a [PlannedJoin<'a>],
-    tree_execution: Option<&RelationalPhysicalJoinExecution<'a>>,
-    pipeline: &mut RelationalPipelineState<'a>,
-    index_runtime: &RelationalIndexRuntime<
+    target: SingleCountDistinctTarget<'a>,
+    scan: super::RelationalQueryScanContext<
         'a,
+        '_,
+        '_,
         impl crate::index_runtime::RelationalIndexStoreReader,
     >,
-    row_runtime: &RelationalRowRuntime<'a>,
-    limits: RelationalQueryLimits,
-    execution_memory: &hawdb_executor::ExecutionMemoryConfig,
-    memory_ledger: &QueryMemoryLedger,
-    access_path: RelationalAccessPathDescriptor,
-    join_access_paths: Vec<RelationalAccessPathDescriptor>,
-    join_planning: &RelationalJoinPlanningOutcome,
-    subquery_filter: Option<&super::RelationalSubqueryFilter<'_>>,
+    pipeline: &mut RelationalPipelineState<'a>,
+    env: super::RelationalExecutionEnv<'_>,
+    metadata: AggregateAccessMetadata<'_>,
 ) -> Result<RelationalQueryOutput> {
+    let SingleCountDistinctTarget {
+        column,
+        output_name,
+        filter,
+    } = target;
+    let super::RelationalQueryScanContext {
+        select,
+        parameters,
+        state,
+        base_schema,
+        base_qualifier,
+        base_access,
+        joins,
+        tree_execution,
+        index_runtime,
+        row_runtime,
+        subquery_filter,
+    } = scan;
+    let super::RelationalExecutionEnv {
+        limits,
+        execution_memory,
+        memory_ledger,
+    } = env;
+    let AggregateAccessMetadata {
+        access_path,
+        join_access_paths,
+        join_planning,
+    } = metadata;
     let input_plan = ();
     let catalog = Catalog::default();
     let observer = RelationalBlockingObserver::default();
@@ -466,31 +437,40 @@ pub(super) fn execute_single_count_distinct<'a>(
     })
 }
 
-#[allow(clippy::too_many_arguments)]
-pub(super) fn execute_grouped_aggregate<'a>(
-    select: &'a SelectStatement,
+fn execute_grouped_aggregate<'a>(
     output_schema: &QuerySchema,
-    parameters: &'a [Value],
-    state: &'a RelationalState,
-    base_schema: &'a RelationalTableSchema,
-    base_qualifier: &'a str,
-    base_access: &'a RelationalBaseAccess,
-    joins: &'a [PlannedJoin<'a>],
-    tree_execution: Option<&RelationalPhysicalJoinExecution<'a>>,
-    pipeline: &mut RelationalPipelineState<'a>,
-    index_runtime: &RelationalIndexRuntime<
+    scan: super::RelationalQueryScanContext<
         'a,
+        '_,
+        '_,
         impl crate::index_runtime::RelationalIndexStoreReader,
     >,
-    row_runtime: &RelationalRowRuntime<'a>,
-    limits: RelationalQueryLimits,
-    execution_memory: &hawdb_executor::ExecutionMemoryConfig,
-    memory_ledger: &QueryMemoryLedger,
-    access_path: RelationalAccessPathDescriptor,
-    join_access_paths: Vec<RelationalAccessPathDescriptor>,
-    join_planning: &RelationalJoinPlanningOutcome,
-    subquery_filter: Option<&super::RelationalSubqueryFilter<'_>>,
+    pipeline: &mut RelationalPipelineState<'a>,
+    env: super::RelationalExecutionEnv<'_>,
+    metadata: AggregateAccessMetadata<'_>,
 ) -> Result<RelationalQueryOutput> {
+    let super::RelationalQueryScanContext {
+        select,
+        parameters,
+        state,
+        base_schema,
+        base_qualifier,
+        joins,
+        tree_execution,
+        index_runtime,
+        row_runtime,
+        ..
+    } = scan;
+    let super::RelationalExecutionEnv {
+        limits,
+        execution_memory,
+        memory_ledger,
+    } = env;
+    let AggregateAccessMetadata {
+        access_path,
+        join_access_paths,
+        join_planning,
+    } = metadata;
     if !select.order_by.is_empty() || select.distinct {
         return Err(HawDBError::Semantic(
             "aggregate SELECT does not yet support statement DISTINCT or ORDER BY".to_string(),
@@ -515,20 +495,10 @@ pub(super) fn execute_grouped_aggregate<'a>(
     // hash table cleanly and fall back to the sort-based ExternalTopN path.
     let pipeline_snapshot = pipeline.clone();
     let hash_inputs = GroupedAggregateScanInputs {
-        select,
+        scan,
         projection_template: &projection_template,
-        parameters,
-        state,
-        base_schema,
-        base_qualifier,
-        base_access,
-        joins,
-        tree_execution,
-        index_runtime,
-        row_runtime,
         execution_memory,
         memory_ledger,
-        subquery_filter,
     };
     let hash_outcome = execute_grouped_aggregate_in_memory(&hash_inputs, pipeline)?;
     if let InMemoryHashAggregateOutcome::Completed {
@@ -601,39 +571,25 @@ pub(super) fn execute_grouped_aggregate<'a>(
         task_context,
     );
     let mut input_rows = 0usize;
-    visit_relational_rows(
-        select,
-        parameters,
-        state,
-        base_schema,
-        base_qualifier,
-        base_access,
-        joins,
-        tree_execution,
-        pipeline,
-        index_runtime,
-        row_runtime,
-        subquery_filter,
-        &mut |row| {
-            let sort_keys = select
-                .group_by
-                .iter()
-                .map(|column| {
-                    RelationalSortKey::new(
-                        resolve_column(&row, column)?.clone(),
-                        SqlOrderDirection::Asc,
-                        SqlNullOrder::DialectDefault,
-                    )
-                })
-                .collect::<Result<Vec<_>>>()?;
-            order.push(RelationalSortRecord::new(
-                sort_keys,
-                typed_row_set_locator(&row)?,
-            ))?;
-            input_rows = input_rows.saturating_add(1);
-            Ok(true)
-        },
-    )?;
+    visit_relational_rows(scan, pipeline, &mut |row| {
+        let sort_keys = select
+            .group_by
+            .iter()
+            .map(|column| {
+                RelationalSortKey::new(
+                    resolve_column(&row, column)?.clone(),
+                    SqlOrderDirection::Asc,
+                    SqlNullOrder::DialectDefault,
+                )
+            })
+            .collect::<Result<Vec<_>>>()?;
+        order.push(RelationalSortRecord::new(
+            sort_keys,
+            typed_row_set_locator(&row)?,
+        ))?;
+        input_rows = input_rows.saturating_add(1);
+        Ok(true)
+    })?;
     let mut current_key = None::<Vec<RelationalValue>>;
     let mut current_group = None::<Vec<AggregateProjectionState>>;
     let mut tracker = OperatorMemoryTracker::with_account(
@@ -1004,20 +960,10 @@ impl InMemoryHashAggregate {
 }
 
 struct GroupedAggregateScanInputs<'a, 'b, 'c, R> {
-    select: &'a SelectStatement,
+    scan: super::RelationalQueryScanContext<'a, 'b, 'c, R>,
     projection_template: &'b [AggregateProjectionState],
-    parameters: &'a [Value],
-    state: &'a RelationalState,
-    base_schema: &'a RelationalTableSchema,
-    base_qualifier: &'a str,
-    base_access: &'a RelationalBaseAccess,
-    joins: &'a [PlannedJoin<'a>],
-    tree_execution: Option<&'b RelationalPhysicalJoinExecution<'a>>,
-    index_runtime: &'b RelationalIndexRuntime<'a, R>,
-    row_runtime: &'b RelationalRowRuntime<'a>,
     execution_memory: &'b hawdb_executor::ExecutionMemoryConfig,
     memory_ledger: &'b QueryMemoryLedger,
-    subquery_filter: Option<&'b super::RelationalSubqueryFilter<'c>>,
 }
 
 fn execute_grouped_aggregate_in_memory<'a, R>(
@@ -1030,33 +976,19 @@ where
     let mut aggregate = InMemoryHashAggregate::new(inputs.execution_memory, inputs.memory_ledger);
     let mut input_rows = 0usize;
     let mut overflowed = false;
-    visit_relational_rows(
-        inputs.select,
-        inputs.parameters,
-        inputs.state,
-        inputs.base_schema,
-        inputs.base_qualifier,
-        inputs.base_access,
-        inputs.joins,
-        inputs.tree_execution,
-        pipeline,
-        inputs.index_runtime,
-        inputs.row_runtime,
-        inputs.subquery_filter,
-        &mut |row| {
-            if !aggregate.push_row(
-                &row,
-                &inputs.select.group_by,
-                inputs.projection_template,
-                inputs.parameters,
-            )? {
-                overflowed = true;
-                return Ok(false);
-            }
-            input_rows = input_rows.saturating_add(1);
-            Ok(true)
-        },
-    )?;
+    visit_relational_rows(inputs.scan, pipeline, &mut |row| {
+        if !aggregate.push_row(
+            &row,
+            &inputs.scan.select.group_by,
+            inputs.projection_template,
+            inputs.scan.parameters,
+        )? {
+            overflowed = true;
+            return Ok(false);
+        }
+        input_rows = input_rows.saturating_add(1);
+        Ok(true)
+    })?;
     if overflowed {
         return Ok(InMemoryHashAggregateOutcome::Overflowed);
     }

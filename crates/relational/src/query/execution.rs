@@ -265,23 +265,26 @@ fn execute_select_parts_with_filter<'state>(
         memory_ledger: &memory_ledger,
         reports: RefCell::new(Vec::new()),
     };
+    let scan = super::RelationalQueryScanContext {
+        select,
+        parameters,
+        state,
+        base_schema,
+        base_qualifier: &base_qualifier,
+        base_access: &base_access.access,
+        joins: &planned_joins,
+        tree_execution: Some(&physical_execution),
+        index_runtime: &index_runtime,
+        row_runtime: &row_runtime,
+        subquery_filter,
+    };
+    let env = super::RelationalExecutionEnv {
+        limits,
+        execution_memory,
+        memory_ledger: &memory_ledger,
+    };
     if prepared.execution.mode == PreparedRelationalExecutionMode::OrderedIndexProjection {
-        let output = execute_ordered_index_projection(
-            select,
-            output_schema,
-            parameters,
-            state,
-            base_schema,
-            &base_qualifier,
-            &base_access.access,
-            &mut pipeline,
-            &index_runtime,
-            &row_runtime,
-            limits,
-            execution_memory,
-            &memory_ledger,
-            subquery_filter,
-        )?;
+        let output = execute_ordered_index_projection(output_schema, scan, &mut pipeline, env)?;
         pipeline.finish()?;
         return Ok(RelationalQueryOutput {
             rows: output.rows,
@@ -300,21 +303,11 @@ fn execute_select_parts_with_filter<'state>(
     }
     if prepared.execution.mode == PreparedRelationalExecutionMode::StreamingProjection {
         let mut output = execute_streaming_projection(
-            select,
             output_schema,
-            parameters,
-            state,
-            base_schema,
-            &base_qualifier,
-            &base_access.access,
-            &planned_joins,
-            Some(&physical_execution),
+            scan,
             &mut pipeline,
-            &index_runtime,
-            &row_runtime,
             limits,
             &memory_ledger,
-            subquery_filter,
         )?;
         output
             .blocking_operator_memory_reports
@@ -338,25 +331,15 @@ fn execute_select_parts_with_filter<'state>(
 
     if prepared.execution.mode == PreparedRelationalExecutionMode::Aggregate {
         let mut output = execute_aggregate_select(
-            select,
             output_schema,
-            parameters,
-            state,
-            base_schema,
-            &base_qualifier,
-            &base_access.access,
-            &planned_joins,
-            Some(&physical_execution),
+            scan,
             &mut pipeline,
-            &index_runtime,
-            &row_runtime,
-            limits,
-            execution_memory,
-            &memory_ledger,
-            access_path,
-            join_access_paths,
-            join_planning,
-            subquery_filter,
+            env,
+            super::aggregate::AggregateAccessMetadata {
+                access_path,
+                join_access_paths,
+                join_planning,
+            },
         )?;
         output
             .blocking_operator_memory_reports
@@ -364,24 +347,7 @@ fn execute_select_parts_with_filter<'state>(
         return Ok(output);
     }
 
-    let mut output = execute_blocking_projection(
-        select,
-        output_schema,
-        parameters,
-        state,
-        base_schema,
-        &base_qualifier,
-        &base_access.access,
-        &planned_joins,
-        Some(&physical_execution),
-        &mut pipeline,
-        &index_runtime,
-        &row_runtime,
-        limits,
-        execution_memory,
-        &memory_ledger,
-        subquery_filter,
-    )?;
+    let mut output = execute_blocking_projection(output_schema, scan, &mut pipeline, env)?;
     output
         .blocking_operator_memory_reports
         .extend(physical_execution.take_reports());

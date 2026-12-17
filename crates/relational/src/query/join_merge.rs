@@ -14,34 +14,47 @@
 
 use super::{
     bound_join_key, bound_relation_join_key, bound_row_resident_bytes, predicate_truth,
-    relational_key_resident_bytes, visit_prepared_physical_join_plan_node, BindingId, BoundRow,
-    HawDBError, OperatorMemoryTracker, QueryMemoryClass, RefCell, RelationalEquiJoinKeys,
-    RelationalIndexRuntime, RelationalKey, RelationalOperatorId, RelationalPhysicalJoinExecution,
-    RelationalPhysicalJoinNode, RelationalPhysicalOutputSchema, RelationalPipelineState,
-    RelationalRowRuntime, RelationalState, Result, SqlPredicate, Value,
+    relational_key_resident_bytes, visit_prepared_physical_join_plan_node, BoundRow, HawDBError,
+    OperatorMemoryTracker, QueryMemoryClass, RelationalEquiJoinKeys, RelationalKey,
+    RelationalOperatorId, RelationalPhysicalJoinNode, RelationalPhysicalOutputSchema, Result,
+    SqlPredicate,
 };
 
-#[allow(clippy::too_many_arguments)]
+pub(super) struct IndexMergeJoinSpec<'a, 'b> {
+    pub(super) operator_id: RelationalOperatorId,
+    pub(super) predicates: &'b [SqlPredicate],
+    pub(super) equi_join_keys: &'b RelationalEquiJoinKeys,
+    pub(super) left: &'a RelationalPhysicalJoinNode,
+    pub(super) right: &'a RelationalPhysicalJoinNode,
+    pub(super) output_schema: &'b RelationalPhysicalOutputSchema,
+}
+
 pub(super) fn visit_index_merge_join<'a>(
-    operator_id: RelationalOperatorId,
-    predicates: &[SqlPredicate],
-    equi_join_keys: &RelationalEquiJoinKeys,
-    left: &'a RelationalPhysicalJoinNode,
-    right: &'a RelationalPhysicalJoinNode,
-    output_schema: &RelationalPhysicalOutputSchema,
+    spec: IndexMergeJoinSpec<'a, '_>,
     outer: Option<&BoundRow<'a>>,
-    parameters: &[Value],
-    state: &'a RelationalState,
-    profiled_base_binding: BindingId,
-    execution: &RelationalPhysicalJoinExecution<'a>,
-    pipeline: &RefCell<&mut RelationalPipelineState<'_>>,
-    index_runtime: &RelationalIndexRuntime<
+    context: super::PhysicalJoinTreeContext<
+        'a,
+        '_,
         '_,
         impl crate::index_runtime::RelationalIndexStoreReader,
     >,
-    row_runtime: &RelationalRowRuntime<'a>,
     visit: &mut dyn FnMut(BoundRow<'a>) -> Result<bool>,
 ) -> Result<bool> {
+    let IndexMergeJoinSpec {
+        operator_id,
+        predicates,
+        equi_join_keys,
+        left,
+        right,
+        output_schema,
+    } = spec;
+    let super::PhysicalJoinTreeContext {
+        parameters,
+        state,
+        execution,
+        pipeline,
+        ..
+    } = context;
     if outer.is_some() {
         return Err(HawDBError::Execution(
             "merge join cannot run below a probe input".to_string(),
@@ -69,43 +82,32 @@ pub(super) fn visit_index_merge_join<'a>(
         ),
     );
     let mut previous_right_key = None;
-    visit_prepared_physical_join_plan_node(
-        right,
-        None,
-        parameters,
-        state,
-        profiled_base_binding,
-        execution,
-        pipeline,
-        index_runtime,
-        row_runtime,
-        &mut |row| {
-            let Some(key) = bound_relation_join_key(&row, right_relation, equi_join_keys)? else {
-                return Ok(true);
-            };
-            if previous_right_key
-                .as_ref()
-                .is_some_and(|previous| key < *previous)
-            {
-                return Err(HawDBError::Execution(
-                    "merge join right input violates its declared key order".to_string(),
-                ));
-            }
-            previous_right_key = Some(key.clone());
-            let bytes = bound_row_resident_bytes(&row)
-                .saturating_add(relational_key_resident_bytes(&key))
-                .saturating_add(std::mem::size_of::<(RelationalKey, BoundRow<'_>)>());
-            if right_tracker.would_exceed(bytes) {
-                return Err(HawDBError::Execution(format!(
-                    "RelationalMergeJoinRightInput state exceeds blocking_operator_bytes {}",
-                    execution.memory.blocking_operator_bytes
-                )));
-            }
-            right_tracker.try_charge(bytes)?;
-            right_rows.push((key, row));
-            Ok(true)
-        },
-    )?;
+    visit_prepared_physical_join_plan_node(right, None, context, &mut |row| {
+        let Some(key) = bound_relation_join_key(&row, right_relation, equi_join_keys)? else {
+            return Ok(true);
+        };
+        if previous_right_key
+            .as_ref()
+            .is_some_and(|previous| key < *previous)
+        {
+            return Err(HawDBError::Execution(
+                "merge join right input violates its declared key order".to_string(),
+            ));
+        }
+        previous_right_key = Some(key.clone());
+        let bytes = bound_row_resident_bytes(&row)
+            .saturating_add(relational_key_resident_bytes(&key))
+            .saturating_add(std::mem::size_of::<(RelationalKey, BoundRow<'_>)>());
+        if right_tracker.would_exceed(bytes) {
+            return Err(HawDBError::Execution(format!(
+                "RelationalMergeJoinRightInput state exceeds blocking_operator_bytes {}",
+                execution.memory.blocking_operator_bytes
+            )));
+        }
+        right_tracker.try_charge(bytes)?;
+        right_rows.push((key, row));
+        Ok(true)
+    })?;
     execution
         .reports
         .borrow_mut()
@@ -121,63 +123,52 @@ pub(super) fn visit_index_merge_join<'a>(
     let mut active_right_key = None;
     let mut active_right_range = 0..0;
     let mut right_cursor = 0usize;
-    visit_prepared_physical_join_plan_node(
-        left,
-        None,
-        parameters,
-        state,
-        profiled_base_binding,
-        execution,
-        pipeline,
-        index_runtime,
-        row_runtime,
-        &mut |left_row| {
+    visit_prepared_physical_join_plan_node(left, None, context, &mut |left_row| {
+        pipeline.borrow_mut().account_candidate_work()?;
+        let Some(left_key) = bound_join_key(&left_row, right_schema, &equi_join_keys.columns)?
+        else {
+            return Ok(true);
+        };
+        if previous_left_key
+            .as_ref()
+            .is_some_and(|previous| left_key < *previous)
+        {
+            return Err(HawDBError::Execution(
+                "merge join left input violates its declared key order".to_string(),
+            ));
+        }
+        previous_left_key = Some(left_key.clone());
+        if active_right_key.as_ref() != Some(&left_key) {
+            while right_cursor < right_rows.len() && right_rows[right_cursor].0 < left_key {
+                right_cursor = right_cursor.saturating_add(1);
+            }
+            let start = right_cursor;
+            while right_cursor < right_rows.len() && right_rows[right_cursor].0 == left_key {
+                right_cursor = right_cursor.saturating_add(1);
+            }
+            active_right_key = Some(left_key);
+            active_right_range = start..right_cursor;
+        }
+        for (_, right_row) in &right_rows[active_right_range.clone()] {
             pipeline.borrow_mut().account_candidate_work()?;
-            let Some(left_key) = bound_join_key(&left_row, right_schema, &equi_join_keys.columns)?
-            else {
-                return Ok(true);
-            };
-            if previous_left_key
-                .as_ref()
-                .is_some_and(|previous| left_key < *previous)
-            {
-                return Err(HawDBError::Execution(
-                    "merge join left input violates its declared key order".to_string(),
-                ));
-            }
-            previous_left_key = Some(left_key.clone());
-            if active_right_key.as_ref() != Some(&left_key) {
-                while right_cursor < right_rows.len() && right_rows[right_cursor].0 < left_key {
-                    right_cursor = right_cursor.saturating_add(1);
-                }
-                let start = right_cursor;
-                while right_cursor < right_rows.len() && right_rows[right_cursor].0 == left_key {
-                    right_cursor = right_cursor.saturating_add(1);
-                }
-                active_right_key = Some(left_key);
-                active_right_range = start..right_cursor;
-            }
-            for (_, right_row) in &right_rows[active_right_range.clone()] {
-                pipeline.borrow_mut().account_candidate_work()?;
-                let mut combined = left_row.clone();
-                combined.bindings.extend(right_row.bindings.clone());
-                let mut predicates_match = true;
-                for predicate in predicates {
-                    if predicate_truth(predicate, &combined, parameters)? != Some(true) {
-                        predicates_match = false;
-                        break;
-                    }
-                }
-                if !predicates_match {
-                    continue;
-                }
-                output_schema.ensure_matches(combined.schema_bindings())?;
-                pipeline.borrow_mut().account_operator_row(operator_id)?;
-                if !visit(combined)? {
-                    return Ok(false);
+            let mut combined = left_row.clone();
+            combined.bindings.extend(right_row.bindings.clone());
+            let mut predicates_match = true;
+            for predicate in predicates {
+                if predicate_truth(predicate, &combined, parameters)? != Some(true) {
+                    predicates_match = false;
+                    break;
                 }
             }
-            Ok(true)
-        },
-    )
+            if !predicates_match {
+                continue;
+            }
+            output_schema.ensure_matches(combined.schema_bindings())?;
+            pipeline.borrow_mut().account_operator_row(operator_id)?;
+            if !visit(combined)? {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    })
 }

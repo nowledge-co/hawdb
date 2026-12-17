@@ -516,17 +516,22 @@ pub(super) fn execute_ranked_select<R: RelationalRowStoreReader>(
         if select.order_by.is_empty() {
             source.execute(&(), ExecutionLimit::unlimited(), &mut emit)?;
         } else {
+            let catalog = Catalog::default();
+            let observer = RelationalBlockingObserver::default();
             execute_relational_order(
                 &(),
                 &mut source,
                 select,
                 offset,
                 limit.min(resources.limits.max_output_rows.saturating_add(1)),
-                &Catalog::default(),
-                resources.execution_memory,
-                ledger,
-                task,
-                &RelationalBlockingObserver::default(),
+                hawdb_executor::blocking::BlockingExecutionContext {
+                    catalog: &catalog,
+                    memory: resources.execution_memory,
+                    memory_ledger: ledger,
+                    task_context: task,
+                    observer: &observer,
+                    graph: None,
+                },
                 &mut emit,
             )?;
         }

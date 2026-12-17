@@ -501,10 +501,9 @@ impl Read for BodyRange {
     }
 }
 
-#[allow(clippy::large_enum_variant)]
 enum BodyReader {
     Raw(BodyRange),
-    Hex(HexReader<BodyRange>),
+    Hex(Box<HexReader<BodyRange>>),
 }
 
 impl Read for BodyReader {
@@ -529,14 +528,17 @@ impl SpoolRecord {
                 self.body_bytes,
             ));
         }
-        let scratch = self.memory.spool.reserve(SPOOL_BUFFER_BYTES)?;
+        let scratch = self
+            .memory
+            .spool
+            .reserve(size_of::<HexReader<BodyRange>>())?;
         let remaining = self
             .body_bytes
             .checked_mul(2)
             .ok_or_else(|| HawDBError::Storage("spool body extent overflow".into()))?;
         Ok((
             self.header,
-            BodyReader::Hex(HexReader {
+            BodyReader::Hex(Box::new(HexReader {
                 input: BodyRange {
                     source: self.source,
                     offset: self.body_offset,
@@ -546,7 +548,7 @@ impl SpoolRecord {
                 position: 0,
                 filled: 0,
                 _memory: scratch,
-            }),
+            })),
             self.body_bytes,
         ))
     }

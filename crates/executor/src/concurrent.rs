@@ -589,12 +589,14 @@ impl BoundedExecutor {
                 while let Ok(message) = receiver.try_recv() {
                     match ingest_ordered_message(
                         message,
-                        &mut reorder,
-                        &mut reorder_len,
-                        &mut next_expected,
-                        &mut report,
-                        window_size,
-                        input_count,
+                        OrderedReorderState {
+                            reorder: &mut reorder,
+                            reorder_len: &mut reorder_len,
+                            next_expected: &mut next_expected,
+                            report: &mut report,
+                            window_size,
+                            input_count,
+                        },
                         &dispatch,
                         &mut consume,
                     ) {
@@ -708,12 +710,14 @@ impl BoundedExecutor {
                 loop {
                     match ingest_ordered_message(
                         current,
-                        &mut reorder,
-                        &mut reorder_len,
-                        &mut next_expected,
-                        &mut report,
-                        window_size,
-                        input_count,
+                        OrderedReorderState {
+                            reorder: &mut reorder,
+                            reorder_len: &mut reorder_len,
+                            next_expected: &mut next_expected,
+                            report: &mut report,
+                            window_size,
+                            input_count,
+                        },
                         &dispatch,
                         &mut consume,
                     ) {
@@ -1160,21 +1164,32 @@ where
     Ok(*next_expected == input_count)
 }
 
-#[allow(clippy::too_many_arguments)]
-fn ingest_ordered_message<R, C>(
-    message: OrderedWorkerMessage<R>,
-    reorder: &mut [Option<R>],
-    reorder_len: &mut usize,
-    next_expected: &mut usize,
-    report: &mut BoundedOrderedStreamReport,
+struct OrderedReorderState<'a, R> {
+    reorder: &'a mut [Option<R>],
+    reorder_len: &'a mut usize,
+    next_expected: &'a mut usize,
+    report: &'a mut BoundedOrderedStreamReport,
     window_size: usize,
     input_count: usize,
+}
+
+fn ingest_ordered_message<R, C>(
+    message: OrderedWorkerMessage<R>,
+    state: OrderedReorderState<'_, R>,
     dispatch: &OrderedDispatch,
     consume: &mut C,
 ) -> HawDBResult<bool>
 where
     C: FnMut(usize, R) -> HawDBResult<BoundedOrderedStreamControl>,
 {
+    let OrderedReorderState {
+        reorder,
+        reorder_len,
+        next_expected,
+        report,
+        window_size,
+        input_count,
+    } = state;
     match message {
         OrderedWorkerMessage::Output(index, output) => {
             let output = output?;

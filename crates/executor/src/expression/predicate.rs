@@ -296,70 +296,44 @@ pub(crate) fn evaluate_predicate_with_context(
 ) -> Result<bool> {
     evaluate_predicate_with_prepared_context(
         predicate,
-        None,
-        catalog,
-        store,
         binding,
-        observer,
-        adjacency_memory,
-        task_context,
+        &PredicateEvaluationContext {
+            catalog,
+            store,
+            observer,
+            adjacency_memory,
+            task_context,
+            prepared: None,
+        },
     )
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn evaluate_predicate_with_prepared_context(
     predicate: &Predicate,
-    prepared: Option<&PreparedPredicate<'_>>,
-    catalog: &Catalog,
-    store: &dyn GraphExecutionRead,
     binding: &Binding,
-    observer: &dyn ExecutionObserver,
-    adjacency_memory: AdjacencyReadMemory<'_>,
-    task_context: Option<&RuntimeTaskContext>,
+    context: &PredicateEvaluationContext<'_>,
 ) -> Result<bool> {
-    crate::pipeline::runtime_checkpoint(task_context)?;
-    if let Some(task) = task_context {
+    crate::pipeline::runtime_checkpoint(context.task_context)?;
+    if let Some(task) = context.task_context {
         task.charge_work(1)?;
     }
-    let context = PredicateEvaluationContext {
-        catalog,
-        store,
-        observer,
-        adjacency_memory,
-        task_context,
-        prepared,
-    };
-    Ok(evaluate_predicate_truth(predicate, binding, &context)?.is_true())
+    Ok(evaluate_predicate_truth(predicate, binding, context)?.is_true())
 }
 
 /// Evaluates `conjuncts` exactly as `Predicate::And` over them: in order,
 /// stopping at the first false conjunct, true only when every one is true.
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn evaluate_conjunction_with_prepared_context(
     conjuncts: &[&Predicate],
-    prepared: Option<&PreparedPredicate<'_>>,
-    catalog: &Catalog,
-    store: &dyn GraphExecutionRead,
     binding: &Binding,
-    observer: &dyn ExecutionObserver,
-    adjacency_memory: AdjacencyReadMemory<'_>,
-    task_context: Option<&RuntimeTaskContext>,
+    context: &PredicateEvaluationContext<'_>,
 ) -> Result<bool> {
-    crate::pipeline::runtime_checkpoint(task_context)?;
-    if let Some(task) = task_context {
+    crate::pipeline::runtime_checkpoint(context.task_context)?;
+    if let Some(task) = context.task_context {
         task.charge_work(1)?;
     }
-    let context = PredicateEvaluationContext {
-        catalog,
-        store,
-        observer,
-        adjacency_memory,
-        task_context,
-        prepared,
-    };
     let mut truth = PredicateTruth::True;
     for conjunct in conjuncts {
-        truth = truth.and(evaluate_predicate_truth(conjunct, binding, &context)?);
+        truth = truth.and(evaluate_predicate_truth(conjunct, binding, context)?);
         if truth == PredicateTruth::False {
             break;
         }
@@ -367,13 +341,13 @@ pub(crate) fn evaluate_conjunction_with_prepared_context(
     Ok(truth.is_true())
 }
 
-struct PredicateEvaluationContext<'a> {
-    catalog: &'a Catalog,
-    store: &'a dyn GraphExecutionRead,
-    observer: &'a dyn ExecutionObserver,
-    adjacency_memory: AdjacencyReadMemory<'a>,
-    task_context: Option<&'a RuntimeTaskContext>,
-    prepared: Option<&'a PreparedPredicate<'a>>,
+pub(crate) struct PredicateEvaluationContext<'a> {
+    pub(crate) catalog: &'a Catalog,
+    pub(crate) store: &'a dyn GraphExecutionRead,
+    pub(crate) observer: &'a dyn ExecutionObserver,
+    pub(crate) adjacency_memory: AdjacencyReadMemory<'a>,
+    pub(crate) task_context: Option<&'a RuntimeTaskContext>,
+    pub(crate) prepared: Option<&'a PreparedPredicate<'a>>,
 }
 
 impl<'a> PredicateEvaluationContext<'a> {

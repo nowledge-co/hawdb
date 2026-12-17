@@ -229,30 +229,25 @@ impl JoinAdapter<'_, '_, '_> {
         })
     }
 
+    fn predicate_context(&self) -> crate::expression::PredicateEvaluationContext<'_> {
+        crate::expression::PredicateEvaluationContext {
+            catalog: self.runtime.context.catalog,
+            store: self.runtime.store,
+            observer: self.runtime.context.observer,
+            adjacency_memory: self.runtime.adjacency_memory(),
+            task_context: self.runtime.context.task_context,
+            prepared: self.prepared_join_predicate.as_ref(),
+        }
+    }
+
     fn holds(&self, conjunct: &Predicate, row: &Binding) -> Result<bool> {
-        crate::expression::evaluate_predicate_with_prepared_context(
-            conjunct,
-            self.prepared_join_predicate.as_ref(),
-            self.runtime.context.catalog,
-            self.runtime.store,
-            row,
-            self.runtime.context.observer,
-            self.runtime.adjacency_memory(),
-            self.runtime.context.task_context,
-        )
+        let context = self.predicate_context();
+        crate::expression::evaluate_predicate_with_prepared_context(conjunct, row, &context)
     }
 
     fn conjunction_holds(&self, conjuncts: &[&Predicate], row: &Binding) -> Result<bool> {
-        crate::expression::evaluate_conjunction_with_prepared_context(
-            conjuncts,
-            self.prepared_join_predicate.as_ref(),
-            self.runtime.context.catalog,
-            self.runtime.store,
-            row,
-            self.runtime.context.observer,
-            self.runtime.adjacency_memory(),
-            self.runtime.context.task_context,
-        )
+        let context = self.predicate_context();
+        crate::expression::evaluate_conjunction_with_prepared_context(conjuncts, row, &context)
     }
 
     /// Whether the conjuncts left for joined rows accept `row`, evaluated as
@@ -376,18 +371,26 @@ impl AdmittedHashJoinAdapter for JoinAdapter<'_, '_, '_> {
     }
 }
 
-/// Runs `program` as a hash join on `join.key` over `input`.
-#[allow(clippy::too_many_arguments)]
+pub(super) struct GraphMatchHashJoinSpec<'a> {
+    pub(super) program: &'a GraphMatchProgram,
+    pub(super) join: &'a GraphMatchHashJoin,
+    pub(super) input: &'a PhysicalPlan,
+}
+
+/// Runs `spec.program` as a hash join on `spec.join.key` over `spec.input`.
 pub(super) fn stream_graph_match_hash_join(
-    program: &GraphMatchProgram,
-    join: &GraphMatchHashJoin,
-    input: &PhysicalPlan,
+    spec: GraphMatchHashJoinSpec<'_>,
     source: &mut dyn BindingBatchSource,
     store: &dyn GraphExecutionRead,
     context: BatchExecutionContext<'_>,
     limit: ExecutionLimit,
     emit: &mut dyn FnMut(BindingBatch) -> Result<BatchControl>,
 ) -> Result<BatchControl> {
+    let GraphMatchHashJoinSpec {
+        program,
+        join,
+        input,
+    } = spec;
     let SplitProgram {
         build,
         all,
