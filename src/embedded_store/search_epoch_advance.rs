@@ -80,7 +80,8 @@ impl EmbeddedStore {
         let target = target_graph_commit_epoch;
         if self.incremental_search_enabled() {
             if self.has_pending_search_delta_batch() {
-                self.graph.check_runtime_context(&RuntimeTaskContext::default())?;
+                self.graph
+                    .check_runtime_context(&RuntimeTaskContext::default())?;
                 let projection = self.out_of_core_search_projection_mut().ok_or_else(|| {
                     HawDBError::Semantic("incremental search maintenance is not configured".into())
                 })?;
@@ -148,9 +149,7 @@ impl EmbeddedStore {
                             checked.allowed_relational_change_count;
                         return Ok(report);
                     }
-                    Err(HawDBError::TransactionConflict { .. })
-                        if attempt < MAX_REBASE_RETRIES =>
-                    {
+                    Err(HawDBError::TransactionConflict { .. }) if attempt < MAX_REBASE_RETRIES => {
                         // Concurrent compaction published a new manifest between
                         // refresh and selector commit; refresh and retry against
                         // the new head under write_store exclusion (#2379).

@@ -4191,7 +4191,9 @@ impl SearchOutOfCoreReader {
             .or(self.manifest.source_graph_commit_epoch);
         let mut normalized_terms = self.query_terms(query_text, query)?;
         let term_selection = (mode != SearchMode::Vector)
-            .then(|| self.select_query_terms_with_overlay(&mut normalized_terms.values, query, overlay))
+            .then(|| {
+                self.select_query_terms_with_overlay(&mut normalized_terms.values, query, overlay)
+            })
             .transpose()?
             .filter(|selection| selection.reduced());
         let query_terms = &normalized_terms.values;
@@ -4213,11 +4215,13 @@ impl SearchOutOfCoreReader {
         )?;
         let filtered_document_count = match &candidate_set {
             CandidateSet::All(count) => *count,
-            CandidateSet::Spilled(_) => candidate_set.cardinality().saturating_add(
-                overlay.map_or(0, |overlay| {
-                    overlay.matching_predicates_count(&predicate_pushdown.predicates)
-                }),
-            ),
+            CandidateSet::Spilled(_) => {
+                candidate_set
+                    .cardinality()
+                    .saturating_add(overlay.map_or(0, |overlay| {
+                        overlay.matching_predicates_count(&predicate_pushdown.predicates)
+                    }))
+            }
         };
         let candidate_report = SearchCandidateSetReport {
             id_space: output_memory.text("search_projection_document_id")?,

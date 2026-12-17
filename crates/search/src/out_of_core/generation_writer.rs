@@ -33,10 +33,10 @@ use crate::{
 use artifacts::SegmentArtifactBuilder;
 use hawdb_core::RuntimeTaskContext;
 use hawdb_executor::QueryMemoryLease;
-use publication::{preseal_stage, publish_presealed_generation, PresealedStage};
 use hawdb_storage::file_io::{self as fs, File, OpenOptions};
 #[cfg(test)]
 use publication::file_len_checksum;
+use publication::{preseal_stage, publish_presealed_generation, PresealedStage};
 use publication::{publish_generation, ActiveManifestUpdate, PublishGenerationInput};
 use rabitq::VectorArtifactBuilder;
 use serde::Serialize;
@@ -1413,10 +1413,9 @@ impl SearchOutOfCoreGenerationWriter {
         report.cleanup_deleted_files = cleanup.as_ref().map_or(0, |c| c.deleted_files);
         report.cleanup_pending_files = cleanup.as_ref().map_or(0, |c| c.pending_files);
         report.cleanup_pending_stages = cleanup_pending_stages;
-        report.cleanup_retry_required = cleanup.as_ref().is_some_and(|c| c.retry_required)
-            || cleanup_pending_stages != 0;
-        report.cleanup_closure_unverified =
-            cleanup.as_ref().is_some_and(|c| c.closure_unverified);
+        report.cleanup_retry_required =
+            cleanup.as_ref().is_some_and(|c| c.retry_required) || cleanup_pending_stages != 0;
+        report.cleanup_closure_unverified = cleanup.as_ref().is_some_and(|c| c.closure_unverified);
         Ok((report, None))
     }
 
@@ -1775,10 +1774,9 @@ impl DeferredOffLeasePublish {
         report.cleanup_deleted_files = cleanup.as_ref().map_or(0, |c| c.deleted_files);
         report.cleanup_pending_files = cleanup.as_ref().map_or(0, |c| c.pending_files);
         report.cleanup_pending_stages = cleanup_pending_stages;
-        report.cleanup_retry_required = cleanup.as_ref().is_some_and(|c| c.retry_required)
-            || cleanup_pending_stages != 0;
-        report.cleanup_closure_unverified =
-            cleanup.as_ref().is_some_and(|c| c.closure_unverified);
+        report.cleanup_retry_required =
+            cleanup.as_ref().is_some_and(|c| c.retry_required) || cleanup_pending_stages != 0;
+        report.cleanup_closure_unverified = cleanup.as_ref().is_some_and(|c| c.closure_unverified);
     }
 }
 

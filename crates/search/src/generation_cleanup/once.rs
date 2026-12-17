@@ -267,8 +267,7 @@ impl PreparedCleanup {
         }
         drop(_descriptor_operation);
 
-        let Ok(true) =
-            crate::out_of_core::recovery::verify_current_closure_for_cleanup(root, task)
+        let Ok(true) = crate::out_of_core::recovery::verify_current_closure_for_cleanup(root, task)
         else {
             return CleanupResult {
                 retry_required: true,

@@ -593,9 +593,12 @@ impl SearchOutOfCoreReader {
             let overlay_headroom = options
                 .overlay
                 .map_or(0, SearchOutOfCoreDeltaOverlay::superseded_disk_count);
-            let candidate_limit = base_candidate_limit
-                .saturating_add(overlay_headroom)
-                .min(self.config.max_vector_candidates.get().max(base_candidate_limit));
+            let candidate_limit = base_candidate_limit.saturating_add(overlay_headroom).min(
+                self.config
+                    .max_vector_candidates
+                    .get()
+                    .max(base_candidate_limit),
+            );
             return self
                 .scan_rabitq_vector_scores(
                     query_embedding,

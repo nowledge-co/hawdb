@@ -953,8 +953,9 @@ pub(super) fn run_targets_any_segment(
     let path = io.path(root, Path::new(&manifest.file))?;
     let file = io.native(&[&path], || hawdb_storage::file_io::File::open(&path))??;
     let scalar = streaming::preflight(&file, manifest)?;
-    let working_bytes = usize::try_from(streaming::working_bytes(manifest.entry_count, scalar)?.max(8192))
-        .map_err(|_| HawDBError::Storage("search mutation-run budget exceeds usize".into()))?;
+    let working_bytes =
+        usize::try_from(streaming::working_bytes(manifest.entry_count, scalar)?.max(8192))
+            .map_err(|_| HawDBError::Storage("search mutation-run budget exceeds usize".into()))?;
     let _lease = memory.spool.reserve(working_bytes)?;
     let file = terms::TermFile::new(file, Some(memory))?;
     let envelope = streaming::decode(file, manifest, scalar)?;

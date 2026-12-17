@@ -352,9 +352,7 @@ pub struct SearchOutOfCoreSegmentCompaction {
 
 impl SearchOutOfCoreSegmentCompaction {
     #[cfg(test)]
-    pub(super) fn into_prepared(
-        self,
-    ) -> Result<super::SearchOutOfCorePreparedGeneration> {
+    pub(super) fn into_prepared(self) -> Result<super::SearchOutOfCorePreparedGeneration> {
         self.writer.prepare_publication()
     }
 

@@ -828,7 +828,10 @@ impl Drop for OutOfCoreSearchProjection {
                 }
             } else if let Some(target) = delta.source_graph_commit_epoch
                 && Some(target) > self.reader.source_graph_commit_epoch()
-                && self.reader.advance_source_graph_commit_epoch(target).is_ok()
+                && self
+                    .reader
+                    .advance_source_graph_commit_epoch(target)
+                    .is_ok()
             {
                 let _ = SearchOutOfCoreReader::refresh_shared(&mut self.reader);
             }
@@ -871,14 +874,16 @@ impl EmbeddedStoreHandle {
             return Ok(None);
         }
         let published = self.lock_published_read()?;
-        Ok(published.as_ref().and_then(|entry| match entry.search_projection.as_ref() {
-            Some(PublishedSearchProjection::OutOfCore(projection)) => projection
-                .pending_overlay
-                .as_deref()
-                .filter(|overlay| !overlay.is_empty())
-                .map(crate::search::SearchOutOfCoreDeltaOverlay::resident_bytes),
-            _ => None,
-        }))
+        Ok(published
+            .as_ref()
+            .and_then(|entry| match entry.search_projection.as_ref() {
+                Some(PublishedSearchProjection::OutOfCore(projection)) => projection
+                    .pending_overlay
+                    .as_deref()
+                    .filter(|overlay| !overlay.is_empty())
+                    .map(crate::search::SearchOutOfCoreDeltaOverlay::resident_bytes),
+                _ => None,
+            }))
     }
 
     pub(super) fn flush_search_projection_with_task(
@@ -1685,12 +1690,15 @@ impl EmbeddedStore {
         priority: RuntimeWorkPriority,
         caller: &RuntimeTaskContext,
     ) -> Result<(SearchProjectionDeltaReport, bool)> {
-        caller.checkpoint().map_err(HawDBError::RuntimeTaskStopped)?;
+        caller
+            .checkpoint()
+            .map_err(HawDBError::RuntimeTaskStopped)?;
         let governor = self.graph.runtime_governor().clone();
         if governor.snapshot().resources.memory.pressure == RuntimeMemoryPressure::Critical {
             return Err(HawDBError::RuntimeAdmissionRefused(
-                RuntimeAdmissionRefusal::new("memory_pressure", 1, 0, true)
-                    .with_context("staged search delta buffer refused under critical memory pressure"),
+                RuntimeAdmissionRefusal::new("memory_pressure", 1, 0, true).with_context(
+                    "staged search delta buffer refused under critical memory pressure",
+                ),
             ));
         }
         if !self.has_pending_search_delta_batch() {
@@ -1726,12 +1734,8 @@ impl EmbeddedStore {
             .as_ref()
             .map(|batch| batch.overlay.clone())
             .unwrap_or_default();
-        let overlay_report = staged_overlay.validate_and_apply(
-            delta,
-            &projection.reader,
-            &build_options,
-            caller,
-        )?;
+        let overlay_report =
+            staged_overlay.validate_and_apply(delta, &projection.reader, &build_options, caller)?;
         let new_resident = u64::try_from(staged_overlay.resident_bytes()).unwrap_or(u64::MAX);
         let extra_bytes = new_resident.saturating_sub(current_leased);
         let extra_lease = if extra_bytes > 0 {
