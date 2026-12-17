@@ -163,20 +163,36 @@ fn run_case(
         .next()
         .and_then(|component| component.as_os_str().to_str())
         .ok_or_else(|| "parser target has no subsystem".to_string())?;
+    let allow_wal_tail_repair = is_wal_target(target);
     let outcome = catch_unwind(AssertUnwindSafe(|| match subsystem {
-        "graph" => validate_graph_fixture(&case_root.join("graph")),
+        "graph" => validate_graph_fixture(&case_root.join("graph"), allow_wal_tail_repair),
         "search" => validate_search_fixture(&case_root.join("search")),
         _ => Err(ValidationError::Rejected(format!(
             "unknown parser target subsystem '{subsystem}'"
         ))),
     }));
     let (case_success, result_kind, detail, validation) = match outcome {
-        Ok(Ok(validation)) => (
-            true,
-            "accepted_valid",
-            "mutated artifact opened and the fixture hydrated exactly".to_string(),
-            Some(validation),
-        ),
+        Ok(Ok(validation)) => {
+            let repaired = validation
+                .pointer("/recovery/torn_tail_repaired")
+                .and_then(JsonValue::as_bool)
+                == Some(true);
+            if repaired {
+                (
+                    true,
+                    "repaired_wal_tail",
+                    "mutated WAL tail was auto-repaired with durable evidence and hydrated to an atomic fixture prefix".to_string(),
+                    Some(validation),
+                )
+            } else {
+                (
+                    true,
+                    "accepted_valid",
+                    "mutated artifact opened and the fixture hydrated exactly".to_string(),
+                    Some(validation),
+                )
+            }
+        }
         Ok(Err(ValidationError::Rejected(error))) => (
             true,
             "rejected",
@@ -222,7 +238,17 @@ enum ValidationError {
     Mismatch(String),
 }
 
-fn validate_graph_fixture(path: &Path) -> Result<JsonValue, ValidationError> {
+fn is_wal_target(target: &Path) -> bool {
+    target
+        .file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| name.starts_with("wal.") && name.ends_with(".hawdb"))
+}
+
+fn validate_graph_fixture(
+    path: &Path,
+    allow_wal_tail_repair: bool,
+) -> Result<JsonValue, ValidationError> {
     let mut database = Database::open(path)
         .map_err(|error| ValidationError::Rejected(format!("graph open failed: {error}")))?;
     let scrub = database.scrub_storage().map_err(|error| {
@@ -233,9 +259,20 @@ fn validate_graph_fixture(path: &Path) -> Result<JsonValue, ValidationError> {
             "graph integrity scrub checked no persistent bytes".to_string(),
         ));
     }
+    let recovery = database.storage_recovery_report().map_err(|error| {
+        ValidationError::Rejected(format!("graph recovery report failed: {error}"))
+    })?;
+    validate_recovery_evidence(&recovery, scrub.wal_bytes, allow_wal_tail_repair)?;
 
     validate_memory_title(&mut database, "checkpoint", "checkpoint payload")?;
-    validate_memory_title(&mut database, "wal", "wal payload")?;
+    let has_wal_memory = validate_optional_memory_title(&mut database, "wal", "wal payload")?;
+    let expected_memory_count = if has_wal_memory { 2 } else { 1 };
+    let actual_memory_count = count_memories(&mut database)?;
+    if actual_memory_count != expected_memory_count {
+        return Err(ValidationError::Mismatch(format!(
+            "Memory node count was {actual_memory_count} instead of {expected_memory_count}"
+        )));
+    }
 
     let partition = RelationalKey(vec![RelationalValue::Text("alpha".to_string())]);
     let append = database
@@ -243,12 +280,12 @@ fn validate_graph_fixture(path: &Path) -> Result<JsonValue, ValidationError> {
         .map_err(|error| {
             ValidationError::Rejected(format!("append partition hydration failed: {error}"))
         })?;
-    if append.rows.len() != 72 {
-        return Err(ValidationError::Mismatch(format!(
-            "append partition returned {} rows instead of 72",
-            append.rows.len()
-        )));
-    }
+    validate_graph_fixture_prefix(
+        recovery.torn_tail_repaired,
+        has_wal_memory,
+        append.rows.len(),
+        scrub.wal_record_count,
+    )?;
     for (sequence, row) in append.rows.iter().enumerate() {
         let sequence = sequence as i64;
         let expected_partition = RelationalKey(vec![RelationalValue::Text("alpha".to_string())]);
@@ -270,7 +307,7 @@ fn validate_graph_fixture(path: &Path) -> Result<JsonValue, ValidationError> {
 
     Ok(json!({
         "graph": {
-            "memory_count": 2,
+            "memory_count": actual_memory_count,
             "append_row_count": append.rows.len(),
             "commit_epoch": database.commit_epoch().map_err(|error| {
                 ValidationError::Rejected(format!("graph epoch read failed: {error}"))
@@ -283,7 +320,167 @@ fn validate_graph_fixture(path: &Path) -> Result<JsonValue, ValidationError> {
             "wal_record_count": scrub.wal_record_count,
             "wal_bytes": scrub.wal_bytes,
         },
+        "recovery": {
+            "torn_tail_repaired": recovery.torn_tail_repaired,
+            "discarded_wal_tail_bytes": recovery.discarded_wal_tail_bytes,
+        },
     }))
+}
+
+fn validate_recovery_evidence(
+    recovery: &hawdb::StorageRecoveryReport,
+    scrub_wal_bytes: u64,
+    allow_wal_tail_repair: bool,
+) -> Result<(), ValidationError> {
+    if !recovery.torn_tail_repaired {
+        if recovery.wal_repair.is_some() || recovery.discarded_wal_tail_bytes != 0 {
+            return Err(ValidationError::Mismatch(
+                "recovery report contained WAL repair metadata without torn_tail_repaired"
+                    .to_string(),
+            ));
+        }
+        return Ok(());
+    }
+    if !allow_wal_tail_repair {
+        return Err(ValidationError::Mismatch(
+            "unexpected automatic WAL tail repair for non-WAL mutation target".to_string(),
+        ));
+    }
+    let repair = recovery.wal_repair.as_ref().ok_or_else(|| {
+        ValidationError::Mismatch(
+            "torn_tail_repaired was reported without a wal_repair report".to_string(),
+        )
+    })?;
+    if recovery.torn_tail_reason.is_none() {
+        return Err(ValidationError::Mismatch(
+            "torn_tail_repaired was reported without torn_tail_reason".to_string(),
+        ));
+    }
+    if recovery.discarded_wal_tail_bytes == 0
+        || repair.discarded_wal_tail_bytes != recovery.discarded_wal_tail_bytes
+    {
+        return Err(ValidationError::Mismatch(format!(
+            "inconsistent discarded WAL tail bytes: report={}, repair={}",
+            recovery.discarded_wal_tail_bytes, repair.discarded_wal_tail_bytes
+        )));
+    }
+    if repair.retained_wal_len != scrub_wal_bytes {
+        return Err(ValidationError::Mismatch(format!(
+            "repaired WAL retained length {} did not match scrub WAL length {scrub_wal_bytes}",
+            repair.retained_wal_len
+        )));
+    }
+    let audit_path = repair.evidence_directory.join(&repair.repair_record_file);
+    if !audit_path.is_file() {
+        return Err(ValidationError::Mismatch(format!(
+            "WAL repair audit record is missing at {}",
+            audit_path.display()
+        )));
+    }
+    let quarantine_path = repair
+        .evidence_directory
+        .join("quarantine")
+        .join(&repair.quarantine_file);
+    let quarantine_len = fs::metadata(&quarantine_path)
+        .map_err(|error| {
+            ValidationError::Mismatch(format!(
+                "WAL repair quarantine evidence missing at {}: {error}",
+                quarantine_path.display()
+            ))
+        })?
+        .len();
+    if quarantine_len != repair.discarded_wal_tail_bytes {
+        return Err(ValidationError::Mismatch(format!(
+            "WAL repair quarantine length {quarantine_len} did not match discarded tail bytes {}",
+            repair.discarded_wal_tail_bytes
+        )));
+    }
+    Ok(())
+}
+
+fn validate_graph_fixture_prefix(
+    torn_tail_repaired: bool,
+    has_wal_memory: bool,
+    append_row_count: usize,
+    wal_record_count: usize,
+) -> Result<(), ValidationError> {
+    if !torn_tail_repaired {
+        if !has_wal_memory {
+            return Err(ValidationError::Mismatch(
+                "Memory 'wal' returned 0 rows instead of 1".to_string(),
+            ));
+        }
+        if append_row_count != 72 {
+            return Err(ValidationError::Mismatch(format!(
+                "append partition returned {append_row_count} rows instead of 72"
+            )));
+        }
+        if wal_record_count != 2 {
+            return Err(ValidationError::Mismatch(format!(
+                "clean graph fixture reported {wal_record_count} WAL records instead of 2"
+            )));
+        }
+        return Ok(());
+    }
+    match (has_wal_memory, append_row_count, wal_record_count) {
+        (false, 64, 0) | (true, 64, 1) | (true, 72, 2) => Ok(()),
+        _ => Err(ValidationError::Mismatch(format!(
+            "repaired WAL state did not match any atomic fixture prefix: has_wal_memory={has_wal_memory}, append_rows={append_row_count}, wal_records={wal_record_count}"
+        ))),
+    }
+}
+
+fn validate_optional_memory_title(
+    database: &mut Database,
+    id: &str,
+    expected_title: &str,
+) -> Result<bool, ValidationError> {
+    let parameters = BTreeMap::from([("id".to_string(), Value::String(id.to_string()))]);
+    let output = database
+        .query_with_params(
+            "MATCH (memory:Memory {id: $id}) RETURN memory.title AS title",
+            &parameters,
+        )
+        .map_err(|error| {
+            ValidationError::Rejected(format!("Memory '{id}' hydration failed: {error}"))
+        })?;
+    match output.rows.len() {
+        0 => Ok(false),
+        1 => match output.rows.get(0, "title") {
+            Some(ValueRef::String(title)) if title == expected_title => Ok(true),
+            Some(value) => Err(ValidationError::Mismatch(format!(
+                "Memory '{id}' returned unexpected title {value:?}"
+            ))),
+            None => Err(ValidationError::Mismatch(format!(
+                "Memory '{id}' omitted the title column"
+            ))),
+        },
+        count => Err(ValidationError::Mismatch(format!(
+            "Memory '{id}' returned {count} rows instead of 0 or 1"
+        ))),
+    }
+}
+
+fn count_memories(database: &mut Database) -> Result<usize, ValidationError> {
+    let output = database
+        .query("MATCH (memory:Memory) RETURN count(memory) AS total")
+        .map_err(|error| {
+            ValidationError::Rejected(format!("Memory count query failed: {error}"))
+        })?;
+    if output.rows.len() != 1 {
+        return Err(ValidationError::Mismatch(format!(
+            "Memory count query returned {} rows instead of 1",
+            output.rows.len()
+        )));
+    }
+    match output.rows.get(0, "total") {
+        Some(ValueRef::Int(total)) if total >= 0 => usize::try_from(total).map_err(|_| {
+            ValidationError::Mismatch(format!("Memory count {total} overflowed usize"))
+        }),
+        other => Err(ValidationError::Mismatch(format!(
+            "Memory count query returned unexpected value {other:?}"
+        ))),
+    }
 }
 
 fn validate_memory_title(
@@ -1054,7 +1251,10 @@ mod tests {
         let workspace = unique_workspace().unwrap();
         create_fixture(&workspace).unwrap();
 
-        assert!(validate_graph_fixture(&workspace.join("graph")).is_ok());
+        let report = validate_graph_fixture(&workspace.join("graph"), false).unwrap();
+        assert_eq!(report["graph"]["memory_count"], 2);
+        assert_eq!(report["graph"]["append_row_count"], 72);
+        assert_eq!(report["recovery"]["torn_tail_repaired"], false);
         assert!(validate_search_fixture(&workspace.join("search")).is_ok());
 
         let _ = fs::remove_dir_all(workspace);
@@ -1071,9 +1271,132 @@ mod tests {
         drop(database);
 
         assert!(matches!(
-            validate_graph_fixture(&workspace.join("graph")),
+            validate_graph_fixture(&workspace.join("graph"), false),
             Err(ValidationError::Mismatch(_))
         ));
+
+        let _ = fs::remove_dir_all(workspace);
+    }
+
+    #[test]
+    fn wal_tail_mutations_recover_to_atomic_prefixes_with_durable_evidence() {
+        let workspace = unique_workspace().unwrap();
+        let fixture = workspace.join("fixture");
+        create_fixture(&fixture).unwrap();
+        let targets = parser_targets(&fixture).unwrap();
+        let wal_target = targets
+            .iter()
+            .filter(|target| is_wal_target(target))
+            .max_by_key(|target| fs::metadata(fixture.join(target)).unwrap().len())
+            .expect("fixture must contain an active WAL target");
+        let original_wal = fs::read(fixture.join(wal_target)).unwrap();
+        assert!(
+            original_wal.len() > 200,
+            "expected active WAL {} to hold both post-checkpoint records, got {} bytes",
+            wal_target.display(),
+            original_wal.len()
+        );
+
+        // Prefix 1: truncate inside WAL record 2 (append 8 rows) -> 2 memories, 64 rows, 1 WAL record.
+        let case_prefix1 = workspace.join("prefix-1");
+        copy_tree(&fixture, &case_prefix1).unwrap();
+        fs::write(
+            case_prefix1.join(wal_target),
+            &original_wal[..original_wal.len() - 40],
+        )
+        .unwrap();
+        let report = validate_graph_fixture(&case_prefix1.join("graph"), true).unwrap();
+        assert_eq!(report["recovery"]["torn_tail_repaired"], true);
+        assert_eq!(report["graph"]["memory_count"], 2);
+        assert_eq!(report["graph"]["append_row_count"], 64);
+        assert_eq!(report["integrity"]["wal_record_count"], 1);
+
+        // Prefix 0: truncate inside WAL record 1 (wal Memory) -> 1 memory, 64 rows, 0 WAL records.
+        let case_prefix0 = workspace.join("prefix-0");
+        copy_tree(&fixture, &case_prefix0).unwrap();
+        fs::write(case_prefix0.join(wal_target), &original_wal[..96]).unwrap();
+        let report = validate_graph_fixture(&case_prefix0.join("graph"), true).unwrap();
+        assert_eq!(report["recovery"]["torn_tail_repaired"], true);
+        assert_eq!(report["graph"]["memory_count"], 1);
+        assert_eq!(report["graph"]["append_row_count"], 64);
+        assert_eq!(report["integrity"]["wal_record_count"], 0);
+
+        // Prefix 2: trailing bytes appended after WAL record 2 -> 2 memories, 72 rows, 2 WAL records.
+        let case_prefix2 = workspace.join("prefix-2");
+        copy_tree(&fixture, &case_prefix2).unwrap();
+        let mut with_tail = original_wal.clone();
+        with_tail.extend_from_slice(b"junk!");
+        fs::write(case_prefix2.join(wal_target), &with_tail).unwrap();
+        let report = validate_graph_fixture(&case_prefix2.join("graph"), true).unwrap();
+        assert_eq!(report["recovery"]["torn_tail_repaired"], true);
+        assert_eq!(report["recovery"]["discarded_wal_tail_bytes"], 5);
+        assert_eq!(report["graph"]["memory_count"], 2);
+        assert_eq!(report["graph"]["append_row_count"], 72);
+        assert_eq!(report["integrity"]["wal_record_count"], 2);
+
+        // Non-WAL targets must never silently accept an automatic WAL tail repair.
+        let case_disallowed = workspace.join("disallowed");
+        copy_tree(&fixture, &case_disallowed).unwrap();
+        fs::write(
+            case_disallowed.join(wal_target),
+            &original_wal[..original_wal.len() - 40],
+        )
+        .unwrap();
+        assert!(matches!(
+            validate_graph_fixture(&case_disallowed.join("graph"), false),
+            Err(ValidationError::Mismatch(_))
+        ));
+
+        let _ = fs::remove_dir_all(workspace);
+    }
+
+    #[test]
+    fn graph_fixture_prefix_validator_rejects_partial_or_out_of_order_states() {
+        assert!(validate_graph_fixture_prefix(false, true, 72, 2).is_ok());
+        assert!(validate_graph_fixture_prefix(false, true, 64, 1).is_err());
+        assert!(validate_graph_fixture_prefix(false, false, 64, 0).is_err());
+
+        for valid in [(false, 64, 0), (true, 64, 1), (true, 72, 2)] {
+            assert!(validate_graph_fixture_prefix(true, valid.0, valid.1, valid.2).is_ok());
+        }
+        for invalid in [
+            (false, 72, 2),
+            (false, 72, 1),
+            (true, 68, 1),
+            (true, 64, 2),
+            (false, 64, 1),
+            (true, 63, 0),
+        ] {
+            assert!(matches!(
+                validate_graph_fixture_prefix(true, invalid.0, invalid.1, invalid.2),
+                Err(ValidationError::Mismatch(_))
+            ));
+        }
+    }
+
+    #[test]
+    fn daily_fuzz_wal_truncation_seeds_pass_under_auto_repair() {
+        let workspace = unique_workspace().unwrap();
+        let fixture = workspace.join("fixture");
+        create_fixture(&fixture).unwrap();
+        let targets = parser_targets(&fixture).unwrap();
+        let wal_index = targets
+            .iter()
+            .position(|target| is_wal_target(target))
+            .expect("fixture must contain a WAL target");
+
+        for seed in [20261214u64, 20261215, 20261216] {
+            for index in [wal_index, 57] {
+                let case_workspace = workspace.join(format!("seed-{seed}-case-{index}"));
+                fs::create_dir_all(&case_workspace).unwrap();
+                let report = run_case(&case_workspace, &fixture, &targets, seed, index).unwrap();
+                assert_eq!(
+                    report["success"], true,
+                    "seed {seed} index {index} report: {report}"
+                );
+                assert_ne!(report["result_kind"], "silent_corruption");
+            }
+        }
 
         let _ = fs::remove_dir_all(workspace);
     }
