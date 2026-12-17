@@ -18,7 +18,8 @@ import type {SidebarsConfig} from '@docusaurus/plugin-content-docs';
 
 /**
  * Single source of truth for documentation navigation, modeled on pingcap/docs
- * lifecycle-oriented TOC structure and adapted for an embedded database.
+ * lifecycle-oriented TOC structure (TOC.md / TOC-develop.md / TOC-best-practices.md)
+ * and adapted for a single-process embedded database.
  */
 const sidebars: SidebarsConfig = {
   docsSidebar: [
@@ -26,25 +27,52 @@ const sidebars: SidebarsConfig = {
       type: 'category',
       label: 'About HawDB',
       collapsed: false,
-      items: ['overview/index', 'overview/scope-and-limits'],
+      items: [
+        'overview/index',
+        'overview/features',
+        'overview/compatibility',
+        'overview/scope-and-limits',
+        'overview/releases',
+      ],
     },
     {
       type: 'category',
       label: 'Get Started',
       collapsed: false,
-      items: ['get-started/index'],
+      items: [
+        'get-started/index',
+        'get-started/explore-workloads',
+        'get-started/import-data',
+      ],
     },
     {
       type: 'category',
       label: 'Develop',
       collapsed: false,
       items: [
-        'develop/graph-cypher',
-        'develop/sql',
-        'develop/search-and-vectors',
-        'develop/materialized-views',
-        'develop/retrieval-pipeline',
+        'develop/index',
+        {
+          type: 'category',
+          label: 'Graph & Cypher',
+          items: ['develop/graph-cypher', 'develop/cypher-temporal'],
+        },
+        {
+          type: 'category',
+          label: 'SQL & Views',
+          items: [
+            'develop/sql',
+            'develop/sql-sessions',
+            'develop/sql-search-indexes',
+            'develop/materialized-views',
+          ],
+        },
+        {
+          type: 'category',
+          label: 'Search & Retrieval',
+          items: ['develop/search-and-vectors', 'develop/retrieval-pipeline'],
+        },
         'develop/transactions-and-branches',
+        'develop/budgets-and-limits',
       ],
     },
     {
@@ -54,9 +82,15 @@ const sidebars: SidebarsConfig = {
     },
     {
       type: 'category',
-      label: 'Operations & Storage',
-      items: ['operations/storage-and-durability', 'operations/build-and-runtime'],
+      label: 'Operations & Maintain',
+      items: [
+        'operations/storage-and-durability',
+        'operations/backup-and-upgrade',
+        'operations/build-and-runtime',
+      ],
     },
+    'best-practices/index',
+    'troubleshoot/index',
     {
       type: 'category',
       label: 'Reference',
