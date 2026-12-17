@@ -38,7 +38,9 @@ use std::collections::HashMap;
 pub(super) const HASH_JOIN_SPILL_BINDING_NAME: &str = "__hawdb_relational_hash_locator";
 const HASH_JOIN_OPERATOR_NAME: &str = "RelationalHashJoin";
 
-pub(super) fn hash_join_spill_locator(binding: ExecutorBinding) -> Result<RelationalRowSetLocator> {
+pub(super) fn hash_join_spill_locator(
+    binding: &ExecutorBinding,
+) -> Result<RelationalRowSetLocator> {
     if !binding.nodes.is_empty() || !binding.relationships.is_empty() || binding.values.len() != 1 {
         return Err(HawDBError::StorageIntegrity(
             "hash join spill record has an invalid binding shape".to_string(),
@@ -368,7 +370,7 @@ impl<'state, 'context, 'runtime, 'pipeline>
     }
 
     fn locator(&self, binding: &ExecutorBinding) -> Result<RelationalRowSetLocator> {
-        hash_join_spill_locator(binding.clone())
+        hash_join_spill_locator(binding)
     }
 
     fn key_for_locator(

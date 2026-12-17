@@ -561,24 +561,21 @@ pub(super) fn execute_blocking_projection<'a>(
                 &copies,
                 memory.blocking_operator_bytes.get(),
             )?;
-            let sort_keys = select
-                .order_by
-                .iter()
-                .map(|item| {
-                    let column = match resolve_relational_order_target(select, item)? {
-                        RelationalOrderTarget::InputColumn(column) => column,
-                        RelationalOrderTarget::ProjectionColumn { column, .. } => column,
-                        RelationalOrderTarget::ProjectionExpression { .. } => {
-                            unreachable!("expression ORDER BY aliases use projected batch sorting")
-                        }
-                    };
-                    RelationalSortKey::new(
-                        resolve_column(&row, column)?.clone(),
-                        item.direction,
-                        item.nulls,
-                    )
-                })
-                .collect::<Result<Vec<_>>>()?;
+            let mut sort_keys = Vec::with_capacity(select.order_by.len());
+            for item in &select.order_by {
+                let column = match resolve_relational_order_target(select, item)? {
+                    RelationalOrderTarget::InputColumn(column) => column,
+                    RelationalOrderTarget::ProjectionColumn { column, .. } => column,
+                    RelationalOrderTarget::ProjectionExpression { .. } => {
+                        unreachable!("expression ORDER BY aliases use projected batch sorting")
+                    }
+                };
+                sort_keys.push(RelationalSortKey::new(
+                    resolve_column(&row, column)?.clone(),
+                    item.direction,
+                    item.nulls,
+                )?);
+            }
             order.push(RelationalSortRecord::new(
                 sort_keys,
                 typed_row_set_locator(&row)?,

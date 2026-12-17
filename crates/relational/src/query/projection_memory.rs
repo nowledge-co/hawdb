@@ -98,7 +98,7 @@ pub(super) fn admit_ordinary(
                 }
             };
             let name_bytes =
-                projection::RELATIONAL_SORT_COLUMN_PREFIX.len() + ordinal.to_string().len();
+                projection::RELATIONAL_SORT_COLUMN_PREFIX.len() + decimal_digits(ordinal);
             let sort_bytes = std::mem::size_of::<Vec<Value>>() + 2 * std::mem::size_of::<Value>();
             binding_bytes = binding_bytes
                 .saturating_add(entry_bytes(name_bytes, sort_bytes.saturating_add(payload)));
@@ -114,6 +114,15 @@ pub(super) fn admit_ordinary(
     // and ordering-key copies. This shared working charge is separate from the
     // final batch's retained charge, and is acquired before any payload copy.
     account.reserve(workspace.saturating_mul(4).saturating_add(binding_bytes))
+}
+
+fn decimal_digits(mut value: usize) -> usize {
+    let mut digits = 1;
+    while value >= 10 {
+        value /= 10;
+        digits += 1;
+    }
+    digits
 }
 
 fn entry_bytes(name_bytes: usize, payload: usize) -> usize {
@@ -180,7 +189,7 @@ pub(super) fn admit_projected_order_keys(
         let payload = hawdb_executor::binding::value_memory_bytes(value)
             .saturating_sub(std::mem::size_of::<Value>());
         growth = growth.saturating_add(entry_bytes(
-            projection::RELATIONAL_SORT_COLUMN_PREFIX.len() + ordinal.to_string().len(),
+            projection::RELATIONAL_SORT_COLUMN_PREFIX.len() + decimal_digits(ordinal),
             std::mem::size_of::<Vec<Value>>()
                 .saturating_add(2 * std::mem::size_of::<Value>())
                 .saturating_add(payload),
