@@ -9,7 +9,7 @@ repository.workspace = true
 homepage.workspace = true
 
 [dependencies]
-hawdb-cascades = { path = "../cascades", version = "0.51.0" }
+hawdb-cascades = { path = "../cascades", version = "0.52.0" }
 
 [lints]
 workspace = true

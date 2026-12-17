@@ -27,7 +27,7 @@ Other languages have their own installation paths in [Language bindings](#langua
 
 ```toml
 [dependencies]
-hawdb = "0.51.0"
+hawdb = "0.52.0"
 ```
 
 To follow the repository tip instead of a release:
