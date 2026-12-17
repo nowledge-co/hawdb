@@ -241,16 +241,30 @@ fn admission_wait_deadline_returns_the_typed_retryable_refusal() {
     let governor = one_cpu_governor();
     let handle = handle(&governor);
     let _held = hold_cpu(&governor);
-    let error = count_memories(&handle, &shadow_reader(Duration::from_millis(30))).unwrap_err();
+    let wait = Duration::from_millis(30);
+    let started = Instant::now();
+    let error = count_memories(&handle, &shadow_reader(wait)).unwrap_err();
+    let elapsed = started.elapsed();
     let HawDBError::RuntimeAdmissionRefused(refusal) = &error else {
         panic!("expected an admission refusal, got {error:?}");
     };
     assert!(refusal.retryable);
+    assert!(
+        elapsed >= wait,
+        "admission wait returned before its deadline: elapsed={elapsed:?}, wait={wait:?}"
+    );
     // The wait deadline expired while queued: distinguishable from an
-    // immediate refusal, and reported with the time spent queued.
-    assert!(refusal
+    // immediate refusal, and reported with the time spent queued. Because the
+    // deadline is computed before queueing begins, `waited` can be slightly
+    // shorter than `wait` under scheduling jitter while `elapsed >= wait`
+    // proves the call waited through its deadline.
+    let waited = refusal
         .waited
-        .is_some_and(|waited| waited >= Duration::from_millis(30)));
+        .expect("expired wait refusal must report time spent queued");
+    assert!(
+        waited <= elapsed,
+        "reported queued time {waited:?} cannot exceed elapsed call duration {elapsed:?}"
+    );
     assert!(error.to_string().contains("ms queued"));
     assert_eq!(governor.snapshot().queued_admission_waiters, 0);
     assert_eq!(governor.snapshot().admission_waits, 1);

@@ -1500,11 +1500,11 @@ impl RuntimeGovernor {
                 }),
             };
         }
+        let started = Instant::now();
         let waker = Waker::from(Arc::new(ThreadUnparker(std::thread::current())));
         let mut task = std::task::Context::from_waker(&waker);
         let mut waiter = self.admission_waiter_ranked(request.priority, rank);
         let mut waited: Option<(Instant, RuntimeAdmissionCode)> = None;
-        let started = Instant::now();
         // Records a completed wait and returns how long the caller queued.
         let finish = |waited: Option<(Instant, RuntimeAdmissionCode)>| {
             waited.map(|(_, code)| {
