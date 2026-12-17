@@ -43,7 +43,10 @@ fn row(
     }
 }
 
-fn build_base_reader(name: &str, initial_rows: Vec<SearchProjectionRow>) -> (PathBuf, SearchOutOfCoreReader) {
+fn build_base_reader(
+    name: &str,
+    initial_rows: Vec<SearchProjectionRow>,
+) -> (PathBuf, SearchOutOfCoreReader) {
     let root = test_dir(name);
     let mut index = SearchIndex::open(&root).unwrap();
     for r in initial_rows {
@@ -206,10 +209,10 @@ fn overlay_query_merge_matches_flushed_generation_across_text_vector_hybrid_and_
             for limit in [2, 10] {
                 for filter_s1 in [false, true] {
                     let mut req = match mode {
-                        SearchMode::Text => SearchCandidateRequest::text("shared overlay_winner", limit),
-                        SearchMode::Vector => {
-                            SearchCandidateRequest::vector(q_emb.clone(), limit)
+                        SearchMode::Text => {
+                            SearchCandidateRequest::text("shared overlay_winner", limit)
                         }
+                        SearchMode::Vector => SearchCandidateRequest::vector(q_emb.clone(), limit),
                         SearchMode::Hybrid => SearchCandidateRequest::hybrid(
                             "shared overlay_winner",
                             q_emb.clone(),
@@ -236,13 +239,25 @@ fn overlay_query_merge_matches_flushed_generation_across_text_vector_hybrid_and_
                         .unwrap()
                         .into_bounded();
 
-                    assert_eq!(over_out.result.total_hits, ref_out.result.total_hits, "mode={mode:?} off={offset} lim={limit} s1={filter_s1}");
+                    assert_eq!(
+                        over_out.result.total_hits, ref_out.result.total_hits,
+                        "mode={mode:?} off={offset} lim={limit} s1={filter_s1}"
+                    );
                     assert_eq!(over_out.result.truncated, ref_out.result.truncated);
-                    assert_eq!(over_out.result.document_count, ref_out.result.document_count);
-                    assert_eq!(over_out.result.filtered_document_count, ref_out.result.filtered_document_count);
+                    assert_eq!(
+                        over_out.result.document_count,
+                        ref_out.result.document_count
+                    );
+                    assert_eq!(
+                        over_out.result.filtered_document_count,
+                        ref_out.result.filtered_document_count
+                    );
                     let over_ids: Vec<_> = over_out.result.hits.iter().map(|h| &h.id).collect();
                     let ref_ids: Vec<_> = ref_out.result.hits.iter().map(|h| &h.id).collect();
-                    assert_eq!(over_ids, ref_ids, "IDs mismatch mode={mode:?} off={offset} lim={limit} s1={filter_s1}");
+                    assert_eq!(
+                        over_ids, ref_ids,
+                        "IDs mismatch mode={mode:?} off={offset} lim={limit} s1={filter_s1}"
+                    );
                     for (oh, rh) in over_out.result.hits.iter().zip(&ref_out.result.hits) {
                         assert!(
                             (oh.score - rh.score).abs() < 1e-6,
@@ -286,15 +301,10 @@ fn overlay_query_merge_matches_flushed_generation_across_text_vector_hybrid_and_
     };
     let mut visited_over = Vec::new();
     let scan_over = reader
-        .visit_projection_documents_with_overlay(
-            Some(&overlay),
-            scan_budget,
-            &task,
-            &mut |doc| {
-                visited_over.push(doc.id.clone());
-                Ok(())
-            },
-        )
+        .visit_projection_documents_with_overlay(Some(&overlay), scan_budget, &task, &mut |doc| {
+            visited_over.push(doc.id.clone());
+            Ok(())
+        })
         .unwrap();
     visited_over.sort();
     let mut visited_ref = Vec::new();
@@ -313,19 +323,15 @@ fn overlay_query_merge_matches_flushed_generation_across_text_vector_hybrid_and_
         hawdb_qos::IoConcurrencyBudget::new(2, 1),
     );
     let permit = governor
-        .try_admit(hawdb_qos::RuntimeWorkRequest::foreground_query(1 << 20, 1 << 20))
+        .try_admit(hawdb_qos::RuntimeWorkRequest::foreground_query(
+            1 << 20,
+            1 << 20,
+        ))
         .unwrap();
     let p_task = permit.bind_task_context(task.clone());
     let mem_kinds = BTreeSet::from([SearchProjectionKind::Memory]);
     let ids_over = reader
-        .list_projection_ids_with_overlay(
-            Some(&overlay),
-            &mem_kinds,
-            None,
-            10,
-            &p_task,
-            &permit,
-        )
+        .list_projection_ids_with_overlay(Some(&overlay), &mem_kinds, None, 10, &p_task, &permit)
         .unwrap();
     assert_eq!(ids_over.ids, visited_ref);
     let ids_empty_kinds = reader
@@ -548,7 +554,12 @@ fn compact_deduplicated_diskann_overlay_merges_hits() {
         )
         .unwrap()
         .into_bounded();
-    let tight_ids: Vec<_> = tight_out.result.hits.iter().map(|h| h.id.as_str()).collect();
+    let tight_ids: Vec<_> = tight_out
+        .result
+        .hits
+        .iter()
+        .map(|h| h.id.as_str())
+        .collect();
     assert_eq!(tight_ids[0], "memory:o999");
     assert!(!tight_ids.contains(&"memory:d000"));
     assert!(!tight_ids.contains(&"memory:d001"));

@@ -193,9 +193,8 @@ impl SearchIndex {
         let advance_from = admit_target(source, target)?;
         let task = hawdb_core::RuntimeTaskContext::default();
         let memory = crate::build_memory::BuildMemory::new(&task)?;
-        let _lease = SearchProjectionPublishLease::acquire_micro_commit_with_context(
-            &path, &memory, &task,
-        )?;
+        let _lease =
+            SearchProjectionPublishLease::acquire_micro_commit_with_context(&path, &memory, &task)?;
         let Some((bytes, active)) = read_active(&path)? else {
             return Err(uncheckpointed(
                 "the resident projection has never been checkpointed",

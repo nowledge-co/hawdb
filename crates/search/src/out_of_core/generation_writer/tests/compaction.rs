@@ -2556,7 +2556,8 @@ fn compaction_rebases_cleanly_over_concurrent_append_and_epoch_advance() {
         ),
         "{recovered:?}"
     );
-    let _reclaim = crate::out_of_core::recovery::verify_current_and_reclaim_previous(&root).unwrap();
+    let _reclaim =
+        crate::out_of_core::recovery::verify_current_and_reclaim_previous(&root).unwrap();
     fs::remove_dir_all(root).unwrap();
 }
 
@@ -2612,10 +2613,7 @@ fn compaction_conflicts_without_resurrection_on_concurrent_update_and_delete_of_
         .hydrate_documents(&["memory:000001".to_string()])
         .unwrap();
     assert_eq!(hydrated.documents.len(), 1);
-    assert_eq!(
-        hydrated.documents[0].content,
-        "uniquesentineldeltaone"
-    );
+    assert_eq!(hydrated.documents[0].content, "uniquesentineldeltaone");
 
     // Subsequent compaction on the updated manifest completes cleanly without resurrection.
     let followup = SearchOutOfCoreGenerationWriter::compact_segments(
@@ -2638,10 +2636,7 @@ fn compaction_conflicts_without_resurrection_on_concurrent_update_and_delete_of_
     let final_updated = final_reader
         .hydrate_documents(&["memory:000001".to_string()])
         .unwrap();
-    assert_eq!(
-        final_updated.documents[0].content,
-        "uniquesentineldeltaone"
-    );
+    assert_eq!(final_updated.documents[0].content, "uniquesentineldeltaone");
     #[cfg(feature = "full-text-search")]
     {
         let fresh = final_reader
@@ -2702,7 +2697,11 @@ fn off_lease_cleanup_preserves_live_reader_pin_and_synced_selector_closure() {
         .collect();
     // Plant a SYNCED_SELECTOR_FILE pointing at the older pre-compaction closure (#2393).
     let active_bytes = fs::read(root.join(OUT_OF_CORE_MANIFEST_FILE)).unwrap();
-    fs::write(root.join(crate::out_of_core::recovery::SYNCED_SELECTOR_FILE), &active_bytes).unwrap();
+    fs::write(
+        root.join(crate::out_of_core::recovery::SYNCED_SELECTOR_FILE),
+        &active_bytes,
+    )
+    .unwrap();
 
     let report = SearchOutOfCoreGenerationWriter::compact_segments(
         &pinned_reader,

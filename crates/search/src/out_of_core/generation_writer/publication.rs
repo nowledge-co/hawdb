@@ -263,12 +263,7 @@ pub(super) fn preseal_stage(
             Ok(seal)
         })
         .transpose()?;
-    let prepared_layout = json::prepare(
-        layout,
-        u64::MAX,
-        Some(task),
-        "search out-of-core layout",
-    )?;
+    let prepared_layout = json::prepare(layout, u64::MAX, Some(task), "search out-of-core layout")?;
     let layout_len = prepared_layout.len() as u64;
     let layout_checksum = prepared_layout.checksum();
     let layout_reference = prepared_layout.artifact_reference(task)?;
@@ -284,13 +279,7 @@ pub(super) fn preseal_stage(
         ) {
         Some((
             generation,
-            preencode_mutation_body(
-                generation,
-                mutations,
-                active_manifest_update,
-                memory,
-                task,
-            )?,
+            preencode_mutation_body(generation, mutations, active_manifest_update, memory, task)?,
         ))
     } else {
         None
@@ -760,9 +749,7 @@ pub(super) fn install_generation(
                 lexical_artifact_seal.reference,
             )?,
             rabitq: rabitq_seal
-                .map(|seal| {
-                    super::super::ArtifactObject::from_reference(seal.reference)
-                })
+                .map(|seal| super::super::ArtifactObject::from_reference(seal.reference))
                 .transpose()?,
         },
         segment_id,
