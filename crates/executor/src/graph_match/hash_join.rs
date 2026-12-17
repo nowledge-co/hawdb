@@ -409,7 +409,7 @@ pub(super) fn stream_graph_match_hash_join(
         program: &build,
         placed,
         prepared_predicate: build_prepared_predicate,
-        resolved_labels: super::precompute_match_labels(context.catalog, &build),
+        resolved_labels: super::precompute_match_labels(context.catalog, &build, &account),
         deferred: Cell::new(false),
         store,
         context: context.into(),
