@@ -154,13 +154,8 @@ fn stalled_drain_keeps_writers_below_the_limit_and_refuses_them_busy() {
     );
 }
 
-#[cfg(feature = "test-support")]
-#[test]
-fn stalled_drain_refuses_disk_capacity_policy_update_without_splitting_config_and_store() {
-    use crate::{DiskCapacityErrorKind, DiskCapacityPolicy, DiskCapacityRecovery};
-
-    let fixture = Fixture::new();
-    let (mut db, suspension, mut next) = seeded(&fixture);
+fn run_stalled_drain_policy_update_and_retry(fixture: &Fixture) -> (Database, i64) {
+    let (mut db, suspension, mut next) = seeded(fixture);
     assert_eq!(db.disk_capacity_policy(), None);
     assert_eq!(
         db.runtime.peek().unwrap().store.disk_capacity_policy(),
@@ -221,7 +216,7 @@ fn stalled_drain_refuses_disk_capacity_policy_update_without_splitting_config_an
     // policy must fail with retryable BranchBusy and leave both Database config
     // and live GraphStore policy unchanged (no silent split-brain).
     while fenced.try_recv().is_ok() {}
-    let policy = DiskCapacityPolicy::new(1, 2, 3, None).unwrap();
+    let policy = crate::DiskCapacityPolicy::new(1, 2, 3, None).unwrap();
     let (policy_done, policy_outcome) = mpsc::channel();
     let updater = std::thread::spawn(move || {
         let result = db.set_disk_capacity_policy(Some(policy));
@@ -267,6 +262,22 @@ fn stalled_drain_refuses_disk_capacity_policy_update_without_splitting_config_an
         db.runtime.peek().unwrap().store.disk_capacity_policy(),
         Some(policy)
     );
+    (db, next)
+}
+
+#[test]
+fn stalled_drain_refuses_disk_capacity_policy_update_without_splitting_config_and_store() {
+    let fixture = Fixture::new();
+    let _ = run_stalled_drain_policy_update_and_retry(&fixture);
+}
+
+#[cfg(feature = "test-support")]
+#[test]
+fn stalled_drain_retried_disk_capacity_policy_refuses_stopped_wal_write() {
+    use crate::{DiskCapacityErrorKind, DiskCapacityRecovery};
+
+    let fixture = Fixture::new();
+    let (mut db, next) = run_stalled_drain_policy_update_and_retry(&fixture);
 
     // The installed policy must actively refuse WAL writes under a Stopped sample,
     // then admit them again once space recovers.
