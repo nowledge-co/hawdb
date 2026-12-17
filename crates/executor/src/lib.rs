@@ -14,6 +14,9 @@
 
 #![cfg_attr(not(test), warn(clippy::print_stdout, clippy::print_stderr))]
 
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod test_allocator;
+
 #[doc(hidden)]
 pub mod analytics;
 #[doc(hidden)]

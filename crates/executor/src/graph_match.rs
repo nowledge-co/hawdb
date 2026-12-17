@@ -416,10 +416,10 @@ pub(crate) fn visit_correlated_matches(
     runtime.visit(0, &mut binding, &mut BTreeSet::new(), emit)
 }
 
-const LABEL_CACHE_ENTRY_BYTES: usize = 64;
+type CachedLabelEntry<'a> = (&'a str, Option<Vec<hawdb_core::LabelId>>);
 
 pub(super) struct MatchLabelCache<'a> {
-    entries: BTreeMap<&'a str, Option<Vec<hawdb_core::LabelId>>>,
+    entries: Vec<CachedLabelEntry<'a>>,
     _lease: Option<QueryMemoryLease>,
 }
 
@@ -432,10 +432,42 @@ impl MatchLabelCache<'_> {
         if label.is_empty() {
             return None;
         }
-        if let Some(cached) = self.entries.get(label) {
+        if let Some((_, cached)) = self.entries.iter().find(|(cached, _)| *cached == label) {
             return cached.as_deref().map(Cow::Borrowed);
         }
         label_ids_for_pattern(catalog, label).map(Cow::Owned)
+    }
+}
+
+fn try_reserve_or_grow(
+    account: &QueryMemoryAccount,
+    lease: &mut Option<QueryMemoryLease>,
+    bytes: usize,
+) -> bool {
+    if bytes == 0 {
+        return true;
+    }
+    if account.available_bytes() < bytes {
+        return false;
+    }
+    match lease {
+        Some(active) => active.grow(bytes).is_ok(),
+        None => match account.reserve(bytes) {
+            Ok(new_lease) => {
+                *lease = Some(new_lease);
+                true
+            }
+            Err(_) => false,
+        },
+    }
+}
+
+fn shrink_lease(lease: &mut Option<QueryMemoryLease>, bytes: usize) {
+    if bytes == 0 {
+        return;
+    }
+    if let Some(active) = lease {
+        active.shrink(bytes);
     }
 }
 
@@ -445,43 +477,91 @@ pub(super) fn precompute_match_labels<'a>(
     account: &QueryMemoryAccount,
 ) -> MatchLabelCache<'a> {
     let retained_account = account.retained_state().unwrap_or(account);
-    let mut entries = BTreeMap::new();
+    let slot_bytes = std::mem::size_of::<CachedLabelEntry<'a>>();
+    let id_bytes = std::mem::size_of::<hawdb_core::LabelId>();
+    let mut entries: Vec<CachedLabelEntry<'a>> = Vec::new();
     let mut lease: Option<QueryMemoryLease> = None;
+
     for step in &program.steps {
         let label = match step {
             GraphMatchStep::Node(pattern) => pattern.label.as_str(),
             GraphMatchStep::Expand { target, .. } => target.label.as_str(),
             GraphMatchStep::ShortestPath(_) => continue,
         };
-        if label.is_empty() || entries.contains_key(label) {
+        if label.is_empty() || entries.iter().any(|(cached, _)| *cached == label) {
             continue;
+        }
+        if entries.len() >= MAX_MATCH_STEPS {
+            break;
         }
         let ids = label_ids_for_pattern(catalog, label);
         let Some(vec_bytes) = ids
             .as_ref()
-            .map_or(0usize, |vec| vec.capacity())
-            .checked_mul(std::mem::size_of::<hawdb_core::LabelId>())
+            .map_or(0usize, Vec::capacity)
+            .checked_mul(id_bytes)
         else {
             break;
         };
-        let Some(entry_bytes) = LABEL_CACHE_ENTRY_BYTES.checked_add(vec_bytes) else {
-            break;
-        };
-        let reserved = match &mut lease {
-            Some(active) => active.grow(entry_bytes).is_ok(),
-            None => match retained_account.reserve(entry_bytes) {
-                Ok(new_lease) => {
-                    lease = Some(new_lease);
-                    true
+
+        let old_cap = entries.capacity();
+        if entries.len() == old_cap {
+            let doubled = old_cap.saturating_mul(2).clamp(1, MAX_MATCH_STEPS);
+            let candidates = if doubled > old_cap + 1 {
+                [Some(doubled), Some(old_cap + 1)]
+            } else {
+                [Some(old_cap + 1), None]
+            };
+            let mut grew = false;
+            for target_cap in candidates.into_iter().flatten() {
+                let added_slots = target_cap - old_cap;
+                let Some(needed_bytes) = slot_bytes
+                    .checked_mul(added_slots)
+                    .and_then(|bytes| bytes.checked_add(vec_bytes))
+                else {
+                    continue;
+                };
+                if !try_reserve_or_grow(retained_account, &mut lease, needed_bytes) {
+                    continue;
                 }
-                Err(_) => false,
-            },
-        };
-        if !reserved {
+                if entries
+                    .try_reserve_exact(target_cap - entries.len())
+                    .is_err()
+                {
+                    shrink_lease(&mut lease, needed_bytes);
+                    break;
+                }
+                let extra_slots = entries.capacity().saturating_sub(target_cap);
+                if extra_slots > 0 {
+                    let Some(slack_bytes) = extra_slots.checked_mul(slot_bytes) else {
+                        shrink_lease(&mut lease, vec_bytes);
+                        break;
+                    };
+                    if !try_reserve_or_grow(retained_account, &mut lease, slack_bytes) {
+                        entries.shrink_to_fit();
+                        let reserved_slots = old_cap.saturating_add(added_slots);
+                        let reclaimed_slots = reserved_slots.saturating_sub(entries.capacity());
+                        shrink_lease(
+                            &mut lease,
+                            reclaimed_slots
+                                .saturating_mul(slot_bytes)
+                                .saturating_add(vec_bytes),
+                        );
+                        break;
+                    }
+                }
+                grew = true;
+                break;
+            }
+            if !grew {
+                break;
+            }
+        } else if !try_reserve_or_grow(retained_account, &mut lease, vec_bytes) {
             break;
         }
-        entries.insert(label, ids);
+
+        entries.push((label, ids));
     }
+
     MatchLabelCache {
         entries,
         _lease: lease,
@@ -1828,38 +1908,39 @@ mod label_cache_tests {
     use crate::QueryMemoryLedger;
     use std::num::NonZeroUsize;
 
-    #[test]
-    fn match_label_cache_is_accounted_falls_back_under_pressure_and_preserves_empty_vs_unresolved()
-    {
-        let mut catalog = hawdb_core::Catalog::default();
-        catalog.get_or_create_label("Known");
+    fn sample_program(catalog: &mut hawdb_core::Catalog) -> GraphMatchProgram {
+        catalog.get_or_create_label("KnownA");
+        catalog.get_or_create_label("KnownB");
+        catalog.get_or_create_label("KnownC");
 
-        let mut steps = Vec::new();
-        steps.push(GraphMatchStep::Node(GraphMatchNode {
-            variable: "n0".to_string(),
-            label: String::new(),
-            properties: BTreeMap::new(),
-        }));
-        steps.push(GraphMatchStep::Node(GraphMatchNode {
-            variable: "n1".to_string(),
-            label: "MissingFirst".to_string(),
-            properties: BTreeMap::new(),
-        }));
-        for i in 2..16 {
+        let mut steps = vec![
+            GraphMatchStep::Node(GraphMatchNode {
+                variable: "n0".to_string(),
+                label: String::new(),
+                properties: BTreeMap::new(),
+            }),
+            GraphMatchStep::Node(GraphMatchNode {
+                variable: "n1".to_string(),
+                label: "MissingFirst".to_string(),
+                properties: BTreeMap::new(),
+            }),
+        ];
+        for i in 2..18 {
+            let label = match i {
+                5 => "KnownA:KnownB:KnownC".to_string(),
+                17 => "KnownA".to_string(),
+                _ => format!("Missing{i}"),
+            };
             steps.push(GraphMatchStep::Node(GraphMatchNode {
                 variable: format!("n{i}"),
-                label: if i == 15 {
-                    "Known".to_string()
-                } else {
-                    format!("Missing{i}")
-                },
+                label,
                 properties: BTreeMap::new(),
             }));
         }
 
-        let program = GraphMatchProgram {
+        GraphMatchProgram {
             imports: Vec::new(),
-            introduced: (0..16).map(|i| format!("n{i}")).collect(),
+            introduced: (0..steps.len()).map(|i| format!("n{i}")).collect(),
             projected_nodes: BTreeMap::new(),
             projected_relationships: BTreeMap::new(),
             steps,
@@ -1870,35 +1951,118 @@ mod label_cache_tests {
             hash_join: None,
             id_set_conjuncts: Vec::new(),
             seeded_union: Vec::new(),
-        };
+        }
+    }
 
-        // Tiny budget: only enough for at most 1 cached label entry.
-        let budget = LABEL_CACHE_ENTRY_BYTES * 2 - 1;
-        let budget_nz = NonZeroUsize::new(budget).unwrap();
-        let ledger = QueryMemoryLedger::new(budget_nz);
-        let account = ledger.account(QueryMemoryClass::BlockingState, "test_match", budget_nz);
+    fn expected_retained_bytes(cache: &MatchLabelCache<'_>) -> usize {
+        let slot_bytes = cache
+            .entries
+            .capacity()
+            .saturating_mul(std::mem::size_of::<CachedLabelEntry<'_>>());
+        let id_bytes: usize = cache
+            .entries
+            .iter()
+            .map(|(_, ids)| {
+                ids.as_ref()
+                    .map_or(0, Vec::capacity)
+                    .saturating_mul(std::mem::size_of::<hawdb_core::LabelId>())
+            })
+            .sum();
+        slot_bytes.saturating_add(id_bytes)
+    }
 
-        let cache = precompute_match_labels(&catalog, &program, &account);
-        assert!(cache.entries.len() <= 1, "cached {}", cache.entries.len());
-        assert!(!cache.entries.contains_key(""));
-        assert!(ledger.snapshot().used_bytes <= budget);
-        assert!(ledger.snapshot().used_bytes > 0);
+    #[test]
+    fn match_label_cache_matches_actual_retained_bytes_across_growth_boundaries() {
+        let mut catalog = hawdb_core::Catalog::default();
+        let program = sample_program(&mut catalog);
+        let slot_bytes = std::mem::size_of::<CachedLabelEntry<'_>>();
+        let id_bytes = std::mem::size_of::<hawdb_core::LabelId>();
 
-        // Empty label stays None; unresolved nonempty label stays Some(&[]).
-        assert!(cache.get_or_resolve(&catalog, "").is_none());
-        assert_eq!(
-            cache.get_or_resolve(&catalog, "MissingFirst").as_deref(),
-            Some(&[][..])
-        );
-        // Uncached later labels still resolve accurately via transient fallback.
-        assert_eq!(
-            cache.get_or_resolve(&catalog, "Missing14").as_deref(),
-            Some(&[][..])
-        );
-        let known = cache.get_or_resolve(&catalog, "Known");
-        assert_eq!(known.as_deref().map(<[_]>::len), Some(1));
+        let budgets = [
+            1,
+            slot_bytes - 1,
+            slot_bytes,
+            slot_bytes * 2,
+            slot_bytes * 3,
+            slot_bytes * 4,
+            slot_bytes * 5,
+            slot_bytes * 5 + id_bytes * 4,
+            slot_bytes * 8 + id_bytes * 4,
+            slot_bytes * 9 + id_bytes * 4,
+            slot_bytes * 12 + id_bytes * 4,
+            slot_bytes * 16 + id_bytes * 4,
+            slot_bytes * 32 + id_bytes * 16,
+        ];
 
-        drop(cache);
-        assert_eq!(ledger.snapshot().used_bytes, 0);
+        for budget in budgets {
+            let budget_nz = NonZeroUsize::new(budget).unwrap();
+            let ledger = QueryMemoryLedger::new(budget_nz);
+            let account = ledger.account(QueryMemoryClass::BlockingState, "test_match", budget_nz);
+            // Warm one-time ledger account bookkeeping before measuring retained bytes.
+            drop(account.reserve(1).unwrap());
+            assert_eq!(ledger.snapshot().used_bytes, 0);
+
+            #[cfg(not(target_arch = "wasm32"))]
+            let guard = crate::test_allocator::ThreadAllocationGuard::start();
+
+            let cache = precompute_match_labels(&catalog, &program, &account);
+            let admitted = ledger.snapshot().used_bytes;
+            let expected = expected_retained_bytes(&cache);
+
+            assert!(admitted <= budget, "budget={budget} admitted={admitted}");
+            assert!(
+                expected <= admitted,
+                "budget={budget} expected={expected} admitted={admitted}"
+            );
+            assert!(!cache.entries.iter().any(|(label, _)| label.is_empty()));
+            if budget < slot_bytes {
+                assert_eq!(cache.entries.len(), 0, "budget={budget}");
+                assert_eq!(cache.entries.capacity(), 0, "budget={budget}");
+            }
+
+            #[cfg(not(target_arch = "wasm32"))]
+            {
+                let live = guard.live_bytes();
+                assert!(
+                    live >= 0 && (live as usize) <= admitted,
+                    "budget={budget} live={live} admitted={admitted} expected={expected}"
+                );
+                assert_eq!(
+                    live as usize, expected,
+                    "budget={budget} live={live} expected={expected}"
+                );
+            }
+
+            // Empty label stays None; unresolved nonempty label stays Some(&[]);
+            // resolved single/multi labels match via cache or transient fallback.
+            assert!(cache.get_or_resolve(&catalog, "").is_none());
+            assert_eq!(
+                cache.get_or_resolve(&catalog, "MissingFirst").as_deref(),
+                Some(&[][..])
+            );
+            assert_eq!(
+                cache.get_or_resolve(&catalog, "Missing16").as_deref(),
+                Some(&[][..])
+            );
+            assert_eq!(
+                cache
+                    .get_or_resolve(&catalog, "KnownA")
+                    .as_deref()
+                    .map(<[_]>::len),
+                Some(1)
+            );
+            assert_eq!(
+                cache
+                    .get_or_resolve(&catalog, "KnownA:KnownB:KnownC")
+                    .as_deref()
+                    .map(<[_]>::len),
+                Some(3)
+            );
+
+            drop(cache);
+            assert_eq!(ledger.snapshot().used_bytes, 0, "budget={budget}");
+            #[cfg(not(target_arch = "wasm32"))]
+            assert_eq!(guard.live_bytes(), 0, "budget={budget}");
+        }
     }
 }
