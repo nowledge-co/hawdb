@@ -44,11 +44,14 @@ impl GraphStore {
         let mut ops = [WalOp::CreateNode {
             id,
             label: label.to_string(),
-            properties: properties.clone(),
+            properties,
         }];
         fill_creation_defaults(catalog, &mut ops, &mut lazy_creation_clock(None));
         self.validate_constraints_for_ops(catalog, &ops)?;
         self.append_graph_wal_and_capture(catalog, &ops, true)?;
+        let [WalOp::CreateNode { properties, .. }] = ops else {
+            unreachable!("single CreateNode op");
+        };
         self.apply_create_node(catalog, id, label_id, properties);
         self.finish_non_relational_commit();
         Ok(id)
@@ -97,11 +100,14 @@ impl GraphStore {
         let mut ops = [WalOp::CreateNode {
             id,
             label: label.to_string(),
-            properties: properties.clone(),
+            properties,
         }];
         fill_creation_defaults(catalog, &mut ops, &mut lazy_creation_clock(None));
         self.validate_constraints_for_ops(catalog, &ops)?;
         self.append_graph_wal_and_capture(catalog, &ops, true)?;
+        let [WalOp::CreateNode { properties, .. }] = ops else {
+            unreachable!("single CreateNode op");
+        };
         self.apply_create_node(catalog, id, label_id, properties);
         self.finish_non_relational_commit();
         Ok((id, true))
@@ -140,11 +146,14 @@ impl GraphStore {
             source,
             target,
             rel_type: rel_type.to_string(),
-            properties: properties.clone(),
+            properties,
         }];
         fill_creation_defaults(catalog, &mut ops, &mut lazy_creation_clock(None));
         self.validate_constraints_for_ops(catalog, &ops)?;
         self.append_graph_wal_and_capture(catalog, &ops, true)?;
+        let [WalOp::CreateRelationship { properties, .. }] = ops else {
+            unreachable!("single CreateRelationship op");
+        };
         self.apply_create_relationship(id, source, target, rel_type_id, properties);
         self.finish_non_relational_commit();
         Ok(id)
