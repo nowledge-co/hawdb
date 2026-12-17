@@ -51,6 +51,8 @@ use std::num::{NonZeroU64, NonZeroUsize};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+#[cfg(target_os = "linux")]
+use std::time::{Duration, SystemTime};
 
 static OUT_OF_CORE_READER_SEQUENCE: AtomicU64 = AtomicU64::new(1);
 
@@ -7141,64 +7143,237 @@ fn sweep_resident_scratch(root: &Path) {
     }
 }
 
-/// Owning process id of a generation-writer stage directory name
-/// (`.search-generation.<pid>.<sequence>.stage`), or `None` for any other name.
-fn generation_stage_owner_pid(name: &str) -> Option<u32> {
+/// Conservative age required before sweeping a generation stage whose owning
+/// PID namespace differs from the caller's or is unknown.
+#[cfg(target_os = "linux")]
+const STAGE_STALE_GRACE_PERIOD: Duration = Duration::from_secs(60 * 60);
+
+#[cfg(target_os = "linux")]
+struct GenerationStageOwner<'a> {
+    pid: u32,
+    scope: Option<&'a str>,
+}
+
+/// Formats a generation-writer stage directory name.
+///
+/// On Linux, when the current kernel boot id and PID namespace inode are
+/// available, the name includes `<boot_id>-<pid_ns_inode>` so a later sweep in
+/// another PID namespace never mistakes a live foreign writer for a dead local
+/// PID while still allowing immediate reclamation within the same PID
+/// namespace.
+pub(crate) fn generation_stage_dir_name(pid: u32, sequence: u64) -> String {
+    #[cfg(target_os = "linux")]
+    let scope = linux_pid_namespace_scope();
+    #[cfg(not(target_os = "linux"))]
+    let scope: Option<String> = None;
+    generation_stage_dir_name_with_scope(pid, sequence, scope.as_deref())
+}
+
+fn generation_stage_dir_name_with_scope(pid: u32, sequence: u64, scope: Option<&str>) -> String {
+    use std::fmt::Write as _;
+    let mut name = String::with_capacity(128);
+    match scope {
+        Some(scope) => {
+            let _ = write!(name, ".search-generation.{pid}.{sequence}.{scope}.stage");
+        }
+        None => {
+            let _ = write!(name, ".search-generation.{pid}.{sequence}.stage");
+        }
+    }
+    name
+}
+
+#[cfg(target_os = "linux")]
+fn linux_pid_namespace_scope() -> Option<String> {
+    let boot_id = std::fs::read_to_string("/proc/sys/kernel/random/boot_id").ok()?;
+    let mut boot_hex = String::with_capacity(32);
+    for byte in boot_id.trim().bytes() {
+        if byte == b'-' {
+            continue;
+        }
+        if !byte.is_ascii_hexdigit() {
+            return None;
+        }
+        boot_hex.push((byte as char).to_ascii_lowercase());
+    }
+    if boot_hex.len() != 32 {
+        return None;
+    }
+    let ns_link = std::fs::read_link("/proc/self/ns/pid").ok()?;
+    let inode_str = ns_link.to_str()?.strip_prefix("pid:[")?.strip_suffix(']')?;
+    let inode = inode_str.parse::<u64>().ok()?;
+    Some(format!("{boot_hex}-{inode}"))
+}
+
+/// Parses `.search-generation.<pid>.<sequence>[.<scope>].stage`, returning
+/// `None` for any other name.
+#[cfg(target_os = "linux")]
+fn parse_generation_stage_dir_name(name: &str) -> Option<GenerationStageOwner<'_>> {
     let rest = name
         .strip_prefix(".search-generation.")?
         .strip_suffix(".stage")?;
-    let (pid, sequence) = rest.split_once('.')?;
+    let mut parts = rest.split('.');
+    let pid_str = parts.next()?;
+    let sequence_str = parts.next()?;
+    let scope = parts.next();
+    if parts.next().is_some() {
+        return None;
+    }
     let digits = |value: &str| !value.is_empty() && value.bytes().all(|byte| byte.is_ascii_digit());
-    (digits(pid) && digits(sequence))
-        .then(|| pid.parse().ok())
-        .flatten()
+    if !digits(pid_str) || !digits(sequence_str) {
+        return None;
+    }
+    if let Some(scope_str) = scope
+        && (scope_str.is_empty()
+            || !scope_str
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_'))
+    {
+        return None;
+    }
+    let pid = pid_str.parse::<u32>().ok()?;
+    Some(GenerationStageOwner { pid, scope })
 }
 
-/// Whether `pid` is certainly not a live process. Only Linux can say so
-/// without a platform dependency (`/proc`); elsewhere nothing is ever deemed
-/// dead, so the sweep does nothing there.
-fn process_is_certainly_dead(pid: u32) -> bool {
-    #[cfg(target_os = "linux")]
-    {
-        Path::new("/proc/self").exists() && !Path::new("/proc").join(pid.to_string()).exists()
+/// Verifies `/proc` belongs to this process's own PID namespace (for example,
+/// `unshare --pid` without remounting `/proc` leaves `/proc/self` pointing at
+/// the outer namespace's PID).
+#[cfg(target_os = "linux")]
+fn proc_matches_own_pid(own_pid: u32) -> bool {
+    std::fs::read_link("/proc/self")
+        .ok()
+        .and_then(|target| target.to_str().map(|s| s == own_pid.to_string()))
+        .unwrap_or(false)
+}
+
+#[cfg(target_os = "linux")]
+fn stage_exceeds_grace_period(path: &Path, now: SystemTime, grace: Duration) -> bool {
+    let Ok(root_meta) = fs::symlink_metadata(path) else {
+        return false;
+    };
+    if !root_meta.is_dir() {
+        return false;
     }
-    #[cfg(not(target_os = "linux"))]
-    {
-        let _ = pid;
-        false
+    let Ok(mut newest_mtime) = root_meta.modified() else {
+        return false;
+    };
+    let mut pending_dirs = vec![path.to_path_buf()];
+    while let Some(dir) = pending_dirs.pop() {
+        let Ok(entries) = fs::read_dir(&dir) else {
+            return false;
+        };
+        for entry in entries {
+            let Ok(entry) = entry else {
+                return false;
+            };
+            let entry_path = entry.path();
+            let Ok(meta) = fs::symlink_metadata(&entry_path) else {
+                return false;
+            };
+            let Ok(mtime) = meta.modified() else {
+                return false;
+            };
+            if mtime > newest_mtime {
+                newest_mtime = mtime;
+            }
+            if meta.is_dir() {
+                pending_dirs.push(entry_path);
+            }
+        }
+    }
+    let Ok(age) = now.duration_since(newest_mtime) else {
+        return false;
+    };
+    age >= grace
+}
+
+#[cfg(target_os = "linux")]
+fn should_sweep_stage_owner(
+    owner: GenerationStageOwner<'_>,
+    own_pid: u32,
+    local_scope: Option<&str>,
+    proc_trusted: bool,
+    path: &Path,
+    now: SystemTime,
+    grace: Duration,
+) -> bool {
+    match (owner.scope, local_scope) {
+        // Same boot and PID namespace: `/proc/<pid>` is authoritative, so dead
+        // writers are reclaimed immediately while live writers are always kept.
+        (Some(stage_scope), Some(local)) if stage_scope == local => {
+            owner.pid != own_pid
+                && proc_trusted
+                && !Path::new("/proc").join(owner.pid.to_string()).exists()
+        }
+        // Foreign PID namespace / different boot / unreadable local scope:
+        // local `/proc/<pid>` cannot prove the writer is dead. Require every
+        // entry in the stage to age past the conservative grace window.
+        (Some(_), _) => stage_exceeds_grace_period(path, now, grace),
+        // Unscoped stage (legacy name or namespace metadata unavailable): never
+        // sweep a locally live PID, and still enforce the grace window when the
+        // PID is absent locally in case it belongs to another PID namespace.
+        (None, _) => {
+            if proc_trusted
+                && (owner.pid == own_pid || Path::new("/proc").join(owner.pid.to_string()).exists())
+            {
+                return false;
+            }
+            stage_exceeds_grace_period(path, now, grace)
+        }
     }
 }
 
-/// Removes `.search-generation.<pid>.<seq>.stage` directories left by a dead
-/// writer process. A stage is private build scratch: its artifacts are linked
-/// into the root before a selector names them, so no selector reads one.
+/// Removes `.search-generation.<pid>.<seq>[.<scope>].stage` directories left
+/// by a dead writer process. A stage is private build scratch: its artifacts
+/// are linked into the root before a selector names them, so no selector reads
+/// one.
 ///
-/// Conservative by construction. A directory is kept when its owner pid is
-/// this process or any live process (a pid-reuse false negative only leaks the
-/// directory until a later open), when it is not a real directory (never
-/// follows a symlink), or when the active or previous selector mentions its
-/// name. Runs only under the root's publication lease, like
-/// [`sweep_resident_scratch`]. Best effort: failures are retried on the next
-/// open.
+/// Conservative by construction. Same-namespace stages are swept immediately
+/// when `/proc/<pid>` is absent; stages from another PID namespace (or unscoped
+/// stages whose owner PID is not live locally) are swept only after their
+/// newest entry mtime is older than [`STAGE_STALE_GRACE_PERIOD`]. Directories
+/// are also kept when not a real directory (never follows a symlink), or when
+/// the active or previous selector mentions their name. Runs only under the
+/// root's publication lease, like [`sweep_resident_scratch`]. Best effort:
+/// failures are retried on the next open.
+#[cfg(target_os = "linux")]
 fn sweep_dead_generation_stages(root: &Path) {
+    sweep_dead_generation_stages_with(root, SystemTime::now(), STAGE_STALE_GRACE_PERIOD);
+}
+
+#[cfg(not(target_os = "linux"))]
+fn sweep_dead_generation_stages(_root: &Path) {}
+
+#[cfg(target_os = "linux")]
+fn sweep_dead_generation_stages_with(root: &Path, now: SystemTime, grace: Duration) {
     let Ok(entries) = fs::read_dir(root) else {
         return;
     };
     let own_pid = std::process::id();
+    let local_scope = linux_pid_namespace_scope();
+    let proc_trusted = proc_matches_own_pid(own_pid);
     let mut selectors: Option<Vec<u8>> = None;
     for entry in entries.flatten() {
         let file_name = entry.file_name();
         let Some(name) = file_name.to_str() else {
             continue;
         };
-        let Some(pid) = generation_stage_owner_pid(name) else {
+        let Some(owner) = parse_generation_stage_dir_name(name) else {
             continue;
         };
-        if pid == own_pid || !process_is_certainly_dead(pid) {
-            continue;
-        }
         let path = root.join(name);
         if !fs::symlink_metadata(&path).is_ok_and(|metadata| metadata.is_dir()) {
+            continue;
+        }
+        if !should_sweep_stage_owner(
+            owner,
+            own_pid,
+            local_scope.as_deref(),
+            proc_trusted,
+            &path,
+            now,
+            grace,
+        ) {
             continue;
         }
         let selectors = selectors.get_or_insert_with(|| {
