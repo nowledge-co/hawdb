@@ -170,6 +170,20 @@ struct ScanQuery<'a> {
     metric: ProjectionMetric,
 }
 
+struct WorkerScanState {
+    top_k: TopK,
+    mask_scratch: Vec<u64>,
+}
+
+impl WorkerScanState {
+    fn new(limit: usize) -> Self {
+        Self {
+            top_k: TopK::new(limit),
+            mask_scratch: Vec::new(),
+        }
+    }
+}
+
 /// The physical data plane a query scans: given a segment index, produce
 /// that segment's scored candidates. Memory and file readers share this boundary.
 trait SegmentReader: Sync {
@@ -188,7 +202,7 @@ trait SegmentReader: Sync {
         &self,
         segment_index: usize,
         query: ScanQuery<'_>,
-        top_k: usize,
+        worker: &mut WorkerScanState,
         kernel: ScanKernel,
         allowed_ids: Option<&[u64]>,
         context: Option<&RuntimeTaskContext>,
@@ -216,7 +230,7 @@ impl SegmentReader for InMemoryProjection {
         &self,
         segment_index: usize,
         query: ScanQuery<'_>,
-        top_k: usize,
+        worker: &mut WorkerScanState,
         kernel: ScanKernel,
         allowed_ids: Option<&[u64]>,
         context: Option<&RuntimeTaskContext>,
@@ -232,7 +246,8 @@ impl SegmentReader for InMemoryProjection {
             |row| segment.original_norms[row],
             &segment.codes,
             query,
-            top_k,
+            &mut worker.top_k,
+            &mut worker.mask_scratch,
             kernel,
             allowed_ids,
             context,
@@ -268,7 +283,7 @@ impl<Memory: Send + Sync> SegmentReader for FileProjection<Memory> {
         &self,
         segment_index: usize,
         query: ScanQuery<'_>,
-        top_k: usize,
+        worker: &mut WorkerScanState,
         kernel: ScanKernel,
         allowed_ids: Option<&[u64]>,
         context: Option<&RuntimeTaskContext>,
@@ -283,7 +298,8 @@ impl<Memory: Send + Sync> SegmentReader for FileProjection<Memory> {
             self.manifest().dimension,
             bit_width,
             query,
-            top_k,
+            &mut worker.top_k,
+            &mut worker.mask_scratch,
             kernel,
             allowed_ids,
             context,
@@ -441,7 +457,7 @@ fn search_projection<R: SegmentReader>(
     // locking on the scan hot path; the per-worker heaps are merged into one
     // final top-k only once, after every worker has finished.
     let run_worker = || -> TopK {
-        let mut local_top_k = TopK::new(top_k);
+        let mut worker = WorkerScanState::new(top_k);
         loop {
             if stopped.load(AtomicOrdering::Acquire) {
                 break;
@@ -459,7 +475,7 @@ fn search_projection<R: SegmentReader>(
             match reader.scan_segment(
                 segment_index,
                 prepared_query,
-                top_k,
+                &mut worker,
                 kernel,
                 allowed_ids,
                 options.task_context,
@@ -469,7 +485,6 @@ fn search_projection<R: SegmentReader>(
                         .lock()
                         .unwrap_or_else(|poisoned| poisoned.into_inner())
                         .add(&segment_result);
-                    local_top_k.extend(segment_result.hits);
                 }
                 Err(error) => {
                     store_error(&first_error, &stopped, error);
@@ -477,7 +492,7 @@ fn search_projection<R: SegmentReader>(
                 }
             }
         }
-        local_top_k
+        worker.top_k
     };
 
     let mut merged_top_k = TopK::new(top_k);
@@ -496,7 +511,7 @@ fn search_projection<R: SegmentReader>(
             .into_inner()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
         {
-            merged_top_k.extend(local_top_k.into_hits());
+            merged_top_k.extend_from_top_k(local_top_k);
         }
     }
 
@@ -542,7 +557,8 @@ fn scan_file_segment(
     dimension: usize,
     bit_width: RaBitQBitWidth,
     query: ScanQuery<'_>,
-    top_k: usize,
+    top_k: &mut TopK,
+    mask_scratch: &mut Vec<u64>,
     kernel: ScanKernel,
     allowed_ids: Option<&[u64]>,
     context: Option<&RuntimeTaskContext>,
@@ -559,6 +575,7 @@ fn scan_file_segment(
         parts.codes,
         query,
         top_k,
+        mask_scratch,
         kernel,
         allowed_ids,
         context,
@@ -577,7 +594,8 @@ fn scan_segment<Id, Scale, Offset, Norm>(
     norm_at: Norm,
     codes: &[u8],
     query: ScanQuery<'_>,
-    top_k: usize,
+    top: &mut TopK,
+    mask_scratch: &mut Vec<u64>,
     kernel: ScanKernel,
     allowed_ids: Option<&[u64]>,
     context: Option<&RuntimeTaskContext>,
@@ -595,7 +613,10 @@ where
             "segment code length does not match rows and dimension".to_string(),
         ));
     }
-    let mask = allowed_ids.map(|allowed| build_allowed_mask(rows, &id_at, allowed));
+    let mask = allowed_ids.map(|allowed| {
+        fill_allowed_mask(rows, &id_at, allowed, mask_scratch);
+        mask_scratch.as_slice()
+    });
     struct SegmentScanRunner<'a, Id, Scale, Offset, Norm> {
         rows: usize,
         bytes_per_vector: usize,
@@ -605,8 +626,8 @@ where
         norm_at: Norm,
         codes: &'a [u8],
         query: ScanQuery<'a>,
-        top_k: usize,
-        mask: Option<Vec<u64>>,
+        top: &'a mut TopK,
+        mask: Option<&'a [u64]>,
         context: Option<&'a RuntimeTaskContext>,
         payload_bytes_read: u64,
     }
@@ -623,7 +644,7 @@ where
             mut score: F,
         ) -> Result<SegmentSearchResult> {
             let query_sum = self.query.transformed.iter().sum::<f32>();
-            let mut top = TopK::new(self.top_k);
+            let top = self.top;
             let mut scored_document_count = 0usize;
             let mut scanned_block_count = 0usize;
             let mut skipped_block_count = 0usize;
@@ -634,7 +655,6 @@ where
                 let block_end = (block_start + SCAN_BLOCK_ROWS).min(self.rows);
                 if self
                     .mask
-                    .as_deref()
                     .is_some_and(|mask| !mask_has_any(mask, block_start, block_end))
                 {
                     skipped_block_count = skipped_block_count.saturating_add(1);
@@ -685,7 +705,7 @@ where
                     scored_document_count = scored_document_count.saturating_add(1);
                     Ok(())
                 };
-                match self.mask.as_deref() {
+                match self.mask {
                     Some(mask) => {
                         for_each_selected_row(mask, block_start, block_end, &mut score_row)?;
                     }
@@ -697,7 +717,6 @@ where
                 }
             }
             Ok(SegmentSearchResult {
-                hits: top.finish(),
                 scanned_segment_count: 1,
                 scored_document_count,
                 filtered_document_count: self.rows.saturating_sub(scored_document_count),
@@ -720,7 +739,7 @@ where
             norm_at,
             codes,
             query,
-            top_k,
+            top,
             mask,
             context,
             payload_bytes_read,
@@ -732,13 +751,15 @@ fn mask_has_any(mask: &[u64], start: usize, end: usize) -> bool {
     mask_words(mask, start, end).any(|(_, selected, _)| selected != 0)
 }
 
-fn build_allowed_mask<Id>(rows: usize, id_at: &Id, allowed: &[u64]) -> Vec<u64>
+fn fill_allowed_mask<Id>(rows: usize, id_at: &Id, allowed: &[u64], words: &mut Vec<u64>)
 where
     Id: Fn(usize) -> u64,
 {
-    let mut words = vec![0u64; rows.div_ceil(u64::BITS as usize)];
+    let word_count = rows.div_ceil(u64::BITS as usize);
+    words.clear();
+    words.resize(word_count, 0u64);
     if rows == 0 || allowed.is_empty() {
-        return words;
+        return;
     }
     let first_id = id_at(0);
     let mut allowed_index = allowed.partition_point(|id| *id < first_id);
@@ -755,7 +776,6 @@ where
             allowed_index += 1;
         }
     }
-    words
 }
 
 fn for_each_selected_row(
@@ -828,7 +848,6 @@ fn store_error(
 
 #[derive(Debug)]
 struct SegmentSearchResult {
-    hits: Vec<ProjectionHit>,
     scanned_segment_count: usize,
     scored_document_count: usize,
     filtered_document_count: usize,
@@ -919,31 +938,25 @@ impl TopK {
 
         // Reverse keeps the worst retained hit at the root, so each candidate
         // takes O(log k) instead of scanning all k retained hits.
-        if self
-            .heap
-            .peek()
-            .is_some_and(|Reverse(worst)| candidate.cmp(worst).is_gt())
+        if let Some(mut worst) = self.heap.peek_mut()
+            && candidate.cmp(&worst.0).is_gt()
         {
-            self.heap.pop();
-            self.heap.push(Reverse(candidate));
+            *worst = Reverse(candidate);
         }
     }
 
-    fn extend(&mut self, hits: Vec<ProjectionHit>) {
-        for hit in hits {
+    fn extend_from_top_k(&mut self, other: Self) {
+        for Reverse(RankedHit(hit)) in other.heap {
             self.push(hit);
         }
     }
 
-    fn into_hits(self) -> Vec<ProjectionHit> {
-        self.heap
+    fn finish(self) -> Vec<ProjectionHit> {
+        let mut hits: Vec<ProjectionHit> = self
+            .heap
             .into_iter()
             .map(|Reverse(RankedHit(hit))| hit)
-            .collect()
-    }
-
-    fn finish(self) -> Vec<ProjectionHit> {
-        let mut hits = self.into_hits();
+            .collect();
         hits.sort_by(|left, right| compare_best(right, left));
         hits
     }
@@ -993,7 +1006,9 @@ mod tests {
             expected.truncate(limit);
 
             let mut top_k = TopK::new(limit);
-            top_k.extend(hits.clone());
+            for hit in hits.iter().cloned() {
+                top_k.push(hit);
+            }
 
             let actual = top_k.finish();
             assert_eq!(actual.len(), expected.len(), "limit={limit}");
@@ -1058,7 +1073,8 @@ mod tests {
     fn linear_allowlist_mask_and_word_iteration_cover_sparse_and_dense_ranges() {
         let ids = (100..230u64).collect::<Vec<_>>();
         let allowed = [99, 100, 102, 163, 164, 165, 228, 229, 300];
-        let mask = build_allowed_mask(ids.len(), &|row| ids[row], &allowed);
+        let mut mask = Vec::new();
+        fill_allowed_mask(ids.len(), &|row| ids[row], &allowed, &mut mask);
         let mut selected = Vec::new();
         for_each_selected_row(&mask, 1, 129, &mut |row| {
             selected.push(row);
@@ -1068,9 +1084,9 @@ mod tests {
         assert_eq!(selected, vec![2, 63, 64, 65, 128]);
 
         let dense_allowed = ids.clone();
-        let dense_mask = build_allowed_mask(ids.len(), &|row| ids[row], &dense_allowed);
+        fill_allowed_mask(ids.len(), &|row| ids[row], &dense_allowed, &mut mask);
         let mut dense = Vec::new();
-        for_each_selected_row(&dense_mask, 5, 70, &mut |row| {
+        for_each_selected_row(&mask, 5, 70, &mut |row| {
             dense.push(row);
             Ok(())
         })
