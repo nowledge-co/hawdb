@@ -514,22 +514,24 @@ impl DiskAnnIndex {
                     }
                 }
                 reverse.sort_unstable();
-                let mut targets: Vec<(u32, Vec<u32>)> = Vec::new();
-                for (other, ordinal) in reverse {
-                    match targets.last_mut() {
-                        Some((target, sources)) if *target == other => sources.push(ordinal),
-                        _ => targets.push((other, vec![ordinal])),
+                let mut target_ranges: Vec<(u32, std::ops::Range<usize>)> = Vec::new();
+                for (index, &(other, _)) in reverse.iter().enumerate() {
+                    match target_ranges.last_mut() {
+                        Some((target, range)) if *target == other => range.end = index + 1,
+                        _ => target_ranges.push((other, index..index + 1)),
                     }
                 }
                 let pruned = index.map_parallel(
                     &mut scratches,
-                    0..targets.len(),
+                    0..target_ranges.len(),
                     task,
                     |index, _, slot| {
-                        let (other, sources) = &targets[slot];
-                        let mut candidates = Vec::with_capacity(config.max_degree + sources.len());
+                        let (other, range) = &target_ranges[slot];
+                        let source_count = range.end - range.start;
+                        let mut candidates = Vec::with_capacity(config.max_degree + source_count);
                         candidates.extend_from_slice(&index.nodes[*other as usize].neighbors);
-                        candidates.extend_from_slice(sources);
+                        candidates
+                            .extend(reverse[range.clone()].iter().map(|&(_, ordinal)| ordinal));
                         if candidates.len() < config.max_degree {
                             candidates.sort_unstable();
                             return Ok(candidates);
@@ -537,7 +539,7 @@ impl DiskAnnIndex {
                         index.prune(*other, &candidates, alpha, task)
                     },
                 )?;
-                for ((other, _), neighbors) in targets.into_iter().zip(pruned) {
+                for ((other, _), neighbors) in target_ranges.into_iter().zip(pruned) {
                     index.nodes[other as usize].neighbors = neighbors;
                 }
                 start = end;
@@ -616,21 +618,24 @@ impl DiskAnnIndex {
         task: Option<&RuntimeTaskContext>,
     ) -> Result<()> {
         // Reverse links are pruned under the same metric and degree cap.
+        let mut candidates = Vec::new();
         for position in 0..self.nodes[ordinal as usize].neighbors.len() {
             let other = self.nodes[ordinal as usize].neighbors[position];
-            let mut candidates = Vec::with_capacity(max_degree + 1);
-            candidates.extend_from_slice(&self.nodes[other as usize].neighbors);
-            if candidates.contains(&ordinal) {
+            let other_neighbors = &mut self.nodes[other as usize].neighbors;
+            if other_neighbors.contains(&ordinal) {
                 continue;
             }
-            candidates.push(ordinal);
-            if candidates.len() < max_degree {
+            if other_neighbors.len() + 1 < max_degree {
                 // Room left: a reverse link is just appended (the
                 // standard Vamana rule); only a full list is pruned.
-                candidates.sort_unstable();
-                self.nodes[other as usize].neighbors = candidates;
+                other_neighbors.push(ordinal);
+                other_neighbors.sort_unstable();
                 continue;
             }
+            candidates.clear();
+            candidates.reserve(other_neighbors.len() + 1);
+            candidates.extend_from_slice(other_neighbors);
+            candidates.push(ordinal);
             self.nodes[other as usize].neighbors = self.prune(other, &candidates, alpha, task)?;
         }
         Ok(())
