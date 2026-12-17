@@ -16,6 +16,8 @@ on:
       - 'crates/core/src/conversion_function.rs'
       - 'docs/persistent-format.lock'
       - 'docs/query-limit-reports.json'
+      - 'crates/system-sql/src/lib.rs'
+      - 'crates/core/src/error/**'
       - '.github/workflows/docs.yml'
   push:
     branches: [main]
@@ -31,6 +33,8 @@ on:
       - 'crates/core/src/conversion_function.rs'
       - 'docs/persistent-format.lock'
       - 'docs/query-limit-reports.json'
+      - 'crates/system-sql/src/lib.rs'
+      - 'crates/core/src/error/**'
       - '.github/workflows/docs.yml'
 
 permissions:

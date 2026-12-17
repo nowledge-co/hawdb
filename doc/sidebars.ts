@@ -17,9 +17,10 @@
 import type {SidebarsConfig} from '@docusaurus/plugin-content-docs';
 
 /**
- * Single source of truth for documentation navigation, modeled on pingcap/docs
- * lifecycle-oriented TOC structure (TOC.md / TOC-develop.md / TOC-best-practices.md)
- * and adapted for a single-process embedded database.
+ * Single source of truth for documentation navigation, combining:
+ * - pingcap/docs lifecycle onboarding (About, Get Started, Develop, Operations, Best Practices, Troubleshoot)
+ * - PostgreSQL 18 reference depth (System Catalogs, Errors, MVCC, Indexes, SQL Commands)
+ * - CockroachDB layered architecture & SQL Feature Support matrix
  */
 const sidebars: SidebarsConfig = {
   docsSidebar: [
@@ -61,9 +62,13 @@ const sidebars: SidebarsConfig = {
           label: 'SQL & Views',
           items: [
             'develop/sql',
+            'develop/sql-queries',
+            'develop/sql-cte',
             'develop/sql-sessions',
-            'develop/sql-search-indexes',
             'develop/materialized-views',
+            'develop/sql-search-indexes',
+            'develop/indexes',
+            'develop/plan-cache',
           ],
         },
         {
@@ -71,7 +76,14 @@ const sidebars: SidebarsConfig = {
           label: 'Search & Retrieval',
           items: ['develop/search-and-vectors', 'develop/retrieval-pipeline'],
         },
-        'develop/transactions-and-branches',
+        {
+          type: 'category',
+          label: 'Transactions & Concurrency',
+          items: [
+            'develop/transactions-and-branches',
+            'develop/concurrency-control',
+          ],
+        },
         'develop/budgets-and-limits',
       ],
     },
@@ -95,10 +107,14 @@ const sidebars: SidebarsConfig = {
       type: 'category',
       label: 'Reference',
       items: [
-        'reference/configuration',
-        'reference/feature-flags',
+        'reference/sql-feature-support',
+        'reference/sql-statements',
         'reference/data-types',
         'reference/functions',
+        'reference/system-catalogs',
+        'reference/configuration',
+        'reference/feature-flags',
+        'reference/errors',
         'reference/storage-format',
         'reference/query-limits',
       ],
@@ -106,7 +122,12 @@ const sidebars: SidebarsConfig = {
     {
       type: 'category',
       label: 'Architecture & Verification',
-      items: ['architecture/index'],
+      items: [
+        'architecture/index',
+        'architecture/query-layer',
+        'architecture/transaction-layer',
+        'architecture/storage-layer',
+      ],
     },
     'faq',
     'glossary',
