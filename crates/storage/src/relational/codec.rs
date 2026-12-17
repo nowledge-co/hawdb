@@ -391,7 +391,7 @@ pub(super) fn encode_relational_wal_batch_inner(
             limits.max_rows
         )));
     }
-    let mut payload = Encoder::default();
+    let mut payload = Encoder::with_reserved_header();
     payload.count(transaction.writes.len(), "WAL writes")?;
     for write in &transaction.writes {
         payload.write(write)?;
@@ -411,17 +411,15 @@ pub(super) fn encode_relational_wal_batch_inner(
             payload.value_count, limits.max_values
         )));
     }
-    let payload = payload.finish();
-    let record_bytes = HEADER_BYTES.checked_add(payload.len()).ok_or_else(|| {
-        RelationalError::Admission("relational WAL record size overflow".to_string())
-    })?;
+    let record = payload.finish();
+    let record_bytes = record.len();
     if record_bytes > limits.max_record_bytes {
         return Err(RelationalError::Admission(format!(
             "relational WAL record contains {record_bytes} bytes, exceeding decoder limit {} before WAL append",
             limits.max_record_bytes
         )));
     }
-    encode_envelope(WAL_MAGIC, epoch, payload)
+    encode_envelope_in_place(WAL_MAGIC, epoch, record)
 }
 
 fn encode_primary_key_changes(
@@ -1209,22 +1207,38 @@ impl<'a, W: Write> CheckpointPayloadWriter<'a, W> {
     }
 }
 
+fn encode_envelope_in_place(
+    magic: &[u8; 8],
+    epoch: u64,
+    mut record: Vec<u8>,
+) -> Result<Vec<u8>, RelationalError> {
+    debug_assert!(record.len() >= HEADER_BYTES);
+    let payload_len = u64::try_from(record.len() - HEADER_BYTES).map_err(|_| {
+        RelationalError::Admission("relational durable payload is too large".to_string())
+    })?;
+    let digest = integrity_digest(&record[HEADER_BYTES..]);
+    let mut header = [0u8; HEADER_BYTES];
+    header[..8].copy_from_slice(magic);
+    header[8..10].copy_from_slice(&CODEC_VERSION.to_le_bytes());
+    header[10..12].copy_from_slice(&0_u16.to_le_bytes());
+    header[12..20].copy_from_slice(&epoch.to_le_bytes());
+    header[20..28].copy_from_slice(&payload_len.to_le_bytes());
+    header[28..32].copy_from_slice(&digest.crc32c.get().to_le_bytes());
+    header[32..HEADER_BYTES].copy_from_slice(digest.sha256.as_bytes());
+    record[..HEADER_BYTES].copy_from_slice(&header);
+    Ok(record)
+}
+
+#[cfg(test)]
 fn encode_envelope(
     magic: &[u8; 8],
     epoch: u64,
     payload: Vec<u8>,
 ) -> Result<Vec<u8>, RelationalError> {
-    let payload_len = u64::try_from(payload.len()).map_err(|_| {
-        RelationalError::Admission("relational durable payload is too large".to_string())
-    })?;
-    let digest = integrity_digest(&payload);
-    let total = HEADER_BYTES.checked_add(payload.len()).ok_or_else(|| {
-        RelationalError::Admission("relational durable record size overflow".to_string())
-    })?;
-    let mut output = Vec::with_capacity(total);
-    encode_envelope_header(&mut output, magic, epoch, payload_len, digest);
-    output.extend_from_slice(&payload);
-    Ok(output)
+    let mut record = Vec::with_capacity(HEADER_BYTES + payload.len());
+    record.resize(HEADER_BYTES, 0);
+    record.extend_from_slice(&payload);
+    encode_envelope_in_place(magic, epoch, record)
 }
 
 fn encode_envelope_header(
@@ -1343,6 +1357,13 @@ struct Encoder {
 }
 
 impl Encoder {
+    fn with_reserved_header() -> Self {
+        Self {
+            bytes: vec![0_u8; HEADER_BYTES],
+            value_count: 0,
+        }
+    }
+
     fn finish(self) -> Vec<u8> {
         self.bytes
     }
