@@ -1,0 +1,54 @@
+---
+title: Storage, Durability & Upgrades
+description: WAL durability policies, checkpoints, QoS budgets, deployment profiles, and logical dumps for upgrading across HawDB format versions.
+---
+
+# Storage, Durability & Upgrades
+
+## Durability policies
+
+A HawDB directory has one writer lease, held by one process. HawDB supports two explicit durability policies:
+
+| Policy | Default | Behavior | Loss window on power failure |
+| --- | :---: | --- | --- |
+| `SyncOnEveryWrite` | **Yes** | Synchronizes the WAL before acknowledging each commit; group commit callers wait for the shared flush. | None for acknowledged commits (subject to storage hardware barrier semantics). |
+| `SyncOnCheckpoint` | No (opt-in) | Flushes complete transaction WAL writes to the OS cache before returning; defers sync until checkpoint/seal boundaries. | May discard recent acknowledged transactions, but never exposes partial transactions. |
+
+:::note Branch barriers stay synchronous
+Branch creation, logical deletion, and head publication retain their durability barriers in **both** `SyncOnEveryWrite` and `SyncOnCheckpoint` modes.
+:::
+
+Opt into `SyncOnCheckpoint` through typed Rust configuration:
+
+```rust
+use hawdb::{DurabilityPolicy, HawDBEmbeddedOpenOptions};
+
+let options = HawDBEmbeddedOpenOptions::new("data.hawdb")
+    .with_durability(DurabilityPolicy::SyncOnCheckpoint);
+```
+
+Direct `Database` callers can use `Database::open_with_durability` or `Database::open_with_durability_and_config`.
+
+## Checkpoints and recovery
+
+- Checkpoints publish an immutable generation; `manifest.hawdb` is the sole pointer to the active generation.
+- Recovery replays complete committed transactions under the configured `RecoveryMode`.
+- Corruption or uncertain publication fails closed and retains evidence rather than discarding synced commits or recreating an empty store.
+
+## Budgets and deployment profiles
+
+Every read carries explicit row and payload budgets. When a result exceeds them, HawDB fails closed with `HawDBError::ReadBudgetExceeded(ReadBudgetError)` containing `ReadBudgetResource::Rows` or `ReadBudgetResource::PayloadBytes` and the configured `limit`. See [Query Limit & Truncation Inventory](/reference/query-limits/).
+
+Two built-in deployment profiles tune defaults without altering the file format or query semantics:
+
+- **`SharedHost`** — Desktop or server processes (default 16 MiB per-statement result budget through `HawDBEmbedded`).
+- **`MobileEmbedded`** — Mobile / constrained processes (default 2 MiB per-statement result budget through `HawDBEmbedded`).
+
+## Logical dump and upgrades
+
+HawDB's on-disk format carries no backward-compatibility promise until one is declared. Whenever [Persistent Storage Format](/reference/storage-format/) increments across releases:
+
+1. Export the database with the **old** HawDB version using logical dump.
+2. Open a fresh database directory with the **new** HawDB version and import the dump.
+
+See [`docs/LOGICAL_DUMP.md`](https://github.com/nowledge-co/hawdb/blob/main/docs/LOGICAL_DUMP.md) and [`docs/STORAGE.md`](https://github.com/nowledge-co/hawdb/blob/main/docs/STORAGE.md) for exact procedures and file layouts.

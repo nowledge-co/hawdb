@@ -1,0 +1,428 @@
+/*
+ * Copyright 2026 Nowledge
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/* Design tokens aligned with nowledge-co/hawdb-website (Memphis light theme). */
+:root {
+  --haw-ground: #fffaf1;
+  --haw-surface: #fffefa;
+  --haw-surface-raised: #f1eaff;
+  --haw-line: #29243d;
+  --haw-ink: #29243d;
+  --haw-ink-muted: #555167;
+  --haw-accent: #343bd6;
+  --haw-accent-strong: #252ba8;
+  --haw-talon: #b42441;
+  --haw-sun: #ffd548;
+  --haw-sun-soft: #fff1b9;
+  --haw-coral: #ff9c90;
+  --haw-coral-soft: #ffe3de;
+  --haw-mint: #c8eddd;
+  --haw-lilac: #ded0ff;
+  --haw-lilac-soft: #ece3ff;
+  --haw-sky: #d4eaff;
+
+  --ifm-font-family-base: 'Manrope', ui-sans-serif, system-ui, -apple-system, sans-serif;
+  --ifm-heading-font-family: 'Space Grotesk', ui-sans-serif, system-ui, sans-serif;
+  --ifm-font-family-monospace: 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace;
+
+  --ifm-color-primary: #343bd6;
+  --ifm-color-primary-dark: #252ba8;
+  --ifm-color-primary-darker: #202596;
+  --ifm-color-primary-darkest: #1a1f7c;
+  --ifm-color-primary-light: #4b52dd;
+  --ifm-color-primary-lighter: #5e64e2;
+  --ifm-color-primary-lightest: #8287eb;
+
+  --ifm-background-color: var(--haw-ground);
+  --ifm-background-surface-color: var(--haw-surface);
+  --ifm-font-color-base: var(--haw-ink);
+  --ifm-font-color-secondary: var(--haw-ink-muted);
+  --ifm-heading-color: var(--haw-ink);
+  --ifm-link-color: var(--haw-accent);
+  --ifm-link-hover-color: var(--haw-accent-strong);
+  --ifm-code-background: #f1eaff;
+  --ifm-code-font-size: 0.9em;
+  --ifm-code-border-radius: 0.3rem;
+  --ifm-pre-background: #29243d;
+  --ifm-pre-color: #fffaf1;
+  --ifm-pre-border-radius: 0.75rem;
+  --ifm-global-radius: 0.75rem;
+  --ifm-toc-border-color: var(--haw-line);
+  --ifm-hr-border-color: rgba(41, 36, 61, 0.25);
+  --ifm-table-border-color: rgba(41, 36, 61, 0.3);
+  --ifm-table-stripe-background: #fffefa;
+  --ifm-table-head-background: var(--haw-sun-soft);
+  --ifm-table-head-color: var(--haw-ink);
+  --ifm-navbar-background-color: var(--haw-ground);
+  --ifm-navbar-shadow: none;
+  --ifm-navbar-height: 4.25rem;
+  --ifm-footer-background-color: var(--haw-sun);
+  --ifm-footer-color: var(--haw-ink);
+  --ifm-footer-link-color: var(--haw-ink);
+  --ifm-footer-title-color: var(--haw-ink);
+  --ifm-menu-color: var(--haw-ink-muted);
+  --ifm-menu-color-active: var(--haw-ink);
+  --ifm-menu-color-background-active: var(--haw-sun-soft);
+  --ifm-menu-color-background-hover: var(--haw-surface-raised);
+  --ifm-breadcrumb-item-background-active: var(--haw-mint);
+  --ifm-card-background-color: var(--haw-surface);
+  --docusaurus-highlighted-code-line-bg: rgba(222, 208, 255, 0.16);
+
+  color-scheme: light;
+}
+
+html {
+  scroll-behavior: smooth;
+  text-rendering: optimizeLegibility;
+}
+
+body {
+  background-color: var(--haw-ground);
+  color: var(--haw-ink);
+}
+
+::selection {
+  background: var(--haw-sun);
+  color: var(--haw-ink);
+}
+
+:focus-visible {
+  outline: 3px solid var(--haw-accent);
+  outline-offset: 3px;
+}
+
+h1,
+h2,
+h3 {
+  font-weight: 700;
+  letter-spacing: -0.015em;
+  text-wrap: balance;
+}
+
+/* Navbar */
+.navbar {
+  border-bottom: 2px solid var(--haw-line);
+  background: var(--haw-ground);
+}
+
+.navbar__title {
+  font-family: var(--ifm-heading-font-family);
+  font-weight: 700;
+  letter-spacing: -0.02em;
+  color: var(--haw-ink);
+}
+
+.navbar__link {
+  font-weight: 600;
+  color: var(--haw-ink-muted);
+}
+
+.navbar__link:hover,
+.navbar__link--active {
+  color: var(--haw-accent);
+}
+
+/* Sidebar */
+.theme-doc-sidebar-container {
+  border-right: 2px solid var(--haw-line) !important;
+  background: var(--haw-surface);
+}
+
+.menu__link {
+  border-radius: 0.45rem;
+  font-weight: 500;
+  border: 1.5px solid transparent;
+}
+
+.menu__link--active:not(.menu__link--sublist) {
+  border-color: var(--haw-line);
+  font-weight: 700;
+  box-shadow: 2px 2px 0 var(--haw-line);
+}
+
+.menu__list-item-collapsible > .menu__link {
+  font-family: var(--ifm-heading-font-family);
+  font-weight: 700;
+  color: var(--haw-ink);
+}
+
+/* Code blocks matching hawdb-website .code-window */
+.theme-code-block {
+  border: 2px solid var(--haw-line);
+  border-radius: 0.75rem;
+  box-shadow: 5px 5px 0 var(--haw-lilac);
+  overflow: hidden;
+  color-scheme: dark;
+}
+
+.theme-code-block [class*='codeBlockTitle'] {
+  background: #231e35;
+  border-bottom: 1px solid #5d566f;
+  color: #e2dced;
+  font-family: var(--ifm-font-family-monospace);
+  font-size: 0.8rem;
+}
+
+.prism-code {
+  background: #29243d !important;
+  color: #fffaf1;
+}
+
+code {
+  border: 1px solid rgba(41, 36, 61, 0.18);
+  padding: 0.1rem 0.3rem;
+}
+
+pre code {
+  border: 0;
+  padding: 0;
+}
+
+/* Blockquotes & Admonitions */
+blockquote {
+  border-left: 4px solid var(--haw-accent);
+  background: var(--haw-surface);
+  border-top: 1px solid rgba(41, 36, 61, 0.18);
+  border-right: 1px solid rgba(41, 36, 61, 0.18);
+  border-bottom: 1px solid rgba(41, 36, 61, 0.18);
+  border-radius: 0.5rem;
+  padding: 0.85rem 1.1rem;
+  color: var(--haw-ink-muted);
+}
+
+.theme-admonition {
+  border: 2px solid var(--haw-line);
+  border-left-width: 6px;
+  border-radius: 0.75rem;
+  box-shadow: 4px 4px 0 var(--haw-line);
+  color: var(--haw-ink);
+}
+
+.theme-admonition-note {
+  background: var(--haw-surface-raised);
+  border-left-color: var(--haw-accent);
+}
+
+.theme-admonition-tip {
+  background: var(--haw-mint);
+  border-left-color: #166534;
+}
+
+.theme-admonition-info {
+  background: var(--haw-sky);
+  border-left-color: var(--haw-accent);
+}
+
+.theme-admonition-warning {
+  background: var(--haw-sun-soft);
+  border-left-color: #a16207;
+}
+
+.theme-admonition-danger {
+  background: var(--haw-coral-soft);
+  border-left-color: var(--haw-talon);
+}
+
+/* Tables */
+.markdown table {
+  display: table;
+  width: 100%;
+  border-collapse: separate;
+  border-spacing: 0;
+  border: 2px solid var(--haw-line);
+  border-radius: 0.65rem;
+  overflow: hidden;
+  font-size: 0.92rem;
+}
+
+@media (max-width: 996px) {
+  .markdown table {
+    display: block;
+    overflow-x: auto;
+  }
+}
+
+.markdown table th {
+  font-family: var(--ifm-heading-font-family);
+  font-weight: 700;
+  border-bottom: 2px solid var(--haw-line);
+  text-align: left;
+}
+
+.markdown table th,
+.markdown table td {
+  border-right: 1px solid rgba(41, 36, 61, 0.2);
+  border-bottom: 1px solid rgba(41, 36, 61, 0.2);
+  padding: 0.6rem 0.75rem;
+  vertical-align: top;
+}
+
+.markdown table tr:last-child td {
+  border-bottom: 0;
+}
+
+.markdown table th:last-child,
+.markdown table td:last-child {
+  border-right: 0;
+}
+
+/* Pagination cards */
+.pagination-nav__link {
+  border: 2px solid var(--haw-line);
+  border-radius: 0.75rem;
+  background: var(--haw-surface);
+  box-shadow: 3px 3px 0 var(--haw-line);
+  transition: transform 0.12s ease, box-shadow 0.12s ease;
+}
+
+.pagination-nav__link:hover {
+  border-color: var(--haw-line);
+  transform: translate(-1px, -1px);
+  box-shadow: 4px 4px 0 var(--haw-accent);
+}
+
+/* Copy Markdown button toolbar */
+.haw-doc-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 0.5rem;
+  margin-bottom: 0.75rem;
+}
+
+.haw-copy-wrap {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  gap: 0.45rem;
+}
+
+.haw-copy-button {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.4rem;
+  min-inline-size: 2rem;
+  min-block-size: 2rem;
+  padding: 0.3rem 0.7rem;
+  border: 2px solid var(--haw-line);
+  border-radius: 0.45rem;
+  background: var(--haw-surface);
+  color: var(--haw-ink);
+  font-family: var(--ifm-font-family-monospace);
+  font-size: 0.75rem;
+  font-weight: 600;
+  cursor: pointer;
+  box-shadow: 2px 2px 0 var(--haw-line);
+  transition: transform 0.12s ease, background-color 0.12s ease;
+}
+
+.haw-copy-button:hover {
+  background: var(--haw-mint);
+  transform: translate(-1px, -1px);
+}
+
+.haw-copy-button[data-copied] {
+  background: var(--haw-mint);
+}
+
+.haw-copy-button[data-failed] {
+  background: var(--haw-coral-soft);
+}
+
+.haw-copy-status {
+  font-family: var(--ifm-font-family-monospace);
+  font-size: 0.72rem;
+  font-weight: 600;
+  color: var(--haw-ink-muted);
+  opacity: 0;
+  transition: opacity 0.15s ease;
+  pointer-events: none;
+}
+
+.haw-copy-button[data-copied] + .haw-copy-status,
+.haw-copy-button[data-failed] + .haw-copy-status {
+  opacity: 1;
+}
+
+.haw-copy-link {
+  display: inline-flex;
+  align-items: center;
+  min-block-size: 2rem;
+  padding: 0.3rem 0.65rem;
+  border: 2px solid var(--haw-line);
+  border-radius: 0.45rem;
+  background: var(--haw-sun-soft);
+  color: var(--haw-ink);
+  font-family: var(--ifm-font-family-monospace);
+  font-size: 0.75rem;
+  font-weight: 600;
+  text-decoration: none;
+}
+
+.haw-copy-link:hover {
+  color: var(--haw-ink);
+  background: var(--haw-sun);
+  text-decoration: none;
+}
+
+/* Footer */
+.footer {
+  border-top: 2px solid var(--haw-line);
+  background: var(--haw-sun);
+  color: var(--haw-ink);
+}
+
+.footer__title {
+  font-family: var(--ifm-heading-font-family);
+  font-weight: 700;
+}
+
+.footer__link-item {
+  font-weight: 600;
+  color: var(--haw-ink);
+}
+
+.footer__link-item:hover {
+  color: var(--haw-accent-strong);
+  text-decoration: underline;
+  text-underline-offset: 4px;
+}
+
+.footer__copyright {
+  margin-top: 1.5rem;
+  font-size: 0.85rem;
+  font-weight: 600;
+}
+
+/* Local search input */
+.navbar__search-input {
+  border: 2px solid var(--haw-line);
+  border-radius: 0.5rem;
+  background-color: var(--haw-surface);
+  color: var(--haw-ink);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  html {
+    scroll-behavior: auto;
+  }
+
+  .pagination-nav__link,
+  .haw-copy-button {
+    transition: none;
+  }
+}

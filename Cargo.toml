@@ -27,6 +27,8 @@ exclude = [
   "/integrations/**",
   # Benchmark evidence stays in the repository, outside the crates.io archive.
   "/docs/benchmarks/**",
+  # Docusaurus documentation site stays outside the crates.io archive.
+  "/doc/**",
 ]
 
 [dependencies]

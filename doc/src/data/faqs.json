@@ -1,0 +1,34 @@
+[
+  {
+    "question": "What is HawDB?",
+    "answer": "HawDB is an open-source (Apache-2.0), single-process embedded Rust database that combines property graph (Cypher), PostgreSQL-dialect SQL, vector and BM25 full-text search, and synchronous materialized views on one canonical snapshot and transaction boundary."
+  },
+  {
+    "question": "How do HawDB materialized views work compared to traditional views?",
+    "answer": "HawDB maintains SQL materialized views synchronously inside the base table's commit transaction. Inserts, updates, upserts, and deletes update the view before commit returns, with no refresh job or async lag, full rollback safety, and secondary or unique indexes directly on view columns."
+  },
+  {
+    "question": "Does HawDB require a separate database server?",
+    "answer": "No. HawDB runs inside your application process with one writer lease per database directory. Embed it natively from Rust, Python, SQLAlchemy, Node.js/Electron, Bun, Go, Swift/iOS, C/C++, or MoonBit, or try the in-memory WebAssembly runtime in the browser playground."
+  },
+  {
+    "question": "How is HawDB designed for AI agents and hybrid retrieval?",
+    "answer": "HawDB runs lexical and vector search, metadata filtering, authorized graph expansion, reranking, and canonical hydration in one pinned-snapshot pipeline (retrieve_knowledge) with fail-closed memory and payload budgets. Agents can also create durable copy-on-write branches to isolate work without disturbing main."
+  },
+  {
+    "question": "What query languages does HawDB support?",
+    "answer": "HawDB supports parameterized Cypher for graph patterns, variable-length trails, and shortest paths alongside PostgreSQL-dialect SQL for tables, strict-append event logs, CTEs, subqueries, exact DECIMAL/NUMERIC arithmetic, BM25 text_search, and synchronous materialized views — planned through one shared Cascades-style optimizer."
+  },
+  {
+    "question": "Does HawDB guarantee on-disk format backward compatibility?",
+    "answer": "Not yet. HawDB carries no on-disk format compatibility promise until one is explicitly declared. When the persistent format changes, export with the older engine using logical dumps and import into the newer engine."
+  },
+  {
+    "question": "How does Rust host compression work?",
+    "answer": "The production hawdb Rust crate bundles no Zstd implementation, even with default features. Rust hosts install their own provider once via hawdb::compression::install_compression_backend before compressed reads, writes, or checkpoints. Language bindings install their own adapter from bindings/compression-zstd."
+  },
+  {
+    "question": "How is HawDB licensed and verified?",
+    "answer": "HawDB is licensed under Apache-2.0. Storage publication, MVCC validation, lock fairness, append assignment, and the knowledge-retrieval pipeline are checked with executable TLA+ models alongside continuous SQL and Cypher differential fuzzing (Shiro)."
+  }
+]

@@ -26,3 +26,9 @@ __pycache__/
 
 # Ephemeral Google Workload Identity credentials
 gha-creds-*.json
+
+# Docusaurus documentation site build artifacts and dependencies
+/doc/node_modules/
+/doc/build/
+/doc/.docusaurus/
+/doc/.cache-loader/

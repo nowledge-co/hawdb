@@ -1,0 +1,26 @@
+{
+  "name": "hawdb",
+  "version": "0.51.0",
+  "rustVersion": "1.97.1",
+  "edition": "2024",
+  "license": "Apache-2.0",
+  "description": "An embedded Rust graph database for local data-plane workloads",
+  "repository": "https://github.com/nowledge-co/hawdb",
+  "homepage": "https://hawdb.ai",
+  "persistentFormatVersion": 10,
+  "defaultFeatures": [
+    "background-maintenance",
+    "full-text-search",
+    "graph-analytics",
+    "tokio-runtime",
+    "vector-search"
+  ],
+  "optionalFeatures": [
+    "acl",
+    "loom-tests",
+    "opentelemetry",
+    "qualification",
+    "test-support",
+    "test-zstd"
+  ]
+}
