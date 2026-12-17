@@ -18,6 +18,7 @@ use super::*;
 
 #[path = "graph_commit/checkpoint_delta.rs"]
 mod checkpoint_delta;
+use crate::mutation::MatchedNodeSet;
 use hawdb_core::error::{OutOfCoreDeltaLimitCause, OutOfCoreDeltaLimitError};
 use hawdb_storage::version::{VersionConflict, VersionIndex, VersionKey, VersionWriteSet};
 use hawdb_storage::{
@@ -409,1824 +410,23 @@ impl GraphStore {
         limits: MutationLimits,
         options: MutationCommitOptions<'_>,
     ) -> Result<MutationSummary> {
-        let mut next_node_id = self.next_node_id;
-        let mut next_rel_id = self.next_rel_id;
-        let mut working_catalog = catalog.clone();
-        let mut ops = CountedOps::default();
-        let mut rows = Vec::new();
-        let mut limit_tracker = crate::mutation::MutationCommitLimitTracker::default();
-        let mut pending_nodes = PendingNodes::default();
-        let mut pending_relationships = Vec::new();
-        let mut creation_clock = lazy_creation_clock(options.creation_clock);
-        // Per-record default filling stays off the hot path until a default
-        // is declared (before or within this batch).
-        let mut defaults_declared = working_catalog.has_property_defaults();
-        // A uniform MERGE batch only appends pending edges, so their positions
-        // stay stable. Mixed writes may update/delete them and keep the scan.
-        let index_pending_merges = mutations
-            .iter()
-            .all(|mutation| matches!(mutation, GraphMutation::MergeRelationshipsBetweenMatches(_)));
-        let mut pending_merge_index: std::collections::HashMap<
-            (NodeId, NodeId, RelTypeId),
-            Vec<usize>,
-        > = std::collections::HashMap::new();
+        let mut staging = MutationBatchStaging::new(
+            self,
+            catalog,
+            &mutations,
+            limits,
+            lazy_creation_clock(options.creation_clock),
+        );
 
         for mutation in mutations {
-            match mutation {
-                GraphMutation::CreateNodeLabel { label } => {
-                    if let Some(id) = working_catalog.label_id(&label) {
-                        rows.push(BTreeMap::from([
-                            ("label_id".to_string(), Value::Int(id.0 as i64)),
-                            ("created".to_string(), Value::Bool(false)),
-                        ]));
-                    } else {
-                        ops.push(WalOp::CreateNodeLabel {
-                            label: label.clone(),
-                        });
-                        let id = working_catalog.get_or_create_label(&label);
-                        rows.push(BTreeMap::from([
-                            ("label_id".to_string(), Value::Int(id.0 as i64)),
-                            ("created".to_string(), Value::Bool(true)),
-                        ]));
-                    }
-                }
-                GraphMutation::CreateRelationshipType { rel_type } => {
-                    if let Some(id) = working_catalog.rel_type_id(&rel_type) {
-                        rows.push(BTreeMap::from([
-                            ("rel_type_id".to_string(), Value::Int(id.0 as i64)),
-                            ("created".to_string(), Value::Bool(false)),
-                        ]));
-                    } else {
-                        ops.push(WalOp::CreateRelationshipType {
-                            rel_type: rel_type.clone(),
-                        });
-                        let id = working_catalog.get_or_create_rel_type(&rel_type);
-                        rows.push(BTreeMap::from([
-                            ("rel_type_id".to_string(), Value::Int(id.0 as i64)),
-                            ("created".to_string(), Value::Bool(true)),
-                        ]));
-                    }
-                }
-                GraphMutation::CreateNodeTable { name } => {
-                    if let Some(id) = working_catalog.table_id(TableKind::Node, &name) {
-                        rows.push(BTreeMap::from([
-                            ("table_id".to_string(), Value::Int(id.0 as i64)),
-                            ("created".to_string(), Value::Bool(false)),
-                        ]));
-                    } else {
-                        ops.push(WalOp::CreateNodeTable { name: name.clone() });
-                        working_catalog.get_or_create_label(&name);
-                        let id = working_catalog.get_or_create_table(TableKind::Node, &name);
-                        rows.push(BTreeMap::from([
-                            ("table_id".to_string(), Value::Int(id.0 as i64)),
-                            ("created".to_string(), Value::Bool(true)),
-                        ]));
-                    }
-                }
-                GraphMutation::CreateRelationshipTable { name } => {
-                    if let Some(id) = working_catalog.table_id(TableKind::Relationship, &name) {
-                        rows.push(BTreeMap::from([
-                            ("table_id".to_string(), Value::Int(id.0 as i64)),
-                            ("created".to_string(), Value::Bool(false)),
-                        ]));
-                    } else {
-                        ops.push(WalOp::CreateRelationshipTable { name: name.clone() });
-                        working_catalog.get_or_create_rel_type(&name);
-                        let id =
-                            working_catalog.get_or_create_table(TableKind::Relationship, &name);
-                        rows.push(BTreeMap::from([
-                            ("table_id".to_string(), Value::Int(id.0 as i64)),
-                            ("created".to_string(), Value::Bool(true)),
-                        ]));
-                    }
-                }
-                GraphMutation::CreateProperty {
-                    table_kind,
-                    table,
-                    property,
-                    value_type,
-                    nullable,
-                    default,
-                } => {
-                    let table_id =
-                        ensure_table_descriptor(&mut working_catalog, table_kind, &table);
-                    if let Some(id) = working_catalog.property_descriptor_id(table_id, &property) {
-                        // Re-declaring an identical descriptor is idempotent;
-                        // a declaration that differs must not be dropped
-                        // silently (a DEFAULT would never be attached).
-                        if let Some(existing) = working_catalog.property_descriptor(id) {
-                            let existing_default =
-                                existing.default.as_ref().map(|declared| &declared.value);
-                            if existing.value_type != value_type
-                                || existing.nullable != nullable
-                                || existing_default != default.as_ref()
-                            {
-                                // A typed schema refusal, not a storage
-                                // failure: hosts must not treat it as one.
-                                return Err(HawDBError::Schema {
-                                    surface: hawdb_core::RelationalErrorSurface::Storage,
-                                    message: format!(
-                                        "property '{table}.{property}' is already declared as \
-                                         {:?}{}{}; CREATE PROPERTY cannot change an existing \
-                                         descriptor's type, nullability or default",
-                                        existing.value_type,
-                                        if existing.nullable { "" } else { " NOT NULL" },
-                                        existing_default
-                                            .map(|value| format!(" DEFAULT {value}"))
-                                            .unwrap_or_default(),
-                                    ),
-                                });
-                            }
-                        }
-                        rows.push(BTreeMap::from([
-                            ("property_id".to_string(), Value::Int(id.0 as i64)),
-                            ("created".to_string(), Value::Bool(false)),
-                        ]));
-                    } else {
-                        let (declaration, declared, state) = property_declaration_ops(
-                            &working_catalog,
-                            self,
-                            &PropertyDeclaration {
-                                table_kind,
-                                table: &table,
-                                table_id,
-                                property: &property,
-                                value_type,
-                                nullable,
-                                default,
-                            },
-                        )?;
-                        defaults_declared |= declared.is_some();
-                        ops.extend(declaration);
-                        let id = working_catalog.get_or_create_property_with_default(
-                            table_id, &property, value_type, nullable, declared, state,
-                        );
-                        rows.push(BTreeMap::from([
-                            ("property_id".to_string(), Value::Int(id.0 as i64)),
-                            ("created".to_string(), Value::Bool(true)),
-                        ]));
-                    }
-                }
-                GraphMutation::AlterTableState {
-                    table_kind,
-                    table,
-                    state,
-                } => {
-                    let Some(id) = working_catalog.table_id(table_kind, &table) else {
-                        return Err(HawDBError::Storage(format!(
-                            "schema table '{table}' does not exist"
-                        )));
-                    };
-                    let Some(descriptor) = working_catalog.table_descriptor(id) else {
-                        return Err(HawDBError::Storage(format!(
-                            "schema table '{table}' does not exist"
-                        )));
-                    };
-                    let changed = descriptor.state != state;
-                    if changed {
-                        ops.push(WalOp::AlterTableState {
-                            table_kind,
-                            table: table.clone(),
-                            state,
-                        });
-                        working_catalog.set_table_state(id, state);
-                    }
-                    rows.push(BTreeMap::from([
-                        ("table_id".to_string(), Value::Int(id.0 as i64)),
-                        ("changed".to_string(), Value::Bool(changed)),
-                    ]));
-                }
-                GraphMutation::AlterPropertyState {
-                    table_kind,
-                    table,
-                    property,
-                    state,
-                } => {
-                    let Some(table_id) = working_catalog.table_id(table_kind, &table) else {
-                        return Err(HawDBError::Storage(format!(
-                            "schema table '{table}' does not exist"
-                        )));
-                    };
-                    let Some(id) = working_catalog.property_descriptor_id(table_id, &property)
-                    else {
-                        return Err(HawDBError::Storage(format!(
-                            "schema property '{table}.{property}' does not exist"
-                        )));
-                    };
-                    let Some(descriptor) = working_catalog.property_descriptor(id) else {
-                        return Err(HawDBError::Storage(format!(
-                            "schema property '{table}.{property}' does not exist"
-                        )));
-                    };
-                    let changed = descriptor.state != state;
-                    if changed {
-                        if state == SchemaObjectState::Public {
-                            validate_property_descriptor(
-                                &working_catalog,
-                                self,
-                                table_id,
-                                &property,
-                                descriptor.value_type,
-                                descriptor.nullable,
-                            )?;
-                        }
-                        ops.push(WalOp::AlterPropertyState {
-                            table_kind,
-                            table: table.clone(),
-                            property: property.clone(),
-                            state,
-                        });
-                        working_catalog.set_property_state(id, state);
-                    }
-                    rows.push(BTreeMap::from([
-                        ("property_id".to_string(), Value::Int(id.0 as i64)),
-                        ("changed".to_string(), Value::Bool(changed)),
-                    ]));
-                }
-                GraphMutation::CreateIndex { label, property } => {
-                    let label_id = working_catalog.get_or_create_label(&label);
-                    if let Some(id) = working_catalog.property_index_id(label_id, &property) {
-                        rows.push(BTreeMap::from([
-                            ("index_id".to_string(), Value::Int(id.0 as i64)),
-                            ("created".to_string(), Value::Bool(false)),
-                        ]));
-                    } else {
-                        ops.push(WalOp::CreateIndex {
-                            label: label.clone(),
-                            property: property.clone(),
-                        });
-                        let id = working_catalog.get_or_create_property_index(label_id, &property);
-                        rows.push(BTreeMap::from([
-                            ("index_id".to_string(), Value::Int(id.0 as i64)),
-                            ("created".to_string(), Value::Bool(true)),
-                        ]));
-                    }
-                }
-                GraphMutation::CreateCompositeIndex { label, properties } => {
-                    let label_id = working_catalog.get_or_create_label(&label);
-                    if let Some(id) =
-                        working_catalog.composite_property_index_id(label_id, &properties)
-                    {
-                        rows.push(BTreeMap::from([
-                            ("index_id".to_string(), Value::Int(id.0 as i64)),
-                            ("created".to_string(), Value::Bool(false)),
-                        ]));
-                    } else {
-                        ops.push(WalOp::CreateCompositeIndex {
-                            label: label.clone(),
-                            properties: properties.clone(),
-                        });
-                        let id = working_catalog
-                            .get_or_create_composite_property_index(label_id, &properties);
-                        rows.push(BTreeMap::from([
-                            ("index_id".to_string(), Value::Int(id.0 as i64)),
-                            ("created".to_string(), Value::Bool(true)),
-                        ]));
-                    }
-                }
-                GraphMutation::CreateRangeIndex { label, property } => {
-                    let label_id = working_catalog.get_or_create_label(&label);
-                    if let Some(id) = working_catalog.property_index_id_with_kind(
-                        label_id,
-                        &property,
-                        IndexKind::Range,
-                    ) {
-                        rows.push(BTreeMap::from([
-                            ("index_id".to_string(), Value::Int(id.0 as i64)),
-                            ("created".to_string(), Value::Bool(false)),
-                        ]));
-                    } else {
-                        ops.push(WalOp::CreateRangeIndex {
-                            label: label.clone(),
-                            property: property.clone(),
-                        });
-                        let id = working_catalog.get_or_create_property_index_with_kind(
-                            label_id,
-                            &property,
-                            IndexKind::Range,
-                        );
-                        rows.push(BTreeMap::from([
-                            ("index_id".to_string(), Value::Int(id.0 as i64)),
-                            ("created".to_string(), Value::Bool(true)),
-                        ]));
-                    }
-                }
-                GraphMutation::CreateFullTextIndex { label, property } => {
-                    let label_id = working_catalog.get_or_create_label(&label);
-                    if let Some(id) = working_catalog.property_index_id_with_kind(
-                        label_id,
-                        &property,
-                        IndexKind::FullText,
-                    ) {
-                        rows.push(BTreeMap::from([
-                            ("index_id".to_string(), Value::Int(id.0 as i64)),
-                            ("created".to_string(), Value::Bool(false)),
-                        ]));
-                    } else {
-                        ops.push(WalOp::CreateFullTextIndex {
-                            label: label.clone(),
-                            property: property.clone(),
-                        });
-                        let id = working_catalog.get_or_create_property_index_with_kind(
-                            label_id,
-                            &property,
-                            IndexKind::FullText,
-                        );
-                        rows.push(BTreeMap::from([
-                            ("index_id".to_string(), Value::Int(id.0 as i64)),
-                            ("created".to_string(), Value::Bool(true)),
-                        ]));
-                    }
-                }
-                GraphMutation::CreateUniqueConstraint { label, property } => {
-                    let label_id = working_catalog.get_or_create_label(&label);
-                    if let Some(id) = working_catalog.unique_constraint_id(label_id, &property) {
-                        rows.push(BTreeMap::from([
-                            ("constraint_id".to_string(), Value::Int(id.0 as i64)),
-                            ("created".to_string(), Value::Bool(false)),
-                        ]));
-                    } else {
-                        self.validate_unique_constraint(&working_catalog, label_id, &property)?;
-                        ops.push(WalOp::CreateUniqueConstraint {
-                            label: label.clone(),
-                            property: property.clone(),
-                        });
-                        let id =
-                            working_catalog.get_or_create_unique_constraint(label_id, &property);
-                        rows.push(BTreeMap::from([
-                            ("constraint_id".to_string(), Value::Int(id.0 as i64)),
-                            ("created".to_string(), Value::Bool(true)),
-                        ]));
-                    }
-                }
-                GraphMutation::CreateNodePropertyExistsConstraint { label, property } => {
-                    let label_id = working_catalog.get_or_create_label(&label);
-                    if let Some(id) =
-                        working_catalog.node_property_exists_constraint_id(label_id, &property)
-                    {
-                        rows.push(BTreeMap::from([
-                            ("constraint_id".to_string(), Value::Int(id.0 as i64)),
-                            ("created".to_string(), Value::Bool(false)),
-                        ]));
-                    } else {
-                        self.validate_node_property_exists_constraint(
-                            &working_catalog,
-                            label_id,
-                            &property,
-                        )?;
-                        ops.push(WalOp::CreateNodePropertyExistsConstraint {
-                            label: label.clone(),
-                            property: property.clone(),
-                        });
-                        let id = working_catalog
-                            .get_or_create_node_property_exists_constraint(label_id, &property);
-                        rows.push(BTreeMap::from([
-                            ("constraint_id".to_string(), Value::Int(id.0 as i64)),
-                            ("created".to_string(), Value::Bool(true)),
-                        ]));
-                    }
-                }
-                GraphMutation::CreateRelationshipUniqueConstraint { rel_type, property } => {
-                    let rel_type_id = working_catalog.get_or_create_rel_type(&rel_type);
-                    if let Some(id) =
-                        working_catalog.relationship_unique_constraint_id(rel_type_id, &property)
-                    {
-                        rows.push(BTreeMap::from([
-                            ("constraint_id".to_string(), Value::Int(id.0 as i64)),
-                            ("created".to_string(), Value::Bool(false)),
-                        ]));
-                    } else {
-                        self.validate_relationship_unique_constraint(
-                            &working_catalog,
-                            rel_type_id,
-                            &property,
-                        )?;
-                        ops.push(WalOp::CreateRelationshipUniqueConstraint {
-                            rel_type: rel_type.clone(),
-                            property: property.clone(),
-                        });
-                        let id = working_catalog
-                            .get_or_create_relationship_unique_constraint(rel_type_id, &property);
-                        rows.push(BTreeMap::from([
-                            ("constraint_id".to_string(), Value::Int(id.0 as i64)),
-                            ("created".to_string(), Value::Bool(true)),
-                        ]));
-                    }
-                }
-                GraphMutation::CreateRelationshipPropertyExistsConstraint {
-                    rel_type,
-                    property,
-                } => {
-                    let rel_type_id = working_catalog.get_or_create_rel_type(&rel_type);
-                    if let Some(id) = working_catalog
-                        .relationship_property_exists_constraint_id(rel_type_id, &property)
-                    {
-                        rows.push(BTreeMap::from([
-                            ("constraint_id".to_string(), Value::Int(id.0 as i64)),
-                            ("created".to_string(), Value::Bool(false)),
-                        ]));
-                    } else {
-                        self.validate_relationship_property_exists_constraint(
-                            &working_catalog,
-                            rel_type_id,
-                            &property,
-                        )?;
-                        ops.push(WalOp::CreateRelationshipPropertyExistsConstraint {
-                            rel_type: rel_type.clone(),
-                            property: property.clone(),
-                        });
-                        let id = working_catalog
-                            .get_or_create_relationship_property_exists_constraint(
-                                rel_type_id,
-                                &property,
-                            );
-                        rows.push(BTreeMap::from([
-                            ("constraint_id".to_string(), Value::Int(id.0 as i64)),
-                            ("created".to_string(), Value::Bool(true)),
-                        ]));
-                    }
-                }
-                GraphMutation::CreateNode {
-                    label,
-                    mut properties,
-                } => {
-                    let given_properties = properties.len();
-                    if defaults_declared {
-                        working_catalog.fill_creation_defaults(
-                            TableKind::Node,
-                            &label,
-                            &mut properties,
-                            &mut creation_clock,
-                        );
-                    }
-                    let id = NodeId(next_node_id);
-                    next_node_id += 1;
-                    let label_id = working_catalog.get_or_create_label(&label);
-                    ops.push_create(
-                        WalOp::CreateNode {
-                            id,
-                            label,
-                            properties: properties.clone(),
-                        },
-                        given_properties,
-                    );
-                    pending_nodes.push((id, label_id, properties));
-                    rows.push(BTreeMap::from([(
-                        "node_id".to_string(),
-                        Value::Int(id.0 as i64),
-                    )]));
-                }
-                GraphMutation::MergeNode {
-                    label,
-                    match_properties,
-                    on_create_properties,
-                    on_match_assignments,
-                    post_merge_assignments,
-                } => {
-                    let label_id = working_catalog.get_or_create_label(&label);
-                    // Newly staged indexes have not been backfilled yet.
-                    let current = self.find_node_by_label_and_properties(
-                        catalog,
-                        label_id,
-                        &match_properties,
-                    )?;
-                    if let Some(id) = current {
-                        if !on_match_assignments.is_empty() || !post_merge_assignments.is_empty() {
-                            let mut assignments = Vec::with_capacity(
-                                on_match_assignments.len() + post_merge_assignments.len(),
-                            );
-                            assignments.extend(on_match_assignments);
-                            assignments.extend(post_merge_assignments);
-                            let set_ops = self.node_set_property_ops(&[id], &assignments)?;
-                            ops.extend(set_ops);
-                        }
-                        rows.push(BTreeMap::from([
-                            ("node_id".to_string(), Value::Int(id.0 as i64)),
-                            ("created".to_string(), Value::Bool(false)),
-                        ]));
-                    } else if let Some(id) = pending_nodes.find_by_properties(
-                        label_id,
-                        &match_properties,
-                        PendingMatch::Subset,
-                    ) {
-                        if !on_match_assignments.is_empty() || !post_merge_assignments.is_empty() {
-                            let mut assignments = Vec::with_capacity(
-                                on_match_assignments.len() + post_merge_assignments.len(),
-                            );
-                            assignments.extend(on_match_assignments);
-                            assignments.extend(post_merge_assignments);
-                            Self::apply_pending_node_assignments(
-                                &mut ops,
-                                &mut pending_nodes,
-                                id,
-                                &assignments,
-                            )?;
-                        }
-                        rows.push(BTreeMap::from([
-                            ("node_id".to_string(), Value::Int(id.0 as i64)),
-                            ("created".to_string(), Value::Bool(false)),
-                        ]));
-                    } else {
-                        // The pattern, ON CREATE SET and post-merge SET items
-                        // each count, even when they name the same property.
-                        let given_properties = match_properties.len()
-                            + on_create_properties.len()
-                            + post_merge_assignments.len();
-                        let mut properties = match_properties;
-                        for (property, value) in on_create_properties {
-                            properties.insert(property, value);
-                        }
-                        // Defaults fill first; ON CREATE SET (already merged)
-                        // and post-merge SET override them, so an explicit
-                        // `ON CREATE SET p = NULL` stays NULL.
-                        if defaults_declared {
-                            working_catalog.fill_creation_defaults(
-                                TableKind::Node,
-                                &label,
-                                &mut properties,
-                                &mut creation_clock,
-                            );
-                        }
-                        apply_node_assignments_to_properties(
-                            &mut properties,
-                            &post_merge_assignments,
-                        )?;
-                        let id = NodeId(next_node_id);
-                        next_node_id += 1;
-                        ops.push_create(
-                            WalOp::CreateNode {
-                                id,
-                                label,
-                                properties: properties.clone(),
-                            },
-                            given_properties,
-                        );
-                        pending_nodes.push((id, label_id, properties));
-                        rows.push(BTreeMap::from([
-                            ("node_id".to_string(), Value::Int(id.0 as i64)),
-                            ("created".to_string(), Value::Bool(true)),
-                        ]));
-                    }
-                }
-                GraphMutation::MergeConnectedNodes(request) => {
-                    let source_label_id =
-                        working_catalog.get_or_create_label(&request.source_label);
-                    let target_label_id =
-                        working_catalog.get_or_create_label(&request.target_label);
-                    let rel_type_id = working_catalog.get_or_create_rel_type(&request.rel_type);
-                    let current_source = self.find_node_by_label_and_properties(
-                        catalog,
-                        source_label_id,
-                        &request.source_properties,
-                    )?;
-                    let current_target = self.find_node_by_label_and_properties(
-                        catalog,
-                        target_label_id,
-                        &request.target_properties,
-                    )?;
-                    let source = current_source.or_else(|| {
-                        pending_nodes.find_by_properties(
-                            source_label_id,
-                            &request.source_properties,
-                            PendingMatch::Exact,
-                        )
-                    });
-                    let target = current_target.or_else(|| {
-                        pending_nodes.find_by_properties(
-                            target_label_id,
-                            &request.target_properties,
-                            PendingMatch::Exact,
-                        )
-                    });
-                    if let (Some(source), Some(target)) = (source, target) {
-                        let current_relationship = self.find_relationship_by_properties(
-                            source,
-                            target,
-                            rel_type_id,
-                            &request.rel_properties,
-                        )?;
-                        let pending_relationship = pending_relationships
-                            .iter()
-                            .find(
-                                |(_, pending_source, pending_target, pending_type, properties)| {
-                                    *pending_source == source
-                                        && *pending_target == target
-                                        && *pending_type == rel_type_id
-                                        && properties == &request.rel_properties
-                                },
-                            )
-                            .map(|(id, _, _, _, _)| *id);
-                        if let Some(relationship) = current_relationship.or(pending_relationship) {
-                            rows.push(merge_relationship_row(source, relationship, target, false));
-                            continue;
-                        }
-                    }
-
-                    let source_created = source.is_none();
-                    let source = source.unwrap_or(NodeId(next_node_id));
-                    if source.0 == next_node_id {
-                        next_node_id += 1;
-                        pending_nodes.push((
-                            source,
-                            source_label_id,
-                            request.source_properties.clone(),
-                        ));
-                    }
-                    let target_created = target.is_none();
-                    let target = target.unwrap_or(NodeId(next_node_id));
-                    if target.0 == next_node_id {
-                        next_node_id += 1;
-                        pending_nodes.push((
-                            target,
-                            target_label_id,
-                            request.target_properties.clone(),
-                        ));
-                    }
-                    let relationship = RelId(next_rel_id);
-                    next_rel_id += 1;
-                    if source_created {
-                        ops.push(WalOp::CreateNode {
-                            id: source,
-                            label: request.source_label.clone(),
-                            properties: request.source_properties.clone(),
-                        });
-                    }
-                    if target_created {
-                        ops.push(WalOp::CreateNode {
-                            id: target,
-                            label: request.target_label.clone(),
-                            properties: request.target_properties.clone(),
-                        });
-                    }
-                    ops.push(WalOp::CreateRelationship {
-                        id: relationship,
-                        source,
-                        target,
-                        rel_type: request.rel_type.clone(),
-                        properties: request.rel_properties.clone(),
-                    });
-                    pending_relationships.push((
-                        relationship,
-                        source,
-                        target,
-                        rel_type_id,
-                        request.rel_properties.clone(),
-                    ));
-                    rows.push(merge_relationship_row(source, relationship, target, true));
-                }
-                GraphMutation::SetNodeProperty {
-                    label,
-                    filter,
-                    property,
-                    value,
-                } => {
-                    let label_id = optional_label_id(&working_catalog, &label);
-                    if label.is_empty() || label_id.is_some() {
-                        let assignment = [NodeSetAssignment {
-                            property: property.clone(),
-                            value: NodeSetValue::Value(value.clone()),
-                        }];
-                        self.apply_set_node_properties_mutation(
-                            catalog,
-                            &mut ops,
-                            &mut rows,
-                            &mut pending_nodes,
-                            label_id,
-                            filter.as_ref(),
-                            &assignment,
-                            limits,
-                        )?;
-                    }
-                }
-                GraphMutation::SetNodePropertyAddInt {
-                    label,
-                    filter,
-                    property,
-                    amount,
-                } => {
-                    let label_id = optional_label_id(&working_catalog, &label);
-                    if label.is_empty() || label_id.is_some() {
-                        let assignment = [NodeSetAssignment {
-                            property: property.clone(),
-                            value: NodeSetValue::AddInt { amount },
-                        }];
-                        self.apply_set_node_properties_mutation(
-                            catalog,
-                            &mut ops,
-                            &mut rows,
-                            &mut pending_nodes,
-                            label_id,
-                            filter.as_ref(),
-                            &assignment,
-                            limits,
-                        )?;
-                    }
-                }
-                GraphMutation::SetMatchedNodes(nodes) => {
-                    let mut selected: Vec<std::sync::Arc<Vec<NodeId>>> =
-                        Vec::with_capacity(nodes.len());
-                    for (index, node) in nodes.iter().enumerate() {
-                        // Resolve identical selectors once against the pre-write
-                        // snapshot. Share ID storage across ordered SET groups.
-                        if let Some(previous) = nodes[..index].iter().position(|previous| {
-                            previous.label == node.label && previous.filter == node.filter
-                        }) {
-                            selected.push(std::sync::Arc::clone(&selected[previous]));
-                            continue;
-                        }
-                        let label = optional_label_id(&working_catalog, &node.label);
-                        if !node.label.is_empty() && label.is_none() {
-                            selected.clear();
-                            break;
-                        }
-                        let mut ids = self.matching_node_ids_bounded_indexed(
-                            Some(&*catalog),
-                            label,
-                            node.filter.as_ref(),
-                            limits.max_affected_rows.get(),
-                            "max_mutation_affected_rows",
-                        )?;
-                        ids.extend(Self::pending_node_ids_matching(
-                            label,
-                            node.filter.as_ref(),
-                            &pending_nodes,
-                        ));
-                        if ids.is_empty() {
-                            selected.clear();
-                            break;
-                        }
-                        selected.push(std::sync::Arc::new(ids));
-                    }
-                    if selected.len() == nodes.len() {
-                        for (node, ids) in nodes.iter().zip(selected) {
-                            if node.assignments.is_empty() {
-                                continue;
-                            }
-                            let assignments = node
-                                .assignments
-                                .iter()
-                                .map(|(property, value)| NodeSetAssignment {
-                                    property: property.clone(),
-                                    value: NodeSetValue::Value(value.clone()),
-                                })
-                                .collect::<Vec<_>>();
-                            self.apply_set_node_properties_mutation(
-                                catalog,
-                                &mut ops,
-                                &mut rows,
-                                &mut pending_nodes,
-                                None,
-                                Some(&PropertyFilter::IdIn {
-                                    values: ids.iter().map(|id| Value::Int(id.0 as i64)).collect(),
-                                }),
-                                &assignments,
-                                limits,
-                            )?;
-                        }
-                    }
-                }
-                GraphMutation::SetEntityProperties(updates) => {
-                    for update in updates {
-                        ensure_additional_mutation_limits(
-                            ops.len(),
-                            rows.len(),
-                            update.assignments.len(),
-                            1,
-                            limits,
-                        )?;
-                        match update.entity {
-                            MutationEntity::Node(id) => {
-                                let assignments = update
-                                    .assignments
-                                    .into_iter()
-                                    .map(|(property, value)| NodeSetAssignment {
-                                        property,
-                                        value: NodeSetValue::Value(value),
-                                    })
-                                    .collect::<Vec<_>>();
-                                if pending_node_index(&pending_nodes, id).is_some() {
-                                    Self::apply_pending_node_assignments(
-                                        &mut ops,
-                                        &mut pending_nodes,
-                                        id,
-                                        &assignments,
-                                    )?;
-                                } else {
-                                    ops.extend(self.node_set_property_ops(&[id], &assignments)?);
-                                }
-                                rows.push(BTreeMap::from([(
-                                    "node_id".to_string(),
-                                    Value::Int(id.0 as i64),
-                                )]));
-                            }
-                            MutationEntity::Relationship(id) => {
-                                if let Some(pending) = pending_relationships
-                                    .iter_mut()
-                                    .find(|pending| pending.0 == id)
-                                {
-                                    for (property, value) in update.assignments {
-                                        pending.4.insert(property.clone(), value.clone());
-                                        apply_pending_relationship_property(
-                                            &mut ops, id, &property, value,
-                                        );
-                                    }
-                                } else {
-                                    if self.relationship_owned(id)?.is_none() {
-                                        return Err(HawDBError::Storage(format!(
-                                            "relationship {} disappeared during property update",
-                                            id.0
-                                        )));
-                                    }
-                                    ops.extend(update.assignments.into_iter().map(
-                                        |(property, value)| WalOp::SetRelationshipProperty {
-                                            id,
-                                            property,
-                                            value,
-                                        },
-                                    ));
-                                }
-                                rows.push(BTreeMap::from([(
-                                    "rel_id".to_string(),
-                                    Value::Int(id.0 as i64),
-                                )]));
-                            }
-                        }
-                    }
-                }
-                GraphMutation::SetNodeProperties {
-                    label,
-                    filter,
-                    assignments,
-                } => {
-                    let label_id = optional_label_id(&working_catalog, &label);
-                    if label.is_empty() || label_id.is_some() {
-                        self.apply_set_node_properties_mutation(
-                            catalog,
-                            &mut ops,
-                            &mut rows,
-                            &mut pending_nodes,
-                            label_id,
-                            filter.as_ref(),
-                            &assignments,
-                            limits,
-                        )?;
-                    }
-                }
-                GraphMutation::SetRelationshipProperty {
-                    source_label,
-                    filter,
-                    rel_type,
-                    target_label,
-                    target_filter,
-                    rel_filter,
-                    property,
-                    value,
-                } => {
-                    let assignments = vec![RelationshipSetAssignment { property, value }];
-                    apply_set_relationship_properties_mutation(
-                        self,
-                        &working_catalog,
-                        &mut ops,
-                        &mut rows,
-                        &pending_nodes,
-                        &mut pending_relationships,
-                        RelationshipPropertiesUpdate {
-                            source_label,
-                            filter,
-                            rel_type,
-                            target_label,
-                            target_filter,
-                            rel_filter,
-                            assignments,
-                        },
-                        limits,
-                    )?;
-                }
-                GraphMutation::SetRelationshipProperties {
-                    source_label,
-                    filter,
-                    rel_type,
-                    target_label,
-                    target_filter,
-                    rel_filter,
-                    assignments,
-                } => {
-                    apply_set_relationship_properties_mutation(
-                        self,
-                        &working_catalog,
-                        &mut ops,
-                        &mut rows,
-                        &pending_nodes,
-                        &mut pending_relationships,
-                        RelationshipPropertiesUpdate {
-                            source_label,
-                            filter,
-                            rel_type,
-                            target_label,
-                            target_filter,
-                            rel_filter,
-                            assignments,
-                        },
-                        limits,
-                    )?;
-                }
-                GraphMutation::DeleteNode {
-                    label,
-                    filter,
-                    detach,
-                } => {
-                    let label_id = optional_label_id(&working_catalog, &label);
-                    if label.is_empty() || label_id.is_some() {
-                        let committed_ids = self.matching_node_ids_bounded_indexed(
-                            Some(&*catalog),
-                            label_id,
-                            filter.as_ref(),
-                            remaining_mutation_affected_rows(rows.len(), limits)?,
-                            "max_mutation_affected_rows",
-                        )?;
-                        let pending_ids = Self::pending_node_ids_matching(
-                            label_id,
-                            filter.as_ref(),
-                            &pending_nodes,
-                        );
-                        let mut delete_ids = committed_ids.clone();
-                        delete_ids.extend(pending_ids.iter().copied());
-                        let incident_pending_relationship_ids =
-                            pending_relationship_ids_for_nodes(&pending_relationships, &delete_ids);
-                        if !detach && !incident_pending_relationship_ids.is_empty() {
-                            let id = delete_ids.first().copied().unwrap_or(NodeId(0));
-                            return Err(HawDBError::Storage(format!(
-                                "node {} has relationships; use DETACH DELETE",
-                                id.0
-                            )));
-                        }
-                        ensure_additional_mutation_limits(
-                            ops.len(),
-                            rows.len(),
-                            0,
-                            delete_ids.len(),
-                            limits,
-                        )?;
-                        let delete_ops = self.delete_node_ops_bounded(
-                            &committed_ids,
-                            detach,
-                            remaining_mutation_operations(ops.len(), limits)?,
-                        )?;
-                        if detach {
-                            for relationship_id in incident_pending_relationship_ids {
-                                remove_pending_relationship(
-                                    &mut ops,
-                                    &mut pending_relationships,
-                                    relationship_id,
-                                );
-                            }
-                        }
-                        for id in &pending_ids {
-                            remove_pending_node(&mut ops, &mut pending_nodes, *id);
-                        }
-                        for id in delete_ids {
-                            rows.push(BTreeMap::from([(
-                                "node_id".to_string(),
-                                Value::Int(id.0 as i64),
-                            )]));
-                        }
-                        ops.extend(delete_ops);
-                    }
-                }
-                GraphMutation::DeleteRelationship {
-                    source_label,
-                    filter,
-                    rel_type,
-                    target_label,
-                    target_filter,
-                    rel_filter,
-                } => {
-                    if let (Some(source_label_id), Some(target_label_id), Some(rel_type_id)) = (
-                        endpoint_label_id(&working_catalog, &source_label),
-                        endpoint_label_id(&working_catalog, &target_label),
-                        working_catalog.rel_type_id(&rel_type),
-                    ) {
-                        // `None`: an unconstrained source matches every relationship.
-                        let source_ids = (source_label_id.is_some() || filter.is_some())
-                            .then(|| {
-                                self.matching_node_ids_with_pending_bounded_indexed(
-                                    Some(&*catalog),
-                                    source_label_id,
-                                    filter.as_ref(),
-                                    &pending_nodes,
-                                    remaining_mutation_affected_rows(rows.len(), limits)?,
-                                    "max_mutation_affected_rows",
-                                )
-                            })
-                            .transpose()?
-                            .map(|ids| ids.into_iter().collect::<BTreeSet<_>>());
-                        let source_matches = |source: &NodeId| {
-                            source_ids.as_ref().is_none_or(|ids| ids.contains(source))
-                        };
-                        let target_ids = target_filter
-                            .as_ref()
-                            .map(|filter| {
-                                self.matching_node_ids_with_pending_bounded_indexed(
-                                    Some(&*catalog),
-                                    target_label_id,
-                                    Some(filter),
-                                    &pending_nodes,
-                                    remaining_mutation_affected_rows(rows.len(), limits)?,
-                                    "max_mutation_affected_rows",
-                                )
-                                .map(|ids| ids.into_iter().collect::<BTreeSet<_>>())
-                            })
-                            .transpose()?;
-                        if target_ids.as_ref().is_some_and(BTreeSet::is_empty) {
-                            continue;
-                        }
-                        for relationship in self.relationship_records_owned() {
-                            let relationship = relationship?;
-                            if relationship.rel_type != rel_type_id
-                                || !source_matches(&relationship.source)
-                            {
-                                continue;
-                            }
-                            if rel_filter
-                                .as_ref()
-                                .map(|filter| {
-                                    !property_filter_matches(
-                                        filter,
-                                        relationship.id.0,
-                                        &relationship.properties,
-                                    )
-                                })
-                                .unwrap_or(false)
-                            {
-                                continue;
-                            }
-                            let target_matches = self
-                                .node_owned(relationship.target)?
-                                .map(|target| {
-                                    target_label_id
-                                        .is_none_or(|label| target.labels.contains(&label))
-                                        && target_ids
-                                            .as_ref()
-                                            .map(|ids| ids.contains(&relationship.target))
-                                            .unwrap_or(true)
-                                })
-                                .unwrap_or(false);
-                            if target_matches {
-                                ensure_additional_mutation_limits(
-                                    ops.len(),
-                                    rows.len(),
-                                    1,
-                                    1,
-                                    limits,
-                                )?;
-                                ops.push(WalOp::DeleteRelationship {
-                                    id: relationship.id,
-                                });
-                                rows.push(BTreeMap::from([(
-                                    "rel_id".to_string(),
-                                    Value::Int(relationship.id.0 as i64),
-                                )]));
-                            }
-                        }
-                        let mut pending_delete_ids = Vec::new();
-                        for (relationship_id, source, target, pending_rel_type_id, properties) in
-                            &pending_relationships
-                        {
-                            if *pending_rel_type_id != rel_type_id
-                                || !source_matches(source)
-                                || rel_filter.as_ref().is_some_and(|filter| {
-                                    !property_filter_matches(filter, relationship_id.0, properties)
-                                })
-                                || !node_matches_label_and_filter(
-                                    self,
-                                    &pending_nodes,
-                                    *target,
-                                    target_label_id,
-                                    target_filter.as_ref(),
-                                )?
-                            {
-                                continue;
-                            }
-                            pending_delete_ids.push(*relationship_id);
-                        }
-                        for relationship_id in pending_delete_ids {
-                            ensure_additional_mutation_limits(ops.len(), rows.len(), 0, 1, limits)?;
-                            remove_pending_relationship(
-                                &mut ops,
-                                &mut pending_relationships,
-                                relationship_id,
-                            );
-                            rows.push(BTreeMap::from([(
-                                "rel_id".to_string(),
-                                Value::Int(relationship_id.0 as i64),
-                            )]));
-                        }
-                    }
-                }
-                GraphMutation::DeleteRelationshipTargetNodes(request) => {
-                    let ids = self.relationship_target_node_ids_with_pending_bounded(
-                        &working_catalog,
-                        &request,
-                        &pending_nodes,
-                        &pending_relationships,
-                        remaining_mutation_affected_rows(rows.len(), limits)?,
-                    )?;
-                    let mut committed_ids = Vec::new();
-                    for id in &ids {
-                        if self.node_owned(*id)?.is_some() {
-                            committed_ids.push(*id);
-                        }
-                    }
-                    let pending_ids = ids
-                        .iter()
-                        .copied()
-                        .filter(|id| pending_node_index(&pending_nodes, *id).is_some())
-                        .collect::<Vec<_>>();
-                    let incident_pending_relationship_ids =
-                        pending_relationship_ids_for_nodes(&pending_relationships, &ids);
-                    if !request.detach && !incident_pending_relationship_ids.is_empty() {
-                        let id = ids.first().copied().unwrap_or(NodeId(0));
-                        return Err(HawDBError::Storage(format!(
-                            "node {} has relationships; use DETACH DELETE",
-                            id.0
-                        )));
-                    }
-                    ensure_additional_mutation_limits(ops.len(), rows.len(), 0, ids.len(), limits)?;
-                    let delete_ops = self.delete_node_ops_bounded(
-                        &committed_ids,
-                        request.detach,
-                        remaining_mutation_operations(ops.len(), limits)?,
-                    )?;
-                    if request.detach {
-                        for relationship_id in incident_pending_relationship_ids {
-                            remove_pending_relationship(
-                                &mut ops,
-                                &mut pending_relationships,
-                                relationship_id,
-                            );
-                        }
-                    }
-                    for id in &pending_ids {
-                        remove_pending_node(&mut ops, &mut pending_nodes, *id);
-                    }
-                    ops.extend(delete_ops);
-                    rows.extend(ids.into_iter().map(|id| {
-                        BTreeMap::from([("node_id".to_string(), Value::Int(id.0 as i64))])
-                    }));
-                }
-                GraphMutation::CreateRelationshipsBetweenMatches(request) => {
-                    let source_label_id =
-                        optional_label_id(&working_catalog, &request.source_label);
-                    let target_label_id =
-                        optional_label_id(&working_catalog, &request.target_label);
-                    if (!request.source_label.is_empty() && source_label_id.is_none())
-                        || (!request.target_label.is_empty() && target_label_id.is_none())
-                    {
-                        continue;
-                    }
-                    let rel_type_id = working_catalog.get_or_create_rel_type(&request.rel_type);
-                    let remaining_rows = remaining_mutation_affected_rows(rows.len(), limits)?;
-                    let sources = self.matching_node_ids_with_pending_bounded_indexed(
-                        Some(&*catalog),
-                        source_label_id,
-                        request.source_filter.as_ref(),
-                        &pending_nodes,
-                        remaining_rows,
-                        "max_mutation_affected_rows",
-                    )?;
-                    let targets = self.matching_node_ids_with_pending_bounded_indexed(
-                        Some(&*catalog),
-                        target_label_id,
-                        request.target_filter.as_ref(),
-                        &pending_nodes,
-                        remaining_rows,
-                        "max_mutation_affected_rows",
-                    )?;
-                    let pair_count = sources.len().checked_mul(targets.len()).ok_or_else(|| {
-                        HawDBError::Execution("mutation Cartesian product overflow".to_string())
-                    })?;
-                    ensure_additional_mutation_limits(
-                        ops.len(),
-                        rows.len(),
-                        pair_count,
-                        pair_count,
-                        limits,
-                    )?;
-                    for source in sources {
-                        for target in &targets {
-                            let relationship = RelId(next_rel_id);
-                            next_rel_id += 1;
-                            ops.push(WalOp::CreateRelationship {
-                                id: relationship,
-                                source,
-                                target: *target,
-                                rel_type: request.rel_type.clone(),
-                                properties: request.rel_properties.clone(),
-                            });
-                            pending_relationships.push((
-                                relationship,
-                                source,
-                                *target,
-                                rel_type_id,
-                                request.rel_properties.clone(),
-                            ));
-                            rows.push(BTreeMap::from([
-                                ("source_node_id".to_string(), Value::Int(source.0 as i64)),
-                                ("target_node_id".to_string(), Value::Int(target.0 as i64)),
-                                ("rel_id".to_string(), Value::Int(relationship.0 as i64)),
-                            ]));
-                        }
-                    }
-                }
-                GraphMutation::MergeRelationshipsBetweenMatches(request) => {
-                    let source_label_id =
-                        optional_label_id(&working_catalog, &request.source_label);
-                    let target_label_id =
-                        optional_label_id(&working_catalog, &request.target_label);
-                    if (!request.source_label.is_empty() && source_label_id.is_none())
-                        || (!request.target_label.is_empty() && target_label_id.is_none())
-                    {
-                        continue;
-                    }
-                    let rel_type_id = working_catalog.get_or_create_rel_type(&request.rel_type);
-                    let remaining_rows = remaining_mutation_affected_rows(rows.len(), limits)?;
-                    let sources = self.matching_node_ids_with_pending_bounded_indexed(
-                        Some(&*catalog),
-                        source_label_id,
-                        request.source_filter.as_ref(),
-                        &pending_nodes,
-                        remaining_rows,
-                        "max_mutation_affected_rows",
-                    )?;
-                    let targets = self.matching_node_ids_with_pending_bounded_indexed(
-                        Some(&*catalog),
-                        target_label_id,
-                        request.target_filter.as_ref(),
-                        &pending_nodes,
-                        remaining_rows,
-                        "max_mutation_affected_rows",
-                    )?;
-                    let pair_count = sources.len().checked_mul(targets.len()).ok_or_else(|| {
-                        HawDBError::Execution("mutation Cartesian product overflow".to_string())
-                    })?;
-                    ensure_additional_mutation_limits(
-                        ops.len(),
-                        rows.len(),
-                        pair_count,
-                        pair_count,
-                        limits,
-                    )?;
-                    for source in sources {
-                        for target in &targets {
-                            let current = self.find_relationship_by_property_subset(
-                                source,
-                                *target,
-                                rel_type_id,
-                                &request.rel_match_properties,
-                            )?;
-                            let pending = if current.is_some() {
-                                None
-                            } else if index_pending_merges {
-                                pending_merge_index
-                                    .get(&(source, *target, rel_type_id))
-                                    .and_then(|indices| {
-                                        indices.iter().find_map(|index| {
-                                            let (id, _, _, _, properties) =
-                                                &pending_relationships[*index];
-                                            properties_contain_all(
-                                                properties,
-                                                &request.rel_match_properties,
-                                            )
-                                            .then_some(*id)
-                                        })
-                                    })
-                            } else {
-                                pending_relationships
-                                    .iter()
-                                    .find(
-                                        |(
-                                            _,
-                                            pending_source,
-                                            pending_target,
-                                            pending_type,
-                                            properties,
-                                        )| {
-                                            *pending_source == source
-                                                && *pending_target == *target
-                                                && *pending_type == rel_type_id
-                                                && properties_contain_all(
-                                                    properties,
-                                                    &request.rel_match_properties,
-                                                )
-                                        },
-                                    )
-                                    .map(|(id, _, _, _, _)| *id)
-                            };
-                            if let Some(relationship) = current.or(pending) {
-                                if !request.on_match_assignments.is_empty() {
-                                    apply_relationship_on_match_assignments(
-                                        self,
-                                        &mut ops,
-                                        &mut pending_relationships,
-                                        relationship,
-                                        current.is_some(),
-                                        &request.on_match_assignments,
-                                        limits,
-                                    )?;
-                                }
-                                rows.push(BTreeMap::from([
-                                    ("source_node_id".to_string(), Value::Int(source.0 as i64)),
-                                    ("target_node_id".to_string(), Value::Int(target.0 as i64)),
-                                    ("rel_id".to_string(), Value::Int(relationship.0 as i64)),
-                                    ("created".to_string(), Value::Bool(false)),
-                                ]));
-                                continue;
-                            }
-                            let relationship = RelId(next_rel_id);
-                            next_rel_id += 1;
-                            let mut properties = request.rel_match_properties.clone();
-                            for (property, value) in &request.on_create_properties {
-                                properties.insert(property.clone(), value.clone());
-                            }
-                            ops.push_create(
-                                WalOp::CreateRelationship {
-                                    id: relationship,
-                                    source,
-                                    target: *target,
-                                    rel_type: request.rel_type.clone(),
-                                    properties: properties.clone(),
-                                },
-                                request.rel_match_properties.len()
-                                    + request.on_create_properties.len(),
-                            );
-                            pending_relationships.push((
-                                relationship,
-                                source,
-                                *target,
-                                rel_type_id,
-                                properties,
-                            ));
-                            if index_pending_merges {
-                                pending_merge_index
-                                    .entry((source, *target, rel_type_id))
-                                    .or_default()
-                                    .push(pending_relationships.len() - 1);
-                            }
-                            rows.push(BTreeMap::from([
-                                ("source_node_id".to_string(), Value::Int(source.0 as i64)),
-                                ("target_node_id".to_string(), Value::Int(target.0 as i64)),
-                                ("rel_id".to_string(), Value::Int(relationship.0 as i64)),
-                                ("created".to_string(), Value::Bool(true)),
-                            ]));
-                        }
-                    }
-                }
-                GraphMutation::MergeRelationshipsToMatchedTarget(request) => {
-                    let source_label_id =
-                        optional_label_id(&working_catalog, &request.source_label);
-                    if !request.source_label.is_empty() && source_label_id.is_none() {
-                        continue;
-                    }
-                    let Some(old_target_label_id) =
-                        endpoint_label_id(&working_catalog, &request.old_target_label)
-                    else {
-                        continue;
-                    };
-                    let Some(new_target_label_id) =
-                        endpoint_label_id(&working_catalog, &request.new_target_label)
-                    else {
-                        continue;
-                    };
-                    let Some(old_rel_type_id) = working_catalog.rel_type_id(&request.old_rel_type)
-                    else {
-                        continue;
-                    };
-                    let new_rel_type_id =
-                        working_catalog.get_or_create_rel_type(&request.new_rel_type);
-                    let remaining_rows = remaining_mutation_affected_rows(rows.len(), limits)?;
-                    let source_ids = relationships_with_pending_matching_bounded(
-                        self,
-                        &pending_nodes,
-                        &pending_relationships,
-                        RelationshipMatchRequest {
-                            rel_type_id: old_rel_type_id,
-                            source_label_id,
-                            source_filter: request.source_filter.as_ref(),
-                            target_label_id: old_target_label_id,
-                            target_filter: request.old_target_filter.as_ref(),
-                            rel_properties: &request.old_rel_filter,
-                        },
-                        remaining_rows,
-                    )?
-                    .into_iter()
-                    .map(|relationship| relationship.source)
-                    .collect::<BTreeSet<_>>();
-                    let target_ids = self
-                        .matching_node_ids_with_pending_bounded_indexed(
-                            Some(&*catalog),
-                            new_target_label_id,
-                            request.new_target_filter.as_ref(),
-                            &pending_nodes,
-                            remaining_rows,
-                            "max_mutation_affected_rows",
-                        )?
-                        .into_iter()
-                        .collect::<Vec<_>>();
-                    let pair_count =
-                        source_ids
-                            .len()
-                            .checked_mul(target_ids.len())
-                            .ok_or_else(|| {
-                                HawDBError::Execution(
-                                    "mutation Cartesian product overflow".to_string(),
-                                )
-                            })?;
-                    ensure_additional_mutation_limits(
-                        ops.len(),
-                        rows.len(),
-                        pair_count,
-                        pair_count,
-                        limits,
-                    )?;
-                    for source in source_ids {
-                        for target in &target_ids {
-                            let current = self.find_relationship_by_property_subset(
-                                source,
-                                *target,
-                                new_rel_type_id,
-                                &request.new_rel_match_properties,
-                            )?;
-                            let pending = pending_relationships
-                                .iter()
-                                .find(
-                                    |(
-                                        _,
-                                        pending_source,
-                                        pending_target,
-                                        pending_type,
-                                        properties,
-                                    )| {
-                                        *pending_source == source
-                                            && *pending_target == *target
-                                            && *pending_type == new_rel_type_id
-                                            && properties_contain_all(
-                                                properties,
-                                                &request.new_rel_match_properties,
-                                            )
-                                    },
-                                )
-                                .map(|(id, _, _, _, _)| *id);
-                            if let Some(relationship) = current.or(pending) {
-                                rows.push(BTreeMap::from([
-                                    ("source_node_id".to_string(), Value::Int(source.0 as i64)),
-                                    ("target_node_id".to_string(), Value::Int(target.0 as i64)),
-                                    ("rel_id".to_string(), Value::Int(relationship.0 as i64)),
-                                    ("created".to_string(), Value::Bool(false)),
-                                ]));
-                                continue;
-                            }
-                            let relationship = RelId(next_rel_id);
-                            next_rel_id += 1;
-                            let mut properties = request.new_rel_match_properties.clone();
-                            properties.extend(request.on_create_properties.clone());
-                            ops.push_create(
-                                WalOp::CreateRelationship {
-                                    id: relationship,
-                                    source,
-                                    target: *target,
-                                    rel_type: request.new_rel_type.clone(),
-                                    properties: properties.clone(),
-                                },
-                                request.new_rel_match_properties.len()
-                                    + request.on_create_properties.len(),
-                            );
-                            pending_relationships.push((
-                                relationship,
-                                source,
-                                *target,
-                                new_rel_type_id,
-                                properties,
-                            ));
-                            rows.push(BTreeMap::from([
-                                ("source_node_id".to_string(), Value::Int(source.0 as i64)),
-                                ("target_node_id".to_string(), Value::Int(target.0 as i64)),
-                                ("rel_id".to_string(), Value::Int(relationship.0 as i64)),
-                                ("created".to_string(), Value::Bool(true)),
-                            ]));
-                        }
-                    }
-                }
-                GraphMutation::MergeRelationshipsFromMatchedTarget(request) => {
-                    let old_source_label_id =
-                        optional_label_id(&working_catalog, &request.old_source_label);
-                    if !request.old_source_label.is_empty() && old_source_label_id.is_none() {
-                        continue;
-                    }
-                    let Some(old_target_label_id) =
-                        endpoint_label_id(&working_catalog, &request.old_target_label)
-                    else {
-                        continue;
-                    };
-                    let new_source_label_id =
-                        optional_label_id(&working_catalog, &request.new_source_label);
-                    if !request.new_source_label.is_empty() && new_source_label_id.is_none() {
-                        continue;
-                    }
-                    let Some(old_rel_type_id) = working_catalog.rel_type_id(&request.old_rel_type)
-                    else {
-                        continue;
-                    };
-                    let new_rel_type_id =
-                        working_catalog.get_or_create_rel_type(&request.new_rel_type);
-                    let remaining_rows = remaining_mutation_affected_rows(rows.len(), limits)?;
-                    let target_ids = relationships_with_pending_matching_bounded(
-                        self,
-                        &pending_nodes,
-                        &pending_relationships,
-                        RelationshipMatchRequest {
-                            rel_type_id: old_rel_type_id,
-                            source_label_id: old_source_label_id,
-                            source_filter: request.old_source_filter.as_ref(),
-                            target_label_id: old_target_label_id,
-                            target_filter: request.old_target_filter.as_ref(),
-                            rel_properties: &request.old_rel_filter,
-                        },
-                        remaining_rows,
-                    )?
-                    .into_iter()
-                    .map(|relationship| relationship.target)
-                    .collect::<BTreeSet<_>>();
-                    let source_ids = self
-                        .matching_node_ids_with_pending_bounded_indexed(
-                            Some(&*catalog),
-                            new_source_label_id,
-                            request.new_source_filter.as_ref(),
-                            &pending_nodes,
-                            remaining_rows,
-                            "max_mutation_affected_rows",
-                        )?
-                        .into_iter()
-                        .collect::<Vec<_>>();
-                    let pair_count =
-                        source_ids
-                            .len()
-                            .checked_mul(target_ids.len())
-                            .ok_or_else(|| {
-                                HawDBError::Execution(
-                                    "mutation Cartesian product overflow".to_string(),
-                                )
-                            })?;
-                    ensure_additional_mutation_limits(
-                        ops.len(),
-                        rows.len(),
-                        pair_count,
-                        pair_count,
-                        limits,
-                    )?;
-                    for source in source_ids {
-                        for target in &target_ids {
-                            let current = self.find_relationship_by_property_subset(
-                                source,
-                                *target,
-                                new_rel_type_id,
-                                &request.new_rel_match_properties,
-                            )?;
-                            let pending = pending_relationships
-                                .iter()
-                                .find(
-                                    |(
-                                        _,
-                                        pending_source,
-                                        pending_target,
-                                        pending_type,
-                                        properties,
-                                    )| {
-                                        *pending_source == source
-                                            && *pending_target == *target
-                                            && *pending_type == new_rel_type_id
-                                            && properties_contain_all(
-                                                properties,
-                                                &request.new_rel_match_properties,
-                                            )
-                                    },
-                                )
-                                .map(|(id, _, _, _, _)| *id);
-                            if let Some(relationship) = current.or(pending) {
-                                rows.push(BTreeMap::from([
-                                    ("source_node_id".to_string(), Value::Int(source.0 as i64)),
-                                    ("target_node_id".to_string(), Value::Int(target.0 as i64)),
-                                    ("rel_id".to_string(), Value::Int(relationship.0 as i64)),
-                                    ("created".to_string(), Value::Bool(false)),
-                                ]));
-                                continue;
-                            }
-                            let relationship = RelId(next_rel_id);
-                            next_rel_id += 1;
-                            let mut properties = request.new_rel_match_properties.clone();
-                            properties.extend(request.on_create_properties.clone());
-                            ops.push_create(
-                                WalOp::CreateRelationship {
-                                    id: relationship,
-                                    source,
-                                    target: *target,
-                                    rel_type: request.new_rel_type.clone(),
-                                    properties: properties.clone(),
-                                },
-                                request.new_rel_match_properties.len()
-                                    + request.on_create_properties.len(),
-                            );
-                            pending_relationships.push((
-                                relationship,
-                                source,
-                                *target,
-                                new_rel_type_id,
-                                properties,
-                            ));
-                            rows.push(BTreeMap::from([
-                                ("source_node_id".to_string(), Value::Int(source.0 as i64)),
-                                ("target_node_id".to_string(), Value::Int(target.0 as i64)),
-                                ("rel_id".to_string(), Value::Int(relationship.0 as i64)),
-                                ("created".to_string(), Value::Bool(true)),
-                            ]));
-                        }
-                    }
-                }
-                GraphMutation::MergeRelationshipsFromMatchedRelationships(request) => {
-                    let source_label_id =
-                        optional_label_id(&working_catalog, &request.source_label);
-                    let target_label_id =
-                        optional_label_id(&working_catalog, &request.target_label);
-                    if (!request.source_label.is_empty() && source_label_id.is_none())
-                        || (!request.target_label.is_empty() && target_label_id.is_none())
-                    {
-                        continue;
-                    }
-                    let Some(old_rel_type_id) = working_catalog.rel_type_id(&request.old_rel_type)
-                    else {
-                        continue;
-                    };
-                    let new_rel_type_id =
-                        working_catalog.get_or_create_rel_type(&request.new_rel_type);
-                    let old_relationships = relationships_with_pending_matching_bounded(
-                        self,
-                        &pending_nodes,
-                        &pending_relationships,
-                        RelationshipMatchRequest {
-                            rel_type_id: old_rel_type_id,
-                            source_label_id,
-                            source_filter: request.source_filter.as_ref(),
-                            target_label_id,
-                            target_filter: request.target_filter.as_ref(),
-                            rel_properties: &request.old_rel_filter,
-                        },
-                        remaining_mutation_affected_rows(rows.len(), limits)?,
-                    )?;
-                    ensure_additional_mutation_limits(
-                        ops.len(),
-                        rows.len(),
-                        old_relationships.len(),
-                        old_relationships.len(),
-                        limits,
-                    )?;
-                    for old_relationship in old_relationships {
-                        let current = self.find_relationship_by_property_subset(
-                            old_relationship.source,
-                            old_relationship.target,
-                            new_rel_type_id,
-                            &request.new_rel_match_properties,
-                        )?;
-                        let pending = pending_relationships
-                            .iter()
-                            .find(
-                                |(_, pending_source, pending_target, pending_type, properties)| {
-                                    *pending_source == old_relationship.source
-                                        && *pending_target == old_relationship.target
-                                        && *pending_type == new_rel_type_id
-                                        && properties_contain_all(
-                                            properties,
-                                            &request.new_rel_match_properties,
-                                        )
-                                },
-                            )
-                            .map(|(id, _, _, _, _)| *id);
-                        if let Some(relationship) = current.or(pending) {
-                            rows.push(BTreeMap::from([
-                                (
-                                    "source_node_id".to_string(),
-                                    Value::Int(old_relationship.source.0 as i64),
-                                ),
-                                (
-                                    "target_node_id".to_string(),
-                                    Value::Int(old_relationship.target.0 as i64),
-                                ),
-                                ("rel_id".to_string(), Value::Int(relationship.0 as i64)),
-                                ("created".to_string(), Value::Bool(false)),
-                            ]));
-                            continue;
-                        }
-                        let relationship = RelId(next_rel_id);
-                        next_rel_id += 1;
-                        let mut properties = request.new_rel_match_properties.clone();
-                        for (property, value) in &request.on_create_properties {
-                            let value = match value {
-                                RelationshipOnCreatePropertyValue::Value(value) => value.clone(),
-                                RelationshipOnCreatePropertyValue::MatchedRelationshipProperty {
-                                    property,
-                                } => old_relationship
-                                    .properties
-                                    .get(property)
-                                    .cloned()
-                                    .unwrap_or(Value::Null),
-                            };
-                            properties.insert(property.clone(), value);
-                        }
-                        ops.push_create(
-                            WalOp::CreateRelationship {
-                                id: relationship,
-                                source: old_relationship.source,
-                                target: old_relationship.target,
-                                rel_type: request.new_rel_type.clone(),
-                                properties: properties.clone(),
-                            },
-                            request.new_rel_match_properties.len()
-                                + request.on_create_properties.len(),
-                        );
-                        pending_relationships.push((
-                            relationship,
-                            old_relationship.source,
-                            old_relationship.target,
-                            new_rel_type_id,
-                            properties,
-                        ));
-                        rows.push(BTreeMap::from([
-                            (
-                                "source_node_id".to_string(),
-                                Value::Int(old_relationship.source.0 as i64),
-                            ),
-                            (
-                                "target_node_id".to_string(),
-                                Value::Int(old_relationship.target.0 as i64),
-                            ),
-                            ("rel_id".to_string(), Value::Int(relationship.0 as i64)),
-                            ("created".to_string(), Value::Bool(true)),
-                        ]));
-                    }
-                }
-                GraphMutation::CreateConnectedNodes(request) => {
-                    let source_label_id =
-                        working_catalog.get_or_create_label(&request.source_label);
-                    let target_label_id =
-                        working_catalog.get_or_create_label(&request.target_label);
-                    let rel_type_id = working_catalog.get_or_create_rel_type(&request.rel_type);
-                    let source_properties = request.source_properties.clone();
-                    let target_properties = request.target_properties.clone();
-                    let rel_properties = request.rel_properties.clone();
-                    let source = NodeId(next_node_id);
-                    let target = NodeId(next_node_id + 1);
-                    let relationship = RelId(next_rel_id);
-                    next_node_id += 2;
-                    next_rel_id += 1;
-                    ops.push(WalOp::CreateNode {
-                        id: source,
-                        label: request.source_label,
-                        properties: request.source_properties,
-                    });
-                    ops.push(WalOp::CreateNode {
-                        id: target,
-                        label: request.target_label,
-                        properties: request.target_properties,
-                    });
-                    ops.push(WalOp::CreateRelationship {
-                        id: relationship,
-                        source,
-                        target,
-                        rel_type: request.rel_type,
-                        properties: request.rel_properties,
-                    });
-                    pending_relationships.push((
-                        relationship,
-                        source,
-                        target,
-                        rel_type_id,
-                        rel_properties,
-                    ));
-                    pending_nodes.push((source, source_label_id, source_properties));
-                    pending_nodes.push((target, target_label_id, target_properties));
-                    rows.push(BTreeMap::from([
-                        ("source_node_id".to_string(), Value::Int(source.0 as i64)),
-                        ("target_node_id".to_string(), Value::Int(target.0 as i64)),
-                        ("rel_id".to_string(), Value::Int(relationship.0 as i64)),
-                    ]));
-                }
-            }
-            limit_tracker.check_appended(&ops, &rows, limits)?;
+            staging.stage_mutation(self, catalog, mutation)?;
+            staging.check_limits()?;
         }
 
         // Statement writes become final WAL ops here, so creation defaults are
         // materialized before validation, capture and WAL encoding. Prepared
         // transaction commits replay these already-filled ops unchanged.
-        let (mut ops, counters) = ops.into_parts();
-        fill_creation_defaults(&working_catalog, &mut ops, &mut creation_clock);
+        let (working_catalog, ops, counters, rows) = staging.into_prepared_ops();
         let mut summary = self.commit_prepared_mutation_ops(
             catalog,
             working_catalog,
@@ -3132,6 +1332,2103 @@ impl GraphStore {
             }
         }
         Ok(())
+    }
+}
+
+struct CreatePropertyInput {
+    table_kind: TableKind,
+    table: String,
+    property: String,
+    value_type: PropertyType,
+    nullable: bool,
+    default: Option<hawdb_core::PropertyDefault>,
+}
+
+struct MergeNodeInput {
+    label: String,
+    match_properties: BTreeMap<String, Value>,
+    on_create_properties: BTreeMap<String, Value>,
+    on_match_assignments: Vec<NodeSetAssignment>,
+    post_merge_assignments: Vec<NodeSetAssignment>,
+}
+
+struct DeleteRelationshipInput {
+    source_label: String,
+    filter: Option<PropertyFilter>,
+    rel_type: String,
+    target_label: String,
+    target_filter: Option<PropertyFilter>,
+    rel_filter: Option<PropertyFilter>,
+}
+
+struct MergeRelationshipPairSpec<'a> {
+    rel_type: &'a str,
+    rel_type_id: RelTypeId,
+    match_properties: &'a BTreeMap<String, Value>,
+    on_create_properties: &'a BTreeMap<String, Value>,
+}
+
+struct MutationBatchStaging<F> {
+    next_node_id: u64,
+    next_rel_id: u64,
+    working_catalog: Catalog,
+    ops: CountedOps,
+    rows: Vec<BTreeMap<String, Value>>,
+    limit_tracker: crate::mutation::MutationCommitLimitTracker,
+    pending_nodes: PendingNodes,
+    pending_relationships: Vec<PendingRelationship>,
+    creation_clock: F,
+    // Per-record default filling stays off the hot path until a default
+    // is declared (before or within this batch).
+    defaults_declared: bool,
+    // A uniform MERGE batch only appends pending edges, so their positions
+    // stay stable. Mixed writes may update/delete them and keep the scan.
+    index_pending_merges: bool,
+    pending_merge_index: std::collections::HashMap<(NodeId, NodeId, RelTypeId), Vec<usize>>,
+    limits: MutationLimits,
+}
+
+impl<F: FnMut() -> hawdb_core::temporal::PlainDateTime> MutationBatchStaging<F> {
+    fn new(
+        store: &GraphStore,
+        catalog: &Catalog,
+        mutations: &[GraphMutation],
+        limits: MutationLimits,
+        creation_clock: F,
+    ) -> Self {
+        let working_catalog = catalog.clone();
+        let defaults_declared = working_catalog.has_property_defaults();
+        let index_pending_merges = mutations
+            .iter()
+            .all(|mutation| matches!(mutation, GraphMutation::MergeRelationshipsBetweenMatches(_)));
+        Self {
+            next_node_id: store.next_node_id,
+            next_rel_id: store.next_rel_id,
+            working_catalog,
+            ops: CountedOps::default(),
+            rows: Vec::new(),
+            limit_tracker: crate::mutation::MutationCommitLimitTracker::default(),
+            pending_nodes: PendingNodes::default(),
+            pending_relationships: Vec::new(),
+            creation_clock,
+            defaults_declared,
+            index_pending_merges,
+            pending_merge_index: std::collections::HashMap::new(),
+            limits,
+        }
+    }
+
+    fn check_limits(&mut self) -> Result<()> {
+        self.limit_tracker
+            .check_appended(&self.ops, &self.rows, self.limits)
+    }
+
+    fn into_prepared_ops(
+        mut self,
+    ) -> (
+        Catalog,
+        Vec<WalOp>,
+        QueryCounters,
+        Vec<BTreeMap<String, Value>>,
+    ) {
+        let (mut ops, counters) = self.ops.into_parts();
+        fill_creation_defaults(&self.working_catalog, &mut ops, &mut self.creation_clock);
+        (self.working_catalog, ops, counters, self.rows)
+    }
+
+    fn stage_mutation(
+        &mut self,
+        store: &GraphStore,
+        catalog: &Catalog,
+        mutation: GraphMutation,
+    ) -> Result<()> {
+        match mutation {
+            GraphMutation::CreateNodeLabel { label } => {
+                self.stage_create_node_label(label);
+                Ok(())
+            }
+            GraphMutation::CreateRelationshipType { rel_type } => {
+                self.stage_create_relationship_type(rel_type);
+                Ok(())
+            }
+            GraphMutation::CreateNodeTable { name } => {
+                self.stage_create_node_table(name);
+                Ok(())
+            }
+            GraphMutation::CreateRelationshipTable { name } => {
+                self.stage_create_relationship_table(name);
+                Ok(())
+            }
+            GraphMutation::CreateProperty {
+                table_kind,
+                table,
+                property,
+                value_type,
+                nullable,
+                default,
+            } => self.stage_create_property(
+                store,
+                CreatePropertyInput {
+                    table_kind,
+                    table,
+                    property,
+                    value_type,
+                    nullable,
+                    default,
+                },
+            ),
+            GraphMutation::AlterTableState {
+                table_kind,
+                table,
+                state,
+            } => self.stage_alter_table_state(table_kind, table, state),
+            GraphMutation::AlterPropertyState {
+                table_kind,
+                table,
+                property,
+                state,
+            } => self.stage_alter_property_state(store, table_kind, table, property, state),
+            GraphMutation::CreateIndex { label, property } => {
+                self.stage_create_index(label, property);
+                Ok(())
+            }
+            GraphMutation::CreateCompositeIndex { label, properties } => {
+                self.stage_create_composite_index(label, properties);
+                Ok(())
+            }
+            GraphMutation::CreateRangeIndex { label, property } => {
+                self.stage_create_typed_index(label, property, IndexKind::Range);
+                Ok(())
+            }
+            GraphMutation::CreateFullTextIndex { label, property } => {
+                self.stage_create_typed_index(label, property, IndexKind::FullText);
+                Ok(())
+            }
+            GraphMutation::CreateUniqueConstraint { label, property } => {
+                self.stage_create_unique_constraint(store, label, property)
+            }
+            GraphMutation::CreateNodePropertyExistsConstraint { label, property } => {
+                self.stage_create_node_property_exists_constraint(store, label, property)
+            }
+            GraphMutation::CreateRelationshipUniqueConstraint { rel_type, property } => {
+                self.stage_create_relationship_unique_constraint(store, rel_type, property)
+            }
+            GraphMutation::CreateRelationshipPropertyExistsConstraint { rel_type, property } => {
+                self.stage_create_relationship_property_exists_constraint(store, rel_type, property)
+            }
+            GraphMutation::CreateNode { label, properties } => {
+                self.stage_create_node(label, properties);
+                Ok(())
+            }
+            GraphMutation::MergeNode {
+                label,
+                match_properties,
+                on_create_properties,
+                on_match_assignments,
+                post_merge_assignments,
+            } => self.stage_merge_node(
+                store,
+                catalog,
+                MergeNodeInput {
+                    label,
+                    match_properties,
+                    on_create_properties,
+                    on_match_assignments,
+                    post_merge_assignments,
+                },
+            ),
+            GraphMutation::MergeConnectedNodes(request) => {
+                self.stage_merge_connected_nodes(store, catalog, request)
+            }
+            GraphMutation::SetNodeProperty {
+                label,
+                filter,
+                property,
+                value,
+            } => {
+                let assignment = [NodeSetAssignment {
+                    property,
+                    value: NodeSetValue::Value(value),
+                }];
+                self.stage_set_node_properties(store, catalog, &label, filter.as_ref(), &assignment)
+            }
+            GraphMutation::SetNodePropertyAddInt {
+                label,
+                filter,
+                property,
+                amount,
+            } => {
+                let assignment = [NodeSetAssignment {
+                    property,
+                    value: NodeSetValue::AddInt { amount },
+                }];
+                self.stage_set_node_properties(store, catalog, &label, filter.as_ref(), &assignment)
+            }
+            GraphMutation::SetMatchedNodes(nodes) => {
+                self.stage_set_matched_nodes(store, catalog, nodes)
+            }
+            GraphMutation::SetEntityProperties(updates) => {
+                self.stage_set_entity_properties(store, updates)
+            }
+            GraphMutation::SetNodeProperties {
+                label,
+                filter,
+                assignments,
+            } => self.stage_set_node_properties(
+                store,
+                catalog,
+                &label,
+                filter.as_ref(),
+                &assignments,
+            ),
+            GraphMutation::SetRelationshipProperty {
+                source_label,
+                filter,
+                rel_type,
+                target_label,
+                target_filter,
+                rel_filter,
+                property,
+                value,
+            } => self.stage_set_relationship_properties(
+                store,
+                RelationshipPropertiesUpdate {
+                    source_label,
+                    filter,
+                    rel_type,
+                    target_label,
+                    target_filter,
+                    rel_filter,
+                    assignments: vec![RelationshipSetAssignment { property, value }],
+                },
+            ),
+            GraphMutation::SetRelationshipProperties {
+                source_label,
+                filter,
+                rel_type,
+                target_label,
+                target_filter,
+                rel_filter,
+                assignments,
+            } => self.stage_set_relationship_properties(
+                store,
+                RelationshipPropertiesUpdate {
+                    source_label,
+                    filter,
+                    rel_type,
+                    target_label,
+                    target_filter,
+                    rel_filter,
+                    assignments,
+                },
+            ),
+            GraphMutation::DeleteNode {
+                label,
+                filter,
+                detach,
+            } => self.stage_delete_node(store, catalog, &label, filter.as_ref(), detach),
+            GraphMutation::DeleteRelationship {
+                source_label,
+                filter,
+                rel_type,
+                target_label,
+                target_filter,
+                rel_filter,
+            } => self.stage_delete_relationship(
+                store,
+                catalog,
+                DeleteRelationshipInput {
+                    source_label,
+                    filter,
+                    rel_type,
+                    target_label,
+                    target_filter,
+                    rel_filter,
+                },
+            ),
+            GraphMutation::DeleteRelationshipTargetNodes(request) => {
+                self.stage_delete_relationship_target_nodes(store, request)
+            }
+            GraphMutation::CreateRelationshipsBetweenMatches(request) => {
+                self.stage_create_relationships_between_matches(store, catalog, request)
+            }
+            GraphMutation::MergeRelationshipsBetweenMatches(request) => {
+                self.stage_merge_relationships_between_matches(store, catalog, request)
+            }
+            GraphMutation::MergeRelationshipsToMatchedTarget(request) => {
+                self.stage_merge_relationships_to_matched_target(store, catalog, request)
+            }
+            GraphMutation::MergeRelationshipsFromMatchedTarget(request) => {
+                self.stage_merge_relationships_from_matched_target(store, catalog, request)
+            }
+            GraphMutation::MergeRelationshipsFromMatchedRelationships(request) => {
+                self.stage_merge_relationships_from_matched_relationships(store, request)
+            }
+            GraphMutation::CreateConnectedNodes(request) => {
+                self.stage_create_connected_nodes(request);
+                Ok(())
+            }
+        }
+    }
+
+    fn stage_create_node_label(&mut self, label: String) {
+        if let Some(id) = self.working_catalog.label_id(&label) {
+            self.rows.push(BTreeMap::from([
+                ("label_id".to_string(), Value::Int(id.0 as i64)),
+                ("created".to_string(), Value::Bool(false)),
+            ]));
+        } else {
+            self.ops.push(WalOp::CreateNodeLabel {
+                label: label.clone(),
+            });
+            let id = self.working_catalog.get_or_create_label(&label);
+            self.rows.push(BTreeMap::from([
+                ("label_id".to_string(), Value::Int(id.0 as i64)),
+                ("created".to_string(), Value::Bool(true)),
+            ]));
+        }
+    }
+
+    fn stage_create_relationship_type(&mut self, rel_type: String) {
+        if let Some(id) = self.working_catalog.rel_type_id(&rel_type) {
+            self.rows.push(BTreeMap::from([
+                ("rel_type_id".to_string(), Value::Int(id.0 as i64)),
+                ("created".to_string(), Value::Bool(false)),
+            ]));
+        } else {
+            self.ops.push(WalOp::CreateRelationshipType {
+                rel_type: rel_type.clone(),
+            });
+            let id = self.working_catalog.get_or_create_rel_type(&rel_type);
+            self.rows.push(BTreeMap::from([
+                ("rel_type_id".to_string(), Value::Int(id.0 as i64)),
+                ("created".to_string(), Value::Bool(true)),
+            ]));
+        }
+    }
+
+    fn stage_create_node_table(&mut self, name: String) {
+        if let Some(id) = self.working_catalog.table_id(TableKind::Node, &name) {
+            self.rows.push(BTreeMap::from([
+                ("table_id".to_string(), Value::Int(id.0 as i64)),
+                ("created".to_string(), Value::Bool(false)),
+            ]));
+        } else {
+            self.ops.push(WalOp::CreateNodeTable { name: name.clone() });
+            self.working_catalog.get_or_create_label(&name);
+            let id = self
+                .working_catalog
+                .get_or_create_table(TableKind::Node, &name);
+            self.rows.push(BTreeMap::from([
+                ("table_id".to_string(), Value::Int(id.0 as i64)),
+                ("created".to_string(), Value::Bool(true)),
+            ]));
+        }
+    }
+
+    fn stage_create_relationship_table(&mut self, name: String) {
+        if let Some(id) = self
+            .working_catalog
+            .table_id(TableKind::Relationship, &name)
+        {
+            self.rows.push(BTreeMap::from([
+                ("table_id".to_string(), Value::Int(id.0 as i64)),
+                ("created".to_string(), Value::Bool(false)),
+            ]));
+        } else {
+            self.ops
+                .push(WalOp::CreateRelationshipTable { name: name.clone() });
+            self.working_catalog.get_or_create_rel_type(&name);
+            let id = self
+                .working_catalog
+                .get_or_create_table(TableKind::Relationship, &name);
+            self.rows.push(BTreeMap::from([
+                ("table_id".to_string(), Value::Int(id.0 as i64)),
+                ("created".to_string(), Value::Bool(true)),
+            ]));
+        }
+    }
+
+    fn stage_create_property(
+        &mut self,
+        store: &GraphStore,
+        input: CreatePropertyInput,
+    ) -> Result<()> {
+        let CreatePropertyInput {
+            table_kind,
+            table,
+            property,
+            value_type,
+            nullable,
+            default,
+        } = input;
+        let table_id = ensure_table_descriptor(&mut self.working_catalog, table_kind, &table);
+        if let Some(id) = self
+            .working_catalog
+            .property_descriptor_id(table_id, &property)
+        {
+            // Re-declaring an identical descriptor is idempotent;
+            // a declaration that differs must not be dropped
+            // silently (a DEFAULT would never be attached).
+            if let Some(existing) = self.working_catalog.property_descriptor(id) {
+                let existing_default = existing.default.as_ref().map(|declared| &declared.value);
+                if existing.value_type != value_type
+                    || existing.nullable != nullable
+                    || existing_default != default.as_ref()
+                {
+                    // A typed schema refusal, not a storage
+                    // failure: hosts must not treat it as one.
+                    return Err(HawDBError::Schema {
+                        surface: hawdb_core::RelationalErrorSurface::Storage,
+                        message: format!(
+                            "property '{table}.{property}' is already declared as                              {:?}{}{}; CREATE PROPERTY cannot change an existing                              descriptor's type, nullability or default",
+                            existing.value_type,
+                            if existing.nullable { "" } else { " NOT NULL" },
+                            existing_default
+                                .map(|value| format!(" DEFAULT {value}"))
+                                .unwrap_or_default(),
+                        ),
+                    });
+                }
+            }
+            self.rows.push(BTreeMap::from([
+                ("property_id".to_string(), Value::Int(id.0 as i64)),
+                ("created".to_string(), Value::Bool(false)),
+            ]));
+        } else {
+            let (declaration, declared, state) = property_declaration_ops(
+                &self.working_catalog,
+                store,
+                &PropertyDeclaration {
+                    table_kind,
+                    table: &table,
+                    table_id,
+                    property: &property,
+                    value_type,
+                    nullable,
+                    default,
+                },
+            )?;
+            self.defaults_declared |= declared.is_some();
+            self.ops.extend(declaration);
+            let id = self.working_catalog.get_or_create_property_with_default(
+                table_id, &property, value_type, nullable, declared, state,
+            );
+            self.rows.push(BTreeMap::from([
+                ("property_id".to_string(), Value::Int(id.0 as i64)),
+                ("created".to_string(), Value::Bool(true)),
+            ]));
+        }
+        Ok(())
+    }
+
+    fn stage_alter_table_state(
+        &mut self,
+        table_kind: TableKind,
+        table: String,
+        state: SchemaObjectState,
+    ) -> Result<()> {
+        let Some(id) = self.working_catalog.table_id(table_kind, &table) else {
+            return Err(HawDBError::Storage(format!(
+                "schema table '{table}' does not exist"
+            )));
+        };
+        let Some(descriptor) = self.working_catalog.table_descriptor(id) else {
+            return Err(HawDBError::Storage(format!(
+                "schema table '{table}' does not exist"
+            )));
+        };
+        let changed = descriptor.state != state;
+        if changed {
+            self.ops.push(WalOp::AlterTableState {
+                table_kind,
+                table: table.clone(),
+                state,
+            });
+            self.working_catalog.set_table_state(id, state);
+        }
+        self.rows.push(BTreeMap::from([
+            ("table_id".to_string(), Value::Int(id.0 as i64)),
+            ("changed".to_string(), Value::Bool(changed)),
+        ]));
+        Ok(())
+    }
+
+    fn stage_alter_property_state(
+        &mut self,
+        store: &GraphStore,
+        table_kind: TableKind,
+        table: String,
+        property: String,
+        state: SchemaObjectState,
+    ) -> Result<()> {
+        let Some(table_id) = self.working_catalog.table_id(table_kind, &table) else {
+            return Err(HawDBError::Storage(format!(
+                "schema table '{table}' does not exist"
+            )));
+        };
+        let Some(id) = self
+            .working_catalog
+            .property_descriptor_id(table_id, &property)
+        else {
+            return Err(HawDBError::Storage(format!(
+                "schema property '{table}.{property}' does not exist"
+            )));
+        };
+        let Some(descriptor) = self.working_catalog.property_descriptor(id) else {
+            return Err(HawDBError::Storage(format!(
+                "schema property '{table}.{property}' does not exist"
+            )));
+        };
+        let changed = descriptor.state != state;
+        if changed {
+            if state == SchemaObjectState::Public {
+                validate_property_descriptor(
+                    &self.working_catalog,
+                    store,
+                    table_id,
+                    &property,
+                    descriptor.value_type,
+                    descriptor.nullable,
+                )?;
+            }
+            self.ops.push(WalOp::AlterPropertyState {
+                table_kind,
+                table: table.clone(),
+                property: property.clone(),
+                state,
+            });
+            self.working_catalog.set_property_state(id, state);
+        }
+        self.rows.push(BTreeMap::from([
+            ("property_id".to_string(), Value::Int(id.0 as i64)),
+            ("changed".to_string(), Value::Bool(changed)),
+        ]));
+        Ok(())
+    }
+
+    fn stage_create_index(&mut self, label: String, property: String) {
+        let label_id = self.working_catalog.get_or_create_label(&label);
+        if let Some(id) = self.working_catalog.property_index_id(label_id, &property) {
+            self.rows.push(BTreeMap::from([
+                ("index_id".to_string(), Value::Int(id.0 as i64)),
+                ("created".to_string(), Value::Bool(false)),
+            ]));
+        } else {
+            self.ops.push(WalOp::CreateIndex {
+                label: label.clone(),
+                property: property.clone(),
+            });
+            let id = self
+                .working_catalog
+                .get_or_create_property_index(label_id, &property);
+            self.rows.push(BTreeMap::from([
+                ("index_id".to_string(), Value::Int(id.0 as i64)),
+                ("created".to_string(), Value::Bool(true)),
+            ]));
+        }
+    }
+
+    fn stage_create_composite_index(&mut self, label: String, properties: Vec<String>) {
+        let label_id = self.working_catalog.get_or_create_label(&label);
+        if let Some(id) = self
+            .working_catalog
+            .composite_property_index_id(label_id, &properties)
+        {
+            self.rows.push(BTreeMap::from([
+                ("index_id".to_string(), Value::Int(id.0 as i64)),
+                ("created".to_string(), Value::Bool(false)),
+            ]));
+        } else {
+            self.ops.push(WalOp::CreateCompositeIndex {
+                label: label.clone(),
+                properties: properties.clone(),
+            });
+            let id = self
+                .working_catalog
+                .get_or_create_composite_property_index(label_id, &properties);
+            self.rows.push(BTreeMap::from([
+                ("index_id".to_string(), Value::Int(id.0 as i64)),
+                ("created".to_string(), Value::Bool(true)),
+            ]));
+        }
+    }
+
+    fn stage_create_typed_index(&mut self, label: String, property: String, kind: IndexKind) {
+        let label_id = self.working_catalog.get_or_create_label(&label);
+        if let Some(id) = self
+            .working_catalog
+            .property_index_id_with_kind(label_id, &property, kind)
+        {
+            self.rows.push(BTreeMap::from([
+                ("index_id".to_string(), Value::Int(id.0 as i64)),
+                ("created".to_string(), Value::Bool(false)),
+            ]));
+        } else {
+            let wal_op = match kind {
+                IndexKind::Range => WalOp::CreateRangeIndex {
+                    label: label.clone(),
+                    property: property.clone(),
+                },
+                IndexKind::FullText => WalOp::CreateFullTextIndex {
+                    label: label.clone(),
+                    property: property.clone(),
+                },
+                IndexKind::Equality => WalOp::CreateIndex {
+                    label: label.clone(),
+                    property: property.clone(),
+                },
+            };
+            self.ops.push(wal_op);
+            let id = self
+                .working_catalog
+                .get_or_create_property_index_with_kind(label_id, &property, kind);
+            self.rows.push(BTreeMap::from([
+                ("index_id".to_string(), Value::Int(id.0 as i64)),
+                ("created".to_string(), Value::Bool(true)),
+            ]));
+        }
+    }
+
+    fn stage_create_unique_constraint(
+        &mut self,
+        store: &GraphStore,
+        label: String,
+        property: String,
+    ) -> Result<()> {
+        let label_id = self.working_catalog.get_or_create_label(&label);
+        if let Some(id) = self
+            .working_catalog
+            .unique_constraint_id(label_id, &property)
+        {
+            self.rows.push(BTreeMap::from([
+                ("constraint_id".to_string(), Value::Int(id.0 as i64)),
+                ("created".to_string(), Value::Bool(false)),
+            ]));
+        } else {
+            store.validate_unique_constraint(&self.working_catalog, label_id, &property)?;
+            self.ops.push(WalOp::CreateUniqueConstraint {
+                label: label.clone(),
+                property: property.clone(),
+            });
+            let id = self
+                .working_catalog
+                .get_or_create_unique_constraint(label_id, &property);
+            self.rows.push(BTreeMap::from([
+                ("constraint_id".to_string(), Value::Int(id.0 as i64)),
+                ("created".to_string(), Value::Bool(true)),
+            ]));
+        }
+        Ok(())
+    }
+
+    fn stage_create_node_property_exists_constraint(
+        &mut self,
+        store: &GraphStore,
+        label: String,
+        property: String,
+    ) -> Result<()> {
+        let label_id = self.working_catalog.get_or_create_label(&label);
+        if let Some(id) = self
+            .working_catalog
+            .node_property_exists_constraint_id(label_id, &property)
+        {
+            self.rows.push(BTreeMap::from([
+                ("constraint_id".to_string(), Value::Int(id.0 as i64)),
+                ("created".to_string(), Value::Bool(false)),
+            ]));
+        } else {
+            store.validate_node_property_exists_constraint(
+                &self.working_catalog,
+                label_id,
+                &property,
+            )?;
+            self.ops.push(WalOp::CreateNodePropertyExistsConstraint {
+                label: label.clone(),
+                property: property.clone(),
+            });
+            let id = self
+                .working_catalog
+                .get_or_create_node_property_exists_constraint(label_id, &property);
+            self.rows.push(BTreeMap::from([
+                ("constraint_id".to_string(), Value::Int(id.0 as i64)),
+                ("created".to_string(), Value::Bool(true)),
+            ]));
+        }
+        Ok(())
+    }
+
+    fn stage_create_relationship_unique_constraint(
+        &mut self,
+        store: &GraphStore,
+        rel_type: String,
+        property: String,
+    ) -> Result<()> {
+        let rel_type_id = self.working_catalog.get_or_create_rel_type(&rel_type);
+        if let Some(id) = self
+            .working_catalog
+            .relationship_unique_constraint_id(rel_type_id, &property)
+        {
+            self.rows.push(BTreeMap::from([
+                ("constraint_id".to_string(), Value::Int(id.0 as i64)),
+                ("created".to_string(), Value::Bool(false)),
+            ]));
+        } else {
+            store.validate_relationship_unique_constraint(
+                &self.working_catalog,
+                rel_type_id,
+                &property,
+            )?;
+            self.ops.push(WalOp::CreateRelationshipUniqueConstraint {
+                rel_type: rel_type.clone(),
+                property: property.clone(),
+            });
+            let id = self
+                .working_catalog
+                .get_or_create_relationship_unique_constraint(rel_type_id, &property);
+            self.rows.push(BTreeMap::from([
+                ("constraint_id".to_string(), Value::Int(id.0 as i64)),
+                ("created".to_string(), Value::Bool(true)),
+            ]));
+        }
+        Ok(())
+    }
+
+    fn stage_create_relationship_property_exists_constraint(
+        &mut self,
+        store: &GraphStore,
+        rel_type: String,
+        property: String,
+    ) -> Result<()> {
+        let rel_type_id = self.working_catalog.get_or_create_rel_type(&rel_type);
+        if let Some(id) = self
+            .working_catalog
+            .relationship_property_exists_constraint_id(rel_type_id, &property)
+        {
+            self.rows.push(BTreeMap::from([
+                ("constraint_id".to_string(), Value::Int(id.0 as i64)),
+                ("created".to_string(), Value::Bool(false)),
+            ]));
+        } else {
+            store.validate_relationship_property_exists_constraint(
+                &self.working_catalog,
+                rel_type_id,
+                &property,
+            )?;
+            self.ops
+                .push(WalOp::CreateRelationshipPropertyExistsConstraint {
+                    rel_type: rel_type.clone(),
+                    property: property.clone(),
+                });
+            let id = self
+                .working_catalog
+                .get_or_create_relationship_property_exists_constraint(rel_type_id, &property);
+            self.rows.push(BTreeMap::from([
+                ("constraint_id".to_string(), Value::Int(id.0 as i64)),
+                ("created".to_string(), Value::Bool(true)),
+            ]));
+        }
+        Ok(())
+    }
+
+    fn stage_create_node(&mut self, label: String, mut properties: BTreeMap<String, Value>) {
+        let given_properties = properties.len();
+        if self.defaults_declared {
+            self.working_catalog.fill_creation_defaults(
+                TableKind::Node,
+                &label,
+                &mut properties,
+                &mut self.creation_clock,
+            );
+        }
+        let id = NodeId(self.next_node_id);
+        self.next_node_id += 1;
+        let label_id = self.working_catalog.get_or_create_label(&label);
+        self.ops.push_create(
+            WalOp::CreateNode {
+                id,
+                label,
+                properties: properties.clone(),
+            },
+            given_properties,
+        );
+        self.pending_nodes.push((id, label_id, properties));
+        self.rows.push(BTreeMap::from([(
+            "node_id".to_string(),
+            Value::Int(id.0 as i64),
+        )]));
+    }
+
+    fn stage_merge_node(
+        &mut self,
+        store: &GraphStore,
+        catalog: &Catalog,
+        input: MergeNodeInput,
+    ) -> Result<()> {
+        let MergeNodeInput {
+            label,
+            match_properties,
+            on_create_properties,
+            on_match_assignments,
+            post_merge_assignments,
+        } = input;
+        let label_id = self.working_catalog.get_or_create_label(&label);
+        // Newly staged indexes have not been backfilled yet.
+        let current =
+            store.find_node_by_label_and_properties(catalog, label_id, &match_properties)?;
+        if let Some(id) = current {
+            if !on_match_assignments.is_empty() || !post_merge_assignments.is_empty() {
+                let mut assignments =
+                    Vec::with_capacity(on_match_assignments.len() + post_merge_assignments.len());
+                assignments.extend(on_match_assignments);
+                assignments.extend(post_merge_assignments);
+                let set_ops = store.node_set_property_ops(&[id], &assignments)?;
+                self.ops.extend(set_ops);
+            }
+            self.rows.push(BTreeMap::from([
+                ("node_id".to_string(), Value::Int(id.0 as i64)),
+                ("created".to_string(), Value::Bool(false)),
+            ]));
+        } else if let Some(id) =
+            self.pending_nodes
+                .find_by_properties(label_id, &match_properties, PendingMatch::Subset)
+        {
+            if !on_match_assignments.is_empty() || !post_merge_assignments.is_empty() {
+                let mut assignments =
+                    Vec::with_capacity(on_match_assignments.len() + post_merge_assignments.len());
+                assignments.extend(on_match_assignments);
+                assignments.extend(post_merge_assignments);
+                GraphStore::apply_pending_node_assignments(
+                    &mut self.ops,
+                    &mut self.pending_nodes,
+                    id,
+                    &assignments,
+                )?;
+            }
+            self.rows.push(BTreeMap::from([
+                ("node_id".to_string(), Value::Int(id.0 as i64)),
+                ("created".to_string(), Value::Bool(false)),
+            ]));
+        } else {
+            // The pattern, ON CREATE SET and post-merge SET items
+            // each count, even when they name the same property.
+            let given_properties =
+                match_properties.len() + on_create_properties.len() + post_merge_assignments.len();
+            let mut properties = match_properties;
+            for (property, value) in on_create_properties {
+                properties.insert(property, value);
+            }
+            // Defaults fill first; ON CREATE SET (already merged)
+            // and post-merge SET override them, so an explicit
+            // `ON CREATE SET p = NULL` stays NULL.
+            if self.defaults_declared {
+                self.working_catalog.fill_creation_defaults(
+                    TableKind::Node,
+                    &label,
+                    &mut properties,
+                    &mut self.creation_clock,
+                );
+            }
+            apply_node_assignments_to_properties(&mut properties, &post_merge_assignments)?;
+            let id = NodeId(self.next_node_id);
+            self.next_node_id += 1;
+            self.ops.push_create(
+                WalOp::CreateNode {
+                    id,
+                    label,
+                    properties: properties.clone(),
+                },
+                given_properties,
+            );
+            self.pending_nodes.push((id, label_id, properties));
+            self.rows.push(BTreeMap::from([
+                ("node_id".to_string(), Value::Int(id.0 as i64)),
+                ("created".to_string(), Value::Bool(true)),
+            ]));
+        }
+        Ok(())
+    }
+
+    fn stage_merge_connected_nodes(
+        &mut self,
+        store: &GraphStore,
+        catalog: &Catalog,
+        request: ConnectedNodesCreate,
+    ) -> Result<()> {
+        let source_label_id = self
+            .working_catalog
+            .get_or_create_label(&request.source_label);
+        let target_label_id = self
+            .working_catalog
+            .get_or_create_label(&request.target_label);
+        let rel_type_id = self
+            .working_catalog
+            .get_or_create_rel_type(&request.rel_type);
+        let current_source = store.find_node_by_label_and_properties(
+            catalog,
+            source_label_id,
+            &request.source_properties,
+        )?;
+        let current_target = store.find_node_by_label_and_properties(
+            catalog,
+            target_label_id,
+            &request.target_properties,
+        )?;
+        let source = current_source.or_else(|| {
+            self.pending_nodes.find_by_properties(
+                source_label_id,
+                &request.source_properties,
+                PendingMatch::Exact,
+            )
+        });
+        let target = current_target.or_else(|| {
+            self.pending_nodes.find_by_properties(
+                target_label_id,
+                &request.target_properties,
+                PendingMatch::Exact,
+            )
+        });
+        if let (Some(source), Some(target)) = (source, target) {
+            let current_relationship = store.find_relationship_by_properties(
+                source,
+                target,
+                rel_type_id,
+                &request.rel_properties,
+            )?;
+            let pending_relationship = self.find_pending_relationship_exact(
+                source,
+                target,
+                rel_type_id,
+                &request.rel_properties,
+            );
+            if let Some(relationship) = current_relationship.or(pending_relationship) {
+                self.rows
+                    .push(merge_relationship_row(source, relationship, target, false));
+                return Ok(());
+            }
+        }
+
+        let source_created = source.is_none();
+        let source = source.unwrap_or(NodeId(self.next_node_id));
+        if source.0 == self.next_node_id {
+            self.next_node_id += 1;
+            self.pending_nodes
+                .push((source, source_label_id, request.source_properties.clone()));
+        }
+        let target_created = target.is_none();
+        let target = target.unwrap_or(NodeId(self.next_node_id));
+        if target.0 == self.next_node_id {
+            self.next_node_id += 1;
+            self.pending_nodes
+                .push((target, target_label_id, request.target_properties.clone()));
+        }
+        let relationship = RelId(self.next_rel_id);
+        self.next_rel_id += 1;
+        if source_created {
+            self.ops.push(WalOp::CreateNode {
+                id: source,
+                label: request.source_label.clone(),
+                properties: request.source_properties.clone(),
+            });
+        }
+        if target_created {
+            self.ops.push(WalOp::CreateNode {
+                id: target,
+                label: request.target_label.clone(),
+                properties: request.target_properties.clone(),
+            });
+        }
+        self.ops.push(WalOp::CreateRelationship {
+            id: relationship,
+            source,
+            target,
+            rel_type: request.rel_type.clone(),
+            properties: request.rel_properties.clone(),
+        });
+        self.pending_relationships.push((
+            relationship,
+            source,
+            target,
+            rel_type_id,
+            request.rel_properties.clone(),
+        ));
+        self.rows
+            .push(merge_relationship_row(source, relationship, target, true));
+        Ok(())
+    }
+
+    fn stage_create_connected_nodes(&mut self, request: ConnectedNodesCreate) {
+        let source_label_id = self
+            .working_catalog
+            .get_or_create_label(&request.source_label);
+        let target_label_id = self
+            .working_catalog
+            .get_or_create_label(&request.target_label);
+        let rel_type_id = self
+            .working_catalog
+            .get_or_create_rel_type(&request.rel_type);
+        let source_properties = request.source_properties.clone();
+        let target_properties = request.target_properties.clone();
+        let rel_properties = request.rel_properties.clone();
+        let source = NodeId(self.next_node_id);
+        let target = NodeId(self.next_node_id + 1);
+        let relationship = RelId(self.next_rel_id);
+        self.next_node_id += 2;
+        self.next_rel_id += 1;
+        self.ops.push(WalOp::CreateNode {
+            id: source,
+            label: request.source_label,
+            properties: request.source_properties,
+        });
+        self.ops.push(WalOp::CreateNode {
+            id: target,
+            label: request.target_label,
+            properties: request.target_properties,
+        });
+        self.ops.push(WalOp::CreateRelationship {
+            id: relationship,
+            source,
+            target,
+            rel_type: request.rel_type,
+            properties: request.rel_properties,
+        });
+        self.pending_relationships.push((
+            relationship,
+            source,
+            target,
+            rel_type_id,
+            rel_properties,
+        ));
+        self.pending_nodes
+            .push((source, source_label_id, source_properties));
+        self.pending_nodes
+            .push((target, target_label_id, target_properties));
+        self.rows.push(BTreeMap::from([
+            ("source_node_id".to_string(), Value::Int(source.0 as i64)),
+            ("target_node_id".to_string(), Value::Int(target.0 as i64)),
+            ("rel_id".to_string(), Value::Int(relationship.0 as i64)),
+        ]));
+    }
+
+    fn stage_set_node_properties(
+        &mut self,
+        store: &GraphStore,
+        catalog: &Catalog,
+        label: &str,
+        filter: Option<&PropertyFilter>,
+        assignments: &[NodeSetAssignment],
+    ) -> Result<()> {
+        let label_id = optional_label_id(&self.working_catalog, label);
+        if label.is_empty() || label_id.is_some() {
+            store.apply_set_node_properties_mutation(
+                catalog,
+                &mut self.ops,
+                &mut self.rows,
+                &mut self.pending_nodes,
+                label_id,
+                filter,
+                assignments,
+                self.limits,
+            )?;
+        }
+        Ok(())
+    }
+
+    fn stage_set_matched_nodes(
+        &mut self,
+        store: &GraphStore,
+        catalog: &Catalog,
+        nodes: Vec<MatchedNodeSet>,
+    ) -> Result<()> {
+        let mut selected: Vec<std::sync::Arc<Vec<NodeId>>> = Vec::with_capacity(nodes.len());
+        for (index, node) in nodes.iter().enumerate() {
+            // Resolve identical selectors once against the pre-write
+            // snapshot. Share ID storage across ordered SET groups.
+            if let Some(previous) = nodes[..index]
+                .iter()
+                .position(|previous| previous.label == node.label && previous.filter == node.filter)
+            {
+                selected.push(std::sync::Arc::clone(&selected[previous]));
+                continue;
+            }
+            let label = optional_label_id(&self.working_catalog, &node.label);
+            if !node.label.is_empty() && label.is_none() {
+                selected.clear();
+                break;
+            }
+            let mut ids = store.matching_node_ids_bounded_indexed(
+                Some(catalog),
+                label,
+                node.filter.as_ref(),
+                self.limits.max_affected_rows.get(),
+                "max_mutation_affected_rows",
+            )?;
+            ids.extend(GraphStore::pending_node_ids_matching(
+                label,
+                node.filter.as_ref(),
+                &self.pending_nodes,
+            ));
+            if ids.is_empty() {
+                selected.clear();
+                break;
+            }
+            selected.push(std::sync::Arc::new(ids));
+        }
+        if selected.len() == nodes.len() {
+            for (node, ids) in nodes.iter().zip(selected) {
+                if node.assignments.is_empty() {
+                    continue;
+                }
+                let assignments = node
+                    .assignments
+                    .iter()
+                    .map(|(property, value)| NodeSetAssignment {
+                        property: property.clone(),
+                        value: NodeSetValue::Value(value.clone()),
+                    })
+                    .collect::<Vec<_>>();
+                store.apply_set_node_properties_mutation(
+                    catalog,
+                    &mut self.ops,
+                    &mut self.rows,
+                    &mut self.pending_nodes,
+                    None,
+                    Some(&PropertyFilter::IdIn {
+                        values: ids.iter().map(|id| Value::Int(id.0 as i64)).collect(),
+                    }),
+                    &assignments,
+                    self.limits,
+                )?;
+            }
+        }
+        Ok(())
+    }
+
+    fn stage_set_entity_properties(
+        &mut self,
+        store: &GraphStore,
+        updates: Vec<EntityPropertyUpdate>,
+    ) -> Result<()> {
+        for update in updates {
+            ensure_additional_mutation_limits(
+                self.ops.len(),
+                self.rows.len(),
+                update.assignments.len(),
+                1,
+                self.limits,
+            )?;
+            match update.entity {
+                MutationEntity::Node(id) => {
+                    let assignments = update
+                        .assignments
+                        .into_iter()
+                        .map(|(property, value)| NodeSetAssignment {
+                            property,
+                            value: NodeSetValue::Value(value),
+                        })
+                        .collect::<Vec<_>>();
+                    if pending_node_index(&self.pending_nodes, id).is_some() {
+                        GraphStore::apply_pending_node_assignments(
+                            &mut self.ops,
+                            &mut self.pending_nodes,
+                            id,
+                            &assignments,
+                        )?;
+                    } else {
+                        self.ops
+                            .extend(store.node_set_property_ops(&[id], &assignments)?);
+                    }
+                    self.rows.push(BTreeMap::from([(
+                        "node_id".to_string(),
+                        Value::Int(id.0 as i64),
+                    )]));
+                }
+                MutationEntity::Relationship(id) => {
+                    if let Some(pending) = self
+                        .pending_relationships
+                        .iter_mut()
+                        .find(|pending| pending.0 == id)
+                    {
+                        for (property, value) in update.assignments {
+                            pending.4.insert(property.clone(), value.clone());
+                            apply_pending_relationship_property(
+                                &mut self.ops,
+                                id,
+                                &property,
+                                value,
+                            );
+                        }
+                    } else {
+                        if store.relationship_owned(id)?.is_none() {
+                            return Err(HawDBError::Storage(format!(
+                                "relationship {} disappeared during property update",
+                                id.0
+                            )));
+                        }
+                        self.ops
+                            .extend(update.assignments.into_iter().map(|(property, value)| {
+                                WalOp::SetRelationshipProperty {
+                                    id,
+                                    property,
+                                    value,
+                                }
+                            }));
+                    }
+                    self.rows.push(BTreeMap::from([(
+                        "rel_id".to_string(),
+                        Value::Int(id.0 as i64),
+                    )]));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn stage_set_relationship_properties(
+        &mut self,
+        store: &GraphStore,
+        update: RelationshipPropertiesUpdate,
+    ) -> Result<()> {
+        apply_set_relationship_properties_mutation(
+            store,
+            &self.working_catalog,
+            &mut self.ops,
+            &mut self.rows,
+            &self.pending_nodes,
+            &mut self.pending_relationships,
+            update,
+            self.limits,
+        )
+    }
+
+    fn stage_delete_node(
+        &mut self,
+        store: &GraphStore,
+        catalog: &Catalog,
+        label: &str,
+        filter: Option<&PropertyFilter>,
+        detach: bool,
+    ) -> Result<()> {
+        let label_id = optional_label_id(&self.working_catalog, label);
+        if label.is_empty() || label_id.is_some() {
+            let committed_ids = store.matching_node_ids_bounded_indexed(
+                Some(catalog),
+                label_id,
+                filter,
+                remaining_mutation_affected_rows(self.rows.len(), self.limits)?,
+                "max_mutation_affected_rows",
+            )?;
+            let pending_ids =
+                GraphStore::pending_node_ids_matching(label_id, filter, &self.pending_nodes);
+            let mut delete_ids = committed_ids.clone();
+            delete_ids.extend(pending_ids.iter().copied());
+            let incident_pending_relationship_ids =
+                pending_relationship_ids_for_nodes(&self.pending_relationships, &delete_ids);
+            if !detach && !incident_pending_relationship_ids.is_empty() {
+                let id = delete_ids.first().copied().unwrap_or(NodeId(0));
+                return Err(HawDBError::Storage(format!(
+                    "node {} has relationships; use DETACH DELETE",
+                    id.0
+                )));
+            }
+            ensure_additional_mutation_limits(
+                self.ops.len(),
+                self.rows.len(),
+                0,
+                delete_ids.len(),
+                self.limits,
+            )?;
+            let delete_ops = store.delete_node_ops_bounded(
+                &committed_ids,
+                detach,
+                remaining_mutation_operations(self.ops.len(), self.limits)?,
+            )?;
+            if detach {
+                for relationship_id in incident_pending_relationship_ids {
+                    remove_pending_relationship(
+                        &mut self.ops,
+                        &mut self.pending_relationships,
+                        relationship_id,
+                    );
+                }
+            }
+            for id in &pending_ids {
+                remove_pending_node(&mut self.ops, &mut self.pending_nodes, *id);
+            }
+            for id in delete_ids {
+                self.rows.push(BTreeMap::from([(
+                    "node_id".to_string(),
+                    Value::Int(id.0 as i64),
+                )]));
+            }
+            self.ops.extend(delete_ops);
+        }
+        Ok(())
+    }
+
+    fn stage_delete_relationship(
+        &mut self,
+        store: &GraphStore,
+        catalog: &Catalog,
+        input: DeleteRelationshipInput,
+    ) -> Result<()> {
+        let DeleteRelationshipInput {
+            source_label,
+            filter,
+            rel_type,
+            target_label,
+            target_filter,
+            rel_filter,
+        } = input;
+        let (Some(source_label_id), Some(target_label_id), Some(rel_type_id)) = (
+            endpoint_label_id(&self.working_catalog, &source_label),
+            endpoint_label_id(&self.working_catalog, &target_label),
+            self.working_catalog.rel_type_id(&rel_type),
+        ) else {
+            return Ok(());
+        };
+        // `None`: an unconstrained source matches every relationship.
+        let source_ids = (source_label_id.is_some() || filter.is_some())
+            .then(|| {
+                store.matching_node_ids_with_pending_bounded_indexed(
+                    Some(catalog),
+                    source_label_id,
+                    filter.as_ref(),
+                    &self.pending_nodes,
+                    remaining_mutation_affected_rows(self.rows.len(), self.limits)?,
+                    "max_mutation_affected_rows",
+                )
+            })
+            .transpose()?
+            .map(|ids| ids.into_iter().collect::<BTreeSet<_>>());
+        let source_matches =
+            |source: &NodeId| source_ids.as_ref().is_none_or(|ids| ids.contains(source));
+        let target_ids = target_filter
+            .as_ref()
+            .map(|filter| {
+                store
+                    .matching_node_ids_with_pending_bounded_indexed(
+                        Some(catalog),
+                        target_label_id,
+                        Some(filter),
+                        &self.pending_nodes,
+                        remaining_mutation_affected_rows(self.rows.len(), self.limits)?,
+                        "max_mutation_affected_rows",
+                    )
+                    .map(|ids| ids.into_iter().collect::<BTreeSet<_>>())
+            })
+            .transpose()?;
+        if target_ids.as_ref().is_some_and(BTreeSet::is_empty) {
+            return Ok(());
+        }
+        for relationship in store.relationship_records_owned() {
+            let relationship = relationship?;
+            if relationship.rel_type != rel_type_id || !source_matches(&relationship.source) {
+                continue;
+            }
+            if rel_filter
+                .as_ref()
+                .map(|filter| {
+                    !property_filter_matches(filter, relationship.id.0, &relationship.properties)
+                })
+                .unwrap_or(false)
+            {
+                continue;
+            }
+            let target_matches = store
+                .node_owned(relationship.target)?
+                .map(|target| {
+                    target_label_id.is_none_or(|label| target.labels.contains(&label))
+                        && target_ids
+                            .as_ref()
+                            .map(|ids| ids.contains(&relationship.target))
+                            .unwrap_or(true)
+                })
+                .unwrap_or(false);
+            if target_matches {
+                ensure_additional_mutation_limits(
+                    self.ops.len(),
+                    self.rows.len(),
+                    1,
+                    1,
+                    self.limits,
+                )?;
+                self.ops.push(WalOp::DeleteRelationship {
+                    id: relationship.id,
+                });
+                self.rows.push(BTreeMap::from([(
+                    "rel_id".to_string(),
+                    Value::Int(relationship.id.0 as i64),
+                )]));
+            }
+        }
+        let mut pending_delete_ids = Vec::new();
+        for (relationship_id, source, target, pending_rel_type_id, properties) in
+            &self.pending_relationships
+        {
+            if *pending_rel_type_id != rel_type_id
+                || !source_matches(source)
+                || rel_filter.as_ref().is_some_and(|filter| {
+                    !property_filter_matches(filter, relationship_id.0, properties)
+                })
+                || !node_matches_label_and_filter(
+                    store,
+                    &self.pending_nodes,
+                    *target,
+                    target_label_id,
+                    target_filter.as_ref(),
+                )?
+            {
+                continue;
+            }
+            pending_delete_ids.push(*relationship_id);
+        }
+        for relationship_id in pending_delete_ids {
+            ensure_additional_mutation_limits(self.ops.len(), self.rows.len(), 0, 1, self.limits)?;
+            remove_pending_relationship(
+                &mut self.ops,
+                &mut self.pending_relationships,
+                relationship_id,
+            );
+            self.rows.push(BTreeMap::from([(
+                "rel_id".to_string(),
+                Value::Int(relationship_id.0 as i64),
+            )]));
+        }
+        Ok(())
+    }
+
+    fn stage_delete_relationship_target_nodes(
+        &mut self,
+        store: &GraphStore,
+        request: RelationshipTargetNodeDelete,
+    ) -> Result<()> {
+        let ids = store.relationship_target_node_ids_with_pending_bounded(
+            &self.working_catalog,
+            &request,
+            &self.pending_nodes,
+            &self.pending_relationships,
+            remaining_mutation_affected_rows(self.rows.len(), self.limits)?,
+        )?;
+        let mut committed_ids = Vec::new();
+        for id in &ids {
+            if store.node_owned(*id)?.is_some() {
+                committed_ids.push(*id);
+            }
+        }
+        let pending_ids = ids
+            .iter()
+            .copied()
+            .filter(|id| pending_node_index(&self.pending_nodes, *id).is_some())
+            .collect::<Vec<_>>();
+        let incident_pending_relationship_ids =
+            pending_relationship_ids_for_nodes(&self.pending_relationships, &ids);
+        if !request.detach && !incident_pending_relationship_ids.is_empty() {
+            let id = ids.first().copied().unwrap_or(NodeId(0));
+            return Err(HawDBError::Storage(format!(
+                "node {} has relationships; use DETACH DELETE",
+                id.0
+            )));
+        }
+        ensure_additional_mutation_limits(
+            self.ops.len(),
+            self.rows.len(),
+            0,
+            ids.len(),
+            self.limits,
+        )?;
+        let delete_ops = store.delete_node_ops_bounded(
+            &committed_ids,
+            request.detach,
+            remaining_mutation_operations(self.ops.len(), self.limits)?,
+        )?;
+        if request.detach {
+            for relationship_id in incident_pending_relationship_ids {
+                remove_pending_relationship(
+                    &mut self.ops,
+                    &mut self.pending_relationships,
+                    relationship_id,
+                );
+            }
+        }
+        for id in &pending_ids {
+            remove_pending_node(&mut self.ops, &mut self.pending_nodes, *id);
+        }
+        self.ops.extend(delete_ops);
+        self.rows.extend(
+            ids.into_iter()
+                .map(|id| BTreeMap::from([("node_id".to_string(), Value::Int(id.0 as i64))])),
+        );
+        Ok(())
+    }
+
+    fn stage_create_relationships_between_matches(
+        &mut self,
+        store: &GraphStore,
+        catalog: &Catalog,
+        request: MatchedRelationshipCreate,
+    ) -> Result<()> {
+        let source_label_id = optional_label_id(&self.working_catalog, &request.source_label);
+        let target_label_id = optional_label_id(&self.working_catalog, &request.target_label);
+        if (!request.source_label.is_empty() && source_label_id.is_none())
+            || (!request.target_label.is_empty() && target_label_id.is_none())
+        {
+            return Ok(());
+        }
+        let rel_type_id = self
+            .working_catalog
+            .get_or_create_rel_type(&request.rel_type);
+        let remaining_rows = remaining_mutation_affected_rows(self.rows.len(), self.limits)?;
+        let sources = store.matching_node_ids_with_pending_bounded_indexed(
+            Some(catalog),
+            source_label_id,
+            request.source_filter.as_ref(),
+            &self.pending_nodes,
+            remaining_rows,
+            "max_mutation_affected_rows",
+        )?;
+        let targets = store.matching_node_ids_with_pending_bounded_indexed(
+            Some(catalog),
+            target_label_id,
+            request.target_filter.as_ref(),
+            &self.pending_nodes,
+            remaining_rows,
+            "max_mutation_affected_rows",
+        )?;
+        let pair_count = sources.len().checked_mul(targets.len()).ok_or_else(|| {
+            HawDBError::Execution("mutation Cartesian product overflow".to_string())
+        })?;
+        ensure_additional_mutation_limits(
+            self.ops.len(),
+            self.rows.len(),
+            pair_count,
+            pair_count,
+            self.limits,
+        )?;
+        for source in sources {
+            for target in &targets {
+                let relationship = RelId(self.next_rel_id);
+                self.next_rel_id += 1;
+                self.ops.push(WalOp::CreateRelationship {
+                    id: relationship,
+                    source,
+                    target: *target,
+                    rel_type: request.rel_type.clone(),
+                    properties: request.rel_properties.clone(),
+                });
+                self.pending_relationships.push((
+                    relationship,
+                    source,
+                    *target,
+                    rel_type_id,
+                    request.rel_properties.clone(),
+                ));
+                self.rows.push(BTreeMap::from([
+                    ("source_node_id".to_string(), Value::Int(source.0 as i64)),
+                    ("target_node_id".to_string(), Value::Int(target.0 as i64)),
+                    ("rel_id".to_string(), Value::Int(relationship.0 as i64)),
+                ]));
+            }
+        }
+        Ok(())
+    }
+
+    fn stage_merge_relationships_between_matches(
+        &mut self,
+        store: &GraphStore,
+        catalog: &Catalog,
+        request: MatchedRelationshipMerge,
+    ) -> Result<()> {
+        let source_label_id = optional_label_id(&self.working_catalog, &request.source_label);
+        let target_label_id = optional_label_id(&self.working_catalog, &request.target_label);
+        if (!request.source_label.is_empty() && source_label_id.is_none())
+            || (!request.target_label.is_empty() && target_label_id.is_none())
+        {
+            return Ok(());
+        }
+        let rel_type_id = self
+            .working_catalog
+            .get_or_create_rel_type(&request.rel_type);
+        let remaining_rows = remaining_mutation_affected_rows(self.rows.len(), self.limits)?;
+        let sources = store.matching_node_ids_with_pending_bounded_indexed(
+            Some(catalog),
+            source_label_id,
+            request.source_filter.as_ref(),
+            &self.pending_nodes,
+            remaining_rows,
+            "max_mutation_affected_rows",
+        )?;
+        let targets = store.matching_node_ids_with_pending_bounded_indexed(
+            Some(catalog),
+            target_label_id,
+            request.target_filter.as_ref(),
+            &self.pending_nodes,
+            remaining_rows,
+            "max_mutation_affected_rows",
+        )?;
+        let pair_count = sources.len().checked_mul(targets.len()).ok_or_else(|| {
+            HawDBError::Execution("mutation Cartesian product overflow".to_string())
+        })?;
+        ensure_additional_mutation_limits(
+            self.ops.len(),
+            self.rows.len(),
+            pair_count,
+            pair_count,
+            self.limits,
+        )?;
+        for source in sources {
+            for target in &targets {
+                let current = store.find_relationship_by_property_subset(
+                    source,
+                    *target,
+                    rel_type_id,
+                    &request.rel_match_properties,
+                )?;
+                let pending = if current.is_some() {
+                    None
+                } else if self.index_pending_merges {
+                    self.pending_merge_index
+                        .get(&(source, *target, rel_type_id))
+                        .and_then(|indices| {
+                            indices.iter().find_map(|index| {
+                                let (id, _, _, _, properties) = &self.pending_relationships[*index];
+                                properties_contain_all(properties, &request.rel_match_properties)
+                                    .then_some(*id)
+                            })
+                        })
+                } else {
+                    self.find_pending_relationship_subset(
+                        source,
+                        *target,
+                        rel_type_id,
+                        &request.rel_match_properties,
+                    )
+                };
+                if let Some(relationship) = current.or(pending) {
+                    if !request.on_match_assignments.is_empty() {
+                        apply_relationship_on_match_assignments(
+                            store,
+                            &mut self.ops,
+                            &mut self.pending_relationships,
+                            relationship,
+                            current.is_some(),
+                            &request.on_match_assignments,
+                            self.limits,
+                        )?;
+                    }
+                    self.rows.push(BTreeMap::from([
+                        ("source_node_id".to_string(), Value::Int(source.0 as i64)),
+                        ("target_node_id".to_string(), Value::Int(target.0 as i64)),
+                        ("rel_id".to_string(), Value::Int(relationship.0 as i64)),
+                        ("created".to_string(), Value::Bool(false)),
+                    ]));
+                    continue;
+                }
+                let relationship = RelId(self.next_rel_id);
+                self.next_rel_id += 1;
+                let mut properties = request.rel_match_properties.clone();
+                for (property, value) in &request.on_create_properties {
+                    properties.insert(property.clone(), value.clone());
+                }
+                self.ops.push_create(
+                    WalOp::CreateRelationship {
+                        id: relationship,
+                        source,
+                        target: *target,
+                        rel_type: request.rel_type.clone(),
+                        properties: properties.clone(),
+                    },
+                    request.rel_match_properties.len() + request.on_create_properties.len(),
+                );
+                self.pending_relationships.push((
+                    relationship,
+                    source,
+                    *target,
+                    rel_type_id,
+                    properties,
+                ));
+                if self.index_pending_merges {
+                    self.pending_merge_index
+                        .entry((source, *target, rel_type_id))
+                        .or_default()
+                        .push(self.pending_relationships.len() - 1);
+                }
+                self.rows.push(BTreeMap::from([
+                    ("source_node_id".to_string(), Value::Int(source.0 as i64)),
+                    ("target_node_id".to_string(), Value::Int(target.0 as i64)),
+                    ("rel_id".to_string(), Value::Int(relationship.0 as i64)),
+                    ("created".to_string(), Value::Bool(true)),
+                ]));
+            }
+        }
+        Ok(())
+    }
+
+    fn stage_merge_relationships_to_matched_target(
+        &mut self,
+        store: &GraphStore,
+        catalog: &Catalog,
+        request: MatchedRelationshipRetargetMerge,
+    ) -> Result<()> {
+        let source_label_id = optional_label_id(&self.working_catalog, &request.source_label);
+        if !request.source_label.is_empty() && source_label_id.is_none() {
+            return Ok(());
+        }
+        let Some(old_target_label_id) =
+            endpoint_label_id(&self.working_catalog, &request.old_target_label)
+        else {
+            return Ok(());
+        };
+        let Some(new_target_label_id) =
+            endpoint_label_id(&self.working_catalog, &request.new_target_label)
+        else {
+            return Ok(());
+        };
+        let Some(old_rel_type_id) = self.working_catalog.rel_type_id(&request.old_rel_type) else {
+            return Ok(());
+        };
+        let new_rel_type_id = self
+            .working_catalog
+            .get_or_create_rel_type(&request.new_rel_type);
+        let remaining_rows = remaining_mutation_affected_rows(self.rows.len(), self.limits)?;
+        let source_ids = relationships_with_pending_matching_bounded(
+            store,
+            &self.pending_nodes,
+            &self.pending_relationships,
+            RelationshipMatchRequest {
+                rel_type_id: old_rel_type_id,
+                source_label_id,
+                source_filter: request.source_filter.as_ref(),
+                target_label_id: old_target_label_id,
+                target_filter: request.old_target_filter.as_ref(),
+                rel_properties: &request.old_rel_filter,
+            },
+            remaining_rows,
+        )?
+        .into_iter()
+        .map(|relationship| relationship.source)
+        .collect::<BTreeSet<_>>();
+        let target_ids = store.matching_node_ids_with_pending_bounded_indexed(
+            Some(catalog),
+            new_target_label_id,
+            request.new_target_filter.as_ref(),
+            &self.pending_nodes,
+            remaining_rows,
+            "max_mutation_affected_rows",
+        )?;
+        self.stage_merge_relationship_pairs(
+            store,
+            source_ids,
+            target_ids.iter().copied(),
+            MergeRelationshipPairSpec {
+                rel_type: &request.new_rel_type,
+                rel_type_id: new_rel_type_id,
+                match_properties: &request.new_rel_match_properties,
+                on_create_properties: &request.on_create_properties,
+            },
+        )
+    }
+
+    fn stage_merge_relationships_from_matched_target(
+        &mut self,
+        store: &GraphStore,
+        catalog: &Catalog,
+        request: MatchedRelationshipSourceRetargetMerge,
+    ) -> Result<()> {
+        let old_source_label_id =
+            optional_label_id(&self.working_catalog, &request.old_source_label);
+        if !request.old_source_label.is_empty() && old_source_label_id.is_none() {
+            return Ok(());
+        }
+        let Some(old_target_label_id) =
+            endpoint_label_id(&self.working_catalog, &request.old_target_label)
+        else {
+            return Ok(());
+        };
+        let new_source_label_id =
+            optional_label_id(&self.working_catalog, &request.new_source_label);
+        if !request.new_source_label.is_empty() && new_source_label_id.is_none() {
+            return Ok(());
+        }
+        let Some(old_rel_type_id) = self.working_catalog.rel_type_id(&request.old_rel_type) else {
+            return Ok(());
+        };
+        let new_rel_type_id = self
+            .working_catalog
+            .get_or_create_rel_type(&request.new_rel_type);
+        let remaining_rows = remaining_mutation_affected_rows(self.rows.len(), self.limits)?;
+        let target_ids = relationships_with_pending_matching_bounded(
+            store,
+            &self.pending_nodes,
+            &self.pending_relationships,
+            RelationshipMatchRequest {
+                rel_type_id: old_rel_type_id,
+                source_label_id: old_source_label_id,
+                source_filter: request.old_source_filter.as_ref(),
+                target_label_id: old_target_label_id,
+                target_filter: request.old_target_filter.as_ref(),
+                rel_properties: &request.old_rel_filter,
+            },
+            remaining_rows,
+        )?
+        .into_iter()
+        .map(|relationship| relationship.target)
+        .collect::<BTreeSet<_>>();
+        let source_ids = store.matching_node_ids_with_pending_bounded_indexed(
+            Some(catalog),
+            new_source_label_id,
+            request.new_source_filter.as_ref(),
+            &self.pending_nodes,
+            remaining_rows,
+            "max_mutation_affected_rows",
+        )?;
+        self.stage_merge_relationship_pairs(
+            store,
+            source_ids,
+            target_ids.iter().copied(),
+            MergeRelationshipPairSpec {
+                rel_type: &request.new_rel_type,
+                rel_type_id: new_rel_type_id,
+                match_properties: &request.new_rel_match_properties,
+                on_create_properties: &request.on_create_properties,
+            },
+        )
+    }
+
+    fn stage_merge_relationship_pairs<S, T>(
+        &mut self,
+        store: &GraphStore,
+        sources: S,
+        targets: T,
+        spec: MergeRelationshipPairSpec<'_>,
+    ) -> Result<()>
+    where
+        S: IntoIterator<Item = NodeId>,
+        S::IntoIter: ExactSizeIterator,
+        T: IntoIterator<Item = NodeId>,
+        T::IntoIter: ExactSizeIterator + Clone,
+    {
+        let sources = sources.into_iter();
+        let targets = targets.into_iter();
+        let pair_count = sources.len().checked_mul(targets.len()).ok_or_else(|| {
+            HawDBError::Execution("mutation Cartesian product overflow".to_string())
+        })?;
+        ensure_additional_mutation_limits(
+            self.ops.len(),
+            self.rows.len(),
+            pair_count,
+            pair_count,
+            self.limits,
+        )?;
+        for source in sources {
+            for target in targets.clone() {
+                let current = store.find_relationship_by_property_subset(
+                    source,
+                    target,
+                    spec.rel_type_id,
+                    spec.match_properties,
+                )?;
+                let pending = self.find_pending_relationship_subset(
+                    source,
+                    target,
+                    spec.rel_type_id,
+                    spec.match_properties,
+                );
+                if let Some(relationship) = current.or(pending) {
+                    self.rows.push(BTreeMap::from([
+                        ("source_node_id".to_string(), Value::Int(source.0 as i64)),
+                        ("target_node_id".to_string(), Value::Int(target.0 as i64)),
+                        ("rel_id".to_string(), Value::Int(relationship.0 as i64)),
+                        ("created".to_string(), Value::Bool(false)),
+                    ]));
+                    continue;
+                }
+                let relationship = RelId(self.next_rel_id);
+                self.next_rel_id += 1;
+                let mut properties = spec.match_properties.clone();
+                properties.extend(spec.on_create_properties.clone());
+                self.ops.push_create(
+                    WalOp::CreateRelationship {
+                        id: relationship,
+                        source,
+                        target,
+                        rel_type: spec.rel_type.to_string(),
+                        properties: properties.clone(),
+                    },
+                    spec.match_properties.len() + spec.on_create_properties.len(),
+                );
+                self.pending_relationships.push((
+                    relationship,
+                    source,
+                    target,
+                    spec.rel_type_id,
+                    properties,
+                ));
+                self.rows.push(BTreeMap::from([
+                    ("source_node_id".to_string(), Value::Int(source.0 as i64)),
+                    ("target_node_id".to_string(), Value::Int(target.0 as i64)),
+                    ("rel_id".to_string(), Value::Int(relationship.0 as i64)),
+                    ("created".to_string(), Value::Bool(true)),
+                ]));
+            }
+        }
+        Ok(())
+    }
+
+    fn stage_merge_relationships_from_matched_relationships(
+        &mut self,
+        store: &GraphStore,
+        request: MatchedRelationshipCopyMerge,
+    ) -> Result<()> {
+        let source_label_id = optional_label_id(&self.working_catalog, &request.source_label);
+        let target_label_id = optional_label_id(&self.working_catalog, &request.target_label);
+        if (!request.source_label.is_empty() && source_label_id.is_none())
+            || (!request.target_label.is_empty() && target_label_id.is_none())
+        {
+            return Ok(());
+        }
+        let Some(old_rel_type_id) = self.working_catalog.rel_type_id(&request.old_rel_type) else {
+            return Ok(());
+        };
+        let new_rel_type_id = self
+            .working_catalog
+            .get_or_create_rel_type(&request.new_rel_type);
+        let old_relationships = relationships_with_pending_matching_bounded(
+            store,
+            &self.pending_nodes,
+            &self.pending_relationships,
+            RelationshipMatchRequest {
+                rel_type_id: old_rel_type_id,
+                source_label_id,
+                source_filter: request.source_filter.as_ref(),
+                target_label_id,
+                target_filter: request.target_filter.as_ref(),
+                rel_properties: &request.old_rel_filter,
+            },
+            remaining_mutation_affected_rows(self.rows.len(), self.limits)?,
+        )?;
+        ensure_additional_mutation_limits(
+            self.ops.len(),
+            self.rows.len(),
+            old_relationships.len(),
+            old_relationships.len(),
+            self.limits,
+        )?;
+        for old_relationship in old_relationships {
+            let current = store.find_relationship_by_property_subset(
+                old_relationship.source,
+                old_relationship.target,
+                new_rel_type_id,
+                &request.new_rel_match_properties,
+            )?;
+            let pending = self.find_pending_relationship_subset(
+                old_relationship.source,
+                old_relationship.target,
+                new_rel_type_id,
+                &request.new_rel_match_properties,
+            );
+            if let Some(relationship) = current.or(pending) {
+                self.rows.push(BTreeMap::from([
+                    (
+                        "source_node_id".to_string(),
+                        Value::Int(old_relationship.source.0 as i64),
+                    ),
+                    (
+                        "target_node_id".to_string(),
+                        Value::Int(old_relationship.target.0 as i64),
+                    ),
+                    ("rel_id".to_string(), Value::Int(relationship.0 as i64)),
+                    ("created".to_string(), Value::Bool(false)),
+                ]));
+                continue;
+            }
+            let relationship = RelId(self.next_rel_id);
+            self.next_rel_id += 1;
+            let mut properties = request.new_rel_match_properties.clone();
+            for (property, value) in &request.on_create_properties {
+                let value = match value {
+                    RelationshipOnCreatePropertyValue::Value(value) => value.clone(),
+                    RelationshipOnCreatePropertyValue::MatchedRelationshipProperty { property } => {
+                        old_relationship
+                            .properties
+                            .get(property)
+                            .cloned()
+                            .unwrap_or(Value::Null)
+                    }
+                };
+                properties.insert(property.clone(), value);
+            }
+            self.ops.push_create(
+                WalOp::CreateRelationship {
+                    id: relationship,
+                    source: old_relationship.source,
+                    target: old_relationship.target,
+                    rel_type: request.new_rel_type.clone(),
+                    properties: properties.clone(),
+                },
+                request.new_rel_match_properties.len() + request.on_create_properties.len(),
+            );
+            self.pending_relationships.push((
+                relationship,
+                old_relationship.source,
+                old_relationship.target,
+                new_rel_type_id,
+                properties,
+            ));
+            self.rows.push(BTreeMap::from([
+                (
+                    "source_node_id".to_string(),
+                    Value::Int(old_relationship.source.0 as i64),
+                ),
+                (
+                    "target_node_id".to_string(),
+                    Value::Int(old_relationship.target.0 as i64),
+                ),
+                ("rel_id".to_string(), Value::Int(relationship.0 as i64)),
+                ("created".to_string(), Value::Bool(true)),
+            ]));
+        }
+        Ok(())
+    }
+
+    fn find_pending_relationship_exact(
+        &self,
+        source: NodeId,
+        target: NodeId,
+        rel_type_id: RelTypeId,
+        match_properties: &BTreeMap<String, Value>,
+    ) -> Option<RelId> {
+        self.pending_relationships
+            .iter()
+            .find(
+                |(_, pending_source, pending_target, pending_type, properties)| {
+                    *pending_source == source
+                        && *pending_target == target
+                        && *pending_type == rel_type_id
+                        && properties == match_properties
+                },
+            )
+            .map(|(id, _, _, _, _)| *id)
+    }
+
+    fn find_pending_relationship_subset(
+        &self,
+        source: NodeId,
+        target: NodeId,
+        rel_type_id: RelTypeId,
+        match_properties: &BTreeMap<String, Value>,
+    ) -> Option<RelId> {
+        self.pending_relationships
+            .iter()
+            .find(
+                |(_, pending_source, pending_target, pending_type, properties)| {
+                    *pending_source == source
+                        && *pending_target == target
+                        && *pending_type == rel_type_id
+                        && properties_contain_all(properties, match_properties)
+                },
+            )
+            .map(|(id, _, _, _, _)| *id)
     }
 }
 
