@@ -2714,6 +2714,74 @@ impl GraphStore {
         }
     }
 
+    pub fn disk_capacity_policy(&self) -> Option<hawdb_storage::pressure::DiskCapacityPolicy> {
+        self.durable
+            .as_ref()
+            .and_then(DurableStore::disk_capacity_policy)
+    }
+
+    pub fn set_disk_capacity_policy(
+        &mut self,
+        policy: Option<hawdb_storage::pressure::DiskCapacityPolicy>,
+    ) {
+        if let Some(durable) = &mut self.durable {
+            durable.set_disk_capacity_policy(policy);
+        }
+    }
+
+    pub fn set_disk_capacity_observer(
+        &self,
+        observer: Option<Arc<dyn hawdb_storage::pressure::DiskCapacityObserver>>,
+    ) {
+        if let Some(durable) = &self.durable {
+            durable.set_disk_capacity_observer(observer);
+        }
+    }
+
+    pub fn disk_capacity_snapshot(&self) -> Option<hawdb_storage::pressure::DiskCapacitySnapshot> {
+        self.durable
+            .as_ref()
+            .and_then(|durable| durable.disk_capacity_snapshot(0))
+    }
+
+    pub fn ensure_disk_capacity_admits_write(
+        &self,
+        operation: &str,
+        estimated_bytes: u64,
+    ) -> Result<()> {
+        if let Some(durable) = &self.durable {
+            durable.ensure_disk_capacity_admits_write(operation, estimated_bytes)?;
+        }
+        Ok(())
+    }
+
+    pub fn ensure_disk_capacity_admits_destination(
+        &self,
+        operation: &str,
+        destination: &Path,
+    ) -> Result<()> {
+        if let Some(durable) = &self.durable {
+            durable.ensure_disk_capacity_admits_destination(operation, destination)?;
+        }
+        Ok(())
+    }
+
+    #[cfg(feature = "test-support")]
+    #[doc(hidden)]
+    pub fn set_disk_capacity_sample_override(&mut self, sample: Option<Option<(u64, u64)>>) {
+        if let Some(durable) = &mut self.durable {
+            durable.disk_capacity_sample_override = sample;
+        }
+    }
+
+    #[cfg(feature = "test-support")]
+    #[doc(hidden)]
+    pub fn set_destination_capacity_sample_override(&mut self, sample: Option<Option<(u64, u64)>>) {
+        if let Some(durable) = &mut self.durable {
+            durable.destination_capacity_sample_override = sample;
+        }
+    }
+
     pub fn stable_id_mapping(&self) -> Result<StoreStableIdMapping> {
         self.durable.as_ref().map_or_else(
             || Ok((*self.stable_id_mapping).clone()),

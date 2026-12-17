@@ -311,6 +311,9 @@ void hawdb_boundary_profile_snapshot(struct BoundaryProfileSnapshot *out);
  * - `"release_mapped_pages_after_search": bool` (default false). Opt-in
  *   advisory release (`MADV_DONTNEED` on Unix) of clean resident pages mapped
  *   from immutable read-only vector artifacts after each vector search.
+ * - `"disk_capacity_policy": {"stop_percent", "warning_percent", "recovery_percent", "max_bytes"?} | null`
+ *   (default null). Opt-in volume free-space admission thresholds (`0 < stop <
+ *   warning < recovery <= 100` and optional nonzero `max_bytes` cap).
  *
  * A read that exceeds a budget fails (`read_budget_exceeded`, or
  * `resource_budget_exceeded` with a `resource_budget` object) rather than

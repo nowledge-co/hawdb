@@ -28,7 +28,8 @@
 
 pub use hawdb_core::error::{DiskCapacityError, DiskCapacityErrorKind, DiskCapacityRecovery};
 pub use hawdb_storage::pressure::{
-    DiskCapacityPolicy, DiskCapacitySnapshot, DiskCapacityState, DiskCapacityThresholds,
+    DiskCapacityObserver, DiskCapacityPolicy, DiskCapacitySnapshot, DiskCapacityState,
+    DiskCapacityThresholds, DiskCapacityTransition,
 };
 
 /// Opt-in prototypes awaiting full production and performance qualification.

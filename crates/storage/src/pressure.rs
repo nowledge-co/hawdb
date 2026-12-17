@@ -15,7 +15,8 @@
 use std::path::Path;
 pub(crate) mod disk_capacity;
 pub use disk_capacity::{
-    DiskCapacityPolicy, DiskCapacitySnapshot, DiskCapacityState, DiskCapacityThresholds,
+    DiskCapacityObserver, DiskCapacityPolicy, DiskCapacitySnapshot, DiskCapacityState,
+    DiskCapacityThresholds, DiskCapacityTransition,
 };
 
 pub const STORAGE_PRESSURE_SOFT_RATIO_PER_MILLION: u32 = 700_000;

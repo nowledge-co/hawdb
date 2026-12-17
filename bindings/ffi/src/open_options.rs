@@ -12,12 +12,12 @@
 
 use std::num::NonZeroUsize;
 
-use hawdb::{DurabilityPolicy, HawDBEmbeddedOpenOptions, RecoveryMode};
+use hawdb::{DiskCapacityPolicy, DurabilityPolicy, HawDBEmbeddedOpenOptions, RecoveryMode};
 
 use super::FfiError;
 
 /// Keys accepted by `hawdb_open`, in documentation order.
-pub(crate) const OPEN_OPTION_KEYS: [&str; 7] = [
+pub(crate) const OPEN_OPTION_KEYS: [&str; 8] = [
     "read_only",
     "durability",
     "max_read_result_rows",
@@ -25,6 +25,14 @@ pub(crate) const OPEN_OPTION_KEYS: [&str; 7] = [
     "max_read_result_payload_bytes",
     "relational_monotonic_append_fast_path",
     "release_mapped_pages_after_search",
+    "disk_capacity_policy",
+];
+
+const DISK_CAPACITY_POLICY_KEYS: [&str; 4] = [
+    "stop_percent",
+    "warning_percent",
+    "recovery_percent",
+    "max_bytes",
 ];
 
 /// Apply a parsed `options_json` object to `options`.
@@ -104,7 +112,64 @@ pub(crate) fn apply_open_options(
         options.config.release_mapped_pages_after_search =
             bool_option(value, "release_mapped_pages_after_search")?;
     }
+    if let Some(value) = object.get("disk_capacity_policy") {
+        options.config.disk_capacity_policy = disk_capacity_policy_option(value)?;
+    }
     Ok(())
+}
+
+fn disk_capacity_policy_option(
+    value: &serde_json::Value,
+) -> Result<Option<DiskCapacityPolicy>, FfiError> {
+    if value.is_null() {
+        return Ok(None);
+    }
+    let object = value.as_object().ok_or_else(|| {
+        FfiError::invalid("hawdb: \"disk_capacity_policy\" must be a JSON object or null")
+    })?;
+    if let Some(unknown) = object
+        .keys()
+        .find(|key| !DISK_CAPACITY_POLICY_KEYS.contains(&key.as_str()))
+    {
+        return Err(FfiError::invalid(format!(
+            "hawdb: unknown disk_capacity_policy option \"{unknown}\"; supported options are {}",
+            DISK_CAPACITY_POLICY_KEYS
+                .iter()
+                .map(|key| format!("\"{key}\""))
+                .collect::<Vec<_>>()
+                .join(", ")
+        )));
+    }
+    let stop_percent = required_u8_option(object, "stop_percent")?;
+    let warning_percent = required_u8_option(object, "warning_percent")?;
+    let recovery_percent = required_u8_option(object, "recovery_percent")?;
+    let max_bytes = match object.get("max_bytes") {
+        None => None,
+        Some(value) if value.is_null() => None,
+        Some(value) => Some(value.as_u64().ok_or_else(|| {
+            FfiError::invalid(
+                "hawdb: \"disk_capacity_policy.max_bytes\" must be a positive integer or null",
+            )
+        })?),
+    };
+    DiskCapacityPolicy::new(stop_percent, warning_percent, recovery_percent, max_bytes)
+        .map(Some)
+        .map_err(|message| FfiError::invalid(format!("hawdb: \"disk_capacity_policy\": {message}")))
+}
+
+fn required_u8_option(
+    object: &serde_json::Map<String, serde_json::Value>,
+    name: &str,
+) -> Result<u8, FfiError> {
+    object
+        .get(name)
+        .and_then(serde_json::Value::as_u64)
+        .and_then(|value| u8::try_from(value).ok())
+        .ok_or_else(|| {
+            FfiError::invalid(format!(
+                "hawdb: \"disk_capacity_policy.{name}\" must be an integer between 0 and 100"
+            ))
+        })
 }
 
 fn bool_option(value: &serde_json::Value, name: &str) -> Result<bool, FfiError> {

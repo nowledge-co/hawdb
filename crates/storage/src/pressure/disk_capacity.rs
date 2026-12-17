@@ -3,7 +3,7 @@
 
 //! Opt-in disk admission policy. No file is allocated or space reserved.
 use std::path::Path;
-use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::Arc;
 
 /// Percentages of the volume's total capacity, using caller-available bytes.
 /// The optional cap scales the entire band so recovery never exceeds the cap.
@@ -38,6 +38,22 @@ impl DiskCapacityPolicy {
             recovery_percent: recovery,
             max_bytes,
         })
+    }
+
+    pub const fn stop_percent(self) -> u8 {
+        self.stop_percent
+    }
+
+    pub const fn warning_percent(self) -> u8 {
+        self.warning_percent
+    }
+
+    pub const fn recovery_percent(self) -> u8 {
+        self.recovery_percent
+    }
+
+    pub const fn max_bytes(self) -> Option<u64> {
+        self.max_bytes
     }
 
     pub fn thresholds(self, total_bytes: u64) -> DiskCapacityThresholds {
@@ -91,22 +107,115 @@ impl DiskCapacitySnapshot {
     }
 }
 
-/// Cloned durable checkpoint owners share this state. It never clears poison.
+/// State transition emitted when a monitored store's [`DiskCapacityState`]
+/// changes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DiskCapacityTransition {
+    pub previous: DiskCapacityState,
+    pub current: DiskCapacityState,
+    pub snapshot: DiskCapacitySnapshot,
+}
+
+/// Receives state-transition notifications whenever a monitored store's
+/// [`DiskCapacityState`] changes (for example `Healthy -> Low`,
+/// `Low -> Stopped`, or `Stopped -> Healthy`).
+///
+/// Callbacks run synchronously outside HawDB's monitor lock on the thread that
+/// observed the transition. Implementations must be fast, non-blocking, and
+/// must not re-enter the database handle.
+pub trait DiskCapacityObserver: Send + Sync + std::fmt::Debug {
+    fn on_transition(&self, transition: DiskCapacityTransition);
+}
+
+fn decode_state(code: u8) -> DiskCapacityState {
+    match code {
+        1 => DiskCapacityState::Healthy,
+        2 => DiskCapacityState::Low,
+        3 => DiskCapacityState::Stopped,
+        _ => DiskCapacityState::Unknown,
+    }
+}
+
 #[derive(Debug, Default)]
-pub(crate) struct DiskCapacityMonitor(AtomicU8);
+struct DiskCapacityMonitorState {
+    state: u8,
+    policy_generation: u64,
+    observer: Option<Arc<dyn DiskCapacityObserver>>,
+}
+
+/// Cloned durable checkpoint owners share this state. It never clears poison.
+///
+/// `notify` serializes state transitions with observer delivery (keeping
+/// filesystem `statvfs` probes lock-free outside this monitor) so observers
+/// never receive transitions out of order or after a policy reset/disable.
+/// Lock order is strictly `notify -> inner`.
+#[derive(Debug, Default)]
+pub(crate) struct DiskCapacityMonitor {
+    notify: std::sync::Mutex<()>,
+    inner: std::sync::Mutex<DiskCapacityMonitorState>,
+}
 
 impl DiskCapacityMonitor {
+    pub(crate) fn set_observer(&self, observer: Option<Arc<dyn DiskCapacityObserver>>) {
+        let _notify = self
+            .notify
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        self.inner
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .observer = observer;
+    }
+
+    pub(crate) fn reset(&self) -> u64 {
+        let _notify = self
+            .notify
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let mut inner = self.inner.lock().unwrap_or_else(|error| error.into_inner());
+        inner.state = 0;
+        inner.policy_generation = inner.policy_generation.wrapping_add(1);
+        inner.policy_generation
+    }
+
     pub(crate) fn observe(
         &self,
         policy: DiskCapacityPolicy,
         sample: Option<(u64, u64)>,
     ) -> DiskCapacitySnapshot {
+        self.observe_inner(policy, None, sample)
+            .expect("unconditional observe always produces a snapshot")
+    }
+
+    pub(crate) fn observe_if_generation(
+        &self,
+        policy: DiskCapacityPolicy,
+        expected_generation: u64,
+        sample: Option<(u64, u64)>,
+    ) -> Option<DiskCapacitySnapshot> {
+        self.observe_inner(policy, Some(expected_generation), sample)
+    }
+
+    fn observe_inner(
+        &self,
+        policy: DiskCapacityPolicy,
+        expected_generation: Option<u64>,
+        sample: Option<(u64, u64)>,
+    ) -> Option<DiskCapacitySnapshot> {
         let sample = sample.filter(|(available, total)| *total > 0 && available <= total);
         let thresholds = sample.map_or(DiskCapacityThresholds::default(), |(_, total)| {
             policy.thresholds(total)
         });
-        let mut previous = self.0.load(Ordering::Acquire);
-        let current = loop {
+        let _notify = self
+            .notify
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let (previous, current, observer) = {
+            let mut inner = self.inner.lock().unwrap_or_else(|error| error.into_inner());
+            if expected_generation.is_some_and(|expected| inner.policy_generation != expected) {
+                return None;
+            }
+            let previous = inner.state;
             let next = match sample {
                 None => previous,
                 Some((available, _)) if available == 0 || available < thresholds.stop_bytes => 3,
@@ -115,26 +224,25 @@ impl DiskCapacityMonitor {
                 Some((available, _)) if previous == 2 && available < thresholds.recovery_bytes => 2,
                 Some(_) => 1,
             };
-            match self
-                .0
-                .compare_exchange_weak(previous, next, Ordering::AcqRel, Ordering::Acquire)
-            {
-                Ok(_) => break next,
-                Err(observed) => previous = observed,
-            }
+            inner.state = next;
+            let observer = (previous != next).then(|| inner.observer.clone()).flatten();
+            (previous, next, observer)
         };
-        DiskCapacitySnapshot {
-            state: match current {
-                1 => DiskCapacityState::Healthy,
-                2 => DiskCapacityState::Low,
-                3 => DiskCapacityState::Stopped,
-                _ => DiskCapacityState::Unknown,
-            },
+        let snapshot = DiskCapacitySnapshot {
+            state: decode_state(current),
             observation_known: sample.is_some(),
             available_bytes: sample.map(|(available, _)| available),
             total_bytes: sample.map(|(_, total)| total),
             thresholds,
+        };
+        if let Some(observer) = observer {
+            observer.on_transition(DiskCapacityTransition {
+                previous: decode_state(previous),
+                current: snapshot.state,
+                snapshot,
+            });
         }
+        Some(snapshot)
     }
 }
 
@@ -222,5 +330,228 @@ mod tests {
         assert!(sample(300).admits_mutation());
         assert!(!monitor.observe(policy, Some((1, 0))).admits_mutation());
         assert!(!monitor.observe(policy, Some((11, 10))).admits_mutation());
+    }
+
+    #[test]
+    fn observer_fires_only_on_state_transitions_and_reset_rearms_notification() {
+        use std::sync::Mutex;
+
+        #[derive(Debug, Default)]
+        struct RecordingObserver(Mutex<Vec<DiskCapacityTransition>>);
+
+        impl DiskCapacityObserver for RecordingObserver {
+            fn on_transition(&self, transition: DiskCapacityTransition) {
+                self.0.lock().unwrap().push(transition);
+            }
+        }
+
+        let monitor = DiskCapacityMonitor::default();
+        let observer = Arc::new(RecordingObserver::default());
+        monitor.set_observer(Some(observer.clone()));
+        let policy = DiskCapacityPolicy::new(1, 2, 3, None).unwrap();
+        assert_eq!(policy.stop_percent(), 1);
+        assert_eq!(policy.warning_percent(), 2);
+        assert_eq!(policy.recovery_percent(), 3);
+        assert_eq!(policy.max_bytes(), None);
+
+        // Failed probe before any observation keeps Unknown -> no transition.
+        assert!(!monitor.observe(policy, None).admits_mutation());
+        assert!(observer.0.lock().unwrap().is_empty());
+
+        // Unknown -> Healthy, repeated Healthy does not re-fire.
+        assert_eq!(
+            monitor.observe(policy, Some((500, 10_000))).state,
+            DiskCapacityState::Healthy
+        );
+        assert_eq!(
+            monitor.observe(policy, Some((400, 10_000))).state,
+            DiskCapacityState::Healthy
+        );
+        // Healthy -> Low, staying in hysteresis band does not re-fire.
+        assert_eq!(
+            monitor.observe(policy, Some((150, 10_000))).state,
+            DiskCapacityState::Low
+        );
+        assert_eq!(
+            monitor.observe(policy, Some((250, 10_000))).state,
+            DiskCapacityState::Low
+        );
+        // Low -> Stopped, failed probe retains Stopped without re-firing.
+        assert_eq!(
+            monitor.observe(policy, Some((50, 10_000))).state,
+            DiskCapacityState::Stopped
+        );
+        assert_eq!(
+            monitor.observe(policy, None).state,
+            DiskCapacityState::Stopped
+        );
+        // Stopped -> Healthy once above recovery_bytes.
+        assert_eq!(
+            monitor.observe(policy, Some((300, 10_000))).state,
+            DiskCapacityState::Healthy
+        );
+
+        let recorded: Vec<(DiskCapacityState, DiskCapacityState)> = observer
+            .0
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|event| (event.previous, event.current))
+            .collect();
+        assert_eq!(
+            recorded,
+            vec![
+                (DiskCapacityState::Unknown, DiskCapacityState::Healthy),
+                (DiskCapacityState::Healthy, DiskCapacityState::Low),
+                (DiskCapacityState::Low, DiskCapacityState::Stopped),
+                (DiskCapacityState::Stopped, DiskCapacityState::Healthy),
+            ]
+        );
+
+        // Reset rearms transition reporting for updated thresholds; clearing stops notifications.
+        let _ = monitor.reset();
+        let tighter = DiskCapacityPolicy::new(10, 20, 30, None).unwrap();
+        assert_eq!(
+            monitor.observe(tighter, Some((500, 10_000))).state,
+            DiskCapacityState::Stopped
+        );
+        assert_eq!(observer.0.lock().unwrap().len(), 5);
+        assert_eq!(
+            observer.0.lock().unwrap().last().unwrap().previous,
+            DiskCapacityState::Unknown
+        );
+
+        // Stale policy generation after reset is ignored without mutating state or firing observer.
+        let new_gen = monitor.reset();
+        assert_eq!(
+            monitor.observe_if_generation(tighter, new_gen.wrapping_sub(1), Some((500, 10_000))),
+            None
+        );
+        assert_eq!(observer.0.lock().unwrap().len(), 5);
+        assert_eq!(
+            monitor
+                .observe_if_generation(tighter, new_gen, Some((4_000, 10_000)))
+                .unwrap()
+                .state,
+            DiskCapacityState::Healthy
+        );
+        assert_eq!(observer.0.lock().unwrap().len(), 6);
+        assert_eq!(
+            observer.0.lock().unwrap().last().unwrap().previous,
+            DiskCapacityState::Unknown
+        );
+
+        monitor.set_observer(None);
+        assert_eq!(
+            monitor.observe(tighter, Some((500, 10_000))).state,
+            DiskCapacityState::Stopped
+        );
+        assert_eq!(observer.0.lock().unwrap().len(), 6);
+    }
+
+    #[test]
+    fn concurrent_transitions_deliver_in_strict_causal_order() {
+        use std::sync::Mutex;
+
+        #[derive(Debug, Default)]
+        struct RecordingObserver(Mutex<Vec<DiskCapacityTransition>>);
+
+        impl DiskCapacityObserver for RecordingObserver {
+            fn on_transition(&self, transition: DiskCapacityTransition) {
+                self.0.lock().unwrap().push(transition);
+            }
+        }
+
+        let monitor = Arc::new(DiskCapacityMonitor::default());
+        let observer = Arc::new(RecordingObserver::default());
+        monitor.set_observer(Some(observer.clone()));
+        let policy = DiskCapacityPolicy::new(1, 2, 3, None).unwrap();
+
+        std::thread::scope(|scope| {
+            for worker in 0..4usize {
+                let monitor = Arc::clone(&monitor);
+                scope.spawn(move || {
+                    for iter in 0..100usize {
+                        let available = match (worker + iter) % 3 {
+                            0 => 50,
+                            1 => 150,
+                            _ => 500,
+                        };
+                        let _ = monitor.observe(policy, Some((available, 10_000)));
+                    }
+                });
+            }
+        });
+
+        let events = observer.0.lock().unwrap();
+        assert!(!events.is_empty());
+        assert_eq!(events[0].previous, DiskCapacityState::Unknown);
+        for window in events.windows(2) {
+            assert_eq!(
+                window[0].current, window[1].previous,
+                "out-of-order transition delivery: {:?} followed by {:?}",
+                window[0], window[1]
+            );
+        }
+    }
+
+    #[test]
+    fn set_observer_none_waits_for_in_flight_transition_callback() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::{mpsc, Barrier};
+
+        #[derive(Debug)]
+        struct BlockingObserver {
+            entered: Barrier,
+            release: Barrier,
+            finished: AtomicBool,
+        }
+
+        impl DiskCapacityObserver for BlockingObserver {
+            fn on_transition(&self, _transition: DiskCapacityTransition) {
+                self.entered.wait();
+                self.release.wait();
+                self.finished.store(true, Ordering::Release);
+            }
+        }
+
+        let monitor = Arc::new(DiskCapacityMonitor::default());
+        let observer = Arc::new(BlockingObserver {
+            entered: Barrier::new(2),
+            release: Barrier::new(2),
+            finished: AtomicBool::new(false),
+        });
+        monitor.set_observer(Some(observer.clone()));
+        let policy = DiskCapacityPolicy::new(1, 2, 3, None).unwrap();
+
+        let (unregistered_tx, unregistered_rx) = mpsc::channel();
+        std::thread::scope(|scope| {
+            let observe_monitor = Arc::clone(&monitor);
+            scope.spawn(move || {
+                let _ = observe_monitor.observe(policy, Some((5_000, 10_000)));
+            });
+
+            // Wait until the observer callback is actively executing.
+            observer.entered.wait();
+
+            let clear_monitor = Arc::clone(&monitor);
+            let clear_observer = Arc::clone(&observer);
+            scope.spawn(move || {
+                clear_monitor.set_observer(None);
+                assert!(
+                    clear_observer.finished.load(Ordering::Acquire),
+                    "set_observer(None) must not return while an old callback is still running"
+                );
+                unregistered_tx.send(()).unwrap();
+            });
+
+            // Unregistration must remain blocked until the in-flight callback finishes.
+            assert!(unregistered_rx
+                .recv_timeout(std::time::Duration::from_millis(50))
+                .is_err());
+
+            observer.release.wait();
+            unregistered_rx.recv().unwrap();
+        });
     }
 }

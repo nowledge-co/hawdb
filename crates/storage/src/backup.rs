@@ -46,6 +46,10 @@ pub struct BackupFileEntry {
 
 #[doc(hidden)]
 pub fn validate_new_backup_destination(root: &Path, destination: &Path) -> Result<()> {
+    validated_backup_parent(root, destination).map(drop)
+}
+
+pub(crate) fn validated_backup_parent(root: &Path, destination: &Path) -> Result<PathBuf> {
     if destination.exists() {
         return Err(HawDBError::Storage(format!(
             "backup destination already exists: {}",
@@ -66,7 +70,7 @@ pub fn validate_new_backup_destination(root: &Path, destination: &Path) -> Resul
             "backup destination cannot be inside the database directory".to_string(),
         ));
     }
-    Ok(())
+    Ok(canonical_parent)
 }
 
 #[doc(hidden)]

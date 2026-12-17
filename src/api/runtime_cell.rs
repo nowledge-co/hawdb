@@ -59,6 +59,8 @@ pub(super) struct DeferredBranchAdmission {
     pub(super) durability: DurabilityPolicy,
     pub(super) scheduler: LocalQosScheduler,
     pub(super) telemetry: Option<Arc<dyn TelemetrySink>>,
+    pub(super) disk_capacity_observer:
+        Option<Arc<dyn hawdb_storage::pressure::DiskCapacityObserver>>,
     pub(super) governor: Option<hawdb_qos::RuntimeGovernor>,
 }
 
@@ -414,18 +416,31 @@ impl BranchRuntimeCell {
         self.admitted.read(&self.publication).ok().flatten()
     }
 
+    pub(super) fn try_peek(&self) -> Result<Option<RuntimeRead<'_>>> {
+        self.admitted.read(&self.publication)
+    }
+
     pub(super) fn peek_mut(&mut self) -> Option<AdmittedBranchRuntimeMut<'_>> {
-        let mut publication =
-            Self::publication_barrier(&self.publication, self.needs_publication_barrier()).ok()?;
-        let mut runtime = self.admitted.write(&self.publication).ok()?;
-        if let Some(state) = &mut publication {
-            self.publication.adopt(state, &mut runtime.store).ok()?;
+        self.try_peek_mut().ok().flatten()
+    }
+
+    /// Distinguishes deferred admission (`Ok(None)`) from a failed publication
+    /// barrier or adoption on an already admitted runtime (`Err(_)`).
+    pub(super) fn try_peek_mut(&mut self) -> Result<Option<AdmittedBranchRuntimeMut<'_>>> {
+        if self.admitted.read(&self.publication)?.is_none() {
+            return Ok(None);
         }
-        Some(AdmittedBranchRuntimeMut {
+        let mut publication =
+            Self::publication_barrier(&self.publication, self.needs_publication_barrier())?;
+        let mut runtime = self.admitted.write(&self.publication)?;
+        if let Some(state) = &mut publication {
+            self.publication.adopt(state, &mut runtime.store)?;
+        }
+        Ok(Some(AdmittedBranchRuntimeMut {
             runtime,
             publication,
             control: &self.publication,
-        })
+        }))
     }
 
     fn needs_publication_barrier(&self) -> bool {
@@ -706,6 +721,11 @@ fn recover_default_branch(
         &mut candidate.runtime.get_mut()?.store,
         pending.telemetry.clone(),
     );
+    candidate
+        .runtime
+        .get_mut()?
+        .store
+        .set_disk_capacity_observer(pending.disk_capacity_observer.clone());
     let admitted = candidate.runtime.into_admitted()?;
     let retirement = if pending.config.read_only {
         None
