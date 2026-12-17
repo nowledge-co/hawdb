@@ -115,20 +115,41 @@ fn background_waiter_yields_to_a_later_foreground_waiter() {
 
 #[test]
 fn admission_deadline_returns_the_retryable_refusal() {
+    use std::sync::mpsc;
+
     let governor = one_cpu_governor();
     let _held = governor
         .try_admit(request(RuntimeWorkPriority::Foreground))
         .unwrap();
-    let wait = Duration::from_millis(20);
+    let wait = Duration::from_millis(50);
+    let done = AtomicBool::new(false);
+    let (deadline_tx, deadline_rx) = mpsc::channel();
     let started = Instant::now();
-    let error = governor
-        .admit_waiting(
-            request(RuntimeWorkPriority::Background),
-            &RuntimeTaskContext::default(),
-            Instant::now().checked_add(wait),
-        )
-        .unwrap_err();
-    let elapsed = started.elapsed();
+    let (deadline, observed_queued, error, elapsed) = thread::scope(|scope| {
+        let waiter = scope.spawn(|| {
+            let deadline = Instant::now().checked_add(wait).unwrap();
+            deadline_tx.send(deadline).unwrap();
+            let result = governor.admit_waiting(
+                request(RuntimeWorkPriority::Background),
+                &RuntimeTaskContext::default(),
+                Some(deadline),
+            );
+            done.store(true, Ordering::Release);
+            result
+        });
+        let deadline = deadline_rx.recv().unwrap();
+        let mut observed_queued = None;
+        while !done.load(Ordering::Acquire) {
+            if governor.snapshot().queued_admission_waiters >= 1 {
+                observed_queued = Some(Instant::now());
+                break;
+            }
+            thread::yield_now();
+        }
+        let error = waiter.join().unwrap().unwrap_err();
+        let elapsed = started.elapsed();
+        (deadline, observed_queued, error, elapsed)
+    });
     let RuntimeAdmissionWaitError::Refused {
         error: refusal,
         waited,
@@ -144,9 +165,23 @@ fn admission_deadline_returns_the_retryable_refusal() {
     );
     // A refusal from the queue reports how long the caller waited. Because the
     // deadline is computed before the slow path starts its clock, `waited` can
-    // be slightly less than `wait` under scheduling jitter while `elapsed >= wait`
-    // proves the deadline was respected.
+    // be slightly less than `wait` under scheduling jitter. `elapsed >= wait`
+    // proves the deadline was respected, while `deadline - observed_queued` is
+    // a strictly monotonic lower bound on `waited` because `started` runs
+    // before queue registration (synchronized by the governor mutex) and the
+    // waiter cannot exit until `now >= deadline`.
     let waited = waited.expect("expired wait refusal must report time spent queued");
+    assert!(
+        waited > Duration::ZERO,
+        "reported queued time must be non-zero after an expired wait: {waited:?}"
+    );
+    if let Some(observed) = observed_queued {
+        let guaranteed = deadline.saturating_duration_since(observed);
+        assert!(
+            waited >= guaranteed,
+            "reported queued time {waited:?} fell below observed remaining deadline {guaranteed:?}"
+        );
+    }
     assert!(
         waited <= elapsed,
         "reported queued time {waited:?} cannot exceed elapsed call duration {elapsed:?}"
