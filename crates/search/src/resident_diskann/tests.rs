@@ -1603,9 +1603,10 @@ fn a_spill_left_by_a_killed_checkpoint_is_swept_and_the_graph_is_correct() {
 
 /// The out-of-core writer spills DiskANN source vectors to
 /// `search_diskann_source.N.hawdb` inside its private
-/// `.search-generation.<pid>.<seq>.stage/`; a killed writer leaves that
-/// directory. The next open sweeps it (the dead-process stage sweep) and the
-/// projection keeps serving from its published generation.
+/// `.search-generation.<pid>.<seq>[.<scope>].stage/`; a killed writer leaves
+/// that directory. The next open sweeps same-namespace dead stages immediately,
+/// while preserving live stages and recently touched cross-namespace/unscoped
+/// stages, and the projection keeps serving from its published generation.
 #[cfg(target_os = "linux")]
 #[test]
 fn a_diskann_source_spill_of_a_killed_out_of_core_writer_is_swept_at_open() {
@@ -1629,20 +1630,39 @@ fn a_diskann_source_spill_of_a_killed_out_of_core_writer_is_swept_at_open() {
     let dead = child.id();
     child.kill().unwrap();
     child.wait().unwrap();
-    let stage = root.join(format!(".search-generation.{dead}.1.stage"));
+    let stage = root.join(crate::out_of_core::generation_stage_dir_name(dead, 1));
     std::fs::create_dir_all(&stage).unwrap();
     std::fs::write(
         stage.join("search_diskann_source.9.hawdb"),
         b"partial spill",
     )
     .unwrap();
+    // A recently touched stage from another PID namespace (or an unscoped
+    // stage whose pid is absent locally) must not be swept before the grace
+    // window expires.
+    let recent_foreign = root.join(format!(".search-generation.{dead}.2.stage"));
+    std::fs::create_dir_all(&recent_foreign).unwrap();
+    std::fs::write(
+        recent_foreign.join("search_diskann_source.9.hawdb"),
+        b"active in another namespace",
+    )
+    .unwrap();
     // A live process's stage (this test process) is never touched.
-    let live = root.join(format!(".search-generation.{}.1.stage", std::process::id()));
+    let live = root.join(crate::out_of_core::generation_stage_dir_name(
+        std::process::id(),
+        1,
+    ));
     std::fs::create_dir_all(&live).unwrap();
     std::fs::write(live.join("search_diskann_source.9.hawdb"), b"in use").unwrap();
 
     let index = SearchIndex::open(&root).unwrap();
     assert!(!stage.exists(), "the dead writer's stage must be swept");
+    assert!(
+        recent_foreign
+            .join("search_diskann_source.9.hawdb")
+            .exists(),
+        "recent cross-namespace/unscoped stage must be preserved"
+    );
     assert!(live.join("search_diskann_source.9.hawdb").exists());
     let result = index
         .try_search_with_options("", Some(&[1.0, 3.0]), SearchMode::Vector, options())

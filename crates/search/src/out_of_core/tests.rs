@@ -28,10 +28,10 @@ fn stale_stage_sweep_removes_only_dead_owner_directories() {
     );
     let own = std::process::id();
     let names = [
-        format!(".search-generation.{dead}.1.stage"),
-        format!(".search-generation.{dead}.2.stage"),
-        format!(".search-generation.{own}.7.stage"),
-        ".search-generation.1.3.stage".to_string(),
+        generation_stage_dir_name(dead, 1),
+        generation_stage_dir_name(dead, 2),
+        generation_stage_dir_name(own, 7),
+        generation_stage_dir_name(1, 3),
         ".search-generation.notapid.4.stage".to_string(),
         format!(".search-generation.{dead}.5.stage.keep"),
     ];
@@ -41,20 +41,12 @@ fn stale_stage_sweep_removes_only_dead_owner_directories() {
     }
     // A dead-owner stage that a selector (or the previous selector)
     // mentions is kept.
-    fs::write(
-        root.join(PREVIOUS_MANIFEST_FILE),
-        format!(".search-generation.{dead}.2.stage"),
-    )
-    .unwrap();
+    fs::write(root.join(PREVIOUS_MANIFEST_FILE), &names[1]).unwrap();
     // A symlink named like a dead stage is never followed or removed.
     let outside = root.join("outside");
     fs::create_dir_all(&outside).unwrap();
     fs::write(outside.join("precious"), b"y").unwrap();
-    std::os::unix::fs::symlink(
-        &outside,
-        root.join(format!(".search-generation.{dead}.9.stage")),
-    )
-    .unwrap();
+    std::os::unix::fs::symlink(&outside, root.join(generation_stage_dir_name(dead, 9))).unwrap();
 
     sweep_dead_generation_stages(&root);
 
@@ -72,6 +64,137 @@ fn stale_stage_sweep_removes_only_dead_owner_directories() {
     sweep_dead_generation_stages(&root);
     assert!(root.join(&names[2]).exists());
     fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+fn stale_stage_sweep_protects_cross_namespace_and_recent_unscoped_stages() {
+    let root = std::env::temp_dir().join(format!(
+        "hawdb-stage-sweep-ns-{}-{}",
+        std::process::id(),
+        TEST_SEQUENCE.fetch_add(1, Ordering::Relaxed)
+    ));
+    fs::create_dir_all(&root).unwrap();
+    let dead = 4_194_303u32;
+    assert!(
+        !Path::new("/proc").join(dead.to_string()).exists(),
+        "test pid unexpectedly alive"
+    );
+    let own = std::process::id();
+    let foreign_scope = "00000000000000000000000000000000-1";
+    let foreign_recent = generation_stage_dir_name_with_scope(dead, 10, Some(foreign_scope));
+    let foreign_pid_collision = generation_stage_dir_name_with_scope(own, 11, Some(foreign_scope));
+    let foreign_active_inner = generation_stage_dir_name_with_scope(dead, 12, Some(foreign_scope));
+    let unscoped_recent = generation_stage_dir_name_with_scope(dead, 13, None);
+    let unscoped_live = generation_stage_dir_name_with_scope(1, 14, None);
+    let own_same_ns = generation_stage_dir_name(own, 15);
+    let foreign_stale = generation_stage_dir_name_with_scope(dead, 16, Some(foreign_scope));
+    let unscoped_stale = generation_stage_dir_name_with_scope(dead, 17, None);
+
+    for name in [
+        &foreign_recent,
+        &foreign_pid_collision,
+        &foreign_active_inner,
+        &unscoped_recent,
+        &unscoped_live,
+        &own_same_ns,
+        &foreign_stale,
+        &unscoped_stale,
+    ] {
+        fs::create_dir_all(root.join(name).join("inner")).unwrap();
+        fs::write(root.join(name).join("inner/f"), b"x").unwrap();
+    }
+
+    let stale_time = SystemTime::now() - STAGE_STALE_GRACE_PERIOD - Duration::from_secs(60);
+    // Old stage directory with a recently touched inner file must stay kept.
+    std::fs::File::open(root.join(&foreign_active_inner))
+        .unwrap()
+        .set_modified(stale_time)
+        .unwrap();
+    std::fs::File::open(root.join(&foreign_active_inner).join("inner"))
+        .unwrap()
+        .set_modified(stale_time)
+        .unwrap();
+    // Stages whose directory and all inner entries aged past the grace window
+    // are reclaimed even across namespaces.
+    for stale_name in [&foreign_stale, &unscoped_stale] {
+        let dir = root.join(stale_name);
+        std::fs::File::open(dir.join("inner/f"))
+            .unwrap()
+            .set_modified(stale_time)
+            .unwrap();
+        std::fs::File::open(dir.join("inner"))
+            .unwrap()
+            .set_modified(stale_time)
+            .unwrap();
+        std::fs::File::open(&dir)
+            .unwrap()
+            .set_modified(stale_time)
+            .unwrap();
+    }
+
+    sweep_dead_generation_stages(&root);
+
+    assert!(
+        root.join(&foreign_recent).exists(),
+        "recent cross-namespace stage with non-existent local pid must be kept"
+    );
+    assert!(
+        root.join(&foreign_pid_collision).exists(),
+        "recent cross-namespace stage colliding with own pid must be kept"
+    );
+    assert!(
+        root.join(&foreign_active_inner).exists(),
+        "cross-namespace stage with recently updated inner file must be kept"
+    );
+    assert!(
+        root.join(&unscoped_recent).exists(),
+        "recently touched unscoped stage with non-existent local pid must be kept"
+    );
+    assert!(root.join(&unscoped_live).exists(), "live unscoped kept");
+    assert!(root.join(&own_same_ns).exists(), "own same-ns kept");
+    assert!(
+        !root.join(&foreign_stale).exists(),
+        "stale cross-namespace stage past grace window must be swept"
+    );
+    assert!(
+        !root.join(&unscoped_stale).exists(),
+        "stale unscoped stage with dead local pid past grace window must be swept"
+    );
+
+    // Once the remaining foreign/unscoped stages age past the grace window,
+    // they are swept too, while locally live stages remain untouched.
+    let future_now = SystemTime::now() + STAGE_STALE_GRACE_PERIOD + Duration::from_secs(60);
+    sweep_dead_generation_stages_with(&root, future_now, STAGE_STALE_GRACE_PERIOD);
+
+    assert!(!root.join(&foreign_recent).exists());
+    assert!(!root.join(&foreign_pid_collision).exists());
+    assert!(!root.join(&foreign_active_inner).exists());
+    assert!(!root.join(&unscoped_recent).exists());
+    assert!(root.join(&unscoped_live).exists());
+    assert!(root.join(&own_same_ns).exists());
+
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+fn generation_stage_dir_name_fits_preflight_capacity_and_round_trips() {
+    let scoped = generation_stage_dir_name(u32::MAX, u64::MAX);
+    assert!(
+        scoped.capacity() <= 128,
+        "stage name capacity {} exceeded 128",
+        scoped.capacity()
+    );
+    let parsed = parse_generation_stage_dir_name(&scoped).expect("valid scoped stage name");
+    assert_eq!(parsed.pid, u32::MAX);
+    assert_eq!(parsed.scope, linux_pid_namespace_scope().as_deref());
+
+    let unscoped = generation_stage_dir_name_with_scope(42, 7, None);
+    let parsed_unscoped =
+        parse_generation_stage_dir_name(&unscoped).expect("valid unscoped stage name");
+    assert_eq!(parsed_unscoped.pid, 42);
+    assert_eq!(parsed_unscoped.scope, None);
 }
 #[cfg(all(feature = "full-text-search", feature = "vector-search"))]
 mod admitted_working;

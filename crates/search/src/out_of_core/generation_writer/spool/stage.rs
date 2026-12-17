@@ -524,11 +524,7 @@ impl StageDirectory {
             checkpoint(task)?;
             let _name_memory = memory.retained.reserve(3 * 128)?;
             let sequence = GENERATION_WRITER_SEQUENCE.fetch_add(1, Ordering::Relaxed);
-            let name = format!(
-                ".search-generation.{}.{}.stage",
-                std::process::id(),
-                sequence
-            );
+            let name = crate::out_of_core::generation_stage_dir_name(std::process::id(), sequence);
             if name.capacity() > 128 {
                 return Err(HawDBError::Execution(
                     "search stage name exceeds preflight capacity".into(),
