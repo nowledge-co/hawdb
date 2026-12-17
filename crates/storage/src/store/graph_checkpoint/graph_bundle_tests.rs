@@ -722,3 +722,170 @@ fn mixed_node_property_and_relational_wal_replays_before_adjacency_carry() {
     drop(store);
     fs::remove_dir_all(path).unwrap();
 }
+
+#[test]
+fn zero_wal_reclamation_after_reopen_preserves_previous_carried_graph_and_adjacency_until_aged_out()
+{
+    let (path, mut catalog, mut store, first, second, _) =
+        adjacency_fixture(StorageResidencyMode::Materialized);
+    // Gen 1 (A_adj): nodes + relationship -> graph bundle 1 and adjacency 1.
+    let adj_1_binding = adjacency_binding(&path);
+    assert_eq!(adj_1_binding.generation, 1);
+    let adj_1_files = graph_files(&path)
+        .into_iter()
+        .filter(|name| crate::artifact_files::parse_adjacency_generation_file(name) == Some(1))
+        .map(|name| {
+            let bytes = fs::read(path.join(&name)).unwrap();
+            (name, bytes)
+        })
+        .collect::<BTreeMap<_, _>>();
+    assert_eq!(adj_1_files.len(), 3);
+
+    // Gen 2 (A_graph): node-property edit publishes graph bundle 2 while
+    // independently carrying adjacency 1.
+    store
+        .set_node_property(&mut catalog, "Note", None, "value", Value::Int(10))
+        .unwrap();
+    store.checkpoint(&catalog).unwrap();
+    let manifest_2 =
+        crate::durable_manifest::DurableManifest::load(&path.join("manifest.hawdb")).unwrap();
+    assert_eq!(manifest_2.checkpoint_epoch, 2);
+    assert_eq!(manifest_2.graph_generation(), Some(2));
+    assert_eq!(adjacency_binding(&path).generation, 1);
+    let graph_2_non_adj_files = graph_files(&path)
+        .into_iter()
+        .filter(|name| {
+            crate::artifact_files::parse_adjacency_generation_file(name).is_none()
+                && crate::artifact_files::parse_graph_generation_file(name) == Some(2)
+        })
+        .map(|name| {
+            let bytes = fs::read(path.join(&name)).unwrap();
+            (name, bytes)
+        })
+        .collect::<BTreeMap<_, _>>();
+    assert!(!graph_2_non_adj_files.is_empty());
+
+    // Gen 3 (B): relational-only checkpoint carries graph bundle 2 AND
+    // independently carried adjacency 1.
+    store
+        .commit_relational_transaction(
+            &mut catalog,
+            RelationalTransaction {
+                writes: vec![RelationalWrite::CreateTable(RelationalTableSchema {
+                    materialized_view: None,
+                    name: "reclaim_carry_rows".into(),
+                    columns: vec![RelationalColumnSchema {
+                        name: "id".into(),
+                        scalar_type: RelationalScalarType::BigInt,
+                        nullable: false,
+                        default: None,
+                    }],
+                    primary_key: vec!["id".into()],
+                    unique_constraints: vec![],
+                    foreign_keys: vec![],
+                    indexes: vec![],
+                })],
+            },
+        )
+        .unwrap();
+    store.checkpoint(&catalog).unwrap();
+    let manifest_3 =
+        crate::durable_manifest::DurableManifest::load(&path.join("manifest.hawdb")).unwrap();
+    assert_eq!(manifest_3.checkpoint_epoch, 3);
+    assert_eq!(manifest_3.graph_generation(), Some(2));
+    assert_eq!(adjacency_binding(&path).generation, 1);
+
+    // Gen 4 (C): add a new relationship so BOTH graph bundle and adjacency
+    // advance to gen 4. Inject a removal failure on obsolete checkpoint.2.hawdb
+    // so we also verify non-uncertain debt older than B is still reclaimed.
+    store
+        .create_relationship(
+            &mut catalog,
+            second,
+            first,
+            "LINK",
+            BTreeMap::from([("weight".into(), Value::Int(99))]),
+        )
+        .unwrap();
+    let obsolete_checkpoint_2 = path.join("checkpoint.2.hawdb");
+    let obsolete_checkpoint_2_bytes = fs::metadata(&obsolete_checkpoint_2).unwrap().len();
+    crate::store::set_generation_reclamation_remove_failpoint(Some("checkpoint.2.hawdb".into()));
+    let checkpoint_4 = store.checkpoint(&catalog);
+    crate::store::set_generation_reclamation_remove_failpoint(None);
+    checkpoint_4.unwrap();
+    let manifest_4 =
+        crate::durable_manifest::DurableManifest::load(&path.join("manifest.hawdb")).unwrap();
+    assert_eq!(manifest_4.checkpoint_epoch, 4);
+    assert_eq!(manifest_4.graph_generation(), Some(4));
+    assert_eq!(adjacency_binding(&path).generation, 4);
+    assert!(obsolete_checkpoint_2.exists());
+    assert!(path.join("checkpoint.3.hawdb").exists());
+    drop(store);
+
+    // Close and reopen C with no reader pins. Open leaves previous_graph_generation
+    // and previous_adjacency_generation as None. Zero-WAL reclamation before the
+    // next checkpoint must preserve B (gen 3), B's carried graph bundle (gen 2),
+    // and B's independently carried adjacency (gen 1), while still reclaiming
+    // obsolete checkpoint.2.hawdb.
+    let mut reopened = GraphStore::open(&path, &mut catalog).unwrap();
+    {
+        let durable = reopened.durable.as_ref().unwrap();
+        assert_eq!(durable.previous_graph_generation, None);
+        assert_eq!(durable.previous_adjacency_generation, None);
+    }
+    let reclaimed = reopened.reclaim_obsolete_generations(None).unwrap();
+    assert!(reclaimed >= obsolete_checkpoint_2_bytes);
+    assert!(!obsolete_checkpoint_2.exists());
+    assert!(
+        path.join("checkpoint.3.hawdb").exists(),
+        "rollback checkpoint B must survive zero-WAL reclamation after reopen"
+    );
+    for (name, bytes) in &graph_2_non_adj_files {
+        assert_eq!(
+            fs::read(path.join(name)).unwrap(),
+            *bytes,
+            "carried graph file {name} required by previous checkpoint B must survive reopen reclamation"
+        );
+    }
+    for (name, bytes) in &adj_1_files {
+        assert_eq!(
+            fs::read(path.join(name)).unwrap(),
+            *bytes,
+            "independently carried adjacency file {name} required by previous checkpoint B must survive reopen reclamation"
+        );
+    }
+    reopened.scrub_storage().unwrap();
+
+    // Publish D (gen 5) so B (gen 3) ages out and C (gen 4) becomes the new
+    // predecessor with known physical bindings. B's checkpoint, carried graph
+    // bundle 2, and carried adjacency 1 are now safely reclaimed.
+    reopened
+        .commit_relational_transaction(
+            &mut catalog,
+            RelationalTransaction {
+                writes: vec![RelationalWrite::Insert {
+                    table: "reclaim_carry_rows".into(),
+                    rows: vec![RelationalRow::new(vec![RelationalValue::BigInt(1)])],
+                    mode: RelationalInsertMode::Error,
+                }],
+            },
+        )
+        .unwrap();
+    reopened.checkpoint(&catalog).unwrap();
+    assert!(!path.join("checkpoint.3.hawdb").exists());
+    for name in graph_2_non_adj_files.keys() {
+        assert!(
+            !path.join(name).exists(),
+            "carried graph file {name} should be reclaimed once B ages out"
+        );
+    }
+    for name in adj_1_files.keys() {
+        assert!(
+            !path.join(name).exists(),
+            "carried adjacency file {name} should be reclaimed once B ages out"
+        );
+    }
+    reopened.scrub_storage().unwrap();
+    drop(reopened);
+    fs::remove_dir_all(path).unwrap();
+}

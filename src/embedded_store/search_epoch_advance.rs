@@ -139,6 +139,15 @@ impl EmbeddedStore {
                 })?;
                 let source = projection.reader.source_graph_commit_epoch();
                 let checked = self.verify_search_projection_epoch_range(source, target)?;
+                if source != Some(target) {
+                    self.ensure_out_of_core_search_projection_capacity(
+                        "search_projection_epoch_advance",
+                        0,
+                    )?;
+                }
+                let projection = self.out_of_core_search_projection().ok_or_else(|| {
+                    HawDBError::Semantic("incremental search maintenance is not configured".into())
+                })?;
                 let result = projection.reader.advance_source_graph_commit_epoch(target);
                 // Refresh even on error: never infer rollback from an error alone.
                 self.refresh_incremental_search_reader()?;
@@ -187,6 +196,9 @@ impl EmbeddedStore {
             });
         }
         let checked = self.verify_search_projection_epoch_range(source, target)?;
+        if source != Some(target) {
+            self.ensure_resident_search_projection_capacity("search_projection_epoch_advance", 0)?;
+        }
         let projection = require_search_projection_mut(&mut self.active_search_projection)?;
         let mut report = projection
             .index_mut()

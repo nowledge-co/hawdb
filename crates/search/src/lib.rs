@@ -1865,6 +1865,11 @@ impl SearchIndex {
         self.path.is_some()
     }
 
+    /// Returns the backing directory path if this index is persisted on disk.
+    pub fn path(&self) -> Option<&Path> {
+        self.path.as_deref()
+    }
+
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
         let project_files =
             hawdb_storage::file_descriptors::ProjectFileDescriptors::acquire_component(

@@ -159,6 +159,11 @@ fn handle_storage_pressure_reports_failed_generation_reclamation_until_retried()
         debt.generation_reclamation_pending_bytes,
         std::fs::metadata(&oldest_path).unwrap().len()
     );
+    let inventory = handle.reclaimable_storage_inventory().unwrap();
+    assert_eq!(
+        inventory.estimated_reclaimable_bytes(),
+        debt.generation_reclamation_pending_bytes
+    );
     assert!(debt
         .reason_codes
         .contains(&crate::StoragePressureReasonCode::GenerationReclamationDebt));
@@ -213,6 +218,12 @@ fn handle_storage_pressure_shows_reader_pinned_generations_until_release() {
         retained.current_commit_epoch - pinned.visible_commit_epoch()
     );
     assert!(retained.oldest_reader_lag > 0);
+    let inventory = handle.reclaimable_storage_inventory().unwrap();
+    assert_eq!(
+        inventory.obsolete_graph_generation_bytes,
+        retained.obsolete_generation_bytes
+    );
+    assert_eq!(inventory.estimated_reclaimable_bytes(), 0);
     assert!(retained.obsolete_generation_bytes > 0);
     assert!(retained
         .reason_codes

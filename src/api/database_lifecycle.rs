@@ -408,6 +408,10 @@ impl Database {
         &self.config
     }
 
+    pub(crate) fn project_root_path(&self) -> Option<&Path> {
+        self.project_root_path.as_deref()
+    }
+
     /// Suspends automatic checkpoint background work across a pre-ready startup
     /// maintenance boundary (such as an authorized search storage format
     /// migration) before branch admission can arm the background worker.
@@ -510,7 +514,6 @@ impl Database {
         Ok(self.runtime.get()?.store.disk_capacity_snapshot())
     }
 
-    #[cfg(all(test, feature = "test-support"))]
     pub(crate) fn ensure_disk_capacity_admits_write(
         &self,
         operation: &str,
@@ -522,11 +525,85 @@ impl Database {
             .ensure_disk_capacity_admits_write(operation, estimated_bytes)
     }
 
+    pub(crate) fn ensure_disk_capacity_admits_destination(
+        &self,
+        operation: &str,
+        destination: &Path,
+    ) -> Result<()> {
+        self.runtime
+            .get()?
+            .store
+            .ensure_disk_capacity_admits_destination(operation, destination)
+    }
+
+    pub(crate) fn ensure_disk_capacity_admits_destination_write(
+        &self,
+        operation: &str,
+        destination: &Path,
+        estimated_bytes: u64,
+    ) -> Result<()> {
+        self.runtime
+            .get()?
+            .store
+            .ensure_disk_capacity_admits_destination_write(operation, destination, estimated_bytes)
+    }
+
+    pub(crate) fn ensure_disk_capacity_admits_directory(
+        &self,
+        operation: &str,
+        directory: &hawdb_storage::file_io::SourceDirectory,
+        estimated_bytes: u64,
+    ) -> Result<()> {
+        self.runtime
+            .get()?
+            .store
+            .ensure_disk_capacity_admits_directory(operation, directory, estimated_bytes)
+    }
+
+    pub(crate) fn disk_capacity_snapshot_for_destination(
+        &self,
+        destination: &Path,
+        pending_bytes: u64,
+    ) -> Result<Option<hawdb_storage::pressure::DiskCapacitySnapshot>> {
+        Ok(self
+            .runtime
+            .get()?
+            .store
+            .disk_capacity_snapshot_for_destination(destination, pending_bytes))
+    }
+
+    pub(crate) fn reclaim_obsolete_generations(&mut self) -> Result<u64> {
+        let _checkpoint_suspension = self.runtime.suspend_automatic_checkpoint()?;
+        self.runtime.release_suspended_checkpoint_source()?;
+        let pinned_reader_generations = {
+            let runtime = self.runtime.get()?;
+            let pins = runtime
+                .reader_pins
+                .lock()
+                .expect("database reader pins lock should not be poisoned");
+            pins.pinned_physical_generations()
+        };
+        self.runtime
+            .get_mut()?
+            .store
+            .reclaim_obsolete_generations(Some(&pinned_reader_generations))
+    }
+
     #[cfg(feature = "test-support")]
     #[doc(hidden)]
     pub fn set_disk_capacity_sample_override(&mut self, sample: Option<Option<(u64, u64)>>) {
         if let Ok(mut runtime) = self.runtime.get_mut() {
             runtime.store.set_disk_capacity_sample_override(sample);
+        }
+    }
+
+    #[cfg(feature = "test-support")]
+    #[doc(hidden)]
+    pub fn set_destination_capacity_sample_override(&mut self, sample: Option<Option<(u64, u64)>>) {
+        if let Ok(mut runtime) = self.runtime.get_mut() {
+            runtime
+                .store
+                .set_destination_capacity_sample_override(sample);
         }
     }
 

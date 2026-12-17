@@ -396,6 +396,10 @@ impl Database {
             .verify_search_consumer_allocation_evidence()?;
         let destination = normalize_consumer_target(destination)?;
         let destination = destination.as_path();
+        self.ensure_disk_capacity_admits_destination(
+            "search_projection_consumer_create",
+            destination,
+        )?;
         let permit = if projector
             == hawdb_search::consumer::RegisteredConsumerProjector::CanonicalVectorField
         {
@@ -853,8 +857,14 @@ impl Database {
             .into());
         }
         let root = self.consumer_writable_root()?;
+        self.ensure_disk_capacity_admits_write("search_projection_consumer_publish", 0)?;
         self.reload_consumer_registry_if_unavailable()?;
         self.validate_consumer_receipt(consumer)?;
+        self.ensure_disk_capacity_admits_directory(
+            "search_projection_consumer_publish",
+            consumer.projection().captured_parent()?,
+            0,
+        )?;
         self.runtime
             .get_mut()?
             .projection_consumers
@@ -891,6 +901,12 @@ impl Database {
             drop(snapshot);
             batch.graph_delta_mut().max_operations = Some(max_projection_operations_per_batch);
             publication_failpoint(PublicationStage::BeforeCheckpoint)?;
+            self.ensure_disk_capacity_admits_write("search_projection_consumer_publish", 0)?;
+            self.ensure_disk_capacity_admits_directory(
+                "search_projection_consumer_publish",
+                consumer.projection().captured_parent()?,
+                0,
+            )?;
             let permit = self.consumer_publication_permit()?;
             let recovery_memory = permit
                 .reserve_retained_memory(
@@ -990,8 +1006,14 @@ impl Database {
         task.checkpoint().map_err(HawDBError::RuntimeTaskStopped)?;
         let _descriptor_operation = self.internal_descriptor_operation()?;
         let root = self.consumer_writable_root()?;
+        self.ensure_disk_capacity_admits_write("search_projection_consumer_publish", 0)?;
         self.reload_consumer_registry_if_unavailable()?;
         self.validate_consumer_receipt(consumer)?;
+        self.ensure_disk_capacity_admits_directory(
+            "search_projection_consumer_publish",
+            consumer.projection().captured_parent()?,
+            0,
+        )?;
         // Keep the pre-effect governor refusal typed across the generic
         // Consumer result, without changing admission or custody ordering.
         let permit =
@@ -1123,6 +1145,7 @@ impl Database {
     ) -> SearchProjectionConsumerResult<SearchProjectionConsumerStatus> {
         let _descriptor_operation = self.internal_descriptor_operation()?;
         let root = self.consumer_writable_root()?;
+        self.ensure_disk_capacity_admits_write("search_projection_consumer_renew", 0)?;
         self.reload_consumer_registry_if_unavailable()?;
         self.validate_consumer_receipt(consumer)?;
         self.runtime

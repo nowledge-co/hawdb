@@ -803,9 +803,49 @@ impl DurableStore {
         operation: &str,
         destination: &std::path::Path,
     ) -> Result<Option<hawdb_storage::pressure::DiskCapacitySnapshot>> {
-        let Some(policy) = self.disk_capacity_policy() else {
+        self.ensure_disk_capacity_admits_destination_write(operation, destination, 0)
+    }
+
+    /// Like [`Self::ensure_disk_capacity_admits_destination`], projecting
+    /// `estimated_bytes` locally on the destination snapshot.
+    pub(in crate::store) fn ensure_disk_capacity_admits_destination_write(
+        &self,
+        operation: &str,
+        destination: &std::path::Path,
+        estimated_bytes: u64,
+    ) -> Result<Option<hawdb_storage::pressure::DiskCapacitySnapshot>> {
+        let Some(capacity) =
+            self.disk_capacity_snapshot_for_destination(destination, estimated_bytes)
+        else {
             return Ok(None);
         };
+        Self::check_disk_capacity(operation, capacity)?;
+        Ok(Some(capacity))
+    }
+
+    /// Probes the volume of a captured [`crate::file_io::SourceDirectory`]
+    /// directly without consulting a replaceable pathname, using an independent
+    /// one-shot monitor.
+    pub(in crate::store) fn ensure_disk_capacity_admits_directory(
+        &self,
+        operation: &str,
+        directory: &crate::file_io::SourceDirectory,
+        estimated_bytes: u64,
+    ) -> Result<Option<hawdb_storage::pressure::DiskCapacitySnapshot>> {
+        let Some(capacity) =
+            self.evaluate_destination_capacity(|| directory.volume_space().ok(), estimated_bytes)
+        else {
+            return Ok(None);
+        };
+        Self::check_disk_capacity(operation, capacity)?;
+        Ok(Some(capacity))
+    }
+
+    pub(in crate::store) fn disk_capacity_snapshot_for_destination(
+        &self,
+        destination: &std::path::Path,
+        pending_bytes: u64,
+    ) -> Option<hawdb_storage::pressure::DiskCapacitySnapshot> {
         let mut probe_dir = destination;
         while !probe_dir.exists() {
             let Some(parent) = probe_dir.parent() else {
@@ -817,7 +857,18 @@ impl DurableStore {
             }
             probe_dir = parent;
         }
-        let probe = || hawdb_storage::pressure::disk_capacity::probe(probe_dir);
+        self.evaluate_destination_capacity(
+            || hawdb_storage::pressure::disk_capacity::probe(probe_dir),
+            pending_bytes,
+        )
+    }
+
+    fn evaluate_destination_capacity(
+        &self,
+        probe: impl FnOnce() -> Option<(u64, u64)>,
+        pending_bytes: u64,
+    ) -> Option<hawdb_storage::pressure::DiskCapacitySnapshot> {
+        let policy = self.disk_capacity_policy()?;
         #[cfg(any(test, feature = "test-support"))]
         let sample = self
             .destination_capacity_sample_override
@@ -827,8 +878,27 @@ impl DurableStore {
         let sample = probe();
         let capacity = hawdb_storage::pressure::disk_capacity::DiskCapacityMonitor::default()
             .observe(policy, sample);
-        Self::check_disk_capacity(operation, capacity)?;
-        Ok(Some(capacity))
+        Some(Self::project_pending_bytes(capacity, pending_bytes))
+    }
+
+    fn project_pending_bytes(
+        mut snapshot: hawdb_storage::pressure::DiskCapacitySnapshot,
+        pending_bytes: u64,
+    ) -> hawdb_storage::pressure::DiskCapacitySnapshot {
+        if pending_bytes > 0
+            && let Some(available) = snapshot.available_bytes
+        {
+            let projected = available.saturating_sub(pending_bytes);
+            snapshot.available_bytes = Some(projected);
+            if projected == 0 || projected < snapshot.thresholds.stop_bytes {
+                snapshot.state = hawdb_storage::pressure::DiskCapacityState::Stopped;
+            } else if snapshot.state == hawdb_storage::pressure::DiskCapacityState::Healthy
+                && projected < snapshot.thresholds.warning_bytes
+            {
+                snapshot.state = hawdb_storage::pressure::DiskCapacityState::Low;
+            }
+        }
+        snapshot
     }
 
     pub(super) fn check_disk_capacity(
@@ -857,7 +927,7 @@ impl DurableStore {
         &self,
         pending_bytes: u64,
     ) -> Option<hawdb_storage::pressure::DiskCapacitySnapshot> {
-        let mut snapshot = loop {
+        let snapshot = loop {
             let (policy, generation) = self.disk_capacity_policy_with_generation()?;
             #[cfg(any(test, feature = "test-support"))]
             let sample = self
@@ -876,20 +946,7 @@ impl DurableStore {
                 break snapshot;
             }
         };
-        if pending_bytes > 0
-            && let Some(available) = snapshot.available_bytes
-        {
-            let projected = available.saturating_sub(pending_bytes);
-            snapshot.available_bytes = Some(projected);
-            if projected == 0 || projected < snapshot.thresholds.stop_bytes {
-                snapshot.state = hawdb_storage::pressure::DiskCapacityState::Stopped;
-            } else if snapshot.state == hawdb_storage::pressure::DiskCapacityState::Healthy
-                && projected < snapshot.thresholds.warning_bytes
-            {
-                snapshot.state = hawdb_storage::pressure::DiskCapacityState::Low;
-            }
-        }
-        Some(snapshot)
+        Some(Self::project_pending_bytes(snapshot, pending_bytes))
     }
 
     pub(in crate::store) fn available_storage_space_for_checkpoint(&self) -> Option<u64> {

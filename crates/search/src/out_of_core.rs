@@ -2652,6 +2652,11 @@ impl SearchOutOfCoreSegmentReader {
 }
 
 impl SearchOutOfCoreReader {
+    /// Returns the root directory of this out-of-core search projection.
+    pub fn root(&self) -> &Path {
+        &self.root
+    }
+
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
         Self::open_with_config_and_analyzer(
             path,

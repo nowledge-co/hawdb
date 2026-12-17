@@ -943,6 +943,8 @@ impl EmbeddedStoreHandle {
         let Some(sync) = sync else {
             return Ok(SearchProjectionCheckpoint::default());
         };
+        self.read_store()?
+            .ensure_out_of_core_search_projection_capacity("search_projection_checkpoint", 0)?;
         // A checkpoint queues briefly for the Background pool, and after
         // `CHECKPOINT_STARVATION_REFUSALS` refusals in a row it is admitted in
         // the Foreground pool: on a device with a Background I/O depth of one
@@ -1293,6 +1295,8 @@ impl EmbeddedStoreHandle {
         let (reader, options, scheduler, (governor, request)) = {
             let mut store = self.write_store_with_task(&task)?;
             store.graph.check_runtime_context(&task)?;
+            store
+                .ensure_out_of_core_search_projection_capacity("search_projection_compaction", 0)?;
             let options = store
                 .out_of_core_search_projection()
                 .and_then(|projection| projection.maintenance.as_ref())
@@ -1858,6 +1862,10 @@ impl EmbeddedStore {
             if let Some(target) = delta.source_graph_commit_epoch
                 && Some(target) > reader_epoch
             {
+                self.ensure_out_of_core_search_projection_capacity(
+                    "search_projection_epoch_advance",
+                    0,
+                )?;
                 let advance_res = {
                     let projection = self.out_of_core_search_projection().unwrap();
                     projection.reader.advance_source_graph_commit_epoch(target)
@@ -1914,6 +1922,12 @@ impl EmbeddedStore {
         caller: &RuntimeTaskContext,
         micro_compact: bool,
     ) -> Result<SearchProjectionDeltaReport> {
+        let estimated_bytes =
+            u64::try_from(search_projection_delta_bytes(&delta)).unwrap_or(u64::MAX);
+        self.ensure_out_of_core_search_projection_capacity(
+            "search_projection_write",
+            estimated_bytes,
+        )?;
         const MAX_COMPACTION_REBASE_RETRIES: usize = 4;
         for attempt in 0..=MAX_COMPACTION_REBASE_RETRIES {
             // A previous response may have been lost after publication. Re-read the
@@ -1984,6 +1998,9 @@ impl EmbeddedStore {
         caller: &RuntimeTaskContext,
     ) {
         const BURST_LEVEL_WATERMARK: usize = 8;
+        if !self.out_of_core_search_projection_is_healthy() {
+            return;
+        }
         const MICRO_COMPACT_MAX_MERGE_SEGMENTS: usize = 16;
         const MICRO_COMPACT_LEVEL_COUNT: u32 = 3;
         const MICRO_COMPACT_L0_TARGET_BYTES: u64 = 2 * 1024 * 1024;
