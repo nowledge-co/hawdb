@@ -111,9 +111,12 @@ fn visit_full_nodes(
     })
 }
 
-fn matches_scan(spec: NodeScanSpec<'_>, context: NodeScanContext<'_>, node: &NodeRecord) -> bool {
-    let label_ids = label_ids_for_pattern(context.catalog, spec.label);
-    node_matches_label_pattern(node, label_ids.as_deref())
+fn matches_scan(
+    spec: NodeScanSpec<'_>,
+    label_ids: Option<&[hawdb_core::LabelId]>,
+    node: &NodeRecord,
+) -> bool {
+    node_matches_label_pattern(node, label_ids)
         && spec
             .property_filter
             .is_none_or(|filter| node_matches_property_filter(node, filter))
@@ -145,6 +148,7 @@ fn record_fallback(
 
 struct OwnedNodeBatch<'plan, 'context, 'consumer> {
     spec: NodeScanSpec<'plan>,
+    label_ids: Option<Vec<hawdb_core::LabelId>>,
     context: NodeScanContext<'context>,
     predicate: &'consumer mut dyn FnMut(&Binding) -> Result<bool>,
     emit: &'consumer mut dyn FnMut(BindingBatch) -> Result<BatchControl>,
@@ -204,7 +208,7 @@ impl OwnedNodeBatch<'_, '_, '_> {
         allocation: Box<dyn GraphReadAllocation>,
     ) -> Result<ScanControl> {
         runtime_checkpoint(self.context.task_context)?;
-        if !matches_scan(self.spec, self.context, &node) {
+        if !matches_scan(self.spec, self.label_ids.as_deref(), &node) {
             return Ok(ScanControl::Continue);
         }
         let binding = node_binding(self.spec.variable, node);
@@ -244,8 +248,10 @@ pub(super) fn stream(
         memory_account: &source_account,
         ..context
     };
+    let label_ids = label_ids_for_pattern(context.catalog, spec.label);
     let state = RefCell::new(OwnedNodeBatch {
         spec,
+        label_ids,
         context,
         predicate,
         emit,
@@ -288,6 +294,7 @@ pub(super) fn materialize(
     };
     let mut output = Vec::new();
     let mut allocations = allocation_vector(context)?;
+    let label_ids = label_ids_for_pattern(context.catalog, spec.label);
     // The source permits account for the actual retained nodes, binding maps
     // and row slots. The logical operator limit still bounds the returned set.
     let mut tracker = OperatorMemoryTracker::new(context.memory_account.budget_bytes());
@@ -308,7 +315,7 @@ pub(super) fn materialize(
         ),
         &mut |node, allocation| {
             runtime_checkpoint(context.task_context)?;
-            if !matches_scan(spec, context, &node) {
+            if !matches_scan(spec, label_ids.as_deref(), &node) {
                 return Ok(ScanControl::Continue);
             }
             let binding = node_binding(spec.variable, node);
@@ -346,9 +353,11 @@ pub(super) fn stream_visited(
         memory_account: &source_account,
         ..context
     };
+    let label_ids = label_ids_for_pattern(context.catalog, spec.label);
     let state = RefCell::new(OwnedNodeBatch {
         spec,
         context,
+        label_ids,
         predicate,
         emit,
         batch: context.output_batch("IndexNodeScanExec"),

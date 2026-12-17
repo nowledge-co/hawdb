@@ -22,7 +22,7 @@ use crate::traversal::{
     visit_one_hop_relationship_records, visit_zero_hop_expand_target, BoundedTrailSpec,
     OneHopRecordSpec,
 };
-use crate::{ExecutionLimit, QueryMemoryAccount, QueryMemoryClass};
+use crate::{ExecutionLimit, QueryMemoryAccount, QueryMemoryClass, QueryMemoryLease};
 use hawdb_core::{HawDBError, RelTypeId, Result, Value};
 use hawdb_plan_cypher::{
     GraphBindingImport, GraphEntityKind, GraphMatchNode, GraphMatchProgram, GraphMatchShortestPath,
@@ -207,10 +207,12 @@ pub(crate) fn stream_graph_match(
             Some(&account),
         )
     });
+    let resolved_labels = precompute_match_labels(context.catalog, program, &account);
     let runtime = MatchRuntime {
         program,
         placed,
         prepared_predicate,
+        resolved_labels,
         deferred: Cell::new(false),
         store,
         context: context.into(),
@@ -394,10 +396,12 @@ pub(crate) fn visit_correlated_matches(
             Some(account),
         )
     });
+    let resolved_labels = precompute_match_labels(context.catalog, program, account);
     let runtime = MatchRuntime {
         program,
         placed: PlacedPredicate::new(program)?,
         prepared_predicate,
+        resolved_labels,
         deferred: Cell::new(false),
         store,
         context,
@@ -410,6 +414,158 @@ pub(crate) fn visit_correlated_matches(
     };
     let (mut binding, _leases) = runtime.prepare(Cow::Borrowed(input.row), input.identities)?;
     runtime.visit(0, &mut binding, &mut BTreeSet::new(), emit)
+}
+
+type CachedLabelEntry<'a> = (&'a str, Option<Vec<hawdb_core::LabelId>>);
+
+pub(super) struct MatchLabelCache<'a> {
+    entries: Vec<CachedLabelEntry<'a>>,
+    _lease: Option<QueryMemoryLease>,
+}
+
+impl MatchLabelCache<'_> {
+    fn get_or_resolve<'a>(
+        &'a self,
+        catalog: &hawdb_core::Catalog,
+        label: &str,
+    ) -> Option<Cow<'a, [hawdb_core::LabelId]>> {
+        if label.is_empty() {
+            return None;
+        }
+        if let Some((_, cached)) = self.entries.iter().find(|(cached, _)| *cached == label) {
+            return cached.as_deref().map(Cow::Borrowed);
+        }
+        label_ids_for_pattern(catalog, label).map(Cow::Owned)
+    }
+}
+
+fn try_reserve_or_grow(
+    account: &QueryMemoryAccount,
+    lease: &mut Option<QueryMemoryLease>,
+    bytes: usize,
+) -> bool {
+    if bytes == 0 {
+        return true;
+    }
+    if account.available_bytes() < bytes {
+        return false;
+    }
+    match lease {
+        Some(active) => active.grow(bytes).is_ok(),
+        None => match account.reserve(bytes) {
+            Ok(new_lease) => {
+                *lease = Some(new_lease);
+                true
+            }
+            Err(_) => false,
+        },
+    }
+}
+
+fn shrink_lease(lease: &mut Option<QueryMemoryLease>, bytes: usize) {
+    if bytes == 0 {
+        return;
+    }
+    if let Some(active) = lease {
+        active.shrink(bytes);
+    }
+}
+
+pub(super) fn precompute_match_labels<'a>(
+    catalog: &hawdb_core::Catalog,
+    program: &'a GraphMatchProgram,
+    account: &QueryMemoryAccount,
+) -> MatchLabelCache<'a> {
+    let retained_account = account.retained_state().unwrap_or(account);
+    let slot_bytes = std::mem::size_of::<CachedLabelEntry<'a>>();
+    let id_bytes = std::mem::size_of::<hawdb_core::LabelId>();
+    let mut entries: Vec<CachedLabelEntry<'a>> = Vec::new();
+    let mut lease: Option<QueryMemoryLease> = None;
+
+    for step in &program.steps {
+        let label = match step {
+            GraphMatchStep::Node(pattern) => pattern.label.as_str(),
+            GraphMatchStep::Expand { target, .. } => target.label.as_str(),
+            GraphMatchStep::ShortestPath(_) => continue,
+        };
+        if label.is_empty() || entries.iter().any(|(cached, _)| *cached == label) {
+            continue;
+        }
+        if entries.len() >= MAX_MATCH_STEPS {
+            break;
+        }
+        let ids = label_ids_for_pattern(catalog, label);
+        let Some(vec_bytes) = ids
+            .as_ref()
+            .map_or(0usize, Vec::capacity)
+            .checked_mul(id_bytes)
+        else {
+            break;
+        };
+
+        let old_cap = entries.capacity();
+        if entries.len() == old_cap {
+            let doubled = old_cap.saturating_mul(2).clamp(1, MAX_MATCH_STEPS);
+            let candidates = if doubled > old_cap + 1 {
+                [Some(doubled), Some(old_cap + 1)]
+            } else {
+                [Some(old_cap + 1), None]
+            };
+            let mut grew = false;
+            for target_cap in candidates.into_iter().flatten() {
+                let added_slots = target_cap - old_cap;
+                let Some(needed_bytes) = slot_bytes
+                    .checked_mul(added_slots)
+                    .and_then(|bytes| bytes.checked_add(vec_bytes))
+                else {
+                    continue;
+                };
+                if !try_reserve_or_grow(retained_account, &mut lease, needed_bytes) {
+                    continue;
+                }
+                if entries
+                    .try_reserve_exact(target_cap - entries.len())
+                    .is_err()
+                {
+                    shrink_lease(&mut lease, needed_bytes);
+                    break;
+                }
+                let extra_slots = entries.capacity().saturating_sub(target_cap);
+                if extra_slots > 0 {
+                    let Some(slack_bytes) = extra_slots.checked_mul(slot_bytes) else {
+                        shrink_lease(&mut lease, vec_bytes);
+                        break;
+                    };
+                    if !try_reserve_or_grow(retained_account, &mut lease, slack_bytes) {
+                        entries.shrink_to_fit();
+                        let reserved_slots = old_cap.saturating_add(added_slots);
+                        let reclaimed_slots = reserved_slots.saturating_sub(entries.capacity());
+                        shrink_lease(
+                            &mut lease,
+                            reclaimed_slots
+                                .saturating_mul(slot_bytes)
+                                .saturating_add(vec_bytes),
+                        );
+                        break;
+                    }
+                }
+                grew = true;
+                break;
+            }
+            if !grew {
+                break;
+            }
+        } else if !try_reserve_or_grow(retained_account, &mut lease, vec_bytes) {
+            break;
+        }
+
+        entries.push((label, ids));
+    }
+
+    MatchLabelCache {
+        entries,
+        _lease: lease,
+    }
 }
 
 /// The incoming row of a correlated match. An import whose column has an
@@ -459,6 +615,7 @@ struct MatchRuntime<'a> {
     program: &'a GraphMatchProgram,
     placed: PlacedPredicate<'a>,
     prepared_predicate: Option<crate::expression::PreparedPredicate<'a>>,
+    resolved_labels: MatchLabelCache<'a>,
     /// Set while the current partial candidate carries an early conjunct
     /// whose evaluation failed. Its descendants then skip early filtering
     /// and evaluate the whole predicate after the last step, so a candidate
@@ -498,6 +655,11 @@ enum Target {
 }
 
 impl MatchRuntime<'_> {
+    fn labels_for(&self, label: &str) -> Option<Cow<'_, [hawdb_core::LabelId]>> {
+        self.resolved_labels
+            .get_or_resolve(self.context.catalog, label)
+    }
+
     /// The properties a node variable's reads are limited to, if any.
     fn projection(&self, variable: &str) -> Option<&BTreeSet<String>> {
         if self.scoring {
@@ -810,7 +972,7 @@ impl MatchRuntime<'_> {
                 if row.values.get(&pattern.variable) == Some(&Value::Null) {
                     return Ok(ScanControl::Continue);
                 }
-                let labels = label_ids_for_pattern(self.context.catalog, &pattern.label);
+                let labels = self.labels_for(&pattern.label);
                 let label = labels.as_deref().and_then(|labels| {
                     if let [label] = labels {
                         Some(*label)
@@ -987,7 +1149,7 @@ impl MatchRuntime<'_> {
                     Some([]) => {
                         // No named type exists, so only a zero-hop trail matches.
                         if *min_hops == 0 {
-                            let labels = label_ids_for_pattern(self.context.catalog, &target.label);
+                            let labels = self.labels_for(&target.label);
                             return visit_zero_hop_expand_target(
                                 self.store,
                                 source_id,
@@ -1011,7 +1173,7 @@ impl MatchRuntime<'_> {
                     }
                     rel_type_ids => rel_type_ids,
                 };
-                let labels = label_ids_for_pattern(self.context.catalog, &target.label);
+                let labels = self.labels_for(&target.label);
                 // A bound target is compared by id and matched against its
                 // bound record; reading it again would return the same node.
                 let bound_target = row.nodes.get(&target.variable).map(|node| node.id);
@@ -1633,10 +1795,8 @@ impl MatchRuntime<'_> {
     }
 
     fn node_matches(&self, pattern: &GraphMatchNode, node: &NodeRecord) -> bool {
-        node_matches_label_pattern(
-            node,
-            label_ids_for_pattern(self.context.catalog, &pattern.label).as_deref(),
-        ) && properties_match(&pattern.properties, &node.properties)
+        node_matches_label_pattern(node, self.labels_for(&pattern.label).as_deref())
+            && properties_match(&pattern.properties, &node.properties)
     }
 }
 
@@ -1740,4 +1900,169 @@ fn properties_match(expected: &BTreeMap<String, Value>, actual: &BTreeMap<String
     expected
         .iter()
         .all(|(name, value)| value != &Value::Null && actual.get(name) == Some(value))
+}
+
+#[cfg(test)]
+mod label_cache_tests {
+    use super::*;
+    use crate::QueryMemoryLedger;
+    use std::num::NonZeroUsize;
+
+    fn sample_program(catalog: &mut hawdb_core::Catalog) -> GraphMatchProgram {
+        catalog.get_or_create_label("KnownA");
+        catalog.get_or_create_label("KnownB");
+        catalog.get_or_create_label("KnownC");
+
+        let mut steps = vec![
+            GraphMatchStep::Node(GraphMatchNode {
+                variable: "n0".to_string(),
+                label: String::new(),
+                properties: BTreeMap::new(),
+            }),
+            GraphMatchStep::Node(GraphMatchNode {
+                variable: "n1".to_string(),
+                label: "MissingFirst".to_string(),
+                properties: BTreeMap::new(),
+            }),
+        ];
+        for i in 2..18 {
+            let label = match i {
+                5 => "KnownA:KnownB:KnownC".to_string(),
+                17 => "KnownA".to_string(),
+                _ => format!("Missing{i}"),
+            };
+            steps.push(GraphMatchStep::Node(GraphMatchNode {
+                variable: format!("n{i}"),
+                label,
+                properties: BTreeMap::new(),
+            }));
+        }
+
+        GraphMatchProgram {
+            imports: Vec::new(),
+            introduced: (0..steps.len()).map(|i| format!("n{i}")).collect(),
+            projected_nodes: BTreeMap::new(),
+            projected_relationships: BTreeMap::new(),
+            steps,
+            predicate: None,
+            predicate_steps: Vec::new(),
+            edge_predicates: Vec::new(),
+            optional: false,
+            hash_join: None,
+            id_set_conjuncts: Vec::new(),
+            seeded_union: Vec::new(),
+        }
+    }
+
+    fn expected_retained_bytes(cache: &MatchLabelCache<'_>) -> usize {
+        let slot_bytes = cache
+            .entries
+            .capacity()
+            .saturating_mul(std::mem::size_of::<CachedLabelEntry<'_>>());
+        let id_bytes: usize = cache
+            .entries
+            .iter()
+            .map(|(_, ids)| {
+                ids.as_ref()
+                    .map_or(0, Vec::capacity)
+                    .saturating_mul(std::mem::size_of::<hawdb_core::LabelId>())
+            })
+            .sum();
+        slot_bytes.saturating_add(id_bytes)
+    }
+
+    #[test]
+    fn match_label_cache_matches_actual_retained_bytes_across_growth_boundaries() {
+        let mut catalog = hawdb_core::Catalog::default();
+        let program = sample_program(&mut catalog);
+        let slot_bytes = std::mem::size_of::<CachedLabelEntry<'_>>();
+        let id_bytes = std::mem::size_of::<hawdb_core::LabelId>();
+
+        let budgets = [
+            1,
+            slot_bytes - 1,
+            slot_bytes,
+            slot_bytes * 2,
+            slot_bytes * 3,
+            slot_bytes * 4,
+            slot_bytes * 5,
+            slot_bytes * 5 + id_bytes * 4,
+            slot_bytes * 8 + id_bytes * 4,
+            slot_bytes * 9 + id_bytes * 4,
+            slot_bytes * 12 + id_bytes * 4,
+            slot_bytes * 16 + id_bytes * 4,
+            slot_bytes * 32 + id_bytes * 16,
+        ];
+
+        for budget in budgets {
+            let budget_nz = NonZeroUsize::new(budget).unwrap();
+            let ledger = QueryMemoryLedger::new(budget_nz);
+            let account = ledger.account(QueryMemoryClass::BlockingState, "test_match", budget_nz);
+            // Warm one-time ledger account bookkeeping before measuring retained bytes.
+            drop(account.reserve(1).unwrap());
+            assert_eq!(ledger.snapshot().used_bytes, 0);
+
+            #[cfg(not(target_arch = "wasm32"))]
+            let guard = crate::test_allocator::ThreadAllocationGuard::start();
+
+            let cache = precompute_match_labels(&catalog, &program, &account);
+            let admitted = ledger.snapshot().used_bytes;
+            let expected = expected_retained_bytes(&cache);
+
+            assert!(admitted <= budget, "budget={budget} admitted={admitted}");
+            assert!(
+                expected <= admitted,
+                "budget={budget} expected={expected} admitted={admitted}"
+            );
+            assert!(!cache.entries.iter().any(|(label, _)| label.is_empty()));
+            if budget < slot_bytes {
+                assert_eq!(cache.entries.len(), 0, "budget={budget}");
+                assert_eq!(cache.entries.capacity(), 0, "budget={budget}");
+            }
+
+            #[cfg(not(target_arch = "wasm32"))]
+            {
+                let live = guard.live_bytes();
+                assert!(
+                    live >= 0 && (live as usize) <= admitted,
+                    "budget={budget} live={live} admitted={admitted} expected={expected}"
+                );
+                assert_eq!(
+                    live as usize, expected,
+                    "budget={budget} live={live} expected={expected}"
+                );
+            }
+
+            // Empty label stays None; unresolved nonempty label stays Some(&[]);
+            // resolved single/multi labels match via cache or transient fallback.
+            assert!(cache.get_or_resolve(&catalog, "").is_none());
+            assert_eq!(
+                cache.get_or_resolve(&catalog, "MissingFirst").as_deref(),
+                Some(&[][..])
+            );
+            assert_eq!(
+                cache.get_or_resolve(&catalog, "Missing16").as_deref(),
+                Some(&[][..])
+            );
+            assert_eq!(
+                cache
+                    .get_or_resolve(&catalog, "KnownA")
+                    .as_deref()
+                    .map(<[_]>::len),
+                Some(1)
+            );
+            assert_eq!(
+                cache
+                    .get_or_resolve(&catalog, "KnownA:KnownB:KnownC")
+                    .as_deref()
+                    .map(<[_]>::len),
+                Some(3)
+            );
+
+            drop(cache);
+            assert_eq!(ledger.snapshot().used_bytes, 0, "budget={budget}");
+            #[cfg(not(target_arch = "wasm32"))]
+            assert_eq!(guard.live_bytes(), 0, "budget={budget}");
+        }
+    }
 }

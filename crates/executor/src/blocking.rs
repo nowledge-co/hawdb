@@ -352,7 +352,14 @@ impl CartesianOutput {
 
 fn merge_cartesian_bindings(left: &Binding, right: &Binding) -> Binding {
     let mut values = left.values.clone();
-    values.extend(right.values.clone());
+    if !right.values.is_empty() {
+        values.extend(
+            right
+                .values
+                .iter()
+                .map(|(name, value)| (name.clone(), value.clone())),
+        );
+    }
     let mut nodes = left.nodes.clone();
     nodes.extend_shared(&right.nodes);
     let mut relationships = left.relationships.clone();
