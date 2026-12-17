@@ -7700,40 +7700,65 @@ fn search_header_matches_predicate(
     header: crate::document_encoding::Header<'_>,
     predicate: &SearchPredicate,
 ) -> bool {
-    let actual_values = search_header_field_values(header, predicate.field().name());
+    let key = predicate.field().name();
     match predicate.op() {
-        SearchPredicateOp::Eq(expected) => actual_values.iter().any(|actual| {
-            metadata_value_matches(predicate.field().name(), actual.as_ref(), expected.as_str())
+        SearchPredicateOp::Eq(expected) => header_any_field_value(header, key, |actual| {
+            metadata_value_matches(key, actual, expected.as_str())
         }),
-        SearchPredicateOp::In(expected_values) => actual_values.iter().any(|actual| {
-            expected_values.iter().any(|expected| {
-                metadata_value_matches(predicate.field().name(), actual.as_ref(), expected.as_str())
+        SearchPredicateOp::In(expected_values) => header_any_field_value(header, key, |actual| {
+            expected_values
+                .iter()
+                .any(|expected| metadata_value_matches(key, actual, expected.as_str()))
+        }),
+        SearchPredicateOp::NotIn(excluded_values) => {
+            !header_any_field_value(header, key, |actual| {
+                excluded_values
+                    .iter()
+                    .any(|excluded| metadata_value_matches(key, actual, excluded.as_str()))
             })
+        }
+        SearchPredicateOp::Gt(expected) => header_any_field_value(header, key, |actual| {
+            metadata_range_gt(actual, expected.as_str())
         }),
-        SearchPredicateOp::NotIn(excluded_values) => actual_values.iter().all(|actual| {
-            excluded_values.iter().all(|excluded| {
-                !metadata_value_matches(
-                    predicate.field().name(),
-                    actual.as_ref(),
-                    excluded.as_str(),
-                )
-            })
+        SearchPredicateOp::Gte(expected) => header_any_field_value(header, key, |actual| {
+            metadata_range_gte(actual, expected.as_str())
         }),
-        SearchPredicateOp::Gt(expected) => actual_values
-            .iter()
-            .any(|actual| metadata_range_gt(actual.as_ref(), expected.as_str())),
-        SearchPredicateOp::Gte(expected) => actual_values
-            .iter()
-            .any(|actual| metadata_range_gte(actual.as_ref(), expected.as_str())),
-        SearchPredicateOp::Lt(expected) => actual_values
-            .iter()
-            .any(|actual| metadata_range_lt(actual.as_ref(), expected.as_str())),
-        SearchPredicateOp::Lte(expected) => actual_values
-            .iter()
-            .any(|actual| metadata_range_lte(actual.as_ref(), expected.as_str())),
-        SearchPredicateOp::Exists => !actual_values.is_empty(),
-        SearchPredicateOp::IsMissing => actual_values.is_empty(),
+        SearchPredicateOp::Lt(expected) => header_any_field_value(header, key, |actual| {
+            metadata_range_lt(actual, expected.as_str())
+        }),
+        SearchPredicateOp::Lte(expected) => header_any_field_value(header, key, |actual| {
+            metadata_range_lte(actual, expected.as_str())
+        }),
+        SearchPredicateOp::Exists => header_any_field_value(header, key, |_| true),
+        SearchPredicateOp::IsMissing => !header_any_field_value(header, key, |_| true),
     }
+}
+
+fn header_any_field_value(
+    header: crate::document_encoding::Header<'_>,
+    key: &str,
+    mut check: impl FnMut(&str) -> bool,
+) -> bool {
+    if key == "labels" || key.starts_with("metadata.") {
+        let Some(raw) = header.metadata.get(key) else {
+            return false;
+        };
+        if raw.as_bytes().iter().find(|b| !b.is_ascii_whitespace()) == Some(&b'[')
+            && let Ok(values) = serde_json::from_str::<Vec<String>>(raw)
+        {
+            return values
+                .iter()
+                .map(|value| value.trim())
+                .filter(|value| !value.is_empty())
+                .any(&mut check);
+        }
+        return raw
+            .split(',')
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .any(check);
+    }
+    header.field(key).is_some_and(check)
 }
 
 fn search_document_field_values<'a>(document: &'a SearchDocument, key: &str) -> Vec<Cow<'a, str>> {
@@ -7772,7 +7797,21 @@ fn parse_label_metadata_values(value: &str) -> Vec<Cow<'_, str>> {
 }
 
 fn metadata_value_matches(key: &str, actual: &str, expected: &str) -> bool {
-    normalize_metadata_posting_value(key, actual) == normalize_metadata_posting_value(key, expected)
+    match key {
+        "kind" => {
+            normalized_projection_kind(actual).unwrap_or(actual)
+                == normalized_projection_kind(expected).unwrap_or(expected)
+        }
+        _ => {
+            let actual = actual.trim();
+            let expected = expected.trim();
+            if actual.is_ascii() && expected.is_ascii() {
+                actual.eq_ignore_ascii_case(expected)
+            } else {
+                actual.to_lowercase() == expected.to_lowercase()
+            }
+        }
+    }
 }
 
 /// Canonical value shared by metadata matching and persistent postings.

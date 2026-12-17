@@ -316,8 +316,21 @@ pub(in crate::out_of_core) fn validate_delta_ids(
     deletes: &[String],
     task: &RuntimeTaskContext,
 ) -> Result<()> {
+    let upsert_ids: Vec<&str> = upserts
+        .iter()
+        .map(|document| document.id.as_str())
+        .collect();
+    let delete_ids: Vec<&str> = deletes.iter().map(String::as_str).collect();
+    validate_delta_id_slices(&upsert_ids, &delete_ids, task)
+}
+
+pub(in crate::out_of_core) fn validate_delta_id_slices(
+    upserts: &[&str],
+    deletes: &[&str],
+    task: &RuntimeTaskContext,
+) -> Result<()> {
     checkpoint(task)?;
-    for id in upserts.iter().map(|document| &document.id).chain(deletes) {
+    for id in upserts.iter().chain(deletes.iter()) {
         checkpoint(task)?;
         if id.is_empty() {
             return Err(HawDBError::Storage(
@@ -327,7 +340,7 @@ pub(in crate::out_of_core) fn validate_delta_ids(
     }
     for pair in upserts.windows(2) {
         checkpoint(task)?;
-        if pair[0].id == pair[1].id {
+        if pair[0] == pair[1] {
             return Err(HawDBError::Storage(
                 "search generation delta contains duplicate upsert ids".into(),
             ));
@@ -345,7 +358,7 @@ pub(in crate::out_of_core) fn validate_delta_ids(
     let mut delete_index = 0usize;
     while upsert_index < upserts.len() && delete_index < deletes.len() {
         checkpoint(task)?;
-        match upserts[upsert_index].id.cmp(&deletes[delete_index]) {
+        match upserts[upsert_index].cmp(deletes[delete_index]) {
             std::cmp::Ordering::Less => upsert_index = upsert_index.saturating_add(1),
             std::cmp::Ordering::Greater => delete_index = delete_index.saturating_add(1),
             std::cmp::Ordering::Equal => {
