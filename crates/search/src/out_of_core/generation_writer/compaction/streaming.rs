@@ -29,6 +29,7 @@ struct Consumer<'a, 'g> {
     /// The scheduled merge's QoS slices, admitted once per copied document.
     gate: Option<&'a mut SliceGate<'g>>,
     artifact_index: usize,
+    #[cfg(feature = "vector-search")]
     selection_start: usize,
     incremental_base_index: Option<usize>,
     content_segment_id: u64,
@@ -212,6 +213,7 @@ pub(super) fn copy(
         task,
         gate,
         artifact_index: selection.start,
+        #[cfg(feature = "vector-search")]
         selection_start: selection.start,
         incremental_base_index,
         content_segment_id: 0,

@@ -376,9 +376,6 @@ impl VectorArtifactBuilder {
     pub(super) fn push_embedding(&mut self, _: Option<&[f32]>) -> Result<()> {
         checkpoint(&self.0)
     }
-    pub(super) fn push_raw_quantized(&mut self, _: Option<(f32, f32, f64, &[u8])>) -> Result<()> {
-        checkpoint(&self.0)
-    }
     pub(super) fn finish(self) -> Result<Option<VectorGenerationArtifact>> {
         checkpoint(&self.0)?;
         Ok(None)
