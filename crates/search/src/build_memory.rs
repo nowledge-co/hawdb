@@ -116,13 +116,87 @@ impl HostMemoryReservation {
     }
 }
 
+/// Host runtime permit reference carried by [`BuildMemory`].
+///
+/// Backed by a single `Arc` so `Option<HostAdmission>` retains the exact pointer
+/// size of `Option<Arc<RuntimePermit>>` while supporting both fixed permits and
+/// cooperatively yieldable slots (#2494).
+#[derive(Debug, Clone)]
+pub(crate) struct HostAdmission(std::sync::Arc<HostAdmissionInner>);
+
+#[derive(Debug)]
+enum HostAdmissionInner {
+    Fixed(std::sync::Arc<hawdb_qos::RuntimePermit>),
+    Managed(HostAdmissionSlot),
+}
+
+impl HostAdmission {
+    pub(crate) fn fixed(permit: std::sync::Arc<hawdb_qos::RuntimePermit>) -> Self {
+        Self(std::sync::Arc::new(HostAdmissionInner::Fixed(permit)))
+    }
+
+    pub(crate) fn managed(slot: HostAdmissionSlot) -> Self {
+        Self(std::sync::Arc::new(HostAdmissionInner::Managed(slot)))
+    }
+
+    pub(crate) fn current(&self) -> Option<std::sync::Arc<hawdb_qos::RuntimePermit>> {
+        match &*self.0 {
+            HostAdmissionInner::Fixed(permit) => Some(std::sync::Arc::clone(permit)),
+            HostAdmissionInner::Managed(slot) => slot.current(),
+        }
+    }
+}
+
+impl From<std::sync::Arc<hawdb_qos::RuntimePermit>> for HostAdmission {
+    fn from(permit: std::sync::Arc<hawdb_qos::RuntimePermit>) -> Self {
+        Self::fixed(permit)
+    }
+}
+
+/// Shared slot holding the active `RuntimePermit` while a cooperatively
+/// yielding operation is running; cleared across `pause()` / `resume_queued()`
+/// so no clone prevents the permit from dropping immediately.
+#[derive(Debug, Clone, Default)]
+pub struct HostAdmissionSlot {
+    permit: std::sync::Arc<std::sync::RwLock<Option<std::sync::Arc<hawdb_qos::RuntimePermit>>>>,
+}
+
+impl HostAdmissionSlot {
+    pub fn new(permit: std::sync::Arc<hawdb_qos::RuntimePermit>) -> Self {
+        Self {
+            permit: std::sync::Arc::new(std::sync::RwLock::new(Some(permit))),
+        }
+    }
+
+    pub fn current(&self) -> Option<std::sync::Arc<hawdb_qos::RuntimePermit>> {
+        self.permit
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+    }
+
+    pub fn clear(&self) {
+        *self
+            .permit
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
+    }
+
+    pub fn set(&self, permit: std::sync::Arc<hawdb_qos::RuntimePermit>) {
+        *self
+            .permit
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(permit);
+    }
+}
+
 #[derive(Debug, Clone)]
 pub(crate) struct BuildMemory {
     pub(crate) ledger: QueryMemoryLedger,
     pub(crate) input: QueryMemoryAccount,
     pub(crate) spool: QueryMemoryAccount,
     pub(crate) retained: QueryMemoryAccount,
-    pub(crate) host_admission: Option<std::sync::Arc<hawdb_qos::RuntimePermit>>,
+    pub(crate) host_admission: Option<HostAdmission>,
 }
 
 impl BuildMemory {
@@ -157,6 +231,18 @@ impl BuildMemory {
             retained,
             host_admission: None,
         })
+    }
+
+    pub(crate) fn is_host_governed(&self) -> bool {
+        self.host_admission.is_some()
+    }
+
+    pub(crate) fn current_host_admission(
+        &self,
+    ) -> Option<std::sync::Arc<hawdb_qos::RuntimePermit>> {
+        self.host_admission
+            .as_ref()
+            .and_then(HostAdmission::current)
     }
 
     pub(crate) fn admit_header(

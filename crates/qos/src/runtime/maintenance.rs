@@ -494,6 +494,61 @@ impl RuntimeMaintenanceWork {
         Ok(())
     }
 
+    /// Cooperatively releases execution capacity while keeping memory charges
+    /// and child task identity intact when another waiter is queued on the
+    /// governor, reacquiring behind queued waiters before returning.
+    ///
+    /// Callers must pass `on_pause` to drop any external `Arc<RuntimePermit>`
+    /// clones so the underlying permit drops immediately, and only invoke this
+    /// from single-thread cooperative execution boundaries.
+    pub fn yield_if_queued_waiters_with(
+        &mut self,
+        on_pause: impl FnOnce(),
+        on_resume: impl FnOnce(Arc<RuntimePermit>),
+    ) -> Result<bool, RuntimeAdmissionWaitError> {
+        if !self.governor.has_execution_contended_waiter(self.request) {
+            return Ok(false);
+        }
+        let parent = self.parent.clone().unwrap_or_default();
+        if let Err(reason) = parent.checkpoint() {
+            return Err(RuntimeAdmissionWaitError::Stopped(reason));
+        }
+        on_pause();
+        self.memory.set_execution_live(false);
+        let execution = self.execution.take();
+        debug_assert!(
+            execution
+                .as_ref()
+                .is_none_or(|permit| Arc::strong_count(permit) == 1),
+            "external RuntimePermit clones must drop before yielding"
+        );
+        drop(execution);
+
+        let request = self.request.with_memory_bytes(0);
+        match self
+            .governor
+            .admit_waiting_beside(request, &parent, parent.deadline())
+        {
+            Ok(mut execution) => {
+                if self.memory.is_incremental() {
+                    execution.maintenance_memory = Some(Arc::clone(&self.memory));
+                }
+                let permit = Arc::new(execution);
+                on_resume(Arc::clone(&permit));
+                self.execution = Some(permit);
+                self.memory.set_execution_live(true);
+                Ok(true)
+            }
+            Err(error) => {
+                self.pause();
+                if let Err(reason) = parent.checkpoint() {
+                    return Err(RuntimeAdmissionWaitError::Stopped(reason));
+                }
+                Err(error)
+            }
+        }
+    }
+
     fn bind(&mut self, parent: RuntimeTaskContext) {
         self.memory.set_execution_live(true);
         self.parent = Some(parent.clone());

@@ -31,7 +31,7 @@ use std::error::Error;
 use std::fmt::{self, Debug, Display, Formatter};
 use std::future::poll_fn;
 use std::num::NonZeroUsize;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock, RwLock};
 use std::task::{Poll, Waker};
 
@@ -525,6 +525,8 @@ struct RuntimeGovernorInner {
     /// - bit 2: `process_memory_policy.is_some()`
     /// - bits 3..63: monotonic epoch counting memory refusals and pressure changes
     memory_admission: AtomicU64,
+    /// Lock-free count mirroring `state.admission_waiters.len()`.
+    queued_waiters: AtomicUsize,
 }
 
 /// Bits 0..=1 of [`RuntimeGovernorInner::memory_admission`].
@@ -752,7 +754,7 @@ impl Drop for RuntimeAdmissionWaiter {
         }
         let next = {
             let mut state = mutex_lock(&self.governor.state);
-            remove_admission_waiter(&mut state, self.id)
+            remove_admission_waiter(&mut state, &self.governor.queued_waiters, self.id)
                 .then(|| selected_admission_signal_if_waiting(&state))
                 .flatten()
         };
@@ -988,6 +990,7 @@ impl RuntimeGovernor {
                 telemetry: RwLock::new(None),
                 has_telemetry: AtomicBool::new(false),
                 memory_admission: AtomicU64::new(initial_memory_admission),
+                queued_waiters: AtomicUsize::new(0),
             }),
         };
         if let Some(process_memory_policy) = process_memory_policy {
@@ -1176,6 +1179,9 @@ impl RuntimeGovernor {
                     overtaken: false,
                     last_request: None,
                 });
+            self.inner
+                .queued_waiters
+                .store(state.admission_waiters.len(), Ordering::Release);
             id
         };
         RuntimeAdmissionWaiter {
@@ -1325,7 +1331,7 @@ impl RuntimeGovernor {
                     if !error.is_retryable()
                         && let Some(waiter) = waiter
                     {
-                        remove_admission_waiter(&mut state, waiter.id);
+                        remove_admission_waiter(&mut state, &self.inner.queued_waiters, waiter.id);
                         waiter.queued.store(false, Ordering::Release);
                     }
                     let next = (!error.is_retryable())
@@ -1335,7 +1341,7 @@ impl RuntimeGovernor {
                 }
                 None => {
                     if let Some(waiter) = waiter {
-                        remove_admission_waiter(&mut state, waiter.id);
+                        remove_admission_waiter(&mut state, &self.inner.queued_waiters, waiter.id);
                         waiter.queued.store(false, Ordering::Release);
                         if waiter.rank == RuntimeWorkPriority::Foreground
                             && !waiter.interactive
@@ -1768,6 +1774,27 @@ impl RuntimeGovernor {
             overcommitted: is_overcommitted(&state),
             resources_pinned: state.resources_pinned,
         }
+    }
+
+    /// Lock-free check for whether any caller is currently queued waiting
+    /// on this governor's admission queue.
+    pub fn has_queued_waiters(&self) -> bool {
+        self.inner.queued_waiters.load(Ordering::Acquire) > 0
+    }
+
+    /// Returns whether any queued waiter currently contends on execution
+    /// capacity (`Background` task slot, blocking task slot, CPU slots, or
+    /// task-scoped I/O slots) represented by `held`. Memory-only waiters that
+    /// dropping a zero-memory execution permit would not unblock return `false`.
+    pub fn has_execution_contended_waiter(&self, held: RuntimeWorkRequest) -> bool {
+        if !self.has_queued_waiters() {
+            return false;
+        }
+        let state = mutex_lock(&self.inner.state);
+        state
+            .admission_waiters
+            .iter()
+            .any(|waiter| waiter_contends_on_execution_capacity(&state, waiter, held))
     }
 
     /// Returns the current state of the attached host-owned RSS policy.
@@ -2516,7 +2543,53 @@ fn selected_admission_signal(
         .map(|(index, _)| Arc::clone(&state.admission_waiters[index].signal))
 }
 
-fn remove_admission_waiter(state: &mut RuntimeGovernorState, waiter_id: u64) -> bool {
+fn waiter_contends_on_execution_capacity(
+    state: &RuntimeGovernorState,
+    waiter: &RuntimeAdmissionQueueEntry,
+    held: RuntimeWorkRequest,
+) -> bool {
+    let Some(req) = waiter.last_request else {
+        return true;
+    };
+    let same_pool = req.priority == held.priority;
+    let task_saturated = same_pool
+        && held.priority == RuntimeWorkPriority::Background
+        && state.active_background_tasks >= state.limits.background_task_limit.get();
+    let blocking_saturated = held.blocking
+        && req.blocking
+        && state.active_blocking_tasks >= state.limits.blocking_task_limit.get();
+    let cpu_saturated = held.cpu_slots > 0
+        && req.cpu_slots
+            > state
+                .limits
+                .effective_cpu_slots
+                .get()
+                .saturating_sub(state.active_cpu_slots);
+    let io_saturated = same_pool
+        && held.io_slots > 0
+        && held.io_reservation_scope == RuntimeIoReservationScope::Task
+        && req.io_reservation_scope == RuntimeIoReservationScope::Task
+        && req.io_slots > {
+            let (active, limit) = match req.priority {
+                RuntimeWorkPriority::Foreground => (
+                    state.active_foreground_io_slots,
+                    state.limits.foreground_io_depth.get(),
+                ),
+                RuntimeWorkPriority::Background => (
+                    state.active_background_io_slots,
+                    state.limits.background_io_depth.get(),
+                ),
+            };
+            limit.saturating_sub(active)
+        };
+    task_saturated || blocking_saturated || cpu_saturated || io_saturated
+}
+
+fn remove_admission_waiter(
+    state: &mut RuntimeGovernorState,
+    queued_waiters: &AtomicUsize,
+    waiter_id: u64,
+) -> bool {
     let Some(index) = state
         .admission_waiters
         .iter()
@@ -2525,6 +2598,7 @@ fn remove_admission_waiter(state: &mut RuntimeGovernorState, waiter_id: u64) -> 
         return false;
     };
     state.admission_waiters.remove(index);
+    queued_waiters.store(state.admission_waiters.len(), Ordering::Release);
     true
 }
 

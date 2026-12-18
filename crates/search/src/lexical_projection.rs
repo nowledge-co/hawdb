@@ -3730,6 +3730,7 @@ impl<'workspace> LexicalProjectionWriter<'workspace> {
         let mut total_document_len = 0u64;
         let mut previous_document_id = None::<String>;
         let mut consume = |ordinal: u64, document: &D| -> Result<()> {
+            crate::build_control::yield_checkpoint(&task)?;
             let document_id = document.id();
             if ordinal != document_count {
                 return Err(HawDBError::Storage(format!(
@@ -3768,7 +3769,7 @@ impl<'workspace> LexicalProjectionWriter<'workspace> {
             artifact.push_document(ordinal, document_id, document_len)?;
             if let document_frequency::AnalyzedDocument::Spilled { run, .. } = analyzed {
                 chunk.flush(&mut runs)?;
-                document_frequency::spill_postings(run, ordinal, &mut runs)?;
+                document_frequency::spill_postings(*run, ordinal, &mut runs)?;
             } else {
                 analyzed.visit(self.config, |term, term_frequency, retained| {
                     runs.prepare(term.len(), document_id.len())?;

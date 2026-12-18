@@ -30,7 +30,7 @@ impl SearchOutOfCoreGenerationWriter {
             HawDBError::StorageIntegrity("Consumer producer has no private root".into())
         })?;
         let mut memory = BuildMemory::new(&task)?;
-        memory.host_admission = Some(permit);
+        memory.host_admission = Some(permit.into());
         let scope = io_phase::Scope::acquire(&task, &memory)?;
         let task = scope.task();
         if !publication.matches_source_directory(root)? {

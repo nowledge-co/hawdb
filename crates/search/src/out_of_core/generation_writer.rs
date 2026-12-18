@@ -1495,13 +1495,15 @@ impl SearchOutOfCoreGenerationWriter {
                 }),
             ));
         }
-        let cleanup_admission = self.memory.host_admission.as_deref().map(|permit| {
-            crate::build_memory::read::ReadAdmission {
-                memory: &self.memory,
-                task: &self.task_context,
-                permit: crate::build_memory::read::ReadPermit::Governed(permit),
-            }
-        });
+        let active_permit = self.memory.current_host_admission();
+        let cleanup_admission =
+            active_permit
+                .as_deref()
+                .map(|permit| crate::build_memory::read::ReadAdmission {
+                    memory: &self.memory,
+                    task: &self.task_context,
+                    permit: crate::build_memory::read::ReadPermit::Governed(permit),
+                });
         let cleanup = cleanup.map(|cleanup| {
             cleanup.run_under_publication_after_publish(
                 crate::generation_cleanup::once::PublicationCleanupContext {
@@ -1828,7 +1830,7 @@ impl SearchOutOfCoreGenerationWriter {
         {
             let _wave = crate::out_of_core::scratch_directory::io_scope(
                 &self.task_context,
-                self.memory.host_admission.is_some(),
+                self.memory.is_host_governed(),
             )?;
             output.write_all(&record_bytes.to_le_bytes())?;
             output.write_all(&record.checksum().to_le_bytes())?;

@@ -1361,21 +1361,36 @@ impl EmbeddedStoreHandle {
         let admission =
             admit_search_projection_maintenance_request(&governor, request, &task, false)?;
         let permit = admission.permit();
+        let slot = crate::search::HostAdmissionSlot::new(permit);
         let lock_task = task.clone();
-        let task = task.with_memory_reservation(hawdb_core::RuntimeMemoryReservation::new(
-            options.working_memory_bytes.get(),
-            0,
+        let compaction_memory =
+            hawdb_core::RuntimeMemoryReservation::new(options.working_memory_bytes.get(), 0);
+        let controller = std::sync::Arc::new(CompactionYieldController::new(
+            governor,
+            admission.into_work(),
+            slot.clone(),
         ));
-        let result = SearchGenerationAdmission::from_permit(permit.clone())
-            .compact_scheduled_background_segments(
-                &reader,
-                &scheduler,
-                policy,
-                hint,
-                options.build_options,
-                task,
-            );
+        let base_task = controller.task_context().unwrap_or_else(|| task.clone());
+        let task_reservation = base_task
+            .memory_reservation()
+            .map_or(compaction_memory, |existing| {
+                existing.intersect(compaction_memory)
+            });
+        let task = base_task
+            .with_memory_reservation(task_reservation)
+            .with_yield_controller(controller.clone());
+        let result = SearchGenerationAdmission::compact_scheduled_background_segments_managed(
+            slot,
+            &reader,
+            &scheduler,
+            policy,
+            hint,
+            options.build_options,
+            task,
+        );
         drop(reader);
+        controller.clear_slot();
+        drop(controller);
         // Publication may have completed even if its response was lost. Refresh
         // on execution errors too; never infer rollback from an error alone.
         match self.write_store_with_task(&lock_task) {
@@ -1385,8 +1400,6 @@ impl EmbeddedStoreHandle {
             Err(HawDBError::RuntimeTaskStopped(_)) => {}
             Err(error) => return Err(error),
         }
-        drop(permit);
-        drop(admission);
         result
     }
 
@@ -1552,13 +1565,101 @@ impl EmbeddedStoreHandle {
 /// than failing behind concurrent readers.
 pub(super) struct SearchProjectionMaintenanceAdmission {
     // Drop the execution permit before closing the maintenance work owner.
-    permit: std::sync::Arc<RuntimePermit>,
-    _work: hawdb_qos::RuntimeMaintenanceWork,
+    permit: Option<std::sync::Arc<RuntimePermit>>,
+    work: hawdb_qos::RuntimeMaintenanceWork,
 }
 
 impl SearchProjectionMaintenanceAdmission {
     pub(super) fn permit(&self) -> std::sync::Arc<RuntimePermit> {
-        std::sync::Arc::clone(&self.permit)
+        self.permit
+            .as_ref()
+            .map(std::sync::Arc::clone)
+            .expect("search maintenance admission retains an active execution permit")
+    }
+
+    fn into_work(mut self) -> hawdb_qos::RuntimeMaintenanceWork {
+        self.permit.take();
+        self.work
+    }
+}
+
+const COMPACTION_YIELD_COOLDOWN: std::time::Duration = std::time::Duration::from_millis(25);
+
+#[derive(Debug)]
+struct CompactionYieldController {
+    governor: RuntimeGovernor,
+    work: std::sync::Mutex<hawdb_qos::RuntimeMaintenanceWork>,
+    slot: crate::search::HostAdmissionSlot,
+    origin: std::time::Instant,
+    next_check_nanos: std::sync::atomic::AtomicU64,
+    yields: std::sync::atomic::AtomicU64,
+}
+
+impl CompactionYieldController {
+    fn new(
+        governor: RuntimeGovernor,
+        work: hawdb_qos::RuntimeMaintenanceWork,
+        slot: crate::search::HostAdmissionSlot,
+    ) -> Self {
+        Self {
+            governor,
+            work: std::sync::Mutex::new(work),
+            slot,
+            origin: std::time::Instant::now(),
+            next_check_nanos: std::sync::atomic::AtomicU64::new(0),
+            yields: std::sync::atomic::AtomicU64::new(0),
+        }
+    }
+
+    fn task_context(&self) -> Option<RuntimeTaskContext> {
+        self.work
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .task_context()
+            .cloned()
+    }
+
+    fn clear_slot(&self) {
+        self.slot.clear();
+    }
+}
+
+impl hawdb_core::RuntimeYieldController for CompactionYieldController {
+    fn maybe_yield(&self) -> Result<()> {
+        if !self.governor.has_queued_waiters() {
+            return Ok(());
+        }
+        let now_nanos = u64::try_from(self.origin.elapsed().as_nanos()).unwrap_or(u64::MAX);
+        if now_nanos
+            < self
+                .next_check_nanos
+                .load(std::sync::atomic::Ordering::Acquire)
+        {
+            return Ok(());
+        }
+        let cooldown_nanos =
+            u64::try_from(COMPACTION_YIELD_COOLDOWN.as_nanos()).unwrap_or(u64::MAX);
+        let mut work = self
+            .work
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let yielded = work
+            .yield_if_queued_waiters_with(|| self.slot.clear(), |permit| self.slot.set(permit))
+            .map_err(HawDBError::from)?;
+        let after_nanos = u64::try_from(self.origin.elapsed().as_nanos()).unwrap_or(u64::MAX);
+        self.next_check_nanos.store(
+            after_nanos.saturating_add(cooldown_nanos),
+            std::sync::atomic::Ordering::Release,
+        );
+        if yielded {
+            self.yields
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+        Ok(())
+    }
+
+    fn yield_count(&self) -> u64 {
+        self.yields.load(std::sync::atomic::Ordering::Relaxed)
     }
 }
 
@@ -1628,8 +1729,8 @@ fn admit_search_projection_maintenance_request(
         HawDBError::Execution("search maintenance admission lacked an execution permit".into())
     })?;
     Ok(SearchProjectionMaintenanceAdmission {
-        permit,
-        _work: work,
+        permit: Some(permit),
+        work,
     })
 }
 

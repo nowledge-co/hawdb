@@ -260,7 +260,7 @@ impl DiskAnnIndex {
         drop(seen_target);
 
         for index in 0..insert_count {
-            checkpoint(task)?;
+            yield_checkpoint(task)?;
             let vector = inserted.get(index).expect("validated inserted range");
             validate_query(dimension, metric, vector, task)?;
         }
@@ -657,7 +657,7 @@ impl DiskAnnIndex {
 
         let mut scratch = Scratch::new_for_build(total, self.config.build_beam.min(total));
         for &ordinal in &insert_order {
-            checkpoint(task)?;
+            yield_checkpoint(task)?;
             traverse(
                 &*self,
                 &mut scratch,
@@ -700,6 +700,7 @@ impl DiskAnnIndex {
         let mut largest = self.radii[..start].iter().copied().fold(0.0f64, f64::max);
         let mut closest = Vec::with_capacity(lsg.neighbors.min(samples.len()));
         for ordinal in start..total {
+            yield_checkpoint(task)?;
             closest.clear();
             for &sample in &samples {
                 checkpoint(task)?;
@@ -725,7 +726,7 @@ impl DiskAnnIndex {
         }
         let floor = if largest == 0.0 { 1.0 } else { largest * 1e-12 };
         for chunk in self.radii[start..total].chunks_mut(4096) {
-            checkpoint(task)?;
+            yield_checkpoint(task)?;
             for radius in chunk {
                 *radius = radius.max(floor);
             }
@@ -745,7 +746,7 @@ impl DiskAnnIndex {
         if total > 1 {
             for slot in 0..total {
                 if slot.is_multiple_of(1024) {
-                    checkpoint(task)?;
+                    yield_checkpoint(task)?;
                 }
                 if self.nodes[slot].neighbors.is_empty() {
                     let fallback = if self.successor[slot] as usize != slot {
@@ -764,7 +765,7 @@ impl DiskAnnIndex {
         let mut out_to_slot = vec![0u32; total];
         for (slot, node) in self.nodes.iter().enumerate() {
             if slot.is_multiple_of(1024) {
-                checkpoint(task)?;
+                yield_checkpoint(task)?;
             }
             let out_idx = node.id as usize;
             slot_to_out[slot] = out_idx as u32;
@@ -786,7 +787,7 @@ impl DiskAnnIndex {
 
         for (out_idx, &slot) in out_to_slot.iter().enumerate() {
             if out_idx.is_multiple_of(256) {
-                checkpoint(task)?;
+                yield_checkpoint(task)?;
             }
             let mut neighbors = std::mem::take(&mut self.nodes[slot as usize].neighbors);
             for neighbor in neighbors.iter_mut() {

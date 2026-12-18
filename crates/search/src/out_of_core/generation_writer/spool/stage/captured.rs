@@ -124,7 +124,7 @@ impl StageDirectory {
         let governed = admission.and_then(ReadAdmission::runtime_permit).is_some();
         if let Some(admission) = admission {
             admission.validate_mode()?;
-        } else if task.has_resource_controllers() || memory.host_admission.is_some() {
+        } else if task.has_resource_controllers() || memory.is_host_governed() {
             return Err(HawDBError::Execution(
                 "captured validation scratch requires originating admission".into(),
             ));

@@ -459,7 +459,7 @@ pub(in crate::out_of_core) struct StageDirectory {
     ticket: Option<Ticket>,
     cleanup_memory: Option<QueryMemoryLease>,
     project: Option<ProjectFileDescriptors>,
-    admission: Option<Arc<hawdb_qos::RuntimePermit>>,
+    admission: Option<crate::build_memory::HostAdmission>,
     native: Option<Arc<crate::out_of_core::ScratchDirectory>>,
     captured_task: Option<RuntimeTaskContext>,
     io_task: Option<RuntimeTaskContext>,
@@ -558,7 +558,7 @@ impl StageDirectory {
                 )?,
             )?;
             let host_memory = memory
-                .host_admission
+                .current_host_admission()
                 .as_ref()
                 .map(|permit| {
                     crate::build_memory::HostMemoryReservation::reserve(
@@ -588,7 +588,7 @@ impl StageDirectory {
                                 path: ticket_path,
                                 source_root,
                                 disk_reservation: 0,
-                                governed: memory.host_admission.is_some(),
+                                governed: memory.is_host_governed(),
                                 error: None,
                                 captured: None,
                             }),

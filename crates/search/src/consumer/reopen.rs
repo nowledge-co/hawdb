@@ -74,7 +74,7 @@ impl ConsumerReadSlot {
         }
         let task = permit.bind_task_context(task);
         let mut memory = BuildMemory::new(&task)?;
-        memory.host_admission = Some(Arc::clone(&permit));
+        memory.host_admission = Some(Arc::clone(&permit).into());
         // This is the original operation's account, before any Storage decode
         // or native target open. Payloads close before this envelope is refunded.
         let _control_memory = memory

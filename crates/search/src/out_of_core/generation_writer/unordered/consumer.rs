@@ -33,7 +33,7 @@ impl SearchComparedConsumerDocuments {
         encoded_bytes: u64,
     ) -> Result<Self> {
         checkpoint(&writer.task_context)?;
-        let permit = writer.memory.host_admission.clone().ok_or_else(|| {
+        let permit = writer.memory.current_host_admission().ok_or_else(|| {
             HawDBError::Execution("compared Consumer records require originating admission".into())
         })?;
         let metadata = writer
@@ -94,7 +94,7 @@ impl SearchComparedConsumerDocuments {
         self.execution = Some(Arc::clone(&permit));
         self.writer.stage.rebind_task(&task)?;
         self.writer.task_context = task.clone();
-        self.writer.memory.host_admission = Some(Arc::clone(&permit));
+        self.writer.memory.host_admission = Some(Arc::clone(&permit).into());
         self.control
             .rebind_execution(&task, Some(Arc::clone(&permit)));
         if let Some(run) = &self.run {

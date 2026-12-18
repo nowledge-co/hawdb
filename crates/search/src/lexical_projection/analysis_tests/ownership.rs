@@ -140,7 +140,7 @@ fn resident_node_denial_preserves_the_previous_frequency_state() {
     assert_eq!(analysis.frequencies["alpha"].frequency, 3);
     drop(competing);
     let mut consumer = Vec::new();
-    document_frequency::AnalyzedDocument::Resident(analysis)
+    document_frequency::AnalyzedDocument::Resident(Box::new(analysis))
         .visit(Default::default(), |term, frequency, _| {
             assert!(memory.ledger.snapshot().used_bytes >= MAP_ENTRY_BYTES);
             consumer.push((term, frequency));
@@ -167,7 +167,7 @@ fn resident_frequency_drain_releases_remaining_nodes_on_consumer_error_and_unwin
         }
         let mut retained = None;
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            document_frequency::AnalyzedDocument::Resident(analysis).visit(
+            document_frequency::AnalyzedDocument::Resident(Box::new(analysis)).visit(
                 Default::default(),
                 |term, _, _| {
                     assert!(memory.ledger.snapshot().used_bytes >= 3 * MAP_ENTRY_BYTES);
@@ -246,7 +246,7 @@ fn admitted_resident_frequencies_match_seeded_legacy_field_semantics() {
                 "case={case}"
             );
             let mut actual = BTreeMap::new();
-            document_frequency::AnalyzedDocument::Resident(analysis)
+            document_frequency::AnalyzedDocument::Resident(Box::new(analysis))
                 .visit(Default::default(), |term, frequency, _| {
                     actual.insert(term.as_str().to_owned(), frequency);
                     Ok(())

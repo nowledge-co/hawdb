@@ -362,7 +362,7 @@ impl DiskAnnIndex {
         writer.write_bytes(&header)?;
         let dimension_u32 = u32_value(self.dimension())?;
         for ordinal in 0..self.len() as u32 {
-            checkpoint(task)?;
+            yield_checkpoint(task)?;
             let degree = self.neighbors(ordinal)?.count();
             let mut prefix = [0u8; RECORD_PREFIX_BYTES];
             prefix[0..8].copy_from_slice(&self.id(ordinal)?.to_le_bytes());
@@ -420,7 +420,7 @@ impl DiskAnnIndex {
         let mut writer = ChecksummedBufWriter::new(output);
         writer.write_bytes(&header)?;
         for ordinal in 0..self.len() as u32 {
-            checkpoint(task)?;
+            yield_checkpoint(task)?;
             let degree = self.neighbors(ordinal)?.count();
             let mut prefix = [0u8; GRAPH_PREFIX_BYTES_V3];
             prefix[0..8].copy_from_slice(&self.id(ordinal)?.to_le_bytes());
@@ -436,7 +436,7 @@ impl DiskAnnIndex {
         let mut copied = 0u64;
         let mut copy_buf = [0u8; WRITE_BUFFER_BYTES];
         while copied < rabitq_bytes {
-            checkpoint(task)?;
+            yield_checkpoint(task)?;
             let want = (rabitq_bytes - copied).min(copy_buf.len() as u64) as usize;
             rabitq_reader.read_exact(&mut copy_buf[..want])?;
             writer.write_bytes(&copy_buf[..want])?;
@@ -451,7 +451,7 @@ impl DiskAnnIndex {
         // Write contiguous f16 vector table at the tail so open maps only [0..vector_section_offset).
         let mut f16_row = Vec::with_capacity(self.dimension().saturating_mul(2));
         for ordinal in 0..self.len() as u32 {
-            checkpoint(task)?;
+            yield_checkpoint(task)?;
             f16_row.clear();
             crate::f16::encode_f16_slice(self.vector(ordinal)?, &mut f16_row);
             writer.write_bytes(&f16_row)?;

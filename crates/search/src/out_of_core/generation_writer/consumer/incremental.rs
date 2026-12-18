@@ -36,7 +36,7 @@ impl SearchOutOfCoreGenerationWriter {
             ));
         }
         let mut memory = BuildMemory::new(&task)?;
-        memory.host_admission = Some(permit);
+        memory.host_admission = Some(permit.into());
         // Nested writer phases borrow this synchronous wave instead of waiting
         // for a second slot while the producer already holds its only slot.
         let scope = io_phase::Scope::acquire(&task, &memory)?;

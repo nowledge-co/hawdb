@@ -19,7 +19,7 @@ use super::{
     block_encoding, visit_merged_postings_with_control, BlockDescriptor, Digest, HawDBError,
     LexicalProjectionConfig, Posting, Result, SpillControl, ARTIFACT_HEADER, SPILL_IO_BUFFER_BYTES,
 };
-use crate::build_control::{checkpoint, CheckedWriter};
+use crate::build_control::{checkpoint, yield_checkpoint, CheckedWriter};
 use crate::build_memory::{checked_add, grow_slots, path::OwnedPath, BuildMemory};
 use hawdb_core::RuntimeTaskContext;
 use hawdb_executor::QueryMemoryLease;
@@ -311,6 +311,7 @@ impl ArtifactBuilder {
         if self.posting_pending.is_empty() {
             return Ok(());
         }
+        yield_checkpoint(&self.task)?;
         grow_slots(&mut self.blocks, &mut self.directory_memory.block_slots)?;
         let entries = block_encoding::Entries::Postings(&self.posting_pending);
         let (min, max) = entries.bounds()?;
@@ -348,7 +349,7 @@ impl ArtifactBuilder {
         self.check()?;
         self.writer.flush()?;
         self.writer.get_ref().sync_all()?;
-        checkpoint(&self.task)?;
+        yield_checkpoint(&self.task)?;
         // Retain the writer buffer through this independently admitted digest pass.
         let _scratch_memory = self.memory.spool.reserve(SPILL_IO_BUFFER_BYTES)?;
         let mut scratch = vec![0u8; SPILL_IO_BUFFER_BYTES];
@@ -359,7 +360,7 @@ impl ArtifactBuilder {
         let mut digest = Digest::new();
         let mut length = 0u64;
         loop {
-            checkpoint(&self.task)?;
+            yield_checkpoint(&self.task)?;
             let count = file.read(&mut scratch)?;
             if count == 0 {
                 break;

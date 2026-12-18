@@ -191,13 +191,15 @@ pub(super) fn publish(
     } else {
         true
     };
-    let cleanup_admission = writer.memory.host_admission.as_deref().map(|permit| {
-        crate::build_memory::read::ReadAdmission {
-            memory: &writer.memory,
-            task: &writer.task_context,
-            permit: crate::build_memory::read::ReadPermit::Governed(permit),
-        }
-    });
+    let active_permit = writer.memory.current_host_admission();
+    let cleanup_admission =
+        active_permit
+            .as_deref()
+            .map(|permit| crate::build_memory::read::ReadAdmission {
+                memory: &writer.memory,
+                task: &writer.task_context,
+                permit: crate::build_memory::read::ReadPermit::Governed(permit),
+            });
     let cleanup = cleanup.run_under_publication_with_previous_retention(
         crate::generation_cleanup::once::PublicationCleanupContext {
             root: &writer.root,

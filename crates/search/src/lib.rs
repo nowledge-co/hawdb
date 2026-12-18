@@ -298,6 +298,8 @@ pub use out_of_core::{
 pub use resident_text_seed::SearchResidentTextSeedOutput;
 // These are internal ownership seams. Hosts continue to use the embedded facade.
 #[doc(hidden)]
+pub use build_memory::HostAdmissionSlot;
+#[doc(hidden)]
 pub use projection_catch_up::{
     run_scheduled_search_projection_catch_up, run_search_projection_catch_up,
     scheduled_search_projection_catch_up_report, search_projection_catch_up_report,

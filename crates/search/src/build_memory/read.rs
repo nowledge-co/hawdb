@@ -128,7 +128,7 @@ impl ReadAdmission<'_> {
     pub(crate) fn validate_mode(&self) -> Result<()> {
         if self.is_synchronous()
             && (self.task.has_resource_controllers()
-                || self.memory.host_admission.is_some()
+                || self.memory.is_host_governed()
                 || self.task.memory_reservation().is_none())
         {
             return Err(HawDBError::Execution(

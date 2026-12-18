@@ -128,7 +128,7 @@ impl SearchGenerationAdmission {
     ) -> Result<GovernedSearchGenerationWriter> {
         let task_context = self.permit.bind_task_context(task_context);
         let mut memory = crate::build_memory::BuildMemory::new(&task_context)?;
-        memory.host_admission = Some(self.permit.clone());
+        memory.host_admission = Some(self.permit.clone().into());
         let options = super::context_memory::Options::new(options, &memory, &task_context)?;
         let writer = SearchOutOfCoreGenerationWriter::create_with_memory(
             root,
@@ -151,7 +151,7 @@ impl SearchGenerationAdmission {
     ) -> Result<super::SearchOutOfCoreMutationWriter<'reader>> {
         let task = self.permit.bind_task_context(task);
         let mut memory = crate::build_memory::BuildMemory::new(&task)?;
-        memory.host_admission = Some(self.permit);
+        memory.host_admission = Some(self.permit.into());
         super::mutations::SearchOutOfCoreMutationWriter::create(reader, options, task, memory)
     }
 
@@ -165,7 +165,7 @@ impl SearchGenerationAdmission {
     ) -> Result<super::SearchOutOfCoreUnorderedMutationWriter<'reader>> {
         let task = self.permit.bind_task_context(task);
         let mut memory = crate::build_memory::BuildMemory::new(&task)?;
-        memory.host_admission = Some(self.permit);
+        memory.host_admission = Some(self.permit.into());
         let inner =
             super::mutations::SearchOutOfCoreMutationWriter::create(reader, options, task, memory)?;
         super::unordered::from_inner(
@@ -186,7 +186,7 @@ impl SearchGenerationAdmission {
         let source_epoch = options.source_graph_commit_epoch;
         let task = self.permit.bind_task_context(task);
         let mut memory = crate::build_memory::BuildMemory::new(&task)?;
-        memory.host_admission = Some(self.permit);
+        memory.host_admission = Some(self.permit.into());
         let inner = super::mutations::SearchOutOfCoreMutationWriter::create_replacement(
             reader, options, task, memory,
         )?;
@@ -208,7 +208,14 @@ impl SearchGenerationAdmission {
         task: RuntimeTaskContext,
     ) -> Result<Option<super::SearchOutOfCoreSegmentCompactionReport>> {
         let task = self.permit.bind_task_context(task);
-        super::compaction::compact(reader, policy, options, task, Some(self.permit), None)
+        super::compaction::compact(
+            reader,
+            policy,
+            options,
+            task,
+            Some(super::compaction::HostAdmission::Fixed(self.permit)),
+            None,
+        )
     }
 
     /// Runs one host-scheduled segment compaction under this admission
@@ -234,7 +241,31 @@ impl SearchGenerationAdmission {
             hint,
             options,
             task,
-            Some(self.permit),
+            Some(super::compaction::HostAdmission::Fixed(self.permit)),
+        )
+    }
+
+    /// Runs one host-scheduled segment compaction whose execution permit lives
+    /// in a cooperatively yieldable slot (`HostAdmissionSlot`) instead of being
+    /// pinned across long loops (#2494).
+    #[doc(hidden)]
+    pub fn compact_scheduled_background_segments_managed(
+        slot: crate::build_memory::HostAdmissionSlot,
+        reader: &SearchOutOfCoreReader,
+        scheduler: &hawdb_qos::LocalQosScheduler,
+        policy: super::SearchOutOfCoreSegmentCompactionPolicy,
+        hint: hawdb_qos::BackgroundWorkHint,
+        options: SearchOutOfCoreGenerationBuildOptions,
+        task: RuntimeTaskContext,
+    ) -> Result<super::ScheduledSearchOutOfCoreSegmentCompactionReport> {
+        super::compaction::scheduled(
+            reader,
+            scheduler,
+            policy,
+            hint,
+            options,
+            task,
+            Some(super::compaction::HostAdmission::Managed(slot)),
         )
     }
 
@@ -258,7 +289,7 @@ impl SearchGenerationAdmission {
     ) -> Result<GovernedSearchGenerationUpdate> {
         let task_context = self.permit.bind_task_context(task_context);
         let mut memory = crate::build_memory::BuildMemory::new(&task_context)?;
-        memory.host_admission = Some(self.permit.clone());
+        memory.host_admission = Some(self.permit.clone().into());
         let update = SearchOutOfCoreGenerationUpdate::prepare_with_memory(
             reader,
             delta,
