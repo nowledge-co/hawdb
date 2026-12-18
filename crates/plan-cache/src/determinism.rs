@@ -1,9 +1,9 @@
 // Copyright 2026 Nowledge
 // SPDX-License-Identifier: Apache-2.0
 
-use crate::cypher;
+use hawdb_cypher as cypher;
 
-pub(in crate::api) fn match_is_deterministic(
+pub fn match_is_deterministic(
     patterns: &[cypher::MatchPattern],
     predicate: Option<&cypher::PredicateExpression>,
 ) -> bool {
@@ -23,7 +23,7 @@ pub(in crate::api) fn match_is_deterministic(
     }) && predicate.is_none_or(|predicate| predicate_is_deterministic(&predicate.kind))
 }
 
-pub(in crate::api) fn projection_is_deterministic(projection: &cypher::ProjectionClause) -> bool {
+pub fn projection_is_deterministic(projection: &cypher::ProjectionClause) -> bool {
     projection
         .items
         .iter()
@@ -51,7 +51,7 @@ pub(in crate::api) fn projection_is_deterministic(projection: &cypher::Projectio
             .all(value_is_deterministic)
 }
 
-pub(super) fn graph_options_are_deterministic(options: &cypher::GraphAlgorithmOptions) -> bool {
+pub fn graph_options_are_deterministic(options: &cypher::GraphAlgorithmOptions) -> bool {
     [
         &options.damping,
         &options.max_iterations,
@@ -66,7 +66,7 @@ pub(super) fn graph_options_are_deterministic(options: &cypher::GraphAlgorithmOp
     .all(value_is_deterministic)
 }
 
-pub(in crate::api) fn value_is_deterministic(value: &cypher::ValueExpression) -> bool {
+pub fn value_is_deterministic(value: &cypher::ValueExpression) -> bool {
     match &value.kind {
         cypher::ValueExpressionKind::CurrentTimestamp => false,
         cypher::ValueExpressionKind::List(values) => values.iter().all(value_is_deterministic),
@@ -107,7 +107,7 @@ fn value_is_clock_reading_map(value: &cypher::ValueExpression) -> bool {
     }
 }
 
-pub(in crate::api) fn scalar_is_deterministic(expression: &cypher::ScalarExpression) -> bool {
+pub fn scalar_is_deterministic(expression: &cypher::ScalarExpression) -> bool {
     use cypher::ScalarExpressionKind as Scalar;
     let values_are_deterministic = match &expression.kind {
         Scalar::Value(value) => value_is_deterministic(value),

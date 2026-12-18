@@ -75,6 +75,20 @@ pub use hawdb_core::access::{
     CompositeOrderedSeek, CompositeRangeSeek, ExactPropertySeekBranch, NodeProjectionAccess,
 };
 
+/// Storage side effects are separate from execution/report classification.
+/// `ProjectGraph` is a procedure, but registering its definition appends WAL.
+pub fn requires_write_access(plan: &PhysicalPlan) -> bool {
+    let mut writes = false;
+    visit_plan(plan, &mut |node| {
+        writes |= matches!(node, PhysicalPlan::ProjectGraph { .. })
+            || matches!(
+                node.class(),
+                PhysicalPlanClass::Schema | PhysicalPlanClass::Mutation
+            );
+    });
+    writes
+}
+
 /// Compatibility plan exchanged by the public planner and executor facades.
 ///
 /// New storage-independent analysis should target the decomposed internal plan

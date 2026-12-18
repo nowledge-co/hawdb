@@ -14,13 +14,11 @@
 
 //! Capture the public projection before optimizations can erase empty inputs.
 
-use super::*;
-use hawdb_plan_cypher::{GraphAlgorithmIdentity, GraphAlgorithmKind, SetNodePropertiesReturnMode};
+use hawdb_plan_cypher::{
+    GraphAlgorithmIdentity, GraphAlgorithmKind, LogicalPlan, SetNodePropertiesReturnMode,
+};
 
-pub(super) fn logical_output_columns(
-    mut plan: &LogicalPlan,
-    scoring: Option<BoundScoringRequest<'_>>,
-) -> Option<Vec<String>> {
+pub fn logical_output_columns(mut plan: &LogicalPlan, has_scoring: bool) -> Option<Vec<String>> {
     let columns = loop {
         match plan {
             LogicalPlan::UnwindMutation {
@@ -121,7 +119,7 @@ pub(super) fn logical_output_columns(
     // Match the existing executor suffix rule, including unaliased repeated
     // function calls. Declaring the schema must not change accepted queries.
     let mut columns = hawdb_plan_cypher::unique_projection_names(columns);
-    if scoring.is_some()
+    if has_scoring
         && !columns
             .iter()
             .any(|name| name == hawdb_plan_cypher::SCORING_RERANK_SCORE_COLUMN)
@@ -148,6 +146,10 @@ fn graph_algorithm_columns(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use hawdb_core::Value;
+    use hawdb_cypher as cypher;
+    use hawdb_plan_cypher as planner;
+    use std::collections::BTreeMap;
 
     #[test]
     fn public_procedure_projections_always_declare_output_columns() {
@@ -174,7 +176,7 @@ mod tests {
         ];
         for &(query, expected) in cases {
             let statement = cypher::parse(query).unwrap_or_else(|error| panic!("{query}: {error}"));
-            let plan = planner::plan_with_params(statement_body(&statement), &parameters)
+            let plan = planner::plan_with_params(&statement, &parameters)
                 .unwrap_or_else(|error| panic!("{query}: {error}"));
             // Legacy CALL syntax does not accept LIMIT. Exercise the schema
             // wrapper directly without broadening those parser contracts.
@@ -187,7 +189,7 @@ mod tests {
                 },
             ] {
                 assert_eq!(
-                    logical_output_columns(&plan, None).as_deref(),
+                    logical_output_columns(&plan, false).as_deref(),
                     Some(
                         expected
                             .iter()

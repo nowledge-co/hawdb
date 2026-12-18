@@ -216,7 +216,7 @@ fn cached(
     };
     let value = Arc::new(CachedPlan {
         physical_template,
-        output_columns: output_schema::logical_output_columns(parameterized.logical(), None)
+        output_columns: output_schema::logical_output_columns(parameterized.logical(), false)
             .map(Arc::from),
         trace,
         has_parameter_slots: parameterized.slot_count() > 0,
