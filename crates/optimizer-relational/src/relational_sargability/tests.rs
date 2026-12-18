@@ -412,3 +412,33 @@ fn join_equalities_require_exactly_one_qualified_target_and_keep_the_first() {
         BTreeMap::from([("owner".to_owned(), column(Some("u"), "id"))])
     );
 }
+
+#[test]
+fn text_key_probes_require_a_complete_conjunct_and_obey_admission() {
+    let bind = |value: &SqlValue| match value {
+        SqlValue::Parameter(position) => Some(position.to_string()),
+        _ => None,
+    };
+    let list = Expr::unspanned(ExprKind::InList {
+        left: Box::new(Expr::column(column(Some("m"), "id"))),
+        values: [2, 1, 2]
+            .map(|p| Expr::value(SqlValue::Parameter(p)))
+            .to_vec(),
+        negated: false,
+    });
+    let small = compare("id", SqlComparisonOp::Eq, 1);
+    assert_eq!(plan_text_key_probes(&list, "id", 1, bind), None);
+    assert_eq!(
+        plan_text_key_probes(&list, "id", 2, bind),
+        Some(BTreeSet::from(["1".into(), "2".into()]))
+    );
+    assert_eq!(
+        plan_text_key_probes(&and(list.clone(), small.clone()), "id", 2, bind),
+        Some(BTreeSet::from(["1".into()]))
+    );
+    assert_eq!(plan_text_key_probes(&or(list, small), "id", 2, bind), None);
+    assert_eq!(
+        plan_text_key_probes(&compare("other", SqlComparisonOp::Eq, 1), "id", 1, bind),
+        None
+    );
+}

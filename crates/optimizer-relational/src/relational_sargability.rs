@@ -291,6 +291,56 @@ pub fn collect_conjunctive_equalities<'a>(
     }
 }
 
+/// Select a complete probe set for an already bound single-relation
+/// text key. A single conjunct can bound all matches, but one arm of an
+/// OR cannot. Callers must evaluate the full predicate on retrieved rows.
+/// A sparse IN list that exceeds probe admission can still use a scan.
+pub fn plan_text_key_probes(
+    predicate: &SqlPredicate,
+    key: &str,
+    max_probes: usize,
+    resolve: impl Fn(&SqlValue) -> Option<String>,
+) -> Option<BTreeSet<String>> {
+    let mut terms = Vec::new();
+    collect_conjuncts(predicate, &mut terms);
+    let column = |expr: &SqlPredicate| expr.as_column().is_some_and(|c| c.name == key);
+    terms
+        .into_iter()
+        .filter_map(|term| match &term.kind {
+            ExprKind::Compare {
+                left,
+                op: SqlComparisonOp::Eq,
+                right,
+            } => {
+                let value = if column(left) {
+                    right.as_value()?
+                } else if column(right) {
+                    left.as_value()?
+                } else {
+                    return None;
+                };
+                Some(BTreeSet::from([resolve(value)?]))
+            }
+            ExprKind::InList {
+                left,
+                values,
+                negated: false,
+            } if column(left) => {
+                let mut probes = BTreeSet::new();
+                for value in values {
+                    probes.insert(resolve(value.as_value()?)?);
+                    if probes.len() > max_probes {
+                        return None;
+                    }
+                }
+                Some(probes)
+            }
+            _ => None,
+        })
+        .filter(|keys| !keys.is_empty() && keys.len() <= max_probes)
+        .min_by_key(BTreeSet::len)
+}
+
 /// Collects join-column equalities with exactly one side qualified for this input.
 /// Keeps the first outer column for each join column, matching access selection.
 pub fn collect_conjunctive_join_equalities(

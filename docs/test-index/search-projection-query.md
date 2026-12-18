@@ -15,3 +15,14 @@ uses a redundant disjunction to compare the same count against ID lookup.
 Before catch-up, the test feeds a bounded SQL page to Cypher UNWIND and
 OPTIONAL MATCH in the same snapshot. A deleted graph node still has a
 projection row and a null graph match. After catch-up that ID disappears.
+
+## Text key probe planning
+
+Owner: `relational_sargability::tests::text_key_probes_require_a_complete_conjunct_and_obey_admission`
+Lane: `//crates/optimizer-relational:hawdb_optimizer_relational_tests`
+Replay: `cargo test --locked -p hawdb-optimizer-relational text_key_probes`
+
+The optimizer test uses ASTs with parameters to check deduplication,
+probe admission, the smaller conjunct and fallback for OR or another key.
+The embedded family above exercises the relational executor against both
+storage providers and validates the resulting access evidence.
