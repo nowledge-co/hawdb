@@ -77,6 +77,7 @@ pub(super) use crate::locator::{
 use crate::predicate::BoundStreamingPredicate;
 use crate::streaming_projection::BoundStreamingProjection;
 
+pub mod search_projection;
 pub mod text_search;
 pub mod vector_index;
 

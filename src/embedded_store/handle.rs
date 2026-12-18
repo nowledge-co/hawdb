@@ -4,6 +4,8 @@
 //! Original embedded owner, read publications and maintenance admission.
 
 use super::*;
+mod projection_query;
+pub use projection_query::*;
 
 /// Read-only observations of reclamation debt and retained data.
 /// Categories can overlap and must not be summed as free space.
