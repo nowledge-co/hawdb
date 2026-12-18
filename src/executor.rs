@@ -149,16 +149,7 @@ pub use entrypoint::ExecutionResources;
 /// Storage side effects are separate from execution/report classification.
 /// ProjectGraph is a procedure, but registering its definition appends WAL.
 pub(crate) fn requires_write_access(plan: &PhysicalPlan) -> bool {
-    let mut writes = false;
-    hawdb_plan_cypher::visit_plan(plan, &mut |node| {
-        writes |= matches!(node, PhysicalPlan::ProjectGraph { .. })
-            || matches!(
-                node.class(),
-                hawdb_plan_cypher::PhysicalPlanClass::Schema
-                    | hawdb_plan_cypher::PhysicalPlanClass::Mutation
-            );
-    });
-    writes
+    hawdb_plan_cypher::requires_write_access(plan)
 }
 
 /// Executes one request through the public embedded-library execution contract.

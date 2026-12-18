@@ -19,6 +19,10 @@ use std::collections::HashMap;
 use std::hash::Hash;
 
 mod binding_cache;
+#[doc(hidden)]
+pub mod determinism;
+#[doc(hidden)]
+pub mod output_schema;
 mod schema;
 mod template;
 
