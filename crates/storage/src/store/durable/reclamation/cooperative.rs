@@ -38,6 +38,9 @@ pub(in crate::store) struct GenerationReclamationCursor {
     namespace: SourceDirectory,
     pins: PhysicalGenerationPins,
     current: u64,
+    previous: u64,
+    retain_unknown_previous_graph: bool,
+    retain_unknown_previous_adjacency: bool,
     retained: BTreeSet<u64>,
     graphs: BTreeSet<u64>,
     adjacencies: BTreeSet<u64>,
@@ -88,6 +91,12 @@ impl GenerationReclamationCursor {
         retained.insert(current);
         graphs.insert(store.graph_generation());
         adjacencies.insert(store.adjacency_generation());
+        let retain_previous =
+            store.checkpoint_generation_retention.retains_previous() && previous > 0;
+        let retain_unknown_previous_graph =
+            retain_previous && store.previous_graph_generation.is_none();
+        let retain_unknown_previous_adjacency =
+            retain_previous && store.previous_adjacency_generation.is_none();
         if store.checkpoint_generation_retention.retains_previous() {
             graphs.extend(store.previous_graph_generation);
             adjacencies.extend(store.previous_adjacency_generation);
@@ -101,6 +110,9 @@ impl GenerationReclamationCursor {
             namespace,
             pins: pins.clone(),
             current,
+            previous,
+            retain_unknown_previous_graph,
+            retain_unknown_previous_adjacency,
             generations: retained.iter().copied().collect(),
             retained,
             graphs,
@@ -380,11 +392,14 @@ impl GenerationReclamationCursor {
             return Ok(());
         };
         if let Some(origin) = crate::artifact_files::parse_adjacency_generation_file(name) {
-            if self.adjacencies.contains(&origin) {
+            if self.adjacencies.contains(&origin)
+                || (self.retain_unknown_previous_adjacency && origin <= self.previous)
+            {
                 return Ok(());
             }
-        } else if crate::artifact_files::parse_graph_generation_file(name)
-            .is_some_and(|origin| self.graphs.contains(&origin))
+        } else if let Some(origin) = crate::artifact_files::parse_graph_generation_file(name)
+            && (self.graphs.contains(&origin)
+                || (self.retain_unknown_previous_graph && origin <= self.previous))
         {
             return Ok(());
         }

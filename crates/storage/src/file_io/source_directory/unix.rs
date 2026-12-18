@@ -543,3 +543,25 @@ pub(super) fn matches_child_file(
     }
     Ok(held.is_file() && held.dev() == device_number(stat.st_dev) && held.ino() == stat.st_ino)
 }
+
+pub(super) fn volume_space(root: &std::fs::File) -> io::Result<(u64, u64)> {
+    fn to_u64(value: impl Into<u64>) -> u64 {
+        value.into()
+    }
+    let mut stat = std::mem::MaybeUninit::<libc::statvfs>::zeroed();
+    // SAFETY: `root` is a live directory descriptor and `stat` is writable.
+    if unsafe { libc::fstatvfs(root.as_raw_fd(), stat.as_mut_ptr()) } == -1 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: successful `fstatvfs` initialized `stat`.
+    let stat = unsafe { stat.assume_init() };
+    let frsize = to_u64(stat.f_frsize);
+    let unit = if frsize != 0 {
+        frsize
+    } else {
+        to_u64(stat.f_bsize)
+    };
+    let available = to_u64(stat.f_bavail).saturating_mul(unit);
+    let total = to_u64(stat.f_blocks).saturating_mul(unit);
+    Ok((available, total))
+}

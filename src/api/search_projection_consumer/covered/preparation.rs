@@ -260,6 +260,12 @@ impl Database {
         }
         // Idle compared records retain no execution slot. Re-admit and settle
         // deterministic resident/reader refusals before reserving a birth.
+        self.ensure_disk_capacity_admits_write("search_projection_consumer_covered_update", 0)?;
+        self.ensure_disk_capacity_admits_directory(
+            "search_projection_consumer_covered_update",
+            consumer.projection().captured_parent()?,
+            0,
+        )?;
         let permit = self.consumer_publication_permit()?;
         let documents = covered.documents.admit_publication(
             Arc::clone(&permit),

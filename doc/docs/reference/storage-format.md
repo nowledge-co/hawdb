@@ -120,6 +120,7 @@ HawDB currently tracks persistent format version **`10`**. HawDB's on-disk forma
 | `crates/storage/src/durable_manifest.rs` | `pub const MANIFEST_STORAGE_VERSION: &str = "hawdb-storage-v3";` |
 | `crates/storage/src/durable_manifest.rs` | `pub const STORAGE_VERSION_REVISION: u16 = 1;` |
 | `crates/storage/src/durable_manifest.rs` | `const STORAGE_VERSION_PREFIX: &str = "hawdb-storage-v";` |
+| `crates/storage/src/file_io/source_directory/windows.rs` | `const FILE_FS_FULL_SIZE_INFORMATION: i32 = 7;` |
 | `crates/storage/src/graph_descriptor_page.rs` | `const PAGE_MAGIC: &[u8; 8] = b"SKGDPG01";` |
 | `crates/storage/src/graph_descriptor_page.rs` | `const PAGE_VERSION: u16 = 1;` |
 | `crates/storage/src/graph_descriptor_tree/builder.rs` | `const REF_RUN_MAGIC: &[u8; 8] = b"SKGDRF01";` |
