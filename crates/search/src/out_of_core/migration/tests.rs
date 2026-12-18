@@ -3673,12 +3673,12 @@ fn v6_to_v7_to_v8_monotonic_migration_rejects_downgrades_and_unowned_format() {
 #[test]
 fn float16_diskann_rabitq_queries_compact_delta_and_recall() {
     let dir = TempDir::new("quant_f16_queries_compact");
-    let mut docs = sample_documents(256, 64);
+    let mut docs = sample_documents(336, 64);
     docs[0].content = "f16beaconunique body content".to_string();
     // Force doc[0] perpendicular to the hybrid query vector so it arrives via text-only hit.
     docs[0].embedding = Some((0..64).map(|d| if d == 63 { 1.0 } else { 0.0 }).collect());
 
-    let initial = &docs[..240];
+    let initial = &docs[..320];
     let mut build_options = SearchOutOfCoreGenerationBuildOptions {
         vector_backend: Some(test_diskann_backend()),
         vector_quantization: SearchVectorQuantizationMode::Float16DiskAnnRaBitQ,
@@ -3699,9 +3699,10 @@ fn float16_diskann_rabitq_queries_compact_delta_and_recall() {
         reader.manifest.min_reader_version,
         manifest_version::QUANTIZED_F16_DISKANN_RABITQ_VERSION
     );
+    crate::out_of_core::vector_reader::reset_f16_tier_calls_for_tests();
 
     let query_vec = initial[17].embedding.clone().unwrap();
-    // Unfiltered top-10 (240 eligible <= 65536 -> coarse embedded 4-bit RaBitQ + f16 pread rerank).
+    // Unfiltered top-10 (320 > candidate_limit=256 and <= 65536 -> coarse 4-bit RaBitQ + f16 pread rerank).
     let unfiltered = reader
         .search_hits(
             "",
@@ -3772,6 +3773,17 @@ fn float16_diskann_rabitq_queries_compact_delta_and_recall() {
         recall_at_k(&actual_kind, &exact_kind) >= 0.8,
         "f16 filtered coarse+rerank R@5 too low: actual={actual_kind:?} exact={exact_kind:?}"
     );
+    let (direct_calls, coarse_calls, graph_calls) =
+        crate::out_of_core::vector_reader::f16_tier_calls_for_tests();
+    assert_eq!(
+        direct_calls, 2,
+        "alpha (~107) and memory (160) <= 256 hit direct pread"
+    );
+    assert_eq!(
+        coarse_calls, 1,
+        "unfiltered 320 > 256 hit coarse RaBitQ + f16 rerank"
+    );
+    assert_eq!(graph_calls, 0);
 
     // Hybrid query where doc[0] matches only by text -> tests on-demand f16 pread during hybrid fusion.
     let hybrid_query_vec: Vec<f32> = (0..64).map(|d| if d == 0 { 1.0 } else { 0.0 }).collect();
@@ -3797,7 +3809,7 @@ fn float16_diskann_rabitq_queries_compact_delta_and_recall() {
         for id in &deleted_ids {
             mutator.delete(id).unwrap();
         }
-        for doc in &docs[240..] {
+        for doc in &docs[320..] {
             upsert_document(&mut mutator, doc.clone()).unwrap();
         }
         mutator.finish().unwrap();
@@ -3839,7 +3851,7 @@ fn float16_diskann_rabitq_queries_compact_delta_and_recall() {
         .filter(|d| !deleted_ids.contains(&d.id))
         .cloned()
         .collect();
-    let after_query = docs[245].embedding.clone().unwrap();
+    let after_query = docs[325].embedding.clone().unwrap();
     let after_hits = reopened
         .search_hits(
             "",
@@ -3860,6 +3872,99 @@ fn float16_diskann_rabitq_queries_compact_delta_and_recall() {
     assert!(
         recall_at_k(&actual_after, &exact_after) >= 0.9,
         "f16 post-compact R@10 too low: actual={actual_after:?} exact={exact_after:?}"
+    );
+}
+
+#[cfg(all(feature = "full-text-search", feature = "vector-search"))]
+#[test]
+fn float16_diskann_rabitq_graph_traversal_tier_above_coarse_limit_preserves_recall() {
+    let dir = TempDir::new("quant_f16_graph_tier");
+    let mut docs = sample_documents(600, 64);
+    docs[0].content = "f16graphtierbeacon body content".to_string();
+    docs[0].embedding = Some((0..64).map(|d| if d == 63 { 1.0 } else { 0.0 }).collect());
+    let build_options = SearchOutOfCoreGenerationBuildOptions {
+        vector_backend: Some(test_diskann_backend()),
+        vector_quantization: SearchVectorQuantizationMode::Float16DiskAnnRaBitQ,
+        source_graph_commit_epoch: Some(10),
+        ..Default::default()
+    };
+    let mut writer = SearchOutOfCoreGenerationWriter::create(&dir.0, build_options)
+        .unwrap()
+        .with_storage_format(SearchOutOfCoreStorageFormat::CompactDeduplicated)
+        .with_vector_quantization(SearchVectorQuantizationMode::Float16DiskAnnRaBitQ);
+    for doc in &docs {
+        writer.push(doc.clone()).unwrap();
+    }
+    writer.finish().unwrap();
+
+    let reader = SearchOutOfCoreReader::open(&dir.0).unwrap();
+    let _guard =
+        crate::out_of_core::vector_reader::override_f16_coarse_linear_max_eligible_for_tests(280);
+    let query_vec = docs[19].embedding.clone().unwrap();
+
+    // Unfiltered (600 > 280 > candidate_limit=256 -> DiskAnnRaBitQView traversal + f16 pread rerank).
+    let hits_unfiltered = reader
+        .search_hits(
+            "",
+            Some(&query_vec),
+            SearchMode::Vector,
+            query_options(10, BTreeMap::new()),
+            SearchOutOfCoreExecutionContext::default(),
+            SearchHitHydration::Metadata,
+        )
+        .unwrap();
+    let exact_unfiltered = exact_cosine_top_k(&docs, &query_vec, 10, &BTreeMap::new());
+    let actual_unfiltered: Vec<String> = hits_unfiltered
+        .result
+        .hits
+        .iter()
+        .map(|h| h.id.clone())
+        .collect();
+    assert!(
+        recall_at_k(&actual_unfiltered, &exact_unfiltered) >= 0.9,
+        "f16 graph-tier unfiltered R@10 too low: actual={actual_unfiltered:?} exact={exact_unfiltered:?}"
+    );
+
+    // Filtered (300 memory docs > 280 -> filtered DiskAnnRaBitQView + f16 pread rerank).
+    let kind_filter = BTreeMap::from([("kind".to_string(), "memory".to_string())]);
+    let hits_filtered = reader
+        .search_hits(
+            "",
+            Some(&query_vec),
+            SearchMode::Vector,
+            query_options(10, kind_filter.clone()),
+            SearchOutOfCoreExecutionContext::default(),
+            SearchHitHydration::Metadata,
+        )
+        .unwrap();
+    let exact_filtered = exact_cosine_top_k(&docs, &query_vec, 10, &kind_filter);
+    let actual_filtered: Vec<String> = hits_filtered
+        .result
+        .hits
+        .iter()
+        .map(|h| h.id.clone())
+        .collect();
+    assert!(
+        recall_at_k(&actual_filtered, &exact_filtered) >= 0.9,
+        "f16 graph-tier filtered R@10 too low: actual={actual_filtered:?} exact={exact_filtered:?}"
+    );
+
+    // Hybrid query over > coarse limit exercises DiskAnnRaBitQView + on-demand f16 text-leg rerank.
+    let hybrid_query_vec: Vec<f32> = (0..64).map(|d| if d == 0 { 1.0 } else { 0.0 }).collect();
+    let hybrid = reader
+        .search_hits(
+            "f16graphtierbeacon",
+            Some(&hybrid_query_vec),
+            SearchMode::Hybrid,
+            query_options(10, BTreeMap::new()),
+            SearchOutOfCoreExecutionContext::default(),
+            SearchHitHydration::Metadata,
+        )
+        .unwrap();
+    assert!(hybrid.result.hits.iter().any(|h| h.id == docs[0].id));
+    assert_eq!(
+        crate::out_of_core::vector_reader::f16_tier_calls_for_tests(),
+        (0, 0, 3)
     );
 }
 

@@ -28,6 +28,11 @@ use hawdb_vector_projection::{
 use std::path::Path;
 
 mod diskann;
+#[cfg(test)]
+pub(in crate::out_of_core) use diskann::{
+    f16_tier_calls_for_tests, override_f16_coarse_linear_max_eligible_for_tests,
+    reset_f16_tier_calls_for_tests,
+};
 
 /// Algorithm-neutral borrowed diagnostics for the selected candidate artifact.
 pub(super) struct Manifest<'a> {

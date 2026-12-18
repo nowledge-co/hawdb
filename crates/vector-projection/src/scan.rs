@@ -424,8 +424,8 @@ impl PreparedRaBitQQuery {
     pub fn distance_raw(&self, raw: &RawQuantizedVector<'_>) -> Result<f64> {
         let (similarity, score) = self.similarity_and_score_raw(raw)?;
         let distance = match self.metric {
-            ProjectionMetric::Cosine => 1.0 - similarity,
-            ProjectionMetric::SquaredL2 => -score,
+            ProjectionMetric::Cosine => (1.0 - similarity).max(0.0),
+            ProjectionMetric::SquaredL2 => (-score).max(0.0),
         };
         if !distance.is_finite() {
             return Err(ProjectionError::CorruptArtifact(

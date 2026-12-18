@@ -80,7 +80,9 @@ impl Graph {
         options: DiskAnnSearchOptions<'_>,
     ) -> hawdb_vector_projection::Result<DiskAnnSearchOutput> {
         match self {
-            Self::Memory(graph) => search_diskann(graph.as_ref(), query, limit, candidates, options),
+            Self::Memory(graph) => {
+                search_diskann(graph.as_ref(), query, limit, candidates, options)
+            }
             Self::File(graph) => search_diskann(graph.as_ref(), query, limit, candidates, options),
         }
     }

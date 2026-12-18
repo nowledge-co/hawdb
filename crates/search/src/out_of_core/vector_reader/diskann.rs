@@ -161,12 +161,14 @@ impl<R> GraphProjection<R> {
                 available: options.max_working_bytes,
             })?;
         if self.graph.metadata().scalar_type == DiskAnnScalarType::Float16 {
-            const COARSE_LINEAR_MAX_ELIGIBLE: usize = 65_536;
+            let coarse_linear_max_eligible = f16_coarse_linear_max_eligible();
             let doc_count = self.graph.len();
             let eligible = options
                 .candidates
                 .map_or(doc_count, |candidates| candidates.ids.len());
             if top_k > 0 && doc_count > 0 && eligible > 0 && eligible <= top_k {
+                #[cfg(test)]
+                F16_DIRECT_PREAD_CALLS.with(|count| count.set(count.get() + 1));
                 let mut hits = Vec::with_capacity(eligible);
                 if let Some(candidates) = options.candidates {
                     for &id in candidates.ids {
@@ -222,8 +224,10 @@ impl<R> GraphProjection<R> {
             if top_k > 0
                 && doc_count > 0
                 && eligible > top_k
-                && eligible <= COARSE_LINEAR_MAX_ELIGIBLE
+                && eligible <= coarse_linear_max_eligible
             {
+                #[cfg(test)]
+                F16_COARSE_LINEAR_CALLS.with(|count| count.set(count.get() + 1));
                 let coarse = self.graph.coarse_rabitq()?.ok_or_else(|| {
                     ProjectionError::CorruptArtifact(
                         "float16 DiskANN artifact is missing embedded RaBitQ coarse section".into(),
@@ -233,6 +237,8 @@ impl<R> GraphProjection<R> {
                     options.with_max_parallelism(std::num::NonZeroUsize::new(1).expect("nonzero"));
                 return coarse.search(query, top_k, coarse_options);
             }
+            #[cfg(test)]
+            F16_GRAPH_TRAVERSAL_CALLS.with(|count| count.set(count.get() + 1));
             let view = DiskAnnRaBitQView::new(&self.graph, query)?;
             let output = search_diskann(
                 &view,
@@ -243,7 +249,8 @@ impl<R> GraphProjection<R> {
                     beam_width: top_k.max(navigation_beam),
                     max_working_bytes,
                     task: options.task_context,
-                    result_bound,
+                    // Approximate RaBitQ distances do not obey exact bounds; f16 rerank follows.
+                    result_bound: None,
                     ..Default::default()
                 },
             )?;
@@ -497,4 +504,58 @@ fn validate<R>(
 
 fn invalid(message: &str) -> HawDBError {
     HawDBError::StorageIntegrity(format!("search DiskANN: {message}"))
+}
+
+const DEFAULT_F16_COARSE_LINEAR_MAX_ELIGIBLE: usize = 65_536;
+
+#[cfg(test)]
+std::thread_local! {
+    static F16_COARSE_LINEAR_MAX_ELIGIBLE_OVERRIDE: std::cell::Cell<Option<usize>> =
+        const { std::cell::Cell::new(None) };
+    static F16_DIRECT_PREAD_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static F16_COARSE_LINEAR_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static F16_GRAPH_TRAVERSAL_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+fn f16_coarse_linear_max_eligible() -> usize {
+    #[cfg(test)]
+    if let Some(limit) = F16_COARSE_LINEAR_MAX_ELIGIBLE_OVERRIDE.with(|slot| slot.get()) {
+        return limit;
+    }
+    DEFAULT_F16_COARSE_LINEAR_MAX_ELIGIBLE
+}
+
+#[cfg(test)]
+pub(in crate::out_of_core) struct F16CoarseLimitGuard(Option<usize>);
+
+#[cfg(test)]
+impl Drop for F16CoarseLimitGuard {
+    fn drop(&mut self) {
+        F16_COARSE_LINEAR_MAX_ELIGIBLE_OVERRIDE.with(|slot| slot.set(self.0));
+    }
+}
+
+#[cfg(test)]
+pub(in crate::out_of_core) fn override_f16_coarse_linear_max_eligible_for_tests(
+    limit: usize,
+) -> F16CoarseLimitGuard {
+    reset_f16_tier_calls_for_tests();
+    let previous = F16_COARSE_LINEAR_MAX_ELIGIBLE_OVERRIDE.with(|slot| slot.replace(Some(limit)));
+    F16CoarseLimitGuard(previous)
+}
+
+#[cfg(test)]
+pub(in crate::out_of_core) fn reset_f16_tier_calls_for_tests() {
+    F16_DIRECT_PREAD_CALLS.with(|count| count.set(0));
+    F16_COARSE_LINEAR_CALLS.with(|count| count.set(0));
+    F16_GRAPH_TRAVERSAL_CALLS.with(|count| count.set(0));
+}
+
+#[cfg(test)]
+pub(in crate::out_of_core) fn f16_tier_calls_for_tests() -> (usize, usize, usize) {
+    (
+        F16_DIRECT_PREAD_CALLS.with(|count| count.get()),
+        F16_COARSE_LINEAR_CALLS.with(|count| count.get()),
+        F16_GRAPH_TRAVERSAL_CALLS.with(|count| count.get()),
+    )
 }
