@@ -1972,13 +1972,13 @@ fn compaction_yields_to_automatic_checkpoint_on_one_slot_host_and_resumes_in_pla
         text_hits(&handle, &alpha_tag("yieldtok", 799)),
         vec!["memory:m799".to_string()]
     );
+    drop(handle);
     let snap = governor.snapshot();
     assert_eq!(snap.active_background_tasks, 0);
     assert_eq!(snap.active_cpu_slots, 0);
     assert_eq!(snap.active_background_io_slots, 0);
     assert_eq!(snap.admitted_memory_bytes, 0);
 
-    drop(handle);
     let _ = std::fs::remove_dir_all(root);
 }
 
@@ -2146,6 +2146,7 @@ fn compaction_stops_with_runtime_task_stopped_and_zero_leaks_when_stopped_during
             vec!["memory:m799".to_string()]
         );
 
+        drop(handle);
         let snap = governor.snapshot();
         assert_eq!(snap.active_background_tasks, 0);
         assert_eq!(snap.active_cpu_slots, 0);
@@ -2153,7 +2154,6 @@ fn compaction_stops_with_runtime_task_stopped_and_zero_leaks_when_stopped_during
         assert_eq!(snap.admitted_memory_bytes, 0);
         assert!(!governor.has_queued_waiters());
 
-        drop(handle);
         let _ = std::fs::remove_dir_all(root);
     }
 }
@@ -2302,13 +2302,13 @@ fn compaction_with_memory_blocked_waiter_does_not_thrash_and_completes_promptly(
         let counts = handle.search_projection_segment_counts().unwrap().unwrap();
         assert_eq!(counts.document_count(), 800);
         assert_eq!(counts.segment_count(), 1);
+        drop(handle);
         let snap = governor.snapshot();
         assert_eq!(snap.active_background_tasks, 0);
         assert_eq!(snap.active_cpu_slots, 0);
         assert_eq!(snap.active_background_io_slots, 0);
         assert_eq!(snap.admitted_memory_bytes, 0);
 
-        drop(handle);
         let _ = std::fs::remove_dir_all(root);
     }
 }
