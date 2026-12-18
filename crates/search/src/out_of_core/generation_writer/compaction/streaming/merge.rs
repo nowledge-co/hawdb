@@ -35,6 +35,7 @@ struct Capture<'a> {
     external_vectors: Option<(crate::out_of_core::vector_segment::SegmentVectorIndex, u64)>,
     base_vector_index: Option<crate::out_of_core::vector_segment::SegmentVectorIndex>,
     base_ordinals: Option<std::io::BufWriter<File>>,
+    quantized_ordinals: Option<std::io::BufWriter<File>>,
     documents: usize,
     spool_bytes: &'a mut u64,
     body_bytes: u64,
@@ -62,8 +63,20 @@ impl selected_body::Consumer for Capture<'_> {
         #[cfg(test)]
         super::stop_after::copied();
         checkpoint(self.task)?;
+        let drops_raw = self.reader.segments[self.artifact_index]
+            .vector_quantization
+            .drops_raw_vectors();
         let mut _embedding_lease = None;
-        if receipt.header.header.embedding.is_none()
+        if drops_raw {
+            let quantized_vec_ordinal = match self.external_vectors.as_ref() {
+                Some((index, _)) => index.lookup_ordinal(&receipt.header.header.id)?,
+                None => None,
+            };
+            if let Some(q_writer) = self.quantized_ordinals.as_mut() {
+                self.writer.stage.reserve_additional_disk(8)?;
+                q_writer.write_all(&quantized_vec_ordinal.unwrap_or(u64::MAX).to_le_bytes())?;
+            }
+        } else if receipt.header.header.embedding.is_none()
             && let Some((ref index, payload_offset)) = self.external_vectors
             && let Some((embedding, lease)) = self.reader.segments[self.artifact_index]
                 .lookup_external_embedding(
@@ -126,7 +139,13 @@ impl selected_body::Consumer for Capture<'_> {
             ..Control::default()
         };
         if binary_spool {
-            streamed::write_binary_frame(
+            let mut emb_scratch = Vec::new();
+            let digest_emb = super::super::super::spool::canonical_digest_embedding(
+                receipt.header.header().embedding,
+                self.writer.options.vector_quantization,
+                &mut emb_scratch,
+            );
+            streamed::write_binary_frame_with_digest_embedding(
                 &mut self.output,
                 receipt.header.header(),
                 &mut RangeReader {
@@ -140,6 +159,7 @@ impl selected_body::Consumer for Capture<'_> {
                 },
                 self.writer.options.max_record_bytes.get(),
                 control,
+                Some(digest_emb),
             )?;
         } else {
             streamed::write_frame(
@@ -174,6 +194,7 @@ impl selected_body::Consumer for Capture<'_> {
 struct Source {
     cursor: SpoolCursor,
     head: Option<SpoolRecord>,
+    quantized_ordinals: Option<std::io::BufReader<File>>,
 }
 
 pub(super) fn copy(
@@ -260,6 +281,31 @@ pub(super) fn copy(
         } else {
             None
         };
+        let quantized_ordinals_path = if artifact.vector_quantization.drops_raw_vectors() {
+            let q_name = format!("compaction-quantized-ordinals-{ordinal}.bin");
+            let q_path = crate::build_memory::path::OwnedPath::join(
+                &writer.stage.path,
+                Path::new(&q_name),
+                memory,
+                task,
+            )?;
+            Some(q_path)
+        } else {
+            None
+        };
+        let quantized_ordinals = if let Some(q_path) = quantized_ordinals_path.as_ref() {
+            let file = OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create_new(true)
+                .open(&**q_path)?;
+            Some(std::io::BufWriter::with_capacity(
+                crate::build_memory::SPOOL_BUFFER_BYTES,
+                file,
+            ))
+        } else {
+            None
+        };
         let mut capture = Capture {
             body,
             output,
@@ -272,6 +318,7 @@ pub(super) fn copy(
             external_vectors: None,
             base_vector_index: None,
             base_ordinals,
+            quantized_ordinals,
             documents: 0,
             spool_bytes: &mut spool_bytes,
             body_bytes: 0,
@@ -346,7 +393,18 @@ pub(super) fn copy(
         if let Some(mut base_ordinals) = capture.base_ordinals.take() {
             base_ordinals.flush()?;
         }
+        if let Some(mut quantized_ordinals) = capture.quantized_ordinals.take() {
+            quantized_ordinals.flush()?;
+        }
         drop(capture);
+        let quantized_ordinals_reader = if let Some(q_path) = quantized_ordinals_path.as_ref() {
+            Some(std::io::BufReader::with_capacity(
+                crate::build_memory::SPOOL_BUFFER_BYTES,
+                OpenOptions::new().read(true).open(&**q_path)?,
+            ))
+        } else {
+            None
+        };
         let mut cursor = SpoolSource {
             // Auxiliary producer custody remains tracked in #231/#232; this legacy path must migrate.
             held: None,
@@ -358,7 +416,11 @@ pub(super) fn copy(
         }
         .cursor(task)?;
         let head = cursor.next()?;
-        sources.push(Source { cursor, head });
+        sources.push(Source {
+            cursor,
+            head,
+            quantized_ordinals: quantized_ordinals_reader,
+        });
     }
     let mut base_ordinals_reader = if let Some(ordinals_path) = base_ordinals_path.as_ref() {
         let file = OpenOptions::new().read(true).open(&**ordinals_path)?;
@@ -409,6 +471,19 @@ pub(super) fn copy(
                 expected_checksum: None,
             },
         )?;
+        if let Some(q_reader) = sources[index].quantized_ordinals.as_mut() {
+            use std::io::Read as _;
+            let mut buf = [0u8; 8];
+            q_reader.read_exact(&mut buf)?;
+            let raw_ord = u64::from_le_bytes(buf);
+            #[cfg(feature = "vector-search")]
+            writer.record_raw_quantized_source(
+                index as u32,
+                (raw_ord != u64::MAX).then_some(raw_ord),
+            )?;
+            #[cfg(not(feature = "vector-search"))]
+            let _ = raw_ord;
+        }
         if has_embedding {
             if base_offset == Some(index)
                 && let Some(ordinals_reader) = base_ordinals_reader.as_mut()

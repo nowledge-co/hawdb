@@ -26,7 +26,8 @@ mod parallel_build_tests;
 mod tests;
 
 pub use artifact::{
-    DiskAnnArtifactIdentity, DiskAnnArtifactMetadata, DiskAnnBaseSource, FileDiskAnn,
+    DiskAnnArtifactIdentity, DiskAnnArtifactMetadata, DiskAnnBaseSource, DiskAnnRaBitQView,
+    DiskAnnScalarType, FileDiskAnn,
 };
 pub use build::{DiskAnnBuildConfig, DiskAnnIndex, LsgBuildConfig, MappedVectors};
 

@@ -215,7 +215,10 @@ impl<'execution> Source<'execution> {
             Some(admission),
             |text| selected_body::select(text, segment, id, &mut output, limits.0, admission),
         )?;
-        if receipt.header.embedding.is_none() && artifact.vector_storage.is_deduplicated() {
+        if receipt.header.embedding.is_none()
+            && artifact.vector_storage.is_deduplicated()
+            && !artifact.vector_quantization.drops_raw_vectors()
+        {
             let wanted = BTreeSet::from([id]);
             let mut external = artifact.read_external_embeddings_by_ids_with(
                 segment,

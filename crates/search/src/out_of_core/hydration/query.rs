@@ -390,6 +390,7 @@ fn read_selected_blocks(
         }
         if embeddings
             && artifact.vector_storage.is_deduplicated()
+            && !artifact.vector_quantization.drops_raw_vectors()
             && !selection.documents.is_empty()
         {
             let wanted_ids: BTreeSet<&str> = selection

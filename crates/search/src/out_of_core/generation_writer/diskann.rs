@@ -126,6 +126,7 @@ pub(super) struct DiskAnnArtifactBuilder {
     memory: BuildMemory,
     peak_bytes: usize,
     incremental: Option<IncrementalBuilderState>,
+    embedded_rabitq: Option<(hawdb_vector_projection::ProjectionWriter, OwnedPath)>,
     // Keep the complete source and construction envelope until all data drops.
     _memory: QueryMemoryLease,
 }
@@ -150,6 +151,13 @@ impl DiskAnnArtifactBuilder {
         config.max_working_bytes = config
             .max_working_bytes
             .min(input.options.rabitq_build_memory_bytes.get());
+        if input.options.vector_quantization
+            == crate::out_of_core::SearchVectorQuantizationMode::Float16DiskAnnRaBitQ
+        {
+            // Enforce strictly single-threaded build for quantized DiskANN mode.
+            config.max_build_threads =
+                std::num::NonZeroUsize::new(1).expect("nonzero thread count");
+        }
         let dimension = input.embedding_dimension.ok_or_else(|| {
             HawDBError::StorageIntegrity("DiskANN source has no embedding dimension".into())
         })?;
@@ -254,6 +262,54 @@ impl DiskAnnArtifactBuilder {
             config,
             Some(&input.task_context),
         )?;
+        let embedded_rabitq = if input.options.vector_quantization
+            == crate::out_of_core::SearchVectorQuantizationMode::Float16DiskAnnRaBitQ
+            && input.vector_document_count != 0
+        {
+            let rabitq_stage_name = Name::generated(
+                "search_diskann_rabitq_stage.",
+                generation,
+                &input.memory,
+                &input.task_context,
+            )?;
+            let rabitq_stage_path = OwnedPath::join(
+                &input.stage.path,
+                rabitq_stage_name.as_ref(),
+                &input.memory,
+                &input.task_context,
+            )?;
+            let rabitq_identity = hawdb_vector_projection::ProjectionIdentity {
+                generation,
+                source_epoch: input.options.source_graph_commit_epoch,
+                embedding_model: input
+                    .options
+                    .embedding_manifest
+                    .as_ref()
+                    .map(|manifest| manifest.model.clone()),
+                embedding_version: input
+                    .options
+                    .embedding_manifest
+                    .as_ref()
+                    .and_then(|manifest| manifest.version.clone()),
+            };
+            let rabitq_config =
+                hawdb_vector_projection::ProjectionBuildConfig::new(dimension, rabitq_identity)
+                    .with_metric(metric.into())
+                    .with_bit_width(hawdb_vector_projection::RaBitQBitWidth::Four)
+                    .with_segment_rows(input.options.rabitq_segment_rows.get().max(1024))
+                    .with_max_working_bytes(input.options.rabitq_build_memory_bytes.get())
+                    .with_transform_seed(input.options.rabitq_transform_seed);
+            let writer = hawdb_vector_projection::ProjectionWriter::create_staged(
+                &rabitq_stage_path,
+                rabitq_config,
+            )
+            .map_err(|err| {
+                crate::rabitq_projection::map_projection_error(err, "embedded RaBitQ")
+            })?;
+            Some((writer, rabitq_stage_path))
+        } else {
+            None
+        };
         Ok(Self {
             spill: BufWriter::with_capacity(SPOOL_BUFFER_BYTES, spill_file),
             spill_path,
@@ -273,6 +329,7 @@ impl DiskAnnArtifactBuilder {
             memory: input.memory.clone(),
             peak_bytes,
             incremental,
+            embedded_rabitq,
             _memory: lease,
         })
     }
@@ -289,6 +346,11 @@ impl DiskAnnArtifactBuilder {
         }
         let ordinal = self.pushed as u64;
         crate::diskann_identity::push(&mut self.digest, ordinal, embedding, Some(&self.task))?;
+        if let Some((writer, _)) = self.embedded_rabitq.as_mut() {
+            writer.push(ordinal, embedding).map_err(|err| {
+                crate::rabitq_projection::map_projection_error(err, "embedded RaBitQ")
+            })?;
+        }
         let spill_embedding = match self.incremental.as_mut() {
             Some(inc) => {
                 if inc.inserted_target_ids.get(inc.inserted_cursor) == Some(&ordinal) {
@@ -394,25 +456,48 @@ impl DiskAnnArtifactBuilder {
                 .open(&self.path)
         })??;
         let _buffer_memory = self.memory.spool.reserve(SPOOL_BUFFER_BYTES)?;
-        {
-            let mut output = BufWriter::with_capacity(SPOOL_BUFFER_BYTES, &mut file);
-            index
-                .write_artifact(
-                    &mut output,
-                    DiskAnnArtifactIdentity {
-                        source_digest,
-                        binding_digest: self.binding_digest,
-                        source_epoch: self.source_epoch,
-                        generation: self.generation,
-                    },
-                    Some(&self.task),
-                )
-                .map_err(error)?;
-            output.flush()?;
-        }
+        let identity = DiskAnnArtifactIdentity {
+            source_digest,
+            binding_digest: self.binding_digest,
+            source_epoch: self.source_epoch,
+            generation: self.generation,
+        };
+        let staged_rabitq_to_remove =
+            if let Some((rabitq_writer, staged_path)) = self.embedded_rabitq.take() {
+                let (final_rabitq_path, _) = rabitq_writer.finish_staged().map_err(|err| {
+                    crate::rabitq_projection::map_projection_error(err, "embedded RaBitQ")
+                })?;
+                let mut rabitq_file =
+                    io.native(&[&final_rabitq_path], || File::open(&final_rabitq_path))??;
+                let rabitq_bytes = rabitq_file.metadata()?.len();
+                let mut output = BufWriter::with_capacity(SPOOL_BUFFER_BYTES, &mut file);
+                index
+                    .write_f16_artifact_with_rabitq(
+                        &mut output,
+                        identity,
+                        &mut rabitq_file,
+                        rabitq_bytes,
+                        Some(&self.task),
+                    )
+                    .map_err(error)?;
+                output.flush()?;
+                drop(rabitq_file);
+                let _ = staged_path;
+                Some(final_rabitq_path)
+            } else {
+                let mut output = BufWriter::with_capacity(SPOOL_BUFFER_BYTES, &mut file);
+                index
+                    .write_artifact(&mut output, identity, Some(&self.task))
+                    .map_err(error)?;
+                output.flush()?;
+                None
+            };
         checkpoint(&self.task)?;
         file.sync_all()?;
         drop(file);
+        if let Some(staged_path) = staged_rabitq_to_remove {
+            let _ = hawdb_storage::file_io::remove_file(&staged_path);
+        }
         // The graph no longer references the mapping: drop it, then the spill.
         drop(index);
         // Unlink only the file this stage created: a name that now resolves to

@@ -48,6 +48,7 @@ mod codec;
 mod delta;
 pub mod diskann;
 mod error;
+pub mod f16;
 mod hnsw;
 mod kernel;
 mod model;
@@ -61,7 +62,7 @@ pub use advisor::{
 };
 #[doc(hidden)]
 pub use artifact::ProjectionReadAdmission;
-pub use artifact::{FileProjection, ProjectionWriter};
+pub use artifact::{EmbeddedRaBitQ, FileProjection, ProjectionWriter, RawQuantizedVector};
 pub use build::{source_digest, ProjectionBuilder};
 pub use delta::{search_with_delta, DeltaBuffer, DeltaMergedSearchOutput};
 pub use error::{ProjectionError, Result};
@@ -79,8 +80,8 @@ pub use model::{
     PROJECTION_FORMAT_VERSION, PROJECTION_PROTOCOL, PROJECTION_QUANTIZER, PROJECTION_TRANSFORM,
 };
 pub use scan::{
-    CandidateSet, ProjectionHit, ProjectionSearchOptions, ProjectionSearchOutput,
-    ProjectionSearchReport,
+    CandidateSet, PreparedRaBitQQuery, ProjectionHit, ProjectionSearchOptions,
+    ProjectionSearchOutput, ProjectionSearchReport,
 };
 
 #[cfg(test)]

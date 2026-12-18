@@ -379,6 +379,7 @@ pub use migration::{
 };
 pub use migration::{
     SearchOutOfCoreStorageFormat, SearchStorageMigrationOptions, SearchStorageMigrationReport,
+    SearchVectorQuantizationMode,
 };
 mod postings;
 mod projection_scan;
@@ -754,6 +755,8 @@ pub(super) struct SegmentReaderContents {
     metadata_encoding: metadata_blocks::MetadataEncoding,
     /// Selector-declared vector deduplication mode (Wave C3).
     vector_storage: VectorStorageMode,
+    /// Selector-declared vector quantization mode (v7/v8).
+    vector_quantization: SearchVectorQuantizationMode,
     /// Embedding dimension recorded on the selector manifest (used when
     /// hydrating deduplicated external vectors from `HDVSEG02` / `HDVSEG03`).
     embedding_dimension: Option<usize>,
@@ -935,6 +938,11 @@ struct SearchOutOfCoreManifestBody<S = String> {
         skip_serializing_if = "crate::SearchVectorScoring::is_default"
     )]
     vector_scoring: crate::SearchVectorScoring,
+    #[serde(
+        default,
+        skip_serializing_if = "SearchVectorQuantizationMode::is_default"
+    )]
+    vector_quantization: SearchVectorQuantizationMode,
 }
 
 /// One immutable artifact closure selected by an out-of-core manifest.
@@ -1009,6 +1017,12 @@ struct SearchOutOfCoreSegmentManifest<S = String> {
     /// requires selector version 6.
     #[serde(default, skip_serializing_if = "VectorStorageMode::is_replicated")]
     vector_storage: VectorStorageMode,
+    /// Precision / quantization mode for this segment's vector artifacts.
+    #[serde(
+        default,
+        skip_serializing_if = "SearchVectorQuantizationMode::is_default"
+    )]
+    vector_quantization: SearchVectorQuantizationMode,
 }
 
 /// The descriptor grammar that can omit a value set (#1746).
@@ -1218,7 +1232,19 @@ impl SearchOutOfCoreManifestBody {
     /// field is present, so a selector without one stays readable by the
     /// base reader.
     fn required_reader_version(&self) -> u16 {
-        if self
+        if self.vector_quantization == SearchVectorQuantizationMode::RaBitQ4BitOnly
+            || self.segments.iter().any(|segment| {
+                segment.vector_quantization == SearchVectorQuantizationMode::RaBitQ4BitOnly
+            })
+        {
+            manifest_version::QUANTIZED_RABITQ_4BIT_ONLY_VERSION
+        } else if self.vector_quantization == SearchVectorQuantizationMode::Float16DiskAnnRaBitQ
+            || self.segments.iter().any(|segment| {
+                segment.vector_quantization == SearchVectorQuantizationMode::Float16DiskAnnRaBitQ
+            })
+        {
+            manifest_version::QUANTIZED_F16_DISKANN_RABITQ_VERSION
+        } else if self
             .segments
             .iter()
             .any(|segment| segment.vector_storage.is_deduplicated())
@@ -1500,6 +1526,18 @@ impl<S: AsRef<str>> SearchOutOfCoreManifestBody<S> {
                     )
                 })?;
             segment.validate_names()?;
+            if segment.vector_quantization != self.vector_quantization {
+                return Err(HawDBError::StorageIntegrity(
+                    "search out-of-core segment vector_quantization disagrees with manifest".into(),
+                ));
+            }
+            if segment.vector_quantization.requires_compact_deduplicated()
+                && !segment.vector_storage.is_deduplicated()
+            {
+                return Err(HawDBError::StorageIntegrity(
+                    "quantized search vector modes require deduplicated vector storage".into(),
+                ));
+            }
         }
         let mut mutation_generations = BTreeSet::new();
         for run in &self.mutation_runs {
@@ -1626,6 +1664,21 @@ impl<S: AsRef<str>> SearchOutOfCoreSegmentManifest<S> {
         if self.diskann_source_digest.is_some() && self.rabitq_artifact_file.is_none() {
             return Err(HawDBError::StorageIntegrity(
                 "DiskANN identity has no candidate artifact".into(),
+            ));
+        }
+        if self.vector_quantization == SearchVectorQuantizationMode::RaBitQ4BitOnly
+            && self.diskann_source_digest.is_some()
+        {
+            return Err(HawDBError::StorageIntegrity(
+                "rabitq_4bit_only segment must not retain a DiskANN artifact".into(),
+            ));
+        }
+        if self.vector_quantization == SearchVectorQuantizationMode::Float16DiskAnnRaBitQ
+            && self.rabitq_artifact_file.is_some()
+            && self.diskann_source_digest.is_none()
+        {
+            return Err(HawDBError::StorageIntegrity(
+                "float16_diskann_rabitq segment with vectors requires a DiskANN artifact".into(),
             ));
         }
         if let Some(name) = self.rabitq_artifact_file.as_ref().map(AsRef::as_ref)
@@ -2480,6 +2533,7 @@ impl SearchOutOfCoreSegmentReader {
                 content_encoding: manifest.content_encoding,
                 metadata_encoding: manifest.metadata_encoding,
                 vector_storage: manifest.vector_storage,
+                vector_quantization: manifest.vector_quantization,
                 embedding_dimension: active_manifest.embedding_dimension,
                 payload_sha256: manifest.objects.payload.sha256(),
                 payload_generation: manifest.generation,
@@ -2788,6 +2842,10 @@ impl SearchOutOfCoreReader {
 
     pub fn lexical_source_policy(&self) -> SearchLexicalSourcePolicy {
         self.lexical_source_policy
+    }
+
+    pub fn vector_quantization(&self) -> SearchVectorQuantizationMode {
+        self.manifest.vector_quantization
     }
 
     /// Changes admission for subsequent queries and prepared updates.
@@ -4721,6 +4779,7 @@ impl SearchOutOfCoreReader {
                 needs_any_embedding,
             )?)
         };
+        let raw_vector_dropped = self.manifest.vector_quantization.drops_raw_vectors();
         let query_scorer = if needs_any_embedding {
             context
                 .query_embedding
@@ -4757,17 +4816,34 @@ impl SearchOutOfCoreReader {
                 0.0
             } else if !candidate_needs_embedding(candidate) {
                 candidate.vector_score
-            } else {
+            } else if let Some(embedding) = document.embedding.as_deref() {
                 let raw_score = context
                     .query_embedding
-                    .zip(document.embedding.as_deref())
-                    .filter(|(query, embedding)| {
-                        !embedding.is_empty() && query.len() == embedding.len()
-                    })
-                    .and_then(|(_, embedding)| query_scorer.as_ref()?.score(embedding))
+                    .filter(|query| !embedding.is_empty() && query.len() == embedding.len())
+                    .and_then(|_| query_scorer.as_ref()?.score(embedding))
                     .filter(|score| *score > 0.0)
                     .unwrap_or(0.0);
                 self.vector_scoring().exposed(raw_score)
+            } else if raw_vector_dropped {
+                #[cfg(feature = "vector-search")]
+                let exposed = context
+                    .query_embedding
+                    .and_then(|query| {
+                        self.score_quantized_candidate_by_id(
+                            &candidate.id,
+                            query,
+                            metric,
+                            context.query.map(|q| q.task),
+                        )
+                        .transpose()
+                    })
+                    .transpose()?
+                    .unwrap_or(0.0);
+                #[cfg(not(feature = "vector-search"))]
+                let exposed = 0.0;
+                exposed
+            } else {
+                0.0
             };
             let matched = context.output_memory.matches(
                 if matches {
@@ -4827,6 +4903,59 @@ impl SearchOutOfCoreReader {
         }
         metrics.hydrated_documents = hits.len();
         Ok(hits)
+    }
+
+    #[cfg(feature = "vector-search")]
+    fn score_quantized_candidate_by_id(
+        &self,
+        id: &str,
+        query_embedding: &[f32],
+        metric: hawdb_core::VectorDistance,
+        task: Option<&hawdb_core::RuntimeTaskContext>,
+    ) -> Result<Option<f64>> {
+        let default_task = hawdb_core::RuntimeTaskContext::default();
+        let active_task = task.unwrap_or(&default_task);
+        let memory = crate::build_memory::BuildMemory::new(active_task)?;
+        for artifact in &self.segments {
+            if !self.visibility.is_visible(artifact.content_segment_id, id) {
+                continue;
+            }
+            let Some(segment) = artifact.descriptor.segments.iter().find(|segment| {
+                segment.first_document_id.as_str() <= id && id <= segment.last_document_id.as_str()
+            }) else {
+                continue;
+            };
+            let Some(projection) = artifact.rabitq_projection.as_ref() else {
+                return Ok(None);
+            };
+            let (vec_index, _) = artifact.open_external_vector_index(
+                segment,
+                self.manifest.embedding_dimension,
+                &memory,
+                active_task,
+            )?;
+            let Some(ordinal) = vec_index.lookup_ordinal(id)? else {
+                return Ok(None);
+            };
+            let Some(raw_proj_score) = projection
+                .score_quantized_id(query_embedding, ordinal)
+                .map_err(|err| {
+                    crate::rabitq_projection::map_projection_error(err, "hybrid RaBitQ score")
+                })?
+            else {
+                return Ok(None);
+            };
+            let Some(ranking_score) = vector_serving::quantized_projection_score(
+                self.vector_scoring(),
+                metric,
+                raw_proj_score,
+                vector_serving::RerankScore::Relevance,
+            ) else {
+                return Ok(None);
+            };
+            return Ok(Some(self.vector_scoring().exposed(ranking_score)));
+        }
+        Ok(None)
     }
 
     fn score_only_hits(
@@ -6897,6 +7026,7 @@ fn publish_out_of_core_projection(
             content_encoding: content_blocks::ContentEncoding::Stream1,
             metadata_encoding: metadata_blocks::MetadataEncoding::Stream1,
             vector_storage: VectorStorageMode::Replicated,
+            vector_quantization: SearchVectorQuantizationMode::default(),
         }],
         mutation_runs: Vec::new(),
         document_count: index.documents.len(),
@@ -6910,6 +7040,7 @@ fn publish_out_of_core_projection(
             .map(|manifest| manifest.dimension)
             .or(index.embedding_dimension),
         vector_scoring: index.vector_scoring,
+        vector_quantization: SearchVectorQuantizationMode::default(),
         vector_index_binding: index
             .vector_index_descriptor
             .as_ref()

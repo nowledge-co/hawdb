@@ -293,7 +293,7 @@ pub use out_of_core::{
     SearchQueryResult, SearchRetainedOutput, SearchStagingCleanupReport,
     SearchStorageMigrationOptions, SearchStorageMigrationReport, SearchTextSeedOutput,
     SearchTextSeedReport, SearchUnorderedMutationLimits, SearchUnorderedMutationReport,
-    SearchVerifiedBody,
+    SearchVectorQuantizationMode, SearchVerifiedBody,
 };
 pub use resident_text_seed::SearchResidentTextSeedOutput;
 // These are internal ownership seams. Hosts continue to use the embedded facade.

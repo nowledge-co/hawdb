@@ -64,7 +64,7 @@ impl RaBitQBitWidth {
             .div_ceil(u8::BITS as usize)
     }
 
-    pub(crate) fn from_bits(bits: u8) -> Result<Self> {
+    pub fn from_bits(bits: u8) -> Result<Self> {
         match bits {
             1 => Ok(Self::One),
             4 => Ok(Self::Four),

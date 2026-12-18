@@ -55,20 +55,33 @@ impl VectorArtifactBuilder {
         let mut admission = None;
         // Ordinary Search accepts zero cosine vectors and omits their scores.
         // Keep their legacy encoding; schema-bound cosine validation remains strict.
-        let use_diskann = input.options.vector_index_descriptor.as_ref().map_or(
-            matches!(
-                input.options.vector_backend,
-                Some(hawdb_core::VectorIndexBackend::DiskAnn { .. })
-            ),
-            |definition| {
+        let quantization = input.options.vector_quantization;
+        let use_diskann = if quantization.drops_raw_vectors() {
+            false
+        } else {
+            input.options.vector_index_descriptor.as_ref().map_or(
                 matches!(
-                    definition.backend(),
-                    hawdb_core::VectorIndexBackend::DiskAnn { .. }
-                )
-            },
-        ) && !(input.options.vector_index_descriptor.is_none()
-            && input.options.vector_scoring.is_default()
-            && input.has_zero_vector);
+                    input.options.vector_backend,
+                    Some(hawdb_core::VectorIndexBackend::DiskAnn { .. })
+                ),
+                |definition| {
+                    matches!(
+                        definition.backend(),
+                        hawdb_core::VectorIndexBackend::DiskAnn { .. }
+                    )
+                },
+            ) && !(input.options.vector_index_descriptor.is_none()
+                && input.options.vector_scoring.is_default()
+                && input.has_zero_vector)
+        };
+        if quantization == crate::out_of_core::SearchVectorQuantizationMode::Float16DiskAnnRaBitQ
+            && input.vector_document_count != 0
+            && !use_diskann
+        {
+            return Err(HawDBError::Semantic(
+                "float16_diskann_rabitq requires a DiskANN vector index backend".into(),
+            ));
+        }
         let diskann = (use_diskann && input.vector_document_count != 0)
             .then(|| super::diskann::DiskAnnArtifactBuilder::new(input, generation))
             .transpose()?;
@@ -100,9 +113,14 @@ impl VectorArtifactBuilder {
                 .options
                 .vector_scoring
                 .metric(input.options.vector_index_descriptor.as_ref());
+            let bit_width = if quantization.drops_raw_vectors() {
+                hawdb_vector_projection::RaBitQBitWidth::Four
+            } else {
+                input.options.rabitq_bit_width
+            };
             let config = hawdb_vector_projection::ProjectionBuildConfig::new(dimension, identity)
                 .with_metric(metric.into())
-                .with_bit_width(input.options.rabitq_bit_width)
+                .with_bit_width(bit_width)
                 .with_segment_rows(input.options.rabitq_segment_rows.get())
                 .with_max_working_bytes(input.options.rabitq_build_memory_bytes.get())
                 .with_transform_seed(input.options.rabitq_transform_seed);
@@ -185,6 +203,50 @@ impl VectorArtifactBuilder {
         drop(quantization_guard);
         #[cfg(test)]
         evidence::completed(1);
+        checkpoint(&self.task_context)?;
+        self.vector_ordinal = next;
+        Ok(())
+    }
+
+    pub(super) fn push_raw_quantized(&mut self, raw: Option<(f32, f32, f64, &[u8])>) -> Result<()> {
+        if self.failed {
+            return Err(HawDBError::Storage(
+                "search RaBitQ writer already failed".to_owned(),
+            ));
+        }
+        let result = self.push_raw_quantized_inner(raw);
+        self.failed = result.is_err();
+        result
+    }
+
+    fn push_raw_quantized_inner(&mut self, raw: Option<(f32, f32, f64, &[u8])>) -> Result<()> {
+        checkpoint(&self.task_context)?;
+        let Some((scale, offset, original_norm, codes)) = raw else {
+            return Ok(());
+        };
+        if self.vector_ordinal >= self.expected_documents as u64 {
+            return Err(HawDBError::Storage(
+                "search RaBitQ exceeded the expected vector document count".to_owned(),
+            ));
+        }
+        let next = self
+            .vector_ordinal
+            .checked_add(1)
+            .ok_or_else(|| HawDBError::Storage("search vector ordinal overflow".to_owned()))?;
+        let memory = self.admission.as_mut().ok_or_else(|| {
+            HawDBError::Storage("search RaBitQ has no admitted writer".to_owned())
+        })?;
+        memory.admit_directory(next as usize / memory.segment_rows)?;
+        let quantization_guard = memory.quantization()?;
+        let writer = self.writer.as_mut().ok_or_else(|| {
+            HawDBError::Storage(
+                "search generation contains unexpected vector documents".to_string(),
+            )
+        })?;
+        writer
+            .push_raw_quantized(self.vector_ordinal, scale, offset, original_norm, codes)
+            .map_err(rabitq_error)?;
+        drop(quantization_guard);
         checkpoint(&self.task_context)?;
         self.vector_ordinal = next;
         Ok(())

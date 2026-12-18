@@ -1961,3 +1961,265 @@ fn startup_migration_retires_legacy_resident_snapshot_and_reclaims_files() {
         .unwrap();
     assert_eq!(hydrated.documents, docs);
 }
+
+#[test]
+fn startup_quantized_v7_v8_open_mode_precision_guards_and_fail_closed() {
+    let fixture = StartupFixture::new("startup_quantized_modes");
+    let docs = sample_docs(24);
+    seed_bound_fixture(&fixture, &docs);
+    let selector_path = fixture.search.join(SELECTOR_FILE);
+    let query_vec = docs[3].embedding.clone().unwrap();
+
+    // 0. FullResidencyMaintenance refuses non-default quantization and mismatched options fail closed.
+    let full_residency_reject = EmbeddedStoreOpenOptions::with_search_projection(
+        &fixture.graph,
+        &fixture.search,
+        crate::GraphMode::WritableCutover,
+    )
+    .with_search_vector_quantization(crate::SearchVectorQuantizationMode::Float16DiskAnnRaBitQ);
+    assert!(matches!(
+        EmbeddedStoreHandle::open_with_options(full_residency_reject),
+        Err(crate::HawDBError::Semantic(_))
+    ));
+
+    let conflicting_opts = incremental_options(
+        &fixture,
+        IncrementalSearchMaintenanceOptions::default()
+            .with_vector_quantization(crate::SearchVectorQuantizationMode::Float16DiskAnnRaBitQ),
+        None,
+    )
+    .with_search_vector_quantization(crate::SearchVectorQuantizationMode::RaBitQ4BitOnly);
+    assert!(matches!(
+        EmbeddedStoreHandle::open_with_options(conflicting_opts),
+        Err(crate::HawDBError::Semantic(_))
+    ));
+
+    // 1. Migrate Compatible -> CompactDeduplicated + Float16DiskAnnRaBitQ (v7).
+    {
+        let opts = incremental_options(
+            &fixture,
+            IncrementalSearchMaintenanceOptions::default(),
+            None,
+        )
+        .with_search_storage_format_migration(
+            SearchStorageMigrationOptions::new(
+                SearchOutOfCoreStorageFormat::CompactDeduplicated,
+                true,
+            )
+            .with_vector_quantization(crate::SearchVectorQuantizationMode::Float16DiskAnnRaBitQ),
+        );
+        let (handle, _) = EmbeddedStoreHandle::open_with_options(opts).unwrap();
+        let selector_text = std::fs::read_to_string(&selector_path).unwrap();
+        assert!(selector_text.contains("\"min_reader_version\":7"));
+        assert!(selector_text.contains("\"vector_quantization\":\"float16_diskann_rabitq\""));
+        let hits = handle
+            .search_candidates(&crate::SearchCandidateRequest::vector(query_vec.clone(), 5))
+            .unwrap()
+            .into_bounded();
+        assert!(!hits.result.hits.is_empty());
+    }
+
+    // 2. Mismatched precision or FullResidencyMaintenance on v7 fails closed; matching v7 succeeds.
+    let v7_default_full = EmbeddedStoreOpenOptions::with_search_projection(
+        &fixture.graph,
+        &fixture.search,
+        crate::GraphMode::WritableCutover,
+    );
+    assert!(EmbeddedStoreHandle::open_with_options(v7_default_full).is_err());
+
+    let mismatch_inc_flag = incremental_options(
+        &fixture,
+        IncrementalSearchMaintenanceOptions::default(),
+        None,
+    )
+    .with_search_vector_quantization(crate::SearchVectorQuantizationMode::Float32);
+    assert!(matches!(
+        EmbeddedStoreHandle::open_with_options(mismatch_inc_flag),
+        Err(crate::HawDBError::Semantic(_))
+    ));
+
+    let mismatch_inc_opt = incremental_options(
+        &fixture,
+        IncrementalSearchMaintenanceOptions::default()
+            .with_vector_quantization(crate::SearchVectorQuantizationMode::RaBitQ4BitOnly),
+        None,
+    );
+    assert!(matches!(
+        EmbeddedStoreHandle::open_with_options(mismatch_inc_opt),
+        Err(crate::HawDBError::Semantic(_))
+    ));
+
+    {
+        let match_inc = incremental_options(
+            &fixture,
+            IncrementalSearchMaintenanceOptions::default().with_vector_quantization(
+                crate::SearchVectorQuantizationMode::Float16DiskAnnRaBitQ,
+            ),
+            None,
+        )
+        .with_search_vector_quantization(crate::SearchVectorQuantizationMode::Float16DiskAnnRaBitQ);
+        let (handle, _) = EmbeddedStoreHandle::open_with_options(match_inc).unwrap();
+        let hits = handle
+            .search_candidates(&crate::SearchCandidateRequest::vector(query_vec.clone(), 5))
+            .unwrap()
+            .into_bounded();
+        assert!(!hits.result.hits.is_empty());
+    }
+
+    // 3. Migrate v7 -> v8 (RaBitQ4BitOnly) requires authorize_lossy_vector_drop, then enforces v8 guard.
+    {
+        let missing_drop_auth = incremental_options(
+            &fixture,
+            IncrementalSearchMaintenanceOptions::default(),
+            None,
+        )
+        .with_search_storage_format_migration(
+            SearchStorageMigrationOptions::new(
+                SearchOutOfCoreStorageFormat::CompactDeduplicated,
+                true,
+            )
+            .with_vector_quantization(crate::SearchVectorQuantizationMode::RaBitQ4BitOnly),
+        );
+        assert!(matches!(
+            EmbeddedStoreHandle::open_with_options(missing_drop_auth),
+            Err(crate::HawDBError::Semantic(_))
+        ));
+
+        let v8_opts = incremental_options(
+            &fixture,
+            IncrementalSearchMaintenanceOptions::default()
+                .with_vector_quantization(crate::SearchVectorQuantizationMode::RaBitQ4BitOnly),
+            None,
+        )
+        .with_search_storage_format_migration(
+            SearchStorageMigrationOptions::new(
+                SearchOutOfCoreStorageFormat::CompactDeduplicated,
+                true,
+            )
+            .with_vector_quantization(crate::SearchVectorQuantizationMode::RaBitQ4BitOnly)
+            .with_authorize_lossy_vector_drop(true),
+        );
+        let (handle, _) = EmbeddedStoreHandle::open_with_options(v8_opts).unwrap();
+        let selector_text = std::fs::read_to_string(&selector_path).unwrap();
+        assert!(selector_text.contains("\"min_reader_version\":8"));
+        assert!(selector_text.contains("\"vector_quantization\":\"rabitq_4bit_only\""));
+        let hits = handle
+            .search_candidates(&crate::SearchCandidateRequest::vector(query_vec.clone(), 5))
+            .unwrap()
+            .into_bounded();
+        assert!(!hits.result.hits.is_empty());
+    }
+
+    let mismatch_v8_inc = incremental_options(
+        &fixture,
+        IncrementalSearchMaintenanceOptions::default(),
+        None,
+    )
+    .with_search_vector_quantization(crate::SearchVectorQuantizationMode::Float16DiskAnnRaBitQ);
+    assert!(matches!(
+        EmbeddedStoreHandle::open_with_options(mismatch_v8_inc),
+        Err(crate::HawDBError::Semantic(_))
+    ));
+}
+
+#[test]
+fn startup_quantized_ryow_overlay_batch_publish_flush_and_reopen() {
+    for mode in [
+        crate::SearchVectorQuantizationMode::Float16DiskAnnRaBitQ,
+        crate::SearchVectorQuantizationMode::RaBitQ4BitOnly,
+    ] {
+        let fixture = StartupFixture::new("startup_quant_ryow");
+        let docs = sample_docs(24);
+        seed_bound_fixture(&fixture, &docs);
+
+        let maintenance = IncrementalSearchMaintenanceOptions::default()
+            .with_projection_durability(crate::SearchProjectionDurability::AtCheckpoint)
+            .with_vector_quantization(mode)
+            .with_batch_publish(
+                crate::SearchProjectionBatchPublishOptions::new()
+                    .with_max_pending_operations(NonZeroUsize::new(16).unwrap())
+                    .with_max_pending_bytes(NonZeroU64::new(4 * 1024 * 1024).unwrap())
+                    .with_max_pending_age(std::time::Duration::from_secs(60)),
+            );
+        let mig = SearchStorageMigrationOptions::new(
+            SearchOutOfCoreStorageFormat::CompactDeduplicated,
+            true,
+        )
+        .with_vector_quantization(mode)
+        .with_authorize_lossy_vector_drop(mode.drops_raw_vectors());
+        let opts = incremental_options(&fixture, maintenance.clone(), None)
+            .with_search_storage_format_migration(mig);
+        let (handle, _) = EmbeddedStoreHandle::open_with_options(opts).unwrap();
+        let gen_before = handle.search_projection_generation().unwrap().unwrap();
+
+        let ryow_doc = SearchDocument {
+            id: "memory:8888".to_string(),
+            title: "RYOW Quantized Hit".to_string(),
+            content: "quantized_ryow_unique_token buffered body".to_string(),
+            embedding: Some(vec![
+                1.0, 0.25, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
+            ]),
+            metadata: BTreeMap::from([
+                ("kind".to_string(), "memory".to_string()),
+                ("external_id".to_string(), "8888".to_string()),
+                ("space_id".to_string(), "alpha".to_string()),
+            ]),
+        };
+        let deleted_id = docs[0].id.clone();
+        handle
+            .apply_search_projection_delta_and_checkpoint(SearchProjectionDelta {
+                upserts: vec![doc_to_row(&ryow_doc)],
+                deletes: vec![deleted_id.clone()],
+                max_operations: None,
+                source_graph_commit_epoch: None,
+            })
+            .unwrap();
+        assert_eq!(
+            handle.search_projection_generation().unwrap().unwrap(),
+            gen_before
+        );
+
+        let ryow_q = vec![
+            1.0, 0.25, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
+        ];
+        let assert_visible = |h: &EmbeddedStoreHandle| {
+            let vec_hits = h
+                .search_candidates(&crate::SearchCandidateRequest::vector(ryow_q.clone(), 10))
+                .unwrap()
+                .into_bounded();
+            assert!(vec_hits.result.hits.iter().any(|hit| hit.id == ryow_doc.id));
+            assert!(!vec_hits.result.hits.iter().any(|hit| hit.id == deleted_id));
+
+            let hybrid_hits = h
+                .search_candidates(&crate::SearchCandidateRequest::hybrid(
+                    "quantized_ryow_unique_token",
+                    ryow_q.clone(),
+                    10,
+                ))
+                .unwrap()
+                .into_bounded();
+            assert!(hybrid_hits
+                .result
+                .hits
+                .iter()
+                .any(|hit| hit.id == ryow_doc.id));
+            assert!(!hybrid_hits
+                .result
+                .hits
+                .iter()
+                .any(|hit| hit.id == deleted_id));
+        };
+        assert_visible(&handle);
+
+        let flushed = handle.flush_search_projection().unwrap();
+        assert!(flushed.is_some());
+        assert!(handle.search_projection_generation().unwrap().unwrap() > gen_before);
+        assert_visible(&handle);
+        drop(handle);
+
+        let reopen_opts =
+            incremental_options(&fixture, maintenance, None).with_search_vector_quantization(mode);
+        let (reopened, _) = EmbeddedStoreHandle::open_with_options(reopen_opts).unwrap();
+        assert_visible(&reopened);
+    }
+}

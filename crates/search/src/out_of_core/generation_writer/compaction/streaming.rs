@@ -29,6 +29,8 @@ struct Consumer<'a, 'g> {
     /// The scheduled merge's QoS slices, admitted once per copied document.
     gate: Option<&'a mut SliceGate<'g>>,
     artifact_index: usize,
+    #[cfg(feature = "vector-search")]
+    selection_start: usize,
     incremental_base_index: Option<usize>,
     content_segment_id: u64,
     external_vectors: Option<(crate::out_of_core::vector_segment::SegmentVectorIndex, u64)>,
@@ -58,21 +60,32 @@ impl selected_body::Consumer for Consumer<'_, '_> {
         if let Some(gate) = self.gate.as_deref_mut() {
             gate.admit(self.task)?;
         }
+        let drops_raw = self.reader.segments[self.artifact_index]
+            .vector_quantization
+            .drops_raw_vectors();
         let mut _embedding_lease = None;
-        if receipt.header.header.embedding.is_none()
-            && let Some((ref index, payload_offset)) = self.external_vectors
-            && let Some((embedding, lease)) = self.reader.segments[self.artifact_index]
-                .lookup_external_embedding(
-                    index,
-                    payload_offset,
-                    &receipt.header.header.id,
-                    self.memory,
-                    self.task,
-                )?
-        {
-            receipt.header.header.embedding = Some(embedding);
-            _embedding_lease = Some(lease);
-        }
+        let quantized_vec_ordinal = if drops_raw {
+            match self.external_vectors.as_ref() {
+                Some((index, _)) => index.lookup_ordinal(&receipt.header.header.id)?,
+                None => None,
+            }
+        } else {
+            if receipt.header.header.embedding.is_none()
+                && let Some((ref index, payload_offset)) = self.external_vectors
+                && let Some((embedding, lease)) = self.reader.segments[self.artifact_index]
+                    .lookup_external_embedding(
+                        index,
+                        payload_offset,
+                        &receipt.header.header.id,
+                        self.memory,
+                        self.task,
+                    )?
+            {
+                receipt.header.header.embedding = Some(embedding);
+                _embedding_lease = Some(lease);
+            }
+            None
+        };
         let has_embedding = receipt.header.header.embedding.is_some();
         let base_ordinal =
             if has_embedding && self.incremental_base_index == Some(self.artifact_index) {
@@ -110,6 +123,15 @@ impl selected_body::Consumer for Consumer<'_, '_> {
                 expected_checksum: Some(receipt.body_checksum),
             },
         )?;
+        if drops_raw {
+            #[cfg(feature = "vector-search")]
+            self.writer.record_raw_quantized_source(
+                (self.artifact_index - self.selection_start) as u32,
+                quantized_vec_ordinal,
+            )?;
+            #[cfg(not(feature = "vector-search"))]
+            let _ = quantized_vec_ordinal;
+        }
         if let Some(old_ordinal) = base_ordinal {
             self.writer.record_incremental_base_vector(old_ordinal)?;
         } else if has_embedding {
@@ -136,6 +158,22 @@ pub(super) fn copy(
     gate: Option<&mut SliceGate<'_>>,
     incremental_base_index: Option<usize>,
 ) -> Result<SearchOutOfCoreMetrics> {
+    #[cfg(feature = "vector-search")]
+    if writer.options.vector_quantization.drops_raw_vectors()
+        && crate::out_of_core::migration::source_vector_quantization(&reader.manifest)
+            .drops_raw_vectors()
+    {
+        let sources = reader.segments[selection.start..selection.end]
+            .iter()
+            .map(|segment| {
+                segment
+                    .rabitq_projection
+                    .as_ref()
+                    .and_then(|projection| projection.quantized_source())
+            })
+            .collect();
+        writer.enable_raw_quantized_compaction(sources)?;
+    }
     let mut previous = None;
     let ordered = reader.segments[selection.start..selection.end]
         .iter()
@@ -175,6 +213,8 @@ pub(super) fn copy(
         task,
         gate,
         artifact_index: selection.start,
+        #[cfg(feature = "vector-search")]
+        selection_start: selection.start,
         incremental_base_index,
         content_segment_id: 0,
         external_vectors: None,

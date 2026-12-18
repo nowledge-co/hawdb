@@ -361,7 +361,11 @@ impl SearchOutOfCoreSegmentReader {
                 bytes = bytes.saturating_add(selected.bytes);
                 documents.extend(selected.documents);
             }
-            if wanted.embeddings && self.vector_storage.is_deduplicated() && !documents.is_empty() {
+            if wanted.embeddings
+                && self.vector_storage.is_deduplicated()
+                && !self.vector_quantization.drops_raw_vectors()
+                && !documents.is_empty()
+            {
                 let wanted_ids: BTreeSet<&str> =
                     documents.iter().map(|doc| doc.id.as_str()).collect();
                 let mut external = self.read_external_embeddings_by_ids(

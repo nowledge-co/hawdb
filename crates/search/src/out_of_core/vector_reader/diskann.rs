@@ -6,7 +6,8 @@
 use super::*;
 use hawdb_storage::file_io::File;
 use hawdb_vector_projection::diskann::{
-    search_diskann, DiskAnnArtifactIdentity, DiskAnnRead, DiskAnnSearchOptions, FileDiskAnn,
+    search_diskann, DiskAnnArtifactIdentity, DiskAnnRaBitQView, DiskAnnRead, DiskAnnScalarType,
+    DiskAnnSearchOptions, FileDiskAnn,
 };
 use hawdb_vector_projection::{
     ProjectionError, ProjectionHit, ProjectionIdentity, ProjectionSearchReport,
@@ -65,6 +66,10 @@ impl<R> GraphProjection<R> {
                 })
                 .transpose()?,
         })
+    }
+
+    pub(super) fn is_float16(&self) -> bool {
+        self.graph.metadata().scalar_type == DiskAnnScalarType::Float16
     }
 
     pub(super) fn metric(&self) -> hawdb_core::VectorDistance {
@@ -155,6 +160,135 @@ impl<R> GraphProjection<R> {
                 required: conversion_bytes,
                 available: options.max_working_bytes,
             })?;
+        if self.graph.metadata().scalar_type == DiskAnnScalarType::Float16 {
+            let coarse_linear_max_eligible = f16_coarse_linear_max_eligible();
+            let doc_count = self.graph.len();
+            let eligible = options
+                .candidates
+                .map_or(doc_count, |candidates| candidates.ids.len());
+            if top_k > 0 && doc_count > 0 && eligible > 0 && eligible <= top_k {
+                #[cfg(test)]
+                F16_DIRECT_PREAD_CALLS.with(|count| count.set(count.get() + 1));
+                let mut hits = Vec::with_capacity(eligible);
+                if let Some(candidates) = options.candidates {
+                    for &id in candidates.ids {
+                        if (id as usize) < doc_count {
+                            let dist =
+                                self.graph
+                                    .distance(query, id as u32, options.task_context)?;
+                            hits.push(ProjectionHit {
+                                id,
+                                score: projection_score(self.metric(), dist),
+                            });
+                        }
+                    }
+                } else {
+                    for ordinal in 0..doc_count as u32 {
+                        let dist = self.graph.distance(query, ordinal, options.task_context)?;
+                        hits.push(ProjectionHit {
+                            id: u64::from(ordinal),
+                            score: projection_score(self.metric(), dist),
+                        });
+                    }
+                }
+                hits.sort_by(|left, right| {
+                    right
+                        .score
+                        .total_cmp(&left.score)
+                        .then_with(|| left.id.cmp(&right.id))
+                });
+                hits.truncate(top_k);
+                let candidate_count = hits.len();
+                return Ok(ProjectionSearchOutput {
+                    hits,
+                    report: ProjectionSearchReport {
+                        metric: self.metric().into(),
+                        kernel,
+                        worker_count: 1,
+                        segment_count: 1,
+                        scanned_segment_count: 1,
+                        document_count: doc_count,
+                        scored_document_count: candidate_count,
+                        filtered_document_count: doc_count.saturating_sub(candidate_count),
+                        scanned_block_count: 0,
+                        skipped_block_count: 0,
+                        adaptive_exact_scan_count: 1,
+                        payload_bytes_read: (candidate_count as u64)
+                            .saturating_mul((query.len() as u64).saturating_mul(2)),
+                        admitted_working_bytes: options.max_working_bytes,
+                        candidate_count,
+                        candidate_set_exact: options.candidates.map(|value| value.exact),
+                    },
+                });
+            }
+            if top_k > 0
+                && doc_count > 0
+                && eligible > top_k
+                && eligible <= coarse_linear_max_eligible
+            {
+                #[cfg(test)]
+                F16_COARSE_LINEAR_CALLS.with(|count| count.set(count.get() + 1));
+                let coarse = self.graph.coarse_rabitq()?.ok_or_else(|| {
+                    ProjectionError::CorruptArtifact(
+                        "float16 DiskANN artifact is missing embedded RaBitQ coarse section".into(),
+                    )
+                })?;
+                let coarse_options =
+                    options.with_max_parallelism(std::num::NonZeroUsize::new(1).expect("nonzero"));
+                return coarse.search(query, top_k, coarse_options);
+            }
+            #[cfg(test)]
+            F16_GRAPH_TRAVERSAL_CALLS.with(|count| count.set(count.get() + 1));
+            let view = DiskAnnRaBitQView::new(&self.graph, query)?;
+            let output = search_diskann(
+                &view,
+                query,
+                top_k,
+                options.candidates,
+                DiskAnnSearchOptions {
+                    beam_width: top_k.max(navigation_beam),
+                    max_working_bytes,
+                    task: options.task_context,
+                    // Approximate RaBitQ distances do not obey exact bounds; f16 rerank follows.
+                    result_bound: None,
+                    ..Default::default()
+                },
+            )?;
+            let report = output.report;
+            let payload_bytes_read = (report.visited_nodes as u64)
+                .saturating_mul(8)
+                .saturating_add((report.id_lookup_steps as u64).saturating_mul(8))
+                .saturating_add((report.neighbor_reads as u64).saturating_mul(4))
+                .saturating_add((report.expanded_nodes as u64).saturating_mul(4));
+            let candidate_count = output.hits.len();
+            return Ok(ProjectionSearchOutput {
+                hits: output
+                    .hits
+                    .into_iter()
+                    .map(|hit| ProjectionHit {
+                        id: hit.id,
+                        score: projection_score(self.metric(), hit.distance),
+                    })
+                    .collect(),
+                report: ProjectionSearchReport {
+                    metric: self.metric().into(),
+                    kernel,
+                    worker_count: 1,
+                    segment_count: 1,
+                    scanned_segment_count: usize::from(report.visited_nodes != 0),
+                    document_count: self.graph.len(),
+                    scored_document_count: report.distance_comparisons,
+                    filtered_document_count: report.bridge_nodes,
+                    scanned_block_count: report.expanded_nodes,
+                    skipped_block_count: 0,
+                    adaptive_exact_scan_count: usize::from(report.adaptive_exact_scan),
+                    payload_bytes_read,
+                    admitted_working_bytes: options.max_working_bytes,
+                    candidate_count,
+                    candidate_set_exact: options.candidates.map(|value| value.exact),
+                },
+            });
+        }
         let output = search_diskann(
             &self.graph,
             query,
@@ -370,4 +504,58 @@ fn validate<R>(
 
 fn invalid(message: &str) -> HawDBError {
     HawDBError::StorageIntegrity(format!("search DiskANN: {message}"))
+}
+
+const DEFAULT_F16_COARSE_LINEAR_MAX_ELIGIBLE: usize = 65_536;
+
+#[cfg(test)]
+std::thread_local! {
+    static F16_COARSE_LINEAR_MAX_ELIGIBLE_OVERRIDE: std::cell::Cell<Option<usize>> =
+        const { std::cell::Cell::new(None) };
+    static F16_DIRECT_PREAD_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static F16_COARSE_LINEAR_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static F16_GRAPH_TRAVERSAL_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+fn f16_coarse_linear_max_eligible() -> usize {
+    #[cfg(test)]
+    if let Some(limit) = F16_COARSE_LINEAR_MAX_ELIGIBLE_OVERRIDE.with(|slot| slot.get()) {
+        return limit;
+    }
+    DEFAULT_F16_COARSE_LINEAR_MAX_ELIGIBLE
+}
+
+#[cfg(test)]
+pub(in crate::out_of_core) struct F16CoarseLimitGuard(Option<usize>);
+
+#[cfg(test)]
+impl Drop for F16CoarseLimitGuard {
+    fn drop(&mut self) {
+        F16_COARSE_LINEAR_MAX_ELIGIBLE_OVERRIDE.with(|slot| slot.set(self.0));
+    }
+}
+
+#[cfg(test)]
+pub(in crate::out_of_core) fn override_f16_coarse_linear_max_eligible_for_tests(
+    limit: usize,
+) -> F16CoarseLimitGuard {
+    reset_f16_tier_calls_for_tests();
+    let previous = F16_COARSE_LINEAR_MAX_ELIGIBLE_OVERRIDE.with(|slot| slot.replace(Some(limit)));
+    F16CoarseLimitGuard(previous)
+}
+
+#[cfg(test)]
+pub(in crate::out_of_core) fn reset_f16_tier_calls_for_tests() {
+    F16_DIRECT_PREAD_CALLS.with(|count| count.set(0));
+    F16_COARSE_LINEAR_CALLS.with(|count| count.set(0));
+    F16_GRAPH_TRAVERSAL_CALLS.with(|count| count.set(0));
+}
+
+#[cfg(test)]
+pub(in crate::out_of_core) fn f16_tier_calls_for_tests() -> (usize, usize, usize) {
+    (
+        F16_DIRECT_PREAD_CALLS.with(|count| count.get()),
+        F16_COARSE_LINEAR_CALLS.with(|count| count.get()),
+        F16_GRAPH_TRAVERSAL_CALLS.with(|count| count.get()),
+    )
 }

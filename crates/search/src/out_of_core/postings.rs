@@ -278,6 +278,17 @@ pub(super) fn encode_with_format<D: HeaderSource>(
     admission: Option<EncodeAdmission<'_>>,
     max_bytes: u64,
     compact: bool,
+    checkpoint: impl FnMut() -> Result<()>,
+) -> Result<Option<Encoded>> {
+    encode_with_format_and_vector_flags(documents, &[], admission, max_bytes, compact, checkpoint)
+}
+
+pub(super) fn encode_with_format_and_vector_flags<D: HeaderSource>(
+    documents: &[D],
+    external_vector_flags: &[bool],
+    admission: Option<EncodeAdmission<'_>>,
+    max_bytes: u64,
+    compact: bool,
     mut checkpoint: impl FnMut() -> Result<()>,
 ) -> Result<Option<Encoded>> {
     checkpoint()?;
@@ -426,13 +437,17 @@ pub(super) fn encode_with_format<D: HeaderSource>(
         let bitset_start = payload.len();
         payload.resize(bitset_start + vector_flag_bytes, 0);
         for (index, document) in documents.iter().enumerate() {
-            if document.header().embedding.is_some() {
+            let has_vector = document.header().embedding.is_some()
+                || external_vector_flags.get(index).copied().unwrap_or(false);
+            if has_vector {
                 payload[bitset_start + (index / 8)] |= 1u8 << (index % 8);
             }
         }
     } else {
-        for document in documents {
-            payload.push(u8::from(document.header().embedding.is_some()));
+        for (index, document) in documents.iter().enumerate() {
+            let has_vector = document.header().embedding.is_some()
+                || external_vector_flags.get(index).copied().unwrap_or(false);
+            payload.push(u8::from(has_vector));
         }
     }
     let mut start = 0usize;

@@ -16,10 +16,11 @@ mod worker_pool;
 
 use worker_pool::WORKER_STACK_BYTES;
 
-use crate::artifact::{FileProjection, SegmentParts};
+use crate::artifact::{EmbeddedRaBitQ, FileProjection, RawQuantizedVector, SegmentParts};
 use crate::error::{ProjectionError, Result};
 use crate::kernel::{
-    dispatch_segment_scorer, select_kernel, KernelPreference, ScanKernel, SegmentScorerConsumer,
+    dispatch_segment_scorer, score_function, select_kernel, KernelPreference, ScanKernel,
+    SegmentScorerConsumer,
 };
 use crate::model::{
     encoded_vector_bytes, InMemoryProjection, ProjectionManifest, ProjectionMetric, RaBitQBitWidth,
@@ -305,6 +306,189 @@ impl<Memory: Send + Sync> SegmentReader for FileProjection<Memory> {
             context,
             descriptor.payload_bytes,
         )
+    }
+}
+
+impl SegmentReader for EmbeddedRaBitQ<'_> {
+    fn manifest(&self) -> &ProjectionManifest {
+        self.manifest()
+    }
+
+    fn max_segment_rows(&self) -> usize {
+        self.manifest()
+            .segments
+            .iter()
+            .map(|segment| segment.row_count)
+            .max()
+            .unwrap_or(0)
+    }
+
+    fn max_segment_payload_bytes(&self) -> usize {
+        0
+    }
+
+    fn scan_segment(
+        &self,
+        segment_index: usize,
+        query: ScanQuery<'_>,
+        worker: &mut WorkerScanState,
+        kernel: ScanKernel,
+        allowed_ids: Option<&[u64]>,
+        context: Option<&RuntimeTaskContext>,
+    ) -> Result<SegmentSearchResult> {
+        let descriptor = &self.manifest().segments[segment_index];
+        let buffer = self.read_segment(segment_index)?;
+        let bit_width = RaBitQBitWidth::from_bits(self.manifest().bit_width)?;
+        let parts = buffer.parts(self.manifest().dimension, bit_width, descriptor.row_count)?;
+        scan_file_segment(
+            parts,
+            descriptor.row_count,
+            self.manifest().dimension,
+            bit_width,
+            query,
+            &mut worker.top_k,
+            &mut worker.mask_scratch,
+            kernel,
+            allowed_ids,
+            context,
+            descriptor.payload_bytes,
+        )
+    }
+}
+
+impl EmbeddedRaBitQ<'_> {
+    pub fn search(
+        &self,
+        query: &[f32],
+        top_k: usize,
+        options: ProjectionSearchOptions<'_>,
+    ) -> Result<ProjectionSearchOutput> {
+        search_projection(self, query, top_k, options)
+    }
+}
+
+/// Pre-transformed query state for point-wise RaBitQ scoring by raw record or id.
+#[derive(Debug, Clone)]
+pub struct PreparedRaBitQQuery {
+    transformed: Vec<f32>,
+    query_sum: f32,
+    norm: f64,
+    metric: ProjectionMetric,
+    bit_width: RaBitQBitWidth,
+    scorer: fn(&[u8], &[f32], RaBitQBitWidth) -> f32,
+}
+
+impl PreparedRaBitQQuery {
+    pub fn new(
+        query: &[f32],
+        dimension: usize,
+        transform_seed: u64,
+        metric: ProjectionMetric,
+        bit_width: RaBitQBitWidth,
+        preference: KernelPreference,
+    ) -> Result<Self> {
+        if query.len() != dimension {
+            return Err(ProjectionError::InvalidVector(format!(
+                "expected query dimension {dimension}, got {}",
+                query.len()
+            )));
+        }
+        if query.iter().any(|value| !value.is_finite()) {
+            return Err(ProjectionError::InvalidVector(
+                "coordinates must be finite".into(),
+            ));
+        }
+        let kernel = select_kernel(preference)?;
+        let mut transformed = vec![0.0; dimension];
+        let norm = normalize_and_transform(query, transform_seed, &mut transformed)?;
+        let query_sum = transformed.iter().sum::<f32>();
+        Ok(Self {
+            transformed,
+            query_sum,
+            norm,
+            metric,
+            bit_width,
+            scorer: score_function(kernel),
+        })
+    }
+
+    /// Scores one pre-quantized vector according to the query metric
+    /// (higher is better, matching [`ProjectionHit::score`]).
+    pub fn score_raw(&self, raw: &RawQuantizedVector<'_>) -> Result<f64> {
+        let (_, score) = self.similarity_and_score_raw(raw)?;
+        Ok(score)
+    }
+
+    /// Computes ordered distance for graph traversal
+    /// (lower is better, matching `DiskAnnRead::distance`).
+    pub fn distance_raw(&self, raw: &RawQuantizedVector<'_>) -> Result<f64> {
+        let (similarity, score) = self.similarity_and_score_raw(raw)?;
+        let distance = match self.metric {
+            ProjectionMetric::Cosine => (1.0 - similarity).max(0.0),
+            ProjectionMetric::SquaredL2 => (-score).max(0.0),
+        };
+        if !distance.is_finite() {
+            return Err(ProjectionError::CorruptArtifact(
+                "quantized vector produced a non-finite distance".to_string(),
+            ));
+        }
+        Ok(distance)
+    }
+
+    pub fn score_id<Memory>(
+        &self,
+        projection: &FileProjection<Memory>,
+        id: u64,
+    ) -> Result<Option<f64>> {
+        let Some(raw) = projection.read_raw_quantized_by_id(id)? else {
+            return Ok(None);
+        };
+        self.score_raw(&raw).map(Some)
+    }
+
+    pub fn score_id_embedded(
+        &self,
+        projection: &EmbeddedRaBitQ<'_>,
+        id: u64,
+    ) -> Result<Option<f64>> {
+        let Some(raw) = projection.read_raw_quantized_by_id(id)? else {
+            return Ok(None);
+        };
+        self.score_raw(&raw).map(Some)
+    }
+
+    fn similarity_and_score_raw(&self, raw: &RawQuantizedVector<'_>) -> Result<(f64, f64)> {
+        if !raw.scale.is_finite() || raw.scale < 0.0 {
+            return Err(ProjectionError::CorruptArtifact(
+                "row has an invalid RaBitQ reconstruction scale".to_string(),
+            ));
+        }
+        if !raw.offset.is_finite() {
+            return Err(ProjectionError::CorruptArtifact(
+                "row has an invalid RaBitQ reconstruction offset".to_string(),
+            ));
+        }
+        if !raw.original_norm.is_finite() || raw.original_norm < 0.0 {
+            return Err(ProjectionError::CorruptArtifact(
+                "row has an invalid RaBitQ original norm".to_string(),
+            ));
+        }
+        let similarity = f64::from((self.scorer)(raw.codes, &self.transformed, self.bit_width))
+            * f64::from(raw.scale)
+            + f64::from(raw.offset) * f64::from(self.query_sum);
+        let score = match self.metric {
+            ProjectionMetric::Cosine => similarity,
+            ProjectionMetric::SquaredL2 => {
+                -(raw.original_norm * raw.original_norm + self.norm * self.norm
+                    - 2.0 * raw.original_norm * self.norm * similarity)
+            }
+        };
+        if !score.is_finite() {
+            return Err(ProjectionError::CorruptArtifact(
+                "quantized vector produced a non-finite score".to_string(),
+            ));
+        }
+        Ok((similarity, score))
     }
 }
 
@@ -762,16 +946,53 @@ where
         return;
     }
     let first_id = id_at(0);
-    let mut allowed_index = allowed.partition_point(|id| *id < first_id);
+    let last_id = id_at(rows - 1);
+    let start = allowed.partition_point(|id| *id < first_id);
+    if start == allowed.len() || allowed[start] > last_id {
+        return;
+    }
+    let end = allowed[start..].partition_point(|id| *id <= last_id) + start;
+    let overlap = &allowed[start..end];
+    if overlap.is_empty() {
+        return;
+    }
+    // When allowlist overlap is sparse, binary-search `id_at` per allowed id
+    // instead of scanning every row in the segment.
+    if overlap.len().saturating_mul(16) < rows {
+        let mut row_low = 0usize;
+        for &target in overlap {
+            if row_low >= rows {
+                break;
+            }
+            let mut low = row_low;
+            let mut high = rows;
+            while low < high {
+                let mid = low + (high - low) / 2;
+                if id_at(mid) < target {
+                    low = mid + 1;
+                } else {
+                    high = mid;
+                }
+            }
+            if low < rows && id_at(low) == target {
+                words[low / u64::BITS as usize] |= 1u64 << (low % u64::BITS as usize);
+                row_low = low + 1;
+            } else {
+                row_low = low;
+            }
+        }
+        return;
+    }
+    let mut allowed_index = start;
     for row in 0..rows {
-        if allowed_index == allowed.len() {
+        if allowed_index == end {
             break;
         }
         let id = id_at(row);
-        while allowed_index < allowed.len() && allowed[allowed_index] < id {
+        while allowed_index < end && allowed[allowed_index] < id {
             allowed_index += 1;
         }
-        if allowed_index < allowed.len() && allowed[allowed_index] == id {
+        if allowed_index < end && allowed[allowed_index] == id {
             words[row / u64::BITS as usize] |= 1u64 << (row % u64::BITS as usize);
             allowed_index += 1;
         }

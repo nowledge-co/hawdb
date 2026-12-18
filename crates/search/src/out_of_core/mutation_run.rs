@@ -1413,7 +1413,19 @@ pub(super) fn validate_targets_with_source<'a>(
                     "search mutation-run retraction does not match its target document".into(),
                 ));
             }
-            let has_embedding = source.header.embedding.is_some();
+            let has_embedding = if source.header.embedding.is_some() {
+                true
+            } else if artifact.vector_quantization.drops_raw_vectors() {
+                let (vec_index, _) = artifact.open_external_vector_index(
+                    &artifact.descriptor.segments[position],
+                    artifact.embedding_dimension,
+                    memory,
+                    task,
+                )?;
+                vec_index.lookup_ordinal(id)?.is_some()
+            } else {
+                false
+            };
             if let Some(key) = verified_entry_key {
                 remember_verified_mutation_entry(key, has_embedding, cache_mode);
             }

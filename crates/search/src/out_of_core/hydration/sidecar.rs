@@ -90,6 +90,7 @@ pub(in crate::out_of_core) fn load(
                 usize::try_from(bytes.saturating_mul(2)).unwrap_or(usize::MAX),
             )?;
             if embedding_ids.contains(document.id.as_str())
+                && !artifact.vector_quantization.drops_raw_vectors()
                 && let Some(ordinal) = document.vector_ordinal
             {
                 ordinals.insert(ordinal);

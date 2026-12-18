@@ -28,6 +28,11 @@ use hawdb_vector_projection::{
 use std::path::Path;
 
 mod diskann;
+#[cfg(test)]
+pub(in crate::out_of_core) use diskann::{
+    f16_tier_calls_for_tests, override_f16_coarse_linear_max_eligible_for_tests,
+    reset_f16_tier_calls_for_tests,
+};
 
 /// Algorithm-neutral borrowed diagnostics for the selected candidate artifact.
 pub(super) struct Manifest<'a> {
@@ -78,6 +83,25 @@ pub(super) enum Projection {
     AdmittedDiskAnn(Box<diskann::GraphProjection<ReaderMemory>>),
 }
 
+#[derive(Debug, Clone)]
+pub(super) enum QuantizedFileSource {
+    Ordinary(FileProjection),
+    Admitted(FileProjection<ReaderMemory>),
+}
+
+impl QuantizedFileSource {
+    pub(super) fn read_raw_quantized_by_id(
+        &self,
+        id: u64,
+    ) -> hawdb_vector_projection::Result<Option<hawdb_vector_projection::RawQuantizedVector<'_>>>
+    {
+        match self {
+            Self::Ordinary(value) => value.read_raw_quantized_by_id(id),
+            Self::Admitted(value) => value.read_raw_quantized_by_id(id),
+        }
+    }
+}
+
 /// The candidate score a graph projection reports for a raw distance.
 /// DiskANN layers report cosine as `1 - distance` and Euclidean as
 /// `-(distance * distance)`; both preserve distance ordering.
@@ -91,6 +115,60 @@ pub(super) fn projection_score(metric: hawdb_core::VectorDistance, distance: f64
 impl Projection {
     pub(super) fn is_diskann(&self) -> bool {
         matches!(self, Self::DiskAnn(_) | Self::AdmittedDiskAnn(_))
+    }
+
+    pub(super) fn is_diskann_float16(&self) -> bool {
+        match self {
+            Self::DiskAnn(value) => value.is_float16(),
+            Self::AdmittedDiskAnn(value) => value.is_float16(),
+            Self::Ordinary(_) | Self::Admitted(_) => false,
+        }
+    }
+
+    pub(super) fn score_quantized_id(
+        &self,
+        query: &[f32],
+        id: u64,
+    ) -> hawdb_vector_projection::Result<Option<f64>> {
+        let score_file =
+            |proj: &FileProjection<ReaderMemory>| -> hawdb_vector_projection::Result<Option<f64>> {
+                let m = proj.manifest();
+                let bit_width = hawdb_vector_projection::RaBitQBitWidth::from_bits(m.bit_width)?;
+                let prepared = hawdb_vector_projection::PreparedRaBitQQuery::new(
+                    query,
+                    m.dimension,
+                    m.transform_seed,
+                    m.metric,
+                    bit_width,
+                    hawdb_vector_projection::KernelPreference::Auto,
+                )?;
+                prepared.score_id(proj, id)
+            };
+        match self {
+            Self::Ordinary(proj) => {
+                let m = proj.manifest();
+                let bit_width = hawdb_vector_projection::RaBitQBitWidth::from_bits(m.bit_width)?;
+                let prepared = hawdb_vector_projection::PreparedRaBitQQuery::new(
+                    query,
+                    m.dimension,
+                    m.transform_seed,
+                    m.metric,
+                    bit_width,
+                    hawdb_vector_projection::KernelPreference::Auto,
+                )?;
+                prepared.score_id(proj, id)
+            }
+            Self::Admitted(proj) => score_file(proj),
+            Self::DiskAnn(_) | Self::AdmittedDiskAnn(_) => Ok(None),
+        }
+    }
+
+    pub(super) fn quantized_source(&self) -> Option<QuantizedFileSource> {
+        match self {
+            Self::Ordinary(value) => Some(QuantizedFileSource::Ordinary(value.clone())),
+            Self::Admitted(value) => Some(QuantizedFileSource::Admitted(value.clone())),
+            Self::DiskAnn(_) | Self::AdmittedDiskAnn(_) => None,
+        }
     }
 
     #[cfg(feature = "vector-search")]
@@ -298,6 +376,7 @@ struct VerifiedVectorArtifactKey {
     embedding_dimension: Option<usize>,
     vector_index_binding: Option<String>,
     vector_scoring: u8,
+    vector_quantization: u8,
     rabitq_artifact_len: Option<u64>,
     rabitq_artifact_checksum: Option<u64>,
     rabitq_source_digest: Option<u64>,
@@ -323,6 +402,11 @@ fn build_verified_vector_artifact_key(
         crate::SearchVectorScoring::ProjectionMetric => 0,
         crate::SearchVectorScoring::LinearSquaredL2 => 1,
     };
+    let vector_quantization = match active.vector_quantization {
+        crate::out_of_core::SearchVectorQuantizationMode::Float32 => 0,
+        crate::out_of_core::SearchVectorQuantizationMode::Float16DiskAnnRaBitQ => 1,
+        crate::out_of_core::SearchVectorQuantizationMode::RaBitQ4BitOnly => 2,
+    };
     Some(VerifiedVectorArtifactKey {
         object,
         generation: manifest.generation,
@@ -332,6 +416,7 @@ fn build_verified_vector_artifact_key(
         embedding_dimension: active.embedding_dimension,
         vector_index_binding: active.vector_index_binding.clone(),
         vector_scoring,
+        vector_quantization,
         rabitq_artifact_len: manifest.rabitq_artifact_len,
         rabitq_artifact_checksum: manifest.rabitq_artifact_checksum,
         rabitq_source_digest: manifest.rabitq_source_digest,
