@@ -164,19 +164,34 @@ fn retained_matches_preserve_aliases_metadata_cjk_offsets_and_config_limits() {
             assert_eq!(actual.spans, expected_spans, "{raw_query}");
             drop(actual);
             if !expected_spans.is_empty() {
-                assert!(matches!(
-                    memory.matches(
-                        &terms,
-                        &document,
-                        &analyzer,
-                        matches::Limits {
-                            count: 0,
-                            bytes: u64::MAX,
-                            used: 0
-                        }
-                    ),
-                    Err(HawDBError::Storage(_))
-                ));
+                let zero_spans = memory.matches(
+                    &terms,
+                    &document,
+                    &analyzer,
+                    matches::Limits {
+                        count: 0,
+                        bytes: u64::MAX,
+                        used: 0,
+                    },
+                )?;
+                assert_eq!(zero_spans.terms, expected_terms, "{raw_query}");
+                assert!(zero_spans.spans.is_empty(), "{raw_query}");
+                drop(zero_spans);
+
+                let one_span = memory.matches(
+                    &terms,
+                    &document,
+                    &analyzer,
+                    matches::Limits {
+                        count: 1,
+                        bytes: u64::MAX,
+                        used: 0,
+                    },
+                )?;
+                assert_eq!(one_span.terms, expected_terms, "{raw_query}");
+                assert_eq!(one_span.spans, expected_spans[..1], "{raw_query}");
+                drop(one_span);
+
                 assert!(matches!(
                     memory.matches(
                         &terms,

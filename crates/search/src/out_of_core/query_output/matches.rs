@@ -90,10 +90,7 @@ impl Memory<'_> {
                 },
                 |span| {
                     if spans.len() >= limits.count {
-                        return Err(HawDBError::Storage(format!(
-                            "search matched-span hydration exceeded {} spans",
-                            limits.count
-                        )));
+                        return Ok(());
                     }
                     let required = add(
                         size_of::<SearchMatchedSpan>(),
