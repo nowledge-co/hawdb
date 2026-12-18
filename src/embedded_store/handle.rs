@@ -2086,14 +2086,20 @@ impl EmbeddedStoreHandle {
             }
             return Ok(report);
         }
+        let delta_bytes = search_projection_delta_bytes(&delta);
         let maintenance = self.admit_search_projection_maintenance_context(
             admission.priority.work_priority(),
-            search_projection_delta_bytes(&delta),
+            delta_bytes,
             &task,
         )?;
         let mut store = self.write_store_with_task(&task)?;
         if store.incremental_search_enabled() {
-            store.apply_incremental_search_delta(delta, maintenance.permit(), &task)
+            store.apply_incremental_search_delta_with_estimate(
+                delta,
+                maintenance.permit(),
+                &task,
+                Some(u64::try_from(delta_bytes).unwrap_or(u64::MAX)),
+            )
         } else {
             task.checkpoint().map_err(HawDBError::RuntimeTaskStopped)?;
             store.apply_search_projection_delta_and_checkpoint(delta)

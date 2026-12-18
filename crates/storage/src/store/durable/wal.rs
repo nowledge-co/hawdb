@@ -846,19 +846,21 @@ impl DurableStore {
         destination: &std::path::Path,
         pending_bytes: u64,
     ) -> Option<hawdb_storage::pressure::DiskCapacitySnapshot> {
-        let mut probe_dir = destination;
-        while !probe_dir.exists() {
-            let Some(parent) = probe_dir.parent() else {
-                break;
-            };
-            if parent.as_os_str().is_empty() {
-                probe_dir = std::path::Path::new(".");
-                break;
-            }
-            probe_dir = parent;
-        }
         self.evaluate_destination_capacity(
-            || hawdb_storage::pressure::disk_capacity::probe(probe_dir),
+            || {
+                let mut probe_dir = destination;
+                while !probe_dir.exists() {
+                    let Some(parent) = probe_dir.parent() else {
+                        break;
+                    };
+                    if parent.as_os_str().is_empty() {
+                        probe_dir = std::path::Path::new(".");
+                        break;
+                    }
+                    probe_dir = parent;
+                }
+                hawdb_storage::pressure::disk_capacity::probe(probe_dir)
+            },
             pending_bytes,
         )
     }
@@ -1770,5 +1772,68 @@ mod tests {
                 std::fs::remove_dir_all(&anchor).unwrap();
             }
         }
+    }
+
+    #[test]
+    fn disabled_destination_capacity_check_skips_probe_and_ancestor_lookup() {
+        let dir = std::env::temp_dir().join(format!(
+            "hawdb-wal-disabled-dest-probe-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut catalog = Catalog::default();
+        let mut store = GraphStore::open_with_durability(
+            &dir,
+            &mut catalog,
+            DurabilityPolicy::SyncOnCheckpoint,
+        )
+        .unwrap();
+        assert_eq!(store.disk_capacity_policy(), None);
+
+        let probed = std::cell::Cell::new(0usize);
+        let missing = dir.join("does").join("not").join("exist");
+        let durable = store.durable.as_ref().unwrap();
+        assert_eq!(
+            durable.evaluate_destination_capacity(
+                || {
+                    probed.set(probed.get() + 1);
+                    Some((5_000, 10_000))
+                },
+                128,
+            ),
+            None
+        );
+        assert_eq!(
+            probed.get(),
+            0,
+            "disabled capacity policy must skip destination probe closure"
+        );
+        assert_eq!(
+            durable.disk_capacity_snapshot_for_destination(&missing, 128),
+            None
+        );
+
+        let policy = hawdb_storage::pressure::DiskCapacityPolicy::new(1, 2, 3, None).unwrap();
+        store.set_disk_capacity_policy(Some(policy));
+        let snapshot = store
+            .durable
+            .as_ref()
+            .unwrap()
+            .evaluate_destination_capacity(
+                || {
+                    probed.set(probed.get() + 1);
+                    Some((5_000, 10_000))
+                },
+                0,
+            )
+            .unwrap();
+        assert_eq!(probed.get(), 1);
+        assert_eq!(
+            snapshot.state,
+            hawdb_storage::pressure::DiskCapacityState::Healthy
+        );
+
+        drop(store);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

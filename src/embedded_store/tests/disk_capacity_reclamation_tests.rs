@@ -860,6 +860,73 @@ fn registered_consumer_successor_refuses_stopped_destination_without_new_birth()
 }
 
 #[test]
+fn disabled_disk_capacity_policy_skips_lazy_estimate_and_probe() {
+    let root = unique_embedded_store_test_dir("disk_capacity_disabled_fast_path");
+    let graph_path = root.join("graph");
+    let search_path = root.join("search");
+    bootstrap_search_index(&search_path);
+
+    let options = EmbeddedStoreOpenOptions::with_search_projection(
+        &graph_path,
+        &search_path,
+        GraphMode::WritableCutover,
+    )
+    .with_incremental_search_maintenance(Default::default());
+    let (handle, _) = EmbeddedStoreHandle::open_with_options(options).unwrap();
+    let store = handle.read_store().unwrap();
+    assert_eq!(store.disk_capacity_policy(), None);
+
+    let estimated = std::cell::Cell::new(0usize);
+    store
+        .ensure_out_of_core_search_projection_write_capacity("search_projection_write", || {
+            estimated.set(estimated.get() + 1);
+            1024
+        })
+        .unwrap();
+    store
+        .ensure_resident_search_projection_write_capacity("search_projection_write", || {
+            estimated.set(estimated.get() + 1);
+            1024
+        })
+        .unwrap();
+    assert_eq!(
+        estimated.get(),
+        0,
+        "disabled policy must not invoke delta byte estimator"
+    );
+    assert!(store.out_of_core_search_projection_is_healthy());
+    assert_eq!(
+        store
+            .graph
+            .database()
+            .disk_capacity_snapshot_for_destination(&root.join("missing/nested/dir"), 0)
+            .unwrap(),
+        None
+    );
+
+    drop(store);
+    handle
+        .set_disk_capacity_policy(Some(DiskCapacityPolicy::new(1, 2, 3, Some(1024)).unwrap()))
+        .unwrap();
+    let store = handle.read_store().unwrap();
+    let _ = store.ensure_out_of_core_search_projection_write_capacity(
+        "search_projection_write",
+        || {
+            estimated.set(estimated.get() + 1);
+            1024
+        },
+    );
+    assert_eq!(
+        estimated.get(),
+        1,
+        "enabled policy must invoke delta byte estimator once"
+    );
+    drop(store);
+    drop(handle);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
 fn reopen_reclaim_storage_space_preserves_previous_carried_graph_and_adjacency_until_aged_out() {
     let root = unique_embedded_store_test_dir("disk_capacity_reopen_reclaim_carried_graph");
     let graph_path = root.join("graph");

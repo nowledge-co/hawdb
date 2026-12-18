@@ -1895,7 +1895,7 @@ impl EmbeddedStore {
             }));
         }
         let report =
-            self.apply_incremental_search_delta_inner(delta, permit.clone(), caller, false)?;
+            self.apply_incremental_search_delta_inner(delta, permit.clone(), caller, false, None)?;
         if let Some(projection) = self.out_of_core_search_projection_mut() {
             projection.pending_batch = None;
             projection.pending_overlay = None;
@@ -1912,7 +1912,17 @@ impl EmbeddedStore {
         permit: std::sync::Arc<RuntimePermit>,
         caller: &RuntimeTaskContext,
     ) -> Result<SearchProjectionDeltaReport> {
-        self.apply_incremental_search_delta_inner(delta, permit, caller, true)
+        self.apply_incremental_search_delta_with_estimate(delta, permit, caller, None)
+    }
+
+    pub(super) fn apply_incremental_search_delta_with_estimate(
+        &mut self,
+        delta: SearchProjectionDelta,
+        permit: std::sync::Arc<RuntimePermit>,
+        caller: &RuntimeTaskContext,
+        estimated_bytes: Option<u64>,
+    ) -> Result<SearchProjectionDeltaReport> {
+        self.apply_incremental_search_delta_inner(delta, permit, caller, true, estimated_bytes)
     }
 
     fn apply_incremental_search_delta_inner(
@@ -1921,12 +1931,15 @@ impl EmbeddedStore {
         permit: std::sync::Arc<RuntimePermit>,
         caller: &RuntimeTaskContext,
         micro_compact: bool,
+        estimated_bytes: Option<u64>,
     ) -> Result<SearchProjectionDeltaReport> {
-        let estimated_bytes =
-            u64::try_from(search_projection_delta_bytes(&delta)).unwrap_or(u64::MAX);
-        self.ensure_out_of_core_search_projection_capacity(
+        self.ensure_out_of_core_search_projection_write_capacity(
             "search_projection_write",
-            estimated_bytes,
+            || {
+                estimated_bytes.unwrap_or_else(|| {
+                    u64::try_from(search_projection_delta_bytes(&delta)).unwrap_or(u64::MAX)
+                })
+            },
         )?;
         const MAX_COMPACTION_REBASE_RETRIES: usize = 4;
         for attempt in 0..=MAX_COMPACTION_REBASE_RETRIES {

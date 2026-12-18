@@ -3328,22 +3328,18 @@ impl EmbeddedStore {
             if self.batch_publish_enabled() {
                 return self.apply_batched_search_projection_delta(delta);
             }
-            let permit = self.admit_incremental_search_maintenance(
-                search_projection_delta_bytes(&delta),
-                "search_delta",
-            )?;
-            return self.apply_incremental_search_delta(
+            let delta_bytes = search_projection_delta_bytes(&delta);
+            let permit = self.admit_incremental_search_maintenance(delta_bytes, "search_delta")?;
+            return self.apply_incremental_search_delta_with_estimate(
                 delta,
                 std::sync::Arc::new(permit),
                 &RuntimeTaskContext::default(),
+                Some(u64::try_from(delta_bytes).unwrap_or(u64::MAX)),
             );
         }
-        let estimated_bytes =
-            u64::try_from(search_projection_delta_bytes(&delta)).unwrap_or(u64::MAX);
-        self.ensure_resident_search_projection_capacity(
-            "search_projection_write",
-            estimated_bytes,
-        )?;
+        self.ensure_resident_search_projection_write_capacity("search_projection_write", || {
+            u64::try_from(search_projection_delta_bytes(&delta)).unwrap_or(u64::MAX)
+        })?;
         let projection = require_search_projection_mut(&mut self.active_search_projection)?;
         let mut report = projection.index_mut().apply_projection_delta(delta)?;
         report.projection_cleanup = projection
@@ -3534,10 +3530,21 @@ impl EmbeddedStore {
         operation: &str,
         estimated_bytes: u64,
     ) -> Result<()> {
+        self.ensure_resident_search_projection_write_capacity(operation, || estimated_bytes)
+    }
+
+    pub(super) fn ensure_resident_search_projection_write_capacity(
+        &self,
+        operation: &str,
+        estimate_bytes: impl FnOnce() -> u64,
+    ) -> Result<()> {
+        if self.graph.database().disk_capacity_policy().is_none() {
+            return Ok(());
+        }
         let path = self
             .search_projection()
             .and_then(|projection| projection.index().path());
-        self.ensure_search_projection_path_capacity(path, operation, estimated_bytes)
+        self.ensure_search_projection_path_capacity(path, operation, estimate_bytes())
     }
 
     pub(super) fn ensure_out_of_core_search_projection_capacity(
@@ -3545,6 +3552,17 @@ impl EmbeddedStore {
         operation: &str,
         estimated_bytes: u64,
     ) -> Result<()> {
+        self.ensure_out_of_core_search_projection_write_capacity(operation, || estimated_bytes)
+    }
+
+    pub(super) fn ensure_out_of_core_search_projection_write_capacity(
+        &self,
+        operation: &str,
+        estimate_bytes: impl FnOnce() -> u64,
+    ) -> Result<()> {
+        if self.graph.database().disk_capacity_policy().is_none() {
+            return Ok(());
+        }
         let path = self.out_of_core_search_projection().map(|projection| {
             projection
                 .maintenance
@@ -3552,7 +3570,7 @@ impl EmbeddedStore {
                 .map(|(dir, _)| dir.as_path())
                 .unwrap_or_else(|| projection.reader.root())
         });
-        self.ensure_search_projection_path_capacity(path, operation, estimated_bytes)
+        self.ensure_search_projection_path_capacity(path, operation, estimate_bytes())
     }
 
     pub(super) fn ensure_search_projection_path_capacity(
@@ -3574,6 +3592,9 @@ impl EmbeddedStore {
     }
 
     pub(super) fn out_of_core_search_projection_is_healthy(&self) -> bool {
+        if self.graph.database().disk_capacity_policy().is_none() {
+            return true;
+        }
         let path = self.out_of_core_search_projection().map(|projection| {
             projection
                 .maintenance

@@ -519,6 +519,9 @@ impl Database {
         operation: &str,
         estimated_bytes: u64,
     ) -> Result<()> {
+        if self.config.disk_capacity_policy.is_none() {
+            return Ok(());
+        }
         self.runtime
             .get()?
             .store
@@ -530,6 +533,9 @@ impl Database {
         operation: &str,
         destination: &Path,
     ) -> Result<()> {
+        if self.config.disk_capacity_policy.is_none() {
+            return Ok(());
+        }
         self.runtime
             .get()?
             .store
@@ -542,6 +548,9 @@ impl Database {
         destination: &Path,
         estimated_bytes: u64,
     ) -> Result<()> {
+        if self.config.disk_capacity_policy.is_none() {
+            return Ok(());
+        }
         self.runtime
             .get()?
             .store
@@ -554,6 +563,9 @@ impl Database {
         directory: &hawdb_storage::file_io::SourceDirectory,
         estimated_bytes: u64,
     ) -> Result<()> {
+        if self.config.disk_capacity_policy.is_none() {
+            return Ok(());
+        }
         self.runtime
             .get()?
             .store
@@ -565,6 +577,9 @@ impl Database {
         destination: &Path,
         pending_bytes: u64,
     ) -> Result<Option<hawdb_storage::pressure::DiskCapacitySnapshot>> {
+        if self.config.disk_capacity_policy.is_none() {
+            return Ok(None);
+        }
         Ok(self
             .runtime
             .get()?
