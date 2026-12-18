@@ -122,7 +122,8 @@ fn matched_span_byte_refusal_preserves_query_usage_and_cleans_spill() {
     assert!(actual.metrics.candidate_spill_bytes > 0);
     assert_spill_clean(&spill);
 
-    // Both guards reject the second span; the existing count guard stays first.
+    // Span-count truncation runs before byte admission, so exceeding
+    // max_matched_spans truncates without triggering max_matched_span_bytes.
     let first_span_bytes = matched_span_bytes_for(&expected.result.hits[0].matched_spans[0]);
     let count_limited = SearchOutOfCoreReader::open_with_config(
         &root,
@@ -133,11 +134,77 @@ fn matched_span_byte_refusal_preserves_query_usage_and_cleans_spill() {
         },
     )
     .unwrap();
-    assert!(matches!(
-        count_limited.search_with_options("graph", None, SearchMode::Text, options).unwrap_err(),
-        HawDBError::Storage(message) if message == "search matched-span hydration exceeded 1 spans"
-    ));
+    let truncated = count_limited
+        .search_with_options("graph", None, SearchMode::Text, options)
+        .unwrap();
+    assert_eq!(truncated.result.hits.len(), 2);
+    assert_eq!(
+        truncated.result.hits[0].matched_spans,
+        expected.result.hits[0].matched_spans[..1]
+    );
+    assert!(truncated.result.hits[1].matched_spans.is_empty());
+    assert_eq!(
+        truncated.result.hits[0].matched_terms,
+        expected.result.hits[0].matched_terms
+    );
+    assert_eq!(
+        truncated.result.hits[1].matched_terms,
+        expected.result.hits[1].matched_terms
+    );
     assert_spill_clean(&spill);
     drop((reference, refusing, exact, count_limited, index));
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn multi_hit_long_documents_truncate_matched_spans_and_preserve_matched_terms() {
+    let root = test_dir("matched-span-multi-hit-truncation");
+    let mut index = SearchIndex::open(&root).unwrap();
+    let mut doc0 = document(0, "team");
+    doc0.title = "alpha".to_string();
+    doc0.content = format!("{}stream", "graph ".repeat(4087));
+    let mut doc1 = document(1, "team");
+    doc1.title = "beta".to_string();
+    doc1.content = format!("{}stream {}", "graph ".repeat(20), "filler ".repeat(4067));
+    let mut doc2 = document(2, "team");
+    doc2.title = "gamma".to_string();
+    doc2.content = format!("{}stream {}", "graph ".repeat(12), "filler ".repeat(4075));
+    for doc in [doc0, doc1, doc2] {
+        index.upsert(doc).unwrap();
+    }
+    index.checkpoint().unwrap();
+
+    let reader = SearchOutOfCoreReader::open(&root).unwrap();
+    let default_cap = reader.config().max_matched_spans.get();
+    assert_eq!(default_cap, 4096);
+    let output = reader
+        .search_with_options("graph stream", None, SearchMode::Text, options(3, None))
+        .unwrap();
+    assert_eq!(output.result.hits.len(), 3);
+    let total_spans: usize = output
+        .result
+        .hits
+        .iter()
+        .map(|hit| hit.matched_spans.len())
+        .sum();
+    assert_eq!(total_spans, default_cap);
+    assert_eq!(output.result.hits[0].matched_spans.len(), 4088);
+    assert_eq!(output.result.hits[1].matched_spans.len(), 8);
+    assert!(output.result.hits[2].matched_spans.is_empty());
+
+    let reference = index
+        .try_search_with_options("graph stream", None, SearchMode::Text, options(3, None))
+        .unwrap();
+    for (actual, expected) in output.result.hits.iter().zip(reference.hits.iter()) {
+        assert_eq!(actual.id, expected.id);
+        assert_eq!(actual.matched_terms, expected.matched_terms);
+        assert!(actual.matched_spans.len() <= expected.matched_spans.len());
+        assert_eq!(
+            actual.matched_spans,
+            expected.matched_spans[..actual.matched_spans.len()]
+        );
+    }
+
+    drop((reader, index));
     fs::remove_dir_all(root).unwrap();
 }

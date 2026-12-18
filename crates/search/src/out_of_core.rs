@@ -496,7 +496,11 @@ pub struct SearchOutOfCoreConfig {
     pub max_vector_search_parallelism: NonZeroUsize,
     pub max_hydrated_documents: NonZeroUsize,
     pub max_hydrated_bytes: NonZeroU64,
+    /// Maximum `matched_spans` returned across a query's hydrated hits. Once
+    /// reached, further spans are truncated while keeping complete `matched_terms`.
     pub max_matched_spans: NonZeroUsize,
+    /// Maximum serialized span bytes admitted across a query's hydrated hits;
+    /// exceeding this cap refuses the query with `ResourceBudgetExceeded`.
     pub max_matched_span_bytes: NonZeroU64,
     /// Capacity of the reader's cache of verified, decompressed content blocks
     /// and segment indexes (#1917), shared by every query and refresh of one

@@ -119,13 +119,16 @@ fn one_pass_span_limits_match_reference_collector() {
         .collect::<BTreeSet<_>>();
     let spans = crate::matched_query_spans(&terms, &document, &analyzer);
     assert!(spans.len() > 2);
-    for count in 0..spans.len() {
-        let actual = crate::query_matches_bounded(&terms, &document, &analyzer, count, u64::MAX, 0)
-            .unwrap_err();
-        let expected =
+    let expected_terms = crate::matched_query_terms(&terms, &document, &analyzer);
+    for count in 0..=spans.len() {
+        let (actual_terms, actual_spans) =
+            crate::query_matches_bounded(&terms, &document, &analyzer, count, u64::MAX, 0).unwrap();
+        let expected_spans =
             crate::matched_query_spans_bounded(&terms, &document, &analyzer, count, u64::MAX, 0)
-                .unwrap_err();
-        assert_eq!(actual.to_string(), expected.to_string());
+                .unwrap();
+        assert_eq!(actual_terms, expected_terms);
+        assert_eq!(actual_spans, expected_spans);
+        assert_eq!(actual_spans, spans[..count]);
     }
     let total = spans
         .iter()

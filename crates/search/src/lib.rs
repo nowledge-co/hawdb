@@ -8072,8 +8072,10 @@ fn matched_query_spans(
     .expect("unbounded matched-span collection cannot exhaust its admission limit")
 }
 
-/// Matched terms and spans of one hit without query memory accounting. The
-/// span count and byte limits behave like the reference collector's.
+/// Matched terms and spans of one hit without query memory accounting.
+///
+/// Up to `max_spans` spans are kept while still collecting every matched term;
+/// admitted spans remain bounded by `max_bytes` minus `used_bytes`.
 fn query_matches_bounded(
     query_terms: &BTreeSet<String>,
     document: &SearchDocument,
@@ -8097,9 +8099,7 @@ fn query_matches_bounded(
         || Ok(()),
         |span| {
             if spans.len() >= max_spans {
-                return Err(HawDBError::Storage(format!(
-                    "search matched-span hydration exceeded {max_spans} spans"
-                )));
+                return Ok(());
             }
             let required = (span.field.len() as u64)
                 .saturating_add(span.text.len() as u64)
@@ -8201,10 +8201,7 @@ impl MatchedSpanCollector<'_> {
             .collect::<BTreeSet<_>>();
         for term in matching_terms {
             if self.spans.len() >= self.max_spans {
-                return Err(HawDBError::Storage(format!(
-                    "search matched-span hydration exceeded {} spans",
-                    self.max_spans
-                )));
+                return Ok(());
             }
             let required = (field.len() as u64)
                 .saturating_add(raw.len() as u64)

@@ -1005,12 +1005,15 @@ fn out_of_core_hydration_and_candidate_budgets_fail_closed() {
         ..SearchOutOfCoreConfig::default()
     };
     let span_reader = SearchOutOfCoreReader::open_with_config(&path, span_config).unwrap();
-    let error = span_reader
+    let span_output = span_reader
         .search_with_options("graph", None, SearchMode::Text, options(1, None))
-        .unwrap_err();
-    assert!(error
-        .to_string()
-        .contains("matched-span hydration exceeded"));
+        .unwrap();
+    assert_eq!(span_output.result.hits.len(), 1);
+    assert_eq!(span_output.result.hits[0].matched_spans.len(), 1);
+    assert_eq!(
+        span_output.result.hits[0].matched_terms,
+        vec!["graph".to_string()]
+    );
 
     let spill_config = SearchOutOfCoreConfig {
         spill_directory: path.join("spill-budget"),
