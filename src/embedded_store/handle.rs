@@ -4,6 +4,8 @@
 //! Original embedded owner, read publications and maintenance admission.
 
 use super::*;
+mod projection_query;
+pub use projection_query::*;
 
 #[derive(Debug, Clone)]
 pub struct EmbeddedStoreHandle {

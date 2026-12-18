@@ -85,6 +85,7 @@ mod registered_search;
 use handle::*;
 pub use handle::{
     search_projection_delta_bytes, EmbeddedReadLimits, EmbeddedReadSnapshot, EmbeddedStoreHandle,
+    ProjectionAccess, ProjectionQueryReport,
 };
 use hawdb_optimizer::AdaptiveVectorBackendPolicy;
 use hawdb_qos::{
