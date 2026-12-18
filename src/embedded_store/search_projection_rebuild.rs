@@ -247,10 +247,14 @@ impl EmbeddedStoreHandle {
     ) -> Result<SearchProjectionRebuildReport> {
         let started = Instant::now();
         options.maintenance.validate()?;
+        let target = target.as_ref();
+        self.read_store()?
+            .graph
+            .database()
+            .ensure_disk_capacity_admits_destination("search_projection_rebuild", target)?;
         if self.pending_search_overlay_bytes()?.is_some() {
             self.flush_search_projection_with_task(options.priority, &task)?;
         }
-        let target = target.as_ref();
         let stage = RebuildStage::create(target)?;
         let working = options.maintenance.working_memory_bytes.get();
         // Admitted as work memory PLUS result memory, like every other result

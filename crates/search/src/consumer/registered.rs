@@ -131,6 +131,17 @@ impl ConsumerProjection {
             .locator)
     }
 
+    /// Returns the captured parent directory handle used for successor births,
+    /// avoiding reliance on a replaceable diagnostic pathname.
+    #[doc(hidden)]
+    pub fn captured_parent(&self) -> Result<&SourceDirectory> {
+        Ok(&self
+            .stationary
+            .as_ref()
+            .ok_or_else(|| invalid("Consumer is not stationary"))?
+            .parent)
+    }
+
     pub fn stationary_receipt(&self) -> Result<&ConsumerSelectionReceipt> {
         let native = self
             .stationary

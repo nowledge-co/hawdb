@@ -2766,6 +2766,64 @@ impl GraphStore {
         Ok(())
     }
 
+    pub fn ensure_disk_capacity_admits_destination_write(
+        &self,
+        operation: &str,
+        destination: &Path,
+        estimated_bytes: u64,
+    ) -> Result<()> {
+        if let Some(durable) = &self.durable {
+            durable.ensure_disk_capacity_admits_destination_write(
+                operation,
+                destination,
+                estimated_bytes,
+            )?;
+        }
+        Ok(())
+    }
+
+    #[doc(hidden)]
+    pub fn ensure_disk_capacity_admits_directory(
+        &self,
+        operation: &str,
+        directory: &crate::file_io::SourceDirectory,
+        estimated_bytes: u64,
+    ) -> Result<()> {
+        if let Some(durable) = &self.durable {
+            durable.ensure_disk_capacity_admits_directory(operation, directory, estimated_bytes)?;
+        }
+        Ok(())
+    }
+
+    pub fn disk_capacity_snapshot_for_destination(
+        &self,
+        destination: &Path,
+        pending_bytes: u64,
+    ) -> Option<crate::pressure::DiskCapacitySnapshot> {
+        self.durable
+            .as_ref()?
+            .disk_capacity_snapshot_for_destination(destination, pending_bytes)
+    }
+
+    /// Retries obsolete physical generation and superseded branch-WAL
+    /// reclamation without writing WAL records or publishing a checkpoint.
+    #[doc(hidden)]
+    pub fn reclaim_obsolete_generations(
+        &mut self,
+        pinned_reader_generations: Option<&crate::read_view::PhysicalGenerationPins>,
+    ) -> Result<u64> {
+        self.ensure_usable()?;
+        let Some(durable) = self.durable.as_mut() else {
+            return Ok(0);
+        };
+        if durable.read_only {
+            return Err(HawDBError::Storage(
+                "read-only storage cannot reclaim obsolete generations".into(),
+            ));
+        }
+        Ok(durable.reclaim_old_generations_zero_wal(pinned_reader_generations))
+    }
+
     #[cfg(feature = "test-support")]
     #[doc(hidden)]
     pub fn set_disk_capacity_sample_override(&mut self, sample: Option<Option<(u64, u64)>>) {

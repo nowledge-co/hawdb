@@ -8090,6 +8090,7 @@ fn grouped_evidence_complete_text_preserves_graph_eligibility_and_retained_reads
 
 mod catch_up_admission_tests;
 mod disk_capacity_observer_tests;
+mod disk_capacity_reclamation_tests;
 mod externally_owned_search_kinds_tests;
 mod initial_import_checkpoint_tests;
 mod lexical_query_term_policy_tests;

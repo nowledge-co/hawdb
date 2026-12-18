@@ -89,6 +89,9 @@ mod platform {
     pub(super) fn open_root(_path: &Path) -> io::Result<std::fs::File> {
         Err(unsupported())
     }
+    pub(super) fn volume_space(_root: &std::fs::File) -> io::Result<(u64, u64)> {
+        Err(unsupported())
+    }
     pub(super) fn open_child(
         _root: &std::fs::File,
         _name: ChildName<'_>,
@@ -247,6 +250,12 @@ impl SourceDirectory {
 
     pub fn same_directory(&self, other: &Self) -> bool {
         self.identity.0 == other.identity.0
+    }
+
+    /// Queries caller-available and total volume bytes directly from the
+    /// captured directory handle without consulting any pathname.
+    pub fn volume_space(&self) -> io::Result<(u64, u64)> {
+        self.root.with_native(platform::volume_space)
     }
 
     /// Duplicate this held directory with fresh capacity from the same project

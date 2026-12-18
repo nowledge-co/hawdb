@@ -84,7 +84,8 @@ mod handle;
 mod registered_search;
 use handle::*;
 pub use handle::{
-    search_projection_delta_bytes, EmbeddedReadLimits, EmbeddedReadSnapshot, EmbeddedStoreHandle,
+    search_projection_delta_bytes, EmbeddedReadLimits, EmbeddedReadSnapshot,
+    EmbeddedStorageReclamationReport, EmbeddedStoreHandle, ReclaimableStorageInventory,
 };
 use hawdb_optimizer::AdaptiveVectorBackendPolicy;
 use hawdb_qos::{
@@ -3327,16 +3328,18 @@ impl EmbeddedStore {
             if self.batch_publish_enabled() {
                 return self.apply_batched_search_projection_delta(delta);
             }
-            let permit = self.admit_incremental_search_maintenance(
-                search_projection_delta_bytes(&delta),
-                "search_delta",
-            )?;
-            return self.apply_incremental_search_delta(
+            let delta_bytes = search_projection_delta_bytes(&delta);
+            let permit = self.admit_incremental_search_maintenance(delta_bytes, "search_delta")?;
+            return self.apply_incremental_search_delta_with_estimate(
                 delta,
                 std::sync::Arc::new(permit),
                 &RuntimeTaskContext::default(),
+                Some(u64::try_from(delta_bytes).unwrap_or(u64::MAX)),
             );
         }
+        self.ensure_resident_search_projection_write_capacity("search_projection_write", || {
+            u64::try_from(search_projection_delta_bytes(&delta)).unwrap_or(u64::MAX)
+        })?;
         let projection = require_search_projection_mut(&mut self.active_search_projection)?;
         let mut report = projection.index_mut().apply_projection_delta(delta)?;
         report.projection_cleanup = projection
@@ -3437,6 +3440,7 @@ impl EmbeddedStore {
     /// empty page and checkpoint only to move the source epoch; see
     /// [`Self::advance_search_projection_source_epoch`].
     pub fn checkpoint_initial_import_projection(&mut self) -> Result<SearchCheckpointReport> {
+        self.ensure_resident_search_projection_capacity("search_projection_checkpoint", 0)?;
         let projection = require_search_projection_mut(&mut self.active_search_projection)?;
         let report = projection.index().checkpoint_with_report()?;
         projection.uncheckpointed_initial_import_bytes = 0;
@@ -3511,6 +3515,104 @@ impl EmbeddedStore {
         self.graph
             .database_mut()
             .set_disk_capacity_sample_override(sample);
+    }
+
+    #[cfg(feature = "test-support")]
+    #[doc(hidden)]
+    pub fn set_destination_capacity_sample_override(&mut self, sample: Option<Option<(u64, u64)>>) {
+        self.graph
+            .database_mut()
+            .set_destination_capacity_sample_override(sample);
+    }
+
+    pub(super) fn ensure_resident_search_projection_capacity(
+        &self,
+        operation: &str,
+        estimated_bytes: u64,
+    ) -> Result<()> {
+        self.ensure_resident_search_projection_write_capacity(operation, || estimated_bytes)
+    }
+
+    pub(super) fn ensure_resident_search_projection_write_capacity(
+        &self,
+        operation: &str,
+        estimate_bytes: impl FnOnce() -> u64,
+    ) -> Result<()> {
+        if self.graph.database().disk_capacity_policy().is_none() {
+            return Ok(());
+        }
+        let path = self
+            .search_projection()
+            .and_then(|projection| projection.index().path());
+        self.ensure_search_projection_path_capacity(path, operation, estimate_bytes())
+    }
+
+    pub(super) fn ensure_out_of_core_search_projection_capacity(
+        &self,
+        operation: &str,
+        estimated_bytes: u64,
+    ) -> Result<()> {
+        self.ensure_out_of_core_search_projection_write_capacity(operation, || estimated_bytes)
+    }
+
+    pub(super) fn ensure_out_of_core_search_projection_write_capacity(
+        &self,
+        operation: &str,
+        estimate_bytes: impl FnOnce() -> u64,
+    ) -> Result<()> {
+        if self.graph.database().disk_capacity_policy().is_none() {
+            return Ok(());
+        }
+        let path = self.out_of_core_search_projection().map(|projection| {
+            projection
+                .maintenance
+                .as_ref()
+                .map(|(dir, _)| dir.as_path())
+                .unwrap_or_else(|| projection.reader.root())
+        });
+        self.ensure_search_projection_path_capacity(path, operation, estimate_bytes())
+    }
+
+    pub(super) fn ensure_search_projection_path_capacity(
+        &self,
+        path: Option<&Path>,
+        operation: &str,
+        estimated_bytes: u64,
+    ) -> Result<()> {
+        match path {
+            Some(dir) => self
+                .graph
+                .database()
+                .ensure_disk_capacity_admits_destination_write(operation, dir, estimated_bytes),
+            None => self
+                .graph
+                .database()
+                .ensure_disk_capacity_admits_write(operation, estimated_bytes),
+        }
+    }
+
+    pub(super) fn out_of_core_search_projection_is_healthy(&self) -> bool {
+        if self.graph.database().disk_capacity_policy().is_none() {
+            return true;
+        }
+        let path = self.out_of_core_search_projection().map(|projection| {
+            projection
+                .maintenance
+                .as_ref()
+                .map(|(dir, _)| dir.as_path())
+                .unwrap_or_else(|| projection.reader.root())
+        });
+        let snapshot = match path {
+            Some(dir) => self
+                .graph
+                .database()
+                .disk_capacity_snapshot_for_destination(dir, 0),
+            None => self.graph.database().disk_capacity_snapshot(),
+        };
+        !snapshot
+            .ok()
+            .flatten()
+            .is_some_and(|snapshot| !matches!(snapshot.state, crate::DiskCapacityState::Healthy))
     }
 
     pub fn storage_recovery_report(&self) -> Result<EmbeddedStorageRecoveryReport> {

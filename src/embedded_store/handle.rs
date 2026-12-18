@@ -5,6 +5,133 @@
 
 use super::*;
 
+/// Read-only observations of reclamation debt and retained data.
+/// Categories can overlap and must not be summed as free space.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct ReclaimableStorageInventory {
+    /// Obsolete generation scan. May include pinned files and failed removals.
+    pub obsolete_graph_generation_bytes: u64,
+    /// Pending physical generation reclamation bytes reported by storage pressure.
+    pub pending_graph_generation_reclamation_bytes: u64,
+    /// Pending immutable objects may still have readers or need a fresh reachability check.
+    pub pending_object_reclamation_bytes: u64,
+    /// Commit-epoch lag of the oldest active reader pinning obsolete generations (`0` when none).
+    pub oldest_reader_lag: u64,
+    /// Previous out-of-core search generation retention state (`None` without
+    /// incremental search maintenance).
+    pub search_previous_retention: Option<crate::search::projection_recovery::PreviousRetention>,
+    /// Retained WAL-doctor quarantine audit bytes under the project root.
+    /// Quarantine files are operator evidence and are never removed by
+    /// [`EmbeddedStoreHandle::reclaim_storage_space`].
+    pub doctor_quarantine_bytes: u64,
+    /// Latest observed disk-capacity snapshot when `DiskCapacityPolicy` is configured.
+    pub disk_capacity: Option<crate::DiskCapacitySnapshot>,
+}
+
+impl ReclaimableStorageInventory {
+    /// Bytes selected for deletion by the last generation sweep but left
+    /// for retry. That sweep already applied physical pins and retention.
+    /// The obsolete scan overlaps this debt, object backlog may include
+    /// readers, and previous search files still require verification.
+    /// This is a retry estimate, not guaranteed free space.
+    pub fn estimated_reclaimable_bytes(&self) -> u64 {
+        self.pending_graph_generation_reclamation_bytes
+    }
+}
+
+/// Result of [`EmbeddedStoreHandle::reclaim_storage_space`], combining
+/// zero-WAL-allocation graph/branch reclamation, obsolete physical generation
+/// retry reclamation, deferred search-projection cleanup, and previous
+/// search-generation verification/reclamation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct EmbeddedStorageReclamationReport {
+    pub branch: crate::BranchReclamationReport,
+    /// Bytes unlinked by retrying obsolete physical graph generation and
+    /// superseded branch-WAL reclamation without writing WAL records.
+    pub graph_generation_reclaimed_bytes: u64,
+    pub search_cleanup: Option<crate::SearchProjectionCleanupReport>,
+    pub search_previous: Option<crate::search::projection_recovery::PreviousReclaim>,
+    pub disk_capacity: Option<crate::DiskCapacitySnapshot>,
+}
+
+impl EmbeddedStorageReclamationReport {
+    /// Total bytes directly reported as reclaimed by branch/object reclamation,
+    /// obsolete physical generation reclamation, and previous search-generation
+    /// reclamation.
+    pub fn reclaimed_bytes(&self) -> u64 {
+        let search_previous_bytes = match &self.search_previous {
+            Some(crate::search::projection_recovery::PreviousReclaim::Reclaimed {
+                reclaimed_bytes,
+                ..
+            }) => *reclaimed_bytes,
+            _ => 0,
+        };
+        self.branch
+            .reclaimed_bytes
+            .saturating_add(self.graph_generation_reclaimed_bytes)
+            .saturating_add(search_previous_bytes)
+    }
+}
+
+fn sum_quarantine_dir_bytes(directory: &Path) -> Result<u64> {
+    let entries = match std::fs::read_dir(directory) {
+        Ok(entries) => entries,
+        Err(error)
+            if matches!(
+                error.kind(),
+                std::io::ErrorKind::NotFound | std::io::ErrorKind::Unsupported
+            ) =>
+        {
+            return Ok(0);
+        }
+        Err(error) => return Err(error.into()),
+    };
+    let mut total = 0u64;
+    for entry in entries {
+        let entry = entry?;
+        match entry.metadata() {
+            Ok(metadata) if metadata.is_file() => {
+                total = total.saturating_add(metadata.len());
+            }
+            Ok(_) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
+        }
+    }
+    Ok(total)
+}
+
+fn doctor_quarantine_bytes_for_root(root: &Path) -> Result<u64> {
+    let mut total = sum_quarantine_dir_bytes(&root.join("doctor").join("quarantine"))?;
+    let branches_dir = root.join("branches");
+    let entries = match std::fs::read_dir(&branches_dir) {
+        Ok(entries) => entries,
+        Err(error)
+            if matches!(
+                error.kind(),
+                std::io::ErrorKind::NotFound | std::io::ErrorKind::Unsupported
+            ) =>
+        {
+            return Ok(total);
+        }
+        Err(error) => return Err(error.into()),
+    };
+    for entry in entries {
+        let entry = entry?;
+        if entry
+            .file_type()
+            .map(|file_type| file_type.is_dir())
+            .unwrap_or(false)
+        {
+            let branch_quarantine = entry.path().join("doctor").join("quarantine");
+            total = total.saturating_add(sum_quarantine_dir_bytes(&branch_quarantine)?);
+        }
+    }
+    Ok(total)
+}
+
 #[derive(Debug, Clone)]
 pub struct EmbeddedStoreHandle {
     pub(super) inner: Arc<crate::DatabasePublicationOwner<EmbeddedStore>>,
@@ -1148,6 +1275,124 @@ impl EmbeddedStoreHandle {
         self.write_store()?.retry_search_projection_cleanup(options)
     }
 
+    /// Reports pending cleanup separately from reader and fallback retention.
+    ///
+    /// Safe to call while disk capacity is `Low` or `Stopped` (performs zero
+    /// writes and takes no maintenance permit).
+    pub fn reclaimable_storage_inventory(&self) -> Result<ReclaimableStorageInventory> {
+        let (pressure, project_root) = {
+            let store = self.read_store()?;
+            let db = store.graph.database();
+            (
+                db.storage_pressure_snapshot()?,
+                db.project_root_path().map(Path::to_path_buf),
+            )
+        };
+        let search_previous_retention = self.search_projection_previous_retention()?;
+        let doctor_quarantine_bytes = match project_root {
+            Some(root) => doctor_quarantine_bytes_for_root(&root)?,
+            None => 0,
+        };
+        Ok(ReclaimableStorageInventory {
+            obsolete_graph_generation_bytes: pressure.obsolete_generation_bytes,
+            pending_graph_generation_reclamation_bytes: pressure
+                .generation_reclamation_pending_bytes,
+            pending_object_reclamation_bytes: pressure.object_reclamation_pending_bytes,
+            oldest_reader_lag: pressure.oldest_reader_lag,
+            search_previous_retention,
+            doctor_quarantine_bytes,
+            disk_capacity: pressure.disk_capacity,
+        })
+    }
+
+    /// Runs a coordinated zero-WAL-allocation space reclamation pass across
+    /// graph/branch immutable objects, deferred search-projection generation
+    /// cleanup, and previous out-of-core search generation verification.
+    ///
+    /// Designed to run when [`crate::DiskCapacityState::Low`] or
+    /// [`crate::DiskCapacityState::Stopped`] is active: it never creates a new
+    /// WAL record, checkpoint, or compacted segment, and refreshes the
+    /// [`crate::DiskCapacitySnapshot`] at completion so any transition back to
+    /// `Healthy` notifies registered [`crate::DiskCapacityObserver`]s
+    /// immediately.
+    pub fn reclaim_storage_space(
+        &self,
+        branch_limits: crate::BranchReclamationLimits,
+        search_cleanup_options: crate::SearchProjectionCleanupOptions,
+    ) -> Result<EmbeddedStorageReclamationReport> {
+        let branch = self.reclaim_branch_storage(branch_limits)?;
+        let (graph_generation_reclaimed_bytes, search_cleanup, search_previous) =
+            match (|| -> Result<_> {
+                let graph_generation_reclaimed_bytes = self.reclaim_obsolete_graph_generations()?;
+                let (has_search_projection, has_incremental_search) = {
+                    let store = self.read_store()?;
+                    (
+                        store.search_projection().is_some()
+                            || store.out_of_core_search_projection().is_some(),
+                        store
+                            .out_of_core_search_projection()
+                            .is_some_and(|projection| projection.maintenance.is_some()),
+                    )
+                };
+                let search_cleanup = if has_search_projection {
+                    Some(self.retry_search_projection_cleanup(search_cleanup_options)?)
+                } else {
+                    None
+                };
+                let search_previous = if has_incremental_search {
+                    Some(self.verify_search_projection_and_reclaim_previous()?)
+                } else {
+                    None
+                };
+                Ok((
+                    graph_generation_reclaimed_bytes,
+                    search_cleanup,
+                    search_previous,
+                ))
+            })() {
+                Ok(parts) => parts,
+                Err(error) => {
+                    // Earlier phases may already have freed space; refresh the
+                    // capacity snapshot so observers learn about recovery.
+                    let _ = self.disk_capacity_snapshot();
+                    return Err(error);
+                }
+            };
+        let disk_capacity = self.disk_capacity_snapshot()?;
+        Ok(EmbeddedStorageReclamationReport {
+            branch,
+            graph_generation_reclaimed_bytes,
+            search_cleanup,
+            search_previous,
+            disk_capacity,
+        })
+    }
+
+    fn reclaim_obsolete_graph_generations(&self) -> Result<u64> {
+        let _permit = self.admit_typed_maintenance(RuntimeWorkPriority::Foreground, 0, 1)?;
+        let mut store = self.write_store()?;
+        let retired = {
+            let mut published = self
+                .published_read
+                .write()
+                .map_err(|_| read_publication_poisoned())?;
+            if published
+                .as_ref()
+                .and_then(|entry| crate::api::PublishedConcurrentRead::idle_pin_id(&entry.view))
+                .is_some()
+            {
+                published.take()
+            } else {
+                None
+            }
+        };
+        drop(retired);
+        store
+            .graph_mut()
+            .database_mut()
+            .reclaim_obsolete_generations()
+    }
+
     /// Runs a Cypher statement under this handle's runtime admission.
     ///
     /// Cypher `CHECKPOINT` runs under the query's own admitted permit with
@@ -1195,6 +1440,17 @@ impl EmbeddedStoreHandle {
     ) -> Result<()> {
         self.write_store()?
             .set_disk_capacity_sample_override(sample);
+        Ok(())
+    }
+
+    #[cfg(feature = "test-support")]
+    #[doc(hidden)]
+    pub fn set_destination_capacity_sample_override(
+        &self,
+        sample: Option<Option<(u64, u64)>>,
+    ) -> Result<()> {
+        self.write_store()?
+            .set_destination_capacity_sample_override(sample);
         Ok(())
     }
 
@@ -1830,14 +2086,20 @@ impl EmbeddedStoreHandle {
             }
             return Ok(report);
         }
+        let delta_bytes = search_projection_delta_bytes(&delta);
         let maintenance = self.admit_search_projection_maintenance_context(
             admission.priority.work_priority(),
-            search_projection_delta_bytes(&delta),
+            delta_bytes,
             &task,
         )?;
         let mut store = self.write_store_with_task(&task)?;
         if store.incremental_search_enabled() {
-            store.apply_incremental_search_delta(delta, maintenance.permit(), &task)
+            store.apply_incremental_search_delta_with_estimate(
+                delta,
+                maintenance.permit(),
+                &task,
+                Some(u64::try_from(delta_bytes).unwrap_or(u64::MAX)),
+            )
         } else {
             task.checkpoint().map_err(HawDBError::RuntimeTaskStopped)?;
             store.apply_search_projection_delta_and_checkpoint(delta)

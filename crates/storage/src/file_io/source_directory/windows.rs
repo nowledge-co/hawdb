@@ -67,6 +67,14 @@ unsafe extern "system" {
         bytes: u32,
         class: i32,
     ) -> i32;
+    #[link_name = "NtQueryVolumeInformationFile"]
+    fn nt_query_volume_information_file(
+        file: *mut c_void,
+        io_status: *mut IoStatusBlock,
+        information: *mut c_void,
+        bytes: u32,
+        class: i32,
+    ) -> i32;
 }
 #[link(name = "kernel32")]
 unsafe extern "system" {
@@ -719,4 +727,47 @@ pub(super) fn matches_child_file(
         crate::native_file_identity::of_file(file)?
             == crate::native_file_identity::of_file(&named)?,
     )
+}
+
+pub(super) fn volume_space(root: &std::fs::File) -> io::Result<(u64, u64)> {
+    const FILE_FS_FULL_SIZE_INFORMATION: i32 = 7;
+    #[repr(C)]
+    struct FileFsFullSizeInformation {
+        total_allocation_units: i64,
+        caller_available_allocation_units: i64,
+        actual_available_allocation_units: i64,
+        sectors_per_allocation_unit: u32,
+        bytes_per_sector: u32,
+    }
+    let mut io_status = IoStatusBlock {
+        status_or_pointer: 0,
+        information: 0,
+    };
+    let mut info = std::mem::MaybeUninit::<FileFsFullSizeInformation>::zeroed();
+    // SAFETY: `root` is a valid directory handle; `io_status` and `info` are
+    // writable buffers matching `FILE_FS_FULL_SIZE_INFORMATION` (class 7).
+    let status = unsafe {
+        nt_query_volume_information_file(
+            root.as_raw_handle(),
+            &mut io_status,
+            info.as_mut_ptr().cast(),
+            std::mem::size_of::<FileFsFullSizeInformation>() as u32,
+            FILE_FS_FULL_SIZE_INFORMATION,
+        )
+    };
+    if status < 0 {
+        return Err(ntstatus_to_io_error(status));
+    }
+    // SAFETY: `NtQueryVolumeInformationFile` succeeded and initialized `info`.
+    let info = unsafe { info.assume_init() };
+    let total_units = u64::try_from(info.total_allocation_units)
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "negative volume size"))?;
+    let available_units = u64::try_from(info.caller_available_allocation_units)
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "negative available size"))?;
+    let cluster = u64::from(info.sectors_per_allocation_unit)
+        .saturating_mul(u64::from(info.bytes_per_sector));
+    Ok((
+        available_units.saturating_mul(cluster),
+        total_units.saturating_mul(cluster),
+    ))
 }
