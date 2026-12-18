@@ -603,3 +603,138 @@ fn waiting_floor_admission_queues_for_owner_and_floor_together() {
     assert_eq!(governor.snapshot().admitted_memory_bytes, 0);
     assert_eq!(policy.snapshot().unobserved_reserved_bytes, 0);
 }
+
+#[test]
+fn yield_if_queued_waiters_releases_execution_behind_waiter_and_preserves_memory() {
+    let governor = governor(None);
+    let mut work = work(&governor);
+    let task = work.task_context().unwrap().clone();
+    let retained = task.reserve_working_memory(512).unwrap().unwrap();
+    let slot = std::sync::RwLock::new(work.execution_permit());
+
+    assert!(!governor.has_queued_waiters());
+    assert!(!work
+        .yield_if_queued_waiters_with(
+            || *slot.write().unwrap() = None,
+            |permit| *slot.write().unwrap() = Some(permit),
+        )
+        .unwrap());
+    assert!(slot.read().unwrap().is_some());
+
+    let waiter_ran = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let waiter_ran_thread = Arc::clone(&waiter_ran);
+    let gov_thread = governor.clone();
+    let waiter = std::thread::spawn(move || {
+        let permit = gov_thread
+            .admit_waiting_beside(
+                RuntimeWorkRequest::background_maintenance(64),
+                &RuntimeTaskContext::default(),
+                Some(Instant::now() + Duration::from_secs(5)),
+            )
+            .unwrap();
+        waiter_ran_thread.store(true, std::sync::atomic::Ordering::Release);
+        drop(permit);
+    });
+    while !governor.has_queued_waiters() {
+        std::thread::yield_now();
+    }
+    assert!(work
+        .yield_if_queued_waiters_with(
+            || *slot.write().unwrap() = None,
+            |permit| *slot.write().unwrap() = Some(permit),
+        )
+        .unwrap());
+    waiter.join().unwrap();
+    assert!(waiter_ran.load(std::sync::atomic::Ordering::Acquire));
+    assert!(slot.read().unwrap().is_some());
+    assert_eq!(governor.snapshot().active_background_tasks, 1);
+
+    let extra = task.reserve_working_memory(256).unwrap().unwrap();
+    drop(extra);
+    drop(retained);
+    *slot.write().unwrap() = None;
+    drop(work);
+    drop(task);
+    let snap = governor.snapshot();
+    assert_eq!(snap.active_background_tasks, 0);
+    assert_eq!(snap.active_cpu_slots, 0);
+    assert_eq!(snap.active_background_io_slots, 0);
+    assert_eq!(snap.admitted_memory_bytes, 0);
+}
+
+#[test]
+fn yield_if_queued_waiters_stops_cleanly_on_cancellation_and_deadline_without_leaks() {
+    for cancel_mode in [true, false] {
+        let governor = governor(None);
+        let parent = if cancel_mode {
+            RuntimeTaskContext::default()
+        } else {
+            RuntimeTaskContext::with_timeout(Duration::from_millis(80))
+        };
+        let cancellation = parent.cancellation().clone();
+        let mut work = governor
+            .try_admit_incremental_maintenance(OWNER_BYTES, 1 << 30, 1, parent)
+            .unwrap();
+        let task = work.task_context().unwrap().clone();
+        let retained = task.reserve_working_memory(256).unwrap().unwrap();
+        let slot = std::sync::RwLock::new(work.execution_permit());
+
+        let acquired = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let release = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let acquired_w = Arc::clone(&acquired);
+        let release_w = Arc::clone(&release);
+        let gov_w = governor.clone();
+        let blocker = std::thread::spawn(move || {
+            let permit = gov_w
+                .admit_waiting(
+                    RuntimeWorkRequest::background_maintenance(64),
+                    &RuntimeTaskContext::default(),
+                    Some(Instant::now() + Duration::from_secs(5)),
+                )
+                .unwrap();
+            acquired_w.store(true, std::sync::atomic::Ordering::Release);
+            while !release_w.load(std::sync::atomic::Ordering::Acquire) {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            drop(permit);
+        });
+        while !governor.has_queued_waiters() {
+            std::thread::yield_now();
+        }
+        let stopper = cancel_mode.then(|| {
+            std::thread::spawn(move || {
+                while !acquired.load(std::sync::atomic::Ordering::Acquire) {
+                    std::thread::yield_now();
+                }
+                cancellation.cancel();
+            })
+        });
+        let err = work
+            .yield_if_queued_waiters_with(
+                || *slot.write().unwrap() = None,
+                |permit| *slot.write().unwrap() = Some(permit),
+            )
+            .unwrap_err();
+        if let Some(stopper) = stopper {
+            stopper.join().unwrap();
+        }
+        release.store(true, std::sync::atomic::Ordering::Release);
+        blocker.join().unwrap();
+        let expected = if cancel_mode {
+            RuntimeCancellationReason::Cancelled
+        } else {
+            RuntimeCancellationReason::DeadlineExceeded
+        };
+        assert_eq!(err, RuntimeAdmissionWaitError::Stopped(expected));
+        assert!(slot.read().unwrap().is_none());
+        drop(retained);
+        drop(work);
+        drop(task);
+        let snap = governor.snapshot();
+        assert_eq!(snap.active_background_tasks, 0);
+        assert_eq!(snap.active_cpu_slots, 0);
+        assert_eq!(snap.active_background_io_slots, 0);
+        assert_eq!(snap.admitted_memory_bytes, 0);
+        assert!(!governor.has_queued_waiters());
+    }
+}

@@ -333,7 +333,7 @@ impl DiskAnnIndex {
             successor: vec![0; count],
         };
         for (id, vector) in entries {
-            checkpoint(task)?;
+            yield_checkpoint(task)?;
             index.nodes.push(Node {
                 id,
                 neighbors: Vec::with_capacity(config.max_degree),
@@ -367,7 +367,7 @@ impl DiskAnnIndex {
         }
         let required = Self::build_memory_bound_mapped(count, dimension, config)?;
         for ordinal in 0..count {
-            checkpoint(task)?;
+            yield_checkpoint(task)?;
             let vector = vectors.get(ordinal).expect("validated mapped vector range");
             validate_query(dimension, metric, vector, task)?;
         }
@@ -386,7 +386,7 @@ impl DiskAnnIndex {
             successor: vec![0; count],
         };
         for id in 0..count {
-            checkpoint(task)?;
+            yield_checkpoint(task)?;
             index.nodes.push(Node {
                 id: id as u64,
                 neighbors: Vec::with_capacity(config.max_degree),
@@ -429,7 +429,7 @@ impl DiskAnnIndex {
         // A fixed shuffle avoids a sorted-input graph while remaining replayable.
         let mut random = 0x9e37_79b9_7f4a_7c15u64;
         for position in (1..count).rev() {
-            checkpoint(task)?;
+            yield_checkpoint(task)?;
             random ^= random << 13;
             random ^= random >> 7;
             random ^= random << 17;
@@ -441,7 +441,7 @@ impl DiskAnnIndex {
             return Ok(index);
         }
         for position in 0..count {
-            checkpoint(task)?;
+            yield_checkpoint(task)?;
             let ordinal = index.order[position];
             let next = index.order[(position + 1) % count];
             let previous = index.order[(position + count - 1) % count];
@@ -543,6 +543,8 @@ impl DiskAnnIndex {
                     index.nodes[other as usize].neighbors = neighbors;
                 }
                 start = end;
+                // All batch workers have joined here, so cooperative yield is safe.
+                yield_checkpoint(task)?;
             }
         }
         Ok(index)
@@ -585,7 +587,7 @@ impl DiskAnnIndex {
         let mut scratch = Scratch::new_for_build(count, config.build_beam.min(count));
         for alpha in [1.0, config.alpha] {
             for position in 0..count {
-                checkpoint(task)?;
+                yield_checkpoint(task)?;
                 let ordinal = self.order[position];
                 traverse(
                     &*self,

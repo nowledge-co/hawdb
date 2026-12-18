@@ -492,7 +492,7 @@ fn pending_cleanup_releases_work_admission_and_retries_on_the_next_create() {
     let permit = std::sync::Arc::new(governor.try_admit(request).unwrap());
     let task = permit.bind_task_context(RuntimeTaskContext::default());
     let mut memory = BuildMemory::new(&task).unwrap();
-    memory.host_admission = Some(permit.clone());
+    memory.host_admission = Some(permit.clone().into());
     let stage = StageDirectory::create(&fixture.0, &memory, &task).unwrap();
     let path = stage.path.to_path_buf();
     let unexpected = path.join("unexpected-directory");
@@ -514,7 +514,7 @@ fn pending_cleanup_releases_work_admission_and_retries_on_the_next_create() {
     let permit = std::sync::Arc::new(governor.try_admit(request).unwrap());
     let task = permit.bind_task_context(RuntimeTaskContext::default());
     let mut memory = BuildMemory::new(&task).unwrap();
-    memory.host_admission = Some(permit);
+    memory.host_admission = Some(permit.into());
     fs::remove_dir(&unexpected).unwrap();
     let next = StageDirectory::create(&fixture.0, &memory, &task).unwrap();
     assert!(!path.exists());

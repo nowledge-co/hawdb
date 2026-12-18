@@ -89,7 +89,7 @@ pub(super) fn inspect(
     }
     let task = permit.bind_task_context(task);
     let mut memory = BuildMemory::new(&task)?;
-    memory.host_admission = Some(Arc::clone(&permit));
+    memory.host_admission = Some(Arc::clone(&permit).into());
     let admission = ReadAdmission {
         memory: &memory,
         task: &task,

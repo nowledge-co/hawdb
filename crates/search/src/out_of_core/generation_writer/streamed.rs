@@ -86,7 +86,7 @@ impl SearchOutOfCoreGenerationWriter {
             let receipt = {
                 let io = StreamIo {
                     task: &self.task_context,
-                    governed: self.memory.host_admission.is_some(),
+                    governed: self.memory.is_host_governed(),
                     wave: RefCell::new(StreamWave::Idle),
                 };
                 let mut output = Output { spool, io: &io };

@@ -1785,3 +1785,375 @@ fn issue_2379_concurrent_update_delete_in_compacted_range_never_resurrects() {
     drop(reopened);
     let _ = std::fs::remove_dir_all(root);
 }
+
+#[cfg(all(feature = "background-maintenance", not(target_arch = "wasm32")))]
+#[test]
+fn compaction_yields_to_automatic_checkpoint_on_one_slot_host_and_resumes_in_place() {
+    use crate::{IncrementalSearchMaintenanceOptions, RuntimeTaskContext};
+    use hawdb_qos::{
+        IoConcurrencyBudget, RuntimeGovernor, RuntimeGovernorConfig, RuntimeMemorySnapshot,
+        RuntimeResourceBudget, RuntimeResourceSnapshot,
+    };
+    use std::num::NonZeroUsize;
+    use std::time::Duration;
+
+    let root = unique_embedded_store_test_dir("compaction_yield_one_slot");
+    let graph_path = root.join("graph");
+    let search_path = root.join("search");
+    SearchIndex::open(&search_path)
+        .unwrap()
+        .checkpoint()
+        .unwrap();
+    let governor = RuntimeGovernor::new(
+        RuntimeGovernorConfig {
+            memory_budget_bytes: Some(2 << 30),
+            result_budget_bytes: 128 << 20,
+            ..RuntimeGovernorConfig::shared_host()
+        },
+        RuntimeResourceSnapshot::from_parts(
+            RuntimeResourceBudget::from_limits(NonZeroUsize::MIN, None, None),
+            RuntimeMemorySnapshot::from_limits(Some(8 << 30), Some(6 << 30), None, None, None),
+        ),
+        IoConcurrencyBudget::new(1, 1),
+    );
+    assert_eq!(governor.snapshot().limits.effective_cpu_slots.get(), 1);
+    assert_eq!(governor.snapshot().limits.background_task_limit.get(), 1);
+    assert_eq!(governor.snapshot().limits.blocking_task_limit.get(), 1);
+
+    let options = EmbeddedStoreOpenOptions::with_search_projection(
+        &graph_path,
+        &search_path,
+        GraphMode::WritableCutover,
+    )
+    .with_incremental_search_maintenance(IncrementalSearchMaintenanceOptions::default())
+    .with_database_config(DatabaseConfig {
+        automatic_checkpoint_max_age: Duration::from_millis(20),
+        ..DatabaseConfig::default()
+    });
+    let (handle, _) =
+        EmbeddedStoreHandle::open_with_options_and_runtime_governor(options, governor.clone())
+            .unwrap();
+
+    let alpha_tag = |prefix: &str, id: usize| -> String {
+        let letters: String = id
+            .to_string()
+            .bytes()
+            .map(|b| (b'a' + (b - b'0')) as char)
+            .collect();
+        format!("{prefix}{letters}")
+    };
+    let vec_row = |id: usize| SearchProjectionRow {
+        kind: SearchProjectionKind::Memory,
+        external_id: format!("m{id}"),
+        title: format!("memory {id}"),
+        body: format!("{} shared body words", alpha_tag("yieldtok", id)),
+        embedding: Some(
+            (0..64)
+                .map(|axis| (((id * 7 + axis * 3) % 29) as f32 + 0.25) / 10.0)
+                .collect(),
+        ),
+        source_id: None,
+        metadata: BTreeMap::new(),
+    };
+
+    // Build 4 L0 segments totaling 800 docs with 64-d vectors so DiskANN compaction
+    // runs well over 20ms on 1 CPU and must yield to automatic_checkpoint mid-build.
+    for seg in 0..4usize {
+        let upserts: Vec<_> = (0..200usize).map(|k| vec_row(seg * 200 + k)).collect();
+        let epoch = handle.runtime_status().unwrap().graph_commit_epoch;
+        handle
+            .apply_search_projection_delta_and_checkpoint(SearchProjectionDelta {
+                upserts,
+                max_operations: Some(200),
+                source_graph_commit_epoch: Some(epoch),
+                ..Default::default()
+            })
+            .unwrap();
+    }
+
+    let checkpoint_epoch = |h: &EmbeddedStoreHandle| {
+        h.read_store()
+            .unwrap()
+            .graph
+            .database()
+            .storage_reclamation_watermark()
+            .unwrap()
+            .checkpoint_epoch
+    };
+    let completed_checkpoints = |h: &EmbeddedStoreHandle| {
+        h.read_store()
+            .unwrap()
+            .graph
+            .database()
+            .automatic_checkpoint_report()
+            .unwrap()
+            .map_or(0, |r| r.completed_checkpoints)
+    };
+    let before_checkpoints = completed_checkpoints(&handle);
+    let before_ckpt_epoch = checkpoint_epoch(&handle).unwrap_or(0);
+
+    let handle_c = handle.clone();
+    let compact_thread = std::thread::spawn(move || {
+        handle_c.compact_search_projection_segments_with_context(
+            SearchOutOfCoreSegmentCompactionPolicy::default(),
+            Default::default(),
+            RuntimeTaskContext::with_timeout(Duration::from_secs(60)),
+        )
+    });
+
+    // Wait until compaction owns the single Background permit, then commit
+    // graph WAL debt so automatic_checkpoint triggers (max_age=20ms) and queues.
+    let wait_start = std::time::Instant::now();
+    while !governor
+        .active_background_tasks()
+        .iter()
+        .any(|task| task.label == "search_compaction")
+    {
+        assert!(
+            wait_start.elapsed() < Duration::from_secs(10),
+            "compaction never acquired Background permit"
+        );
+        std::thread::yield_now();
+    }
+    let tx_ctx = RuntimeTaskContext::default().with_admission_wait(Duration::from_secs(10));
+    for i in 0..3usize {
+        handle
+            .with_transaction_context(&tx_ctx, |tx| {
+                tx.query(&format!("CREATE (:Memory {{id: 'debt{i}'}})"))
+            })
+            .unwrap();
+    }
+
+    // Observe automatic checkpoint advancing in < 30s while compaction is still active.
+    let ckpt_wait = std::time::Instant::now();
+    loop {
+        let completed = completed_checkpoints(&handle);
+        let ckpt_epoch = checkpoint_epoch(&handle).unwrap_or(0);
+        if completed > before_checkpoints && ckpt_epoch > before_ckpt_epoch {
+            break;
+        }
+        assert!(
+            ckpt_wait.elapsed() < Duration::from_secs(30),
+            "automatic_checkpoint stalled >= 30s during 1-slot compaction"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let advanced_mid_compaction = !compact_thread.is_finished();
+
+    let report = compact_thread.join().unwrap().unwrap();
+    eprintln!(
+        "1-slot compaction report: stop={:?} yield_count={} elapsed={:?} advanced_mid_compaction={advanced_mid_compaction}",
+        report.stop_reason(),
+        report.yield_count(),
+        ckpt_wait.elapsed()
+    );
+    assert!(
+        advanced_mid_compaction,
+        "expected automatic_checkpoint to complete before compaction finished"
+    );
+    assert_eq!(
+        report.stop_reason(),
+        SearchOutOfCoreSegmentCompactionStopReason::Completed
+    );
+    assert!(
+        report.yield_count() >= 1,
+        "expected >= 1 cooperative yield on 1-slot host, got {}",
+        report.yield_count()
+    );
+    let counts = handle.search_projection_segment_counts().unwrap().unwrap();
+    assert_eq!(counts.document_count(), 800);
+    assert_eq!(
+        counts.segment_count(),
+        1,
+        "expected all 4 segments to merge into 1 generation, got {}",
+        counts.segment_count()
+    );
+    assert_eq!(
+        text_hits(&handle, &alpha_tag("yieldtok", 799)),
+        vec!["memory:m799".to_string()]
+    );
+    let snap = governor.snapshot();
+    assert_eq!(snap.active_background_tasks, 0);
+    assert_eq!(snap.active_cpu_slots, 0);
+    assert_eq!(snap.active_background_io_slots, 0);
+    assert_eq!(snap.admitted_memory_bytes, 0);
+
+    drop(handle);
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[cfg(all(feature = "background-maintenance", not(target_arch = "wasm32")))]
+#[test]
+fn compaction_stops_with_runtime_task_stopped_and_zero_leaks_when_stopped_during_yield() {
+    use crate::{IncrementalSearchMaintenanceOptions, RuntimeTaskContext};
+    use hawdb_core::{RuntimeCancellationReason, RuntimeWorkPriority};
+    use hawdb_qos::{
+        IoConcurrencyBudget, RuntimeGovernor, RuntimeGovernorConfig, RuntimeMemorySnapshot,
+        RuntimeResourceBudget, RuntimeResourceSnapshot, RuntimeWorkRequest,
+    };
+    use std::num::NonZeroUsize;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    for cancel_mode in [true, false] {
+        let root = unique_embedded_store_test_dir(if cancel_mode {
+            "compaction_yield_cancel"
+        } else {
+            "compaction_yield_deadline"
+        });
+        SearchIndex::open(root.join("search"))
+            .unwrap()
+            .checkpoint()
+            .unwrap();
+        let governor = RuntimeGovernor::new(
+            RuntimeGovernorConfig {
+                memory_budget_bytes: Some(2 << 30),
+                result_budget_bytes: 128 << 20,
+                ..RuntimeGovernorConfig::shared_host()
+            },
+            RuntimeResourceSnapshot::from_parts(
+                RuntimeResourceBudget::from_limits(NonZeroUsize::MIN, None, None),
+                RuntimeMemorySnapshot::from_limits(Some(8 << 30), Some(6 << 30), None, None, None),
+            ),
+            IoConcurrencyBudget::new(1, 1),
+        );
+        let options = EmbeddedStoreOpenOptions::with_search_projection(
+            root.join("graph"),
+            root.join("search"),
+            GraphMode::WritableCutover,
+        )
+        .with_incremental_search_maintenance(IncrementalSearchMaintenanceOptions::default());
+        let (handle, _) =
+            EmbeddedStoreHandle::open_with_options_and_runtime_governor(options, governor.clone())
+                .unwrap();
+
+        let alpha_tag = |prefix: &str, id: usize| -> String {
+            let letters: String = id
+                .to_string()
+                .bytes()
+                .map(|b| (b'a' + (b - b'0')) as char)
+                .collect();
+            format!("{prefix}{letters}")
+        };
+        let vec_row = |id: usize| SearchProjectionRow {
+            kind: SearchProjectionKind::Memory,
+            external_id: format!("m{id}"),
+            title: format!("memory {id}"),
+            body: format!("{} shared body words", alpha_tag("stoptok", id)),
+            embedding: Some(
+                (0..64)
+                    .map(|axis| (((id * 5 + axis * 3) % 23) as f32 + 0.25) / 10.0)
+                    .collect(),
+            ),
+            source_id: None,
+            metadata: BTreeMap::new(),
+        };
+        for seg in 0..4usize {
+            let upserts: Vec<_> = (0..200usize).map(|k| vec_row(seg * 200 + k)).collect();
+            let epoch = handle.runtime_status().unwrap().graph_commit_epoch;
+            handle
+                .apply_search_projection_delta_and_checkpoint(SearchProjectionDelta {
+                    upserts,
+                    max_operations: Some(200),
+                    source_graph_commit_epoch: Some(epoch),
+                    ..Default::default()
+                })
+                .unwrap();
+        }
+        let counts_before = handle.search_projection_segment_counts().unwrap().unwrap();
+        assert!(
+            counts_before.segment_count() >= 2,
+            "expected multiple segments before compaction, got {:?}",
+            counts_before
+        );
+
+        let task = if cancel_mode {
+            RuntimeTaskContext::with_timeout(Duration::from_secs(30))
+        } else {
+            RuntimeTaskContext::with_timeout(Duration::from_millis(250))
+        };
+        let cancellation = task.cancellation().clone();
+
+        let blocker_acquired = Arc::new(AtomicBool::new(false));
+        let blocker_release = Arc::new(AtomicBool::new(false));
+        let acquired_b = Arc::clone(&blocker_acquired);
+        let release_b = Arc::clone(&blocker_release);
+        let gov_b = governor.clone();
+        let blocker = std::thread::spawn(move || {
+            let wait_start = std::time::Instant::now();
+            while !gov_b
+                .active_background_tasks()
+                .iter()
+                .any(|task| task.label == "search_compaction")
+            {
+                assert!(wait_start.elapsed() < Duration::from_secs(10));
+                std::thread::yield_now();
+            }
+            let permit = gov_b
+                .admit_waiting(
+                    RuntimeWorkRequest::background_maintenance(64).with_label("yield_blocker"),
+                    &RuntimeTaskContext::default()
+                        .with_admission_priority(RuntimeWorkPriority::Background),
+                    Some(std::time::Instant::now() + Duration::from_secs(15)),
+                )
+                .unwrap();
+            acquired_b.store(true, Ordering::Release);
+            while !release_b.load(Ordering::Acquire) {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            drop(permit);
+        });
+
+        let handle_c = handle.clone();
+        let compact_thread = std::thread::spawn(move || {
+            handle_c.compact_search_projection_segments_with_context(
+                SearchOutOfCoreSegmentCompactionPolicy::default(),
+                Default::default(),
+                task,
+            )
+        });
+
+        let wait_start = std::time::Instant::now();
+        while !blocker_acquired.load(Ordering::Acquire) {
+            assert!(
+                wait_start.elapsed() < Duration::from_secs(10),
+                "blocker never acquired permit during compaction yield"
+            );
+            std::thread::yield_now();
+        }
+        if cancel_mode {
+            cancellation.cancel();
+        }
+        let result = compact_thread.join().unwrap();
+        blocker_release.store(true, Ordering::Release);
+        blocker.join().unwrap();
+
+        let expected = if cancel_mode {
+            RuntimeCancellationReason::Cancelled
+        } else {
+            RuntimeCancellationReason::DeadlineExceeded
+        };
+        assert!(
+            matches!(result, Err(HawDBError::RuntimeTaskStopped(reason)) if reason == expected),
+            "expected RuntimeTaskStopped({expected:?}), got {result:?}"
+        );
+
+        let counts_after = handle.search_projection_segment_counts().unwrap().unwrap();
+        assert_eq!(counts_after, counts_before);
+        assert_eq!(
+            text_hits(&handle, &alpha_tag("stoptok", 799)),
+            vec!["memory:m799".to_string()]
+        );
+
+        let snap = governor.snapshot();
+        assert_eq!(snap.active_background_tasks, 0);
+        assert_eq!(snap.active_cpu_slots, 0);
+        assert_eq!(snap.active_background_io_slots, 0);
+        assert_eq!(snap.admitted_memory_bytes, 0);
+        assert!(!governor.has_queued_waiters());
+
+        drop(handle);
+        let _ = std::fs::remove_dir_all(root);
+    }
+}

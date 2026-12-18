@@ -332,6 +332,7 @@ pub struct ScheduledSearchOutOfCoreSegmentCompactionReport {
     stop_reason: SearchOutOfCoreSegmentCompactionStopReason,
     skipped_for_vector_budget: usize,
     consecutive_unfinished_rounds: u64,
+    yield_count: u64,
 }
 
 /// A staged, bounded immutable segment compaction.
@@ -432,6 +433,12 @@ impl ScheduledSearchOutOfCoreSegmentCompactionReport {
     pub const fn consecutive_unfinished_rounds(&self) -> u64 {
         self.consecutive_unfinished_rounds
     }
+
+    /// Number of times this scheduled compaction cooperatively yielded its
+    /// runtime admission to waiting governor tasks (#2494).
+    pub const fn yield_count(&self) -> u64 {
+        self.yield_count
+    }
 }
 
 /// The current count reported by
@@ -528,7 +535,20 @@ pub(super) fn compact(
 
 /// The host permit that admitted a governed compaction (#2098). Build memory
 /// carries it so generation cleanup and verification reads run under it.
-pub(super) type HostAdmission = std::sync::Arc<hawdb_qos::RuntimePermit>;
+#[derive(Debug, Clone)]
+pub(super) enum HostAdmission {
+    Fixed(std::sync::Arc<hawdb_qos::RuntimePermit>),
+    Managed(crate::build_memory::HostAdmissionSlot),
+}
+
+impl HostAdmission {
+    fn apply_to(self, memory: &mut BuildMemory) {
+        memory.host_admission = Some(match self {
+            Self::Fixed(permit) => crate::build_memory::HostAdmission::fixed(permit),
+            Self::Managed(slot) => crate::build_memory::HostAdmission::managed(slot),
+        });
+    }
+}
 
 pub(super) fn scheduled(
     reader: &SearchOutOfCoreReader,
@@ -548,6 +568,7 @@ pub(super) fn scheduled(
                 retry_after,
             },
             consecutive_unfinished_rounds: unfinished_rounds::count(&reader.root),
+            yield_count: 0,
         });
     }
     let started = hawdb_core::time::Instant::now();
@@ -619,6 +640,7 @@ fn schedule_round(
             skipped_for_vector_budget,
             stop_reason,
             consecutive_unfinished_rounds: 0,
+            yield_count: 0,
         })
     };
     let Some(mut plan) = plan else {
@@ -659,6 +681,7 @@ fn schedule_round(
         Err(QosAdmission::Admit) => unreachable!("admitted work returns a permit"),
     };
     let mut gate = SliceGate::new(scheduler, plan.request, permit, total);
+    let yield_controller = task.yield_controller().cloned();
     let result = compact(
         reader,
         policy,
@@ -673,6 +696,7 @@ fn schedule_round(
         skipped_for_vector_budget,
         stop_reason: SearchOutOfCoreSegmentCompactionStopReason::Completed,
         consecutive_unfinished_rounds: 0,
+        yield_count: yield_controller.map_or(0, |controller| controller.yield_count()),
     })
 }
 
@@ -688,7 +712,9 @@ pub(super) fn prepare(
     let mut memory = BuildMemory::new(&task)?;
     // Without the originating permit, a governor-bound task cannot verify or
     // clean up the generation it publishes (#2098, as #1755 for deltas).
-    memory.host_admission = host_admission;
+    if let Some(host_admission) = host_admission {
+        host_admission.apply_to(&mut memory);
+    }
     let inputs = VectorBuildInputs::of(&options).within(&task);
     let limit = VectorBuildLimit::resolve(reader, inputs)?;
     let window = inputs.window_cap(reader);

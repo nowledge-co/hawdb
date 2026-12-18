@@ -94,7 +94,7 @@ fn standalone_creation_waits_for_original_wave_before_native_effects() {
     let worker_root = root.clone();
     let worker = std::thread::spawn(move || {
         let mut memory = BuildMemory::new(&task).unwrap();
-        memory.host_admission = Some(permit);
+        memory.host_admission = Some(permit.into());
         let options = context_memory::Options::new(Default::default(), &memory, &task).unwrap();
         let result = SearchOutOfCoreGenerationWriter::create_with_memory(
             &worker_root,
@@ -274,7 +274,7 @@ fn input_build_and_publish_wait_before_native_changes_and_cancel_cleanly() {
             Some(hawdb_core::time::Instant::now() + Duration::from_secs(20)),
         ));
         let mut memory = BuildMemory::new(&task).unwrap();
-        memory.host_admission = Some(permit.clone());
+        memory.host_admission = Some(permit.clone().into());
         let options = context_memory::Options::new(Default::default(), &memory, &task).unwrap();
         let mut writer = SearchOutOfCoreGenerationWriter::create_with_memory(
             &root,
@@ -386,7 +386,7 @@ fn streamed_input_yields_output_wave_to_a_governed_reader_at_depth_one() {
             Some(hawdb_core::time::Instant::now() + Duration::from_secs(20)),
         ));
         let mut memory = BuildMemory::new(&task).unwrap();
-        memory.host_admission = Some(permit.clone());
+        memory.host_admission = Some(permit.clone().into());
         let options = context_memory::Options::new(Default::default(), &memory, &task).unwrap();
         let mut writer = SearchOutOfCoreGenerationWriter::create_with_memory(
             &root,
@@ -455,7 +455,7 @@ fn post_create_refusal_cleans_the_stage_inside_the_original_wave() {
         let permit = Arc::new(governor.try_admit(request).unwrap());
         let task = permit.bind_task_context(Default::default());
         let mut memory = BuildMemory::new(&task).unwrap();
-        memory.host_admission = Some(permit);
+        memory.host_admission = Some(permit.into());
         let options = context_memory::Options::new(
             SearchOutOfCoreGenerationBuildOptions {
                 max_metadata_fields: NonZeroUsize::MIN,
@@ -551,7 +551,7 @@ fn manual_bulk_input_admission_profile() {
                 (RuntimeTaskContext::default(), None)
             };
             let mut memory = BuildMemory::new(&task).unwrap();
-            memory.host_admission = permit;
+            memory.host_admission = permit.map(Into::into);
             let options = context_memory::Options::new(Default::default(), &memory, &task).unwrap();
             let mut writer = SearchOutOfCoreGenerationWriter::create_with_memory(
                 &root,

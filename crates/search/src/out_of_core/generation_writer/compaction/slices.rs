@@ -125,6 +125,7 @@ impl<'a> SliceGate<'a> {
     /// governor's FIFO waiters are a different budget), so the next slice is
     /// polled with `try_start`.
     pub(super) fn admit(&mut self, task: &RuntimeTaskContext) -> Result<()> {
+        crate::build_control::yield_checkpoint(task)?;
         self.admit_document(task)?;
         // Observed under the permit the document is copied with.
         #[cfg(test)]

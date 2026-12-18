@@ -28,6 +28,12 @@ pub(crate) fn checkpoint(context: &RuntimeTaskContext) -> Result<()> {
     context.checkpoint().map_err(HawDBError::RuntimeTaskStopped)
 }
 
+pub(crate) fn yield_checkpoint(context: &RuntimeTaskContext) -> Result<()> {
+    #[cfg(test)]
+    observation::record();
+    context.yield_checkpoint()
+}
+
 pub(crate) fn write_checksummed(
     writer: &mut impl Write,
     bytes: &[u8],

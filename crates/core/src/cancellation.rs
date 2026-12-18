@@ -242,6 +242,18 @@ pub trait RuntimeIoWavePermit: Debug + Send {}
 
 impl<T: Debug + Send> RuntimeIoWavePermit for T {}
 
+/// Execution-owned hook for cooperatively yielding a long-running background
+/// permit when another waiter is queued on the runtime governor.
+pub trait RuntimeYieldController: Debug + Send + Sync {
+    /// Yields and reacquires execution capacity if another waiter is queued.
+    fn maybe_yield(&self) -> crate::Result<()>;
+
+    /// Total number of cooperative yields performed by this controller.
+    fn yield_count(&self) -> u64 {
+        0
+    }
+}
+
 /// Execution-owned hook for acquiring the I/O capacity declared at admission.
 pub trait RuntimeIoWaveController: Debug + Send + Sync {
     /// Attempts to acquire one I/O wave without blocking the calling thread.
@@ -324,6 +336,7 @@ pub struct RuntimeTaskContext {
     memory_controller: Option<Arc<dyn RuntimeMemoryController>>,
     memory_target: Option<Arc<dyn RuntimeMemoryTarget>>,
     io_wave_controller: Option<Arc<dyn RuntimeIoWaveController>>,
+    yield_controller: Option<Arc<dyn RuntimeYieldController>>,
     work_budget: Option<Arc<work::RuntimeWorkBudget>>,
     admission_priority: RuntimeWorkPriority,
     admission_queue_priority: RuntimeWorkPriority,
@@ -383,6 +396,7 @@ impl RuntimeTaskContext {
             memory_controller: None,
             memory_target: None,
             io_wave_controller: None,
+            yield_controller: None,
             work_budget: None,
             admission_priority: RuntimeWorkPriority::Foreground,
             admission_queue_priority: RuntimeWorkPriority::Foreground,
@@ -416,6 +430,7 @@ impl RuntimeTaskContext {
             memory_controller: self.memory_controller.clone(),
             memory_target: self.memory_target.clone(),
             io_wave_controller: self.io_wave_controller.clone(),
+            yield_controller: self.yield_controller.clone(),
             work_budget: self.work_budget.clone(),
             admission_priority: self.admission_priority,
             admission_queue_priority: self.admission_queue_priority,
@@ -476,6 +491,11 @@ impl RuntimeTaskContext {
                 &self.io_wave_controller,
                 &request.io_wave_controller,
                 "I/O",
+            )?,
+            yield_controller: controller(
+                &self.yield_controller,
+                &request.yield_controller,
+                "yield",
             )?,
             work_budget: work::RuntimeWorkBudget::intersect(
                 &self.work_budget,
@@ -858,6 +878,23 @@ impl RuntimeTaskContext {
         self
     }
 
+    /// Binds a cooperative yield controller for long-running background work.
+    pub fn with_yield_controller(mut self, controller: Arc<dyn RuntimeYieldController>) -> Self {
+        self.yield_controller = Some(controller);
+        self
+    }
+
+    /// Returns the bound cooperative yield controller, if any.
+    pub fn yield_controller(&self) -> Option<&Arc<dyn RuntimeYieldController>> {
+        self.yield_controller.as_ref()
+    }
+
+    /// Drops any cooperative yield controller for non-yielding child contexts.
+    pub fn without_yield_controller(mut self) -> Self {
+        self.yield_controller = None;
+        self
+    }
+
     /// Acquires capacity for one storage I/O wave when this is an admitted context.
     ///
     /// Raw contexts have no controller and return `Ok(None)`. The returned
@@ -952,6 +989,18 @@ impl RuntimeTaskContext {
         self.check_cancellation()?;
         if self.deadline.is_some() {
             self.check_deadline_at(Instant::now())?;
+        }
+        Ok(())
+    }
+
+    /// Checks cancellation/deadline and cooperatively yields execution capacity
+    /// at safe single-thread boundaries when another governor waiter is queued.
+    #[inline]
+    pub fn yield_checkpoint(&self) -> crate::Result<()> {
+        self.checkpoint()
+            .map_err(crate::HawDBError::RuntimeTaskStopped)?;
+        if let Some(controller) = &self.yield_controller {
+            controller.maybe_yield()?;
         }
         Ok(())
     }

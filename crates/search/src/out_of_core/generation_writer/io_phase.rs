@@ -126,7 +126,7 @@ impl Scope {
             .acquire_io_wave(NonZeroUsize::MIN)
             .map_err(HawDBError::from_execution_error)?;
         let Some(permit) = permit else {
-            if memory.host_admission.is_some() {
+            if memory.is_host_governed() {
                 return Err(HawDBError::Execution(
                     "governed writer requires I/O admission".into(),
                 ));
@@ -282,7 +282,7 @@ pub(super) fn cleanup_context(
     memory: &BuildMemory,
     task: &RuntimeTaskContext,
 ) -> RuntimeTaskContext {
-    match &memory.host_admission {
+    match memory.current_host_admission() {
         Some(permit) => permit.bind_task_context(RuntimeTaskContext::default()),
         None if task.has_resource_controllers() => task.clone(),
         None => RuntimeTaskContext::default(),

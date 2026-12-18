@@ -497,7 +497,7 @@ impl<'birth> ConsumerStationaryTargetLease<'birth> {
         }
         let task = permit.bind_task_context(task);
         let mut target = Self::acquire(birth, &task)?;
-        target.memory.host_admission = Some(std::sync::Arc::clone(&permit));
+        target.memory.host_admission = Some(std::sync::Arc::clone(&permit).into());
         target.host_admission = Some(permit);
         Ok(target)
     }

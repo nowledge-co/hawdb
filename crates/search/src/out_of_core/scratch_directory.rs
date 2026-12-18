@@ -28,7 +28,7 @@ impl Funding {
     ) -> Result<Self> {
         if let Some(admission) = admission {
             admission.validate_mode()?;
-        } else if task.has_resource_controllers() || memory.host_admission.is_some() {
+        } else if task.has_resource_controllers() || memory.is_host_governed() {
             return Err(HawDBError::Execution(
                 "captured scratch requires originating admission".into(),
             ));

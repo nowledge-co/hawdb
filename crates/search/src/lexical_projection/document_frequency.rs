@@ -211,9 +211,9 @@ impl SpillingAnalysis {
 }
 
 pub(super) enum AnalyzedDocument<'a> {
-    Resident(DocumentAnalysis<'a>),
+    Resident(Box<DocumentAnalysis<'a>>),
     Spilled {
-        run: FrequencyRun,
+        run: Box<FrequencyRun>,
         document_len: u32,
         read_memory_bytes: u64,
     },
@@ -450,7 +450,7 @@ pub(super) fn analyze_with_control<'a>(
     };
     document.visit_tokens(analyzer, control, &mut consume)?;
     if let Some(analysis) = resident {
-        return Ok(AnalyzedDocument::Resident(analysis));
+        return Ok(AnalyzedDocument::Resident(Box::new(analysis)));
     }
     let run = spilled.expect("spilling accumulator").finish(pool)?;
     let mut document_len = 0u64;
@@ -462,7 +462,7 @@ pub(super) fn analyze_with_control<'a>(
         Ok(())
     })?;
     Ok(AnalyzedDocument::Spilled {
-        run,
+        run: Box::new(run),
         document_len: admit_document_len(document_len, config)?,
         read_memory_bytes: progress,
     })

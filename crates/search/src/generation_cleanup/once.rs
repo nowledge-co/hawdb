@@ -302,13 +302,15 @@ impl PreparedCleanup {
             };
         };
         let memory = self.verification_memory.clone();
-        let governed = memory.host_admission.as_deref().map(|permit| {
-            crate::build_memory::read::ReadAdmission {
-                memory: &memory,
-                task,
-                permit: crate::build_memory::read::ReadPermit::Governed(permit),
-            }
-        });
+        let active_permit = memory.current_host_admission();
+        let governed =
+            active_permit
+                .as_deref()
+                .map(|permit| crate::build_memory::read::ReadAdmission {
+                    memory: &memory,
+                    task,
+                    permit: crate::build_memory::read::ReadPermit::Governed(permit),
+                });
         self.run_under_publication_with_previous_retention(PublicationCleanupContext {
             root,
             options,
@@ -363,13 +365,15 @@ impl PreparedCleanup {
             };
         };
         let memory = self.verification_memory.clone();
-        let governed = memory.host_admission.as_deref().map(|permit| {
-            crate::build_memory::read::ReadAdmission {
-                memory: &memory,
-                task,
-                permit: crate::build_memory::read::ReadPermit::Governed(permit),
-            }
-        });
+        let active_permit = memory.current_host_admission();
+        let governed =
+            active_permit
+                .as_deref()
+                .map(|permit| crate::build_memory::read::ReadAdmission {
+                    memory: &memory,
+                    task,
+                    permit: crate::build_memory::read::ReadPermit::Governed(permit),
+                });
         let synchronous = (!task.has_resource_controllers() && task.memory_reservation().is_some())
             .then_some(crate::build_memory::read::ReadAdmission {
                 memory: &memory,

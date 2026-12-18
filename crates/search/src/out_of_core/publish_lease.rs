@@ -379,11 +379,11 @@ impl SearchProjectionPublishLease {
         memory: &BuildMemory,
         task: &RuntimeTaskContext,
     ) -> Result<()> {
-        if let Some(permit) = memory.host_admission.as_deref() {
+        if let Some(permit) = memory.current_host_admission() {
             let admission = crate::build_memory::read::ReadAdmission {
                 memory,
                 task,
-                permit: crate::build_memory::read::ReadPermit::Governed(permit),
+                permit: crate::build_memory::read::ReadPermit::Governed(&permit),
             };
             self.admit_cleanup_resources(&admission)?;
         }

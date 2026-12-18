@@ -1644,6 +1644,18 @@ fn checkpoint(task: Option<&RuntimeTaskContext>) -> Result<()> {
     Ok(())
 }
 
+fn yield_checkpoint(task: Option<&RuntimeTaskContext>) -> Result<()> {
+    if let Some(task) = task {
+        task.yield_checkpoint().map_err(|error| match error {
+            hawdb_core::HawDBError::RuntimeTaskStopped(reason) => {
+                ProjectionError::Cancelled(reason)
+            }
+            other => ProjectionError::Admission(other),
+        })?;
+    }
+    Ok(())
+}
+
 fn configuration(reason: &str) -> ProjectionError {
     ProjectionError::InvalidConfiguration(reason.into())
 }
