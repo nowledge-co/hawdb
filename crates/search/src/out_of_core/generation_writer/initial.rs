@@ -28,6 +28,7 @@ struct Range {
     start: u64,
     end: u64,
     documents: usize,
+    doc_start: u64,
 }
 
 struct Totals {
@@ -112,6 +113,7 @@ pub(super) fn prepare(
         rabitq_artifacts: 0,
         next_generation: generation,
     };
+    let mut doc_start = 0u64;
     loop {
         let start = cursor.position();
         let mut documents = 0;
@@ -131,9 +133,11 @@ pub(super) fn prepare(
                 start,
                 end: cursor.position(),
                 documents,
+                doc_start,
             },
             &mut totals,
         )?;
+        doc_start = doc_start.saturating_add(documents as u64);
     }
     drop(cursor);
     drop(source);
@@ -256,6 +260,17 @@ fn build_range(
             expected_generation,
         });
     }
+    #[cfg(feature = "vector-search")]
+    let mut parent_quantized_reader =
+        if let Some((parent_spill, sources)) = parent.raw_quantized_sources() {
+            use std::io::Seek as _;
+            part.enable_raw_quantized_compaction(sources.to_vec())?;
+            let mut file = File::open(parent_spill)?;
+            file.seek(std::io::SeekFrom::Start(range.doc_start.saturating_mul(12)))?;
+            Some(std::io::BufReader::with_capacity(SPOOL_BUFFER_BYTES, file))
+        } else {
+            None
+        };
     let mut cursor = source.range_cursor(
         range.start,
         range.end,
@@ -269,6 +284,15 @@ fn build_range(
         let (header, body, _) = record.into_body()?;
         drop(body);
         part.commit_record(header.header, bytes, prepared);
+        #[cfg(feature = "vector-search")]
+        if let Some(q_reader) = parent_quantized_reader.as_mut() {
+            use std::io::Read as _;
+            let mut entry = [0u8; 12];
+            q_reader.read_exact(&mut entry)?;
+            let seg_idx = u32::from_le_bytes(entry[..4].try_into().unwrap());
+            let vec_ord = u64::from_le_bytes(entry[4..12].try_into().unwrap());
+            part.record_raw_quantized_source(seg_idx, (seg_idx != u32::MAX).then_some(vec_ord))?;
+        }
     }
     drop(cursor);
     // Artifact scans use the immutable outer source range. The private writer's
@@ -323,6 +347,7 @@ fn build_range(
                     start: range.start,
                     end: middle,
                     documents: left_documents,
+                    doc_start: range.doc_start,
                 },
                 totals,
             )?;
@@ -334,6 +359,7 @@ fn build_range(
                     start: middle,
                     end: range.end,
                     documents: range.documents - left_documents,
+                    doc_start: range.doc_start.saturating_add(left_documents as u64),
                 },
                 totals,
             )

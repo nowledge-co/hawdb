@@ -546,9 +546,17 @@ impl SearchOutOfCoreReader {
             ));
         }
         #[cfg(feature = "vector-search")]
-        if options.compressed == CompressedVectorSearchMode::Disabled
+        let drops_raw = self.manifest.vector_quantization.drops_raw_vectors();
+        #[cfg(feature = "vector-search")]
+        if vector_execution_options.exact && drops_raw {
+            return Err(HawDBError::Semantic(
+                "exact vector search is unavailable on rabitq_4bit_only projections".into(),
+            ));
+        }
+        #[cfg(feature = "vector-search")]
+        if (options.compressed == CompressedVectorSearchMode::Disabled || drops_raw)
             && !vector_execution_options.exact
-            && self.vector_layers_use_diskann()
+            && (self.vector_layers_use_diskann() || drops_raw)
         {
             // Only cosine leaves a zero query undefined; L2 ranks it normally.
             let mut nonzero = metric != hawdb_core::VectorDistance::Cosine;
@@ -563,6 +571,9 @@ impl SearchOutOfCoreReader {
                 }
             }
             if !nonzero {
+                if drops_raw {
+                    return Ok(VectorScoreScan::default());
+                }
                 // Ordinary Search historically treats undefined cosine scores
                 // as absent. Schema-bound vector queries validate separately.
                 return self.scan_scalar_vector_scores(
@@ -578,18 +589,30 @@ impl SearchOutOfCoreReader {
             }
             // A per-query window replaces the default navigation window; the
             // reader's candidate limit still applies below.
+            let uses_f16_diskann = self.manifest.vector_quantization
+                == crate::out_of_core::SearchVectorQuantizationMode::Float16DiskAnnRaBitQ;
             let navigation_window =
                 vector_execution_options
                     .candidate_window()
                     .unwrap_or_else(|| {
-                        hawdb_vector_projection::diskann::DiskAnnSearchOptions::default()
-                            .beam_width
-                            .min(self.config.max_vector_candidates.get())
+                        let default_beam = if uses_f16_diskann {
+                            256usize
+                        } else {
+                            hawdb_vector_projection::diskann::DiskAnnSearchOptions::default()
+                                .beam_width
+                        };
+                        default_beam.min(self.config.max_vector_candidates.get())
                     });
+            let min_f16_rerank = if uses_f16_diskann {
+                256.min(self.config.max_vector_candidates.get())
+            } else {
+                0
+            };
             let base_candidate_limit = retained_limit
                 .unwrap_or(1)
                 .max(options.candidate_window.unwrap_or(0))
-                .max(navigation_window);
+                .max(navigation_window)
+                .max(min_f16_rerank);
             let overlay_headroom = options
                 .overlay
                 .map_or(0, SearchOutOfCoreDeltaOverlay::superseded_disk_count);
@@ -1123,15 +1146,18 @@ impl SearchOutOfCoreReader {
                     "search RaBitQ scan has no remaining working budget".into(),
                 ));
             }
+            let max_parallelism = if self.manifest.vector_quantization.is_default() {
+                self.config
+                    .max_vector_search_parallelism
+                    .get()
+                    .min(vector_execution_options.max_parallelism.get())
+            } else {
+                1
+            };
             let mut search_options = hawdb_vector_projection::ProjectionSearchOptions::new()
                 .with_max_parallelism(
-                    NonZeroUsize::new(
-                        self.config
-                            .max_vector_search_parallelism
-                            .get()
-                            .min(vector_execution_options.max_parallelism.get()),
-                    )
-                    .expect("out-of-core vector parallelism is non-zero"),
+                    NonZeroUsize::new(max_parallelism)
+                        .expect("out-of-core vector parallelism is non-zero"),
                 )
                 .with_max_working_bytes(projection_working_bytes)
                 .with_kernel(vector_execution_options.kernel.projection_preference());
@@ -1230,6 +1256,7 @@ impl SearchOutOfCoreReader {
             // any hidden hit before its distance is kept here.
             if let Some(distances) = &mut result_distances
                 && projection.is_diskann()
+                && !projection.is_diskann_float16()
             {
                 distances.extend(
                     hits.iter()
@@ -1242,7 +1269,8 @@ impl SearchOutOfCoreReader {
         drop(result_distances);
         let (mut selected, mut selected_id_memory) = selected.finish();
         let all_diskann = self.vector_layers_use_diskann();
-        if !all_diskann {
+        let drops_raw = self.manifest.vector_quantization.drops_raw_vectors();
+        if !all_diskann && !drops_raw {
             // Logical IDs were needed at the approximate top-k boundary. Release
             // them before raw rerank, whose own collector retains document IDs.
             for hit in &mut selected {
@@ -1297,6 +1325,98 @@ impl SearchOutOfCoreReader {
                     "search RaBitQ candidate references unknown layer {layer}"
                 ))
             })?;
+            if artifact.vector_quantization.drops_raw_vectors() {
+                let selected_layer = &mut selected[selected_start..selected_end];
+                if selected_layer
+                    .iter()
+                    .all(|candidate| candidate.logical_id.is_some())
+                {
+                    for candidate in selected_layer.iter_mut() {
+                        checkpoint_vector_task(task_context)?;
+                        let logical_id = candidate
+                            .logical_id
+                            .take()
+                            .expect("checked logical_id is present");
+                        if let Some(lease) = &mut selected_id_memory {
+                            lease.shrink(logical_id.len());
+                        }
+                        if policy
+                            .overlay
+                            .is_some_and(|overlay| overlay.is_superseded(&logical_id))
+                        {
+                            skipped_superseded_count = skipped_superseded_count.saturating_add(1);
+                            continue;
+                        }
+                        reranked_candidate_count = reranked_candidate_count.saturating_add(1);
+                        if let Some(score) = quantized_projection_score(
+                            self.vector_scoring(),
+                            policy.metric,
+                            candidate.score,
+                            policy.score,
+                        ) {
+                            collector.push(logical_id, score)?;
+                        }
+                    }
+                    selected_start = selected_end;
+                    continue;
+                }
+                for (layout, segment) in artifact
+                    .layout
+                    .segments
+                    .iter()
+                    .zip(&artifact.descriptor.segments)
+                {
+                    checkpoint_vector_task(task_context)?;
+                    let end = layout
+                        .vector_ordinal_base
+                        .saturating_add(layout.vectors.entry_count as u64);
+                    let start_index = selected_layer.partition_point(|candidate| {
+                        candidate.ordinal < layout.vector_ordinal_base
+                    });
+                    let end_index =
+                        selected_layer.partition_point(|candidate| candidate.ordinal < end);
+                    if start_index == end_index {
+                        continue;
+                    }
+                    let selected_segment = &selected_layer[start_index..end_index];
+                    self.visit_vector_segment_selected_ids(
+                        artifact,
+                        segment,
+                        metrics,
+                        policy.query,
+                        selected_segment.iter().map(|candidate| candidate.ordinal),
+                        |ordinal, id| {
+                            if policy
+                                .overlay
+                                .is_some_and(|overlay| overlay.is_superseded(id))
+                            {
+                                skipped_superseded_count =
+                                    skipped_superseded_count.saturating_add(1);
+                                return Ok(());
+                            }
+                            let idx = selected_segment
+                                .binary_search_by_key(&ordinal, |candidate| candidate.ordinal)
+                                .map_err(|_| {
+                                    HawDBError::Storage(format!(
+                                        "search quantized candidate ordinal {ordinal} missing in slice"
+                                    ))
+                                })?;
+                            reranked_candidate_count = reranked_candidate_count.saturating_add(1);
+                            if let Some(score) = quantized_projection_score(
+                                self.vector_scoring(),
+                                policy.metric,
+                                selected_segment[idx].score,
+                                policy.score,
+                            ) {
+                                collector.push_borrowed(id, score)?;
+                            }
+                            Ok(())
+                        },
+                    )?;
+                }
+                selected_start = selected_end;
+                continue;
+            }
             if let Some(projection) = artifact
                 .rabitq_projection
                 .as_ref()
@@ -1802,6 +1922,43 @@ impl SearchOutOfCoreReader {
             reference = Some(projection);
         }
         Ok(())
+    }
+}
+
+#[cfg(feature = "vector-search")]
+pub(super) fn quantized_projection_score(
+    scoring: crate::SearchVectorScoring,
+    metric: hawdb_core::VectorDistance,
+    raw_projection_score: f64,
+    score_kind: RerankScore,
+) -> Option<f64> {
+    if !raw_projection_score.is_finite() {
+        return None;
+    }
+    match score_kind {
+        RerankScore::NegatedDistance => match metric {
+            hawdb_core::VectorDistance::Cosine => Some(raw_projection_score - 1.0),
+            hawdb_core::VectorDistance::Euclidean => Some(raw_projection_score),
+        },
+        RerankScore::Relevance => match (scoring, metric) {
+            (crate::SearchVectorScoring::LinearSquaredL2, _) => {
+                let squared_distance = ((-raw_projection_score).max(0.0)) as f32;
+                if !squared_distance.is_finite() || squared_distance < 0.0 {
+                    return None;
+                }
+                Some(f64::from((1_u32 << 31) - squared_distance.to_bits()) / f64::from(1_u32 << 31))
+            }
+            (crate::SearchVectorScoring::ProjectionMetric, hawdb_core::VectorDistance::Cosine) => {
+                (raw_projection_score > 0.0).then_some(raw_projection_score)
+            }
+            (
+                crate::SearchVectorScoring::ProjectionMetric,
+                hawdb_core::VectorDistance::Euclidean,
+            ) => {
+                let dist = (-raw_projection_score).max(0.0).sqrt();
+                Some(1.0 / (1.0 + dist))
+            }
+        },
     }
 }
 

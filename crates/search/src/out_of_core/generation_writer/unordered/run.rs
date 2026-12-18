@@ -311,10 +311,11 @@ impl Output {
                         &control.memory,
                         &control.task,
                     )?,
-                    None => spool::write_binary_frame_with_context(
+                    None => spool::write_binary_frame_with_quantization(
                         &mut self.file,
                         document.header(),
                         &document.content,
+                        writer.options.vector_quantization,
                         &mut record,
                         &control.memory,
                         &control.task,

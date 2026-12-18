@@ -50,9 +50,20 @@ pub(super) const METADATA_BLOCKS_VERSION: u16 = 5;
 /// canonical raw vectors.
 pub(super) const COMPACT_VECTOR_STORAGE_VERSION: u16 = 6;
 
+/// Version 7 adds `vector_quantization: "float16_diskann_rabitq"` on the
+/// selector manifest and segments: `HDANN003` stores separated DiskANN graph
+/// adjacency, an embedded 4-bit `SKRQBF01` section (mapped prefix), and
+/// unmapped IEEE-754 `f16` raw vectors read on demand via `pread`.
+pub(super) const QUANTIZED_F16_DISKANN_RABITQ_VERSION: u16 = 7;
+
+/// Version 8 adds `vector_quantization: "rabitq_4bit_only"` on the selector
+/// manifest and segments: 4-bit `SKRQBF01` carries the sole vector index
+/// without raw `f32`/`f16` vectors (`HDVSEG03` ID-only).
+pub(super) const QUANTIZED_RABITQ_4BIT_ONLY_VERSION: u16 = 8;
+
 /// The highest selector version this reader decodes. It is also the
 /// `format_version` this writer stamps on a selector above the base version.
-pub(super) const READER_VERSION: u16 = COMPACT_VECTOR_STORAGE_VERSION;
+pub(super) const READER_VERSION: u16 = QUANTIZED_RABITQ_4BIT_ONLY_VERSION;
 
 pub(super) const fn base_version() -> u16 {
     BASE_VERSION

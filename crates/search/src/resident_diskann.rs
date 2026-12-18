@@ -53,8 +53,8 @@ impl Clone for Projection {
 
 #[derive(Debug)]
 enum Graph {
-    Memory(DiskAnnIndex),
-    File(FileDiskAnn<()>),
+    Memory(Box<DiskAnnIndex>),
+    File(Box<FileDiskAnn<()>>),
 }
 
 impl Graph {
@@ -80,8 +80,8 @@ impl Graph {
         options: DiskAnnSearchOptions<'_>,
     ) -> hawdb_vector_projection::Result<DiskAnnSearchOutput> {
         match self {
-            Self::Memory(graph) => search_diskann(graph, query, limit, candidates, options),
-            Self::File(graph) => search_diskann(graph, query, limit, candidates, options),
+            Self::Memory(graph) => search_diskann(graph.as_ref(), query, limit, candidates, options),
+            Self::File(graph) => search_diskann(graph.as_ref(), query, limit, candidates, options),
         }
     }
 
@@ -218,7 +218,7 @@ impl ResidentDiskAnn {
                 .map(|row| row.id.clone()),
         );
         *self.lock(None)? = Some(Arc::new(Projection {
-            graph: Arc::new(Graph::File(graph)),
+            graph: Arc::new(Graph::File(Box::new(graph))),
             ids: Arc::new(ids),
             changed: vec![false; count],
             dirty: false,
@@ -726,7 +726,7 @@ impl Projection {
         let graph = DiskAnnIndex::build(dimension, metric, entries, config, options.task_context)
             .map_err(projection_error)?;
         Ok(Self {
-            graph: Arc::new(Graph::Memory(graph)),
+            graph: Arc::new(Graph::Memory(Box::new(graph))),
             ids: Arc::new(ids),
             changed: vec![false; count],
             dirty: false,

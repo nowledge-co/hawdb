@@ -1065,6 +1065,11 @@ impl VectorBuildLimit {
     /// cheap.
     #[cfg(feature = "vector-search")]
     fn resolve(reader: &SearchOutOfCoreReader, options: VectorBuildInputs) -> Result<Option<Self>> {
+        if crate::out_of_core::migration::source_vector_quantization(&reader.manifest)
+            .drops_raw_vectors()
+        {
+            return Ok(None);
+        }
         let Some(dimension) = reader.manifest.embedding_dimension else {
             return Ok(None);
         };
@@ -1158,6 +1163,12 @@ impl VectorBuildLimit {
         projection: &crate::out_of_core::vector_reader::Projection,
     ) -> Result<bool> {
         if !projection.is_diskann() {
+            return Ok(false);
+        }
+        if let Some(base) = projection.diskann_base_source()
+            && base.metadata().scalar_type
+                != hawdb_vector_projection::diskann::DiskAnnScalarType::Float32
+        {
             return Ok(false);
         }
         let manifest = projection.manifest();

@@ -35,13 +35,17 @@ Both are omitted when `min_reader_version` is 1, and an absent field reads as
 | 2 | `content_source_graph_commit_epoch` (#1756), and the version fields themselves. |
 | 3 | `content_encoding: "blocks1"` on a content segment entry (#1917): its payload frames each descriptor segment as checksummed blocks of binary document records, block layout 2 ([SEARCH_CONTENT_BLOCKS.md](SEARCH_CONTENT_BLOCKS.md)). |
 | 4 | A segment's `descriptor_version` (#1746). It names a V4 segment descriptor, which can omit a field's value set. |
+| 5 | `metadata_encoding: "blocks1"` on a content segment entry: its metadata sidecar frames binary records in independently checksummed `HDMBLK01` blocks with compact `HDPOST03` postings. |
+| 6 | `vector_storage: "deduplicated"` (`CompactDeduplicated`): `HDCBLK01` sets `FLAG_EXTERNAL_EMBEDDINGS` and `HDVSEG03` stores only the ordinal-to-ID head when `HDANN002` holds canonical raw vectors. |
+| 7 | `vector_quantization: "float16_diskann_rabitq"` (#2493): requires `CompactDeduplicated`; writes `HDANN003` separating DiskANN graph adjacency and an embedded 4-bit `SKRQBF01` section (mapped prefix) from IEEE-754 `f16` raw vectors (unmapped, read on demand via `pread`). |
+| 8 | `vector_quantization: "rabitq_4bit_only"` (#2493): requires `CompactDeduplicated`; stores only 4-bit `SKRQBF01` with ID-only `HDVSEG03` and drops all raw `f32`/`f16` vectors. |
 
-This reader supports version 4. New out-of-core content artifacts use
-`blocks1`, requiring at least reader version 3. A V4 descriptor raises the
-minimum to 4, including when combined with block-framed content. Selectors
-with only legacy artifacts retain minimum reader version 1 or 2. The writer
-stamps `format_version: 4` on every selector above the base version; the
-minimum reader version controls compatibility.
+This reader supports version 8. New out-of-core content artifacts use
+`blocks1`, `HDMBLK01`, and `CompactDeduplicated` (`Float32` precision at
+minimum reader version 6 unless upgraded to v7/v8 via explicit quantization
+mode or migration). Selectors with only legacy artifacts retain minimum reader
+version 1..5. The writer stamps `format_version: 8` on every selector above the
+base version; the minimum reader version controls compatibility.
 
 ## Reading
 

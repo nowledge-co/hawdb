@@ -262,10 +262,12 @@ pub(super) struct AppendMetadataLimits {
 /// Header and index slots are sized before writing blocks so blocks stream
 /// straight to disk one at a time without buffering the compressed segment or
 /// allocating a second full-segment output `Vec`.
-pub(super) fn append_segment<D: HeaderSource>(
+#[allow(clippy::too_many_arguments)]
+pub(super) fn append_segment_with_vector_flags<D: HeaderSource>(
     output: &mut File,
     metadata_offset: &mut u64,
     documents: &[D],
+    external_vector_flags: &[bool],
     vector_ordinal_base: u64,
     limits: AppendMetadataLimits,
     memory: &BuildMemory,
@@ -380,9 +382,12 @@ pub(super) fn append_segment<D: HeaderSource>(
     for &(first, end, expected_len) in &plan {
         crate::build_control::checkpoint(task)?;
         raw_block.clear();
-        for doc in &documents[first..end] {
+        for (local_idx, doc) in documents[first..end].iter().enumerate() {
+            let doc_idx = first + local_idx;
             let header = doc.header();
-            let ordinal = if header.embedding.is_some() {
+            let has_vector = header.embedding.is_some()
+                || external_vector_flags.get(doc_idx).copied().unwrap_or(false);
+            let ordinal = if has_vector {
                 let current = next_vector_ordinal;
                 next_vector_ordinal = next_vector_ordinal
                     .checked_add(1)

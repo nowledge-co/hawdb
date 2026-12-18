@@ -173,6 +173,63 @@ impl BuildState {
         Ok(())
     }
 
+    pub fn push_raw_quantized(
+        &mut self,
+        id: u64,
+        scale: f32,
+        offset: f32,
+        original_norm: f64,
+        codes: &[u8],
+    ) -> Result<()> {
+        if codes.len() != self.config.bytes_per_vector {
+            return Err(ProjectionError::InvalidVector(format!(
+                "expected {} quantized code bytes, got {} for id {id}",
+                self.config.bytes_per_vector,
+                codes.len()
+            )));
+        }
+        if !scale.is_finite()
+            || scale < 0.0
+            || !offset.is_finite()
+            || !original_norm.is_finite()
+            || original_norm < 0.0
+        {
+            return Err(ProjectionError::InvalidVector(format!(
+                "invalid quantized calibration factors for id {id}"
+            )));
+        }
+        if let Some(previous) = self.last_id {
+            if id == previous {
+                return Err(ProjectionError::DuplicateId(id));
+            }
+            if id < previous {
+                return Err(ProjectionError::NonMonotonicId { previous, next: id });
+            }
+        }
+        self.last_id = Some(id);
+        self.pending.ids.push(id);
+        self.pending.reconstruction_scales.push(scale);
+        self.pending.reconstruction_offsets.push(offset);
+        self.pending.original_norms.push(original_norm);
+        self.pending.codes.extend_from_slice(codes);
+        self.document_count = self.document_count.saturating_add(1);
+        self.raw_vector_bytes = self.raw_vector_bytes.saturating_add(
+            (self
+                .config
+                .dimension
+                .saturating_mul(std::mem::size_of::<f32>())) as u64,
+        );
+        digest_bytes(&mut self.source_digest, &id.to_le_bytes());
+        digest_bytes(&mut self.source_digest, &scale.to_bits().to_le_bytes());
+        digest_bytes(&mut self.source_digest, &offset.to_bits().to_le_bytes());
+        digest_bytes(
+            &mut self.source_digest,
+            &original_norm.to_bits().to_le_bytes(),
+        );
+        digest_bytes(&mut self.source_digest, codes);
+        Ok(())
+    }
+
     pub fn pending_is_full(&self) -> bool {
         self.pending.row_count() >= self.config.admitted_segment_rows
     }

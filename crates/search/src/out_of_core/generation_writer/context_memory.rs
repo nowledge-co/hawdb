@@ -79,6 +79,13 @@ impl Options {
         self.explicit_storage_format = true;
     }
 
+    pub(super) fn set_vector_quantization(
+        &mut self,
+        mode: crate::out_of_core::SearchVectorQuantizationMode,
+    ) {
+        self.value.vector_quantization = mode;
+    }
+
     pub(super) fn min_reader_version_floor(&self) -> Option<u16> {
         self.min_reader_version_floor
     }
@@ -290,6 +297,24 @@ impl Options {
         self.inherit_upgraded_profile(crate::out_of_core::migration::source_storage_format(
             &reader.manifest,
         ));
+        let active_quantization =
+            crate::out_of_core::migration::source_vector_quantization(&reader.manifest);
+        if !self.value.vector_quantization.is_default()
+            && self.value.vector_quantization != active_quantization
+        {
+            return Err(crate::HawDBError::Semantic(format!(
+                "vector quantization mode {:?} differs from the active generation {:?}",
+                self.value.vector_quantization, active_quantization
+            )));
+        }
+        self.value.vector_quantization = active_quantization;
+        if let Some(floor_version) = active_quantization.min_reader_version() {
+            let floor = self
+                .min_reader_version_floor
+                .unwrap_or(0)
+                .max(floor_version);
+            self.min_reader_version_floor = Some(floor);
+        }
         Ok(())
     }
 

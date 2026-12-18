@@ -836,6 +836,7 @@ fn build_options_preserves_exhaustive_struct_literal_compatibility() {
         vector_backend: defaults.vector_backend,
         #[cfg(feature = "vector-search")]
         rabitq_bit_width: defaults.rabitq_bit_width,
+        vector_quantization: defaults.vector_quantization,
         source_graph_commit_epoch: defaults.source_graph_commit_epoch,
         import_source_graph_commit_epoch: defaults.import_source_graph_commit_epoch,
         embedding_manifest: defaults.embedding_manifest.clone(),
@@ -871,6 +872,7 @@ fn build_options_preserves_exhaustive_struct_literal_compatibility() {
         vector_backend: _,
         #[cfg(feature = "vector-search")]
             rabitq_bit_width: _,
+        vector_quantization: _,
         source_graph_commit_epoch: _,
         import_source_graph_commit_epoch: _,
         embedding_manifest: _,
@@ -3456,4 +3458,593 @@ fn empty_compatible_projection_requires_authorization_upgrades_floor_and_preserv
             &docs,
         );
     }
+}
+
+#[cfg(feature = "vector-search")]
+fn exact_cosine_top_k(
+    docs: &[SearchDocument],
+    query: &[f32],
+    limit: usize,
+    filters: &BTreeMap<String, String>,
+) -> Vec<String> {
+    let q_norm: f64 = query
+        .iter()
+        .map(|&v| f64::from(v) * f64::from(v))
+        .sum::<f64>()
+        .sqrt();
+    let mut scored: Vec<(f64, &str)> = docs
+        .iter()
+        .filter(|doc| filters.iter().all(|(k, v)| doc.metadata.get(k) == Some(v)))
+        .filter_map(|doc| {
+            let emb = doc.embedding.as_deref()?;
+            let d_norm: f64 = emb
+                .iter()
+                .map(|&v| f64::from(v) * f64::from(v))
+                .sum::<f64>()
+                .sqrt();
+            let dot: f64 = emb
+                .iter()
+                .zip(query.iter())
+                .map(|(&a, &b)| f64::from(a) * f64::from(b))
+                .sum();
+            let sim = if q_norm > 0.0 && d_norm > 0.0 {
+                dot / (q_norm * d_norm)
+            } else {
+                0.0
+            };
+            Some((sim, doc.id.as_str()))
+        })
+        .collect();
+    scored.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(b.1)));
+    scored
+        .into_iter()
+        .take(limit)
+        .map(|(_, id)| id.to_string())
+        .collect()
+}
+
+#[cfg(feature = "vector-search")]
+fn recall_at_k(actual_ids: &[String], exact_ids: &[String]) -> f64 {
+    assert!(!exact_ids.is_empty());
+    let actual_set: BTreeSet<&str> = actual_ids.iter().map(String::as_str).collect();
+    let hits = exact_ids
+        .iter()
+        .filter(|id| actual_set.contains(id.as_str()))
+        .count();
+    hits as f64 / exact_ids.len() as f64
+}
+
+#[cfg(feature = "vector-search")]
+fn test_diskann_backend() -> hawdb_core::VectorIndexBackend {
+    hawdb_core::VectorIndexBackend::DiskAnn {
+        max_degree: 16,
+        build_beam: 32,
+        alpha_milli: 1200,
+        lsg: None,
+    }
+}
+
+#[cfg(feature = "vector-search")]
+#[test]
+fn v6_to_v7_to_v8_monotonic_migration_rejects_downgrades_and_unowned_format() {
+    let dir = TempDir::new("quant_monotonic_migration");
+    let docs = sample_documents(120, 64);
+    let ids: Vec<String> = docs.iter().map(|doc| doc.id.clone()).collect();
+
+    // 1. Compatible format must fail closed on quantized upgrade.
+    build_projection(
+        &dir.0,
+        &docs,
+        SearchOutOfCoreStorageFormat::Compatible,
+        Some(test_diskann_backend()),
+    );
+    let incompatible_err = open_migrated(
+        &dir.0,
+        &SearchStorageMigrationOptions::new(SearchOutOfCoreStorageFormat::Compatible, true)
+            .with_vector_quantization(SearchVectorQuantizationMode::Float16DiskAnnRaBitQ),
+    )
+    .expect_err("Compatible format cannot host Float16DiskAnnRaBitQ");
+    assert!(matches!(incompatible_err, HawDBError::Semantic(_)));
+
+    // 2. Build CompactDeduplicated (v6), then upgrade to v7 Float16DiskAnnRaBitQ.
+    let dir_v7 = TempDir::new("quant_monotonic_v7_v8");
+    build_projection(
+        &dir_v7.0,
+        &docs,
+        SearchOutOfCoreStorageFormat::CompactDeduplicated,
+        Some(test_diskann_backend()),
+    );
+    let (v7_reader, v7_report) = open_migrated(
+        &dir_v7.0,
+        &SearchStorageMigrationOptions::new(
+            SearchOutOfCoreStorageFormat::CompactDeduplicated,
+            true,
+        )
+        .with_vector_quantization(SearchVectorQuantizationMode::Float16DiskAnnRaBitQ),
+    )
+    .unwrap();
+    assert!(v7_report.migrated);
+    assert_eq!(
+        v7_reader.manifest.min_reader_version,
+        manifest_version::QUANTIZED_F16_DISKANN_RABITQ_VERSION
+    );
+    assert_eq!(
+        v7_reader.manifest.vector_quantization,
+        SearchVectorQuantizationMode::Float16DiskAnnRaBitQ
+    );
+    assert!(v7_reader
+        .manifest
+        .segments
+        .iter()
+        .all(
+            |s| s.vector_quantization == SearchVectorQuantizationMode::Float16DiskAnnRaBitQ
+                && s.diskann_source_digest.is_some()
+        ));
+    let hydrated_v7 = v7_reader.hydrate_documents(&ids).unwrap().documents;
+    assert_eq!(hydrated_v7.len(), docs.len());
+    for (actual, expected) in hydrated_v7.iter().zip(docs.iter()) {
+        assert_eq!(actual.id, expected.id);
+        assert_eq!(actual.title, expected.title);
+        assert_eq!(actual.content, expected.content);
+        assert_eq!(actual.metadata, expected.metadata);
+        let actual_emb = actual.embedding.as_deref().unwrap();
+        let expected_emb = expected.embedding.as_deref().unwrap();
+        assert_eq!(actual_emb.len(), expected_emb.len());
+        for (a, b) in actual_emb.iter().zip(expected_emb.iter()) {
+            assert!((a - b).abs() < 2e-3, "f16 diff too large: {a} vs {b}");
+        }
+    }
+    drop(v7_reader);
+
+    // 3. Downgrading v7 -> Float32 fails closed.
+    let downgrade_err = open_migrated(
+        &dir_v7.0,
+        &SearchStorageMigrationOptions::new(
+            SearchOutOfCoreStorageFormat::CompactDeduplicated,
+            true,
+        )
+        .with_vector_quantization(SearchVectorQuantizationMode::Float32),
+    )
+    .expect_err("downgrade Float16DiskAnnRaBitQ -> Float32 must fail");
+    assert!(matches!(downgrade_err, HawDBError::Semantic(_)));
+
+    // 4. Upgrading v7 -> v8 without authorize_lossy_vector_drop fails closed.
+    let lossy_guard_err = open_migrated(
+        &dir_v7.0,
+        &SearchStorageMigrationOptions::new(
+            SearchOutOfCoreStorageFormat::CompactDeduplicated,
+            true,
+        )
+        .with_vector_quantization(SearchVectorQuantizationMode::RaBitQ4BitOnly),
+    )
+    .expect_err("RaBitQ4BitOnly without authorize_lossy_vector_drop must fail");
+    assert!(matches!(lossy_guard_err, HawDBError::Semantic(_)));
+
+    // 5. Upgrading v7 -> v8 with authorize_lossy_vector_drop succeeds and drops DiskANN/raw vectors.
+    let (v8_reader, v8_report) = open_migrated(
+        &dir_v7.0,
+        &SearchStorageMigrationOptions::new(
+            SearchOutOfCoreStorageFormat::CompactDeduplicated,
+            true,
+        )
+        .with_vector_quantization(SearchVectorQuantizationMode::RaBitQ4BitOnly)
+        .with_authorize_lossy_vector_drop(true),
+    )
+    .unwrap();
+    assert!(v8_report.migrated);
+    assert_eq!(
+        v8_reader.manifest.min_reader_version,
+        manifest_version::QUANTIZED_RABITQ_4BIT_ONLY_VERSION
+    );
+    assert_eq!(
+        v8_reader.manifest.vector_quantization,
+        SearchVectorQuantizationMode::RaBitQ4BitOnly
+    );
+    assert!(v8_reader.manifest.segments.iter().all(|s| {
+        s.vector_quantization == SearchVectorQuantizationMode::RaBitQ4BitOnly
+            && s.vector_storage.is_deduplicated()
+            && s.diskann_source_digest.is_none()
+            && s.rabitq_artifact_file.is_some()
+    }));
+    let hydrated_v8 = v8_reader.hydrate_documents(&ids).unwrap().documents;
+    assert_eq!(hydrated_v8.len(), docs.len());
+    for (actual, expected) in hydrated_v8.iter().zip(docs.iter()) {
+        assert_eq!(actual.id, expected.id);
+        assert_eq!(actual.content, expected.content);
+        assert_eq!(actual.metadata, expected.metadata);
+        assert!(actual.embedding.is_none());
+    }
+    drop(v8_reader);
+
+    // 6. Downgrading v8 -> v7 fails closed even with authorize_one_way_upgrade=true.
+    let downgrade_v8_err = open_migrated(
+        &dir_v7.0,
+        &SearchStorageMigrationOptions::new(
+            SearchOutOfCoreStorageFormat::CompactDeduplicated,
+            true,
+        )
+        .with_vector_quantization(SearchVectorQuantizationMode::Float16DiskAnnRaBitQ),
+    )
+    .expect_err("downgrade RaBitQ4BitOnly -> Float16DiskAnnRaBitQ must fail");
+    assert!(matches!(downgrade_v8_err, HawDBError::Semantic(_)));
+}
+
+#[cfg(all(feature = "full-text-search", feature = "vector-search"))]
+#[test]
+fn float16_diskann_rabitq_queries_compact_delta_and_recall() {
+    let dir = TempDir::new("quant_f16_queries_compact");
+    let mut docs = sample_documents(256, 64);
+    docs[0].content = "f16beaconunique body content".to_string();
+    // Force doc[0] perpendicular to the hybrid query vector so it arrives via text-only hit.
+    docs[0].embedding = Some((0..64).map(|d| if d == 63 { 1.0 } else { 0.0 }).collect());
+
+    let initial = &docs[..240];
+    let mut build_options = SearchOutOfCoreGenerationBuildOptions {
+        vector_backend: Some(test_diskann_backend()),
+        vector_quantization: SearchVectorQuantizationMode::Float16DiskAnnRaBitQ,
+        source_graph_commit_epoch: Some(10),
+        ..Default::default()
+    };
+    let mut writer = SearchOutOfCoreGenerationWriter::create(&dir.0, build_options.clone())
+        .unwrap()
+        .with_storage_format(SearchOutOfCoreStorageFormat::CompactDeduplicated)
+        .with_vector_quantization(SearchVectorQuantizationMode::Float16DiskAnnRaBitQ);
+    for doc in initial {
+        writer.push(doc.clone()).unwrap();
+    }
+    writer.finish().unwrap();
+
+    let reader = SearchOutOfCoreReader::open(&dir.0).unwrap();
+    assert_eq!(
+        reader.manifest.min_reader_version,
+        manifest_version::QUANTIZED_F16_DISKANN_RABITQ_VERSION
+    );
+
+    let query_vec = initial[17].embedding.clone().unwrap();
+    // Unfiltered top-10 (240 eligible <= 65536 -> coarse embedded 4-bit RaBitQ + f16 pread rerank).
+    let unfiltered = reader
+        .search_hits(
+            "",
+            Some(&query_vec),
+            SearchMode::Vector,
+            query_options(10, BTreeMap::new()),
+            SearchOutOfCoreExecutionContext::default(),
+            SearchHitHydration::Metadata,
+        )
+        .unwrap();
+    let exact_unfiltered = exact_cosine_top_k(initial, &query_vec, 10, &BTreeMap::new());
+    let actual_unfiltered: Vec<String> = unfiltered
+        .result
+        .hits
+        .iter()
+        .map(|h| h.id.clone())
+        .collect();
+    assert!(
+        recall_at_k(&actual_unfiltered, &exact_unfiltered) >= 0.9,
+        "f16 unfiltered R@10 too low: actual={actual_unfiltered:?} exact={exact_unfiltered:?}"
+    );
+
+    // Filtered with eligible <= top_k (80 alpha docs <= limit 100 -> direct f16 pread tier).
+    let alpha_filter = BTreeMap::from([("space_id".to_string(), "alpha".to_string())]);
+    let direct_hits = reader
+        .search_hits(
+            "",
+            Some(&query_vec),
+            SearchMode::Vector,
+            query_options(100, alpha_filter.clone()),
+            SearchOutOfCoreExecutionContext::default(),
+            SearchHitHydration::Metadata,
+        )
+        .unwrap();
+    let exact_alpha = exact_cosine_top_k(initial, &query_vec, 10, &alpha_filter);
+    let actual_alpha_top10: Vec<String> = direct_hits
+        .result
+        .hits
+        .iter()
+        .take(10)
+        .map(|h| h.id.clone())
+        .collect();
+    assert!(
+        recall_at_k(&actual_alpha_top10, &exact_alpha) >= 0.9,
+        "f16 direct pread R@10 too low: actual={actual_alpha_top10:?} exact={exact_alpha:?}"
+    );
+
+    // Filtered with top_k < eligible <= 65536 (120 memory docs, limit 5 -> coarse 4-bit RaBitQ + f16 rerank).
+    let kind_filter = BTreeMap::from([("kind".to_string(), "memory".to_string())]);
+    let coarse_hits = reader
+        .search_hits(
+            "",
+            Some(&query_vec),
+            SearchMode::Vector,
+            query_options(5, kind_filter.clone()),
+            SearchOutOfCoreExecutionContext::default(),
+            SearchHitHydration::Metadata,
+        )
+        .unwrap();
+    let exact_kind = exact_cosine_top_k(initial, &query_vec, 5, &kind_filter);
+    let actual_kind: Vec<String> = coarse_hits
+        .result
+        .hits
+        .iter()
+        .map(|h| h.id.clone())
+        .collect();
+    assert!(
+        recall_at_k(&actual_kind, &exact_kind) >= 0.8,
+        "f16 filtered coarse+rerank R@5 too low: actual={actual_kind:?} exact={exact_kind:?}"
+    );
+
+    // Hybrid query where doc[0] matches only by text -> tests on-demand f16 pread during hybrid fusion.
+    let hybrid_query_vec: Vec<f32> = (0..64).map(|d| if d == 0 { 1.0 } else { 0.0 }).collect();
+    let hybrid = reader
+        .search_hits(
+            "f16beaconunique",
+            Some(&hybrid_query_vec),
+            SearchMode::Hybrid,
+            query_options(10, BTreeMap::new()),
+            SearchOutOfCoreExecutionContext::default(),
+            SearchHitHydration::Metadata,
+        )
+        .unwrap();
+    assert!(hybrid.result.hits.iter().any(|h| h.id == docs[0].id));
+
+    // Streamed delta upserts + deletes + reopen + compact_segments (strictly ascending IDs).
+    let deleted_ids = [docs[5].id.clone(), docs[9].id.clone(), docs[15].id.clone()];
+    {
+        build_options.source_graph_commit_epoch = Some(11);
+        let mut mutator =
+            SearchOutOfCoreGenerationWriter::prepare_streamed_delta(&reader, build_options.clone())
+                .unwrap();
+        for id in &deleted_ids {
+            mutator.delete(id).unwrap();
+        }
+        for doc in &docs[240..] {
+            upsert_document(&mut mutator, doc.clone()).unwrap();
+        }
+        mutator.finish().unwrap();
+    }
+
+    let after_delta = SearchOutOfCoreReader::open(&dir.0).unwrap();
+    assert_eq!(after_delta.manifest.segments.len(), 2);
+    assert_eq!(
+        after_delta.manifest.min_reader_version,
+        manifest_version::QUANTIZED_F16_DISKANN_RABITQ_VERSION
+    );
+
+    let policy = crate::SearchOutOfCoreSegmentCompactionPolicy::new(
+        std::num::NonZeroUsize::new(2).unwrap(),
+        std::num::NonZeroU64::new(256 * 1024 * 1024).unwrap(),
+    )
+    .unwrap();
+    let compacted = SearchOutOfCoreGenerationWriter::compact_segments(
+        &after_delta,
+        policy,
+        SearchOutOfCoreGenerationBuildOptions {
+            vector_backend: Some(test_diskann_backend()),
+            vector_quantization: SearchVectorQuantizationMode::Float16DiskAnnRaBitQ,
+            ..Default::default()
+        },
+    )
+    .unwrap()
+    .expect("f16 segments must compact");
+    assert_eq!(compacted.source_segment_count(), 2);
+
+    let reopened = SearchOutOfCoreReader::open(&dir.0).unwrap();
+    assert_eq!(reopened.manifest.segments.len(), 1);
+    assert_eq!(
+        reopened.manifest.min_reader_version,
+        manifest_version::QUANTIZED_F16_DISKANN_RABITQ_VERSION
+    );
+    let expected_live: Vec<SearchDocument> = docs
+        .iter()
+        .filter(|d| !deleted_ids.contains(&d.id))
+        .cloned()
+        .collect();
+    let after_query = docs[245].embedding.clone().unwrap();
+    let after_hits = reopened
+        .search_hits(
+            "",
+            Some(&after_query),
+            SearchMode::Vector,
+            query_options(10, BTreeMap::new()),
+            SearchOutOfCoreExecutionContext::default(),
+            SearchHitHydration::Metadata,
+        )
+        .unwrap();
+    let exact_after = exact_cosine_top_k(&expected_live, &after_query, 10, &BTreeMap::new());
+    let actual_after: Vec<String> = after_hits
+        .result
+        .hits
+        .iter()
+        .map(|h| h.id.clone())
+        .collect();
+    assert!(
+        recall_at_k(&actual_after, &exact_after) >= 0.9,
+        "f16 post-compact R@10 too low: actual={actual_after:?} exact={exact_after:?}"
+    );
+}
+
+#[cfg(all(feature = "full-text-search", feature = "vector-search"))]
+#[test]
+fn rabitq_4bit_only_queries_delta_compaction_partitioned_and_recall() {
+    let dir = TempDir::new("quant_rabitq4_only");
+    let mut docs = sample_documents(96, 64);
+    docs[0].content = "rabitq4beaconunique body".to_string();
+    docs[0].embedding = Some((0..64).map(|d| if d == 63 { 1.0 } else { 0.0 }).collect());
+
+    // Build partitioned initial generation (max_content_documents = 24 -> 3 partitions across 72 docs).
+    let mut build_options = SearchOutOfCoreGenerationBuildOptions {
+        max_content_documents: std::num::NonZeroUsize::new(24).unwrap(),
+        vector_backend: Some(test_diskann_backend()),
+        vector_quantization: SearchVectorQuantizationMode::RaBitQ4BitOnly,
+        source_graph_commit_epoch: Some(10),
+        ..Default::default()
+    };
+    let mut writer = SearchOutOfCoreGenerationWriter::create(&dir.0, build_options.clone())
+        .unwrap()
+        .with_storage_format(SearchOutOfCoreStorageFormat::CompactDeduplicated)
+        .with_vector_quantization(SearchVectorQuantizationMode::RaBitQ4BitOnly);
+    for doc in &docs[..72] {
+        writer.push(doc.clone()).unwrap();
+    }
+    writer.finish().unwrap();
+
+    let base_reader = SearchOutOfCoreReader::open(&dir.0).unwrap();
+    assert_eq!(
+        base_reader.manifest.min_reader_version,
+        manifest_version::QUANTIZED_RABITQ_4BIT_ONLY_VERSION
+    );
+    assert_eq!(base_reader.manifest.segments.len(), 3);
+    assert!(base_reader.manifest.segments.iter().all(|s| {
+        s.vector_quantization == SearchVectorQuantizationMode::RaBitQ4BitOnly
+            && s.diskann_source_digest.is_none()
+            && s.rabitq_artifact_file.is_some()
+    }));
+
+    // Exact search execution fails closed when raw vectors were dropped.
+    let exact_refused = base_reader.search_hits(
+        "",
+        Some(docs[10].embedding.as_deref().unwrap()),
+        SearchMode::Vector,
+        query_options(10, BTreeMap::new()),
+        exact_execution(),
+        SearchHitHydration::Metadata,
+    );
+    assert!(exact_refused.is_err());
+
+    // Stream two overlapping deltas (upsert + edit + delete) so merge.rs compaction copies raw quantized codes losslessly.
+    let deleted_ids = [docs[4].id.clone(), docs[19].id.clone(), docs[41].id.clone()];
+    let mut edited_doc = docs[12].clone();
+    edited_doc.content = "edited_rabitq4_content".to_string();
+    edited_doc.embedding = Some((0..64).map(|d| if d == 1 { 1.0 } else { 0.05 }).collect());
+
+    {
+        build_options.source_graph_commit_epoch = Some(11);
+        let mut mutator = SearchOutOfCoreGenerationWriter::prepare_streamed_delta(
+            &base_reader,
+            build_options.clone(),
+        )
+        .unwrap();
+        mutator.delete(&deleted_ids[0]).unwrap();
+        for doc in &docs[72..84] {
+            upsert_document(&mut mutator, doc.clone()).unwrap();
+        }
+        mutator.finish().unwrap();
+    }
+    let after_d1 = SearchOutOfCoreReader::open(&dir.0).unwrap();
+    {
+        build_options.source_graph_commit_epoch = Some(12);
+        let mut mutator = SearchOutOfCoreGenerationWriter::prepare_streamed_delta(
+            &after_d1,
+            build_options.clone(),
+        )
+        .unwrap();
+        upsert_document(&mut mutator, edited_doc.clone()).unwrap();
+        mutator.delete(&deleted_ids[1]).unwrap();
+        mutator.delete(&deleted_ids[2]).unwrap();
+        for doc in &docs[84..96] {
+            upsert_document(&mut mutator, doc.clone()).unwrap();
+        }
+        mutator.finish().unwrap();
+    }
+    let after_d2 = SearchOutOfCoreReader::open(&dir.0).unwrap();
+    assert_eq!(after_d2.manifest.segments.len(), 5);
+
+    // Compact segments across all 5 segments (ordered partitions + overlapping mutation deltas).
+    let policy = crate::SearchOutOfCoreSegmentCompactionPolicy::new(
+        std::num::NonZeroUsize::new(2).unwrap(),
+        std::num::NonZeroU64::new(256 * 1024 * 1024).unwrap(),
+    )
+    .unwrap();
+    let compacted = SearchOutOfCoreGenerationWriter::compact_segments(
+        &after_d2,
+        policy,
+        SearchOutOfCoreGenerationBuildOptions {
+            vector_quantization: SearchVectorQuantizationMode::RaBitQ4BitOnly,
+            ..Default::default()
+        },
+    )
+    .unwrap()
+    .expect("rabitq4 segments must compact cleanly");
+    assert!(compacted.source_segment_count() >= 2);
+
+    let reopened = SearchOutOfCoreReader::open(&dir.0).unwrap();
+    assert_eq!(
+        reopened.manifest.min_reader_version,
+        manifest_version::QUANTIZED_RABITQ_4BIT_ONLY_VERSION
+    );
+
+    let expected_live: Vec<SearchDocument> = docs
+        .iter()
+        .filter(|d| !deleted_ids.contains(&d.id))
+        .map(|d| {
+            if d.id == edited_doc.id {
+                edited_doc.clone()
+            } else {
+                d.clone()
+            }
+        })
+        .collect();
+
+    // Unfiltered vector recall.
+    let q_unfiltered = docs[77].embedding.clone().unwrap();
+    let hits_unfiltered = reopened
+        .search_hits(
+            "",
+            Some(&q_unfiltered),
+            SearchMode::Vector,
+            query_options(10, BTreeMap::new()),
+            SearchOutOfCoreExecutionContext::default(),
+            SearchHitHydration::Metadata,
+        )
+        .unwrap();
+    let exact_unfiltered = exact_cosine_top_k(&expected_live, &q_unfiltered, 10, &BTreeMap::new());
+    let actual_unfiltered: Vec<String> = hits_unfiltered
+        .result
+        .hits
+        .iter()
+        .map(|h| h.id.clone())
+        .collect();
+    assert!(
+        recall_at_k(&actual_unfiltered, &exact_unfiltered) >= 0.7,
+        "rabitq4 unfiltered R@10 too low: actual={actual_unfiltered:?} exact={exact_unfiltered:?}"
+    );
+    assert!(!actual_unfiltered.iter().any(|id| deleted_ids.contains(id)));
+
+    // Filtered vector recall.
+    let alpha_filter = BTreeMap::from([("space_id".to_string(), "alpha".to_string())]);
+    let hits_filtered = reopened
+        .search_hits(
+            "",
+            Some(&q_unfiltered),
+            SearchMode::Vector,
+            query_options(10, alpha_filter.clone()),
+            SearchOutOfCoreExecutionContext::default(),
+            SearchHitHydration::Metadata,
+        )
+        .unwrap();
+    let exact_filtered = exact_cosine_top_k(&expected_live, &q_unfiltered, 10, &alpha_filter);
+    let actual_filtered: Vec<String> = hits_filtered
+        .result
+        .hits
+        .iter()
+        .map(|h| h.id.clone())
+        .collect();
+    assert!(
+        recall_at_k(&actual_filtered, &exact_filtered) >= 0.7,
+        "rabitq4 filtered R@10 too low: actual={actual_filtered:?} exact={exact_filtered:?}"
+    );
+
+    // Hybrid query scoring a text-only hit via score_quantized_candidate_by_id.
+    let q_hybrid: Vec<f32> = (0..64).map(|d| if d == 0 { 1.0 } else { 0.0 }).collect();
+    let hybrid_hits = reopened
+        .search_hits(
+            "rabitq4beaconunique",
+            Some(&q_hybrid),
+            SearchMode::Hybrid,
+            query_options(10, BTreeMap::new()),
+            SearchOutOfCoreExecutionContext::default(),
+            SearchHitHydration::Metadata,
+        )
+        .unwrap();
+    assert!(hybrid_hits.result.hits.iter().any(|h| h.id == docs[0].id));
 }

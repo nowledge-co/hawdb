@@ -287,6 +287,24 @@ impl File {
         self.with_native(|file| unsafe { memmap2::Mmap::map(file) })
     }
 
+    /// Map a prefix of `len` bytes of an immutable artifact through its admitted
+    /// native handle, leaving tail sections (such as on-demand vector tables)
+    /// unmapped from process virtual memory.
+    ///
+    /// # Safety
+    /// The underlying file must be at least `len` bytes and must not be mutated
+    /// or truncated while the mapping exists.
+    #[cfg(feature = "artifact-mmap")]
+    pub unsafe fn map_read_only_len(&self, len: usize) -> io::Result<memmap2::Mmap> {
+        // SAFETY: the caller guarantees the file is at least `len` bytes and immutable
+        // for the lifetime of the mapping; the native handle stays admitted throughout.
+        self.with_native(|file| unsafe { memmap2::MmapOptions::new().len(len).map(file) })
+    }
+
+    pub fn read_exact_at(&self, buffer: &mut [u8], offset: u64) -> io::Result<()> {
+        self.with_native(|file| crate::io::read_exact_at(file, buffer, offset))
+    }
+
     pub fn metadata(&self) -> io::Result<Metadata> {
         self.with_native(std::fs::File::metadata)
     }

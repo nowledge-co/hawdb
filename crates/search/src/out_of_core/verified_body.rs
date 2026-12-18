@@ -175,7 +175,10 @@ impl SearchOutOfCoreReader {
                 )
             },
         )?;
-        if receipt.header.embedding.is_none() && artifact.vector_storage.is_deduplicated() {
+        if receipt.header.embedding.is_none()
+            && artifact.vector_storage.is_deduplicated()
+            && !artifact.vector_quantization.drops_raw_vectors()
+        {
             let wanted = BTreeSet::from([candidate.scores.id.as_str()]);
             let mut external = artifact.read_external_embeddings_by_ids(
                 route.segment,

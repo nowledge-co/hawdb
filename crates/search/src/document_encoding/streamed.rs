@@ -155,13 +155,14 @@ pub(crate) struct Receipt {
     pub(crate) needs_chinese: bool,
 }
 
-pub(crate) fn write_binary_frame(
+pub(crate) fn write_binary_frame_with_digest_embedding(
     output: &mut (impl IoWrite + Seek),
     header: Header<'_>,
     body: &mut impl Read,
     source: crate::SearchDocumentBody,
     max_record_bytes: u64,
     control: Control<'_>,
+    digest_embedding: Option<Option<&[f32]>>,
 ) -> Result<Receipt> {
     let bytes = binary_record_len(header, source.bytes)?;
     if bytes > max_record_bytes {
@@ -173,7 +174,8 @@ pub(crate) fn write_binary_frame(
     let start = output.stream_position()?;
     output.write_all(&bytes.to_le_bytes())?;
     output.write_all(&0u64.to_le_bytes())?;
-    let (frame_checksum, receipt) = write_binary_record(output, header, body, source, control)?;
+    let (frame_checksum, receipt) =
+        write_binary_record(output, header, body, source, control, digest_embedding)?;
     let end = output.stream_position()?;
     control.check()?;
     let checksum_offset = start
@@ -192,6 +194,7 @@ pub(crate) fn write_binary_record(
     body: &mut impl Read,
     source: crate::SearchDocumentBody,
     control: Control<'_>,
+    digest_embedding: Option<Option<&[f32]>>,
 ) -> Result<(u64, Receipt)> {
     let _scratch = control
         .memory
@@ -259,8 +262,12 @@ pub(crate) fn write_binary_record(
         frame.write_bytes(value.as_bytes())?;
     }
 
-    write_document_suffix(&mut digest_sink, header.embedding, header.metadata)
-        .map_err(|_| io::Error::other("streamed digest suffix failed"))?;
+    write_document_suffix(
+        &mut digest_sink,
+        digest_embedding.unwrap_or(header.embedding),
+        header.metadata,
+    )
+    .map_err(|_| io::Error::other("streamed digest suffix failed"))?;
     let (digest_bytes, digest_checksum) = digest_sink.finish();
     frame.write_u64(digest_bytes)?;
     frame.write_u64(digest_checksum)?;

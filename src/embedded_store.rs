@@ -397,6 +397,7 @@ pub struct EmbeddedStoreOpenOptions {
     pub externally_owned_search_kinds_reset: bool,
     pub(crate) relational_only_v9_recovery: bool,
     pub(crate) search_storage_format_migration: Option<crate::SearchStorageMigrationOptions>,
+    pub(crate) search_vector_quantization: Option<crate::SearchVectorQuantizationMode>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -466,6 +467,7 @@ impl EmbeddedStoreOpenOptions {
             externally_owned_search_kinds_reset: false,
             relational_only_v9_recovery: false,
             search_storage_format_migration: None,
+            search_vector_quantization: None,
         }
     }
 
@@ -513,6 +515,7 @@ impl EmbeddedStoreOpenOptions {
             externally_owned_search_kinds_reset: false,
             relational_only_v9_recovery: false,
             search_storage_format_migration: None,
+            search_vector_quantization: None,
         }
     }
 
@@ -543,6 +546,7 @@ impl EmbeddedStoreOpenOptions {
             externally_owned_search_kinds_reset: false,
             relational_only_v9_recovery: false,
             search_storage_format_migration: None,
+            search_vector_quantization: None,
         }
     }
 
@@ -581,6 +585,17 @@ impl EmbeddedStoreOpenOptions {
         options: crate::SearchStorageMigrationOptions,
     ) -> Self {
         self.search_storage_format_migration = Some(options);
+        self
+    }
+
+    /// Configures or asserts the expected out-of-core vector quantization mode.
+    /// When set without an authorized startup migration to that mode, opening an
+    /// existing store using a different precision fails closed with `HawDBError::Semantic`.
+    pub fn with_search_vector_quantization(
+        mut self,
+        mode: crate::SearchVectorQuantizationMode,
+    ) -> Self {
+        self.search_vector_quantization = Some(mode);
         self
     }
 
@@ -908,6 +923,38 @@ impl EmbeddedStoreOpenOptions {
                     "search storage format migration applies only to incremental out-of-core search maintenance"
                         .into(),
                 ));
+            }
+        }
+        if let Some(expected_quantization) = self.search_vector_quantization {
+            if self.search_projection_path.is_some()
+                && !expected_quantization.is_default()
+                && matches!(
+                    self.search_projection_open_mode,
+                    SearchProjectionOpenMode::FullResidencyMaintenance
+                )
+            {
+                return Err(HawDBError::Semantic(
+                    "quantized vector modes require IncrementalMaintenance or QualifiedOutOfCore search projection"
+                        .into(),
+                ));
+            }
+            if let Some(migration) = &self.search_storage_format_migration
+                && migration.vector_quantization != expected_quantization
+            {
+                return Err(HawDBError::Semantic(format!(
+                    "search_vector_quantization ({expected_quantization:?}) disagrees with search_storage_format_migration.vector_quantization ({:?})",
+                    migration.vector_quantization
+                )));
+            }
+            if let SearchProjectionOpenMode::IncrementalMaintenance(maintenance) =
+                &self.search_projection_open_mode
+                && !maintenance.build_options.vector_quantization.is_default()
+                && maintenance.build_options.vector_quantization != expected_quantization
+            {
+                return Err(HawDBError::Semantic(format!(
+                    "search_vector_quantization ({expected_quantization:?}) disagrees with IncrementalSearchMaintenanceOptions.build_options.vector_quantization ({:?})",
+                    maintenance.build_options.vector_quantization
+                )));
             }
         }
         let mut schema_owners = BTreeSet::new();
@@ -3109,7 +3156,11 @@ impl EmbeddedStore {
                 maintenance.reader_config.release_mapped_pages_after_search |= release_mapped_pages;
                 options.apply_out_of_core_lexical_query_options(&mut maintenance.reader_config);
                 PreflightedIncrementalSearch::Opened(Box::new(
-                    OutOfCoreSearchProjection::open_incremental(path, maintenance)?,
+                    OutOfCoreSearchProjection::open_incremental_with_expected_quantization(
+                        path,
+                        maintenance,
+                        options.search_vector_quantization,
+                    )?,
                 ))
             }
             _ => PreflightedIncrementalSearch::None,
@@ -3197,6 +3248,15 @@ impl EmbeddedStore {
                     &qualified.qualification,
                     &qualified.expected_identity,
                 )?;
+                if let Some(expected_quantization) = options.search_vector_quantization
+                    && projection.reader.vector_quantization() != expected_quantization
+                {
+                    return Err(HawDBError::Semantic(format!(
+                        "opened search projection uses vector quantization mode {:?}, but {:?} was configured",
+                        projection.reader.vector_quantization(),
+                        expected_quantization
+                    )));
+                }
                 report.search_projection_opened = true;
                 report.search_production_qualification_bound = true;
                 Ok((

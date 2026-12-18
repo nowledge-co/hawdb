@@ -104,51 +104,46 @@ pub(super) fn encoded_len_id_only(count: usize, id_bytes: usize) -> Result<usize
         .ok_or_else(|| HawDBError::Storage("search vector segment head overflows".into()))
 }
 
-/// Encodes ordered `(id, embedding)` rows into an ID-only `HDVSEG03` head
-/// (validating strictly increasing IDs, consistent dimension, and finite
-/// coordinates while omitting the duplicate raw `f32` rows stored in `HDANN002`).
-pub(super) fn encode_id_only_into(
-    rows: &[(&str, &[f32])],
+/// Encodes ordered document `ids` into an ID-only `HDVSEG03` head without
+/// requiring materialized `f32` vectors (used during deduplicated / quantized storage).
+pub(super) fn encode_id_only_ids_into(
+    ids: &[&str],
+    dimension: usize,
     output: &mut Vec<u8>,
     mut checkpoint: impl FnMut() -> Result<()>,
 ) -> Result<()> {
-    let dimension = rows.first().map_or(0, |(_, embedding)| embedding.len());
-    let id_bytes = rows
+    let dimension = if ids.is_empty() { 0 } else { dimension };
+    if !ids.is_empty() && dimension == 0 {
+        return Err(HawDBError::Storage(
+            "search ID-only vector segment requires non-zero dimension".into(),
+        ));
+    }
+    let id_bytes = ids
         .iter()
-        .try_fold(0usize, |total, (id, _)| total.checked_add(id.len()))
+        .try_fold(0usize, |total, id| total.checked_add(id.len()))
         .ok_or_else(|| HawDBError::Storage("search vector segment IDs overflow".into()))?;
-    let head = head_len_id_only(rows.len(), id_bytes)
+    let head = head_len_id_only(ids.len(), id_bytes)
         .ok_or_else(|| HawDBError::Storage("search vector segment head overflows".into()))?;
     let start = output.len();
     output.reserve_exact(head);
     output.extend_from_slice(ID_ONLY_MAGIC);
-    output.extend_from_slice(&checked_u32(rows.len(), "row count")?.to_le_bytes());
+    output.extend_from_slice(&checked_u32(ids.len(), "row count")?.to_le_bytes());
     output.extend_from_slice(&checked_u32(dimension, "dimension")?.to_le_bytes());
     output.extend_from_slice(&checked_u32(head, "head")?.to_le_bytes());
     output.extend_from_slice(&checked_u32(id_bytes, "ID blob")?.to_le_bytes());
     let mut end = 0usize;
-    for (id, _) in rows {
+    for id in ids {
         end += id.len();
         output.extend_from_slice(&checked_u32(end, "ID offset")?.to_le_bytes());
     }
-    for (index, (id, embedding)) in rows.iter().enumerate() {
+    for (index, id) in ids.iter().enumerate() {
         if index.is_multiple_of(64) {
             checkpoint()?;
         }
-        if index != 0 && rows[index - 1].0 >= *id {
+        if index != 0 && ids[index - 1] >= *id {
             return Err(HawDBError::Storage(
                 "search vector segment IDs are not strictly increasing".into(),
             ));
-        }
-        if embedding.is_empty() || embedding.len() != dimension {
-            return Err(HawDBError::Storage(format!(
-                "search document {id} has an invalid embedding dimension"
-            )));
-        }
-        if embedding.iter().any(|value| !value.is_finite()) {
-            return Err(HawDBError::Storage(format!(
-                "search document {id} has a non-finite embedding value"
-            )));
         }
         output.extend_from_slice(id.as_bytes());
     }

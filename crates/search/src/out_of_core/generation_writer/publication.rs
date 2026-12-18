@@ -117,6 +117,7 @@ pub(super) struct PublishGenerationInput<'a> {
     pub(super) vector_payload_bytes: u64,
     pub(super) max_generation_bytes: u64,
     pub(super) storage_format: super::super::SearchOutOfCoreStorageFormat,
+    pub(super) vector_quantization: crate::out_of_core::SearchVectorQuantizationMode,
     pub(super) min_reader_version_floor: Option<u16>,
 }
 
@@ -792,6 +793,7 @@ pub(super) fn install_generation(
         content_encoding: super::super::content_blocks::written_content_encoding(),
         metadata_encoding: input.storage_format.metadata_encoding(),
         vector_storage: input.storage_format.vector_storage_mode(),
+        vector_quantization: input.vector_quantization,
     };
     let objects = new_segment.objects;
     // A compaction whose selected range holds no visible document publishes
@@ -925,6 +927,7 @@ pub(super) fn install_generation(
             .map(|manifest| manifest.dimension)
             .or(input.embedding_dimension),
         vector_scoring: input.vector_scoring,
+        vector_quantization: input.vector_quantization,
         vector_index_binding: input
             .vector_index_descriptor
             .map(crate::vector_index::encode),

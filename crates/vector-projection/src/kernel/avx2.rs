@@ -39,7 +39,6 @@
 // OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 // SOFTWARE.
 
-#[cfg(test)]
 use crate::model::encoded_vector_bytes;
 use crate::model::RaBitQBitWidth;
 
@@ -48,7 +47,6 @@ use std::arch::x86::*;
 #[cfg(target_arch = "x86_64")]
 use std::arch::x86_64::*;
 
-#[cfg(test)]
 pub(super) fn score_codes(codes: &[u8], query: &[f32], bit_width: RaBitQBitWidth) -> f32 {
     // Keep this function pointer safe even if called without select_kernel.
     assert!(super::avx2_available());

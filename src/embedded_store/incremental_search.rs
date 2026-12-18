@@ -428,6 +428,12 @@ impl IncrementalSearchMaintenanceOptions {
         self
     }
 
+    /// Configures the vector quantization mode for incremental search writes.
+    pub fn with_vector_quantization(mut self, mode: crate::SearchVectorQuantizationMode) -> Self {
+        self.build_options.vector_quantization = mode;
+        self
+    }
+
     pub(super) fn validate(&self) -> Result<()> {
         if self.batch_publish.is_some()
             && self.projection_durability != SearchProjectionDurability::AtCheckpoint
@@ -628,12 +634,13 @@ pub(super) struct PreflightedIncrementalSearchMigration {
 
 impl PreflightedIncrementalSearchMigration {
     pub(super) fn execute(
-        self,
+        mut self,
     ) -> Result<(
         OutOfCoreSearchProjection,
         crate::SearchStorageMigrationReport,
     )> {
         let (reader, report) = self.migration.execute()?;
+        self.options.build_options.vector_quantization = reader.vector_quantization();
         let deferred_sync = DeferredProjectionSync::register(&self.path, &self.options)?;
         if let Some(sync) = &deferred_sync {
             // The migrated generation is the durable baseline (see
@@ -703,6 +710,14 @@ impl OutOfCoreSearchProjection {
         path: &Path,
         options: IncrementalSearchMaintenanceOptions,
     ) -> Result<Self> {
+        Self::open_incremental_with_expected_quantization(path, options, None)
+    }
+
+    pub(super) fn open_incremental_with_expected_quantization(
+        path: &Path,
+        mut options: IncrementalSearchMaintenanceOptions,
+        expected_quantization: Option<crate::SearchVectorQuantizationMode>,
+    ) -> Result<Self> {
         options.validate()?;
         let reader = SearchOutOfCoreReader::open_with_source_policy(
             path,
@@ -713,6 +728,19 @@ impl OutOfCoreSearchProjection {
             )?
             .with_max_document_tokens(options.build_options.lexical_max_document_tokens),
         )?;
+        let actual_quantization = reader.vector_quantization();
+        let configured_quantization = expected_quantization.or_else(|| {
+            (!options.build_options.vector_quantization.is_default())
+                .then_some(options.build_options.vector_quantization)
+        });
+        if let Some(requested) = configured_quantization
+            && requested != actual_quantization
+        {
+            return Err(HawDBError::Semantic(format!(
+                "opened search projection uses vector quantization mode {actual_quantization:?}, but {requested:?} was configured without authorized startup migration"
+            )));
+        }
+        options.build_options.vector_quantization = actual_quantization;
         let deferred_sync = DeferredProjectionSync::register(path, &options)?;
         if let Some(sync) = &deferred_sync {
             // The opened generation is the baseline: make it durable and record

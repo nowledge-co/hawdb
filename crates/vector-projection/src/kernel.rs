@@ -97,7 +97,6 @@ fn select_neon() -> Result<ScanKernel> {
 /// and candidate ordering/membership across platforms.
 /// RaBitQ reconstruction parameters are applied by the scan layer because they
 /// vary per vector.
-#[cfg(test)]
 pub(crate) fn score_codes(codes: &[u8], query: &[f32], bit_width: RaBitQBitWidth) -> f32 {
     match bit_width {
         RaBitQBitWidth::One => score_scalar::<false>(codes, query),
@@ -206,10 +205,8 @@ pub(crate) trait SegmentScorerConsumer<R> {
     fn consume<F: FnMut(&[u8], &[f32]) -> f32>(self, scorer: F) -> R;
 }
 
-#[cfg(test)]
 pub(crate) type ScoreFunction = fn(&[u8], &[f32], RaBitQBitWidth) -> f32;
 
-#[cfg(test)]
 pub(crate) fn score_function(_kernel: ScanKernel) -> ScoreFunction {
     #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
     if _kernel == ScanKernel::Avx2 {

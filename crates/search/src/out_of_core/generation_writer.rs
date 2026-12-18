@@ -161,6 +161,7 @@ pub struct SearchOutOfCoreGenerationBuildOptions {
     pub vector_backend: Option<hawdb_core::VectorIndexBackend>,
     #[cfg(feature = "vector-search")]
     pub rabitq_bit_width: hawdb_vector_projection::RaBitQBitWidth,
+    pub vector_quantization: crate::out_of_core::SearchVectorQuantizationMode,
     pub source_graph_commit_epoch: Option<u64>,
     pub import_source_graph_commit_epoch: Option<u64>,
     pub embedding_manifest: Option<SearchEmbeddingManifest>,
@@ -213,6 +214,7 @@ impl Default for SearchOutOfCoreGenerationBuildOptions {
             vector_backend: Some(Default::default()),
             #[cfg(feature = "vector-search")]
             rabitq_bit_width: hawdb_vector_projection::RaBitQBitWidth::default(),
+            vector_quantization: crate::out_of_core::SearchVectorQuantizationMode::default(),
             source_graph_commit_epoch: None,
             import_source_graph_commit_epoch: None,
             embedding_manifest: None,
@@ -282,6 +284,13 @@ impl SearchOutOfCoreGenerationBuildReport {
     }
 }
 
+#[cfg(feature = "vector-search")]
+struct RawQuantizedCompactionState {
+    sources: Vec<Option<super::vector_reader::QuantizedFileSource>>,
+    spill_path: context_memory::OwnedPath,
+    spill_writer: Option<BufWriter<File>>,
+}
+
 /// Builds an immutable search generation without retaining the full document corpus.
 ///
 /// Documents must be pushed in strictly increasing UTF-8 ID order. The writer
@@ -318,6 +327,8 @@ pub struct SearchOutOfCoreGenerationWriter {
     mutations: Option<delta::mutation::Prepared>,
     #[cfg(feature = "vector-search")]
     incremental_diskann: Option<diskann::IncrementalDiskAnnPlan>,
+    #[cfg(feature = "vector-search")]
+    raw_quantized_compaction: Option<RawQuantizedCompactionState>,
     poisoned: bool,
     needs_chinese_analyzer: bool,
     task_context: RuntimeTaskContext,
@@ -362,6 +373,22 @@ impl SearchOutOfCoreGenerationWriter {
         self
     }
 
+    pub fn with_vector_quantization(
+        mut self,
+        vector_quantization: super::SearchVectorQuantizationMode,
+    ) -> Self {
+        self.options.set_vector_quantization(vector_quantization);
+        if let Some(floor) = vector_quantization.min_reader_version() {
+            let next_floor = self
+                .options
+                .min_reader_version_floor()
+                .unwrap_or(0)
+                .max(floor);
+            self.options.set_min_reader_version_floor(next_floor);
+        }
+        self
+    }
+
     pub(in crate::out_of_core) fn expect_active_generation(&mut self, generation: u64) {
         self.expected_active_generation = Some(generation);
     }
@@ -403,6 +430,69 @@ impl SearchOutOfCoreGenerationWriter {
             plan.record_inserted(&self.memory)?;
         }
         Ok(())
+    }
+
+    #[cfg(feature = "vector-search")]
+    pub(super) fn enable_raw_quantized_compaction(
+        &mut self,
+        sources: Vec<Option<super::vector_reader::QuantizedFileSource>>,
+    ) -> Result<()> {
+        if self.raw_quantized_compaction.is_some() {
+            return Ok(());
+        }
+        let spill_path = context_memory::OwnedPath::join(
+            &self.stage.path,
+            Path::new("compaction-quantized.bin"),
+            &self.memory,
+            &self.task_context,
+        )?;
+        let spill_file = OpenOptions::new()
+            .create_new(true)
+            .read(true)
+            .write(true)
+            .open(&spill_path)?;
+        let spill_writer = Some(BufWriter::with_capacity(SPOOL_BUFFER_BYTES, spill_file));
+        self.raw_quantized_compaction = Some(RawQuantizedCompactionState {
+            sources,
+            spill_path,
+            spill_writer,
+        });
+        Ok(())
+    }
+
+    #[cfg(feature = "vector-search")]
+    pub(super) fn record_raw_quantized_source(
+        &mut self,
+        local_segment_index: u32,
+        vector_ordinal: Option<u64>,
+    ) -> Result<()> {
+        if let Some(state) = self.raw_quantized_compaction.as_mut() {
+            let writer = state.spill_writer.as_mut().ok_or_else(|| {
+                HawDBError::Storage("raw quantized compaction spill is already closed".into())
+            })?;
+            self.stage.reserve_additional_disk(12)?;
+            if let Some(ordinal) = vector_ordinal {
+                writer.write_all(&local_segment_index.to_le_bytes())?;
+                writer.write_all(&ordinal.to_le_bytes())?;
+                self.vector_document_count += 1;
+            } else {
+                writer.write_all(&u32::MAX.to_le_bytes())?;
+                writer.write_all(&u64::MAX.to_le_bytes())?;
+            }
+        }
+        Ok(())
+    }
+
+    #[cfg(feature = "vector-search")]
+    pub(super) fn raw_quantized_sources(
+        &self,
+    ) -> Option<(
+        &std::path::Path,
+        &[Option<super::vector_reader::QuantizedFileSource>],
+    )> {
+        self.raw_quantized_compaction
+            .as_ref()
+            .map(|state| (state.spill_path.as_ref(), state.sources.as_slice()))
     }
 
     pub(in crate::out_of_core) fn check_expected_active_generation(&self) -> Result<()> {
@@ -668,6 +758,8 @@ impl SearchOutOfCoreGenerationWriter {
             mutations: None,
             #[cfg(feature = "vector-search")]
             incremental_diskann: None,
+            #[cfg(feature = "vector-search")]
+            raw_quantized_compaction: None,
             poisoned: false,
             needs_chinese_analyzer: false,
             task_context,
@@ -1063,6 +1155,12 @@ impl SearchOutOfCoreGenerationWriter {
             &self.memory,
         )?);
         self.spool_memory.take();
+        #[cfg(feature = "vector-search")]
+        if let Some(state) = self.raw_quantized_compaction.as_mut()
+            && let Some(mut writer) = state.spill_writer.take()
+        {
+            writer.flush()?;
+        }
         Ok(())
     }
 
@@ -1098,6 +1196,18 @@ impl SearchOutOfCoreGenerationWriter {
             return Err(HawDBError::Storage(
                 "cannot finish a poisoned search generation writer".to_string(),
             ));
+        }
+        if self
+            .options
+            .vector_quantization
+            .requires_compact_deduplicated()
+            && self.options.storage_format()
+                != super::SearchOutOfCoreStorageFormat::CompactDeduplicated
+        {
+            return Err(HawDBError::Semantic(format!(
+                "vector quantization mode {:?} requires SearchOutOfCoreStorageFormat::CompactDeduplicated",
+                self.options.vector_quantization
+            )));
         }
         self.seal_input_spool()?;
         checkpoint(&self.task_context)?;
@@ -1288,6 +1398,7 @@ impl SearchOutOfCoreGenerationWriter {
             vector_payload_bytes: segment_output.vector_payload_bytes,
             max_generation_bytes: self.options.max_generation_bytes.get(),
             storage_format: self.options.storage_format(),
+            vector_quantization: self.options.vector_quantization,
             min_reader_version_floor: self.options.min_reader_version_floor(),
         };
         let published = match presealed {
@@ -1447,7 +1558,19 @@ impl SearchOutOfCoreGenerationWriter {
     ) -> Result<GenerationArtifacts> {
         let mut vectors = VectorArtifactBuilder::new(self, generation)?;
         let storage_format = self.options.storage_format();
-        let id_only_vectors = storage_format.uses_deduplicated_vectors() && vectors.uses_diskann();
+        if self
+            .options
+            .vector_quantization
+            .requires_compact_deduplicated()
+            && storage_format != super::SearchOutOfCoreStorageFormat::CompactDeduplicated
+        {
+            return Err(HawDBError::Semantic(format!(
+                "vector quantization mode {:?} requires CompactDeduplicated storage format",
+                self.options.vector_quantization
+            )));
+        }
+        let id_only_vectors = storage_format.uses_deduplicated_vectors()
+            && (vectors.uses_diskann() || self.options.vector_quantization.drops_raw_vectors());
         let mut segments = SegmentArtifactBuilder::new_with_context(
             &self.stage.path,
             generation,
@@ -1457,7 +1580,16 @@ impl SearchOutOfCoreGenerationWriter {
             self.task_context.clone(),
         )?
         .with_storage_format(storage_format)
-        .with_id_only_vectors(id_only_vectors);
+        .with_id_only_vectors(id_only_vectors)
+        .with_embedding_dimension(self.embedding_dimension);
+        #[cfg(feature = "vector-search")]
+        let mut quantized_reader = match self.raw_quantized_compaction.as_ref() {
+            Some(state) => Some(std::io::BufReader::with_capacity(
+                SPOOL_BUFFER_BYTES,
+                File::open(&state.spill_path)?,
+            )),
+            None => None,
+        };
         let mut completed = None;
         let lexical_config = LexicalProjectionConfig {
             max_manifest_bytes: self.max_lexical_manifest_bytes,
@@ -1485,6 +1617,50 @@ impl SearchOutOfCoreGenerationWriter {
                 |consume| {
                     scan(&mut |ordinal, document| {
                         consume(ordinal, &document)?;
+                        #[cfg(feature = "vector-search")]
+                        if let Some(reader) = quantized_reader.as_mut() {
+                            use std::io::Read as _;
+                            let mut entry = [0u8; 12];
+                            reader.read_exact(&mut entry)?;
+                            let seg_idx = u32::from_le_bytes(entry[..4].try_into().unwrap());
+                            let vec_ord = u64::from_le_bytes(entry[4..12].try_into().unwrap());
+                            if seg_idx != u32::MAX {
+                                let source = self
+                                    .raw_quantized_compaction
+                                    .as_ref()
+                                    .and_then(|state| state.sources.get(seg_idx as usize))
+                                    .and_then(Option::as_ref)
+                                    .ok_or_else(|| HawDBError::SearchProjectionIntegrity {
+                                        detail: format!(
+                                            "missing RaBitQ projection for segment {seg_idx}"
+                                        ),
+                                        artifact: None,
+                                    })?;
+                                let raw = source
+                                    .read_raw_quantized_by_id(vec_ord)
+                                    .map_err(|err| {
+                                        crate::rabitq_projection::map_projection_error(
+                                            err,
+                                            "compaction RaBitQ read",
+                                        )
+                                    })?
+                                    .ok_or_else(|| HawDBError::SearchProjectionIntegrity {
+                                        detail: format!(
+                                            "missing pre-quantized vector ordinal {vec_ord}"
+                                        ),
+                                        artifact: None,
+                                    })?;
+                                vectors.push_raw_quantized(Some((
+                                    raw.scale,
+                                    raw.offset,
+                                    raw.original_norm,
+                                    raw.codes,
+                                )))?;
+                                return segments.push_record_with_vector(ordinal, document, true);
+                            }
+                            vectors.push_raw_quantized(None)?;
+                            return segments.push_record_with_vector(ordinal, document, false);
+                        }
                         vectors.push_embedding(document.header.embedding.as_deref())?;
                         segments.push_record(ordinal, document)
                     })?;
@@ -1697,10 +1873,11 @@ impl SearchOutOfCoreGenerationWriter {
                 &self.memory,
                 &self.task_context,
             )?,
-            None => spool::write_binary_frame_with_context(
+            None => spool::write_binary_frame_with_quantization(
                 spool,
                 document.header(),
                 &document.content,
+                self.options.vector_quantization,
                 &mut documents_digest,
                 &self.memory,
                 &self.task_context,

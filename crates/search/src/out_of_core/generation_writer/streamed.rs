@@ -100,13 +100,20 @@ impl SearchOutOfCoreGenerationWriter {
                     ..Control::default()
                 };
                 if binary_spool {
-                    streamed::write_binary_frame(
+                    let mut emb_scratch = Vec::new();
+                    let digest_emb = super::spool::canonical_digest_embedding(
+                        header.header().embedding,
+                        self.options.vector_quantization,
+                        &mut emb_scratch,
+                    );
+                    streamed::write_binary_frame_with_digest_embedding(
                         &mut output,
                         header.header(),
                         &mut input,
                         source,
                         self.options.max_record_bytes.get(),
                         control,
+                        Some(digest_emb),
                     )?
                 } else {
                     streamed::write_frame(

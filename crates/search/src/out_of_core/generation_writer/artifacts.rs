@@ -74,6 +74,7 @@ pub(super) struct SegmentArtifactBuilder<'a> {
     metadata_file: File,
     vector_file: File,
     documents: Vec<SegmentDocument>,
+    document_has_external_vector: Vec<bool>,
     memory: BuildMemory,
     task: RuntimeTaskContext,
     segment_encoded_bytes: u64,
@@ -85,6 +86,7 @@ pub(super) struct SegmentArtifactBuilder<'a> {
     next_vector_ordinal: u64,
     storage_format: super::super::SearchOutOfCoreStorageFormat,
     id_only_vectors: bool,
+    embedding_dimension: Option<usize>,
     next_document_ordinal: u64,
     descriptor_working_bytes: u64,
     peak_segment_document_count: usize,
@@ -196,6 +198,7 @@ impl<'a> SegmentArtifactBuilder<'a> {
                 .open(&paths.metadata)?,
             vector_file: File::create(&paths.vector)?,
             documents,
+            document_has_external_vector: Vec::with_capacity(segment_target_documents()),
             memory,
             task,
             segment_encoded_bytes: 0,
@@ -207,6 +210,7 @@ impl<'a> SegmentArtifactBuilder<'a> {
             next_vector_ordinal: 0,
             storage_format: super::super::SearchOutOfCoreStorageFormat::default(),
             id_only_vectors: false,
+            embedding_dimension: None,
             next_document_ordinal: 0,
             descriptor_working_bytes: 0,
             peak_segment_document_count: 0,
@@ -228,6 +232,11 @@ impl<'a> SegmentArtifactBuilder<'a> {
 
     pub(super) fn with_id_only_vectors(mut self, id_only_vectors: bool) -> Self {
         self.id_only_vectors = id_only_vectors;
+        self
+    }
+
+    pub(super) fn with_embedding_dimension(mut self, embedding_dimension: Option<usize>) -> Self {
+        self.embedding_dimension = embedding_dimension;
         self
     }
 
@@ -279,7 +288,7 @@ impl<'a> SegmentArtifactBuilder<'a> {
 
     #[cfg(test)]
     pub(super) fn push_admitted(&mut self, ordinal: u64, document: AdmittedDocument) -> Result<()> {
-        self.push_document(ordinal, SegmentDocument::Owned(document))
+        self.push_document(ordinal, SegmentDocument::Owned(document), false)
     }
 
     pub(super) fn push_record(
@@ -287,20 +296,40 @@ impl<'a> SegmentArtifactBuilder<'a> {
         ordinal: u64,
         document: super::spool::SpoolRecord,
     ) -> Result<()> {
+        self.push_record_with_vector(ordinal, document, false)
+    }
+
+    pub(super) fn push_record_with_vector(
+        &mut self,
+        ordinal: u64,
+        document: super::spool::SpoolRecord,
+        has_external_vector: bool,
+    ) -> Result<()> {
         self.push_document(
             ordinal,
             SegmentDocument::Spool(crate::build_memory::shared::Shared::new(document)),
+            has_external_vector,
         )
     }
 
-    fn push_document(&mut self, ordinal: u64, document: SegmentDocument) -> Result<()> {
+    fn push_document(
+        &mut self,
+        ordinal: u64,
+        document: SegmentDocument,
+        has_external_vector: bool,
+    ) -> Result<()> {
         self.check_healthy()?;
-        let result = self.push_inner(ordinal, document);
+        let result = self.push_inner(ordinal, document, has_external_vector);
         self.failed = result.is_err();
         result
     }
 
-    fn push_inner(&mut self, ordinal: u64, document: SegmentDocument) -> Result<()> {
+    fn push_inner(
+        &mut self,
+        ordinal: u64,
+        document: SegmentDocument,
+        has_external_vector: bool,
+    ) -> Result<()> {
         checkpoint(&self.task)?;
         if ordinal != self.next_document_ordinal {
             return Err(HawDBError::Storage(format!(
@@ -327,8 +356,16 @@ impl<'a> SegmentArtifactBuilder<'a> {
         }
         self.segment_encoded_bytes = self.segment_encoded_bytes.saturating_add(encoded_bytes);
         self.documents.push(document);
+        self.document_has_external_vector.push(has_external_vector);
         self.next_document_ordinal = next_document_ordinal;
         Ok(())
+    }
+
+    fn doc_has_external_vector(&self, idx: usize) -> bool {
+        self.document_has_external_vector
+            .get(idx)
+            .copied()
+            .unwrap_or(false)
     }
 
     fn flush_segment(&mut self) -> Result<()> {
@@ -412,10 +449,11 @@ impl<'a> SegmentArtifactBuilder<'a> {
 
         let vector_ordinal_base = self.next_vector_ordinal;
         let metadata = if self.storage_format.uses_metadata_blocks() {
-            super::super::metadata_blocks::append_segment(
+            super::super::metadata_blocks::append_segment_with_vector_flags(
                 &mut self.metadata_file,
                 &mut self.metadata_offset,
                 &self.documents,
+                &self.document_has_external_vector,
                 vector_ordinal_base,
                 super::super::metadata_blocks::AppendMetadataLimits {
                     max_uncompressed_bytes: self.options.max_segment_uncompressed_bytes.get(),
@@ -455,7 +493,10 @@ impl<'a> SegmentArtifactBuilder<'a> {
         let vector_count = self
             .documents
             .iter()
-            .filter(|document| document.header().embedding.is_some())
+            .enumerate()
+            .filter(|(idx, document)| {
+                document.header().embedding.is_some() || self.doc_has_external_vector(*idx)
+            })
             .count();
         self.next_vector_ordinal = vector_ordinal_base.saturating_add(vector_count as u64);
         let (vector_payload, vector_memory) = self.encode_vector_payload(segment_id)?;
@@ -491,6 +532,7 @@ impl<'a> SegmentArtifactBuilder<'a> {
             .peak_segment_encoded_bytes
             .max(self.segment_encoded_bytes);
         self.documents.clear();
+        self.document_has_external_vector.clear();
         self.segment_encoded_bytes = 0;
         Ok(())
     }
@@ -540,8 +582,9 @@ impl<'a> SegmentArtifactBuilder<'a> {
             .max_segment_uncompressed_bytes
             .get()
             .min(self.options.max_segment_compressed_bytes.get());
-        postings::encode_with_format(
+        postings::encode_with_format_and_vector_flags(
             &self.documents,
+            &self.document_has_external_vector,
             Some(postings::EncodeAdmission {
                 scratch: &self.memory.spool,
                 payload: &self.memory.retained,
@@ -557,6 +600,66 @@ impl<'a> SegmentArtifactBuilder<'a> {
     fn encode_vector_payload(&self, segment_id: u64) -> Result<(Vec<u8>, QueryMemoryLease)> {
         checkpoint(&self.task)?;
         let mut rows_memory = self.memory.spool.reserve(0)?;
+        let limit = self
+            .options
+            .max_segment_uncompressed_bytes
+            .get()
+            .min(self.options.max_segment_compressed_bytes.get());
+        if self.id_only_vectors {
+            let mut ids = Vec::new();
+            reserve_capacity(&mut ids, self.documents.len(), &mut rows_memory)?;
+            let mut id_bytes = 0usize;
+            let mut seen_dimension = None;
+            for (idx, document) in self.documents.iter().enumerate() {
+                let header = document.header();
+                if header.embedding.is_some() || self.doc_has_external_vector(idx) {
+                    id_bytes = id_bytes
+                        .checked_add(header.id.len())
+                        .ok_or_else(|| HawDBError::Storage("search vector IDs overflow".into()))?;
+                    if let Some(embedding) = header.embedding {
+                        if embedding.is_empty()
+                            || seen_dimension.is_some_and(|dim| dim != embedding.len())
+                        {
+                            return Err(HawDBError::Storage(format!(
+                                "search document {} has an invalid embedding dimension",
+                                header.id
+                            )));
+                        }
+                        if embedding.iter().any(|value| !value.is_finite()) {
+                            return Err(HawDBError::Storage(format!(
+                                "search document {} has a non-finite embedding value",
+                                header.id
+                            )));
+                        }
+                        seen_dimension = Some(embedding.len());
+                    }
+                    ids.push(header.id);
+                }
+            }
+            let dimension = seen_dimension.or(self.embedding_dimension).unwrap_or(0);
+            let length = super::super::vector_segment::encoded_len_id_only(ids.len(), id_bytes)?;
+            if length as u64 > limit {
+                return Err(HawDBError::Storage(format!(
+                    "search generation vector segment {segment_id} requires {length} stored bytes, exceeding {limit}"
+                )));
+            }
+            let mut payload_memory = self.memory.retained.reserve(0)?;
+            let mut payload = Vec::new();
+            reserve_capacity(&mut payload, length, &mut payload_memory)?;
+            super::super::vector_segment::encode_id_only_ids_into(
+                &ids,
+                dimension,
+                &mut payload,
+                || checkpoint(&self.task),
+            )?;
+            if payload.len() != length {
+                return Err(HawDBError::Storage(
+                    "search vector segment encoding did not match its admitted length".into(),
+                ));
+            }
+            return Ok((payload, payload_memory));
+        }
+
         let mut rows = Vec::new();
         reserve_capacity(&mut rows, self.documents.len(), &mut rows_memory)?;
         let mut id_bytes = 0usize;
@@ -571,16 +674,7 @@ impl<'a> SegmentArtifactBuilder<'a> {
                 rows.push((header.id, embedding));
             }
         }
-        let length = if self.id_only_vectors {
-            super::super::vector_segment::encoded_len_id_only(rows.len(), id_bytes)?
-        } else {
-            super::super::vector_segment::encoded_len(rows.len(), id_bytes, dimension)?
-        };
-        let limit = self
-            .options
-            .max_segment_uncompressed_bytes
-            .get()
-            .min(self.options.max_segment_compressed_bytes.get());
+        let length = super::super::vector_segment::encoded_len(rows.len(), id_bytes, dimension)?;
         if length as u64 > limit {
             return Err(HawDBError::Storage(format!(
                 "search generation vector segment {segment_id} requires {length} stored bytes, exceeding {limit}"
@@ -589,15 +683,7 @@ impl<'a> SegmentArtifactBuilder<'a> {
         let mut payload_memory = self.memory.retained.reserve(0)?;
         let mut payload = Vec::new();
         reserve_capacity(&mut payload, length, &mut payload_memory)?;
-        if self.id_only_vectors {
-            super::super::vector_segment::encode_id_only_into(&rows, &mut payload, || {
-                checkpoint(&self.task)
-            })?;
-        } else {
-            super::super::vector_segment::encode_into(&rows, &mut payload, || {
-                checkpoint(&self.task)
-            })?;
-        }
+        super::super::vector_segment::encode_into(&rows, &mut payload, || checkpoint(&self.task))?;
         if payload.len() != length {
             return Err(HawDBError::Storage(
                 "search vector segment encoding did not match its admitted length".into(),

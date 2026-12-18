@@ -114,6 +114,56 @@ impl VectorStorageMode {
     }
 }
 
+/// Precision / quantization mode for out-of-core vector artifacts.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SearchVectorQuantizationMode {
+    /// Default exact `f32` storage (compatible with selector v1..v6).
+    #[default]
+    Float32,
+    /// `HDANN003` separated DiskANN adjacency + embedded 4-bit `SKRQBF01`
+    /// (mapped prefix) + unmapped `f16` raw vectors read on demand via
+    /// `pread` (selector v7; requires `CompactDeduplicated`).
+    #[serde(rename = "float16_diskann_rabitq")]
+    Float16DiskAnnRaBitQ,
+    /// 4-bit `SKRQBF01` only without retained raw `f32`/`f16` vectors
+    /// (selector v8; requires `CompactDeduplicated`, irreversible raw drop).
+    #[serde(rename = "rabitq_4bit_only")]
+    RaBitQ4BitOnly,
+}
+
+impl SearchVectorQuantizationMode {
+    pub fn is_default(&self) -> bool {
+        *self == Self::Float32
+    }
+
+    pub fn requires_compact_deduplicated(self) -> bool {
+        self != Self::Float32
+    }
+
+    pub fn drops_raw_vectors(self) -> bool {
+        self == Self::RaBitQ4BitOnly
+    }
+
+    pub fn rank(self) -> u8 {
+        match self {
+            Self::Float32 => 0,
+            Self::Float16DiskAnnRaBitQ => 1,
+            Self::RaBitQ4BitOnly => 2,
+        }
+    }
+
+    pub fn min_reader_version(self) -> Option<u16> {
+        match self {
+            Self::Float32 => None,
+            Self::Float16DiskAnnRaBitQ => {
+                Some(manifest_version::QUANTIZED_F16_DISKANN_RABITQ_VERSION)
+            }
+            Self::RaBitQ4BitOnly => Some(manifest_version::QUANTIZED_RABITQ_4BIT_ONLY_VERSION),
+        }
+    }
+}
+
 /// Configuration for pre-ready startup search storage format migration.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SearchStorageMigrationOptions {
@@ -122,6 +172,12 @@ pub struct SearchStorageMigrationOptions {
     /// Explicit host authorization required whenever the migration raises
     /// `min_reader_version` (one-way upgrade for older reader binaries).
     pub authorize_one_way_upgrade: bool,
+    /// Desired vector quantization mode for the rewritten generation.
+    pub vector_quantization: SearchVectorQuantizationMode,
+    /// Explicit host authorization required to transition to
+    /// [`SearchVectorQuantizationMode::RaBitQ4BitOnly`], which irreversibly drops
+    /// raw `f32`/`f16` vectors.
+    pub authorize_lossy_vector_drop: bool,
     /// Optional build options override; manifest metadata (epochs, embedding
     /// manifest, vector index descriptor, scoring, analyzer lexicon) is
     /// preserved from the opened source generation.
@@ -136,8 +192,20 @@ impl SearchStorageMigrationOptions {
         Self {
             target_format,
             authorize_one_way_upgrade,
+            vector_quantization: SearchVectorQuantizationMode::default(),
+            authorize_lossy_vector_drop: false,
             build_options: SearchOutOfCoreGenerationBuildOptions::default(),
         }
+    }
+
+    pub fn with_vector_quantization(mut self, mode: SearchVectorQuantizationMode) -> Self {
+        self.vector_quantization = mode;
+        self
+    }
+
+    pub fn with_authorize_lossy_vector_drop(mut self, authorize: bool) -> Self {
+        self.authorize_lossy_vector_drop = authorize;
+        self
     }
 }
 
@@ -199,6 +267,27 @@ pub(super) fn set_before_publish_hook(hook: impl FnOnce() -> Result<()> + 'stati
 #[cfg(test)]
 pub(super) fn set_after_publish_hook(hook: impl FnOnce() -> Result<()> + 'static) {
     AFTER_PUBLISH_HOOK.with(|slot| *slot.borrow_mut() = Some(Box::new(hook)));
+}
+
+pub(in crate::out_of_core) fn source_vector_quantization(
+    manifest: &SearchOutOfCoreManifestBody,
+) -> SearchVectorQuantizationMode {
+    let mut mode = manifest.vector_quantization;
+    for segment in &manifest.segments {
+        if segment.vector_quantization.rank() > mode.rank() {
+            mode = segment.vector_quantization;
+        }
+    }
+    if manifest.min_reader_version >= manifest_version::QUANTIZED_RABITQ_4BIT_ONLY_VERSION
+        && mode.rank() < SearchVectorQuantizationMode::RaBitQ4BitOnly.rank()
+    {
+        mode = SearchVectorQuantizationMode::RaBitQ4BitOnly;
+    } else if manifest.min_reader_version >= manifest_version::QUANTIZED_F16_DISKANN_RABITQ_VERSION
+        && mode.rank() < SearchVectorQuantizationMode::Float16DiskAnnRaBitQ.rank()
+    {
+        mode = SearchVectorQuantizationMode::Float16DiskAnnRaBitQ;
+    }
+    mode
 }
 
 pub(in crate::out_of_core) fn source_storage_format(
@@ -485,18 +574,43 @@ pub fn preflight_startup_storage_migration(
     let previous_generation = reader.manifest.generation;
     let previous_disk_bytes = manifest_artifact_bytes(&reader.manifest);
     let target = options.target_format;
-    let target_min_version = target.min_reader_version();
+    let target_quantization = options.vector_quantization;
+    if target_quantization.requires_compact_deduplicated()
+        && target != SearchOutOfCoreStorageFormat::CompactDeduplicated
+    {
+        return Err(HawDBError::Semantic(format!(
+            "vector quantization mode {target_quantization:?} requires SearchOutOfCoreStorageFormat::CompactDeduplicated (got {target:?})"
+        )));
+    }
+    let target_min_version = target
+        .min_reader_version()
+        .max(target_quantization.min_reader_version().unwrap_or(0));
     let source_format = source_storage_format(&reader.manifest);
+    let source_quantization = source_vector_quantization(&reader.manifest);
 
     // Compare storage format profiles independently of orthogonal selector
     // features (such as V4 value-summary descriptors, #1746) so an existing
     // V4 `Compatible` projection is not misclassified as a downgrade. Refuse
-    // any format-profile downgrade before creating a stage or mutating disk,
-    // even when the source contains pending mutation runs.
+    // any format-profile or quantization downgrade before creating a stage or
+    // mutating disk, even when the source contains pending mutation runs.
     if target.format_rank() < source_format.format_rank() {
         return Err(HawDBError::Execution(format!(
             "cannot downgrade search storage format from {source_format:?} (selector version {previous_min_reader_version}) to {target:?} (version {target_min_version}); migrations support upgrades and same-format compaction only"
         )));
+    }
+    if target_quantization.rank() < source_quantization.rank() {
+        return Err(HawDBError::Semantic(format!(
+            "cannot downgrade vector quantization mode from {source_quantization:?} (selector version {previous_min_reader_version}) to {target_quantization:?} (version {target_min_version}); upgrades and same-mode compaction only"
+        )));
+    }
+    if target_quantization == SearchVectorQuantizationMode::RaBitQ4BitOnly
+        && source_quantization != SearchVectorQuantizationMode::RaBitQ4BitOnly
+        && !options.authorize_lossy_vector_drop
+    {
+        return Err(HawDBError::Semantic(
+            "migrating to rabitq_4bit_only irreversibly drops raw vectors and requires authorize_lossy_vector_drop=true"
+                .to_string(),
+        ));
     }
 
     // Require the selector's `min_reader_version` to already satisfy an
@@ -504,12 +618,20 @@ pub fn preflight_startup_storage_migration(
     // can never short-circuit while the selector floor is still at a legacy
     // version (which would skip upgrade authorization and let subsequent
     // ordinary writes inherit the old Compatible profile).
-    let version_meets_target = target == SearchOutOfCoreStorageFormat::Compatible
+    let version_meets_target = (target == SearchOutOfCoreStorageFormat::Compatible
+        && target_quantization == SearchVectorQuantizationMode::Float32)
         || previous_min_reader_version >= target_min_version;
+    let quantization_matches = reader.manifest.vector_quantization == target_quantization
+        && reader
+            .manifest
+            .segments
+            .iter()
+            .all(|segment| segment.vector_quantization == target_quantization);
     let resident_snapshot_cleaned = target != SearchOutOfCoreStorageFormat::CompactDeduplicated
         || (reader.manifest.resident_snapshot.is_none()
             && reader.manifest.resident_snapshot_absent);
     let already_migrated = version_meets_target
+        && quantization_matches
         && resident_snapshot_cleaned
         && reader.manifest.mutation_runs.is_empty()
         && reader.manifest.segments.iter().all(|segment| {
@@ -567,6 +689,7 @@ impl SearchOutOfCoreReader {
             self.lexical_source_policy.max_document_source_bytes();
         build_options.lexical_max_document_tokens =
             self.lexical_source_policy.max_document_tokens();
+        build_options.vector_quantization = options.vector_quantization;
 
         let mut writer = SearchOutOfCoreGenerationWriter::create_with_context(
             &self.root,
@@ -582,13 +705,19 @@ impl SearchOutOfCoreReader {
         // reader's pinned generation under the caller-held exclusive lease.
         writer.expect_active_generation(previous_generation);
         // Pin the upgraded storage profile's minimum reader version (`v5` for
-        // `MetadataBlocks`, `v6` for `CompactDeduplicated`). For `Compatible`
-        // (`<= v4`), `min_reader_version` follows the existing `#1763`/`#1746`
-        // feature contract derived from the rewritten segments' descriptors so
-        // selectors remain strictly V4-compatible without an unpersistable
-        // synthetic floor.
-        if target != SearchOutOfCoreStorageFormat::Compatible {
-            writer.set_min_reader_version_floor(target.min_reader_version());
+        // `MetadataBlocks`, `v6` for `CompactDeduplicated`, `v7` for
+        // `Float16DiskAnnRaBitQ`, `v8` for `RaBitQ4BitOnly`). For `Compatible`
+        // (`<= v4`, `Float32`), `min_reader_version` follows `#1763`/`#1746`.
+        let floor_version = target.min_reader_version().max(
+            options
+                .vector_quantization
+                .min_reader_version()
+                .unwrap_or(0),
+        );
+        if target != SearchOutOfCoreStorageFormat::Compatible
+            || options.vector_quantization != SearchVectorQuantizationMode::Float32
+        {
+            writer.set_min_reader_version_floor(floor_version);
         }
 
         // Fail fast under `writer.memory` before scanning if the active

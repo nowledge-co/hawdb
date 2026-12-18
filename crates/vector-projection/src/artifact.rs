@@ -112,6 +112,36 @@ impl ProjectionWriter {
         })
     }
 
+    /// Creates a staged writer directly at `staged_path` without touching any
+    /// final destination path (used to embed `SKRQBF01` inside `HDANN003`).
+    pub fn create_staged(
+        staged_path: impl AsRef<Path>,
+        config: ProjectionBuildConfig,
+    ) -> Result<Self> {
+        let temporary = staged_path.as_ref().to_path_buf();
+        let parent = temporary.parent().ok_or_else(|| {
+            ProjectionError::InvalidConfiguration(
+                "projection artifact path must have a parent".to_string(),
+            )
+        })?;
+        fs::create_dir_all(parent)?;
+        let state = BuildState::new(config.validated()?)?;
+        let file = OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .open(&temporary)?;
+        Ok(Self {
+            target: temporary.clone(),
+            temporary,
+            file: Some(file),
+            state,
+            payload_hasher: Hasher::new(),
+            payload_bytes: 0,
+            segments: Vec::new(),
+            finished: false,
+        })
+    }
+
     pub fn push(&mut self, id: u64, vector: &[f32]) -> Result<()> {
         self.state.push(id, vector)?;
         if self.state.pending_is_full() {
@@ -120,7 +150,25 @@ impl ProjectionWriter {
         Ok(())
     }
 
-    pub fn finish(mut self) -> Result<FileProjection> {
+    /// Pushes pre-quantized RaBitQ calibration and packed codes directly
+    /// (used for lossless Mode 2 segment compaction without float copies).
+    pub fn push_raw_quantized(
+        &mut self,
+        id: u64,
+        scale: f32,
+        offset: f32,
+        original_norm: f64,
+        codes: &[u8],
+    ) -> Result<()> {
+        self.state
+            .push_raw_quantized(id, scale, offset, original_norm, codes)?;
+        if self.state.pending_is_full() {
+            self.flush_segment(true)?;
+        }
+        Ok(())
+    }
+
+    fn write_manifest_and_footer(&mut self) -> Result<ProjectionManifest> {
         self.flush_segment(false)?;
         let payload_checksum = self.payload_hasher.clone().finalize();
         let manifest = ProjectionManifest::new(
@@ -139,7 +187,28 @@ impl ProjectionWriter {
         file.write_all(&(manifest_bytes.len() as u64).to_le_bytes())?;
         file.write_all(&manifest_checksum.to_le_bytes())?;
         file.write_all(FOOTER_MAGIC)?;
-        file.sync_all()?;
+        Ok(manifest)
+    }
+
+    /// Finishes writing the staged `SKRQBF01` file without renaming or syncing
+    /// the parent directory, returning the staged path and manifest. Caller owns
+    /// deleting `staged_path` after embedding or aborting.
+    pub fn finish_staged(mut self) -> Result<(PathBuf, ProjectionManifest)> {
+        let manifest = self.write_manifest_and_footer()?;
+        if let Some(file) = self.file.as_mut() {
+            file.flush()?;
+        }
+        drop(self.file.take());
+        self.finished = true;
+        Ok((self.temporary.clone(), manifest))
+    }
+
+    pub fn finish(mut self) -> Result<FileProjection> {
+        let _manifest = self.write_manifest_and_footer()?;
+        self.file
+            .as_mut()
+            .expect("unfinished writer owns a file")
+            .sync_all()?;
         drop(self.file.take());
         // Admit and validate the complete mapping before publishing the name.
         // Keep capacity through rename and the directory barrier so another
@@ -587,13 +656,182 @@ impl<Memory> FileProjection<Memory> {
         })?;
         segment_buffer(&self.contents.mmap, descriptor)
     }
+
+    /// Reads the pre-quantized RaBitQ record for `id` (`None` if absent).
+    pub fn read_raw_quantized_by_id(&self, id: u64) -> Result<Option<RawQuantizedVector<'_>>> {
+        read_raw_quantized_by_id(&self.contents.mmap, &self.contents.manifest, id)
+    }
 }
 
-fn verify_projection_payload(mmap: &Mmap, manifest: &ProjectionManifest) -> Result<()> {
+/// Borrowed pre-quantized RaBitQ calibration and packed code slice for one vector.
+#[derive(Debug, Clone, Copy)]
+pub struct RawQuantizedVector<'a> {
+    pub id: u64,
+    pub scale: f32,
+    pub offset: f32,
+    pub original_norm: f64,
+    pub codes: &'a [u8],
+}
+
+/// Zero-copy RaBitQ view over an already-checksummed `SKRQBF01` slice embedded
+/// inside a verified `HDANN003` artifact.
+#[derive(Debug, Clone)]
+pub struct EmbeddedRaBitQ<'a> {
+    bytes: &'a [u8],
+    manifest: ProjectionManifest,
+}
+
+impl<'a> EmbeddedRaBitQ<'a> {
+    pub fn parse_and_verify(bytes: &'a [u8]) -> Result<Self> {
+        let footer_len = FOOTER_BYTES as usize;
+        if bytes.len() < footer_len {
+            return Err(ProjectionError::CorruptArtifact(
+                "truncated embedded RaBitQ payload".to_string(),
+            ));
+        }
+        let footer = &bytes[bytes.len() - footer_len..];
+        if &footer[12..] != FOOTER_MAGIC {
+            return Err(ProjectionError::CorruptArtifact(
+                "invalid embedded RaBitQ footer magic".to_string(),
+            ));
+        }
+        let manifest_len = usize::try_from(u64::from_le_bytes(
+            footer[..8].try_into().expect("manifest len bytes"),
+        ))
+        .map_err(|_| {
+            ProjectionError::CorruptArtifact(
+                "embedded RaBitQ manifest length exceeds address space".to_string(),
+            )
+        })?;
+        let manifest_checksum =
+            u32::from_le_bytes(footer[8..12].try_into().expect("checksum bytes"));
+        let manifest_offset = bytes
+            .len()
+            .checked_sub(footer_len)
+            .and_then(|end| end.checked_sub(manifest_len))
+            .ok_or_else(|| {
+                ProjectionError::CorruptArtifact(
+                    "embedded RaBitQ manifest exceeds payload".to_string(),
+                )
+            })?;
+        let encoded_manifest = &bytes[manifest_offset..bytes.len() - footer_len];
+        if crc32fast::hash(encoded_manifest) != manifest_checksum {
+            return Err(ProjectionError::CorruptArtifact(
+                "embedded RaBitQ manifest checksum mismatch".to_string(),
+            ));
+        }
+        let manifest: ProjectionManifest = serde_json::from_slice(encoded_manifest)?;
+        manifest.validate()?;
+        if manifest.payload_bytes != manifest_offset as u64 {
+            return Err(ProjectionError::CorruptArtifact(
+                "embedded RaBitQ manifest offset mismatch".to_string(),
+            ));
+        }
+        verify_projection_payload(bytes, &manifest)?;
+        Ok(Self { bytes, manifest })
+    }
+
+    pub fn manifest(&self) -> &ProjectionManifest {
+        &self.manifest
+    }
+
+    pub(crate) fn from_verified_parts(bytes: &'a [u8], manifest: ProjectionManifest) -> Self {
+        Self { bytes, manifest }
+    }
+
+    pub(crate) fn read_segment(&self, index: usize) -> Result<SegmentBuffer<'a>> {
+        let descriptor = self.manifest.segments.get(index).ok_or_else(|| {
+            ProjectionError::CorruptArtifact(format!("missing segment descriptor {index}"))
+        })?;
+        segment_buffer(self.bytes, descriptor)
+    }
+
+    pub fn read_raw_quantized_by_ordinal(&self, ordinal: usize) -> Result<RawQuantizedVector<'a>> {
+        let bit_width = RaBitQBitWidth::from_bits(self.manifest.bit_width)?;
+        let bytes_per_vector =
+            crate::model::encoded_vector_bytes(self.manifest.dimension, bit_width);
+        let mut remaining = ordinal;
+        for descriptor in &self.manifest.segments {
+            if remaining < descriptor.row_count {
+                let buf = segment_buffer(self.bytes, descriptor)?;
+                let parts = buf.parts(self.manifest.dimension, bit_width, descriptor.row_count)?;
+                let start = remaining * bytes_per_vector;
+                return Ok(RawQuantizedVector {
+                    id: parts.id(remaining),
+                    scale: parts.reconstruction_scale(remaining),
+                    offset: parts.reconstruction_offset(remaining),
+                    original_norm: parts.original_norm(remaining),
+                    codes: &parts.codes[start..start + bytes_per_vector],
+                });
+            }
+            remaining -= descriptor.row_count;
+        }
+        Err(ProjectionError::CorruptArtifact(format!(
+            "embedded RaBitQ ordinal {ordinal} out of bounds ({})",
+            self.manifest.document_count
+        )))
+    }
+
+    pub fn read_raw_quantized_by_id(&self, id: u64) -> Result<Option<RawQuantizedVector<'a>>> {
+        read_raw_quantized_by_id(self.bytes, &self.manifest, id)
+    }
+}
+
+pub(crate) fn read_raw_quantized_by_id<'a>(
+    payload: &'a [u8],
+    manifest: &ProjectionManifest,
+    id: u64,
+) -> Result<Option<RawQuantizedVector<'a>>> {
+    if manifest.segments.is_empty() {
+        return Ok(None);
+    }
+    let bit_width = RaBitQBitWidth::from_bits(manifest.bit_width)?;
+    let bytes_per_vector = crate::model::encoded_vector_bytes(manifest.dimension, bit_width);
+    // Binary search segments by first id, then binary search inside the matching segment.
+    let mut low = 0usize;
+    let mut high = manifest.segments.len();
+    while low < high {
+        let mid = low + (high - low) / 2;
+        let descriptor = &manifest.segments[mid];
+        let buf = segment_buffer(payload, descriptor)?;
+        let parts = buf.parts(manifest.dimension, bit_width, descriptor.row_count)?;
+        let first = parts.id(0);
+        let last = parts.id(descriptor.row_count - 1);
+        if id < first {
+            high = mid;
+        } else if id > last {
+            low = mid + 1;
+        } else {
+            let mut r_low = 0usize;
+            let mut r_high = descriptor.row_count;
+            while r_low < r_high {
+                let r_mid = r_low + (r_high - r_low) / 2;
+                match parts.id(r_mid).cmp(&id) {
+                    std::cmp::Ordering::Less => r_low = r_mid + 1,
+                    std::cmp::Ordering::Greater => r_high = r_mid,
+                    std::cmp::Ordering::Equal => {
+                        let start = r_mid * bytes_per_vector;
+                        return Ok(Some(RawQuantizedVector {
+                            id,
+                            scale: parts.reconstruction_scale(r_mid),
+                            offset: parts.reconstruction_offset(r_mid),
+                            original_norm: parts.original_norm(r_mid),
+                            codes: &parts.codes[start..start + bytes_per_vector],
+                        }));
+                    }
+                }
+            }
+            return Ok(None);
+        }
+    }
+    Ok(None)
+}
+
+fn verify_projection_payload(payload: &[u8], manifest: &ProjectionManifest) -> Result<()> {
     let mut previous_id = None;
     let mut payload_hasher = Hasher::new();
     for descriptor in &manifest.segments {
-        let buffer = verified_segment_buffer(mmap, descriptor)?;
+        let buffer = verified_segment_buffer(payload, descriptor)?;
         payload_hasher.update(buffer.bytes);
         let parts = buffer.parts(
             manifest.dimension,
@@ -796,7 +1034,10 @@ fn write_packed_f64s(
     Ok(())
 }
 
-fn segment_buffer<'a>(mmap: &'a Mmap, descriptor: &SegmentDescriptor) -> Result<SegmentBuffer<'a>> {
+fn segment_buffer<'a>(
+    payload: &'a [u8],
+    descriptor: &SegmentDescriptor,
+) -> Result<SegmentBuffer<'a>> {
     let offset = usize::try_from(descriptor.payload_offset).map_err(|_| {
         ProjectionError::CorruptArtifact(format!(
             "segment {} payload offset exceeds address space",
@@ -815,7 +1056,7 @@ fn segment_buffer<'a>(mmap: &'a Mmap, descriptor: &SegmentDescriptor) -> Result<
             descriptor.index
         ))
     })?;
-    let bytes = mmap.get(offset..end).ok_or_else(|| {
+    let bytes = payload.get(offset..end).ok_or_else(|| {
         ProjectionError::CorruptArtifact(format!(
             "segment {} payload range exceeds mapped artifact",
             descriptor.index
@@ -825,10 +1066,10 @@ fn segment_buffer<'a>(mmap: &'a Mmap, descriptor: &SegmentDescriptor) -> Result<
 }
 
 fn verified_segment_buffer<'a>(
-    mmap: &'a Mmap,
+    payload: &'a [u8],
     descriptor: &SegmentDescriptor,
 ) -> Result<SegmentBuffer<'a>> {
-    let buffer = segment_buffer(mmap, descriptor)?;
+    let buffer = segment_buffer(payload, descriptor)?;
     if segment_checksum(buffer.bytes) != descriptor.payload_checksum {
         return Err(ProjectionError::CorruptArtifact(format!(
             "segment {} checksum mismatch",

@@ -90,7 +90,9 @@ impl SearchOutOfCoreReader {
         for artifact in &self.segments {
             for segment in &artifact.descriptor.segments {
                 checkpoint(task)?;
-                let external_vectors = if artifact.vector_storage.is_deduplicated() {
+                let external_vectors = if artifact.vector_storage.is_deduplicated()
+                    && !artifact.vector_quantization.drops_raw_vectors()
+                {
                     Some(artifact.open_external_vector_index(
                         segment,
                         self.manifest.embedding_dimension,

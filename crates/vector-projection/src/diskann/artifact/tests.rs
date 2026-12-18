@@ -591,3 +591,157 @@ fn file_diskann_release_pages_requires_read_only_shared_map_and_preserves_concur
         }
     });
 }
+
+#[test]
+fn hdann003_unmapped_f16_vectors_pread_coarse_rabitq_and_view_work() {
+    let dim = 64usize;
+    let count = 256usize;
+    let entries: Vec<(u64, Vec<f32>)> = (0..count as u64)
+        .map(|id| {
+            let mut v = vec![0.0f32; dim];
+            for (d, val) in v.iter_mut().enumerate() {
+                *val = ((id * 29 + d as u64 * 13) as f32 * 0.17).sin();
+            }
+            (id, v)
+        })
+        .collect();
+    let dir = std::env::temp_dir().join(format!(
+        "hawdb_hdann003_test_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let rabitq_stage = dir.join("rabitq.stage");
+    let rabitq_cfg = crate::ProjectionBuildConfig::new(dim, crate::ProjectionIdentity::new(1))
+        .with_bit_width(crate::RaBitQBitWidth::Four)
+        .with_segment_rows(64);
+    let mut rabitq_writer =
+        crate::ProjectionWriter::create_staged(&rabitq_stage, rabitq_cfg).unwrap();
+    for (id, vec) in &entries {
+        rabitq_writer.push(*id, vec).unwrap();
+    }
+    let (rabitq_path, _) = rabitq_writer.finish_staged().unwrap();
+    let mut rabitq_file = std::fs::File::open(&rabitq_path).unwrap();
+    let rabitq_len = rabitq_file.metadata().unwrap().len();
+
+    let graph = DiskAnnIndex::build(
+        dim,
+        VectorDistance::Cosine,
+        entries.clone(),
+        DiskAnnBuildConfig::default(),
+        None,
+    )
+    .unwrap();
+    let ann_path = dir.join("graph.hdann003");
+    {
+        let mut out = std::fs::File::create(&ann_path).unwrap();
+        graph
+            .write_f16_artifact_with_rabitq(
+                &mut out,
+                identity(),
+                &mut rabitq_file,
+                rabitq_len,
+                None,
+            )
+            .unwrap();
+        out.sync_all().unwrap();
+    }
+
+    let file_len = std::fs::metadata(&ann_path).unwrap().len() as usize;
+    let opened = {
+        #[cfg(feature = "storage-io")]
+        let file = hawdb_storage::file_io::File::open(&ann_path).unwrap();
+        #[cfg(not(feature = "storage-io"))]
+        let file = std::fs::File::open(&ann_path).unwrap();
+        FileDiskAnn::open_admitted_file(file, identity(), &Admission::default()).unwrap()
+    };
+    assert_eq!(opened.metadata().scalar_type, DiskAnnScalarType::Float16);
+    #[cfg(target_os = "linux")]
+    {
+        let (start, end) = opened.mapped_range();
+        let mapped_len = end - start;
+        assert_eq!(
+            mapped_len,
+            opened.metadata().vector_section_offset().unwrap()
+        );
+        assert!(
+            mapped_len < file_len,
+            "f16 vector table must stay unmapped: mapped={mapped_len} file_len={file_len}"
+        );
+    }
+
+    let mut read_vec = Vec::new();
+    let mut scratch = Vec::new();
+    for &check_id in &[0u64, 7, 127, 255] {
+        assert!(opened
+            .read_embedding_by_id(check_id, &mut read_vec, None)
+            .unwrap());
+        let orig = &entries[check_id as usize].1;
+        for (a, b) in read_vec.iter().zip(orig.iter()) {
+            assert!((a - b).abs() < 2e-3, "f16 diff too large: {a} vs {b}");
+        }
+        opened
+            .read_embedding_by_ordinal_with_scratch(
+                check_id as u32,
+                &mut scratch,
+                &mut read_vec,
+                None,
+            )
+            .unwrap();
+        assert_eq!(read_vec.len(), dim);
+    }
+
+    let query: Vec<f32> = (0..dim).map(|d| (d as f32 * 0.23).cos()).collect();
+    let embedded = opened.coarse_rabitq().unwrap().unwrap();
+    let embedded_out = embedded
+        .search(&query, 10, crate::ProjectionSearchOptions::new())
+        .unwrap();
+    let standalone = crate::FileProjection::open(&rabitq_path).unwrap();
+    let standalone_out = standalone
+        .search(&query, 10, crate::ProjectionSearchOptions::new())
+        .unwrap();
+    assert_eq!(embedded_out.hits, standalone_out.hits);
+
+    let prepared = crate::PreparedRaBitQQuery::new(
+        &query,
+        dim,
+        embedded.manifest().transform_seed,
+        embedded.manifest().metric,
+        crate::RaBitQBitWidth::Four,
+        crate::KernelPreference::Auto,
+    )
+    .unwrap();
+    for hit in &embedded_out.hits {
+        let s = prepared
+            .score_id_embedded(&embedded, hit.id)
+            .unwrap()
+            .unwrap();
+        assert!((s - hit.score).abs() < 1e-9);
+    }
+
+    let view = DiskAnnRaBitQView::new(&opened, &query).unwrap();
+    let view_out = search_diskann(&view, &query, 10, None, Default::default()).unwrap();
+    assert_eq!(view_out.hits.len(), 10);
+
+    // Tampering a byte in the unmapped f16 vector tail must fail open CRC32 verification.
+    let mut raw_bytes = std::fs::read(&ann_path).unwrap();
+    let vec_off = opened.metadata().vector_section_offset().unwrap();
+    raw_bytes[vec_off] ^= 0x01;
+    let corrupt_path = dir.join("corrupt.hdann003");
+    std::fs::write(&corrupt_path, &raw_bytes).unwrap();
+    let corrupt_err = {
+        #[cfg(feature = "storage-io")]
+        let file = hawdb_storage::file_io::File::open(&corrupt_path).unwrap();
+        #[cfg(not(feature = "storage-io"))]
+        let file = std::fs::File::open(&corrupt_path).unwrap();
+        FileDiskAnn::open_admitted_file(file, identity(), &Admission::default()).unwrap_err()
+    };
+    assert!(corrupt_err.to_string().contains("checksum"));
+
+    drop(opened);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
