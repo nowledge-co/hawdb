@@ -160,7 +160,7 @@ impl ArtifactBuilder {
                 "lexical artifact builder is poisoned".into(),
             ));
         }
-        yield_checkpoint(&self.task)
+        checkpoint(&self.task)
     }
 
     pub(super) fn push_document(&mut self, ordinal: u64, id: &str, length: u32) -> Result<()> {
@@ -311,6 +311,7 @@ impl ArtifactBuilder {
         if self.posting_pending.is_empty() {
             return Ok(());
         }
+        yield_checkpoint(&self.task)?;
         grow_slots(&mut self.blocks, &mut self.directory_memory.block_slots)?;
         let entries = block_encoding::Entries::Postings(&self.posting_pending);
         let (min, max) = entries.bounds()?;

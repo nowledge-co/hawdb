@@ -2157,3 +2157,158 @@ fn compaction_stops_with_runtime_task_stopped_and_zero_leaks_when_stopped_during
         let _ = std::fs::remove_dir_all(root);
     }
 }
+
+#[cfg(all(feature = "background-maintenance", not(target_arch = "wasm32")))]
+#[test]
+fn compaction_with_memory_blocked_waiter_does_not_thrash_and_completes_promptly() {
+    use crate::{IncrementalSearchMaintenanceOptions, RuntimeTaskContext};
+    use hawdb_core::RuntimeCancellationToken;
+    use hawdb_qos::{
+        IoConcurrencyBudget, RuntimeGovernor, RuntimeGovernorConfig, RuntimeMemorySnapshot,
+        RuntimeResourceBudget, RuntimeResourceSnapshot, RuntimeWorkRequest,
+    };
+    use std::num::NonZeroUsize;
+    use std::time::Duration;
+
+    for cpus in [2usize, 1usize] {
+        let root = unique_embedded_store_test_dir(if cpus == 2 {
+            "compaction_mem_waiter_2cpu"
+        } else {
+            "compaction_mem_waiter_1cpu"
+        });
+        SearchIndex::open(root.join("search"))
+            .unwrap()
+            .checkpoint()
+            .unwrap();
+        let governor = RuntimeGovernor::new(
+            RuntimeGovernorConfig {
+                memory_budget_bytes: Some(512 << 20),
+                result_budget_bytes: 128 << 20,
+                background_task_limit: NonZeroUsize::new(cpus),
+                ..RuntimeGovernorConfig::shared_host()
+            },
+            RuntimeResourceSnapshot::from_parts(
+                RuntimeResourceBudget::from_limits(NonZeroUsize::new(cpus).unwrap(), None, None),
+                RuntimeMemorySnapshot::from_limits(Some(8 << 30), Some(6 << 30), None, None, None),
+            ),
+            IoConcurrencyBudget::new(cpus, cpus),
+        );
+        let options = EmbeddedStoreOpenOptions::with_search_projection(
+            root.join("graph"),
+            root.join("search"),
+            GraphMode::WritableCutover,
+        )
+        .with_incremental_search_maintenance(IncrementalSearchMaintenanceOptions::default());
+        let (handle, _) =
+            EmbeddedStoreHandle::open_with_options_and_runtime_governor(options, governor.clone())
+                .unwrap();
+
+        let alpha_tag = |prefix: &str, id: usize| -> String {
+            let letters: String = id
+                .to_string()
+                .bytes()
+                .map(|b| (b'a' + (b - b'0')) as char)
+                .collect();
+            format!("{prefix}{letters}")
+        };
+        let vec_row = |id: usize| SearchProjectionRow {
+            kind: SearchProjectionKind::Memory,
+            external_id: format!("m{id}"),
+            title: format!("memory {id}"),
+            body: format!("{} shared body words", alpha_tag("memwait", id)),
+            embedding: Some(
+                (0..64)
+                    .map(|axis| (((id * 7 + axis * 3) % 29) as f32 + 0.25) / 10.0)
+                    .collect(),
+            ),
+            source_id: None,
+            metadata: BTreeMap::new(),
+        };
+        for seg in 0..4usize {
+            let upserts: Vec<_> = (0..200usize).map(|k| vec_row(seg * 200 + k)).collect();
+            let epoch = handle.runtime_status().unwrap().graph_commit_epoch;
+            handle
+                .apply_search_projection_delta_and_checkpoint(SearchProjectionDelta {
+                    upserts,
+                    max_operations: Some(200),
+                    source_graph_commit_epoch: Some(epoch),
+                    ..Default::default()
+                })
+                .unwrap();
+        }
+
+        let waiter_cancel = RuntimeCancellationToken::new();
+        let waiter_ctx = RuntimeTaskContext::without_deadline(waiter_cancel.clone());
+        let gov_w = governor.clone();
+        let waiter = std::thread::spawn(move || {
+            let wait_start = std::time::Instant::now();
+            while !gov_w
+                .active_background_tasks()
+                .iter()
+                .any(|task| task.label == "search_compaction")
+            {
+                if wait_start.elapsed() >= Duration::from_secs(10) {
+                    return;
+                }
+                std::thread::yield_now();
+            }
+            let _ = gov_w.admit_waiting(
+                RuntimeWorkRequest::foreground_query(400 << 20, 0).with_label("mem_waiter"),
+                &waiter_ctx,
+                Some(std::time::Instant::now() + Duration::from_secs(15)),
+            );
+        });
+
+        let started = std::time::Instant::now();
+        let report = handle
+            .compact_search_projection_segments_with_context(
+                SearchOutOfCoreSegmentCompactionPolicy::default(),
+                Default::default(),
+                RuntimeTaskContext::with_timeout(Duration::from_secs(60)),
+            )
+            .unwrap();
+        let elapsed = started.elapsed();
+
+        waiter_cancel.cancel();
+        waiter.join().unwrap();
+
+        eprintln!(
+            "memory-blocked waiter test cpus={cpus} elapsed={elapsed:?} yield_count={}",
+            report.yield_count()
+        );
+        assert_eq!(
+            report.stop_reason(),
+            SearchOutOfCoreSegmentCompactionStopReason::Completed
+        );
+        assert!(
+            elapsed < Duration::from_secs(10),
+            "compaction took too long under memory-blocked waiter: {elapsed:?}"
+        );
+        if cpus == 2 {
+            assert_eq!(
+                report.yield_count(),
+                0,
+                "multi-slot compaction must not yield to memory-only waiter"
+            );
+        } else {
+            let cooldown_bound = (elapsed.as_millis() as u64 / 25).saturating_add(2);
+            assert!(
+                report.yield_count() <= cooldown_bound,
+                "1-slot compaction yield_count={} exceeded cooldown bound {}",
+                report.yield_count(),
+                cooldown_bound
+            );
+        }
+        let counts = handle.search_projection_segment_counts().unwrap().unwrap();
+        assert_eq!(counts.document_count(), 800);
+        assert_eq!(counts.segment_count(), 1);
+        let snap = governor.snapshot();
+        assert_eq!(snap.active_background_tasks, 0);
+        assert_eq!(snap.active_cpu_slots, 0);
+        assert_eq!(snap.active_background_io_slots, 0);
+        assert_eq!(snap.admitted_memory_bytes, 0);
+
+        drop(handle);
+        let _ = std::fs::remove_dir_all(root);
+    }
+}

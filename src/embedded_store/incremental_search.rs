@@ -1366,6 +1366,7 @@ impl EmbeddedStoreHandle {
         let compaction_memory =
             hawdb_core::RuntimeMemoryReservation::new(options.working_memory_bytes.get(), 0);
         let controller = std::sync::Arc::new(CompactionYieldController::new(
+            governor,
             admission.into_work(),
             slot.clone(),
         ));
@@ -1582,21 +1583,30 @@ impl SearchProjectionMaintenanceAdmission {
     }
 }
 
+const COMPACTION_YIELD_COOLDOWN: std::time::Duration = std::time::Duration::from_millis(25);
+
 #[derive(Debug)]
 struct CompactionYieldController {
+    governor: RuntimeGovernor,
     work: std::sync::Mutex<hawdb_qos::RuntimeMaintenanceWork>,
     slot: crate::search::HostAdmissionSlot,
+    origin: std::time::Instant,
+    next_check_nanos: std::sync::atomic::AtomicU64,
     yields: std::sync::atomic::AtomicU64,
 }
 
 impl CompactionYieldController {
     fn new(
+        governor: RuntimeGovernor,
         work: hawdb_qos::RuntimeMaintenanceWork,
         slot: crate::search::HostAdmissionSlot,
     ) -> Self {
         Self {
+            governor,
             work: std::sync::Mutex::new(work),
             slot,
+            origin: std::time::Instant::now(),
+            next_check_nanos: std::sync::atomic::AtomicU64::new(0),
             yields: std::sync::atomic::AtomicU64::new(0),
         }
     }
@@ -1616,6 +1626,19 @@ impl CompactionYieldController {
 
 impl hawdb_core::RuntimeYieldController for CompactionYieldController {
     fn maybe_yield(&self) -> Result<()> {
+        if !self.governor.has_queued_waiters() {
+            return Ok(());
+        }
+        let now_nanos = u64::try_from(self.origin.elapsed().as_nanos()).unwrap_or(u64::MAX);
+        if now_nanos
+            < self
+                .next_check_nanos
+                .load(std::sync::atomic::Ordering::Acquire)
+        {
+            return Ok(());
+        }
+        let cooldown_nanos =
+            u64::try_from(COMPACTION_YIELD_COOLDOWN.as_nanos()).unwrap_or(u64::MAX);
         let mut work = self
             .work
             .lock()
@@ -1623,6 +1646,11 @@ impl hawdb_core::RuntimeYieldController for CompactionYieldController {
         let yielded = work
             .yield_if_queued_waiters_with(|| self.slot.clear(), |permit| self.slot.set(permit))
             .map_err(HawDBError::from)?;
+        let after_nanos = u64::try_from(self.origin.elapsed().as_nanos()).unwrap_or(u64::MAX);
+        self.next_check_nanos.store(
+            after_nanos.saturating_add(cooldown_nanos),
+            std::sync::atomic::Ordering::Release,
+        );
         if yielded {
             self.yields
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed);

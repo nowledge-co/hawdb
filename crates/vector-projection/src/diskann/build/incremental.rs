@@ -700,9 +700,10 @@ impl DiskAnnIndex {
         let mut largest = self.radii[..start].iter().copied().fold(0.0f64, f64::max);
         let mut closest = Vec::with_capacity(lsg.neighbors.min(samples.len()));
         for ordinal in start..total {
+            yield_checkpoint(task)?;
             closest.clear();
             for &sample in &samples {
-                yield_checkpoint(task)?;
+                checkpoint(task)?;
                 if sample as usize == ordinal {
                     continue;
                 }

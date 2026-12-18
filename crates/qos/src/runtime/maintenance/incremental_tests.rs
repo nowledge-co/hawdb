@@ -738,3 +738,57 @@ fn yield_if_queued_waiters_stops_cleanly_on_cancellation_and_deadline_without_le
         assert!(!governor.has_queued_waiters());
     }
 }
+
+#[test]
+fn yield_if_queued_waiters_skips_memory_only_waiter_without_thrashing() {
+    let governor = RuntimeGovernor::new_inner(
+        RuntimeGovernorConfig {
+            memory_budget_bytes: Some(GOVERNOR_BYTES),
+            background_task_limit: NonZeroUsize::new(2),
+            ..RuntimeGovernorConfig::shared_host()
+        },
+        RuntimeResourceSnapshot::from_parts(
+            RuntimeResourceBudget::from_limits(NonZeroUsize::new(4).unwrap(), None, None),
+            RuntimeMemorySnapshot::from_limits(Some(1 << 30), Some(1 << 30), None, None, None),
+        ),
+        IoConcurrencyBudget::new(2, 2),
+        None,
+    );
+    let mut work = work(&governor);
+    let slot = std::sync::RwLock::new(work.execution_permit());
+    let admissions_before = governor.snapshot().admissions;
+
+    let stop_waiter = hawdb_core::RuntimeCancellationToken::new();
+    let waiter_ctx = RuntimeTaskContext::without_deadline(stop_waiter.clone());
+    let gov_w = governor.clone();
+    let waiter = std::thread::spawn(move || {
+        gov_w.admit_waiting(
+            RuntimeWorkRequest::background_maintenance(GOVERNOR_BYTES),
+            &waiter_ctx,
+            Some(Instant::now() + Duration::from_secs(5)),
+        )
+    });
+    while !governor.has_queued_waiters() {
+        std::thread::yield_now();
+    }
+    assert!(!work
+        .yield_if_queued_waiters_with(
+            || *slot.write().unwrap() = None,
+            |permit| *slot.write().unwrap() = Some(permit),
+        )
+        .unwrap());
+    assert!(slot.read().unwrap().is_some());
+    assert_eq!(governor.snapshot().admissions, admissions_before);
+
+    stop_waiter.cancel();
+    assert!(matches!(
+        waiter.join().unwrap(),
+        Err(RuntimeAdmissionWaitError::Stopped(
+            RuntimeCancellationReason::Cancelled
+        ))
+    ));
+    *slot.write().unwrap() = None;
+    drop(work);
+    assert_eq!(governor.snapshot().active_background_tasks, 0);
+    assert_eq!(governor.snapshot().admitted_memory_bytes, 0);
+}

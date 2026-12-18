@@ -1782,6 +1782,21 @@ impl RuntimeGovernor {
         self.inner.queued_waiters.load(Ordering::Acquire) > 0
     }
 
+    /// Returns whether any queued waiter currently contends on execution
+    /// capacity (`Background` task slot, blocking task slot, CPU slots, or
+    /// task-scoped I/O slots) represented by `held`. Memory-only waiters that
+    /// dropping a zero-memory execution permit would not unblock return `false`.
+    pub fn has_execution_contended_waiter(&self, held: RuntimeWorkRequest) -> bool {
+        if !self.has_queued_waiters() {
+            return false;
+        }
+        let state = mutex_lock(&self.inner.state);
+        state
+            .admission_waiters
+            .iter()
+            .any(|waiter| waiter_contends_on_execution_capacity(&state, waiter, held))
+    }
+
     /// Returns the current state of the attached host-owned RSS policy.
     pub fn process_memory_policy_snapshot(&self) -> Option<ProcessMemoryPolicySnapshot> {
         self.inner
@@ -2526,6 +2541,48 @@ fn selected_admission_signal(
 ) -> Option<Arc<RuntimeAdmissionSignal>> {
     selected_admission_waiter(&state.admission_waiters, now)
         .map(|(index, _)| Arc::clone(&state.admission_waiters[index].signal))
+}
+
+fn waiter_contends_on_execution_capacity(
+    state: &RuntimeGovernorState,
+    waiter: &RuntimeAdmissionQueueEntry,
+    held: RuntimeWorkRequest,
+) -> bool {
+    let Some(req) = waiter.last_request else {
+        return true;
+    };
+    let same_pool = req.priority == held.priority;
+    let task_saturated = same_pool
+        && held.priority == RuntimeWorkPriority::Background
+        && state.active_background_tasks >= state.limits.background_task_limit.get();
+    let blocking_saturated = held.blocking
+        && req.blocking
+        && state.active_blocking_tasks >= state.limits.blocking_task_limit.get();
+    let cpu_saturated = held.cpu_slots > 0
+        && req.cpu_slots
+            > state
+                .limits
+                .effective_cpu_slots
+                .get()
+                .saturating_sub(state.active_cpu_slots);
+    let io_saturated = same_pool
+        && held.io_slots > 0
+        && held.io_reservation_scope == RuntimeIoReservationScope::Task
+        && req.io_reservation_scope == RuntimeIoReservationScope::Task
+        && req.io_slots > {
+            let (active, limit) = match req.priority {
+                RuntimeWorkPriority::Foreground => (
+                    state.active_foreground_io_slots,
+                    state.limits.foreground_io_depth.get(),
+                ),
+                RuntimeWorkPriority::Background => (
+                    state.active_background_io_slots,
+                    state.limits.background_io_depth.get(),
+                ),
+            };
+            limit.saturating_sub(active)
+        };
+    task_saturated || blocking_saturated || cpu_saturated || io_saturated
 }
 
 fn remove_admission_waiter(

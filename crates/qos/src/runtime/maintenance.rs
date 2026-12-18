@@ -506,7 +506,7 @@ impl RuntimeMaintenanceWork {
         on_pause: impl FnOnce(),
         on_resume: impl FnOnce(Arc<RuntimePermit>),
     ) -> Result<bool, RuntimeAdmissionWaitError> {
-        if !self.governor.has_queued_waiters() {
+        if !self.governor.has_execution_contended_waiter(self.request) {
             return Ok(false);
         }
         let parent = self.parent.clone().unwrap_or_default();
