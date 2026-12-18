@@ -18,6 +18,9 @@ on:
       - 'docs/query-limit-reports.json'
       - 'crates/system-sql/src/lib.rs'
       - 'crates/core/src/error/**'
+      - 'bindings/ffi/include/hawdb_ffi.h'
+      - 'src/main.rs'
+      - 'examples/open_database.rs'
       - '.github/workflows/docs.yml'
   push:
     branches: [main]
@@ -35,6 +38,9 @@ on:
       - 'docs/query-limit-reports.json'
       - 'crates/system-sql/src/lib.rs'
       - 'crates/core/src/error/**'
+      - 'bindings/ffi/include/hawdb_ffi.h'
+      - 'src/main.rs'
+      - 'examples/open_database.rs'
       - '.github/workflows/docs.yml'
 
 permissions:
@@ -114,14 +120,15 @@ jobs:
           python3 - <<'PY'
           from pathlib import Path
           import re, sys
-          llms = Path('doc/build/llms.txt').read_text(encoding='utf-8')
-          links = re.findall(r'\]\((/[^)]+)\)', llms)
-          missing = [l for l in links if not (Path('doc/build') / l.lstrip('/')).is_file()]
-          assert links, 'llms.txt contains no internal links'
-          if missing:
-              print('missing llms.txt targets:', missing, file=sys.stderr)
-              sys.exit(1)
-          print(f'verified {len(links)} llms.txt markdown targets')
+          for base in (Path('doc/build'), Path('doc/build/zh-Hans')):
+              llms = (base / 'llms.txt').read_text(encoding='utf-8')
+              links = re.findall(r'\]\((/[^)]+)\)', llms)
+              missing = [l for l in links if not (Path('doc/build') / l.lstrip('/')).is_file()]
+              assert links, f'{base}/llms.txt contains no internal links'
+              if missing:
+                  print(f'missing targets in {base}/llms.txt:', missing, file=sys.stderr)
+                  sys.exit(1)
+              print(f'verified {len(links)} markdown targets in {base}/llms.txt')
           PY
 
       - name: Upload docs build artifact

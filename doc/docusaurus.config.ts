@@ -122,7 +122,17 @@ const config: Config = {
 
   i18n: {
     defaultLocale: 'en',
-    locales: ['en'],
+    locales: ['en', 'zh-Hans'],
+    localeConfigs: {
+      en: {
+        label: 'English',
+        htmlLang: 'en-US',
+      },
+      'zh-Hans': {
+        label: '简体中文',
+        htmlLang: 'zh-Hans',
+      },
+    },
   },
 
   headTags: [
@@ -219,6 +229,7 @@ const config: Config = {
       '@easyops-cn/docusaurus-search-local',
       {
         hashed: true,
+        language: ['en', 'zh'],
         docsRouteBasePath: '/',
         indexBlog: false,
         highlightSearchTermsOnTargetPage: true,
@@ -304,6 +315,10 @@ const config: Config = {
           docId: 'reference/configuration',
           position: 'left',
           label: 'Reference',
+        },
+        {
+          type: 'localeDropdown',
+          position: 'right',
         },
         {
           href: `${MAIN_SITE_URL}/playground/`,

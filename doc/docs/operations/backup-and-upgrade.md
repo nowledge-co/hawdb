@@ -28,6 +28,10 @@ Only the library version that wrote a database is guaranteed to read it. If a ho
 Some format transitions are forward-readable (for example, HawDB 0.38+ opening a 0.37 database). The first checkpoint — including an automatic checkpoint with no host writes — makes the database unreadable to the older library. Always export (or copy the closed directory) before opening for writing with a newer version.
 :::
 
+## Native backups and disk-capacity admission
+
+When `DiskCapacityPolicy` is configured, native backups (`hawdb_backup` / Rust backup APIs) are subject to destination disk-capacity admission checks alongside writers. If the target volume is below the configured threshold or its free-space probe fails, the backup fails closed with `DiskCapacityError` (see [Disk-capacity admission, observers & reclamation](/operations/storage-and-durability/#disk-capacity-admission-observers--reclamation)).
+
 ## Engineering reference
 
 - [`docs/LOGICAL_DUMP.md`](https://github.com/nowledge-co/hawdb/blob/main/docs/LOGICAL_DUMP.md)

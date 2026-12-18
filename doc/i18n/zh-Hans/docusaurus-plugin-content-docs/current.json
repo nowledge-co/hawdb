@@ -1,0 +1,35 @@
+{
+  "sidebar.docsSidebar.category.About HawDB": {
+    "message": "关于 HawDB"
+  },
+  "sidebar.docsSidebar.category.Get Started": {
+    "message": "快速开始"
+  },
+  "sidebar.docsSidebar.category.Develop": {
+    "message": "开发指南"
+  },
+  "sidebar.docsSidebar.category.Graph & Cypher": {
+    "message": "图与 Cypher"
+  },
+  "sidebar.docsSidebar.category.SQL & Views": {
+    "message": "SQL 与视图"
+  },
+  "sidebar.docsSidebar.category.Search & Retrieval": {
+    "message": "检索与向量"
+  },
+  "sidebar.docsSidebar.category.Transactions & Concurrency": {
+    "message": "事务与并发"
+  },
+  "sidebar.docsSidebar.category.Bindings & Integrations": {
+    "message": "语言绑定与集成"
+  },
+  "sidebar.docsSidebar.category.Operations & Maintain": {
+    "message": "运维与维护"
+  },
+  "sidebar.docsSidebar.category.Reference": {
+    "message": "参考手册"
+  },
+  "sidebar.docsSidebar.category.Architecture & Verification": {
+    "message": "架构与验证"
+  }
+}
