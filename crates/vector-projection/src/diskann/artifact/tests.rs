@@ -651,7 +651,6 @@ fn hdann003_unmapped_f16_vectors_pread_coarse_rabitq_and_view_work() {
         out.sync_all().unwrap();
     }
 
-    let file_len = std::fs::metadata(&ann_path).unwrap().len() as usize;
     let opened = {
         #[cfg(feature = "storage-io")]
         let file = hawdb_storage::file_io::File::open(&ann_path).unwrap();
@@ -662,6 +661,7 @@ fn hdann003_unmapped_f16_vectors_pread_coarse_rabitq_and_view_work() {
     assert_eq!(opened.metadata().scalar_type, DiskAnnScalarType::Float16);
     #[cfg(target_os = "linux")]
     {
+        let file_len = std::fs::metadata(&ann_path).unwrap().len() as usize;
         let (start, end) = opened.mapped_range();
         let mapped_len = end - start;
         assert_eq!(
