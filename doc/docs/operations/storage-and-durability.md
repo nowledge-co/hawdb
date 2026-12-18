@@ -44,6 +44,36 @@ Two built-in deployment profiles tune defaults without altering the file format 
 - **`SharedHost`** — Desktop or server processes (default 16 MiB per-statement result budget through `HawDBEmbedded`).
 - **`MobileEmbedded`** — Mobile / constrained processes (default 2 MiB per-statement result budget through `HawDBEmbedded`).
 
+## Disk-capacity admission, observers & reclamation
+
+Configure an optional volume-percentage admission policy via `DatabaseConfig::disk_capacity_policy` (`None` disables it; no disk space is pre-allocated). In Rust, hosts can inspect and update the policy and register state-transition observers at runtime:
+
+- `Database::disk_capacity_policy()` — returns the active `Option<DiskCapacityPolicy>`.
+- `Database::set_disk_capacity_policy(Option<DiskCapacityPolicy>)` — updates thresholds at runtime (propagating publication barrier errors).
+- `Database::set_disk_capacity_observer(Option<Arc<dyn DiskCapacityObserver>>)` — receives `DiskCapacityTransition` notifications across `DiskCapacityState` changes (`Healthy` / `Low` / `Stopped`).
+- `Database::disk_capacity_snapshot(...)` — reads the latest `DiskCapacitySnapshot`.
+
+In the **C ABI** (`hawdb_open`), pass `disk_capacity_policy` in `options_json`:
+
+```json
+{
+  "disk_capacity_policy": {
+    "stop_percent": 95,
+    "warning_percent": 85,
+    "recovery_percent": 80
+  }
+}
+```
+
+*(An optional `"max_bytes"` ceiling is also supported; `"disk_capacity_policy": null` keeps it disabled.)* Disk-capacity refusals, `ENOSPC`/`EDQUOT` failures, and failed free-space probes return error kind `disk_capacity` (not automatically marked `retryable`) with structured metadata: `kind` (`admission`, `storage_full`, `quota_exceeded`, `probe_unavailable`), `recovery` (`retry_after_space_available` or `reopen_required`), `operation`, `sqlstate`, and nullable `os_code`. See [Error Codes & Classifications](/reference/errors/).
+
+### Coordinated zero-WAL reclamation
+
+When disk capacity enters `Low` or `Stopped`, `EmbeddedStoreHandle` exposes two safe recovery helpers:
+
+- **`reclaimable_storage_inventory()`** — read-only inventory of pending cleanup debt (`ReclaimableStorageInventory`) separated from reader and fallback retention. Performs zero writes and takes no maintenance permit; categories can overlap and must not be summed as guaranteed free space.
+- **`reclaim_storage_space(...)`** — runs a coordinated, **zero-WAL-allocation** pass across obsolete graph/branch immutable objects, superseded branch-WAL files, deferred search-projection cleanup, and previous out-of-core search generations. It never writes a new WAL record, checkpoint, or compacted segment, refreshes the `DiskCapacitySnapshot` on completion (notifying observers immediately on recovery to `Healthy`), and **never deletes WAL-doctor quarantine audit files** (which are preserved as operator evidence).
+
 ## Logical dump and upgrades
 
 HawDB's on-disk format carries no backward-compatibility promise until one is declared. Whenever [Persistent Storage Format](/reference/storage-format/) increments across releases:

@@ -42,6 +42,7 @@ const sidebars: SidebarsConfig = {
       collapsed: false,
       items: [
         'get-started/index',
+        'get-started/examples',
         'get-started/explore-workloads',
         'get-started/import-data',
       ],
@@ -115,6 +116,8 @@ const sidebars: SidebarsConfig = {
         'reference/configuration',
         'reference/feature-flags',
         'reference/errors',
+        'reference/c-abi',
+        'reference/cli',
         'reference/storage-format',
         'reference/query-limits',
       ],

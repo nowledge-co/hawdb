@@ -106,7 +106,7 @@ STRING_CONST_RE = re.compile(r'Self::(\w+)\s*=>\s*"([^"]+)"')
 ARITY_ARM_RE = re.compile(r"Self::(\w+)\s*=>\s*\(\s*(\d+)\s*,\s*(\d+)\s*\)")
 ARITY_WILDCARD_RE = re.compile(r"_\s*=>\s*\(\s*(\d+)\s*,\s*(\d+)\s*\)")
 PUB_CONST_RE = re.compile(
-    r"((?:^[ \t]*///[^\n]*\n)*)^[ \t]*pub const (\w+):\s*([^=]+?)\s*=\s*([^;]+);",
+    r"((?:^[ \t]*///[^\n]*\n)*)(?:^[ \t]*#\[[^\n]*\]\n)*^[ \t]*pub const (\w+):\s*([^=]+?)\s*=\s*([^;]+);",
     re.MULTILINE,
 )
 INTRA_DOC_LINK_RE = re.compile(r"\[`([^`]+)`\](?:\([^)]+\))?")
@@ -893,6 +893,254 @@ def render_errors(root: Path) -> str:
     return "\n".join(lines)
 
 
+def _first_c_doc_paragraph(header_src: str, decl_start: int) -> str:
+    """Return the first paragraph of a `/** ... */` block directly preceding `decl_start`."""
+    prefix = header_src[:decl_start].rstrip()
+    if not prefix.endswith("*/"):
+        return ""
+    open_idx = prefix.rfind("/*")
+    if open_idx < 0:
+        return ""
+    block = prefix[open_idx + 2 : -2]
+    para: list[str] = []
+    for raw in block.splitlines():
+        line = re.sub(r"^\s*\*+\s?", "", raw).strip()
+        if not line or line.startswith("# "):
+            if para:
+                break
+            continue
+        para.append(line)
+    text = " ".join(para)
+    text = INTRA_DOC_LINK_RE.sub(r"`\1`", text)
+    return escape_table_cell(re.sub(r"\s+", " ", text).strip())
+
+
+def _classify_c_fn(name: str) -> str:
+    if name in {"hawdb_open", "hawdb_open_in_memory", "hawdb_close"}:
+        return "Database lifecycle"
+    if name in {
+        "hawdb_query",
+        "hawdb_query_sql",
+        "hawdb_begin_transaction",
+        "hawdb_transaction_query",
+        "hawdb_transaction_query_sql",
+        "hawdb_commit_transaction",
+        "hawdb_rollback_transaction",
+    }:
+        return "Queries & transactions"
+    if name.startswith("hawdb_retained_"):
+        return "Retained query ABI"
+    if any(k in name for k in ("export", "import", "dump", "backup", "restore", "scrub", "probe")):
+        return "Backup, dump & diagnostics"
+    return "Version, buffers & profiling"
+
+
+C_FN_RE = re.compile(
+    r"^(?:[a-zA-Z_][a-zA-Z0-9_\s\*]+?)\b(hawdb_[a-zA-Z0-9_]+)\s*\(([^;]*?)\)\s*;",
+    re.MULTILINE | re.DOTALL,
+)
+C_TYPEDEF_RE = re.compile(
+    r"^[ \t]*typedef\s+(struct|enum)\s+(\w+)(?:\s+\w+\s*;|\s*\{)",
+    re.MULTILINE,
+)
+
+
+def render_c_abi(header_src: str) -> str:
+    typedefs: list[tuple[str, str, str]] = []
+    seen_types: set[str] = set()
+    for match in C_TYPEDEF_RE.finditer(header_src):
+        kind, name = match.group(1), match.group(2)
+        if name in seen_types:
+            continue
+        seen_types.add(name)
+        summary = _first_c_doc_paragraph(header_src, match.start()) or "—"
+        typedefs.append((name, kind, summary))
+
+    grouped: dict[str, list[tuple[str, str, str]]] = defaultdict(list)
+    fn_count = 0
+    for match in C_FN_RE.finditer(header_src):
+        name = match.group(1)
+        sig = re.sub(r"\s+", " ", match.group(0)).strip()
+        summary = _first_c_doc_paragraph(header_src, match.start()) or "—"
+        grouped[_classify_c_fn(name)].append((name, sig, summary))
+        fn_count += 1
+
+    lines = [
+        "---",
+        "title: C ABI Reference",
+        "description: Exported C structs and functions from bindings/ffi/include/hawdb_ffi.h for C, C++, Go, Swift, Bun, and native integrations.",
+        "sidebar_position: 11",
+        "---",
+        "",
+        "# C ABI Reference",
+        "",
+        "The C ABI is the native integration boundary for C/C++, Go (`purego`), Swift, and prebuilt release archives. See [`bindings/ffi/README.md`](https://github.com/nowledge-co/hawdb/blob/main/bindings/ffi/README.md) for JSON option/error envelope contracts and buffer ownership rules.",
+        "",
+        banner(["bindings/ffi/include/hawdb_ffi.h"]),
+        f"- Exported types: **{len(typedefs)}**",
+        f"- Exported functions: **{fn_count}**",
+        "",
+        "## Types",
+        "",
+        "| Type | Kind | Summary |",
+        "| --- | --- | --- |",
+    ]
+    for name, kind, summary in typedefs:
+        lines.append(f"| `{name}` | `{kind}` | {summary} |")
+    lines.append("")
+
+    group_order = [
+        "Database lifecycle",
+        "Queries & transactions",
+        "Backup, dump & diagnostics",
+        "Retained query ABI",
+        "Version, buffers & profiling",
+    ]
+    for group in group_order:
+        items = grouped.get(group, [])
+        if not items:
+            continue
+        lines.extend(
+            [
+                f"## {group}",
+                "",
+                "| Function | Summary |",
+                "| --- | --- |",
+            ]
+        )
+        for name, _sig, summary in items:
+            lines.append(f"| `{name}` | {summary} |")
+        lines.append("")
+        lines.append("```c")
+        for _name, sig, _summary in items:
+            lines.append(sig)
+        lines.extend(["```", ""])
+
+    return "\n".join(lines)
+
+
+CLI_ARM_RE = re.compile(
+    r'((?:"[^"]+"\s*\|\s*)*"[^"]+")\s*=>\s*\{?\s*cli::(\w+)::(\w+)',
+    re.DOTALL,
+)
+CLI_GROUP_TITLES: dict[str, tuple[str, str]] = {
+    "explain": ("Explain & plan inspection", "Inspect Cascades physical plans and execution profiles."),
+    "storage_reports": (
+        "Storage & maintenance reports",
+        "Inspect background maintenance, resource profiles, recovery reports, and canonical snapshots.",
+    ),
+    "lightning": (
+        "Lightning bootstrap & import",
+        "Offline bootstrap manifest, staging, verification, streaming, and export-check commands.",
+    ),
+    "shadow": (
+        "Compatibility & shadow validation",
+        "Compare against external/previous engines (requires `HAWDB_ENABLE_COMPATIBILITY_TOOLS=1` against copied data).",
+    ),
+    "nowledge": (
+        "Nowledge Mem integration & evidence",
+        "Developer readiness, fixture contract, and replacement-evidence wrappers.",
+    ),
+}
+
+
+def render_cli(main_src: str) -> str:
+    fn_match = re.search(r"\bfn\s+dispatch_command\b[^{]*\{", main_src)
+    if not fn_match:
+        raise ValueError("fn dispatch_command not found in src/main.rs")
+    fn_body = extract_brace_block(main_src, fn_match.end() - 1)
+
+    grouped: dict[str, list[tuple[str, str]]] = defaultdict(list)
+    total = 0
+    for raw_pat, module, handler in CLI_ARM_RE.findall(fn_body):
+        cmds = re.findall(r'"([^"]+)"', raw_pat)
+        for cmd in cmds:
+            grouped[module].append((cmd, f"cli::{module}::{handler}"))
+            total += 1
+
+    lines = [
+        "---",
+        "title: Developer CLI Reference",
+        "description: Subcommands registered in the hawdb developer CLI binary (src/main.rs).",
+        "sidebar_position: 12",
+        "---",
+        "",
+        "# Developer CLI Reference",
+        "",
+        ":::note Library-first integration",
+        "HawDB is an embedded Rust library. The `hawdb` binary is a **developer, fixture, and preflight wrapper** over the same library path — production hosts should call Rust or language-binding APIs directly instead of shelling out to the CLI.",
+        ":::",
+        "",
+        "For commands requiring compression, run with the test Zstd fixture:",
+        "",
+        "```bash",
+        "cargo run --features test-zstd --bin hawdb -- <command> [args...]",
+        "```",
+        "",
+        banner(["src/main.rs"]),
+        f"Total registered subcommands: **{total}** (invoking `hawdb` with no arguments runs a built-in temporary-directory demo).",
+        "",
+    ]
+
+    for module in ("explain", "storage_reports", "lightning", "shadow", "nowledge"):
+        items = grouped.get(module, [])
+        if not items:
+            continue
+        title, desc = CLI_GROUP_TITLES.get(module, (module, ""))
+        lines.extend([f"## {title}", ""])
+        if desc:
+            lines.extend([desc, ""])
+        lines.extend(["| Subcommand | Handler |", "| --- | --- |"])
+        for cmd, handler in items:
+            lines.append(f"| `{cmd}` | `{handler}` |")
+        lines.append("")
+
+    for module in sorted(set(grouped) - set(CLI_GROUP_TITLES)):
+        lines.extend([f"## `{module}`", "", "| Subcommand | Handler |", "| --- | --- |"])
+        for cmd, handler in grouped[module]:
+            lines.append(f"| `{cmd}` | `{handler}` |")
+        lines.append("")
+
+    return "\n".join(lines)
+
+
+def _strip_license_header(rust_src: str) -> str:
+    """Drop leading `//` copyright header lines and blank lines."""
+    lines = rust_src.splitlines()
+    i = 0
+    while i < len(lines) and (lines[i].startswith("//") and not lines[i].startswith("//!") or not lines[i].strip()):
+        i += 1
+    return "\n".join(lines[i:]).rstrip() + "\n"
+
+
+def render_examples(open_db_src: str) -> str:
+    snippet = _strip_license_header(open_db_src)
+    return "\n".join(
+        [
+            "---",
+            "title: Runnable Rust Example",
+            "description: Compile-checked Rust example embedded directly from examples/open_database.rs.",
+            "---",
+            "",
+            "# Runnable Rust Example",
+            "",
+            "This snippet is extracted directly from [`examples/open_database.rs`](https://github.com/nowledge-co/hawdb/blob/main/examples/open_database.rs) so it stays aligned with the compiled repository example. Run it locally with:",
+            "",
+            "```bash",
+            "cargo run --example open_database",
+            "```",
+            "",
+            banner(["examples/open_database.rs"]),
+            "```rust title=\"examples/open_database.rs\"",
+            snippet.rstrip("\n"),
+            "```",
+            "",
+            "Additional Rust examples live under [`examples/`](https://github.com/nowledge-co/hawdb/tree/main/examples), including `component_profiles.rs`, `graph_csv_import.rs`, `optimizer_path_statistics.rs`, and `wasm_playground.rs`.",
+            "",
+        ]
+    )
+
+
 def build_outputs(root: Path) -> dict[Path, str]:
     cargo = tomllib.loads((root / "Cargo.toml").read_text(encoding="utf-8"))
     pkg = cargo["package"]
@@ -905,6 +1153,9 @@ def build_outputs(root: Path) -> dict[Path, str]:
     config_src = (root / "src/api/config.rs").read_text(encoding="utf-8")
     logical_type_src = (root / "crates/core/src/logical_type.rs").read_text(encoding="utf-8")
     system_sql_src = (root / "crates/system-sql/src/lib.rs").read_text(encoding="utf-8")
+    ffi_header_src = (root / "bindings/ffi/include/hawdb_ffi.h").read_text(encoding="utf-8")
+    main_src = (root / "src/main.rs").read_text(encoding="utf-8")
+    open_db_src = (root / "examples/open_database.rs").read_text(encoding="utf-8")
     limit_inventory = json.loads(
         (root / "docs/query-limit-reports.json").read_text(encoding="utf-8")
     )
@@ -936,6 +1187,9 @@ def build_outputs(root: Path) -> dict[Path, str]:
         root / "doc/docs/reference/query-limits.md": render_query_limits(limit_inventory),
         root / "doc/docs/reference/system-catalogs.md": render_system_catalogs(system_sql_src),
         root / "doc/docs/reference/errors.md": render_errors(root),
+        root / "doc/docs/reference/c-abi.md": render_c_abi(ffi_header_src),
+        root / "doc/docs/reference/cli.md": render_cli(main_src),
+        root / "doc/docs/get-started/examples.md": render_examples(open_db_src),
         root / "doc/docs/faq.md": render_faq(faqs),
     }
 
