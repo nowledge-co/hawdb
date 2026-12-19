@@ -432,14 +432,103 @@ fn checkpoint_units_statistics_index_samples_scale_linearly_with_entries_not_ind
     assert_eq!(actual[&comp_c], IndexStatisticsSample::exact(150, 25));
 
     // Quadratic full-map scanning would visit 25 scalar indexes * 2525 entries (>63,000 units)
-    // plus 3 composite indexes * 255 entries. Bounded range + single-pass visits only indexed
-    // entries once (~24*101 + 50 + 30 + 25 = 2529 entries plus catalog metadata units).
+    // plus 3 composite indexes * 255 entries. Bounded range + trie dispatch visits only indexed
+    // entries once (~24*101 + 105 entries plus O(log N) trie comparison units per composite entry).
     let completed = probe.completed.load(Ordering::SeqCst);
     assert!(
-        completed < 3_000,
-        "expected linear work units (< 3000), got {completed}"
+        completed < 3_500,
+        "expected linear work units (< 3500), got {completed}"
     );
     probe.assert_released(&scheduler);
+}
+
+#[test]
+fn checkpoint_units_statistics_shared_leading_composite_schemas_avoid_quadratic_comparisons_and_cancel(
+) {
+    let mut catalog = Catalog::default();
+    let label = catalog.get_or_create_label("Memory");
+    let scalar = NodePropertyIndex::default();
+    let mut composite = CompositePropertyIndex::default();
+
+    // Scale N=32 composite schemas all sharing leading property "space_id" with M=40 keys each.
+    let schema_count = 32usize;
+    let keys_per_schema = 40u64;
+    let mut index_ids = Vec::with_capacity(schema_count);
+    for idx in 0..schema_count {
+        let second = format!("p_{idx:02}");
+        let id = catalog
+            .get_or_create_composite_property_index(label, &["space_id".into(), second.clone()]);
+        index_ids.push(id);
+        for row in 0..keys_per_schema {
+            composite
+                .entry_or_default((
+                    label,
+                    vec![
+                        ("space_id".into(), Value::String("default".into())),
+                        (second.clone(), Value::Int(row as i64)),
+                    ],
+                ))
+                .insert(NodeId((idx as u64) * 1000 + row));
+        }
+    }
+
+    let mut sync_comparisons = 0_u64;
+    let expected = compute_index_statistics_samples_counted(
+        &catalog,
+        &scalar,
+        &composite,
+        &mut sync_comparisons,
+    );
+    let scheduler = scheduler();
+    let probe = Arc::new(CheckpointWorkProbe::default());
+    let mut checkpoint_comparisons = 0_u64;
+    let actual = index_samples_with_work_context_counted(
+        &catalog,
+        &scalar,
+        &composite,
+        &probe.context(scheduler.clone()),
+        &mut checkpoint_comparisons,
+    )
+    .unwrap();
+    assert_eq!(actual, expected);
+    assert_eq!(checkpoint_comparisons, sync_comparisons);
+    for index_id in &index_ids {
+        assert_eq!(
+            actual[index_id],
+            IndexStatisticsSample::exact(keys_per_schema, keys_per_schema)
+        );
+    }
+
+    // M * N = 1280 keys. Linear schema scan would do M * N^2 = 40,960 schema comparisons
+    // (or >81,920 property comparisons). Trie binary search does <= (1 + 6) = 7 comparisons/key.
+    let total_keys = (schema_count as u64) * keys_per_schema;
+    assert!(
+        checkpoint_comparisons <= total_keys * 7,
+        "expected O(M * N * log N) comparisons (<= {}), got {checkpoint_comparisons}",
+        total_keys * 7
+    );
+    let total_units = probe.completed.load(Ordering::SeqCst);
+    assert!(
+        total_units as u64 >= checkpoint_comparisons,
+        "checkpoint work units ({total_units}) must cover every schema comparison ({checkpoint_comparisons})"
+    );
+    probe.assert_released(&scheduler);
+
+    // Verify cancellation inside schema lookup stops at the exact bounded unit limit.
+    for limit in [1usize, 33, 67, 129, 257] {
+        let probe = Arc::new(CheckpointWorkProbe::default());
+        probe.cancel_after.store(limit, Ordering::SeqCst);
+        let mut cancelled_comparisons = 0_u64;
+        assert_cancelled(index_samples_with_work_context_counted(
+            &catalog,
+            &scalar,
+            &composite,
+            &probe.context(scheduler.clone()),
+            &mut cancelled_comparisons,
+        ));
+        assert_eq!(probe.completed.load(Ordering::SeqCst), limit);
+        probe.assert_released(&scheduler);
+    }
 }
 
 #[test]

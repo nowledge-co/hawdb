@@ -268,6 +268,23 @@ pub fn index_samples_with_work_context(
     composite_property_index: &CompositePropertyIndex,
     work: &CheckpointWorkContext,
 ) -> Result<BTreeMap<IndexId, IndexStatisticsSample>, CheckpointWorkError> {
+    let mut _comparisons = 0_u64;
+    index_samples_with_work_context_counted(
+        catalog,
+        property_index,
+        composite_property_index,
+        work,
+        &mut _comparisons,
+    )
+}
+
+pub(crate) fn index_samples_with_work_context_counted(
+    catalog: &Catalog,
+    property_index: &NodePropertyIndex,
+    composite_property_index: &CompositePropertyIndex,
+    work: &CheckpointWorkContext,
+    composite_schema_comparisons: &mut u64,
+) -> Result<BTreeMap<IndexId, IndexStatisticsSample>, CheckpointWorkError> {
     let mut samples = BTreeMap::new();
     let mut scalar_groups = BTreeMap::<(LabelId, &str), Vec<IndexId>>::new();
     for index in catalog.property_indexes() {
@@ -314,22 +331,25 @@ pub fn index_samples_with_work_context(
     }
     for ((label_id, first_property), group_indexes) in composite_groups {
         let mut counts = vec![(0_u64, 0_u64); group_indexes.len()];
+        let mut trie = CompositeSchemaTrie::default();
+        for (slot, (_, properties)) in group_indexes.iter().enumerate() {
+            let unit = work.start_unit()?;
+            trie.insert(properties, slot);
+            unit.finish();
+        }
         let mut visit_entry = |key: &[(String, Value)],
                                posting_len: usize|
          -> Result<(), CheckpointWorkError> {
             let unit = work.start_unit()?;
-            for ((_, properties), (size, unique)) in group_indexes.iter().zip(counts.iter_mut()) {
-                if key.len() == properties.len()
-                    && key
-                        .iter()
-                        .map(|(property, _)| property)
-                        .eq(properties.iter())
-                {
-                    *size = size.saturating_add(posting_len as u64);
-                    *unique = unique.saturating_add(1);
-                }
-            }
             unit.finish();
+            let slots = trie.lookup_with_work_context(key, work, composite_schema_comparisons)?;
+            for &slot in slots {
+                let unit = work.start_unit()?;
+                let (size, unique) = &mut counts[slot];
+                *size = size.saturating_add(posting_len as u64);
+                *unique = unique.saturating_add(1);
+                unit.finish();
+            }
             Ok(())
         };
         if let Some(first_property) = first_property {
