@@ -442,3 +442,34 @@ fn text_key_probes_require_a_complete_conjunct_and_obey_admission() {
         None
     );
 }
+
+#[test]
+fn conjunctive_in_lists_extract_only_positive_conjuncts() {
+    let positive = Expr::unspanned(ExprKind::InList {
+        left: Box::new(Expr::column(column(Some("m"), "thread_storage_id"))),
+        values: vec![
+            Expr::value(SqlValue::Parameter(1)),
+            Expr::value(SqlValue::Parameter(2)),
+        ],
+        negated: false,
+    });
+    let negated = Expr::unspanned(ExprKind::InList {
+        left: Box::new(Expr::column(column(None, "excluded_id"))),
+        values: vec![Expr::value(SqlValue::Parameter(3))],
+        negated: true,
+    });
+    let disjunctive = or(
+        Expr::unspanned(ExprKind::InList {
+            left: Box::new(Expr::column(column(None, "disjunct_id"))),
+            values: vec![Expr::value(SqlValue::Parameter(4))],
+            negated: false,
+        }),
+        compare("other", SqlComparisonOp::Eq, 5),
+    );
+    let predicate = and(positive, and(negated, disjunctive));
+    let mut lists = Vec::new();
+    collect_conjunctive_in_lists(&predicate, &mut lists);
+    assert_eq!(lists.len(), 1);
+    assert_eq!(lists[0].0.name, "thread_storage_id");
+    assert_eq!(lists[0].1.len(), 2);
+}
