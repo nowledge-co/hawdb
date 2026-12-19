@@ -941,6 +941,13 @@ fn persistent_unlink_failure_preserves_generation_and_releases_work_resources() 
     assert!(debt.reserved_disk_bytes > 0);
     assert!(debt.retained_memory_bytes > 0);
     assert!(debt.retained_memory_bytes < 8192);
+    let refused = SearchOutOfCoreGenerationWriter::retry_staging_cleanup(&fixture.0, 1).unwrap();
+    assert_eq!(refused.admission_refusals, 1);
+    assert_eq!(refused.blocked_stages, debt.blocked_stages);
+    assert_eq!(refused.io_capacity_denials, 0);
+    assert_eq!(refused.retained_memory_bytes, debt.retained_memory_bytes);
+    assert_eq!(refused.reserved_disk_bytes, debt.reserved_disk_bytes);
+    assert_eq!(fault.attempts(), 1);
     for _ in 0..3 {
         let report = admitted_retry(&governor, &fixture.0, 1).unwrap();
         assert_eq!(report.attempted_stages, 1);
