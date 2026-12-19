@@ -14,7 +14,6 @@
 
 //! Pending block and retained directory ownership for one lexical build.
 
-use super::posting_codec;
 use super::{
     block_encoding, visit_merged_postings_with_control, BlockDescriptor, Digest, HawDBError,
     LexicalProjectionConfig, Posting, Result, SpillControl, ARTIFACT_HEADER, SPILL_IO_BUFFER_BYTES,
@@ -282,10 +281,9 @@ impl ArtifactBuilder {
                 .copied()
                 .unwrap_or(0);
         let bytes = Posting::resident_bytes(&posting.term);
-        if self.posting_pending.len() == posting_codec::BLOCK_LEN
-            || (!self.posting_pending.is_empty()
-                && self.posting_pending_bytes.saturating_add(bytes)
-                    > self.config.target_block_bytes.get())
+        if !self.posting_pending.is_empty()
+            && self.posting_pending_bytes.saturating_add(bytes)
+                > self.config.target_block_bytes.get()
         {
             self.flush_postings()?;
         }
@@ -311,27 +309,51 @@ impl ArtifactBuilder {
         if self.posting_pending.is_empty() {
             return Ok(());
         }
-        yield_checkpoint(&self.task)?;
-        grow_slots(&mut self.blocks, &mut self.directory_memory.block_slots)?;
-        let entries = block_encoding::Entries::Postings(&self.posting_pending);
-        let (min, max) = entries.bounds()?;
-        self.directory_memory
-            .block_strings
-            .grow(checked_add(min.len(), max.len())?)?;
-        let descriptor = block_encoding::write_block_with_context(
-            &mut self.writer,
-            self.generation,
-            self.next_block_id,
-            self.offset,
-            self.config.max_block_bytes.get(),
-            entries,
-            Some(&self.task),
-        )?;
-        self.posting_count = self
-            .posting_count
-            .saturating_add(self.posting_pending.len() as u64);
-        self.posting_bytes = self.posting_bytes.saturating_add(descriptor.length);
-        self.commit_block(descriptor);
+        let max_bytes = self.config.max_block_bytes.get();
+        let mut start = 0usize;
+        while start < self.posting_pending.len() {
+            yield_checkpoint(&self.task)?;
+            grow_slots(&mut self.blocks, &mut self.directory_memory.block_slots)?;
+            let remaining = self.posting_pending.len() - start;
+            let mut count = remaining;
+            let descriptor = loop {
+                let slice = &self.posting_pending[start..start + count];
+                let entries = block_encoding::Entries::Postings(slice);
+                match block_encoding::write_block_if_within_limit(
+                    &mut self.writer,
+                    self.generation,
+                    self.next_block_id,
+                    self.offset,
+                    max_bytes,
+                    entries,
+                    Some(&self.task),
+                )? {
+                    Ok(descriptor) => {
+                        let (min, max) = entries.bounds()?;
+                        self.directory_memory
+                            .block_strings
+                            .grow(checked_add(min.len(), max.len())?)?;
+                        break descriptor;
+                    }
+                    Err(length) if count > 1 => {
+                        // Rare fallback when dense distinct terms / long FST keys
+                        // push encoded bytes past `max_block_bytes` despite staying
+                        // under `target_block_bytes`.
+                        let _ = length;
+                        count /= 2;
+                    }
+                    Err(length) => {
+                        return Err(HawDBError::Storage(format!(
+                            "lexical build produced a {length} byte block, exceeding {max_bytes}"
+                        )));
+                    }
+                }
+            };
+            self.posting_count = self.posting_count.saturating_add(count as u64);
+            self.posting_bytes = self.posting_bytes.saturating_add(descriptor.length);
+            self.commit_block(descriptor);
+            start += count;
+        }
         self.posting_pending.clear();
         self.posting_strings.shrink(self.posting_strings.bytes());
         self.posting_pending_bytes = 0;

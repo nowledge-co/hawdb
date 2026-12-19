@@ -90,19 +90,36 @@ fn encode_postings(entries: &[Posting], writer: &mut impl Write) -> Result<()> {
         while end < entries.len() && entries[end].term.as_str() == term {
             end += 1;
         }
-        let frame = posting_codec::encode_by(end - start, |index| {
-            let posting = &entries[start + index];
-            posting_codec::Posting {
-                ordinal: posting.ordinal,
-                tf: posting.term_frequency,
-            }
-        })
-        .map_err(|error| HawDBError::Storage(format!("invalid lexical posting frame: {error}")))?;
         let offset = u32::try_from(frames.len())
             .map_err(|_| HawDBError::Storage("lexical posting payload exceeds u32".into()))?;
         let document_frequency = u32::try_from(end - start).map_err(|_| {
             HawDBError::Storage("lexical posting document frequency exceeds u32".into())
         })?;
+        // Each LXP1 frame encodes at most BLOCK_LEN (128) postings; split high-df
+        // runs within a block into consecutive frames so readers stream them seamlessly.
+        let mut chunk_start = start;
+        while chunk_start < end {
+            if chunk_start > start
+                && entries[chunk_start - 1].ordinal >= entries[chunk_start].ordinal
+            {
+                return Err(HawDBError::Storage(
+                    "invalid lexical posting frame: invalid posting order or frequency".into(),
+                ));
+            }
+            let chunk_len = (end - chunk_start).min(posting_codec::BLOCK_LEN);
+            let frame = posting_codec::encode_by(chunk_len, |index| {
+                let posting = &entries[chunk_start + index];
+                posting_codec::Posting {
+                    ordinal: posting.ordinal,
+                    tf: posting.term_frequency,
+                }
+            })
+            .map_err(|error| {
+                HawDBError::Storage(format!("invalid lexical posting frame: {error}"))
+            })?;
+            frames.extend_from_slice(&frame);
+            chunk_start += chunk_len;
+        }
         dictionary
             .insert(
                 term,
@@ -113,7 +130,6 @@ fn encode_postings(entries: &[Posting], writer: &mut impl Write) -> Result<()> {
                     HawDBError::Storage(format!("invalid lexical term dictionary: {error}"))
                 })
             })?;
-        frames.extend_from_slice(&frame);
         previous_term = Some(term);
         start = end;
     }
@@ -155,6 +171,28 @@ pub(super) fn write_block_with_context(
     entries: Entries<'_>,
     task: Option<&RuntimeTaskContext>,
 ) -> Result<BlockDescriptor> {
+    match write_block_if_within_limit(
+        writer, generation, block_id, offset, max_bytes, entries, task,
+    )? {
+        Ok(descriptor) => Ok(descriptor),
+        Err(length) => Err(HawDBError::Storage(format!(
+            "lexical build produced a {length} byte block, exceeding {max_bytes}"
+        ))),
+    }
+}
+
+/// Write `entries` as one block when its encoded size fits `max_bytes`, or
+/// return `Ok(Err(encoded_length))` without writing to `writer` when it
+/// exceeds `max_bytes`.
+pub(super) fn write_block_if_within_limit(
+    writer: &mut impl Write,
+    generation: u64,
+    block_id: u64,
+    offset: u64,
+    max_bytes: u64,
+    entries: Entries<'_>,
+    task: Option<&RuntimeTaskContext>,
+) -> Result<std::result::Result<BlockDescriptor, u64>> {
     task.map_or(Ok(()), checkpoint)?;
     let (min_key, max_key) = entries.bounds()?;
     // The sizing pass follows the wire grammar without copying or hashing data.
@@ -167,9 +205,7 @@ pub(super) fn write_block_with_context(
     )?;
     let length = counter.0;
     if length > max_bytes {
-        return Err(HawDBError::Storage(format!(
-            "lexical build produced a {length} byte block, exceeding {max_bytes}"
-        )));
+        return Ok(Err(length));
     }
     offset
         .checked_add(length)
@@ -189,7 +225,7 @@ pub(super) fn write_block_with_context(
     };
     entries.encode(&mut output, generation, block_id)?;
     task.map_or(Ok(()), checkpoint)?;
-    Ok(BlockDescriptor {
+    Ok(Ok(BlockDescriptor {
         block_id,
         kind: entries.kind(),
         min_key,
@@ -200,7 +236,7 @@ pub(super) fn write_block_with_context(
         // The encoding pass above checked the same borrowed entry count.
         entry_count: entries.len() as u32,
         ordinal_start: 0,
-    })
+    }))
 }
 
 #[derive(Default)]
