@@ -6533,29 +6533,28 @@ fn embedded_store_open_options_can_prefer_compressed_vector_search() {
             metadata_filters: BTreeMap::new(),
         });
     assert!(recall_report.ready, "{:?}", recall_report.blocker_codes);
+    let policy = AdaptiveVectorBackendPolicy {
+        flat_scan_max_documents: 0,
+        high_filter_selectivity_per_million: u32::MAX,
+        flat_scan_memory_budget_bytes: 0,
+    };
     let options = EmbeddedStoreOpenOptions::with_search_projection(
         graph_path,
         search_path,
         GraphMode::ShadowReadOnly,
     )
     .with_compressed_vector_search_mode(CompressedVectorSearchMode::Preferred)
-    .with_adaptive_vector_backend_policy(AdaptiveVectorBackendPolicy {
-        flat_scan_max_documents: 0,
-        high_filter_selectivity_per_million: u32::MAX,
-        flat_scan_memory_budget_bytes: 0,
-    })
+    .with_adaptive_vector_backend_policy(policy)
     .with_retrieval_projection_advisor(
         RetrievalProjectionAdvisor::cold_local_with_recall_parity(&recall_report),
     );
 
     let (store, report) = EmbeddedStore::open_with_options(options).unwrap();
-    let candidate = store
-        .search_candidates(&SearchCandidateRequest::vector(
-            vec![1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
-            10,
-        ))
-        .unwrap()
-        .into_bounded();
+    let request = SearchCandidateRequest::vector(vec![1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0], 10)
+        .with_compressed_vector_search_mode(report.compressed_vector_search_mode)
+        .with_adaptive_vector_backend_policy(report.adaptive_vector_backend_policy)
+        .with_retrieval_projection_advisor(report.retrieval_projection_advisor.clone());
+    let candidate = store.search_candidates(&request).unwrap().into_bounded();
 
     assert_eq!(
         report.compressed_vector_search_mode,
@@ -6566,10 +6565,38 @@ fn embedded_store_open_options_can_prefer_compressed_vector_search() {
         CompressedVectorSearchMode::Preferred
     );
     assert!(report.retrieval_projection_advisor.ready());
+    assert_eq!(
+        store
+            .graph()
+            .database()
+            .config()
+            .compressed_vector_search_mode,
+        CompressedVectorSearchMode::Preferred
+    );
+    assert_eq!(
+        store
+            .graph()
+            .database()
+            .config()
+            .adaptive_vector_backend_policy,
+        policy
+    );
     assert_eq!(candidate.result.hits[0].id, "memory:mem-vector");
     assert_eq!(
         candidate.result.retrievers[0].backend,
         "hawdb_rabitq_candidate_projection"
+    );
+    assert_eq!(
+        candidate.report.compressed_vector_search_mode,
+        CompressedVectorSearchMode::Preferred
+    );
+    assert_eq!(
+        candidate
+            .report
+            .retriever_backends
+            .get("vector")
+            .map(String::as_str),
+        Some("hawdb_rabitq_candidate_projection")
     );
 
     std::fs::remove_dir_all(root).unwrap();
