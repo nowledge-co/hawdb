@@ -325,6 +325,12 @@ fn independent_merge_allowances_admit_real_concurrency_and_preserve_large_items(
     use std::sync::Condvar;
     use std::time::Duration;
 
+    let worker_limit = NonZeroUsize::new(2).unwrap();
+    // Use a dedicated pool with its own occupancy accounting so parallel tests
+    // in the same binary cannot saturate the shared pool and force serial
+    // fallback while this barrier asserts two admitted merges overlap.
+    let dedicated_pool = SharedExecutorPool::new(worker_limit).ok();
+
     for tight in [false, true] {
         let fixture = Fixture::new();
         let mut budget = fixture.budget();
@@ -344,13 +350,13 @@ fn independent_merge_allowances_admit_real_concurrency_and_preserve_large_items(
         );
         // Models DISTINCT's schema state, retained throughout compaction.
         let retained = blocking.reserve(1).unwrap();
-        let worker_limit = NonZeroUsize::new(2).unwrap();
         let can_overlap = !tight
-            && SharedExecutorPool::shared_bounded(worker_limit)
-                .is_ok_and(|pool| pool.worker_count() >= 2);
+            && dedicated_pool
+                .as_ref()
+                .is_some_and(|pool| pool.worker_count() >= 2);
         let arrivals = Mutex::new(0usize);
         let ready = Condvar::new();
-        let outputs = compact_runs_with_memory(
+        let outputs = compact_runs_with_memory_on_pool(
             runs,
             NonZeroUsize::new(2).unwrap(),
             CompactionMemory {
@@ -359,6 +365,7 @@ fn independent_merge_allowances_admit_real_concurrency_and_preserve_large_items(
                 worker_limit,
             },
             None,
+            dedicated_pool.as_ref(),
             |left, right, child, spill| {
                 assert_eq!(child.budget_bytes().get(), pair_bytes);
                 // A complete merge fits even when its records exceed a naive

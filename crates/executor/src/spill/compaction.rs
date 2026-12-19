@@ -49,6 +49,58 @@ pub(crate) fn compact_runs_with_memory(
         ) -> Result<SpillRun>
         + Sync,
 ) -> Result<Vec<SpillRun>> {
+    compact_runs_with_memory_with_executor(
+        runs,
+        final_run_count,
+        memory,
+        task_context,
+        BoundedExecutor::new,
+        merge_pair,
+    )
+}
+
+#[cfg(test)]
+pub(super) fn compact_runs_with_memory_on_pool(
+    runs: Vec<SpillRun>,
+    final_run_count: NonZeroUsize,
+    memory: CompactionMemory<'_>,
+    task_context: Option<&RuntimeTaskContext>,
+    pool: Option<&crate::concurrent::SharedExecutorPool>,
+    merge_pair: impl Fn(
+            &SpillRun,
+            &SpillRun,
+            &crate::QueryMemoryAccount,
+            &crate::kernel::SpillBudgetTracker,
+        ) -> Result<SpillRun>
+        + Sync,
+) -> Result<Vec<SpillRun>> {
+    compact_runs_with_memory_with_executor(
+        runs,
+        final_run_count,
+        memory,
+        task_context,
+        |limit| match pool {
+            Some(pool) => BoundedExecutor::with_pool(limit, pool.clone()),
+            None => BoundedExecutor::new(limit),
+        },
+        merge_pair,
+    )
+}
+
+fn compact_runs_with_memory_with_executor(
+    runs: Vec<SpillRun>,
+    final_run_count: NonZeroUsize,
+    memory: CompactionMemory<'_>,
+    task_context: Option<&RuntimeTaskContext>,
+    make_executor: impl Fn(NonZeroUsize) -> BoundedExecutor,
+    merge_pair: impl Fn(
+            &SpillRun,
+            &SpillRun,
+            &crate::QueryMemoryAccount,
+            &crate::kernel::SpillBudgetTracker,
+        ) -> Result<SpillRun>
+        + Sync,
+) -> Result<Vec<SpillRun>> {
     let io_account = memory.spill.elastic_io_account();
     compact_levels(runs, memory.spill, final_run_count, task_context, |pairs| {
         // Existing retained state (e.g. DISTINCT schemas) keeps its parent
@@ -127,7 +179,7 @@ pub(crate) fn compact_runs_with_memory(
                 offset += 1;
                 continue;
             }
-            let executor = BoundedExecutor::new(memory.worker_limit);
+            let executor = make_executor(memory.worker_limit);
             let execute = |(index, blocking, spill): &(
                 usize,
                 crate::QueryMemoryAccount,
