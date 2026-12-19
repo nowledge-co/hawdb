@@ -949,6 +949,25 @@ mod definition_writer_memory_tests;
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod memory_test_support;
 
+pub(crate) struct PersistentPropertyProjectionReuse<'a> {
+    pub(crate) previous: &'a PersistentPropertyProjectionReader,
+    pub(crate) reusable_definitions: BTreeSet<(PersistentPropertyProjectionKind, LabelId, String)>,
+}
+
+pub(crate) struct ResidentPropertyProjectionIndexes<'a> {
+    pub(crate) property_index: &'a crate::graph_index::NodePropertyIndex,
+    pub(crate) composite_property_index: &'a crate::graph_index::CompositePropertyIndex,
+    pub(crate) full_text_property_index: &'a crate::graph_index::FullTextPropertyIndex,
+    pub(crate) relationship_property_index: &'a crate::graph_index::RelationshipPropertyIndex,
+    pub(crate) input_record_count: u64,
+}
+
+struct PreparedReuseBlocks<'a> {
+    previous: &'a PersistentPropertyProjectionReader,
+    by_definition: BTreeMap<usize, Vec<PersistentPropertyProjectionBlockDescriptor>>,
+    total_entries: u64,
+}
+
 pub struct PersistentPropertyProjectionWriter {
     source_admits: bool,
     config: PersistentPropertyProjectionConfig,
@@ -999,6 +1018,7 @@ impl PersistentPropertyProjectionWriter {
             definitions,
             nodes.into_iter().map(|record| record.map(Some)),
             descriptor_tree,
+            None,
         )
     }
 
@@ -1027,10 +1047,12 @@ impl PersistentPropertyProjectionWriter {
             definitions,
             nodes,
             descriptor_tree,
+            None,
         )
     }
 
-    pub(crate) fn write_checkpoint_steps<N, T>(
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn write_checkpoint_steps_with_reuse<N, T>(
         &self,
         path: &Path,
         generation: ManifestGeneration,
@@ -1038,6 +1060,7 @@ impl PersistentPropertyProjectionWriter {
         definitions: Vec<PersistentPropertyProjectionDefinition>,
         nodes: N,
         descriptor_tree: PersistentPropertyProjectionDescriptorTree,
+        reuse: Option<&PersistentPropertyProjectionReuse<'_>>,
     ) -> Result<PersistentPropertyProjectionWriteOutput, PersistentPropertyProjectionError>
     where
         N: IntoIterator<Item = Result<Option<T>, PersistentPropertyProjectionError>>,
@@ -1055,9 +1078,238 @@ impl PersistentPropertyProjectionWriter {
             definitions,
             nodes,
             descriptor_tree,
+            reuse,
         )
     }
 
+    /// Streams V1 projection blocks directly from already-sorted resident
+    /// in-memory graph property indexes, avoiding full node/relationship scans,
+    /// in-memory chunk sorts, and external spill runs.
+    pub(crate) fn write_from_resident_indexes(
+        &self,
+        path: &Path,
+        generation: ManifestGeneration,
+        source_commit_epoch: u64,
+        mut definitions: Vec<PersistentPropertyProjectionDefinition>,
+        indexes: ResidentPropertyProjectionIndexes<'_>,
+        descriptor_tree: PersistentPropertyProjectionDescriptorTree,
+    ) -> Result<PersistentPropertyProjectionWriteOutput, PersistentPropertyProjectionError> {
+        use std::ops::Bound;
+
+        let (descriptor_paths, descriptor_config) = descriptor_tree.into_parts();
+        let work = self.work.clone().unwrap_or_default();
+        self.check_artifacts_absent(path, &descriptor_paths, &work)?;
+        let (definition_count, definition_bytes) =
+            self.normalize_and_admit_definitions(&mut definitions, &work)?;
+        for definition in &mut definitions {
+            let unit = work.start_unit()?;
+            definition.complete = true;
+            unit.finish();
+        }
+        let tmp_path = path.with_extension("hawdb.tmp");
+        let _temporary_artifact = TemporaryProjectionArtifact(tmp_path.clone());
+        let inputs = ProjectionBuildInputs {
+            generation,
+            source_commit_epoch,
+            definitions: definitions.clone(),
+            definition_count,
+            definition_bytes,
+            input_records: indexes.input_record_count,
+            generated_entries: 0,
+            peak_resident_bytes: 0,
+            descriptor_paths,
+            descriptor_config,
+        };
+        let (mut artifact, mut metrics) = self.create_artifact_builder(&tmp_path, inputs, &work)?;
+        let mut generated_entries = 0u64;
+        let max_key_bytes = self.config.max_index_key_bytes.get();
+        let max_entries = self.config.max_generated_entries.get();
+
+        let mut push_entry = |artifact: &mut ProjectionArtifactBuilder,
+                              entry: EntryKey|
+         -> Result<(), PersistentPropertyProjectionError> {
+            let unit = work.start_unit()?;
+            let required_entries = generated_entries.saturating_add(1);
+            if required_entries > max_entries {
+                return Err(
+                    PersistentPropertyProjectionError::GeneratedEntryBudgetExceeded {
+                        required_entries,
+                        max_entries,
+                    },
+                );
+            }
+            generated_entries = required_entries;
+            artifact.push(entry)?;
+            unit.finish();
+            Ok(())
+        };
+
+        for (def_idx, definition) in definitions.iter().enumerate() {
+            work.checkpoint()?;
+            match definition.kind {
+                PersistentPropertyProjectionKind::Equality
+                | PersistentPropertyProjectionKind::Range => {
+                    let is_range = definition.kind == PersistentPropertyProjectionKind::Range;
+                    let mut upper_prop = String::with_capacity(definition.property.len() + 1);
+                    upper_prop.push_str(&definition.property);
+                    upper_prop.push('\0');
+                    let first = (
+                        definition.label_id,
+                        definition.property.clone(),
+                        Value::Null,
+                    );
+                    let last = (definition.label_id, upper_prop, Value::Null);
+                    for ((_, _, value), posting) in indexes
+                        .property_index
+                        .range_bounds(Bound::Included(&first), Bound::Excluded(&last))
+                    {
+                        if is_range && !is_range_value(value) {
+                            continue;
+                        }
+                        if encoded_standalone_value_len(value)? > max_key_bytes {
+                            artifact.mark_definition_incomplete(def_idx);
+                            continue;
+                        }
+                        for node_id in posting.iter() {
+                            push_entry(
+                                &mut artifact,
+                                EntryKey {
+                                    kind: definition.kind,
+                                    label_id: definition.label_id,
+                                    property: definition.property.clone(),
+                                    value: value.clone(),
+                                    node_id: *node_id,
+                                },
+                            )?;
+                        }
+                    }
+                }
+                PersistentPropertyProjectionKind::FullText => {
+                    let mut upper_prop = String::with_capacity(definition.property.len() + 1);
+                    upper_prop.push_str(&definition.property);
+                    upper_prop.push('\0');
+                    let first = (
+                        definition.label_id,
+                        definition.property.clone(),
+                        String::new(),
+                    );
+                    let last = (definition.label_id, upper_prop, String::new());
+                    for ((_, _, token), posting) in indexes
+                        .full_text_property_index
+                        .range_bounds(Bound::Included(&first), Bound::Excluded(&last))
+                    {
+                        for node_id in posting.iter() {
+                            push_entry(
+                                &mut artifact,
+                                EntryKey {
+                                    kind: definition.kind,
+                                    label_id: definition.label_id,
+                                    property: definition.property.clone(),
+                                    value: Value::String(token.clone()),
+                                    node_id: *node_id,
+                                },
+                            )?;
+                        }
+                    }
+                }
+                PersistentPropertyProjectionKind::CompositeEquality => {
+                    let composite_properties =
+                        decode_composite_property_identity_inner(&definition.property, None)?;
+                    let Some(first_prop) = composite_properties.first() else {
+                        continue;
+                    };
+                    let mut upper_prop = String::with_capacity(first_prop.len() + 1);
+                    upper_prop.push_str(first_prop);
+                    upper_prop.push('\0');
+                    let first = (definition.label_id, vec![(first_prop.clone(), Value::Null)]);
+                    let last = (definition.label_id, vec![(upper_prop, Value::Null)]);
+                    for ((_, key), posting) in indexes
+                        .composite_property_index
+                        .range_bounds(Bound::Included(&first), Bound::Excluded(&last))
+                    {
+                        if key.len() != composite_properties.len()
+                            || !key
+                                .iter()
+                                .map(|(property, _)| property)
+                                .eq(composite_properties.iter())
+                        {
+                            continue;
+                        }
+                        let value = Value::List(
+                            key.iter()
+                                .map(|(_, value)| value.clone())
+                                .collect::<Vec<_>>(),
+                        );
+                        if encoded_standalone_value_len(&value)? > max_key_bytes {
+                            artifact.mark_definition_incomplete(def_idx);
+                            continue;
+                        }
+                        for node_id in posting.iter() {
+                            push_entry(
+                                &mut artifact,
+                                EntryKey {
+                                    kind: definition.kind,
+                                    label_id: definition.label_id,
+                                    property: definition.property.clone(),
+                                    value: value.clone(),
+                                    node_id: *node_id,
+                                },
+                            )?;
+                        }
+                    }
+                }
+                PersistentPropertyProjectionKind::RelationshipEquality
+                | PersistentPropertyProjectionKind::RelationshipRange => {
+                    let is_range =
+                        definition.kind == PersistentPropertyProjectionKind::RelationshipRange;
+                    let rel_type = RelTypeId(definition.label_id.0);
+                    let mut upper_prop = String::with_capacity(definition.property.len() + 1);
+                    upper_prop.push_str(&definition.property);
+                    upper_prop.push('\0');
+                    let first = (rel_type, definition.property.clone(), Value::Null);
+                    let last = (rel_type, upper_prop, Value::Null);
+                    for ((_, _, value), posting) in indexes
+                        .relationship_property_index
+                        .range_bounds(Bound::Included(&first), Bound::Excluded(&last))
+                    {
+                        if is_range && !is_range_value(value) {
+                            continue;
+                        }
+                        if encoded_standalone_value_len(value)? > max_key_bytes {
+                            artifact.mark_definition_incomplete(def_idx);
+                            continue;
+                        }
+                        for rel_id in posting.iter() {
+                            push_entry(
+                                &mut artifact,
+                                EntryKey {
+                                    kind: definition.kind,
+                                    label_id: definition.label_id,
+                                    property: definition.property.clone(),
+                                    value: value.clone(),
+                                    node_id: NodeId(rel_id.0),
+                                },
+                            )?;
+                        }
+                    }
+                }
+            }
+        }
+        metrics.generated_entries = generated_entries;
+        let runs = ProjectionSpillRuns::new(path, generation, self.config, work.clone());
+        let mut prepared = artifact.finish()?;
+        prepared.report = metrics.into_report(&prepared, &runs);
+        self.publish_prepared_artifact(
+            path,
+            &tmp_path,
+            generation,
+            source_commit_epoch,
+            prepared,
+            &work,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn write_borrowed_steps<N, T>(
         &self,
         path: &Path,
@@ -1066,6 +1318,7 @@ impl PersistentPropertyProjectionWriter {
         definitions: Vec<PersistentPropertyProjectionDefinition>,
         nodes: N,
         descriptor_tree: PersistentPropertyProjectionDescriptorTree,
+        reuse: Option<&PersistentPropertyProjectionReuse<'_>>,
     ) -> Result<PersistentPropertyProjectionWriteOutput, PersistentPropertyProjectionError>
     where
         N: IntoIterator<Item = Result<Option<T>, PersistentPropertyProjectionError>>,
@@ -1078,50 +1331,48 @@ impl PersistentPropertyProjectionWriter {
             definitions,
             nodes,
             descriptor_tree,
+            reuse,
         )
     }
 
-    fn write_fallible_inner<N, T>(
+    fn check_artifacts_absent(
         &self,
         path: &Path,
-        generation: ManifestGeneration,
-        source_commit_epoch: u64,
-        mut definitions: Vec<PersistentPropertyProjectionDefinition>,
-        nodes: N,
-        descriptor_tree: PersistentPropertyProjectionDescriptorTree,
-    ) -> Result<PersistentPropertyProjectionWriteOutput, PersistentPropertyProjectionError>
-    where
-        N: IntoIterator<Item = Result<Option<T>, PersistentPropertyProjectionError>>,
-        T: PropertyProjectionRecord,
-    {
-        let (descriptor_paths, descriptor_config) = descriptor_tree.into_parts();
-        let work = self.work.clone().unwrap_or_default();
-        {
-            let unit = work.start_unit()?;
-            let _wave = work.io_wave()?;
-            for artifact in [
-                path,
-                &descriptor_paths.page_artifact,
-                &descriptor_paths.root_manifest,
-            ] {
-                if artifact.exists() {
-                    return Err(PersistentPropertyProjectionError::Io(std::io::Error::new(
-                        std::io::ErrorKind::AlreadyExists,
-                        format!(
-                            "immutable property projection artifact {} already exists",
-                            artifact.display()
-                        ),
-                    )));
-                }
+        descriptor_paths: &GraphDescriptorTreePaths,
+        work: &CheckpointWorkContext,
+    ) -> Result<(), PersistentPropertyProjectionError> {
+        let unit = work.start_unit()?;
+        let _wave = work.io_wave()?;
+        for artifact in [
+            path,
+            &descriptor_paths.page_artifact,
+            &descriptor_paths.root_manifest,
+        ] {
+            if artifact.exists() {
+                return Err(PersistentPropertyProjectionError::Io(std::io::Error::new(
+                    std::io::ErrorKind::AlreadyExists,
+                    format!(
+                        "immutable property projection artifact {} already exists",
+                        artifact.display()
+                    ),
+                )));
             }
-            unit.finish();
         }
+        unit.finish();
+        Ok(())
+    }
+
+    fn normalize_and_admit_definitions(
+        &self,
+        definitions: &mut Vec<PersistentPropertyProjectionDefinition>,
+        work: &CheckpointWorkContext,
+    ) -> Result<(usize, u64), PersistentPropertyProjectionError> {
         if self.work.is_some() {
             // Bound the controlled sort before starting it. Automatic callers
             // already validate these definitions while collecting them.
             let mut input_admission =
                 PersistentPropertyProjectionDefinitionAdmission::new(self.config);
-            for definition in &definitions {
+            for definition in definitions.iter() {
                 let unit = work.start_unit()?;
                 input_admission.admit(definition)?;
                 unit.finish();
@@ -1143,241 +1394,30 @@ impl PersistentPropertyProjectionWriter {
         }
         let mut definition_admission =
             PersistentPropertyProjectionDefinitionAdmission::new(self.config);
-        for definition in &definitions {
+        for definition in definitions.iter() {
             let unit = work.start_unit()?;
             definition_admission.admit(definition)?;
             unit.finish();
         }
-        let definition_count = definition_admission.definition_count();
-        let definition_bytes = definition_admission.resident_bytes();
-        let by_subject = definition_plan::prepare(&definitions, &work)?;
-        for definition in &mut definitions {
-            let unit = work.start_unit()?;
-            definition.complete = true;
-            unit.finish();
-        }
-        let mut runs = ProjectionSpillRuns::new(path, generation, self.config, work.clone());
-        let mut chunk = Vec::new();
-        let mut chunk_bytes = 0u64;
-        let mut generated_entries = 0u64;
-        let mut input_records = 0u64;
-        let mut peak_resident_bytes = 0u64;
-        let mut records = nodes.into_iter();
-        loop {
-            let (record, unit) = work.next_input(&mut records, self.source_admits)?;
-            let Some(record) = record else {
-                unit.finish();
-                break;
-            };
-            let Some(record) = record? else {
-                unit.finish();
-                continue;
-            };
-            work.checkpoint()?;
-            input_records = input_records.saturating_add(1);
-            let (labels, rel_type, properties, entity_id) = if let Some(node) = record.node() {
-                (
-                    Some(&node.labels),
-                    None,
-                    &node.properties,
-                    NodeId(node.id.0),
-                )
-            } else {
-                let relationship = record
-                    .relationship()
-                    .expect("projection record has one kind");
-                (
-                    None,
-                    Some(relationship.rel_type),
-                    &relationship.properties,
-                    NodeId(relationship.id.0),
-                )
-            };
-            let subjects = labels
-                .into_iter()
-                .flatten()
-                .copied()
-                .map(ProjectionSubject::Node)
-                .chain(rel_type.into_iter().map(ProjectionSubject::Relationship));
-            unit.finish();
-            for subject in subjects {
-                work.checkpoint()?;
-                let Some(indexes) = by_subject.get(&subject) else {
-                    continue;
-                };
-                for prepared in indexes {
-                    let unit = work.start_unit()?;
-                    let definition_index = prepared.definition_index;
-                    let definition = &definitions[definition_index];
-                    unit.finish();
-                    match definition.kind {
-                        PersistentPropertyProjectionKind::Equality
-                        | PersistentPropertyProjectionKind::RelationshipEquality => {
-                            let Some(value) = properties.get(&definition.property) else {
-                                continue;
-                            };
-                            let unit = work.start_unit()?;
-                            if encoded_standalone_value_len(value)?
-                                > self.config.max_index_key_bytes.get()
-                            {
-                                definitions[definition_index].complete = false;
-                                unit.finish();
-                                continue;
-                            }
-                            self.emit(
-                                EntryKey {
-                                    kind: definition.kind,
-                                    label_id: definition.label_id,
-                                    property: definition.property.clone(),
-                                    value: value.clone(),
-                                    node_id: entity_id,
-                                },
-                                &mut runs,
-                                &mut chunk,
-                                &mut chunk_bytes,
-                                &mut generated_entries,
-                                &mut peak_resident_bytes,
-                            )?;
-                            unit.finish();
-                        }
-                        PersistentPropertyProjectionKind::Range
-                        | PersistentPropertyProjectionKind::RelationshipRange => {
-                            let Some(value) = properties.get(&definition.property) else {
-                                continue;
-                            };
-                            if !is_range_value(value) {
-                                continue;
-                            }
-                            let unit = work.start_unit()?;
-                            if encoded_standalone_value_len(value)?
-                                > self.config.max_index_key_bytes.get()
-                            {
-                                definitions[definition_index].complete = false;
-                                unit.finish();
-                                continue;
-                            }
-                            self.emit(
-                                EntryKey {
-                                    kind: definition.kind,
-                                    label_id: definition.label_id,
-                                    property: definition.property.clone(),
-                                    value: value.clone(),
-                                    node_id: entity_id,
-                                },
-                                &mut runs,
-                                &mut chunk,
-                                &mut chunk_bytes,
-                                &mut generated_entries,
-                                &mut peak_resident_bytes,
-                            )?;
-                            unit.finish();
-                        }
-                        PersistentPropertyProjectionKind::FullText => {
-                            let Some(value) = properties.get(&definition.property) else {
-                                continue;
-                            };
-                            let Value::String(value) = value else {
-                                continue;
-                            };
-                            let mut tokens = full_text_tokens_streaming(value);
-                            loop {
-                                let unit = work.start_unit()?;
-                                let Some(token) = tokens.next() else {
-                                    unit.finish();
-                                    break;
-                                };
-                                self.emit(
-                                    EntryKey {
-                                        kind: definition.kind,
-                                        label_id: definition.label_id,
-                                        property: definition.property.clone(),
-                                        value: Value::String(token),
-                                        node_id: entity_id,
-                                    },
-                                    &mut runs,
-                                    &mut chunk,
-                                    &mut chunk_bytes,
-                                    &mut generated_entries,
-                                    &mut peak_resident_bytes,
-                                )?;
-                                unit.finish();
-                            }
-                        }
-                        PersistentPropertyProjectionKind::CompositeEquality => {
-                            let unit = work.start_unit()?;
-                            let ProjectionValueSource::Composite(composite_properties) =
-                                &prepared.value_source
-                            else {
-                                return Err(PersistentPropertyProjectionError::Corrupt(
-                                    "composite property projection has a scalar value source"
-                                        .to_string(),
-                                ));
-                            };
-                            let Some(values) = composite_properties
-                                .iter()
-                                .map(|property| properties.get(property).cloned())
-                                .collect::<Option<Vec<_>>>()
-                            else {
-                                unit.finish();
-                                continue;
-                            };
-                            let value = Value::List(values);
-                            if encoded_standalone_value_len(&value)?
-                                > self.config.max_index_key_bytes.get()
-                            {
-                                definitions[definition_index].complete = false;
-                                unit.finish();
-                                continue;
-                            }
-                            self.emit(
-                                EntryKey {
-                                    kind: definition.kind,
-                                    label_id: definition.label_id,
-                                    property: definition.property.clone(),
-                                    value,
-                                    node_id: entity_id,
-                                },
-                                &mut runs,
-                                &mut chunk,
-                                &mut chunk_bytes,
-                                &mut generated_entries,
-                                &mut peak_resident_bytes,
-                            )?;
-                            unit.finish();
-                        }
-                    }
-                }
-            }
-        }
-        let tmp_path = path.with_extension("hawdb.tmp");
-        let _temporary_artifact = TemporaryProjectionArtifact(tmp_path.clone());
-        let inputs = ProjectionBuildInputs {
-            generation,
-            source_commit_epoch,
-            definitions,
-            definition_count,
-            definition_bytes,
-            input_records,
-            generated_entries,
-            peak_resident_bytes,
-            descriptor_paths,
-            descriptor_config,
-        };
-        let prepared = if runs.paths.is_empty() {
-            // Everything fit in memory without spilling: sort and deduplicate
-            // in-place and write blocks directly without temp run I/O (#2204).
-            self.write_in_memory_chunk(&tmp_path, inputs, &mut chunk, &runs)?
-        } else {
-            if !chunk.is_empty() {
-                runs.spill(&mut chunk)?;
-            }
-            runs.compact()?;
-            self.merge_runs(&tmp_path, inputs, &runs)?
-        };
+        Ok((
+            definition_admission.definition_count(),
+            definition_admission.resident_bytes(),
+        ))
+    }
+
+    fn publish_prepared_artifact(
+        &self,
+        path: &Path,
+        tmp_path: &Path,
+        generation: ManifestGeneration,
+        source_commit_epoch: u64,
+        prepared: PreparedPropertyProjectionArtifact,
+        work: &CheckpointWorkContext,
+    ) -> Result<PersistentPropertyProjectionWriteOutput, PersistentPropertyProjectionError> {
         {
             let unit = work.start_unit()?;
             let _wave = work.io_wave()?;
-            durable_replace_file(&tmp_path, path)?;
+            durable_replace_file(tmp_path, path)?;
             unit.finish();
         }
         let descriptor_tree = prepared.descriptor_tree.publish()?;
@@ -1410,6 +1450,388 @@ impl PersistentPropertyProjectionWriter {
             report: prepared.report,
             descriptor_tree,
         })
+    }
+
+    fn prepare_reuse_blocks<'a>(
+        &self,
+        definitions: &[PersistentPropertyProjectionDefinition],
+        reuse: &'a PersistentPropertyProjectionReuse<'a>,
+        work: &CheckpointWorkContext,
+    ) -> Result<Option<PreparedReuseBlocks<'a>>, PersistentPropertyProjectionError> {
+        if reuse.reusable_definitions.is_empty() || reuse.previous.is_poisoned() {
+            return Ok(None);
+        }
+        let mut by_definition = BTreeMap::new();
+        let mut total_entries = 0u64;
+        for (def_idx, definition) in definitions.iter().enumerate() {
+            work.checkpoint()?;
+            let key = (
+                definition.kind,
+                definition.label_id,
+                definition.property.clone(),
+            );
+            if !reuse.reusable_definitions.contains(&key)
+                || !reuse.previous.manifest().supports(
+                    definition.label_id,
+                    &definition.property,
+                    definition.kind,
+                )
+            {
+                continue;
+            }
+            let header_bytes = 8u64
+                .saturating_add(8)
+                .saturating_add(8)
+                .saturating_add(1)
+                .saturating_add(4)
+                .saturating_add(4)
+                .saturating_add(definition.property.len() as u64)
+                .saturating_add(4);
+            let hard_max = self.config.target_block_bytes.get().max(
+                self.config
+                    .max_index_key_bytes
+                    .get()
+                    .saturating_add(header_bytes)
+                    .saturating_add(16),
+            );
+            let prefix = property_projection_descriptor_prefix(
+                definition.kind,
+                definition.label_id,
+                &definition.property,
+            );
+            let mut blocks = Vec::new();
+            let mut compatible = true;
+            let mut definition_entries = 0u64;
+            let mut scan_error = None;
+            let scan_result = reuse.previous.descriptor_reader.scan_prefix(
+                &prefix,
+                GraphDescriptorTreeReadLimits::default(),
+                |entry_key, entry_value| {
+                    let step =
+                        PersistentPropertyProjectionBlockDescriptor::decode_descriptor_tree_entry(
+                            entry_key,
+                            entry_value,
+                        )
+                        .map(|block| {
+                            if block.length.get() < 24 || block.length.get() > hard_max {
+                                compatible = false;
+                                return GraphDescriptorTreeScanControl::Stop;
+                            }
+                            definition_entries =
+                                definition_entries.saturating_add(u64::from(block.entry_count));
+                            blocks.push(block);
+                            GraphDescriptorTreeScanControl::Continue
+                        });
+                    match step {
+                        Ok(control) => Ok(control),
+                        Err(error) => {
+                            scan_error = Some(error);
+                            Ok(GraphDescriptorTreeScanControl::Stop)
+                        }
+                    }
+                },
+            );
+            if let Some(error) = scan_error {
+                return Err(error);
+            }
+            scan_result?;
+            if compatible {
+                let required_entries = total_entries.saturating_add(definition_entries);
+                if required_entries > self.config.max_generated_entries.get() {
+                    return Err(
+                        PersistentPropertyProjectionError::GeneratedEntryBudgetExceeded {
+                            required_entries,
+                            max_entries: self.config.max_generated_entries.get(),
+                        },
+                    );
+                }
+                total_entries = required_entries;
+                by_definition.insert(def_idx, blocks);
+            }
+        }
+        if by_definition.is_empty() {
+            Ok(None)
+        } else {
+            Ok(Some(PreparedReuseBlocks {
+                previous: reuse.previous,
+                by_definition,
+                total_entries,
+            }))
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn write_fallible_inner<N, T>(
+        &self,
+        path: &Path,
+        generation: ManifestGeneration,
+        source_commit_epoch: u64,
+        mut definitions: Vec<PersistentPropertyProjectionDefinition>,
+        nodes: N,
+        descriptor_tree: PersistentPropertyProjectionDescriptorTree,
+        reuse: Option<&PersistentPropertyProjectionReuse<'_>>,
+    ) -> Result<PersistentPropertyProjectionWriteOutput, PersistentPropertyProjectionError>
+    where
+        N: IntoIterator<Item = Result<Option<T>, PersistentPropertyProjectionError>>,
+        T: PropertyProjectionRecord,
+    {
+        let (descriptor_paths, descriptor_config) = descriptor_tree.into_parts();
+        let work = self.work.clone().unwrap_or_default();
+        self.check_artifacts_absent(path, &descriptor_paths, &work)?;
+        let (definition_count, definition_bytes) =
+            self.normalize_and_admit_definitions(&mut definitions, &work)?;
+        let prepared_reuse = match reuse {
+            Some(reuse) => self.prepare_reuse_blocks(&definitions, reuse, &work)?,
+            None => None,
+        };
+        let skip_indices: BTreeSet<usize> = prepared_reuse
+            .as_ref()
+            .map(|prepared| prepared.by_definition.keys().copied().collect())
+            .unwrap_or_default();
+        let all_definitions_reused =
+            !definitions.is_empty() && skip_indices.len() == definitions.len();
+        let by_subject = definition_plan::prepare_filtered(&definitions, &skip_indices, &work)?;
+        for definition in &mut definitions {
+            let unit = work.start_unit()?;
+            definition.complete = true;
+            unit.finish();
+        }
+        let mut runs = ProjectionSpillRuns::new(path, generation, self.config, work.clone());
+        let mut chunk = Vec::new();
+        let mut chunk_bytes = 0u64;
+        let mut generated_entries = prepared_reuse
+            .as_ref()
+            .map_or(0u64, |prepared| prepared.total_entries);
+        let mut input_records = 0u64;
+        let mut peak_resident_bytes = 0u64;
+        if !all_definitions_reused {
+            let mut records = nodes.into_iter();
+            loop {
+                let (record, unit) = work.next_input(&mut records, self.source_admits)?;
+                let Some(record) = record else {
+                    unit.finish();
+                    break;
+                };
+                let Some(record) = record? else {
+                    unit.finish();
+                    continue;
+                };
+                work.checkpoint()?;
+                input_records = input_records.saturating_add(1);
+                let (labels, rel_type, properties, entity_id) = if let Some(node) = record.node() {
+                    (
+                        Some(&node.labels),
+                        None,
+                        &node.properties,
+                        NodeId(node.id.0),
+                    )
+                } else {
+                    let relationship = record
+                        .relationship()
+                        .expect("projection record has one kind");
+                    (
+                        None,
+                        Some(relationship.rel_type),
+                        &relationship.properties,
+                        NodeId(relationship.id.0),
+                    )
+                };
+                let subjects = labels
+                    .into_iter()
+                    .flatten()
+                    .copied()
+                    .map(ProjectionSubject::Node)
+                    .chain(rel_type.into_iter().map(ProjectionSubject::Relationship));
+                unit.finish();
+                for subject in subjects {
+                    work.checkpoint()?;
+                    let Some(indexes) = by_subject.get(&subject) else {
+                        continue;
+                    };
+                    for prepared in indexes {
+                        let unit = work.start_unit()?;
+                        let definition_index = prepared.definition_index;
+                        let definition = &definitions[definition_index];
+                        unit.finish();
+                        match definition.kind {
+                            PersistentPropertyProjectionKind::Equality
+                            | PersistentPropertyProjectionKind::RelationshipEquality => {
+                                let Some(value) = properties.get(&definition.property) else {
+                                    continue;
+                                };
+                                let unit = work.start_unit()?;
+                                if encoded_standalone_value_len(value)?
+                                    > self.config.max_index_key_bytes.get()
+                                {
+                                    definitions[definition_index].complete = false;
+                                    unit.finish();
+                                    continue;
+                                }
+                                self.emit(
+                                    EntryKey {
+                                        kind: definition.kind,
+                                        label_id: definition.label_id,
+                                        property: definition.property.clone(),
+                                        value: value.clone(),
+                                        node_id: entity_id,
+                                    },
+                                    &mut runs,
+                                    &mut chunk,
+                                    &mut chunk_bytes,
+                                    &mut generated_entries,
+                                    &mut peak_resident_bytes,
+                                )?;
+                                unit.finish();
+                            }
+                            PersistentPropertyProjectionKind::Range
+                            | PersistentPropertyProjectionKind::RelationshipRange => {
+                                let Some(value) = properties.get(&definition.property) else {
+                                    continue;
+                                };
+                                if !is_range_value(value) {
+                                    continue;
+                                }
+                                let unit = work.start_unit()?;
+                                if encoded_standalone_value_len(value)?
+                                    > self.config.max_index_key_bytes.get()
+                                {
+                                    definitions[definition_index].complete = false;
+                                    unit.finish();
+                                    continue;
+                                }
+                                self.emit(
+                                    EntryKey {
+                                        kind: definition.kind,
+                                        label_id: definition.label_id,
+                                        property: definition.property.clone(),
+                                        value: value.clone(),
+                                        node_id: entity_id,
+                                    },
+                                    &mut runs,
+                                    &mut chunk,
+                                    &mut chunk_bytes,
+                                    &mut generated_entries,
+                                    &mut peak_resident_bytes,
+                                )?;
+                                unit.finish();
+                            }
+                            PersistentPropertyProjectionKind::FullText => {
+                                let Some(value) = properties.get(&definition.property) else {
+                                    continue;
+                                };
+                                let Value::String(value) = value else {
+                                    continue;
+                                };
+                                let mut tokens = full_text_tokens_streaming(value);
+                                loop {
+                                    let unit = work.start_unit()?;
+                                    let Some(token) = tokens.next() else {
+                                        unit.finish();
+                                        break;
+                                    };
+                                    self.emit(
+                                        EntryKey {
+                                            kind: definition.kind,
+                                            label_id: definition.label_id,
+                                            property: definition.property.clone(),
+                                            value: Value::String(token),
+                                            node_id: entity_id,
+                                        },
+                                        &mut runs,
+                                        &mut chunk,
+                                        &mut chunk_bytes,
+                                        &mut generated_entries,
+                                        &mut peak_resident_bytes,
+                                    )?;
+                                    unit.finish();
+                                }
+                            }
+                            PersistentPropertyProjectionKind::CompositeEquality => {
+                                let unit = work.start_unit()?;
+                                let ProjectionValueSource::Composite(composite_properties) =
+                                    &prepared.value_source
+                                else {
+                                    return Err(PersistentPropertyProjectionError::Corrupt(
+                                        "composite property projection has a scalar value source"
+                                            .to_string(),
+                                    ));
+                                };
+                                let Some(values) = composite_properties
+                                    .iter()
+                                    .map(|property| properties.get(property).cloned())
+                                    .collect::<Option<Vec<_>>>()
+                                else {
+                                    unit.finish();
+                                    continue;
+                                };
+                                let value = Value::List(values);
+                                if encoded_standalone_value_len(&value)?
+                                    > self.config.max_index_key_bytes.get()
+                                {
+                                    definitions[definition_index].complete = false;
+                                    unit.finish();
+                                    continue;
+                                }
+                                self.emit(
+                                    EntryKey {
+                                        kind: definition.kind,
+                                        label_id: definition.label_id,
+                                        property: definition.property.clone(),
+                                        value,
+                                        node_id: entity_id,
+                                    },
+                                    &mut runs,
+                                    &mut chunk,
+                                    &mut chunk_bytes,
+                                    &mut generated_entries,
+                                    &mut peak_resident_bytes,
+                                )?;
+                                unit.finish();
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let tmp_path = path.with_extension("hawdb.tmp");
+        let _temporary_artifact = TemporaryProjectionArtifact(tmp_path.clone());
+        let inputs = ProjectionBuildInputs {
+            generation,
+            source_commit_epoch,
+            definitions,
+            definition_count,
+            definition_bytes,
+            input_records,
+            generated_entries,
+            peak_resident_bytes,
+            descriptor_paths,
+            descriptor_config,
+        };
+        let prepared = if runs.paths.is_empty() {
+            // Everything fit in memory without spilling: sort and deduplicate
+            // in-place and write blocks directly without temp run I/O (#2204).
+            self.write_in_memory_chunk(
+                &tmp_path,
+                inputs,
+                &mut chunk,
+                &runs,
+                prepared_reuse.as_ref(),
+            )?
+        } else {
+            if !chunk.is_empty() {
+                runs.spill(&mut chunk)?;
+            }
+            runs.compact()?;
+            self.merge_runs(&tmp_path, inputs, &runs, prepared_reuse.as_ref())?
+        };
+        self.publish_prepared_artifact(
+            path,
+            &tmp_path,
+            generation,
+            source_commit_epoch,
+            prepared,
+            &work,
+        )
     }
 
     fn emit(
@@ -1515,6 +1937,7 @@ impl PersistentPropertyProjectionWriter {
         inputs: ProjectionBuildInputs,
         chunk: &mut Vec<EntryKey>,
         runs: &ProjectionSpillRuns,
+        reuse: Option<&PreparedReuseBlocks<'_>>,
     ) -> Result<PreparedPropertyProjectionArtifact, PersistentPropertyProjectionError> {
         let work = &runs.work;
         if !chunk.is_empty() {
@@ -1523,12 +1946,15 @@ impl PersistentPropertyProjectionWriter {
             chunk.dedup();
             unit.finish();
         }
+        let definitions = inputs.definitions.clone();
         let (mut artifact, metrics) = self.create_artifact_builder(path, inputs, work)?;
-        for key in chunk.drain(..) {
-            let unit = work.start_unit()?;
-            artifact.push(key)?;
-            unit.finish();
-        }
+        emit_sorted_entries_with_reuse(
+            &mut artifact,
+            &definitions,
+            chunk.drain(..).map(Ok),
+            reuse,
+            work,
+        )?;
         let mut prepared = artifact.finish()?;
         prepared.report = metrics.into_report(&prepared, runs);
         Ok(prepared)
@@ -1539,6 +1965,7 @@ impl PersistentPropertyProjectionWriter {
         path: &Path,
         inputs: ProjectionBuildInputs,
         runs: &ProjectionSpillRuns,
+        reuse: Option<&PreparedReuseBlocks<'_>>,
     ) -> Result<PreparedPropertyProjectionArtifact, PersistentPropertyProjectionError> {
         let work = &runs.work;
         let mut readers = runs
@@ -1561,27 +1988,98 @@ impl PersistentPropertyProjectionWriter {
             }
             unit.finish();
         }
+        let definitions = inputs.definitions.clone();
         let (mut artifact, metrics) = self.create_artifact_builder(path, inputs, work)?;
         let mut previous: Option<EntryKey> = None;
-        while let Some(Reverse((key, run_index))) = heap.pop() {
-            let unit = work.start_unit()?;
-            if previous.as_ref() != Some(&key) {
-                artifact.push(key.clone())?;
-                previous = Some(key);
+        let merged_iter = std::iter::from_fn(|| {
+            while let Some(Reverse((key, run_index))) = heap.pop() {
+                let next = {
+                    let _wave = match work.io_wave() {
+                        Ok(wave) => wave,
+                        Err(error) => {
+                            return Some(Err(PersistentPropertyProjectionError::Work(error)))
+                        }
+                    };
+                    match readers[run_index].next_key() {
+                        Ok(next) => next,
+                        Err(error) => return Some(Err(error)),
+                    }
+                };
+                if let Some(next) = next {
+                    heap.push(Reverse((next, run_index)));
+                }
+                if previous.as_ref() != Some(&key) {
+                    previous = Some(key.clone());
+                    return Some(Ok(key));
+                }
             }
-            let next = {
-                let _wave = work.io_wave()?;
-                readers[run_index].next_key()?
-            };
-            if let Some(next) = next {
-                heap.push(Reverse((next, run_index)));
-            }
-            unit.finish();
-        }
+            None
+        });
+        emit_sorted_entries_with_reuse(&mut artifact, &definitions, merged_iter, reuse, work)?;
         let mut prepared = artifact.finish()?;
         prepared.report = metrics.into_report(&prepared, runs);
         Ok(prepared)
     }
+}
+
+fn emit_sorted_entries_with_reuse<I>(
+    artifact: &mut ProjectionArtifactBuilder,
+    definitions: &[PersistentPropertyProjectionDefinition],
+    mut sorted_entries: I,
+    reuse: Option<&PreparedReuseBlocks<'_>>,
+    work: &CheckpointWorkContext,
+) -> Result<(), PersistentPropertyProjectionError>
+where
+    I: Iterator<Item = Result<EntryKey, PersistentPropertyProjectionError>>,
+{
+    let mut prev_file = match reuse {
+        Some(reuse)
+            if reuse
+                .by_definition
+                .values()
+                .any(|blocks| !blocks.is_empty()) =>
+        {
+            let unit = work.start_unit()?;
+            let _wave = work.io_wave()?;
+            let file = File::open(reuse.previous.path())?;
+            unit.finish();
+            Some(file)
+        }
+        _ => None,
+    };
+    let mut peeked = sorted_entries.next().transpose()?;
+    for (def_idx, definition) in definitions.iter().enumerate() {
+        work.checkpoint()?;
+        if let Some(reuse) = reuse
+            && let Some(blocks) = reuse.by_definition.get(&def_idx)
+        {
+            if let Some(file) = prev_file.as_mut() {
+                let prev_generation = reuse.previous.manifest().generation;
+                let max_block_bytes = reuse.previous.max_block_bytes;
+                for block in blocks {
+                    artifact.push_reused_block(file, prev_generation, block, max_block_bytes)?;
+                }
+            }
+            continue;
+        }
+        let target = definition_key(definition);
+        while let Some(entry) = peeked.as_ref() {
+            let entry_group = (entry.kind, entry.label_id, entry.property.as_str());
+            if entry_group != target {
+                break;
+            }
+            let entry = peeked.take().expect("peeked entry must exist");
+            let unit = work.start_unit()?;
+            artifact.push(entry)?;
+            unit.finish();
+            peeked = sorted_entries.next().transpose()?;
+        }
+    }
+    debug_assert!(
+        peeked.is_none(),
+        "all emitted property projection entries must match a non-reused definition"
+    );
+    Ok(())
 }
 
 struct ProjectionBuildMetrics {
@@ -1970,6 +2468,92 @@ impl ProjectionArtifactBuilder {
             encode_scratch: Vec::new(),
             descriptor_tree,
         })
+    }
+
+    fn mark_definition_incomplete(&mut self, definition_index: usize) {
+        if let Some(definition) = self.definitions.get_mut(definition_index) {
+            definition.complete = false;
+        }
+    }
+
+    fn push_reused_block(
+        &mut self,
+        source_file: &mut File,
+        previous_generation: ManifestGeneration,
+        block: &PersistentPropertyProjectionBlockDescriptor,
+        max_block_bytes: NonZeroU64,
+    ) -> Result<(), PersistentPropertyProjectionError> {
+        self.flush_block()?;
+        let unit = self.work.start_unit()?;
+        let mut encoded = {
+            let _wave = self.work.io_wave()?;
+            read_projection_block_uncached(source_file, block, max_block_bytes)?
+        };
+        if encoded.len() < 24 || &encoded[..8] != BLOCK_HEADER {
+            return Err(PersistentPropertyProjectionError::Corrupt(format!(
+                "reused property projection block {} has an invalid header",
+                block.block_id
+            )));
+        }
+        let stored_generation = u64::from_le_bytes(encoded[8..16].try_into().expect("u64"));
+        let stored_block_id = u64::from_le_bytes(encoded[16..24].try_into().expect("u64"));
+        if stored_generation != previous_generation.0 || stored_block_id != block.block_id {
+            return Err(PersistentPropertyProjectionError::Corrupt(format!(
+                "reused property projection block {} header identity mismatch",
+                block.block_id
+            )));
+        }
+        encoded[8..16].copy_from_slice(&self.generation.0.to_le_bytes());
+        encoded[16..24].copy_from_slice(&self.next_block_id.to_le_bytes());
+        let new_digest = content_digest(&encoded);
+        {
+            let _wave = self.work.io_wave()?;
+            write_hashed(&mut self.writer, &mut self.artifact_digest, &encoded)?;
+        }
+        let descriptor = PersistentPropertyProjectionBlockDescriptor {
+            block_id: self.next_block_id,
+            label_id: block.label_id,
+            property: block.property.clone(),
+            kind: block.kind,
+            min_key: block.min_key.clone(),
+            max_key: block.max_key.clone(),
+            offset: self.artifact_len,
+            length: block.length,
+            content_digest: new_digest,
+            entry_count: block.entry_count,
+        };
+        self.descriptor_tree.push(
+            descriptor.descriptor_tree_key(),
+            descriptor.encode_descriptor_tree_value()?,
+        )?;
+        self.artifact_len = self
+            .artifact_len
+            .checked_add(block.length.get())
+            .ok_or_else(|| {
+                PersistentPropertyProjectionError::Corrupt(
+                    "property projection artifact length overflows u64".to_string(),
+                )
+            })?;
+        self.next_block_id = self.next_block_id.checked_add(1).ok_or_else(|| {
+            PersistentPropertyProjectionError::Corrupt(
+                "property projection block id overflows u64".to_string(),
+            )
+        })?;
+        self.entry_count = self
+            .entry_count
+            .checked_add(u64::from(block.entry_count))
+            .ok_or_else(|| {
+                PersistentPropertyProjectionError::Corrupt(
+                    "property projection entry count overflows u64".to_string(),
+                )
+            })?;
+        self.block_count = self.block_count.checked_add(1).ok_or_else(|| {
+            PersistentPropertyProjectionError::Corrupt(
+                "property projection block count overflows u64".to_string(),
+            )
+        })?;
+        unit.finish();
+        Ok(())
     }
 
     fn push(&mut self, entry: EntryKey) -> Result<(), PersistentPropertyProjectionError> {
@@ -5573,6 +6157,457 @@ mod tests {
         );
 
         drop(reader2);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn resident_sorted_index_streaming_matches_record_build_with_zero_spill_and_passes_scrub() {
+        let root = checkpoint_unit_directory();
+        let composite_props = vec!["space".to_string(), "rank".to_string()];
+        let composite_identity = persistent_composite_property_identity(&composite_props).unwrap();
+        let definitions = vec![
+            PersistentPropertyProjectionDefinition {
+                label_id: LabelId(1),
+                property: "space".to_string(),
+                kind: PersistentPropertyProjectionKind::Equality,
+                complete: false,
+            },
+            PersistentPropertyProjectionDefinition {
+                label_id: LabelId(1),
+                property: "rank".to_string(),
+                kind: PersistentPropertyProjectionKind::Range,
+                complete: false,
+            },
+            PersistentPropertyProjectionDefinition {
+                label_id: LabelId(1),
+                property: "body".to_string(),
+                kind: PersistentPropertyProjectionKind::FullText,
+                complete: false,
+            },
+            PersistentPropertyProjectionDefinition {
+                label_id: LabelId(1),
+                property: composite_identity.clone(),
+                kind: PersistentPropertyProjectionKind::CompositeEquality,
+                complete: false,
+            },
+            PersistentPropertyProjectionDefinition {
+                label_id: LabelId(2),
+                property: "weight".to_string(),
+                kind: PersistentPropertyProjectionKind::RelationshipEquality,
+                complete: false,
+            },
+            PersistentPropertyProjectionDefinition {
+                label_id: LabelId(2),
+                property: "weight".to_string(),
+                kind: PersistentPropertyProjectionKind::RelationshipRange,
+                complete: false,
+            },
+        ];
+
+        let mut property_index = crate::graph_index::NodePropertyIndex::default();
+        let mut composite_property_index = crate::graph_index::CompositePropertyIndex::default();
+        let mut full_text_property_index = crate::graph_index::FullTextPropertyIndex::default();
+        let mut relationship_property_index =
+            crate::graph_index::RelationshipPropertyIndex::default();
+        let mut records = Vec::new();
+        for idx in 1..=40u64 {
+            let space = if idx % 2 == 0 { "default" } else { "team" };
+            let rank = if idx == 40 {
+                Value::Null
+            } else {
+                Value::Int((idx % 10) as i64)
+            };
+            let body = format!("doc{idx} alpha");
+            let mut props = BTreeMap::new();
+            props.insert("space".to_string(), Value::String(space.to_string()));
+            props.insert("rank".to_string(), rank.clone());
+            props.insert("body".to_string(), Value::String(body.clone()));
+            let node_id = NodeId(idx);
+            property_index
+                .entry_or_default((
+                    LabelId(1),
+                    "space".to_string(),
+                    Value::String(space.to_string()),
+                ))
+                .insert(node_id);
+            property_index
+                .entry_or_default((LabelId(1), "rank".to_string(), rank.clone()))
+                .insert(node_id);
+            for token in crate::statistics::full_text_index_tokens(&body) {
+                full_text_property_index
+                    .entry_or_default((LabelId(1), "body".to_string(), token))
+                    .insert(node_id);
+            }
+            composite_property_index
+                .entry_or_default((
+                    LabelId(1),
+                    vec![
+                        ("space".to_string(), Value::String(space.to_string())),
+                        ("rank".to_string(), rank.clone()),
+                    ],
+                ))
+                .insert(node_id);
+            records.push(PersistentPropertyProjectionRecord::Node(NodeRecord {
+                id: node_id,
+                labels: BTreeSet::from([LabelId(1)]),
+                properties: props,
+            }));
+
+            let rel_id = RelId(idx);
+            let weight = Value::Int((idx % 5) as i64);
+            relationship_property_index
+                .entry_or_default((RelTypeId(2), "weight".to_string(), weight.clone()))
+                .insert(rel_id);
+            records.push(PersistentPropertyProjectionRecord::Relationship(
+                RelRecord {
+                    id: rel_id,
+                    source: node_id,
+                    target: node_id,
+                    rel_type: RelTypeId(2),
+                    properties: BTreeMap::from([("weight".to_string(), weight)]),
+                },
+            ));
+        }
+
+        // Small memory budget forces the record-based path to spill, whereas
+        // direct resident-index streaming writes directly with zero spill runs.
+        let config = PersistentPropertyProjectionConfig {
+            target_block_bytes: NonZeroU64::new(1024).unwrap(),
+            memory_budget_bytes: NonZeroU64::new(4 * 1024).unwrap(),
+            ..PersistentPropertyProjectionConfig::default()
+        };
+        let writer = PersistentPropertyProjectionWriter::new(config);
+        let ref_path = root.join("ref-1.hawdb");
+        let ref_tree = PersistentPropertyProjectionDescriptorTree::new(
+            GraphDescriptorTreePaths::new(
+                root.join("ref-desc-1.pages.hawdb"),
+                root.join("ref-desc-1.root.hawdb"),
+            ),
+            GraphDescriptorTreeBuildConfig::default(),
+        );
+        let reference = writer
+            .write_fallible(
+                &ref_path,
+                ManifestGeneration(1),
+                10,
+                definitions.clone(),
+                records.into_iter().map(Ok),
+                ref_tree,
+            )
+            .unwrap();
+        assert!(reference.report.spill_run_count > 0);
+
+        let stream_path = root.join("stream-1.hawdb");
+        let stream_tree = PersistentPropertyProjectionDescriptorTree::new(
+            GraphDescriptorTreePaths::new(
+                root.join("stream-desc-1.pages.hawdb"),
+                root.join("stream-desc-1.root.hawdb"),
+            ),
+            GraphDescriptorTreeBuildConfig::default(),
+        );
+        let streamed = writer
+            .write_from_resident_indexes(
+                &stream_path,
+                ManifestGeneration(1),
+                10,
+                definitions,
+                ResidentPropertyProjectionIndexes {
+                    property_index: &property_index,
+                    composite_property_index: &composite_property_index,
+                    full_text_property_index: &full_text_property_index,
+                    relationship_property_index: &relationship_property_index,
+                    input_record_count: 80,
+                },
+                stream_tree.clone(),
+            )
+            .unwrap();
+        assert_eq!(streamed.report.spill_run_count, 0);
+        assert_eq!(
+            streamed.manifest.entry_count,
+            reference.manifest.entry_count
+        );
+        assert_eq!(
+            streamed.manifest.block_count,
+            reference.manifest.block_count
+        );
+        assert_eq!(
+            streamed.manifest.definitions,
+            reference.manifest.definitions
+        );
+        assert_eq!(
+            streamed.manifest.artifact_sha256,
+            reference.manifest.artifact_sha256
+        );
+
+        let cache = Arc::new(SegmentCache::new(1024 * 1024));
+        let reader = PersistentPropertyProjectionReader::open(
+            &stream_path,
+            streamed.manifest,
+            stream_tree,
+            cache,
+            StoreId(1),
+            NonZeroU64::new(64 * 1024).unwrap(),
+        )
+        .unwrap();
+        let scrub = reader.deep_scrub().unwrap();
+        assert_eq!(
+            scrub.projection_entries_checked,
+            reference.manifest.entry_count
+        );
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn incremental_reuse_copies_clean_blocks_skips_all_clean_scan_and_fails_closed_on_corruption() {
+        let root = checkpoint_unit_directory();
+        let definitions = vec![
+            PersistentPropertyProjectionDefinition {
+                label_id: LabelId(1),
+                property: "k".to_string(),
+                kind: PersistentPropertyProjectionKind::Equality,
+                complete: false,
+            },
+            PersistentPropertyProjectionDefinition {
+                label_id: LabelId(2),
+                property: "doc_k".to_string(),
+                kind: PersistentPropertyProjectionKind::Equality,
+                complete: false,
+            },
+            PersistentPropertyProjectionDefinition {
+                label_id: LabelId(3),
+                property: "w".to_string(),
+                kind: PersistentPropertyProjectionKind::RelationshipRange,
+                complete: false,
+            },
+        ];
+        let mut gen1_records = Vec::new();
+        for idx in 1..=20u64 {
+            gen1_records.push(PersistentPropertyProjectionRecord::Node(NodeRecord {
+                id: NodeId(idx),
+                labels: BTreeSet::from([LabelId(1)]),
+                properties: BTreeMap::from([("k".to_string(), Value::Int(idx as i64))]),
+            }));
+            gen1_records.push(PersistentPropertyProjectionRecord::Node(NodeRecord {
+                id: NodeId(100 + idx),
+                labels: BTreeSet::from([LabelId(2)]),
+                properties: BTreeMap::from([("doc_k".to_string(), Value::Int(idx as i64))]),
+            }));
+            gen1_records.push(PersistentPropertyProjectionRecord::Relationship(
+                RelRecord {
+                    id: RelId(idx),
+                    source: NodeId(idx),
+                    target: NodeId(100 + idx),
+                    rel_type: RelTypeId(3),
+                    properties: BTreeMap::from([("w".to_string(), Value::Int((idx * 10) as i64))]),
+                },
+            ));
+        }
+
+        let config = PersistentPropertyProjectionConfig {
+            target_block_bytes: NonZeroU64::new(512).unwrap(),
+            ..PersistentPropertyProjectionConfig::default()
+        };
+        let writer = PersistentPropertyProjectionWriter::new(config);
+        let gen1_path = root.join("gen-1.hawdb");
+        let gen1_tree = PersistentPropertyProjectionDescriptorTree::new(
+            GraphDescriptorTreePaths::new(
+                root.join("desc-1.pages.hawdb"),
+                root.join("desc-1.root.hawdb"),
+            ),
+            GraphDescriptorTreeBuildConfig::default(),
+        );
+        let gen1 = writer
+            .write_fallible(
+                &gen1_path,
+                ManifestGeneration(1),
+                1,
+                definitions.clone(),
+                gen1_records.clone().into_iter().map(Ok),
+                gen1_tree.clone(),
+            )
+            .unwrap();
+        let cache = Arc::new(SegmentCache::new(1024 * 1024));
+        let gen1_reader = PersistentPropertyProjectionReader::open(
+            &gen1_path,
+            gen1.manifest.clone(),
+            gen1_tree,
+            Arc::clone(&cache),
+            StoreId(1),
+            NonZeroU64::new(64 * 1024).unwrap(),
+        )
+        .unwrap();
+
+        // Gen 2: mutate LabelId(1), reuse LabelId(2) and RelTypeId(3).
+        let mut gen2_records = gen1_records;
+        gen2_records.push(PersistentPropertyProjectionRecord::Node(NodeRecord {
+            id: NodeId(999),
+            labels: BTreeSet::from([LabelId(1)]),
+            properties: BTreeMap::from([("k".to_string(), Value::Int(999))]),
+        }));
+        let reuse_partial = PersistentPropertyProjectionReuse {
+            previous: &gen1_reader,
+            reusable_definitions: BTreeSet::from([
+                (
+                    PersistentPropertyProjectionKind::Equality,
+                    LabelId(2),
+                    "doc_k".to_string(),
+                ),
+                (
+                    PersistentPropertyProjectionKind::RelationshipRange,
+                    LabelId(3),
+                    "w".to_string(),
+                ),
+            ]),
+        };
+        let gen2_path = root.join("gen-2.hawdb");
+        let gen2_tree = PersistentPropertyProjectionDescriptorTree::new(
+            GraphDescriptorTreePaths::new(
+                root.join("desc-2.pages.hawdb"),
+                root.join("desc-2.root.hawdb"),
+            ),
+            GraphDescriptorTreeBuildConfig::default(),
+        );
+        let gen2 = writer
+            .write_checkpoint_steps_with_reuse(
+                &gen2_path,
+                ManifestGeneration(2),
+                2,
+                definitions.clone(),
+                gen2_records.into_iter().map(|r| Ok(Some(r))),
+                gen2_tree.clone(),
+                Some(&reuse_partial),
+            )
+            .unwrap();
+        assert_eq!(gen2.manifest.entry_count, 61);
+        let gen2_reader = PersistentPropertyProjectionReader::open(
+            &gen2_path,
+            gen2.manifest.clone(),
+            gen2_tree,
+            Arc::clone(&cache),
+            StoreId(2),
+            NonZeroU64::new(64 * 1024).unwrap(),
+        )
+        .unwrap();
+        gen2_reader.deep_scrub().unwrap();
+        let mut hits = Vec::new();
+        gen2_reader
+            .scan_equality_candidates(LabelId(1), "k", &Value::Int(999), |id| {
+                hits.push(id);
+                Ok(CanonicalScanControl::Continue)
+            })
+            .unwrap();
+        assert_eq!(hits, vec![NodeId(999)]);
+        let mut doc_hits = Vec::new();
+        gen2_reader
+            .scan_equality_candidates(LabelId(2), "doc_k", &Value::Int(7), |id| {
+                doc_hits.push(id);
+                Ok(CanonicalScanControl::Continue)
+            })
+            .unwrap();
+        assert_eq!(doc_hits, vec![NodeId(107)]);
+
+        // Gen 3: all definitions reusable -> input iterator is never polled.
+        let reuse_all = PersistentPropertyProjectionReuse {
+            previous: &gen2_reader,
+            reusable_definitions: BTreeSet::from([
+                (
+                    PersistentPropertyProjectionKind::Equality,
+                    LabelId(1),
+                    "k".to_string(),
+                ),
+                (
+                    PersistentPropertyProjectionKind::Equality,
+                    LabelId(2),
+                    "doc_k".to_string(),
+                ),
+                (
+                    PersistentPropertyProjectionKind::RelationshipRange,
+                    LabelId(3),
+                    "w".to_string(),
+                ),
+            ]),
+        };
+        let gen3_path = root.join("gen-3.hawdb");
+        let gen3_tree = PersistentPropertyProjectionDescriptorTree::new(
+            GraphDescriptorTreePaths::new(
+                root.join("desc-3.pages.hawdb"),
+                root.join("desc-3.root.hawdb"),
+            ),
+            GraphDescriptorTreeBuildConfig::default(),
+        );
+        let panicked_iter = std::iter::from_fn(
+            || -> Option<Result<Option<PersistentPropertyProjectionRecord>, PersistentPropertyProjectionError>> {
+                panic!("all-clean reuse must not scan source records")
+            },
+        );
+        let gen3 = writer
+            .write_checkpoint_steps_with_reuse(
+                &gen3_path,
+                ManifestGeneration(3),
+                3,
+                definitions.clone(),
+                panicked_iter,
+                gen3_tree.clone(),
+                Some(&reuse_all),
+            )
+            .unwrap();
+        assert_eq!(gen3.report.input_record_count, 0);
+        assert_eq!(gen3.manifest.entry_count, 61);
+        let gen3_reader = PersistentPropertyProjectionReader::open(
+            &gen3_path,
+            gen3.manifest,
+            gen3_tree,
+            Arc::clone(&cache),
+            StoreId(3),
+            NonZeroU64::new(64 * 1024).unwrap(),
+        )
+        .unwrap();
+        gen3_reader.deep_scrub().unwrap();
+
+        // Corrupt a reused block in gen 1 and verify reuse fails closed.
+        let mut corrupt_file = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&gen1_path)
+            .unwrap();
+        let file_len = corrupt_file.metadata().unwrap().len();
+        let corrupt_pos = file_len - 1;
+        corrupt_file.seek(SeekFrom::Start(corrupt_pos)).unwrap();
+        let mut byte = [0u8; 1];
+        corrupt_file.read_exact(&mut byte).unwrap();
+        byte[0] ^= 0xff;
+        corrupt_file.seek(SeekFrom::Start(corrupt_pos)).unwrap();
+        corrupt_file.write_all(&byte).unwrap();
+        corrupt_file.sync_all().unwrap();
+
+        let gen4_path = root.join("gen-4.hawdb");
+        let gen4_tree = PersistentPropertyProjectionDescriptorTree::new(
+            GraphDescriptorTreePaths::new(
+                root.join("desc-4.pages.hawdb"),
+                root.join("desc-4.root.hawdb"),
+            ),
+            GraphDescriptorTreeBuildConfig::default(),
+        );
+        let err = writer
+            .write_checkpoint_steps_with_reuse(
+                &gen4_path,
+                ManifestGeneration(4),
+                4,
+                definitions,
+                std::iter::empty::<
+                    Result<
+                        Option<PersistentPropertyProjectionRecord>,
+                        PersistentPropertyProjectionError,
+                    >,
+                >(),
+                gen4_tree,
+                Some(&reuse_partial),
+            )
+            .unwrap_err();
+        assert!(
+            matches!(err, PersistentPropertyProjectionError::Corrupt(_)),
+            "expected Corrupt when reused block fails checksum, got {err:?}"
+        );
         fs::remove_dir_all(root).unwrap();
     }
 }

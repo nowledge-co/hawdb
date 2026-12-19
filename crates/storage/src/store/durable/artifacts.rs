@@ -221,24 +221,7 @@ impl DurableStore {
         })
     }
 
-    pub(in crate::store) fn write_persistent_property_projection<N, PT>(
-        &self,
-        definitions: Vec<PersistentPropertyProjectionDefinition>,
-        nodes: N,
-        generation: u64,
-        source_commit_epoch: u64,
-        config: PersistentPropertyProjectionConfig,
-        work: &crate::background::CheckpointWorkContext,
-    ) -> Result<DurableArtifactMetadata>
-    where
-        N: IntoIterator<
-            Item = std::result::Result<
-                Option<PT>,
-                hawdb_storage::property_projection::PersistentPropertyProjectionError,
-            >,
-        >,
-        PT: crate::property_projection::PropertyProjectionRecord,
-    {
+    fn property_projection_paths(&self, generation: u64) -> (PathBuf, GraphDescriptorTreePaths) {
         let artifact_path = self
             .root_path
             .join(property_projection_artifact_generation_file(generation));
@@ -254,23 +237,16 @@ impl DurableStore {
                 ),
             ),
         );
-        let output = PersistentPropertyProjectionWriter::new(config)
-            .with_work_context(work.clone())
-            .write_checkpoint_steps(
-                &artifact_path,
-                ManifestGeneration(generation),
-                source_commit_epoch,
-                definitions,
-                nodes,
-                PersistentPropertyProjectionDescriptorTree::new(
-                    descriptor_paths,
-                    GraphDescriptorTreeBuildConfig::default(),
-                ),
-            )
-            .map_err(|error| {
-                self.property_projection_budget_refusals.record(&error);
-                HawDBError::from_storage_error(error)
-            })?;
+        (artifact_path, descriptor_paths)
+    }
+
+    fn publish_property_projection_output(
+        &self,
+        output: hawdb_storage::property_projection::PersistentPropertyProjectionWriteOutput,
+        generation: u64,
+        source_commit_epoch: u64,
+        work: &crate::background::CheckpointWorkContext,
+    ) -> Result<DurableArtifactMetadata> {
         let descriptor_tree = &output.descriptor_tree;
         if descriptor_tree.root.kind != GraphDescriptorKind::PropertyProjection
             || descriptor_tree.root.generation != generation
@@ -300,6 +276,107 @@ impl DurableStore {
             .join(property_projection_manifest_generation_file(generation));
         publish_checkpoint_metadata(&manifest_path, encoded.as_bytes(), work)?;
         Ok(metadata)
+    }
+
+    pub(in crate::store) fn write_persistent_property_projection<N, PT>(
+        &self,
+        definitions: Vec<PersistentPropertyProjectionDefinition>,
+        nodes: N,
+        generation: u64,
+        source_commit_epoch: u64,
+        config: PersistentPropertyProjectionConfig,
+        work: &crate::background::CheckpointWorkContext,
+    ) -> Result<DurableArtifactMetadata>
+    where
+        N: IntoIterator<
+            Item = std::result::Result<
+                Option<PT>,
+                hawdb_storage::property_projection::PersistentPropertyProjectionError,
+            >,
+        >,
+        PT: crate::property_projection::PropertyProjectionRecord,
+    {
+        self.write_persistent_property_projection_with_reuse(
+            definitions,
+            nodes,
+            generation,
+            source_commit_epoch,
+            config,
+            work,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(in crate::store) fn write_persistent_property_projection_with_reuse<N, PT>(
+        &self,
+        definitions: Vec<PersistentPropertyProjectionDefinition>,
+        nodes: N,
+        generation: u64,
+        source_commit_epoch: u64,
+        config: PersistentPropertyProjectionConfig,
+        work: &crate::background::CheckpointWorkContext,
+        reuse: Option<&crate::property_projection::PersistentPropertyProjectionReuse<'_>>,
+    ) -> Result<DurableArtifactMetadata>
+    where
+        N: IntoIterator<
+            Item = std::result::Result<
+                Option<PT>,
+                hawdb_storage::property_projection::PersistentPropertyProjectionError,
+            >,
+        >,
+        PT: crate::property_projection::PropertyProjectionRecord,
+    {
+        let (artifact_path, descriptor_paths) = self.property_projection_paths(generation);
+        let output = PersistentPropertyProjectionWriter::new(config)
+            .with_work_context(work.clone())
+            .write_checkpoint_steps_with_reuse(
+                &artifact_path,
+                ManifestGeneration(generation),
+                source_commit_epoch,
+                definitions,
+                nodes,
+                PersistentPropertyProjectionDescriptorTree::new(
+                    descriptor_paths,
+                    GraphDescriptorTreeBuildConfig::default(),
+                ),
+                reuse,
+            )
+            .map_err(|error| {
+                self.property_projection_budget_refusals.record(&error);
+                HawDBError::from_storage_error(error)
+            })?;
+        self.publish_property_projection_output(output, generation, source_commit_epoch, work)
+    }
+
+    pub(in crate::store) fn write_persistent_property_projection_from_resident_indexes(
+        &self,
+        definitions: Vec<PersistentPropertyProjectionDefinition>,
+        indexes: crate::property_projection::ResidentPropertyProjectionIndexes<'_>,
+        generation: u64,
+        source_commit_epoch: u64,
+        config: PersistentPropertyProjectionConfig,
+        work: &crate::background::CheckpointWorkContext,
+    ) -> Result<DurableArtifactMetadata> {
+        let (artifact_path, descriptor_paths) = self.property_projection_paths(generation);
+        let output = PersistentPropertyProjectionWriter::new(config)
+            .with_work_context(work.clone())
+            .write_from_resident_indexes(
+                &artifact_path,
+                ManifestGeneration(generation),
+                source_commit_epoch,
+                definitions,
+                indexes,
+                PersistentPropertyProjectionDescriptorTree::new(
+                    descriptor_paths,
+                    GraphDescriptorTreeBuildConfig::default(),
+                ),
+            )
+            .map_err(|error| {
+                self.property_projection_budget_refusals.record(&error);
+                HawDBError::from_storage_error(error)
+            })?;
+        self.publish_property_projection_output(output, generation, source_commit_epoch, work)
     }
 
     pub(in crate::store) fn write_projected_graph_artifacts(&self, body: &str) -> Result<()> {
