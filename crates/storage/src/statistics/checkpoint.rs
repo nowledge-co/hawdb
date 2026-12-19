@@ -269,6 +269,7 @@ pub fn index_samples_with_work_context(
     work: &CheckpointWorkContext,
 ) -> Result<BTreeMap<IndexId, IndexStatisticsSample>, CheckpointWorkError> {
     let mut samples = BTreeMap::new();
+    let mut scalar_groups = BTreeMap::<(LabelId, &str), Vec<IndexId>>::new();
     for index in catalog.property_indexes() {
         let unit = work.start_unit()?;
         let full_text = index.kind == IndexKind::FullText;
@@ -276,51 +277,83 @@ pub fn index_samples_with_work_context(
         if full_text {
             continue;
         }
+        scalar_groups
+            .entry((index.label_id, index.property.as_str()))
+            .or_default()
+            .push(index.id);
+    }
+    for ((label_id, property), index_ids) in scalar_groups {
+        let (first, last) = scalar_property_index_bounds(label_id, property);
         let mut size = 0_u64;
         let mut unique = 0_u64;
-        for ((label, property, _), ids) in property_index.iter() {
+        for (_, ids) in property_index.range_bounds(Bound::Included(&first), Bound::Excluded(&last))
+        {
             let unit = work.start_unit()?;
-            if *label == index.label_id && *property == index.property {
-                size = size.saturating_add(ids.len() as u64);
-                unique = unique.saturating_add(1);
-            }
+            size = size.saturating_add(ids.len() as u64);
+            unique = unique.saturating_add(1);
             unit.finish();
         }
-        let unit = work.start_unit()?;
-        samples.insert(index.id, IndexStatisticsSample::exact(size, unique));
-        unit.finish();
+        let sample = IndexStatisticsSample::exact(size, unique);
+        for index_id in index_ids {
+            let unit = work.start_unit()?;
+            samples.insert(index_id, sample);
+            unit.finish();
+        }
     }
+
+    let mut composite_groups =
+        BTreeMap::<(LabelId, Option<&str>), Vec<(IndexId, &[String])>>::new();
     for index in catalog.composite_property_indexes() {
         let unit = work.start_unit()?;
+        let first_property = index.properties.first().map(String::as_str);
+        composite_groups
+            .entry((index.label_id, first_property))
+            .or_default()
+            .push((index.id, index.properties.as_slice()));
         unit.finish();
-        let mut size = 0_u64;
-        let mut unique = 0_u64;
-        for ((label, key), ids) in composite_property_index.iter() {
+    }
+    for ((label_id, first_property), group_indexes) in composite_groups {
+        let mut counts = vec![(0_u64, 0_u64); group_indexes.len()];
+        let mut visit_entry = |key: &[(String, Value)],
+                               posting_len: usize|
+         -> Result<(), CheckpointWorkError> {
             let unit = work.start_unit()?;
-            let label_matches = *label == index.label_id;
-            let length_matches = key.len() == index.properties.len();
-            unit.finish();
-            let mut matches = label_matches && length_matches;
-            if matches {
-                for ((property, _), expected) in key.iter().zip(&index.properties) {
-                    let unit = work.start_unit()?;
-                    matches = property == expected;
-                    unit.finish();
-                    if !matches {
-                        break;
-                    }
+            for ((_, properties), (size, unique)) in group_indexes.iter().zip(counts.iter_mut()) {
+                if key.len() == properties.len()
+                    && key
+                        .iter()
+                        .map(|(property, _)| property)
+                        .eq(properties.iter())
+                {
+                    *size = size.saturating_add(posting_len as u64);
+                    *unique = unique.saturating_add(1);
                 }
             }
-            if matches {
-                let unit = work.start_unit()?;
-                size = size.saturating_add(ids.len() as u64);
-                unique = unique.saturating_add(1);
-                unit.finish();
+            unit.finish();
+            Ok(())
+        };
+        if let Some(first_property) = first_property {
+            let (first, last) =
+                composite_property_index_first_property_bounds(label_id, first_property);
+            for ((_, key), ids) in composite_property_index
+                .range_bounds(Bound::Included(&first), Bound::Excluded(&last))
+            {
+                visit_entry(key, ids.len())?;
+            }
+        } else {
+            let (first, upper) = composite_property_index_label_bounds(label_id);
+            let upper_bound = upper.as_ref().map_or(Bound::Unbounded, Bound::Excluded);
+            for ((_, key), ids) in
+                composite_property_index.range_bounds(Bound::Included(&first), upper_bound)
+            {
+                visit_entry(key, ids.len())?;
             }
         }
-        let unit = work.start_unit()?;
-        samples.insert(index.id, IndexStatisticsSample::exact(size, unique));
-        unit.finish();
+        for ((index_id, _), (size, unique)) in group_indexes.into_iter().zip(counts) {
+            let unit = work.start_unit()?;
+            samples.insert(index_id, IndexStatisticsSample::exact(size, unique));
+            unit.finish();
+        }
     }
     work.checkpoint()?;
     Ok(samples)

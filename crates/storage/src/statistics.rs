@@ -22,7 +22,10 @@ pub mod distribution;
 pub mod node_index_updates;
 
 use crate::cow::NodeRecordRead;
-use crate::graph_index::{CompositePropertyIndex, NodePropertyIndex, RelationshipPropertyIndex};
+use crate::graph_index::{
+    CompositePropertyIndex, CompositePropertyKey, NodeIdPostingList, NodePropertyIndex,
+    RelationshipPropertyIndex,
+};
 use crate::statistics_refresh::{
     adaptive_histogram_sample_limit, node_property_supports_optimizer_statistics,
     relationship_property_supports_optimizer_statistics, sample_histogram_values,
@@ -36,6 +39,46 @@ use hawdb_core::{
     LabelId, RelTypeId, Value,
 };
 use std::collections::{BTreeMap, BTreeSet};
+use std::ops::Bound;
+
+pub(crate) fn scalar_property_index_bounds(
+    label_id: LabelId,
+    property: &str,
+) -> ((LabelId, String, Value), (LabelId, String, Value)) {
+    let mut upper_property = String::with_capacity(property.len() + 1);
+    upper_property.push_str(property);
+    upper_property.push('\0');
+    (
+        (label_id, property.to_string(), Value::Null),
+        (label_id, upper_property, Value::Null),
+    )
+}
+
+pub(crate) type CompositeIndexEntryKey = (LabelId, CompositePropertyKey);
+
+pub(crate) fn composite_property_index_label_bounds(
+    label_id: LabelId,
+) -> (CompositeIndexEntryKey, Option<CompositeIndexEntryKey>) {
+    let first = (label_id, Vec::new());
+    let upper = label_id
+        .0
+        .checked_add(1)
+        .map(|next| (LabelId(next), Vec::new()));
+    (first, upper)
+}
+
+pub(crate) fn composite_property_index_first_property_bounds(
+    label_id: LabelId,
+    first_property: &str,
+) -> (CompositeIndexEntryKey, CompositeIndexEntryKey) {
+    let mut upper_property = String::with_capacity(first_property.len() + 1);
+    upper_property.push_str(first_property);
+    upper_property.push('\0');
+    (
+        (label_id, vec![(first_property.to_string(), Value::Null)]),
+        (label_id, vec![(upper_property, Value::Null)]),
+    )
+}
 
 pub fn composite_property_index_key(
     node: &NodeRecord,
@@ -57,11 +100,9 @@ pub fn scalar_property_index_cardinality(
     label_id: LabelId,
     property: &str,
 ) -> (u64, u64) {
+    let (first, last) = scalar_property_index_bounds(label_id, property);
     index
-        .iter()
-        .filter(|((candidate_label, candidate_property, _), _)| {
-            *candidate_label == label_id && candidate_property == property
-        })
+        .range_bounds(Bound::Included(&first), Bound::Excluded(&last))
         .fold((0_u64, 0_u64), |(size, unique), (_, node_ids)| {
             (
                 size.saturating_add(node_ids.len() as u64),
@@ -75,16 +116,34 @@ pub fn composite_property_index_unique_values(
     label_id: LabelId,
     properties: &[String],
 ) -> u64 {
-    index
-        .keys()
-        .filter(|(candidate_label, key)| {
-            *candidate_label == label_id
+    fn count_matching<'a>(
+        iter: impl Iterator<Item = (&'a CompositeIndexEntryKey, &'a NodeIdPostingList)>,
+        properties: &[String],
+    ) -> u64 {
+        iter.filter(|((_, key), _)| {
+            key.len() == properties.len()
                 && key
                     .iter()
                     .map(|(property, _)| property)
                     .eq(properties.iter())
         })
         .count() as u64
+    }
+    if let Some(first_property) = properties.first() {
+        let (first, last) =
+            composite_property_index_first_property_bounds(label_id, first_property);
+        count_matching(
+            index.range_bounds(Bound::Included(&first), Bound::Excluded(&last)),
+            properties,
+        )
+    } else {
+        let (first, upper) = composite_property_index_label_bounds(label_id);
+        let upper_bound = upper.as_ref().map_or(Bound::Unbounded, Bound::Excluded);
+        count_matching(
+            index.range_bounds(Bound::Included(&first), upper_bound),
+            properties,
+        )
+    }
 }
 
 pub fn compute_index_statistics_samples(
@@ -93,39 +152,72 @@ pub fn compute_index_statistics_samples(
     composite_property_index: &CompositePropertyIndex,
 ) -> BTreeMap<IndexId, IndexStatisticsSample> {
     let mut samples = BTreeMap::new();
+    let mut scalar_groups = BTreeMap::<(LabelId, &str), Vec<IndexId>>::new();
     for index in catalog
         .property_indexes()
         .filter(|index| index.kind != IndexKind::FullText)
     {
-        let (index_size, unique_values) =
-            scalar_property_index_cardinality(property_index, index.label_id, &index.property);
-        samples.insert(
-            index.id,
-            IndexStatisticsSample::exact(index_size, unique_values),
-        );
+        scalar_groups
+            .entry((index.label_id, index.property.as_str()))
+            .or_default()
+            .push(index.id);
     }
+    for ((label_id, property), index_ids) in scalar_groups {
+        let (index_size, unique_values) =
+            scalar_property_index_cardinality(property_index, label_id, property);
+        let sample = IndexStatisticsSample::exact(index_size, unique_values);
+        for index_id in index_ids {
+            samples.insert(index_id, sample);
+        }
+    }
+
+    let mut composite_groups =
+        BTreeMap::<(LabelId, Option<&str>), Vec<(IndexId, &[String])>>::new();
     for index in catalog.composite_property_indexes() {
-        let index_size = composite_property_index
-            .iter()
-            .filter(|((candidate_label, key), _)| {
-                *candidate_label == index.label_id
+        let first_property = index.properties.first().map(String::as_str);
+        composite_groups
+            .entry((index.label_id, first_property))
+            .or_default()
+            .push((index.id, index.properties.as_slice()));
+    }
+    for ((label_id, first_property), group_indexes) in composite_groups {
+        let mut counts = vec![(0_u64, 0_u64); group_indexes.len()];
+        let mut accumulate = |key: &[(String, Value)], posting_len: usize| {
+            for ((_, properties), (size, unique)) in group_indexes.iter().zip(counts.iter_mut()) {
+                if key.len() == properties.len()
                     && key
                         .iter()
                         .map(|(property, _)| property)
-                        .eq(index.properties.iter())
-            })
-            .fold(0_u64, |size, (_, node_ids)| {
-                size.saturating_add(node_ids.len() as u64)
-            });
-        let unique_values = composite_property_index_unique_values(
-            composite_property_index,
-            index.label_id,
-            &index.properties,
-        );
-        samples.insert(
-            index.id,
-            IndexStatisticsSample::exact(index_size, unique_values),
-        );
+                        .eq(properties.iter())
+                {
+                    *size = size.saturating_add(posting_len as u64);
+                    *unique = unique.saturating_add(1);
+                }
+            }
+        };
+        if let Some(first_property) = first_property {
+            let (first, last) =
+                composite_property_index_first_property_bounds(label_id, first_property);
+            for ((_, key), node_ids) in composite_property_index
+                .range_bounds(Bound::Included(&first), Bound::Excluded(&last))
+            {
+                accumulate(key, node_ids.len());
+            }
+        } else {
+            let (first, upper) = composite_property_index_label_bounds(label_id);
+            let upper_bound = upper.as_ref().map_or(Bound::Unbounded, Bound::Excluded);
+            for ((_, key), node_ids) in
+                composite_property_index.range_bounds(Bound::Included(&first), upper_bound)
+            {
+                accumulate(key, node_ids.len());
+            }
+        }
+        for ((index_id, _), (index_size, unique_values)) in group_indexes.into_iter().zip(counts) {
+            samples.insert(
+                index_id,
+                IndexStatisticsSample::exact(index_size, unique_values),
+            );
+        }
     }
     samples
 }
