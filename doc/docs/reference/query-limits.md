@@ -58,4 +58,4 @@ HawDB fails closed when a read exceeds an explicit row, payload, or memory budge
 | `truncated` | `field` | `workload-report` | `crates/nowledge-contracts/src/workload.rs` | Fixture evidence copies the graph expansion report; it does not authorize partial runtime success. |
 | `truncated` | `field` | `search-evidence` | `crates/search/src/candidate_evidence/report.rs` | Copies the Search result page diagnostics without imposing a second result cap. |
 | `truncation_reason_codes` | `field` | `search-evidence` | `crates/search/src/candidate_evidence/report.rs` | Copies the Search result page diagnostics without imposing a second result cap. |
-| `truncation_reason_codes` | `field` | `mem-reports` | `src/embedded_store.rs` | Aggregates already-produced retrieval reasons; it does not cut a query stream. |
+| `truncation_reason_codes` | `field` | `mem-reports` | `src/embedded_store/reports.rs` | Aggregates already-produced retrieval reasons; it does not cut a query stream. |
