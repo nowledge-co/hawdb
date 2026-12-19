@@ -146,7 +146,13 @@ impl SearchOutOfCoreReader {
         let mut terms = self
             .primary_segment()
             .lexical_projection
-            .tokenize_accounted(query_text, &self.analyzer_lexicon, max_term_bytes, context)?;
+            .tokenize_accounted_with_policy(
+                query_text,
+                &self.analyzer_lexicon,
+                max_term_bytes,
+                self.lexical_term_policy.oversized_term_policy(),
+                context,
+            )?;
         report.normalized_term_count = terms.terms.len();
         crate::lexical_projection::refuse_exact_overflow(
             terms.terms.len(),

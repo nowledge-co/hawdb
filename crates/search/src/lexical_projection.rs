@@ -13,11 +13,11 @@
 // limitations under the License.
 
 use super::cjk_tokenizer::ANALYZER_FORMAT_VERSION;
-use super::{
-    document_token_fields, visit_token_list, SearchAnalyzerLexicon, SearchDocument, TokenOccurrence,
-};
+use super::{document_token_fields, SearchAnalyzerLexicon, SearchDocument, TokenOccurrence};
 #[cfg(test)]
 use super::{BM25_B, BM25_K1};
+#[cfg(test)]
+use crate::analyzer_stream::visit_token_list;
 use crate::bounded_file::read_bounded_file;
 use crate::build_control::checkpoint;
 use crate::build_memory::reserved::{native_path, Grant};
@@ -26,6 +26,7 @@ use crate::build_memory::{
 };
 use crate::build_term::Term;
 use crate::error::{HawDBError, Result};
+use crate::lexical_term_policy::SearchLexicalOversizedTermPolicy;
 use hawdb_core::{
     ResourceBudgetError, ResourceBudgetKind, ResourceBudgetScope, RuntimeTaskContext,
 };
@@ -294,6 +295,7 @@ pub(super) struct LexicalProjectionConfig {
     pub target_block_bytes: NonZeroU64,
     pub max_block_bytes: NonZeroU64,
     pub max_term_bytes: NonZeroU64,
+    pub oversized_term_policy: SearchLexicalOversizedTermPolicy,
     pub max_document_tokens: NonZeroUsize,
     pub max_document_source_bytes: NonZeroU64,
     /// Scored terms per query.
@@ -326,6 +328,13 @@ impl LexicalProjectionConfig {
             self.analyzed_query_term_limit()
         ))
     }
+
+    pub(crate) const fn skip_term_bytes_above(&self) -> Option<NonZeroU64> {
+        match self.oversized_term_policy {
+            SearchLexicalOversizedTermPolicy::Reject => None,
+            SearchLexicalOversizedTermPolicy::Skip => Some(self.max_term_bytes),
+        }
+    }
 }
 
 impl Default for LexicalProjectionConfig {
@@ -339,6 +348,8 @@ impl Default for LexicalProjectionConfig {
             target_block_bytes: NonZeroU64::new(1024 * 1024).unwrap(),
             max_block_bytes: NonZeroU64::new(2 * 1024 * 1024).unwrap(),
             max_term_bytes: crate::SearchLexicalTermPolicy::default().max_term_bytes(),
+            oversized_term_policy: crate::SearchLexicalTermPolicy::default()
+                .oversized_term_policy(),
             max_document_tokens: NonZeroUsize::new(1_000_000).unwrap(),
             max_document_source_bytes: NonZeroU64::new(4 * 1024 * 1024).unwrap(),
             max_query_terms: NonZeroUsize::new(DEFAULT_MAX_QUERY_TERMS).unwrap(),
@@ -819,12 +830,17 @@ fn analyze_delta_document_with_workspace(
     workspace: Option<&crate::analyzer_workspace::Workspace>,
 ) -> Result<DeltaDocument> {
     let mut accumulator = DocumentAnalysis::new(&document.id, config)?;
+    let control = crate::analyzer_stream::Control {
+        workspace,
+        skip_term_bytes_above: config.skip_term_bytes_above(),
+        ..crate::analyzer_stream::Control::default()
+    };
     for (field, (text, weight)) in document_token_fields(document).enumerate() {
         let field = u8::try_from(field).expect("document analysis has at most six fields");
-        crate::analyzer_stream::visit_token_list_with_workspace(
+        crate::analyzer_stream::visit_token_list_with_control(
             text,
             analyzer,
-            workspace,
+            control,
             |term, occurrence| accumulator.push(term, occurrence, field, weight),
         )?;
     }
@@ -865,6 +881,22 @@ fn admit_term_bytes(bytes: u64, max_term_bytes: NonZeroU64) -> Result<()> {
         )));
     }
     Ok(())
+}
+
+pub(super) fn admit_or_skip_term_bytes(
+    bytes: u64,
+    max_term_bytes: NonZeroU64,
+    oversized_term_policy: SearchLexicalOversizedTermPolicy,
+) -> Result<bool> {
+    if bytes > max_term_bytes.get() {
+        return match oversized_term_policy {
+            SearchLexicalOversizedTermPolicy::Reject => Err(HawDBError::Storage(format!(
+                "lexical term uses {bytes} bytes, exceeding {max_term_bytes}"
+            ))),
+            SearchLexicalOversizedTermPolicy::Skip => Ok(false),
+        };
+    }
+    Ok(true)
 }
 
 struct DocumentAnalysis<'a> {
@@ -948,7 +980,13 @@ impl<'a> DocumentAnalysis<'a> {
         field: u8,
         weight: usize,
     ) -> Result<()> {
-        admit_term_bytes(term.len() as u64, self.config.max_term_bytes)?;
+        if !admit_or_skip_term_bytes(
+            term.len() as u64,
+            self.config.max_term_bytes,
+            self.config.oversized_term_policy,
+        )? {
+            return Ok(());
+        }
         let previous = self.frequencies.get(&term);
         if occurrence == TokenOccurrence::UniqueInField
             && previous.is_some_and(|entry| entry.last_field == field)
@@ -1705,11 +1743,27 @@ impl LexicalProjectionReader {
             .iter()
     }
 
+    #[cfg(test)]
     pub(super) fn tokenize_query(
         &self,
         text: &str,
         analyzer: &SearchAnalyzerLexicon,
         max_term_bytes: NonZeroU64,
+    ) -> Result<BTreeSet<String>> {
+        self.tokenize_query_with_policy(
+            text,
+            analyzer,
+            max_term_bytes,
+            self.config.oversized_term_policy,
+        )
+    }
+
+    pub(super) fn tokenize_query_with_policy(
+        &self,
+        text: &str,
+        analyzer: &SearchAnalyzerLexicon,
+        max_term_bytes: NonZeroU64,
+        oversized_term_policy: SearchLexicalOversizedTermPolicy,
     ) -> Result<BTreeSet<String>> {
         if text.len() as u64 > self.config.query_memory_bytes.get() {
             return Err(self.query_memory_error(
@@ -1721,27 +1775,45 @@ impl LexicalProjectionReader {
         }
         let mut terms = BTreeSet::new();
         let mut retained_bytes = 0u64;
-        visit_token_list(text, analyzer, |term, _| {
-            admit_term_bytes(term.len() as u64, max_term_bytes)?;
-            if !terms.contains(&term) {
-                if terms.len() >= self.effective_analyzed_query_term_limit() {
-                    return Err(self.effective_analyzed_query_term_error());
+        let control = crate::analyzer_stream::Control {
+            skip_term_bytes_above: match oversized_term_policy {
+                SearchLexicalOversizedTermPolicy::Reject => None,
+                SearchLexicalOversizedTermPolicy::Skip => Some(max_term_bytes),
+            },
+            ..crate::analyzer_stream::Control::default()
+        };
+        crate::analyzer_stream::visit_token_list_with_control(
+            text,
+            analyzer,
+            control,
+            |term, _| {
+                if !admit_or_skip_term_bytes(
+                    term.len() as u64,
+                    max_term_bytes,
+                    oversized_term_policy,
+                )? {
+                    return Ok(());
                 }
-                let requested = (term.len() as u64).saturating_add(32);
-                let next_bytes = retained_bytes.saturating_add(requested);
-                if next_bytes > self.config.query_memory_bytes.get() {
-                    return Err(self.query_memory_error(
-                        "lexical query terms",
-                        requested,
-                        retained_bytes,
-                        "lexical query terms exceed their memory budget",
-                    ));
+                if !terms.contains(&term) {
+                    if terms.len() >= self.effective_analyzed_query_term_limit() {
+                        return Err(self.effective_analyzed_query_term_error());
+                    }
+                    let requested = (term.len() as u64).saturating_add(32);
+                    let next_bytes = retained_bytes.saturating_add(requested);
+                    if next_bytes > self.config.query_memory_bytes.get() {
+                        return Err(self.query_memory_error(
+                            "lexical query terms",
+                            requested,
+                            retained_bytes,
+                            "lexical query terms exceed their memory budget",
+                        ));
+                    }
+                    retained_bytes = next_bytes;
+                    terms.insert(term);
                 }
-                retained_bytes = next_bytes;
-                terms.insert(term);
-            }
-            Ok(())
-        })?;
+                Ok(())
+            },
+        )?;
         Ok(terms)
     }
 
@@ -3758,6 +3830,7 @@ impl<'workspace> LexicalProjectionWriter<'workspace> {
                     task: Some(&task),
                     workspace: self.analyzer_workspace,
                     checkpoint_throttle: None,
+                    skip_term_bytes_above: self.config.skip_term_bytes_above(),
                 },
             )?;
             let document_len = analyzed.document_len();

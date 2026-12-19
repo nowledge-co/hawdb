@@ -19,6 +19,7 @@ pub(super) struct Scorer<'a> {
     frequencies: Vec<usize>,
     document_count: usize,
     average_document_len: f64,
+    skip_term_bytes_above: Option<std::num::NonZeroU64>,
 }
 
 /// Fits a resident query to the analyzed and scored-term caps. Document
@@ -44,7 +45,11 @@ pub(super) fn select_query_terms<'d>(
     }
     let mut selected = terms.clone();
     let selection = {
-        let scorer = Scorer::from_documents(terms, documents, analyzer)?;
+        let control = Control {
+            skip_term_bytes_above: config.skip_term_bytes_above(),
+            ..Control::default()
+        };
+        let scorer = Scorer::from_documents_with_control(terms, documents, analyzer, control)?;
         retain_most_selective_terms(
             &mut selected,
             limit,
@@ -63,10 +68,20 @@ pub(super) fn select_query_terms<'d>(
 }
 
 impl<'a> Scorer<'a> {
+    #[cfg(test)]
     pub(super) fn from_documents<'d>(
         terms: &'a BTreeSet<String>,
         documents: impl Iterator<Item = &'d SearchDocument>,
         analyzer: &SearchAnalyzerLexicon,
+    ) -> Result<Self> {
+        Self::from_documents_with_control(terms, documents, analyzer, Control::default())
+    }
+
+    pub(super) fn from_documents_with_control<'d>(
+        terms: &'a BTreeSet<String>,
+        documents: impl Iterator<Item = &'d SearchDocument>,
+        analyzer: &SearchAnalyzerLexicon,
+        control: Control<'_>,
     ) -> Result<Self> {
         let mut scorer = Self {
             query_terms: terms
@@ -78,11 +93,12 @@ impl<'a> Scorer<'a> {
             frequencies: vec![0; terms.len()],
             document_count: 0,
             average_document_len: 0.0,
+            skip_term_bytes_above: control.skip_term_bytes_above,
         };
         let mut total_len = 0;
         for document in documents {
             scorer.document_count += 1;
-            total_len += scorer.count(document, analyzer)?;
+            total_len += scorer.count_with_control(document, analyzer, control)?;
             for (frequency, df) in scorer
                 .frequencies
                 .iter()
@@ -100,10 +116,11 @@ impl<'a> Scorer<'a> {
         Ok(scorer)
     }
 
-    fn count(
+    fn count_with_control(
         &mut self,
         document: &SearchDocument,
         analyzer: &SearchAnalyzerLexicon,
+        control: Control<'_>,
     ) -> Result<usize> {
         self.frequencies.fill(0);
         count_document_tokens(
@@ -111,7 +128,7 @@ impl<'a> Scorer<'a> {
             analyzer,
             &self.query_terms,
             &mut self.frequencies,
-            Control::default(),
+            control,
         )
     }
 
@@ -123,7 +140,14 @@ impl<'a> Scorer<'a> {
         if self.query_terms.is_empty() || self.document_count == 0 {
             return Ok(0.0);
         }
-        let document_len = self.count(document, analyzer)?;
+        let document_len = self.count_with_control(
+            document,
+            analyzer,
+            Control {
+                skip_term_bytes_above: self.skip_term_bytes_above,
+                ..Control::default()
+            },
+        )?;
         if document_len == 0 {
             return Ok(0.0);
         }

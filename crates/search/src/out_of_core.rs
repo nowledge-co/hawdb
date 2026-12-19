@@ -370,7 +370,8 @@ mod migration;
 use migration::VectorStorageMode;
 #[doc(hidden)]
 pub use migration::{
-    adopt_legacy_graph_binding, preflight_startup_storage_migration, StartupMigrationOwnership,
+    adopt_legacy_graph_binding, preflight_startup_storage_migration,
+    preflight_startup_storage_migration_with_term_policy, StartupMigrationOwnership,
     StartupSearchStorageMigration,
 };
 #[cfg(feature = "test-support")]
@@ -2303,6 +2304,7 @@ impl SearchOutOfCoreSegmentReader {
         let lexical_config = LexicalProjectionConfig {
             max_manifest_bytes: config.max_lexical_manifest_bytes,
             max_term_bytes: lexical_term_policy.max_term_bytes(),
+            oversized_term_policy: lexical_term_policy.oversized_term_policy(),
             max_document_source_bytes: lexical_source_policy.max_document_source_bytes(),
             max_document_tokens: lexical_source_policy.max_document_tokens(),
             max_spill_bytes: config.max_reanalysis_spill_bytes,
@@ -2809,6 +2811,7 @@ impl SearchOutOfCoreReader {
         path: impl AsRef<Path>,
         config: SearchOutOfCoreConfig,
         analyzer_lexicon: SearchAnalyzerLexicon,
+        lexical_term_policy: SearchLexicalTermPolicy,
         lexical_source_policy: SearchLexicalSourcePolicy,
     ) -> Result<Self> {
         admitted_root::open(admitted_root::OpenContext {
@@ -2818,7 +2821,7 @@ impl SearchOutOfCoreReader {
             expected_stationary_manifest: None,
             config,
             analyzer_lexicon,
-            lexical_term_policy: SearchLexicalTermPolicy::default(),
+            lexical_term_policy,
             lexical_source_policy,
             admission: None,
             project: None,
@@ -4845,7 +4848,7 @@ impl SearchOutOfCoreReader {
             } else {
                 0.0
             };
-            let matched = context.output_memory.matches(
+            let matched = context.output_memory.matches_with_term_limit(
                 if matches {
                     context.query_terms
                 } else {
@@ -4862,6 +4865,7 @@ impl SearchOutOfCoreReader {
                     bytes: self.config.max_matched_span_bytes.get(),
                     used: matched_span_bytes,
                 },
+                self.lexical_term_policy.skip_term_bytes_above(),
             )?;
             let matched_spans = matched.spans;
             matched_span_count = matched_span_count.saturating_add(matched_spans.len());

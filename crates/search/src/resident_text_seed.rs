@@ -131,11 +131,19 @@ impl SearchIndex {
         let control = Control {
             memory: Some(Memory::Query(memory)),
             task: Some(task),
+            skip_term_bytes_above: self.lexical_config.skip_term_bytes_above(),
             ..Control::default()
         };
         let mut query_terms = BTreeMap::<String, usize>::new();
         let mut term_nodes = memory.reserve(0)?;
         visit_admitted_token_list(query_text, &self.analyzer_lexicon, control, |term, _| {
+            if !crate::lexical_projection::admit_or_skip_term_bytes(
+                term.len() as u64,
+                self.lexical_config.max_term_bytes,
+                self.lexical_config.oversized_term_policy,
+            )? {
+                return Ok(());
+            }
             if query_terms.contains_key(term.as_str()) {
                 return Ok(());
             }
@@ -366,6 +374,12 @@ pub(super) fn count_document_tokens<T: Borrow<str> + Ord>(
     let mut document_len = 0usize;
     for (field, weight) in document_token_fields(document) {
         visit_admitted_field_token_list(field, analyzer, control, |term| {
+            if control
+                .skip_term_bytes_above
+                .is_some_and(|limit| term.len() as u64 > limit.get())
+            {
+                return Ok(());
+            }
             document_len = document_len.saturating_add(weight);
             if let Some(index) = query_terms.get(term.as_str()) {
                 frequencies[*index] = frequencies[*index].saturating_add(weight);

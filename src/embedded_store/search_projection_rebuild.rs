@@ -390,6 +390,7 @@ impl EmbeddedStoreHandle {
                 options.sorting,
                 task.clone(),
             )?;
+        writer.set_lexical_term_policy(maintenance.lexical_term_policy);
         let sort_step = options.sort_step;
         let mut progress = SearchProjectionRebuildProgress {
             phase: SearchProjectionRebuildPhase::Scan,

@@ -16,7 +16,8 @@
 
 use crate::search::{
     AdaptiveVectorSearchOptions, CompressedVectorSearchMode, LexicalQueryTermPolicy,
-    SearchFallbackReasonCode, SearchLexicalProductionQualificationReport, SearchOutOfCoreConfig,
+    SearchFallbackReasonCode, SearchLexicalOversizedTermPolicy,
+    SearchLexicalProductionQualificationReport, SearchLexicalTermPolicy, SearchOutOfCoreConfig,
     SearchOutOfCoreDocumentLookup, SearchOutOfCoreHydrationOutput, SearchOutOfCoreMetrics,
     SearchOutOfCoreReader, SearchProjectionKind, SearchQueryOptions, SearchRangeReadConfig,
     VectorRecallProductionQualificationReport, VectorRecallValidationOptions,
@@ -355,6 +356,11 @@ fn default_embedded_runtime_governor(
     )
 }
 
+fn default_embedded_lexical_term_policy() -> SearchLexicalTermPolicy {
+    SearchLexicalTermPolicy::default()
+        .with_oversized_term_policy(SearchLexicalOversizedTermPolicy::Skip)
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EmbeddedStoreOpenOptions {
     pub graph_path: PathBuf,
@@ -385,6 +391,17 @@ pub struct EmbeddedStoreOpenOptions {
     /// embedded store path (`64` by default). When configured above `1024`, the
     /// analyzed-term bound increases to `max(1024, max_terms)`.
     pub max_lexical_query_terms: Option<std::num::NonZeroUsize>,
+    /// Optional override for the lexical term admission and oversized-term
+    /// policy on the embedded store path.
+    ///
+    /// When `None` (the default), `EmbeddedStoreOpenOptions` uses
+    /// `SearchLexicalTermPolicy::default()` with
+    /// [`SearchLexicalOversizedTermPolicy::Skip`] (or
+    /// `IncrementalSearchMaintenanceOptions::lexical_term_policy`, which also
+    /// defaults to `Skip`). This keeps the 4096-byte encoded term ceiling while
+    /// dropping individual oversized tokens (e.g. long base64 or unpunctuated
+    /// runs) and preserving valid shorter sub-tokens.
+    pub lexical_term_policy: Option<SearchLexicalTermPolicy>,
     pub system_schema_registries: Vec<crate::SchemaMigrationRegistry>,
     /// Relational tables the host declares never feed its search projection.
     /// See [`Self::with_non_projection_relational_tables`].
@@ -461,6 +478,7 @@ impl EmbeddedStoreOpenOptions {
             release_mapped_pages_after_search: false,
             lexical_query_term_policy: LexicalQueryTermPolicy::MostSelective,
             max_lexical_query_terms: None,
+            lexical_term_policy: None,
             system_schema_registries: Vec::new(),
             non_projection_relational_tables: Vec::new(),
             externally_owned_search_kinds: BTreeSet::new(),
@@ -509,6 +527,7 @@ impl EmbeddedStoreOpenOptions {
             release_mapped_pages_after_search: false,
             lexical_query_term_policy: LexicalQueryTermPolicy::MostSelective,
             max_lexical_query_terms: None,
+            lexical_term_policy: None,
             system_schema_registries: Vec::new(),
             non_projection_relational_tables: Vec::new(),
             externally_owned_search_kinds: BTreeSet::new(),
@@ -540,6 +559,7 @@ impl EmbeddedStoreOpenOptions {
             release_mapped_pages_after_search: false,
             lexical_query_term_policy: LexicalQueryTermPolicy::MostSelective,
             max_lexical_query_terms: None,
+            lexical_term_policy: None,
             system_schema_registries: Vec::new(),
             non_projection_relational_tables: Vec::new(),
             externally_owned_search_kinds: BTreeSet::new(),
@@ -796,6 +816,30 @@ impl EmbeddedStoreOpenOptions {
     pub fn with_max_lexical_query_terms(mut self, max_terms: std::num::NonZeroUsize) -> Self {
         self.max_lexical_query_terms = Some(max_terms);
         self
+    }
+
+    /// Sets the lexical term policy on the embedded store path.
+    ///
+    /// Defaults to [`SearchLexicalTermPolicy::default()`] with
+    /// [`SearchLexicalOversizedTermPolicy::Skip`].
+    pub fn with_lexical_term_policy(mut self, policy: SearchLexicalTermPolicy) -> Self {
+        self.lexical_term_policy = Some(policy);
+        self
+    }
+
+    /// Effective lexical term policy resolved from [`Self::lexical_term_policy`]
+    /// or the selected search projection mode's default (`Skip` oversized terms).
+    pub fn effective_lexical_term_policy(&self) -> SearchLexicalTermPolicy {
+        self.lexical_term_policy
+            .unwrap_or_else(|| match &self.search_projection_open_mode {
+                SearchProjectionOpenMode::IncrementalMaintenance(maintenance) => {
+                    maintenance.lexical_term_policy
+                }
+                SearchProjectionOpenMode::FullResidencyMaintenance
+                | SearchProjectionOpenMode::QualifiedOutOfCore(_) => {
+                    default_embedded_lexical_term_policy()
+                }
+            })
     }
 
     fn apply_out_of_core_lexical_query_options(&self, config: &mut SearchOutOfCoreConfig) {
@@ -1969,6 +2013,31 @@ impl OutOfCoreSearchProjection {
         Ok(projection)
     }
 
+    pub(crate) fn open_production_with_config_and_term_policy(
+        path: impl AsRef<Path>,
+        config: SearchOutOfCoreConfig,
+        lexical_term_policy: SearchLexicalTermPolicy,
+        qualification: &SearchLexicalProductionQualificationReport,
+        expected_identity: &crate::ProductionQualificationIdentity,
+    ) -> Result<Self> {
+        let reader = SearchOutOfCoreReader::open_with_lexical_policies(
+            path,
+            config,
+            Default::default(),
+            lexical_term_policy,
+            Default::default(),
+        )?;
+        let projection = Self {
+            reader: Arc::new(reader),
+            pending_overlay: None,
+            maintenance: None,
+            pending_batch: None,
+            deferred_sync: None,
+        };
+        projection.validate_lexical_production_qualification(qualification, expected_identity)?;
+        Ok(projection)
+    }
+
     pub fn validate_lexical_production_qualification(
         &self,
         qualification: &SearchLexicalProductionQualificationReport,
@@ -2107,6 +2176,15 @@ impl SearchProjection {
         Ok(Self::from_index(SearchIndex::open(path)?))
     }
 
+    pub fn open_with_term_policy(
+        path: impl AsRef<Path>,
+        policy: SearchLexicalTermPolicy,
+    ) -> Result<Self> {
+        Ok(Self::from_index(SearchIndex::open_with_term_policy(
+            path, policy,
+        )?))
+    }
+
     pub fn from_index(index: SearchIndex) -> Self {
         Self {
             index,
@@ -2125,6 +2203,10 @@ impl SearchProjection {
 
     pub fn set_max_lexical_query_terms(&mut self, max_terms: std::num::NonZeroUsize) {
         self.index.set_max_lexical_query_terms(max_terms);
+    }
+
+    pub fn set_lexical_term_policy(&mut self, policy: SearchLexicalTermPolicy) -> Result<()> {
+        self.index.set_lexical_term_policy(policy)
     }
 
     pub fn index(&self) -> &SearchIndex {
@@ -3141,6 +3223,7 @@ impl EmbeddedStore {
             ) => {
                 let mut maintenance = (**maintenance).clone();
                 maintenance.reader_config.release_mapped_pages_after_search |= release_mapped_pages;
+                maintenance.lexical_term_policy = options.effective_lexical_term_policy();
                 options.apply_out_of_core_lexical_query_options(&mut maintenance.reader_config);
                 PreflightedIncrementalSearch::Migration(Box::new(
                     OutOfCoreSearchProjection::preflight_incremental_with_storage_migration(
@@ -3154,6 +3237,7 @@ impl EmbeddedStore {
             (Some(path), SearchProjectionOpenMode::IncrementalMaintenance(maintenance), None) => {
                 let mut maintenance = (**maintenance).clone();
                 maintenance.reader_config.release_mapped_pages_after_search |= release_mapped_pages;
+                maintenance.lexical_term_policy = options.effective_lexical_term_policy();
                 options.apply_out_of_core_lexical_query_options(&mut maintenance.reader_config);
                 PreflightedIncrementalSearch::Opened(Box::new(
                     OutOfCoreSearchProjection::open_incremental_with_expected_quantization(
@@ -3192,7 +3276,10 @@ impl EmbeddedStore {
         };
         match &options.search_projection_open_mode {
             SearchProjectionOpenMode::FullResidencyMaintenance => {
-                let mut projection = SearchProjection::open(path)?;
+                let mut projection = SearchProjection::open_with_term_policy(
+                    path,
+                    options.effective_lexical_term_policy(),
+                )?;
                 projection.set_range_read_config(
                     options
                         .search_range_read_config
@@ -3242,12 +3329,14 @@ impl EmbeddedStore {
                 let mut ooc_config = qualified.config.clone();
                 ooc_config.release_mapped_pages_after_search |= release_mapped_pages;
                 options.apply_out_of_core_lexical_query_options(&mut ooc_config);
-                let projection = OutOfCoreSearchProjection::open_production_with_config(
-                    path,
-                    ooc_config,
-                    &qualified.qualification,
-                    &qualified.expected_identity,
-                )?;
+                let projection =
+                    OutOfCoreSearchProjection::open_production_with_config_and_term_policy(
+                        path,
+                        ooc_config,
+                        options.effective_lexical_term_policy(),
+                        &qualified.qualification,
+                        &qualified.expected_identity,
+                    )?;
                 if let Some(expected_quantization) = options.search_vector_quantization
                     && projection.reader.vector_quantization() != expected_quantization
                 {

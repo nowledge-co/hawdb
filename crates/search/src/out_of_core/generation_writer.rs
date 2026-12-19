@@ -1596,6 +1596,7 @@ impl SearchOutOfCoreGenerationWriter {
         let lexical_config = LexicalProjectionConfig {
             max_manifest_bytes: self.max_lexical_manifest_bytes,
             max_term_bytes: self.lexical_term_policy.max_term_bytes(),
+            oversized_term_policy: self.lexical_term_policy.oversized_term_policy(),
             build_memory_bytes: self.options.lexical_build_memory_bytes,
             max_spill_bytes: self.options.lexical_max_spill_bytes,
             max_spill_runs: self.options.lexical_max_spill_runs,

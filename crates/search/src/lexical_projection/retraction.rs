@@ -68,6 +68,7 @@ impl LexicalProjectionReader {
                     task: Some(task),
                     workspace,
                     checkpoint_throttle: None,
+                    skip_term_bytes_above: config.skip_term_bytes_above(),
                 },
             )?;
             let length = u64::from(analyzed.document_len());

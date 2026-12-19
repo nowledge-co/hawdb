@@ -38,6 +38,7 @@ fn admitted_tokenizer_throttles_deadline_checks() {
                 task: Some(&task),
                 workspace: None,
                 checkpoint_throttle: None,
+                skip_term_bytes_above: None,
             },
             |term, _| {
                 emitted += 1;
@@ -91,4 +92,111 @@ fn admitted_field_tokens_match_canonical_phrase_and_identifier_occurrences() {
         assert_eq!(actual, expected, "{text}");
         assert_eq!(ledger.snapshot().used_bytes, 0);
     }
+}
+
+#[test]
+fn skip_term_bytes_above_short_circuits_oversized_uppercase_raw_and_checks_unicode_shrink() {
+    let budget = std::num::NonZeroUsize::new(64 * 1024).unwrap();
+    let ledger = hawdb_executor::QueryMemoryLedger::new(budget);
+    let account = ledger.account(
+        hawdb_executor::QueryMemoryClass::ExternalRead,
+        "oversized skip",
+        budget,
+    );
+    let limit = std::num::NonZeroU64::new(4096).unwrap();
+    let text = format!("{} anchor", "A".repeat(256 * 1024));
+    let mut emitted = Vec::new();
+    visit_admitted_token_list(
+        &text,
+        &SearchAnalyzerLexicon::default(),
+        Control {
+            memory: Some(crate::analyzer_memory::Memory::Query(&account)),
+            skip_term_bytes_above: Some(limit),
+            ..Default::default()
+        },
+        |term, _| {
+            emitted.push(term.as_str().to_owned());
+            Ok(())
+        },
+    )
+    .unwrap();
+    assert_eq!(emitted, vec!["anchor"]);
+    assert_eq!(ledger.snapshot().used_bytes, 0);
+
+    // U+212A (Kelvin sign, 3 UTF-8 bytes) lowercases to 'k' (1 UTF-8 byte).
+    // 4096 repeats = 12288 raw bytes -> 4096 lowercased bytes (admitted);
+    // 4097 repeats = 12291 raw bytes -> 4097 lowercased bytes (skipped).
+    let kelvin_ok = "\u{212A}".repeat(4096);
+    let kelvin_over = "\u{212A}".repeat(4097);
+    let mut ok_tokens = Vec::new();
+    visit_admitted_token_list(
+        &kelvin_ok,
+        &SearchAnalyzerLexicon::empty(),
+        Control {
+            skip_term_bytes_above: Some(limit),
+            ..Default::default()
+        },
+        |term, _| {
+            ok_tokens.push(term.as_str().to_owned());
+            Ok(())
+        },
+    )
+    .unwrap();
+    assert_eq!(ok_tokens, vec!["k".repeat(4096)]);
+
+    let mut over_tokens = Vec::new();
+    visit_admitted_token_list(
+        &kelvin_over,
+        &SearchAnalyzerLexicon::empty(),
+        Control {
+            skip_term_bytes_above: Some(limit),
+            ..Default::default()
+        },
+        |term, _| {
+            over_tokens.push(term.as_str().to_owned());
+            Ok(())
+        },
+    )
+    .unwrap();
+    assert!(over_tokens.is_empty(), "unexpected: {over_tokens:?}");
+}
+
+#[test]
+fn oversized_word_clears_cross_word_phrase_state_without_phantom_pairs() {
+    let limit = std::num::NonZeroU64::new(4096).unwrap();
+    let analyzer = SearchAnalyzerLexicon::empty();
+    let control = Control {
+        skip_term_bytes_above: Some(limit),
+        ..Default::default()
+    };
+    let oversized = "A".repeat(5202);
+    for text in [
+        format!("alpha {oversized} beta"),
+        format!("alpha foo_{oversized} beta"),
+    ] {
+        let mut emitted = Vec::new();
+        visit_admitted_token_list(&text, &analyzer, control, |term, _| {
+            emitted.push(term.as_str().to_owned());
+            Ok(())
+        })
+        .unwrap();
+        assert!(
+            !emitted
+                .iter()
+                .any(|token| token == "alpha_beta" || token == "foo_beta"),
+            "phantom cross-word phrase emitted for `{}`: {emitted:?}",
+            &text[..24]
+        );
+        assert!(emitted.iter().any(|token| token == "alpha"));
+        assert!(emitted.iter().any(|token| token == "beta"));
+    }
+
+    // Underscore-only segments still preserve the preceding part across words.
+    let mut underscore_emitted = Vec::new();
+    visit_admitted_token_list("alpha ___ beta", &analyzer, control, |term, _| {
+        underscore_emitted.push(term.as_str().to_owned());
+        Ok(())
+    })
+    .unwrap();
+    assert!(underscore_emitted.iter().any(|token| token == "alpha_beta"));
 }

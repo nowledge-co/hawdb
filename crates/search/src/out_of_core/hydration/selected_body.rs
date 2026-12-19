@@ -290,6 +290,7 @@ pub(in crate::out_of_core) fn visit(
                 task: Some(admission.task),
                 workspace: None,
                 checkpoint_throttle: None,
+                skip_term_bytes_above: None,
             },
             if wanted { max_body_bytes } else { u64::MAX },
             |part| {

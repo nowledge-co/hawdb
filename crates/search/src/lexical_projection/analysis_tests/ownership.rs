@@ -31,6 +31,7 @@ fn admitted_events_and_every_rejected_prefix_match_the_legacy_oracle() {
         task: Some(&task),
         workspace: None,
         checkpoint_throttle: None,
+        skip_term_bytes_above: None,
     };
     for analyzer in analyzers() {
         for text in [
@@ -83,6 +84,7 @@ fn admitted_token_cancellation_and_unwind_release_all_local_state() {
                     task: Some(&task),
                     workspace: None,
                     checkpoint_throttle: None,
+                    skip_term_bytes_above: None,
                 },
                 |term, _| {
                     callbacks += 1;
@@ -200,6 +202,7 @@ fn admitted_resident_frequencies_match_seeded_legacy_field_semantics() {
         task: Some(&task),
         workspace: None,
         checkpoint_throttle: None,
+        skip_term_bytes_above: None,
     };
     let parts = [
         "Graph",

@@ -21,6 +21,7 @@ use hawdb_executor::QueryMemoryLease;
 use std::cell::Cell;
 use std::collections::hash_map::Entry;
 use std::mem::size_of;
+use std::num::NonZeroU64;
 
 const CHECKPOINT_STRIDE: usize = 1024;
 
@@ -30,6 +31,9 @@ pub(crate) struct Control<'a> {
     pub(crate) task: Option<&'a RuntimeTaskContext>,
     pub(crate) workspace: Option<&'a crate::analyzer_workspace::Workspace>,
     pub(crate) checkpoint_throttle: Option<&'a CheckpointThrottle>,
+    /// When `Some(limit)`, analyzed tokens longer than `limit` UTF-8 bytes are
+    /// dropped early instead of allocating lowercased copies or entering dedup.
+    pub(crate) skip_term_bytes_above: Option<NonZeroU64>,
 }
 
 pub(crate) struct CheckpointThrottle {

@@ -19,6 +19,7 @@ pub(in crate::out_of_core) struct Matches {
     pub(in crate::out_of_core) spans: Vec<SearchMatchedSpan>,
 }
 impl Memory<'_> {
+    #[cfg(test)]
     pub(in crate::out_of_core) fn matches(
         self,
         terms: &BTreeSet<String>,
@@ -26,14 +27,29 @@ impl Memory<'_> {
         analyzer: &SearchAnalyzerLexicon,
         limits: Limits,
     ) -> Result<Matches> {
+        self.matches_with_term_limit(terms, document, analyzer, limits, None)
+    }
+
+    pub(in crate::out_of_core) fn matches_with_term_limit(
+        self,
+        terms: &BTreeSet<String>,
+        document: &SearchDocument,
+        analyzer: &SearchAnalyzerLexicon,
+        limits: Limits,
+        skip_term_bytes_above: Option<std::num::NonZeroU64>,
+    ) -> Result<Matches> {
         let Some(frame) = self.0 else {
-            let (terms, spans) = crate::query_matches_bounded(
+            let (terms, spans) = crate::query_matches_bounded_with_control(
                 terms,
                 document,
                 analyzer,
                 limits.count,
                 limits.bytes,
                 limits.used,
+                Control {
+                    skip_term_bytes_above,
+                    ..Control::default()
+                },
             )?;
             return Ok(Matches { terms, spans });
         };
@@ -64,6 +80,7 @@ impl Memory<'_> {
                 memory: Some(AnalyzerMemory::Query(frame.query.memory)),
                 task: Some(frame.query.task),
                 workspace,
+                skip_term_bytes_above,
                 ..Default::default()
             };
             let mut matched = BTreeSet::<&str>::new();

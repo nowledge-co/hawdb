@@ -419,6 +419,7 @@ pub struct StartupSearchStorageMigration {
     root: std::path::PathBuf,
     config: SearchOutOfCoreConfig,
     analyzer_lexicon: crate::SearchAnalyzerLexicon,
+    lexical_term_policy: crate::SearchLexicalTermPolicy,
     lexical_source_policy: crate::SearchLexicalSourcePolicy,
     options: SearchStorageMigrationOptions,
     reader: SearchOutOfCoreReader,
@@ -488,6 +489,7 @@ impl StartupSearchStorageMigration {
             &self.root,
             self.config,
             self.analyzer_lexicon,
+            self.lexical_term_policy,
             self.lexical_source_policy,
         )?;
         if verified.manifest.generation != report.new_generation
@@ -541,6 +543,27 @@ pub fn preflight_startup_storage_migration(
     options: &SearchStorageMigrationOptions,
     ownership: StartupMigrationOwnership,
 ) -> Result<StartupSearchStorageMigration> {
+    preflight_startup_storage_migration_with_term_policy(
+        path,
+        config,
+        analyzer_lexicon,
+        crate::SearchLexicalTermPolicy::default(),
+        lexical_source_policy,
+        options,
+        ownership,
+    )
+}
+
+#[doc(hidden)]
+pub fn preflight_startup_storage_migration_with_term_policy(
+    path: impl AsRef<Path>,
+    config: SearchOutOfCoreConfig,
+    analyzer_lexicon: crate::SearchAnalyzerLexicon,
+    lexical_term_policy: crate::SearchLexicalTermPolicy,
+    lexical_source_policy: crate::SearchLexicalSourcePolicy,
+    options: &SearchStorageMigrationOptions,
+    ownership: StartupMigrationOwnership,
+) -> Result<StartupSearchStorageMigration> {
     let root = path.as_ref().to_path_buf();
     crate::projection_ownership::require_verified_graph_binding(
         &root,
@@ -568,6 +591,7 @@ pub fn preflight_startup_storage_migration(
         &root,
         config.clone(),
         analyzer_lexicon.clone(),
+        lexical_term_policy,
         lexical_source_policy,
     )?;
     let previous_min_reader_version = reader.manifest.min_reader_version;
@@ -651,6 +675,7 @@ pub fn preflight_startup_storage_migration(
         root,
         config,
         analyzer_lexicon,
+        lexical_term_policy,
         lexical_source_policy,
         options: options.clone(),
         reader,
@@ -697,6 +722,7 @@ impl SearchOutOfCoreReader {
             task_context,
         )?
         .with_storage_format(target);
+        writer.set_lexical_term_policy(self.lexical_term_policy());
         if target == SearchOutOfCoreStorageFormat::CompactDeduplicated {
             writer.set_drop_resident_snapshot(true);
         }

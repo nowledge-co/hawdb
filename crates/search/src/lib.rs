@@ -118,7 +118,8 @@ pub use out_of_core::{
 #[doc(hidden)]
 pub mod __startup_migration_internal {
     pub use crate::out_of_core::{
-        adopt_legacy_graph_binding, preflight_startup_storage_migration, StartupMigrationOwnership,
+        adopt_legacy_graph_binding, preflight_startup_storage_migration,
+        preflight_startup_storage_migration_with_term_policy, StartupMigrationOwnership,
         StartupSearchStorageMigration,
     };
 }
@@ -249,7 +250,7 @@ mod compiled_capabilities {
 #[cfg(test)]
 mod fallible_wrapper_proof;
 use analyzer_lexicon::{CORE_SEMANTIC_ALIAS_RULES, NOWLEDGE_MEMORY_SEMANTIC_ALIAS_RULES};
-use analyzer_stream::{document_token_fields, visit_token_list, TokenOccurrence};
+use analyzer_stream::{document_token_fields, TokenOccurrence};
 #[cfg(test)]
 use cjk_tokenizer::is_cjk_search_char;
 use generation_cleanup::SearchProjectionCleanupState;
@@ -269,7 +270,7 @@ pub use lexical_readiness::{
     SEARCH_LEXICAL_QUALIFICATION_PROTOCOL_VERSION,
 };
 pub use lexical_source_policy::SearchLexicalSourcePolicy;
-pub use lexical_term_policy::SearchLexicalTermPolicy;
+pub use lexical_term_policy::{SearchLexicalOversizedTermPolicy, SearchLexicalTermPolicy};
 pub use out_of_core::{
     GovernedSearchGenerationUpdate, GovernedSearchGenerationWriter, OverlayApplyReport,
     PreparedSearchPublication, ScheduledSearchOutOfCoreSegmentCompactionReport,
@@ -1703,6 +1704,14 @@ impl SearchAnalyzerLexicon {
             .filter(move |rule| rule.inputs.iter().any(|input| input == token))
             .flat_map(|rule| rule.aliases.iter().map(String::as_str))
     }
+
+    pub(crate) fn max_alias_input_bytes(&self) -> usize {
+        self.alias_rules
+            .iter()
+            .flat_map(|rule| rule.inputs.iter().map(String::len))
+            .max()
+            .unwrap_or(0)
+    }
 }
 
 impl Default for SearchAnalyzerLexicon {
@@ -1873,6 +1882,14 @@ impl SearchIndex {
     }
 
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
+        Self::open_with_term_policy(path, SearchLexicalTermPolicy::default())
+    }
+
+    /// Opens a resident search index under a host-selected lexical term policy.
+    pub fn open_with_term_policy(
+        path: impl AsRef<Path>,
+        lexical_term_policy: SearchLexicalTermPolicy,
+    ) -> Result<Self> {
         let project_files =
             hawdb_storage::file_descriptors::ProjectFileDescriptors::acquire_component(
                 path.as_ref(),
@@ -1880,7 +1897,12 @@ impl SearchIndex {
             )?;
         fs::create_dir_all(path.as_ref())?;
         let _lease = out_of_core::SearchProjectionPublishLease::acquire(path.as_ref())?;
-        let mut index = Self::open_under_lease(path.as_ref(), false, &_lease)?;
+        let mut index = Self::open_under_lease_with_term_policy(
+            path.as_ref(),
+            false,
+            &_lease,
+            lexical_term_policy,
+        )?;
         index._project_files = Some(project_files);
         Ok(index)
     }
@@ -1889,6 +1911,20 @@ impl SearchIndex {
         path: &Path,
         registered: bool,
         publication: &out_of_core::SearchProjectionPublishLease,
+    ) -> Result<Self> {
+        Self::open_under_lease_with_term_policy(
+            path,
+            registered,
+            publication,
+            SearchLexicalTermPolicy::default(),
+        )
+    }
+
+    fn open_under_lease_with_term_policy(
+        path: &Path,
+        registered: bool,
+        publication: &out_of_core::SearchProjectionPublishLease,
+        lexical_term_policy: SearchLexicalTermPolicy,
     ) -> Result<Self> {
         let mut index = Self {
             path: Some(path.to_path_buf()),
@@ -1905,6 +1941,8 @@ impl SearchIndex {
             }),
             ..Self::default()
         };
+        index.lexical_config.max_term_bytes = lexical_term_policy.max_term_bytes();
+        index.lexical_config.oversized_term_policy = lexical_term_policy.oversized_term_policy();
         let loaded = if registered {
             index.load_snapshot_from_publication(publication)
         } else {
@@ -2013,6 +2051,36 @@ impl SearchIndex {
     pub fn set_max_lexical_query_terms(&mut self, max_terms: NonZeroUsize) {
         self.lexical_config.max_query_terms = max_terms;
         self.sync_lexical_projection_query_config();
+    }
+
+    /// Sets the lexical term policy on this resident index. Not persisted.
+    pub fn with_lexical_term_policy(mut self, policy: SearchLexicalTermPolicy) -> Result<Self> {
+        self.set_lexical_term_policy(policy)?;
+        Ok(self)
+    }
+
+    /// Sets the lexical term policy in place, validating any active projection.
+    pub fn set_lexical_term_policy(&mut self, policy: SearchLexicalTermPolicy) -> Result<()> {
+        {
+            let projection = self
+                .lexical_projection
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if let Some(reader) = projection.as_ref() {
+                reader.validate_term_limit(policy.max_term_bytes())?;
+            }
+        }
+        self.lexical_config.max_term_bytes = policy.max_term_bytes();
+        self.lexical_config.oversized_term_policy = policy.oversized_term_policy();
+        self.sync_lexical_projection_query_config();
+        Ok(())
+    }
+
+    /// Active lexical term policy on this resident index.
+    pub fn lexical_term_policy(&self) -> SearchLexicalTermPolicy {
+        SearchLexicalTermPolicy::new(self.lexical_config.max_term_bytes)
+            .expect("resident lexical max_term_bytes must fit v1 u32 bounds")
+            .with_oversized_term_policy(self.lexical_config.oversized_term_policy)
     }
 
     fn sync_lexical_projection_query_config(&self) {
@@ -4525,10 +4593,14 @@ impl SearchIndex {
         }
         let mut text_corpus =
             if text_available && mode != SearchMode::Vector && lexical_snapshot.is_none() {
-                Some(resident_bm25::Scorer::from_documents(
+                Some(resident_bm25::Scorer::from_documents_with_control(
                     &query_terms,
                     filtered_documents.iter().copied(),
                     &self.analyzer_lexicon,
+                    analyzer_stream::Control {
+                        skip_term_bytes_above: self.lexical_config.skip_term_bytes_above(),
+                        ..analyzer_stream::Control::default()
+                    },
                 )?)
             } else {
                 None
@@ -4912,13 +4984,17 @@ impl SearchIndex {
                         candidate.id
                     ))
                 })?;
-            let (matched_terms, matched_spans) = query_matches_bounded(
+            let (matched_terms, matched_spans) = query_matches_bounded_with_control(
                 &query_terms,
                 document,
                 &self.analyzer_lexicon,
                 usize::MAX,
                 u64::MAX,
                 0,
+                analyzer_stream::Control {
+                    skip_term_bytes_above: self.lexical_config.skip_term_bytes_above(),
+                    ..analyzer_stream::Control::default()
+                },
             )
             .expect("unbounded matched-span collection cannot exhaust its admission limit");
             hits.push(SearchHit {
@@ -8078,6 +8154,7 @@ fn matched_query_spans(
 ///
 /// Up to `max_spans` spans are kept while still collecting every matched term;
 /// admitted spans remain bounded by `max_bytes` minus `used_bytes`.
+#[cfg(test)]
 fn query_matches_bounded(
     query_terms: &BTreeSet<String>,
     document: &SearchDocument,
@@ -8086,6 +8163,26 @@ fn query_matches_bounded(
     max_bytes: u64,
     used_bytes: u64,
 ) -> Result<(Vec<String>, Vec<SearchMatchedSpan>)> {
+    query_matches_bounded_with_control(
+        query_terms,
+        document,
+        analyzer_lexicon,
+        max_spans,
+        max_bytes,
+        used_bytes,
+        analyzer_stream::Control::default(),
+    )
+}
+
+fn query_matches_bounded_with_control(
+    query_terms: &BTreeSet<String>,
+    document: &SearchDocument,
+    analyzer_lexicon: &SearchAnalyzerLexicon,
+    max_spans: usize,
+    max_bytes: u64,
+    used_bytes: u64,
+    control: analyzer_stream::Control<'_>,
+) -> Result<(Vec<String>, Vec<SearchMatchedSpan>)> {
     let mut terms = BTreeSet::new();
     let mut spans = Vec::new();
     let mut span_bytes = 0u64;
@@ -8093,7 +8190,7 @@ fn query_matches_bounded(
         query_terms,
         document,
         analyzer_lexicon,
-        analyzer_stream::Control::default(),
+        control,
         |term| {
             terms.insert(term);
             Ok(())
@@ -8280,8 +8377,16 @@ fn tokenize_query_bounded(
     config: &LexicalProjectionConfig,
 ) -> Result<BTreeSet<String>> {
     let limit = config.analyzed_query_term_limit();
+    let skip_above = config.skip_term_bytes_above();
+    let control = analyzer_stream::Control {
+        skip_term_bytes_above: skip_above,
+        ..analyzer_stream::Control::default()
+    };
     let mut terms = BTreeSet::new();
-    analyzer_stream::visit_token_list(text, analyzer_lexicon, |term, _| {
+    analyzer_stream::visit_token_list_with_control(text, analyzer_lexicon, control, |term, _| {
+        if skip_above.is_some_and(|bound| term.len() as u64 > bound.get()) {
+            return Ok(());
+        }
         if !terms.contains(&term) {
             if terms.len() >= limit {
                 return Err(config.analyzed_query_term_error());

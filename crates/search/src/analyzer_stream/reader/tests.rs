@@ -275,6 +275,7 @@ fn streamed_chinese_analysis_retains_qualified_workspace_until_worker_exit() {
                 task: Some(&task),
                 workspace: Some(workspace),
                 checkpoint_throttle: None,
+                skip_term_bytes_above: None,
             },
             text.len() as u64,
             64,
@@ -288,4 +289,36 @@ fn streamed_chinese_analysis_retains_qualified_workspace_until_worker_exit() {
     .unwrap();
     assert_eq!(actual, expected);
     assert_eq!(memory.ledger.snapshot().used_bytes, 0);
+}
+
+#[test]
+fn streamed_oversized_word_clears_cross_word_phrase_state() {
+    let text = format!("alpha {} beta", "A".repeat(5202));
+    let mut result = Vec::new();
+    let mut input = ShortReads {
+        remaining: text.as_bytes(),
+        first: 0,
+        width: 17,
+    };
+    visit_reader(
+        &mut input,
+        &SearchAnalyzerLexicon::empty(),
+        Control {
+            skip_term_bytes_above: Some(std::num::NonZeroU64::new(4096).unwrap()),
+            ..Default::default()
+        },
+        text.len() as u64,
+        16 * 1024,
+        |term, _| {
+            result.push(term.as_str().to_owned());
+            Ok(())
+        },
+    )
+    .unwrap();
+    assert!(
+        !result.iter().any(|token| token == "alpha_beta"),
+        "unexpected phantom cross-word phrase: {result:?}"
+    );
+    assert!(result.iter().any(|token| token == "alpha"));
+    assert!(result.iter().any(|token| token == "beta"));
 }

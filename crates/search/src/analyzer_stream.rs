@@ -62,6 +62,18 @@ enum TokenScope {
     Identifier(usize),
 }
 
+pub(super) fn visit_token_list_with_control(
+    text: &str,
+    analyzer: &SearchAnalyzerLexicon,
+    control: Control<'_>,
+    mut emit: impl FnMut(String, TokenOccurrence) -> Result<()>,
+) -> Result<()> {
+    visit_admitted_token_list(text, analyzer, control, |term, occurrence| {
+        emit(term.into_untracked()?, occurrence)
+    })
+}
+
+#[cfg(test)]
 pub(super) fn visit_token_list(
     text: &str,
     analyzer: &SearchAnalyzerLexicon,
@@ -70,20 +82,21 @@ pub(super) fn visit_token_list(
     visit_token_list_with_workspace(text, analyzer, None, emit)
 }
 
+#[cfg(test)]
 pub(super) fn visit_token_list_with_workspace(
     text: &str,
     analyzer: &SearchAnalyzerLexicon,
     workspace: Option<&crate::analyzer_workspace::Workspace>,
-    mut emit: impl FnMut(String, TokenOccurrence) -> Result<()>,
+    emit: impl FnMut(String, TokenOccurrence) -> Result<()>,
 ) -> Result<()> {
-    visit_admitted_token_list(
+    visit_token_list_with_control(
         text,
         analyzer,
         Control {
             workspace,
             ..Control::default()
         },
-        |term, occurrence| emit(term.into_untracked()?, occurrence),
+        emit,
     )
 }
 
@@ -199,6 +212,13 @@ fn visit_token_events<'a>(
     })
 }
 
+#[derive(Clone)]
+pub(in crate::analyzer_stream) enum RawIdentifierTail<'a> {
+    Empty,
+    Skipped,
+    Part(Text<'a>),
+}
+
 fn visit_word_token_events<'a>(
     text: &'a str,
     analyzer: &'a SearchAnalyzerLexicon,
@@ -214,7 +234,7 @@ fn visit_word_token_events<'a>(
         identifier += 1;
         #[cfg(test)]
         IDENTIFIER_VISITS.with(|visits| visits.set(visits.get() + 1));
-        if let Some(last) = visit_raw_identifier(
+        match visit_raw_identifier(
             raw,
             previous_part.as_ref().map(Text::as_str),
             analyzer,
@@ -231,26 +251,53 @@ fn visit_word_token_events<'a>(
                 )
             },
         )? {
-            previous_part = Some(last);
+            RawIdentifierTail::Empty => {}
+            RawIdentifierTail::Skipped => previous_part = None,
+            RawIdentifierTail::Part(last) => previous_part = Some(last),
         }
     }
     Ok(())
 }
 
-fn visit_raw_identifier<'a>(
+pub(in crate::analyzer_stream) fn visit_raw_identifier<'a>(
     raw: &'a str,
     previous: Option<&str>,
     analyzer: &'a SearchAnalyzerLexicon,
     control: Control<'_>,
     mut emit: impl FnMut(Text<'a>, bool) -> Result<()>,
-) -> Result<Option<Text<'a>>> {
+) -> Result<RawIdentifierTail<'a>> {
     let parts = part_slices(raw);
     if let Some(previous) = previous
         && let Some(first) = parts.clone().next()
     {
-        let mut phrase = TokenEmitter::new(analyzer, control, |token| emit(token, true));
-        let first = Text::lowercase(first, true, control)?;
-        phrase.analyzed(Text::join(previous, "_", first.as_str(), control)?)?;
+        let skip_join = control.skip_term_bytes_above.is_some_and(|limit| {
+            let max_alias = analyzer.max_alias_input_bytes() as u64;
+            let bound = limit.get().max(max_alias);
+            let joined_min =
+                (previous.len() as u64)
+                    .saturating_add(1)
+                    .saturating_add(if first.is_ascii() {
+                        first.len() as u64
+                    } else {
+                        // Any non-ASCII Unicode char lowers to at least 1 byte.
+                        (first.len() as u64) / 3
+                    });
+            joined_min > bound
+        });
+        if !skip_join {
+            let mut phrase = TokenEmitter::new(analyzer, control, |token| emit(token, true));
+            let first = Text::lowercase(first, true, control)?;
+            let skip_after_lowercase = control.skip_term_bytes_above.is_some_and(|limit| {
+                let bound = limit.get().max(analyzer.max_alias_input_bytes() as u64);
+                (previous.len() as u64)
+                    .saturating_add(1)
+                    .saturating_add(first.as_str().len() as u64)
+                    > bound
+            });
+            if !skip_after_lowercase {
+                phrase.analyzed(Text::join(previous, "_", first.as_str(), control)?)?;
+            }
+        }
     }
     visit_identifier_tokens(raw, parts, analyzer, control, |token| emit(token, false))
 }
@@ -262,7 +309,7 @@ pub(super) fn identifier_tokens(raw: &str, analyzer: &SearchAnalyzerLexicon) -> 
         return Vec::new();
     }
     let mut tokens = TokenSequence::default();
-    visit_identifier_tokens(
+    let _ = visit_identifier_tokens(
         raw,
         part_slices(raw),
         analyzer,
@@ -276,15 +323,44 @@ pub(super) fn identifier_tokens(raw: &str, analyzer: &SearchAnalyzerLexicon) -> 
     tokens.into_vec()
 }
 
+fn lowercased_exceeds_bytes(text: &str, limit: u64) -> bool {
+    if text.is_ascii() {
+        return text.len() as u64 > limit;
+    }
+    // Lowercasing can shrink at most 3:1 in UTF-8 (e.g., U+212A -> 'k').
+    if text.len() as u64 <= limit {
+        return false;
+    }
+    if (text.len() as u64) / 3 > limit {
+        return true;
+    }
+    let mut bytes = 0u64;
+    for ch in text.chars() {
+        for lower in ch.to_lowercase() {
+            bytes = bytes.saturating_add(lower.len_utf8() as u64);
+            if bytes > limit {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 fn visit_identifier_tokens<'a>(
     raw: &'a str,
     parts: IdentifierParts<'a>,
     analyzer: &'a SearchAnalyzerLexicon,
     control: Control<'_>,
     emit: impl FnMut(Text<'a>) -> Result<()>,
-) -> Result<Option<Text<'a>>> {
+) -> Result<RawIdentifierTail<'a>> {
     let mut tokens = TokenEmitter::new(analyzer, control, emit);
-    tokens.emit_token(Text::lowercase(raw, false, control)?)?;
+    let max_alias = analyzer.max_alias_input_bytes() as u64;
+    let skip_raw = control
+        .skip_term_bytes_above
+        .is_some_and(|limit| lowercased_exceeds_bytes(raw, limit.get().max(max_alias)));
+    if !skip_raw {
+        tokens.emit_token(Text::lowercase(raw, false, control)?)?;
+    }
     // ASCII words have no CJK characters, so neither Jieba nor the n-gram
     // runs below can emit anything for them.
     if !raw.is_ascii() {
@@ -306,20 +382,63 @@ fn visit_identifier_tokens<'a>(
             }
         }
     }
+    // English suffix stemming can shorten a token by at most 4 UTF-8 bytes
+    // (e.g., stripping "-ing" plus one doubled consonant).
+    let part_alloc_bound = control
+        .skip_term_bytes_above
+        .map(|limit| limit.get().saturating_add(4).max(max_alias));
     for part in parts.clone() {
+        if part_alloc_bound.is_some_and(|bound| lowercased_exceeds_bytes(part, bound)) {
+            continue;
+        }
         tokens.analyzed(Text::lowercase(part, true, control)?)?;
     }
     // Replay boundaries to retain the historical parts-before-pairs order
     // without keeping an owned vector of every part.
+    let mut has_parts = false;
     let mut previous = None::<Text<'_>>;
     for part in parts {
+        has_parts = true;
+        let too_long_for_phrase = control
+            .skip_term_bytes_above
+            .is_some_and(|limit| lowercased_exceeds_bytes(part, limit.get().max(max_alias)));
+        if too_long_for_phrase {
+            previous = None;
+            continue;
+        }
         let part = Text::lowercase(part, true, control)?;
-        if let Some(previous) = previous.as_ref() {
-            tokens.analyzed(Text::join(previous.as_str(), "_", part.as_str(), control)?)?;
+        let part_over_limit = control
+            .skip_term_bytes_above
+            .is_some_and(|limit| part.as_str().len() as u64 > limit.get().max(max_alias));
+        if part_over_limit {
+            previous = None;
+            continue;
+        }
+        if let Some(previous_part) = previous.as_ref() {
+            let skip_join = control.skip_term_bytes_above.is_some_and(|limit| {
+                (previous_part.as_str().len() as u64)
+                    .saturating_add(1)
+                    .saturating_add(part.as_str().len() as u64)
+                    > limit.get().max(max_alias)
+            });
+            if !skip_join {
+                tokens.analyzed(Text::join(
+                    previous_part.as_str(),
+                    "_",
+                    part.as_str(),
+                    control,
+                )?)?;
+            }
         }
         previous = Some(part);
     }
-    Ok(previous)
+    if !has_parts {
+        Ok(RawIdentifierTail::Empty)
+    } else if let Some(last) = previous {
+        Ok(RawIdentifierTail::Part(last))
+    } else {
+        Ok(RawIdentifierTail::Skipped)
+    }
 }
 
 fn lowercase_is_identity(text: &str) -> bool {
@@ -348,6 +467,13 @@ impl<'text, 'control, F: FnMut(Text<'text>) -> Result<()>> TokenEmitter<'text, '
     fn emit_token(&mut self, token: Text<'text>) -> Result<()> {
         self.control.check()?;
         if token.as_str().is_empty() || self.analyzer.is_stopword(token.as_str()) {
+            return Ok(());
+        }
+        if self
+            .control
+            .skip_term_bytes_above
+            .is_some_and(|limit| token.as_str().len() as u64 > limit.get())
+        {
             return Ok(());
         }
         (self.emit)(token)
