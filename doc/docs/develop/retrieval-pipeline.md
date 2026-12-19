@@ -38,5 +38,5 @@ derived search projection (lexical · DiskANN/RaBitQ)
 
 ## Engineering references
 
-- [`docs/specs/KNOWLEDGE_RETRIEVAL_PIPELINE_SPEC.md`](https://github.com/nowledge-co/hawdb/blob/main/docs/specs/KNOWLEDGE_RETRIEVAL_PIPELINE_SPEC.md)
-- [`docs/tla/HawDBKnowledgeRetrievalPipeline.tla`](https://github.com/nowledge-co/hawdb/blob/main/docs/tla/HawDBKnowledgeRetrievalPipeline.tla)
+- [`docs/specs/KNOWLEDGE_RETRIEVAL_PIPELINE_SPEC.md`](https://github.com/nowledge-co/hawdb/blob/main/docs/specs/KNOWLEDGE_RETRIEVAL_PIPELINE_SPEC.md) (historical six-stage specification and reference invariants for composed retrieval)
+- [`docs/tla/HawDBKnowledgeRetrievalPipeline.tla`](https://github.com/nowledge-co/hawdb/blob/main/docs/tla/HawDBKnowledgeRetrievalPipeline.tla) (formal reference model)

@@ -2299,7 +2299,7 @@ impl EmbeddedStoreHandle {
         )
     }
 
-    fn read_query_with_params_streaming_collect(
+    pub fn read_query_with_params_streaming_collect(
         &self,
         cypher: &str,
         parameters: &BTreeMap<String, Value>,

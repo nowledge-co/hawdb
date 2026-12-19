@@ -155,7 +155,7 @@ A projection epoch is reported beside the graph commit epoch. A stale search hit
 
 `ScoringSpec` is a weighted sum of features, each optionally decayed. Features are the search score, the graph-seed score, hop distance, a numeric node property, and a timestamp aged against the request clock. Changing weights does not invalidate a cached plan.
 
-The stage order, snapshot binding, and fail-closed budgets are specified in [`docs/specs/KNOWLEDGE_RETRIEVAL_PIPELINE_SPEC.md`](docs/specs/KNOWLEDGE_RETRIEVAL_PIPELINE_SPEC.md) and modeled in [`docs/tla/HawDBKnowledgeRetrievalPipeline.tla`](docs/tla/HawDBKnowledgeRetrievalPipeline.tla).
+The historical six-stage contract and formal reference model for stage ordering, snapshot binding, authorization re-checking, and fail-closed budgets live in [`docs/specs/KNOWLEDGE_RETRIEVAL_PIPELINE_SPEC.md`](docs/specs/KNOWLEDGE_RETRIEVAL_PIPELINE_SPEC.md) and [`docs/tla/HawDBKnowledgeRetrievalPipeline.tla`](docs/tla/HawDBKnowledgeRetrievalPipeline.tla).
 
 ```text
 derived search projection (lexical · DiskANN/RaBitQ)
