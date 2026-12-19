@@ -2348,4 +2348,67 @@ mod tests {
             BinaryWalRecordDecode::Corrupt(reason) if reason.contains("trailing bytes")
         ));
     }
+
+    #[test]
+    fn direct_op_frame_matches_buffered_encoder_across_varint_boundaries() {
+        for len in [0usize, 1, 127, 128, 16_383, 16_384] {
+            let payload: std::sync::Arc<[u8]> =
+                std::sync::Arc::from((0..len).map(|i| (i % 251) as u8).collect::<Vec<_>>());
+            for (kind_idx, op) in [
+                WalOp::Relational {
+                    record: std::sync::Arc::clone(&payload),
+                },
+                WalOp::RelationalSnapshot {
+                    record: std::sync::Arc::clone(&payload),
+                },
+                WalOp::Append {
+                    record: std::sync::Arc::clone(&payload),
+                },
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let mut direct = Vec::new();
+                let mut buffers = MessageEncodeBuffers::default();
+                encode_op_frame(&op, &mut direct, &mut buffers).unwrap();
+
+                let mut body = Vec::new();
+                let mut value = Vec::new();
+                let mut prop_entry = Vec::new();
+                let op_code =
+                    encode_op_body_into(&op, &mut body, &mut value, &mut prop_entry).unwrap();
+                let mut buffered = Vec::new();
+                encode_varint_u64(op_code, &mut buffered);
+                encode_varint_u64(body.len() as u64, &mut buffered);
+                buffered.extend_from_slice(&body);
+
+                assert_eq!(direct, buffered, "len={len} op_code={op_code}");
+
+                let entry = WalEntry { lsn: 1, op };
+                let encoded = encode_binary_wal_record(&entry, 1).unwrap();
+                match decode_binary_wal_record(&encoded).unwrap() {
+                    BinaryWalRecordDecode::Entry {
+                        entry: decoded,
+                        commit_epoch,
+                    } => {
+                        assert_eq!(commit_epoch, 1);
+                        assert_eq!(decoded.lsn, 1);
+                        match (kind_idx, decoded.op) {
+                            (0, WalOp::Relational { record })
+                            | (1, WalOp::RelationalSnapshot { record })
+                            | (2, WalOp::Append { record }) => {
+                                assert_eq!(record.as_ref(), payload.as_ref());
+                            }
+                            other => panic!(
+                                "unexpected decoded op for kind_idx={kind_idx} len={len}: {other:?}"
+                            ),
+                        }
+                    }
+                    BinaryWalRecordDecode::Corrupt(reason) => {
+                        panic!("direct WAL frame failed round-trip at len={len}: {reason}")
+                    }
+                }
+            }
+        }
+    }
 }

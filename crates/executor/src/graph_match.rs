@@ -1978,6 +1978,7 @@ mod label_cache_tests {
         let slot_bytes = std::mem::size_of::<CachedLabelEntry<'_>>();
         let id_bytes = std::mem::size_of::<hawdb_core::LabelId>();
 
+        let max_budget = slot_bytes * 32 + id_bytes * 16;
         let budgets = [
             1,
             slot_bytes - 1,
@@ -1991,7 +1992,7 @@ mod label_cache_tests {
             slot_bytes * 9 + id_bytes * 4,
             slot_bytes * 12 + id_bytes * 4,
             slot_bytes * 16 + id_bytes * 4,
-            slot_bytes * 32 + id_bytes * 16,
+            max_budget,
         ];
 
         for budget in budgets {
@@ -2018,6 +2019,32 @@ mod label_cache_tests {
             if budget < slot_bytes {
                 assert_eq!(cache.entries.len(), 0, "budget={budget}");
                 assert_eq!(cache.entries.capacity(), 0, "budget={budget}");
+            } else if budget == slot_bytes {
+                assert_eq!(cache.entries.len(), 1, "budget={budget}");
+                assert_eq!(admitted, slot_bytes, "budget={budget}");
+                assert!(matches!(
+                    cache.get_or_resolve(&catalog, "MissingFirst"),
+                    Some(Cow::Borrowed([]))
+                ));
+                assert!(matches!(
+                    cache.get_or_resolve(&catalog, "KnownA"),
+                    Some(Cow::Owned(ref ids)) if ids.len() == 1
+                ));
+            } else if budget == max_budget {
+                assert_eq!(cache.entries.len(), 17, "budget={budget}");
+                assert!(admitted > 0, "budget={budget}");
+                assert!(matches!(
+                    cache.get_or_resolve(&catalog, "MissingFirst"),
+                    Some(Cow::Borrowed([]))
+                ));
+                assert!(matches!(
+                    cache.get_or_resolve(&catalog, "KnownA"),
+                    Some(Cow::Borrowed(ids)) if ids.len() == 1
+                ));
+                assert!(matches!(
+                    cache.get_or_resolve(&catalog, "KnownA:KnownB:KnownC"),
+                    Some(Cow::Borrowed(ids)) if ids.len() == 3
+                ));
             }
 
             #[cfg(not(target_arch = "wasm32"))]
