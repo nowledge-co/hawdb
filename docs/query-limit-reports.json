@@ -14,15 +14,6 @@
   "reports": [
     {
       "kind": "field",
-      "path": "crates/core/src/graph_rag/mod.rs",
-      "name": "truncation",
-      "count": 1,
-      "classification": "semantic",
-      "stage": "schema-summary",
-      "rationale": "Caller-selected schema summary sizes; this is prompt context, not a complete query result."
-    },
-    {
-      "kind": "field",
       "path": "crates/executor/src/graph.rs",
       "name": "truncation_reason",
       "count": 1,
@@ -38,141 +29,6 @@
       "classification": "resource_failure",
       "stage": "graph-expansion",
       "rationale": "Candidate/payload admission returns typed errors; a successful expansion has no truncation reason."
-    },
-    {
-      "kind": "field",
-      "path": "crates/nowledge-contracts/src/retrieval.rs",
-      "name": "candidate_truncated",
-      "count": 1,
-      "classification": "semantic",
-      "stage": "knowledge-windows",
-      "rationale": "Compatibility reports describe explicit search, seed, context and final-candidate request windows; see the producer inventory."
-    },
-    {
-      "kind": "field",
-      "path": "crates/nowledge-contracts/src/retrieval.rs",
-      "name": "candidate_truncation_reason_codes",
-      "count": 1,
-      "classification": "semantic",
-      "stage": "knowledge-windows",
-      "rationale": "Compatibility reports describe explicit search, seed, context and final-candidate request windows; see the producer inventory."
-    },
-    {
-      "kind": "field",
-      "path": "crates/nowledge-contracts/src/retrieval.rs",
-      "name": "candidate_truncation_reasons",
-      "count": 1,
-      "classification": "semantic",
-      "stage": "knowledge-windows",
-      "rationale": "Compatibility reports describe explicit search, seed, context and final-candidate request windows; see the producer inventory."
-    },
-    {
-      "kind": "field",
-      "path": "crates/nowledge-contracts/src/retrieval.rs",
-      "name": "graph_context_truncated",
-      "count": 1,
-      "classification": "semantic",
-      "stage": "knowledge-windows",
-      "rationale": "Compatibility reports describe explicit search, seed, context and final-candidate request windows; see the producer inventory."
-    },
-    {
-      "kind": "field",
-      "path": "crates/nowledge-contracts/src/retrieval.rs",
-      "name": "graph_context_truncation_reason_codes",
-      "count": 1,
-      "classification": "semantic",
-      "stage": "knowledge-windows",
-      "rationale": "Compatibility reports describe explicit search, seed, context and final-candidate request windows; see the producer inventory."
-    },
-    {
-      "kind": "field",
-      "path": "crates/nowledge-contracts/src/retrieval.rs",
-      "name": "graph_context_truncation_reasons",
-      "count": 1,
-      "classification": "semantic",
-      "stage": "knowledge-windows",
-      "rationale": "Compatibility reports describe explicit search, seed, context and final-candidate request windows; see the producer inventory."
-    },
-    {
-      "kind": "field",
-      "path": "crates/nowledge-contracts/src/retrieval.rs",
-      "name": "graph_seed_truncated",
-      "count": 1,
-      "classification": "semantic",
-      "stage": "knowledge-windows",
-      "rationale": "Compatibility reports describe explicit search, seed, context and final-candidate request windows; see the producer inventory."
-    },
-    {
-      "kind": "field",
-      "path": "crates/nowledge-contracts/src/retrieval.rs",
-      "name": "graph_seed_truncation_reason_codes",
-      "count": 1,
-      "classification": "semantic",
-      "stage": "knowledge-windows",
-      "rationale": "Compatibility reports describe explicit search, seed, context and final-candidate request windows; see the producer inventory."
-    },
-    {
-      "kind": "field",
-      "path": "crates/nowledge-contracts/src/retrieval.rs",
-      "name": "graph_seed_truncation_reasons",
-      "count": 1,
-      "classification": "semantic",
-      "stage": "knowledge-windows",
-      "rationale": "Compatibility reports describe explicit search, seed, context and final-candidate request windows; see the producer inventory."
-    },
-    {
-      "kind": "field",
-      "path": "crates/nowledge-contracts/src/retrieval.rs",
-      "name": "search_truncated",
-      "count": 1,
-      "classification": "semantic",
-      "stage": "knowledge-windows",
-      "rationale": "Compatibility reports describe explicit search, seed, context and final-candidate request windows; see the producer inventory."
-    },
-    {
-      "kind": "field",
-      "path": "crates/nowledge-contracts/src/retrieval.rs",
-      "name": "search_truncation_reason_codes",
-      "count": 1,
-      "classification": "semantic",
-      "stage": "knowledge-windows",
-      "rationale": "Compatibility reports describe explicit search, seed, context and final-candidate request windows; see the producer inventory."
-    },
-    {
-      "kind": "field",
-      "path": "crates/nowledge-contracts/src/retrieval.rs",
-      "name": "search_truncation_reasons",
-      "count": 1,
-      "classification": "semantic",
-      "stage": "knowledge-windows",
-      "rationale": "Compatibility reports describe explicit search, seed, context and final-candidate request windows; see the producer inventory."
-    },
-    {
-      "kind": "field",
-      "path": "crates/nowledge-contracts/src/retrieval.rs",
-      "name": "truncated",
-      "count": 1,
-      "classification": "semantic",
-      "stage": "knowledge-windows",
-      "rationale": "Compatibility reports describe explicit search, seed, context and final-candidate request windows; see the producer inventory."
-    },
-    {
-      "kind": "field",
-      "path": "crates/nowledge-contracts/src/retrieval.rs",
-      "name": "truncation_reason_codes",
-      "count": 1,
-      "classification": "semantic",
-      "stage": "knowledge-windows",
-      "rationale": "Compatibility reports describe explicit search, seed, context and final-candidate request windows; see the producer inventory."
-    },
-    {
-      "kind": "field",
-      "path": "crates/nowledge-contracts/src/retrieval.rs",
-      "name": "truncation_reasons",
-      "count": 1,
-      "classification": "semantic",
-      "stage": "knowledge-windows",
-      "rationale": "Compatibility reports describe explicit search, seed, context and final-candidate request windows; see the producer inventory."
     },
     {
       "kind": "field",
@@ -229,15 +85,6 @@
       "rationale": "Reports caller-selected limit/offset pagination over ranked Search matches."
     },
     {
-      "kind": "field",
-      "path": "src/embedded_store/reports.rs",
-      "name": "truncation_reason_codes",
-      "count": 1,
-      "classification": "diagnostic",
-      "stage": "mem-reports",
-      "rationale": "Aggregates already-produced retrieval reasons; it does not cut a query stream."
-    },
-    {
       "kind": "enum",
       "path": "crates/plan-cypher/src/execution_reports.rs",
       "name": "GraphExpansionTruncationReason",
@@ -251,22 +98,6 @@
     },
     {
       "kind": "enum",
-      "path": "crates/nowledge-contracts/src/retrieval.rs",
-      "name": "KnowledgeTruncationReasonCode",
-      "variants": [
-        "RankWindowExceeded",
-        "SearchLimitExceeded",
-        "PartialCandidateReturn",
-        "GraphSeedLimitExceeded",
-        "GraphContextLimitExceeded",
-        "CandidateLimitExceeded"
-      ],
-      "classification": "semantic",
-      "stage": "knowledge-windows",
-      "rationale": "Compatibility reports describe explicit search, seed, context and final-candidate request windows; see the producer inventory."
-    },
-    {
-      "kind": "enum",
       "path": "crates/search/src/lib.rs",
       "name": "SearchTruncationReasonCode",
       "variants": [
@@ -275,22 +106,6 @@
       "classification": "semantic",
       "stage": "search-page",
       "rationale": "Reports caller-selected limit/offset pagination over ranked Search matches."
-    },
-    {
-      "path": "src/api/retrieval.rs",
-      "name": "truncation_reasons",
-      "kind": "field",
-      "classification": "semantic",
-      "stage": "knowledge retrieval",
-      "rationale": "Sibling-module visibility after facade organization; retains explicit request seed/context limits and independent resource failures."
-    },
-    {
-      "path": "src/api/retrieval.rs",
-      "name": "graph_context_truncation_reasons",
-      "kind": "field",
-      "classification": "semantic",
-      "stage": "knowledge retrieval",
-      "rationale": "Sibling-module visibility after facade organization; retains explicit request seed/context limits and independent resource failures."
     }
   ]
 }

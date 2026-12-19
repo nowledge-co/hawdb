@@ -476,7 +476,7 @@ fn cypher_graph_seed_relevance_matches_the_existing_graph_retriever_for_typed_pr
         "!!!",
     ] {
         let params = BTreeMap::from([("query".into(), Value::String(query.into()))]);
-        let terms = super::super::knowledge_query_terms(query);
+        let terms = reference_graph_seed_terms(query);
         let mut expected = BTreeMap::new();
         for row in &all.rows {
             let Value::Int(id) = row["node_id"] else {
@@ -492,7 +492,7 @@ fn cypher_graph_seed_relevance_matches_the_existing_graph_retriever_for_typed_pr
             .unwrap()
             .unwrap();
             let (score, _) =
-                super::super::graph_seed_score(&node, &terms, &query.trim().to_ascii_lowercase());
+                reference_graph_seed_score(&node, &terms, &query.trim().to_ascii_lowercase());
             if score > 0.0 {
                 expected.insert(id, score);
             }
@@ -516,4 +516,49 @@ fn cypher_graph_seed_relevance_matches_the_existing_graph_retriever_for_typed_pr
             "query {query:?}; preserve the existing graph retriever's typed-value relevance"
         );
     }
+}
+
+fn reference_graph_seed_terms(text: &str) -> std::collections::BTreeSet<String> {
+    text.split(|ch: char| !ch.is_alphanumeric() && ch != '_')
+        .map(str::trim)
+        .filter(|token| !token.is_empty())
+        .map(str::to_ascii_lowercase)
+        .collect()
+}
+
+fn reference_graph_seed_score(
+    node: &hawdb_storage::NodeRecord,
+    query_terms: &std::collections::BTreeSet<String>,
+    normalized_query: &str,
+) -> (f64, Vec<String>) {
+    const GRAPH_SEED_PROPERTIES: &[&str] =
+        &["id", "title", "name", "summary", "content", "body", "text"];
+    let mut score = 0.0;
+    let mut matched_properties = Vec::new();
+    for property in GRAPH_SEED_PROPERTIES {
+        let Some(value) = node.properties.get(*property) else {
+            continue;
+        };
+        let text = super::super::value_to_external_id(value);
+        let normalized_text = text.to_ascii_lowercase();
+        let property_terms = reference_graph_seed_terms(&text);
+        let matched_term_count = query_terms
+            .iter()
+            .filter(|term| property_terms.contains(*term))
+            .count();
+        let exact_match = !normalized_query.is_empty() && normalized_text == normalized_query;
+        let contains_query =
+            !normalized_query.is_empty() && normalized_text.contains(normalized_query);
+        if matched_term_count > 0 || exact_match || contains_query {
+            matched_properties.push((*property).to_string());
+            score += matched_term_count as f64;
+            if contains_query {
+                score += 2.0;
+            }
+            if *property == "id" && exact_match {
+                score += 8.0;
+            }
+        }
+    }
+    (score, matched_properties)
 }

@@ -13,19 +13,7 @@
 // limitations under the License.
 
 use hawdb::*;
-use std::collections::BTreeMap;
 use std::fmt::Debug;
-
-fn request(mode: SearchMode) -> KnowledgeRetrievalRequest {
-    KnowledgeRetrievalRequest::nowledge_deep(
-        "graph",
-        Some(vec![1.0, 0.0]),
-        mode,
-        5,
-        0,
-        BTreeMap::new(),
-    )
-}
 
 fn disabled_index() -> SearchIndex {
     let mut index = SearchIndex::in_memory();
@@ -51,31 +39,6 @@ fn unavailable<T: Debug>(result: Result<T>, mode: SearchMode) {
             capability: required(mode)
         }
     );
-}
-
-#[test]
-fn retrieval_facades_return_capability_errors_before_pipeline_admission() {
-    let mut db = Database::new_with_config(DatabaseConfig {
-        max_read_result_payload_bytes: Some(0),
-        ..DatabaseConfig::default()
-    });
-    let index = disabled_index();
-    let epoch = db.commit_epoch().unwrap();
-    for mode in [SearchMode::Text, SearchMode::Vector, SearchMode::Hybrid] {
-        let request = request(mode);
-        unavailable(db.retrieve_knowledge(&index, &request), mode);
-        unavailable(
-            db.begin_read_transaction()
-                .unwrap()
-                .retrieve_knowledge(&index, &request),
-            mode,
-        );
-        unavailable(
-            NowledgeGraphAdapter::new(&mut db).retrieve_knowledge(&index, &request),
-            mode,
-        );
-    }
-    assert_eq!(db.commit_epoch().unwrap(), epoch);
 }
 
 #[test]
@@ -121,8 +84,6 @@ fn embedded_store_and_handle_propagate_errors_and_release_admission() {
             store.search_candidate_shadow_evidence_json(&candidate, ["memory:first"]),
             mode,
         );
-        unavailable(store.retrieve_knowledge(&request(mode)), mode);
-        unavailable(store.retrieve_knowledge_with_report(&request(mode)), mode);
     }
     let handle = EmbeddedStoreHandle::new(store).unwrap();
     for mode in [SearchMode::Text, SearchMode::Vector, SearchMode::Hybrid] {
@@ -139,8 +100,6 @@ fn embedded_store_and_handle_propagate_errors_and_release_admission() {
             handle.search_candidate_shadow_evidence_json(&candidate, ["memory:first"]),
             mode,
         );
-        unavailable(handle.retrieve_knowledge(&request(mode)), mode);
-        unavailable(handle.retrieve_knowledge_with_report(&request(mode)), mode);
     }
     let resources = handle.runtime_governor_snapshot().unwrap();
     assert_eq!(resources.admissions, resources.completions);
@@ -160,68 +119,9 @@ fn fixture(config: DatabaseConfig) -> (Database, SearchIndex) {
 
 #[cfg(feature = "full-text-search")]
 #[test]
-fn retrieval_facades_propagate_pipeline_errors_after_successful_search() {
-    let (mut db, index) = fixture(DatabaseConfig {
-        max_read_result_payload_bytes: Some(1),
-        ..DatabaseConfig::default()
-    });
-    let request = request(SearchMode::Text);
-    assert_eq!(
-        index
-            .search("graph", None, SearchMode::Text, 5)
-            .unwrap()
-            .len(),
-        1
-    );
-    let expected = db.try_retrieve_knowledge(&index, &request).unwrap_err();
-    assert!(expected
-        .to_string()
-        .contains("max_read_result_payload_bytes"));
-    assert_eq!(
-        db.retrieve_knowledge(&index, &request).unwrap_err(),
-        expected
-    );
-    assert_eq!(
-        db.begin_read_transaction()
-            .unwrap()
-            .retrieve_knowledge(&index, &request)
-            .unwrap_err(),
-        expected
-    );
-    assert_eq!(
-        NowledgeGraphAdapter::new(&mut db)
-            .retrieve_knowledge(&index, &request)
-            .unwrap_err(),
-        expected
-    );
-}
-
-#[cfg(feature = "full-text-search")]
-#[test]
 fn enabled_facades_preserve_complete_results_and_reports() {
-    let (mut db, index) = fixture(DatabaseConfig::default());
+    let (_, index) = fixture(DatabaseConfig::default());
     let readiness = SearchCandidateReadinessOptions::lancedb_replacement_candidate_read();
-    for mode in [SearchMode::Text, SearchMode::Vector, SearchMode::Hybrid] {
-        if mode != SearchMode::Text && !cfg!(feature = "vector-search") {
-            continue;
-        }
-        let request = request(mode);
-        let expected = db.try_retrieve_knowledge(&index, &request).unwrap();
-        assert_eq!(db.retrieve_knowledge(&index, &request).unwrap(), expected);
-        assert_eq!(
-            db.begin_read_transaction()
-                .unwrap()
-                .retrieve_knowledge(&index, &request)
-                .unwrap(),
-            expected
-        );
-        assert_eq!(
-            NowledgeGraphAdapter::new(&mut db)
-                .retrieve_knowledge(&index, &request)
-                .unwrap(),
-            expected
-        );
-    }
     let projection = SearchProjection::from_index(index);
     let request = SearchCandidateRequest::text("graph", 5);
     let expected = projection

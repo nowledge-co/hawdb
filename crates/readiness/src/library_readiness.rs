@@ -595,55 +595,6 @@ pub fn workload_fixture_readiness_blocker_codes(evidence: &serde_json::Value) ->
     {
         blockers.insert("workload_fixture_search_metadata_not_ready".to_string());
     }
-    if !evidence_u64(evidence, "graph_rag_probe_count").is_some_and(|count| count > 0)
-        || evidence_u64(evidence, "failed_graph_rag_probe_count") != Some(0)
-    {
-        blockers.insert("workload_fixture_graph_rag_not_ready".to_string());
-    }
-    if !array_at(evidence, &["graph_rag_reports"]).is_some_and(|reports| {
-        reports.iter().any(|report| {
-            report.get("ready").and_then(serde_json::Value::as_bool) == Some(true)
-                && report
-                    .get("label_count")
-                    .and_then(serde_json::Value::as_u64)
-                    .is_some_and(|count| count > 0)
-                && report
-                    .get("relationship_type_count")
-                    .and_then(serde_json::Value::as_u64)
-                    .is_some_and(|count| count > 0)
-                && report
-                    .get("route_count")
-                    .and_then(serde_json::Value::as_u64)
-                    .is_some_and(|count| count > 0)
-                && report
-                    .get("parameter_requirement_count")
-                    .and_then(serde_json::Value::as_u64)
-                    .is_some_and(|count| count > 0)
-                && report
-                    .get("row_count")
-                    .and_then(serde_json::Value::as_u64)
-                    .is_some_and(|count| count > 0)
-                && report
-                    .get("row_budget_exceeded")
-                    .and_then(serde_json::Value::as_bool)
-                    == Some(false)
-                && report
-                    .get("payload_budget_exceeded")
-                    .and_then(serde_json::Value::as_bool)
-                    == Some(false)
-                && report
-                    .get("blocking_operator_count")
-                    .and_then(serde_json::Value::as_u64)
-                    == Some(0)
-                && report.get("streaming").and_then(serde_json::Value::as_bool) == Some(false)
-                && report
-                    .get("error_class")
-                    .and_then(serde_json::Value::as_str)
-                    .is_none()
-        })
-    }) {
-        blockers.insert("workload_fixture_graph_rag_probe_missing".to_string());
-    }
     if !evidence_u64(evidence, "source_projection_probe_count").is_some_and(|count| count > 0)
         || evidence_u64(evidence, "failed_source_projection_probe_count") != Some(0)
     {

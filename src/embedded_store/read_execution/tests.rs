@@ -5,11 +5,6 @@ use super::*;
 use crate::embedded_store::app_read_snapshot_tests::{
     app_read_handle, app_read_handle_with_result_budget,
 };
-use crate::{
-    GraphRagGeneratedQuery, GraphRagQueryBinding, GraphRagQueryDraft, GraphRagQueryPattern,
-    GraphRagQueryPredicate, GraphRagQueryPredicateOperator, GraphRagQueryProjection,
-    GraphRagSchemaContext, GraphRagSchemaContextOptions,
-};
 use hawdb_qos::{RuntimeTelemetryEvent, RuntimeTelemetryEventKind, RuntimeWorkKind};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Mutex, Weak};
@@ -393,201 +388,6 @@ fn ordinary_report_writers_reuse_admission_and_overlap_on_distinct_unique_keys()
         2
     );
     assert_eq!(stats(), after);
-    assert_eq!(
-        handle
-            .runtime_governor_snapshot()
-            .unwrap()
-            .admitted_memory_bytes,
-        0
-    );
-}
-
-fn generated_thread_query(context: &GraphRagSchemaContext) -> GraphRagGeneratedQuery {
-    context
-        .generate_query(&GraphRagQueryDraft {
-            schema_fingerprint: context.fingerprint,
-            pattern: GraphRagQueryPattern::Node {
-                label: "Thread".into(),
-            },
-            predicates: vec![GraphRagQueryPredicate {
-                binding: GraphRagQueryBinding::Source,
-                property: "id".into(),
-                operator: GraphRagQueryPredicateOperator::Eq,
-                parameter: Some("id".into()),
-            }],
-            projections: vec![GraphRagQueryProjection {
-                binding: GraphRagQueryBinding::Source,
-                property: "title".into(),
-                alias: "title".into(),
-            }],
-            limit: 1,
-        })
-        .unwrap()
-}
-
-#[test]
-fn schema_and_generated_reads_use_the_published_view_while_the_owner_is_held() {
-    let handle = graph_only_handle();
-    let context = handle
-        .graph_rag_schema_context(GraphRagSchemaContextOptions::default())
-        .unwrap();
-    let query = generated_thread_query(&context);
-    let parameters = BTreeMap::from([("id".into(), Value::String("thread-1".into()))]);
-    let reader_handle = handle.clone();
-    let reader_query = query.clone();
-    let reader_parameters = parameters.clone();
-    let (finished, done) = mpsc::channel();
-    let mut owner = handle.write_store().unwrap();
-    owner.graph.database_mut().query(WRITE).unwrap();
-    let reader = std::thread::spawn(move || {
-        let result = (|| {
-            let schema =
-                reader_handle.graph_rag_schema_context(GraphRagSchemaContextOptions::default())?;
-            let output = reader_handle.read_generated_graph_rag(
-                &reader_query,
-                &reader_parameters,
-                &options(),
-            )?;
-            Ok::<_, HawDBError>((schema, output))
-        })();
-        let _ = finished.send(result);
-    });
-    let result = done.recv_timeout(Duration::from_secs(5));
-    drop(owner);
-    reader.join().unwrap();
-    let (schema, output) = result
-        .expect("metadata/generated read waited for the owner")
-        .unwrap();
-    assert_eq!(schema, context);
-    assert_eq!(
-        output.output.rows[0]["title"],
-        Value::String("App thread".into())
-    );
-    let fresh = handle
-        .graph_rag_schema_context(GraphRagSchemaContextOptions::default())
-        .unwrap();
-    assert!(fresh.computed_at_commit_epoch > context.computed_at_commit_epoch);
-    assert!(handle
-        .read_generated_graph_rag(&query, &parameters, &options())
-        .unwrap_err()
-        .to_string()
-        .contains("GraphRAG schema context is stale"));
-    assert_eq!(
-        handle
-            .runtime_governor_snapshot()
-            .unwrap()
-            .admitted_memory_bytes,
-        0
-    );
-}
-
-#[test]
-fn generated_reads_reuse_preparation_and_preserve_parameter_and_output_limits() {
-    let handle = graph_only_handle();
-    handle
-        .write_store()
-        .unwrap()
-        .graph
-        .database_mut()
-        .query("CREATE PROPERTY ON NODE TABLE Thread(id) TYPE STRING NOT NULL")
-        .unwrap();
-    let query = generated_thread_query(
-        &handle
-            .graph_rag_schema_context(GraphRagSchemaContextOptions::default())
-            .unwrap(),
-    );
-    let parameters = BTreeMap::from([("id".into(), Value::String("thread-1".into()))]);
-    let stats = || {
-        handle
-            .read_store()
-            .unwrap()
-            .graph
-            .database()
-            .plan_cache_stats()
-            .unwrap()
-    };
-    let before = stats();
-    let output = handle
-        .read_generated_graph_rag(&query, &parameters, &options())
-        .unwrap();
-    assert_eq!(
-        output.output.rows[0]["title"],
-        Value::String("App thread".into())
-    );
-    let after = stats();
-    assert_eq!(after.misses, before.misses + 1);
-    assert_eq!(after.hits, before.hits);
-    let missing = BTreeMap::from([("id".into(), Value::String("missing".into()))]);
-    assert!(handle
-        .read_generated_graph_rag(&query, &missing, &options())
-        .unwrap()
-        .output
-        .rows
-        .is_empty());
-    let rebound = stats();
-    assert_eq!(rebound.misses, after.misses);
-    assert_eq!(rebound.hits, after.hits + 1);
-    let direct = handle
-        .read_store()
-        .unwrap()
-        .graph
-        .read_generated_graph_rag(&query, &parameters, &options())
-        .unwrap();
-    assert_eq!(direct.output, output.output);
-    let after_direct = stats();
-    assert_eq!(after_direct.misses, rebound.misses);
-    assert_eq!(after_direct.hits, rebound.hits + 1);
-    for limits in [
-        EmbeddedReadOptions {
-            max_rows: Some(0),
-            ..options()
-        },
-        EmbeddedReadOptions {
-            max_estimated_payload_bytes: Some(0),
-            ..options()
-        },
-    ] {
-        assert!(handle
-            .read_generated_graph_rag(&query, &parameters, &limits)
-            .is_err());
-        assert!(handle
-            .read_store()
-            .unwrap()
-            .graph
-            .read_generated_graph_rag(&query, &parameters, &limits)
-            .is_err());
-    }
-    let before_invalid = stats();
-    let before_invalid_admissions = handle.runtime_governor_snapshot().unwrap().admissions;
-    let wrong_type = BTreeMap::from([("id".into(), Value::Int(1))]);
-    for (parameters, message) in [
-        (wrong_type, "GraphRAG query parameter id must be string"),
-        (BTreeMap::new(), "missing GraphRAG query parameter: id"),
-        (
-            BTreeMap::from([
-                ("id".into(), Value::String("thread-1".into())),
-                ("extra".into(), Value::Int(1)),
-            ]),
-            "unexpected GraphRAG query parameter: extra",
-        ),
-    ] {
-        let error = handle
-            .read_generated_graph_rag(&query, &parameters, &options())
-            .unwrap_err();
-        assert!(error.to_string().contains(message), "{error}");
-        let error = handle
-            .read_store()
-            .unwrap()
-            .graph
-            .read_generated_graph_rag(&query, &parameters, &options())
-            .unwrap_err();
-        assert!(error.to_string().contains(message), "{error}");
-        assert_eq!(stats(), before_invalid);
-        assert_eq!(
-            handle.runtime_governor_snapshot().unwrap().admissions,
-            before_invalid_admissions
-        );
-    }
     assert_eq!(
         handle
             .runtime_governor_snapshot()
@@ -1065,7 +865,6 @@ enum AdmissionChange {
 enum ReadEntryPoint {
     Ordinary,
     Report,
-    Generated,
     ResourceProfile,
 }
 
@@ -1074,7 +873,6 @@ fn admission_releases_the_preparation_view_and_validates_the_current_source() {
     for entry in [
         ReadEntryPoint::Ordinary,
         ReadEntryPoint::Report,
-        ReadEntryPoint::Generated,
         ReadEntryPoint::ResourceProfile,
     ] {
         for change in [
@@ -1087,13 +885,6 @@ fn admission_releases_the_preparation_view_and_validates_the_current_source() {
             } else {
                 graph_only_handle()
             };
-            let generated = (entry == ReadEntryPoint::Generated).then(|| {
-                generated_thread_query(
-                    &handle
-                        .graph_rag_schema_context(GraphRagSchemaContextOptions::default())
-                        .unwrap(),
-                )
-            });
             let profile_identity = (entry == ReadEntryPoint::ResourceProfile)
                 .then(|| resource_profile_identity(&handle));
             let writer_handle = handle.clone();
@@ -1138,13 +929,6 @@ fn admission_releases_the_preparation_view_and_validates_the_current_source() {
                 ReadEntryPoint::Ordinary => handle
                     .read_query(READ, &options())
                     .map(|result| result.output),
-                ReadEntryPoint::Generated => handle
-                    .read_generated_graph_rag(
-                        generated.as_ref().unwrap(),
-                        &BTreeMap::from([("id".into(), Value::String("thread-1".into()))]),
-                        &options(),
-                    )
-                    .map(|result| result.output),
                 ReadEntryPoint::ResourceProfile => resource_profile(
                     &handle,
                     READ,
@@ -1168,10 +952,6 @@ fn admission_releases_the_preparation_view_and_validates_the_current_source() {
                         .to_string()
                         .contains("does not match database epoch"))
                 }
-                AdmissionChange::Data if entry == ReadEntryPoint::Generated => assert!(result
-                    .unwrap_err()
-                    .to_string()
-                    .contains("GraphRAG schema context is stale")),
                 AdmissionChange::Data => assert_eq!(
                     result.unwrap().rows[0]["title"],
                     Value::String("Updated thread".into()),

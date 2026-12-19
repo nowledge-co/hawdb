@@ -19,23 +19,19 @@ use crate::graph_route_evidence::{
     graph_pagerank_plan_route_query, graph_sample_route_query,
 };
 use crate::{
-    Database, EmbeddedGraph, EmbeddedQueryReportOptions, EmbeddedReadOptions, GraphMode,
-    KnowledgeCandidateScoringPolicy, KnowledgeRetrievalRequest, RelationalErrorSurface, Result,
-    RouteQuery, SearchFusionWeights, SearchIndex, SearchMode, SearchPredicatePushdownReport,
-    SearchQueryOptions, SearchRebuildOptions, Value, DENSE_ADJACENCY_DEGREE_THRESHOLD,
-};
-use hawdb_core::{
-    GraphRagQueryBinding, GraphRagQueryDraft, GraphRagQueryPattern, GraphRagQueryPredicate,
-    GraphRagQueryPredicateOperator, GraphRagQueryProjection, GraphRagSchemaContextOptions,
+    Database, EmbeddedGraph, EmbeddedQueryReportOptions, GraphMode, KnowledgeFanoutReasonCode,
+    RelationalErrorSurface, Result, RouteQuery, SearchFusionWeights, SearchIndex, SearchMode,
+    SearchPredicatePushdownReport, SearchQueryOptions, SearchRebuildOptions, Value,
+    DENSE_ADJACENCY_DEGREE_THRESHOLD,
 };
 use std::collections::BTreeMap;
 
 pub use hawdb_evidence::replacement_contract::NOWLEDGE_GRAPH_ROUTE_WORKLOAD_FIXTURE_PROTOCOL;
 pub use hawdb_nowledge_contracts::{
-    NowledgeGraphRagWorkloadReport, NowledgeGraphRouteWorkloadBoundedExpansionReport,
-    NowledgeGraphRouteWorkloadFixtureOptions, NowledgeGraphRouteWorkloadFixtureReport,
-    NowledgeGraphRouteWorkloadQueryReport, NowledgeGraphRouteWorkloadRouteReport,
-    NowledgeSearchMetadataWorkloadReport, NowledgeSourceProjectionWorkloadReport,
+    NowledgeGraphRouteWorkloadBoundedExpansionReport, NowledgeGraphRouteWorkloadFixtureOptions,
+    NowledgeGraphRouteWorkloadFixtureReport, NowledgeGraphRouteWorkloadQueryReport,
+    NowledgeGraphRouteWorkloadRouteReport, NowledgeSearchMetadataWorkloadReport,
+    NowledgeSourceProjectionWorkloadReport,
 };
 
 pub fn nowledge_graph_route_workload_fixture_report(
@@ -87,7 +83,6 @@ fn run_graph_route_workload_fixture(
         Vec::new()
     };
     let search_metadata_reports = run_search_metadata_workload_probes(graph);
-    let graph_rag_reports = run_graph_rag_workload_probes(graph);
     let source_projection_reports = run_source_projection_workload_probes(graph);
     let query_count = routes.iter().map(|route| route.query_count).sum();
     let failed_query_count = routes.iter().map(|route| route.failed_query_count).sum();
@@ -98,10 +93,6 @@ fn run_graph_route_workload_fixture(
         .filter(|report| !report.ready)
         .count();
     let failed_search_metadata_probe_count = search_metadata_reports
-        .iter()
-        .filter(|report| !report.ready)
-        .count();
-    let failed_graph_rag_probe_count = graph_rag_reports
         .iter()
         .filter(|report| !report.ready)
         .count();
@@ -116,7 +107,6 @@ fn run_graph_route_workload_fixture(
             && routes.iter().all(|route| route.ready)
             && failed_bounded_expansion_probe_count == 0
             && failed_search_metadata_probe_count == 0
-            && failed_graph_rag_probe_count == 0
             && failed_source_projection_probe_count == 0,
         route_count: routes.len(),
         query_count,
@@ -129,9 +119,6 @@ fn run_graph_route_workload_fixture(
         search_metadata_probe_count: search_metadata_reports.len(),
         failed_search_metadata_probe_count,
         search_metadata_reports,
-        graph_rag_probe_count: graph_rag_reports.len(),
-        failed_graph_rag_probe_count,
-        graph_rag_reports,
         source_projection_probe_count: source_projection_reports.len(),
         failed_source_projection_probe_count,
         source_projection_reports,
@@ -477,118 +464,6 @@ fn source_projection_error_report(
     }
 }
 
-fn run_graph_rag_workload_probes(graph: &EmbeddedGraph) -> Vec<NowledgeGraphRagWorkloadReport> {
-    vec![run_graph_rag_workload_probe(graph, "memory-to-entity")]
-}
-
-fn run_graph_rag_workload_probe(
-    graph: &EmbeddedGraph,
-    name: &str,
-) -> NowledgeGraphRagWorkloadReport {
-    let context = match graph.graph_rag_schema_context(GraphRagSchemaContextOptions::default()) {
-        Ok(context) => context,
-        Err(error) => return graph_rag_error_report(name, None, &error_class(&error)),
-    };
-    let draft = GraphRagQueryDraft {
-        schema_fingerprint: context.fingerprint,
-        pattern: GraphRagQueryPattern::Route {
-            source_label: "Memory".to_string(),
-            relationship_type: "MENTIONS".to_string(),
-            target_label: "Entity".to_string(),
-        },
-        predicates: vec![GraphRagQueryPredicate {
-            binding: GraphRagQueryBinding::Source,
-            property: "id".to_string(),
-            operator: GraphRagQueryPredicateOperator::Eq,
-            parameter: Some("memory_id".to_string()),
-        }],
-        projections: vec![GraphRagQueryProjection {
-            binding: GraphRagQueryBinding::Target,
-            property: "id".to_string(),
-            alias: "entity_id".to_string(),
-        }],
-        limit: 4,
-    };
-    let generated = match context.generate_query(&draft) {
-        Ok(query) => query,
-        Err(error) => {
-            let _ = error;
-            return graph_rag_error_report(name, Some(&context), "generation");
-        }
-    };
-    let parameters = BTreeMap::from([(
-        "memory_id".to_string(),
-        Value::String("community-recent-new".to_string()),
-    )]);
-    match graph.read_generated_graph_rag(
-        &generated,
-        &parameters,
-        &EmbeddedReadOptions {
-            max_rows: Some(4),
-            max_estimated_payload_bytes: Some(4096),
-        },
-    ) {
-        Ok(output) => NowledgeGraphRagWorkloadReport {
-            name: name.to_string(),
-            ready: output.report.row_count > 0
-                && output.report.row_count <= 4
-                && !output.report.row_budget_exceeded
-                && !output.report.payload_budget_exceeded
-                && output.report.blocking_operator_count == 0
-                && !output.report.streaming
-                && generated.parameter_requirements().len() == 1,
-            schema_protocol: Some(context.protocol.to_string()),
-            context_epoch: Some(context.computed_at_commit_epoch),
-            schema_fingerprint: Some(context.fingerprint),
-            label_count: context.labels.len(),
-            relationship_type_count: context.relationship_types.len(),
-            property_count: context.properties.len(),
-            route_count: context.routes.len(),
-            common_path_count: context.common_paths.len(),
-            parameter_requirement_count: generated.parameter_requirements().len(),
-            row_count: output.report.row_count,
-            max_rows: output.report.max_rows,
-            execution_row_cap: output.report.execution_row_cap,
-            estimated_payload_bytes: output.report.estimated_payload_bytes,
-            row_budget_exceeded: output.report.row_budget_exceeded,
-            payload_budget_exceeded: output.report.payload_budget_exceeded,
-            blocking_operator_count: output.report.blocking_operator_count,
-            streaming: output.report.streaming,
-            error_class: None,
-        },
-        Err(error) => graph_rag_error_report(name, Some(&context), &error_class(&error)),
-    }
-}
-
-fn graph_rag_error_report(
-    name: &str,
-    context: Option<&hawdb_core::GraphRagSchemaContext>,
-    error_class: &str,
-) -> NowledgeGraphRagWorkloadReport {
-    NowledgeGraphRagWorkloadReport {
-        name: name.to_string(),
-        ready: false,
-        schema_protocol: context.map(|context| context.protocol.to_string()),
-        context_epoch: context.map(|context| context.computed_at_commit_epoch),
-        schema_fingerprint: context.map(|context| context.fingerprint),
-        label_count: context.map_or(0, |context| context.labels.len()),
-        relationship_type_count: context.map_or(0, |context| context.relationship_types.len()),
-        property_count: context.map_or(0, |context| context.properties.len()),
-        route_count: context.map_or(0, |context| context.routes.len()),
-        common_path_count: context.map_or(0, |context| context.common_paths.len()),
-        parameter_requirement_count: 0,
-        row_count: 0,
-        max_rows: None,
-        execution_row_cap: None,
-        estimated_payload_bytes: 0,
-        row_budget_exceeded: false,
-        payload_budget_exceeded: false,
-        blocking_operator_count: 0,
-        streaming: false,
-        error_class: Some(error_class.to_string()),
-    }
-}
-
 fn run_bounded_expansion_probe(
     db: &Database,
     search_index: &SearchIndex,
@@ -597,25 +472,65 @@ fn run_bounded_expansion_probe(
     graph_context_limit: usize,
     graph_context_max_hops: usize,
 ) -> NowledgeGraphRouteWorkloadBoundedExpansionReport {
-    let output = db.try_retrieve_knowledge(
-        search_index,
-        &KnowledgeRetrievalRequest {
-            query_text: query_text.to_string(),
-            query_embedding: None,
-            mode: SearchMode::Text,
+    let search = match search_index.try_search_with_options(
+        query_text,
+        None,
+        SearchMode::Text,
+        SearchQueryOptions {
             limit: 1,
             offset: 0,
             rank_window: None,
-            search_fusion_weights: SearchFusionWeights::default(),
+            fusion_weights: SearchFusionWeights::default(),
             metadata_filters: BTreeMap::new(),
-            candidate_limit: None,
-            candidate_scoring: KnowledgeCandidateScoringPolicy::Max,
-            graph_seed_limit: 0,
+            policy_epoch: None,
+        },
+    ) {
+        Ok(search) => search,
+        Err(error) => {
+            return bounded_expansion_error_report(
+                name,
+                graph_context_limit,
+                graph_context_max_hops,
+                error_class(&error),
+            );
+        }
+    };
+    let Some(seed_id) = search
+        .hits
+        .first()
+        .and_then(|hit| hit.external_id.as_deref())
+    else {
+        return NowledgeGraphRouteWorkloadBoundedExpansionReport {
+            name: name.to_string(),
+            ready: false,
             graph_context_limit,
             graph_context_max_hops,
-        },
+            path_count: 0,
+            node_count: 0,
+            relationship_count: 0,
+            truncated: false,
+            fanout_reason_codes: Vec::new(),
+            error_class: None,
+        };
+    };
+    let mut read_tx = match db.begin_read_transaction() {
+        Ok(read_tx) => read_tx,
+        Err(error) => {
+            return bounded_expansion_error_report(
+                name,
+                graph_context_limit,
+                graph_context_max_hops,
+                error_class(&error),
+            );
+        }
+    };
+    let fetch_limit = graph_context_limit.saturating_add(1);
+    let cypher = format!(
+        "MATCH (m:Memory {{id: $id}})-[:LINKS|MENTIONS*1..{graph_context_max_hops}]->(e:Entity) \
+         RETURN e.id AS target_id LIMIT {fetch_limit}"
     );
-    let output = match output {
+    let params = BTreeMap::from([("id".to_string(), Value::String(seed_id.to_string()))]);
+    let output = match read_tx.query_with_params(&cypher, &params) {
         Ok(output) => output,
         Err(error) => {
             return bounded_expansion_error_report(
@@ -626,18 +541,26 @@ fn run_bounded_expansion_probe(
             );
         }
     };
+    let truncated = output.rows.len() > graph_context_limit;
+    let path_count = output.rows.len().min(graph_context_limit);
+    let mut fanout_reason_codes = Vec::new();
+    if path_count >= DENSE_ADJACENCY_DEGREE_THRESHOLD {
+        fanout_reason_codes.push(KnowledgeFanoutReasonCode::DenseAdjacency);
+    }
+    if truncated {
+        fanout_reason_codes.push(KnowledgeFanoutReasonCode::GraphContextLimitReached);
+    }
+    let node_count = if path_count == 0 { 0 } else { path_count + 1 };
     NowledgeGraphRouteWorkloadBoundedExpansionReport {
         name: name.to_string(),
-        ready: output.search.total_hits > 0
-            && output.diagnostics.graph_context_path_count > 0
-            && output.diagnostics.graph_context_path_count <= graph_context_limit,
+        ready: search.total_hits > 0 && path_count > 0 && path_count <= graph_context_limit,
         graph_context_limit,
         graph_context_max_hops,
-        path_count: output.diagnostics.graph_context_path_count,
-        node_count: output.diagnostics.graph_context_node_count,
-        relationship_count: output.diagnostics.graph_context_relationship_count,
-        truncated: output.diagnostics.graph_context_truncated,
-        fanout_reason_codes: output.diagnostics.fanout_reason_codes,
+        path_count,
+        node_count,
+        relationship_count: path_count,
+        truncated,
+        fanout_reason_codes,
         error_class: None,
     }
 }
@@ -809,7 +732,7 @@ mod capability_tests;
 mod tests {
     use super::{
         nowledge_graph_route_workload_fixture_queries,
-        nowledge_graph_route_workload_fixture_report, NowledgeGraphRagWorkloadReport,
+        nowledge_graph_route_workload_fixture_report,
         NowledgeGraphRouteWorkloadBoundedExpansionReport, NowledgeGraphRouteWorkloadFixtureOptions,
         NowledgeGraphRouteWorkloadFixtureReport, NowledgeGraphRouteWorkloadQueryReport,
         NowledgeGraphRouteWorkloadRouteReport, NowledgeSearchMetadataWorkloadReport,
@@ -844,10 +767,6 @@ mod tests {
             TypeId::of::<hawdb_nowledge_contracts::NowledgeSearchMetadataWorkloadReport>()
         );
         assert_eq!(
-            TypeId::of::<NowledgeGraphRagWorkloadReport>(),
-            TypeId::of::<hawdb_nowledge_contracts::NowledgeGraphRagWorkloadReport>()
-        );
-        assert_eq!(
             TypeId::of::<NowledgeSourceProjectionWorkloadReport>(),
             TypeId::of::<hawdb_nowledge_contracts::NowledgeSourceProjectionWorkloadReport>()
         );
@@ -877,8 +796,6 @@ mod tests {
         assert_eq!(report.failed_query_count, 0);
         assert_eq!(report.bounded_expansion_probe_count, 2);
         assert_eq!(report.search_metadata_probe_count, 3);
-        assert_eq!(report.graph_rag_probe_count, 1);
-        assert_eq!(report.failed_graph_rag_probe_count, 0);
         assert_eq!(report.source_projection_probe_count, 1);
         assert_eq!(report.failed_source_projection_probe_count, 0);
         assert!(report.query_count >= report.route_count);
@@ -957,20 +874,6 @@ mod tests {
                 assert!(probe.graph_context_max_hops > 0);
             }
         }
-        let graph_rag = report
-            .graph_rag_reports
-            .iter()
-            .find(|report| report.name == "memory-to-entity")
-            .unwrap();
-        assert!(graph_rag.ready);
-        assert!(graph_rag.label_count > 0);
-        assert!(graph_rag.relationship_type_count > 0);
-        assert!(graph_rag.route_count > 0);
-        assert_eq!(graph_rag.parameter_requirement_count, 1);
-        assert!(graph_rag.row_count > 0);
-        assert_eq!(graph_rag.blocking_operator_count, 0);
-        assert!(!graph_rag.streaming);
-        assert_eq!(graph_rag.error_class, None);
         let source_projection = report
             .source_projection_reports
             .iter()

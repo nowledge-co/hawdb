@@ -92,8 +92,6 @@ mod document_set_digest;
 pub use document_set_digest::SearchDocumentSetDigest;
 mod generation_cleanup;
 mod identifier;
-#[doc(hidden)]
-pub mod knowledge_retrieval_pipeline;
 mod lexical_projection;
 #[cfg(test)]
 mod resident_checkpoint_atomicity_tests;
@@ -258,7 +256,6 @@ pub use generation_cleanup::{
     SearchProjectionCleanupOptions, SearchProjectionCleanupOutcome, SearchProjectionCleanupReport,
     SEARCH_PROJECTION_CLEANUP_PROTOCOL,
 };
-pub use knowledge_retrieval_pipeline::{KnowledgeRetrievalPipelineReport, KnowledgeRetrievalStage};
 use lexical_projection::{
     analyzer_digest as lexical_analyzer_digest, documents_digest as lexical_documents_digest,
     LexicalMiniDelta, LexicalProjectionConfig, LexicalProjectionReader, LexicalProjectionWriter,

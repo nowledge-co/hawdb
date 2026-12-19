@@ -396,7 +396,7 @@ impl SearchIndexReadSnapshot {
     ///
     /// The embedded handle calls this for every read that pins the resident
     /// search projection: typed search (`search_candidates*`,
-    /// `retrieve_knowledge*`, `search_projection_documents*`, shadow evidence),
+    /// `search_projection_documents*`, shadow evidence),
     /// `with_bounded_read_snapshot*`, and Cypher reads seeded by
     /// `text_search`/`vector_search`. Other graph and relational reads, and
     /// out-of-core projections, do not retain a resident generation.

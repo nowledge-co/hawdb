@@ -1,11 +1,11 @@
 ---
 title: Knowledge Retrieval Pipeline
-description: Fixed 6-stage retrieve_knowledge pipeline for bounded, pinned-snapshot hybrid search and authorized graph hydration in HawDB.
+description: Query-driven pinned-snapshot hybrid search, scoring, and authorized graph hydration in HawDB.
 ---
 
 # Knowledge Retrieval Pipeline
 
-`Database::retrieve_knowledge` and `DatabaseReadTransaction::retrieve_knowledge` execute a **fixed 6-stage pipeline** against one pinned canonical graph snapshot:
+HawDB runs hybrid retrieval as composable parameterized Cypher/SQL statements and typed projection candidate reads (`search_candidates` / `lookup_search_projection_documents`) against one pinned canonical snapshot (`EmbeddedReadSnapshot` or `DatabaseReadTransaction`):
 
 ```text
 derived search projection (lexical · DiskANN/RaBitQ)
@@ -22,11 +22,11 @@ derived search projection (lexical · DiskANN/RaBitQ)
 
 ## Stages
 
-1. **`search_candidate`** — Collect lexical or vector hits from the published search projection.
+1. **`search_candidate`** — Collect lexical or vector hits from the published search projection via `search_candidates` or `CALL text_search` / `CALL vector_search`.
 2. **`metadata_filter`** — Apply relevance predicates on projection metadata.
-3. **`authorized_graph_expand`** — Rebind hits to canonical IDs, recheck authorization scope on canonical nodes, and expand bounded neighborhoods.
-4. **`rerank`** — Score candidates with `Max`, a weighted sum, or a host-supplied `ScoringSpec`.
-5. **`top_k`** — Truncate to the caller's target count before building output entities.
+3. **`authorized_graph_expand`** — Rebind hits to canonical IDs in parameterized Cypher, recheck authorization scope on canonical nodes, and expand bounded neighborhoods.
+4. **`rerank`** — Score candidates with `ScoringSpec` / `ScoringProgram` or a host-supplied `HostScorer` via `QueryRequest`.
+5. **`top_k`** — Bound rows with explicit `LIMIT` before full entity hydration.
 6. **`canonical_hydration`** — Load identity, properties, and graph context from the pinned canonical snapshot.
 
 ## Consistency and fail-closed budgets

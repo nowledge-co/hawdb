@@ -71,9 +71,6 @@ pub struct NowledgeGraphRouteWorkloadFixtureReport {
     pub search_metadata_probe_count: usize,
     pub failed_search_metadata_probe_count: usize,
     pub search_metadata_reports: Vec<NowledgeSearchMetadataWorkloadReport>,
-    pub graph_rag_probe_count: usize,
-    pub failed_graph_rag_probe_count: usize,
-    pub graph_rag_reports: Vec<NowledgeGraphRagWorkloadReport>,
     pub source_projection_probe_count: usize,
     pub failed_source_projection_probe_count: usize,
     pub source_projection_reports: Vec<NowledgeSourceProjectionWorkloadReport>,
@@ -96,9 +93,6 @@ impl NowledgeGraphRouteWorkloadFixtureReport {
             "search_metadata_probe_count": self.search_metadata_probe_count,
             "failed_search_metadata_probe_count": self.failed_search_metadata_probe_count,
             "search_metadata_reports": self.search_metadata_reports.iter().map(NowledgeSearchMetadataWorkloadReport::json).collect::<Vec<_>>(),
-            "graph_rag_probe_count": self.graph_rag_probe_count,
-            "failed_graph_rag_probe_count": self.failed_graph_rag_probe_count,
-            "graph_rag_reports": self.graph_rag_reports.iter().map(NowledgeGraphRagWorkloadReport::json).collect::<Vec<_>>(),
             "source_projection_probe_count": self.source_projection_probe_count,
             "failed_source_projection_probe_count": self.failed_source_projection_probe_count,
             "source_projection_reports": self.source_projection_reports.iter().map(NowledgeSourceProjectionWorkloadReport::json).collect::<Vec<_>>(),
@@ -135,57 +129,6 @@ impl NowledgeSourceProjectionWorkloadReport {
             "deleted_documents": self.deleted_documents,
             "source_document_count": self.source_document_count,
             "indexed_source_document_ready": self.indexed_source_document_ready,
-            "error_class": self.error_class,
-        })
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct NowledgeGraphRagWorkloadReport {
-    pub name: String,
-    pub ready: bool,
-    pub schema_protocol: Option<String>,
-    pub context_epoch: Option<u64>,
-    pub schema_fingerprint: Option<u64>,
-    pub label_count: usize,
-    pub relationship_type_count: usize,
-    pub property_count: usize,
-    pub route_count: usize,
-    pub common_path_count: usize,
-    pub parameter_requirement_count: usize,
-    pub row_count: usize,
-    pub max_rows: Option<usize>,
-    pub execution_row_cap: Option<usize>,
-    pub estimated_payload_bytes: usize,
-    pub row_budget_exceeded: bool,
-    pub payload_budget_exceeded: bool,
-    pub blocking_operator_count: usize,
-    pub streaming: bool,
-    pub error_class: Option<String>,
-}
-
-impl NowledgeGraphRagWorkloadReport {
-    pub fn json(&self) -> serde_json::Value {
-        serde_json::json!({
-            "name": self.name,
-            "ready": self.ready,
-            "schema_protocol": self.schema_protocol,
-            "context_epoch": self.context_epoch,
-            "schema_fingerprint": self.schema_fingerprint,
-            "label_count": self.label_count,
-            "relationship_type_count": self.relationship_type_count,
-            "property_count": self.property_count,
-            "route_count": self.route_count,
-            "common_path_count": self.common_path_count,
-            "parameter_requirement_count": self.parameter_requirement_count,
-            "row_count": self.row_count,
-            "max_rows": self.max_rows,
-            "execution_row_cap": self.execution_row_cap,
-            "estimated_payload_bytes": self.estimated_payload_bytes,
-            "row_budget_exceeded": self.row_budget_exceeded,
-            "payload_budget_exceeded": self.payload_budget_exceeded,
-            "blocking_operator_count": self.blocking_operator_count,
-            "streaming": self.streaming,
             "error_class": self.error_class,
         })
     }
@@ -363,9 +306,6 @@ mod tests {
             search_metadata_probe_count: 1,
             failed_search_metadata_probe_count: 0,
             search_metadata_reports: vec![],
-            graph_rag_probe_count: 0,
-            failed_graph_rag_probe_count: 0,
-            graph_rag_reports: vec![],
             source_projection_probe_count: 0,
             failed_source_projection_probe_count: 0,
             source_projection_reports: vec![],

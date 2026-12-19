@@ -105,14 +105,6 @@ impl EmbeddedGraph {
         self.query_with_params_with_report(cypher, &BTreeMap::new())
     }
 
-    pub fn query_with_report_options(
-        &mut self,
-        cypher: &str,
-        options: EmbeddedQueryReportOptions,
-    ) -> Result<EmbeddedQueryOutput> {
-        self.query_with_params_with_report_options(cypher, &BTreeMap::new(), options)
-    }
-
     pub fn query_with_params(
         &mut self,
         cypher: &str,
@@ -410,14 +402,6 @@ impl EmbeddedGraph {
         self.read_query_with_params(cypher, &BTreeMap::new(), &EmbeddedReadOptions::default())
     }
 
-    pub fn read_query_with_options(
-        &self,
-        cypher: &str,
-        options: &EmbeddedReadOptions,
-    ) -> Result<EmbeddedReadOutput> {
-        self.read_query_with_params(cypher, &BTreeMap::new(), options)
-    }
-
     pub fn read_query_with_params(
         &self,
         cypher: &str,
@@ -431,112 +415,9 @@ impl EmbeddedGraph {
         Ok(output)
     }
 
-    pub fn read_query_with_params_streaming(
-        &self,
-        cypher: &str,
-        parameters: &BTreeMap<String, Value>,
-        options: &EmbeddedReadOptions,
-        consumer: impl FnMut(BTreeMap<String, Value>) -> Result<()>,
-    ) -> Result<QueryStreamReport> {
-        self.read_query_with_params_streaming_context(
-            cypher,
-            parameters,
-            options,
-            &RuntimeTaskContext::default(),
-            consumer,
-        )
-    }
-
-    pub fn read_query_with_params_streaming_context(
-        &self,
-        cypher: &str,
-        parameters: &BTreeMap<String, Value>,
-        options: &EmbeddedReadOptions,
-        task_context: &RuntimeTaskContext,
-        consumer: impl FnMut(BTreeMap<String, Value>) -> Result<()>,
-    ) -> Result<QueryStreamReport> {
-        self.read_query_with_params_streaming_with_delivery(
-            cypher,
-            parameters,
-            options,
-            crate::executor::StreamDelivery::Validated,
-            task_context,
-            consumer,
-        )
-    }
-
-    pub fn read_query_with_params_streaming_incremental(
-        &self,
-        cypher: &str,
-        parameters: &BTreeMap<String, Value>,
-        options: &EmbeddedReadOptions,
-        consumer: impl FnMut(BTreeMap<String, Value>) -> Result<()>,
-    ) -> Result<QueryStreamReport> {
-        self.read_query_with_params_streaming_incremental_context(
-            cypher,
-            parameters,
-            options,
-            &RuntimeTaskContext::default(),
-            consumer,
-        )
-    }
-
-    pub fn read_query_with_params_streaming_incremental_context(
-        &self,
-        cypher: &str,
-        parameters: &BTreeMap<String, Value>,
-        options: &EmbeddedReadOptions,
-        task_context: &RuntimeTaskContext,
-        consumer: impl FnMut(BTreeMap<String, Value>) -> Result<()>,
-    ) -> Result<QueryStreamReport> {
-        self.read_query_with_params_streaming_with_delivery(
-            cypher,
-            parameters,
-            options,
-            crate::executor::StreamDelivery::Incremental,
-            task_context,
-            consumer,
-        )
-    }
-
-    pub(super) fn read_query_with_params_streaming_with_delivery(
-        &self,
-        cypher: &str,
-        parameters: &BTreeMap<String, Value>,
-        options: &EmbeddedReadOptions,
-        delivery: crate::executor::StreamDelivery,
-        task_context: &RuntimeTaskContext,
-        consumer: impl FnMut(BTreeMap<String, Value>) -> Result<()>,
-    ) -> Result<QueryStreamReport> {
-        self.check_runtime_context(task_context)?;
-        let max_payload_bytes = self.admitted_streaming_result_bytes(options)?;
-        let (permit, prepared) = self.admit_streaming_query(
-            cypher,
-            parameters,
-            read_execution::result_memory_budget(self.db.config(), &self.runtime_governor),
-        )?;
-        let execution_task_context = permit.bind_task_context(task_context.clone());
-        let result = self
-            .db
-            .begin_read_transaction()?
-            .query_prepared_with_params_streaming_context(
-                prepared,
-                parameters,
-                QueryStreamOptions {
-                    max_rows: options.max_rows,
-                    max_payload_bytes: Some(max_payload_bytes),
-                },
-                delivery,
-                &execution_task_context,
-                consumer,
-            );
-        self.record_runtime_cancellation(result.as_ref().err(), task_context);
-        result
-    }
-
     /// Collects compact owned rows with the same limits as streaming reads.
     /// No result becomes observable before complete execution and validation.
-    pub fn read_query_with_params_streaming_collect(
+    pub(super) fn read_query_with_params_streaming_collect(
         &self,
         cypher: &str,
         parameters: &BTreeMap<String, Value>,
@@ -564,42 +445,5 @@ impl EmbeddedGraph {
         let mut output = bounded_embedded_read_output(self.mode, bounded, options)?;
         output.report.streaming = true;
         Ok(output)
-    }
-
-    pub fn graph_rag_schema_context(
-        &self,
-        options: GraphRagSchemaContextOptions,
-    ) -> Result<GraphRagSchemaContext> {
-        self.db.graph_rag_schema_context(options)
-    }
-
-    pub fn read_generated_graph_rag(
-        &self,
-        query: &GraphRagGeneratedQuery,
-        parameters: &BTreeMap<String, Value>,
-        options: &EmbeddedReadOptions,
-    ) -> Result<EmbeddedReadOutput> {
-        query
-            .validate_parameters(parameters)
-            .map_err(|error| HawDBError::Semantic(error.to_string()))?;
-        let max_payload_bytes = self.admitted_streaming_result_bytes(options)?;
-        let (permit, prepared) = self.admit_streaming_query(
-            query.cypher(),
-            parameters,
-            read_execution::result_memory_budget(self.db.config(), &self.runtime_governor),
-        )?;
-        let context = permit.bind_task_context(RuntimeTaskContext::default());
-        let mut read = self.db.begin_read_transaction_with_context(&context)?;
-        read.validate_generated_graph_rag(query, parameters)?;
-        let bounded = read.query_prepared_with_params_profiled_context(
-            prepared,
-            parameters,
-            QueryStreamOptions {
-                max_rows: options.max_rows,
-                max_payload_bytes: Some(max_payload_bytes),
-            },
-            &context,
-        )?;
-        bounded_embedded_read_output(self.mode, bounded, options)
     }
 }

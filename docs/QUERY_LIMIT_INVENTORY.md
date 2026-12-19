@@ -84,10 +84,7 @@ establish that every remaining resource failure in this inventory is structured.
 | [Vector executor](../crates/executor/src/vector.rs) | A | Candidate/rerank windows are part of the vector physical plan. Residual search widens within that plan's candidate bound; final top-K follows reranking. | A source must not hide resource exhaustion as an incomplete candidate batch. |
 | [Text seeds](../crates/executor/src/external/seed/text.rs), [vector seeds](../crates/executor/src/external/seed.rs) | A + C | Physical seed top-K and the result detection allowance bound delivery. External results are validated and charged. | A producer's memory limit must not silently become a smaller seed window. |
 | [Pinned text scorer](../crates/search/src/out_of_core/text_seed.rs) | A + C | Metadata/visibility predicates run before the requested producer top-K. Postings, ranking references and IDs remain admitted. | `Ok(false)` in visibility/filter predicates rejects a nonmatching row; it is not resource exhaustion. |
-| [Knowledge retrieval](../src/api/retrieval.rs), `retrieve_knowledge_from_search` | A + C | Request seed/context/rank windows define the compatibility retrieval domain. `candidate_limit` is applied after candidate scoring. Working/payload accounting can fail independently. | Do not turn these request policies into implicit memory fallbacks or add route-specific production APIs. |
-| [Knowledge graph context](../src/api/retrieval.rs), `expand_knowledge_context`, [edge visitor](../src/api/knowledge_graph_read.rs) | B at baseline; candidate A + C | The old reader capped raw edges before scope/deduplication. The candidate streams admitted edges and applies the requested context limit only after those checks. | Require scope, repeated-edge, ordering and failure regressions. This context contract remains distinct from an unbounded Cypher MATCH or a complete scorer cohort. |
-| [Search evidence](../crates/search/src/candidate_evidence/report.rs), [Mem report](../src/embedded_store/reports.rs), [readiness](../crates/readiness/src/embedded_query_report.rs) | D | Copy page/expansion diagnostics. They do not authorize an upstream resource-limited partial success. | A new reason requires tracing its producer, not merely updating JSON serialization. |
-| [GraphRAG schema summaries](../crates/core/src/graph_rag/mod.rs) | A | Caller-selected label/property/path summary sizes intentionally bound prompt context. | These are summaries, not complete query outputs or resource-error substitutes. |
+| [Search evidence](../crates/search/src/candidate_evidence/report.rs), [readiness](../crates/readiness/src/embedded_query_report.rs) | D | Copy page/expansion diagnostics. They do not authorize an upstream resource-limited partial success. | A new reason requires tracing its producer, not merely updating JSON serialization. |
 | [Bounded decoding](../crates/search/src/out_of_core/hydration.rs) | D + C | Framed reads and `take(expected_len + 1)` detect excess/truncated payloads and fail validation. | Byte framing is not successful query-row truncation. |
 
 The audit follows caps, `truncated`/reason producers, `.take`, `.truncate`, and
@@ -185,7 +182,9 @@ Update report inventory records only after that producer review.
 This inventory does not close #996, qualify host integration, or replace those
 behavioral and resource measurements.
 
-The #1222 facade organization moves retrieval implementation to
-`src/api/retrieval.rs`. Its two sibling-visible truncation-reason fields retain
-the semantic request limits above; no resource failure becomes a partial result.
-Removed business route DTOs are not an alternate test-only result boundary.
+The legacy `retrieve_knowledge` pipeline (`src/api/retrieval.rs`,
+`src/api/knowledge_graph_read.rs`, `src/api/knowledge_graph_filters.rs`) and
+`GraphRagSchemaContext` schema summaries were removed in #2504 in favor of
+parameterized Cypher/SQL queries and `search_candidates` /
+`lookup_search_projection_documents`. Removed business route DTOs are not an
+alternate test-only result boundary.

@@ -7,9 +7,7 @@ use super::*;
 
 pub(super) struct AdmittedSearchRead<'a> {
     view: Arc<crate::api::PublishedConcurrentRead>,
-    mode: GraphMode,
     projection: Option<RetainedSearchProjection>,
-    advisor: RetrievalProjectionAdvisor,
     task: RuntimeTaskContext,
     // The admission bound to `task`; out-of-core serving charges its working
     // memory against this grant.
@@ -80,7 +78,7 @@ impl EmbeddedStoreHandle {
             )
         };
         let permit = admit_runtime(&governor, request, task_context)?;
-        let (view, mode, captured_projection, advisor) = {
+        let (view, captured_projection) = {
             let published = self.lock_published_read()?;
             let published = published.as_ref().ok_or_else(source_changed)?;
             if published.instance_identity != identity
@@ -95,12 +93,10 @@ impl EmbeddedStoreHandle {
             }
             (
                 Arc::clone(&published.view),
-                published.mode,
                 published
                     .search_projection
                     .as_ref()
                     .map(PublishedSearchProjection::capture),
-                published.retrieval_projection_advisor.clone(),
             )
         };
         // Retained capacity can be expensive to compute or refuse. Do this
@@ -110,9 +106,7 @@ impl EmbeddedStoreHandle {
             .transpose()?;
         let read = AdmittedSearchRead {
             view,
-            mode,
             projection,
-            advisor,
             task: permit.bind_task_context(task_context.clone()),
             permit: &permit,
         };
@@ -239,82 +233,6 @@ impl AdmittedSearchRead<'_> {
             }
             None => Err(missing_search_projection_error()),
         }
-    }
-
-    pub(super) fn retrieve(&self, request: &KnowledgeRetrievalRequest) -> Result<RetrievalOutput> {
-        let config = self.view.snapshot.config();
-        let (search, freshness, out_of_core_search_metrics) = match self.projection.as_ref() {
-            Some(RetainedSearchProjection::Resident(lease)) => {
-                let snapshot = lease.snapshot();
-                let search = snapshot.try_search_with_options_adaptive_vector_projection_context(
-                    &request.query_text,
-                    request.query_embedding.as_deref(),
-                    request.mode,
-                    SearchQueryOptions {
-                        limit: request.limit,
-                        offset: request.offset,
-                        rank_window: request.rank_window,
-                        fusion_weights: request.search_fusion_weights,
-                        metadata_filters: request.metadata_filters.clone(),
-                        policy_epoch: None,
-                    },
-                    AdaptiveVectorSearchOptions::new(config.compressed_vector_search_mode)
-                        .with_backend_policy(config.adaptive_vector_backend_policy)
-                        .with_release_mapped_pages_after_search(
-                            config.release_mapped_pages_after_search,
-                        ),
-                    self.execution(),
-                )?;
-                (search, snapshot.projection_freshness().clone(), None)
-            }
-            Some(RetainedSearchProjection::OutOfCore(projection)) => {
-                let output = projection
-                    .search_candidates_with_report_admitted(
-                        &retrieval_request(config, &self.advisor, request),
-                        self.out_of_core_execution(),
-                        self.permit,
-                    )?
-                    .into_bounded();
-                (
-                    output.result,
-                    projection.freshness(),
-                    output.out_of_core_metrics,
-                )
-            }
-            None => return Err(missing_search_projection_error()),
-        };
-        let output = self
-            .view
-            .begin_read_transaction_with_context(&self.task)?
-            .try_retrieve_knowledge_from_search(search, freshness, request)?;
-        let report = retrieval_report(self.mode, config.compressed_vector_search_mode, &output);
-        Ok(RetrievalOutput {
-            output,
-            report,
-            out_of_core_search_metrics,
-        })
-    }
-}
-
-pub(super) fn retrieval_request(
-    config: &DatabaseConfig,
-    advisor: &RetrievalProjectionAdvisor,
-    request: &KnowledgeRetrievalRequest,
-) -> SearchCandidateRequest {
-    SearchCandidateRequest {
-        query_text: request.query_text.clone(),
-        query_embedding: request.query_embedding.clone(),
-        mode: request.mode,
-        limit: request.limit,
-        offset: request.offset,
-        rank_window: request.rank_window,
-        fusion_weights: request.search_fusion_weights,
-        metadata_filters: request.metadata_filters.clone(),
-        compressed_vector_search_mode: config.compressed_vector_search_mode,
-        adaptive_vector_backend_policy: config.adaptive_vector_backend_policy,
-        recall_validation_probe: false,
-        retrieval_projection_advisor: advisor.clone(),
-        exact_vector_search: false,
     }
 }
 

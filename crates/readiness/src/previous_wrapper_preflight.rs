@@ -17,7 +17,7 @@
 //! The embedded facade retains command dispatch. This owner evaluates supplied
 //! evidence and provides the same typed and preflight contracts to that facade.
 
-use hawdb_core::{HawDBError, Result, GRAPH_RAG_SCHEMA_CONTEXT_PROTOCOL};
+use hawdb_core::{HawDBError, Result};
 use hawdb_evidence::replacement_contract::{
     NOWLEDGE_GRAPH_ROUTE_WORKLOAD_FIXTURE_PROTOCOL, NOWLEDGE_SEARCH_PROJECTION_SCAN_FILTER_FIELDS,
     SEARCH_CANDIDATE_EVIDENCE_ROUTE, SEARCH_CANDIDATE_EVIDENCE_SOURCE,
@@ -1432,7 +1432,6 @@ pub fn nowledge_previous_wrapper_preflight_check(
                 library_readiness_area_ready(&library_readiness, "search_projection_shadow"),
                 library_readiness_area_ready(&library_readiness, "search_candidate_shadow"),
                 library_readiness_area_ready(&library_readiness, "workload_fixture"),
-                library_readiness_graph_rag_workload_ready(&library_readiness),
                 workload_source_projection_ready(&library_readiness, &["workload_fixture_evidence"]),
             ],
             [
@@ -1458,7 +1457,6 @@ pub fn nowledge_previous_wrapper_preflight_check(
                 "library_readiness.readiness_by_area.search_projection_shadow.ready",
                 "library_readiness.readiness_by_area.search_candidate_shadow.ready",
                 "library_readiness.readiness_by_area.workload_fixture.ready",
-                "library_readiness.workload_fixture_evidence.graph_rag_reports",
                 "library_readiness.workload_fixture_evidence.source_projection_reports",
             ],
             blocker_codes(
@@ -2689,29 +2687,6 @@ fn previous_wrapper_preflight_release_summary(
     );
     insert_json_value(
         &mut summary,
-        "library_readiness_workload_fixture_graph_rag_ready",
-        Some(library_readiness_graph_rag_workload_ready(
-            library_readiness,
-        )),
-    );
-    insert_json_value(
-        &mut summary,
-        "library_readiness_workload_fixture_graph_rag_probe_count",
-        u64_path(
-            library_readiness,
-            &["workload_fixture_evidence", "graph_rag_probe_count"],
-        ),
-    );
-    insert_json_value(
-        &mut summary,
-        "library_readiness_workload_fixture_failed_graph_rag_probe_count",
-        u64_path(
-            library_readiness,
-            &["workload_fixture_evidence", "failed_graph_rag_probe_count"],
-        ),
-    );
-    insert_json_value(
-        &mut summary,
         "library_readiness_workload_fixture_source_projection_ready",
         Some(workload_source_projection_ready(
             library_readiness,
@@ -2963,34 +2938,6 @@ fn replacement_summary_background_maintenance_graph_delta_ready(
 fn library_readiness_area_ready(value: &serde_json::Value, area: &str) -> bool {
     value_path(value, &["readiness_by_area", area, "ready"]).and_then(serde_json::Value::as_bool)
         == Some(true)
-}
-
-fn library_readiness_graph_rag_workload_ready(value: &serde_json::Value) -> bool {
-    let Some(evidence) = value_path(value, &["workload_fixture_evidence"]) else {
-        return false;
-    };
-    str_path(evidence, &["protocol"]) == Some(NOWLEDGE_GRAPH_ROUTE_WORKLOAD_FIXTURE_PROTOCOL)
-        && bool_path(evidence, &["ready"]) == Some(true)
-        && u64_path(evidence, &["graph_rag_probe_count"]).is_some_and(|count| count > 0)
-        && u64_path(evidence, &["failed_graph_rag_probe_count"]) == Some(0)
-        && value_path(evidence, &["graph_rag_reports"])
-            .and_then(serde_json::Value::as_array)
-            .is_some_and(|reports| reports.iter().any(graph_rag_workload_report_ready))
-}
-
-fn graph_rag_workload_report_ready(report: &serde_json::Value) -> bool {
-    bool_path(report, &["ready"]) == Some(true)
-        && str_path(report, &["schema_protocol"]) == Some(GRAPH_RAG_SCHEMA_CONTEXT_PROTOCOL)
-        && u64_path(report, &["label_count"]).is_some_and(|count| count > 0)
-        && u64_path(report, &["relationship_type_count"]).is_some_and(|count| count > 0)
-        && u64_path(report, &["route_count"]).is_some_and(|count| count > 0)
-        && u64_path(report, &["parameter_requirement_count"]).is_some_and(|count| count > 0)
-        && u64_path(report, &["row_count"]).is_some_and(|count| count > 0)
-        && bool_path(report, &["row_budget_exceeded"]) == Some(false)
-        && bool_path(report, &["payload_budget_exceeded"]) == Some(false)
-        && u64_path(report, &["blocking_operator_count"]) == Some(0)
-        && bool_path(report, &["streaming"]) == Some(false)
-        && value_path(report, &["error_class"]).is_none_or(serde_json::Value::is_null)
 }
 
 fn workload_source_projection_ready(value: &serde_json::Value, path: &[&str]) -> bool {

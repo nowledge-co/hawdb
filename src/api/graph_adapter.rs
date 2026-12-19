@@ -50,21 +50,4 @@ impl<'a> NowledgeGraphAdapter<'a> {
             commit_output,
         })
     }
-
-    /// Retrieves from resident search payloads, propagating search and graph/pipeline errors.
-    pub fn retrieve_knowledge(
-        &self,
-        search_index: &SearchIndex,
-        request: &KnowledgeRetrievalRequest,
-    ) -> Result<KnowledgeRetrievalOutput> {
-        self.db.retrieve_knowledge(search_index, request)
-    }
-
-    pub fn try_retrieve_knowledge(
-        &self,
-        search_index: &SearchIndex,
-        request: &KnowledgeRetrievalRequest,
-    ) -> Result<KnowledgeRetrievalOutput> {
-        self.db.try_retrieve_knowledge(search_index, request)
-    }
 }

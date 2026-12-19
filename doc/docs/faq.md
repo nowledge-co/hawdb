@@ -24,7 +24,7 @@ No. HawDB runs inside your application process with one writer lease per databas
 
 ## How is HawDB designed for AI agents and hybrid retrieval?
 
-HawDB runs lexical and vector search, metadata filtering, authorized graph expansion, reranking, and canonical hydration in one pinned-snapshot pipeline (retrieve_knowledge) with fail-closed memory and payload budgets. Agents can also create durable copy-on-write branches to isolate work without disturbing main.
+HawDB runs lexical and vector search, metadata filtering, authorized graph expansion, reranking, and canonical hydration on one pinned snapshot via parameterized Cypher/SQL and search_candidates with fail-closed memory and payload budgets. Agents can also create durable copy-on-write branches to isolate work without disturbing main.
 
 ## What query languages does HawDB support?
 

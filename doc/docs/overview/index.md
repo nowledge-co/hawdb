@@ -28,7 +28,7 @@ host process (embedded library · single writer lease · local QoS & memory budg
   │                                  derived/rebuildable projections
   │                                  (lexical · DiskANN/RaBitQ · CSR/CSC analytics)
   │                                                    │
-  └── retrieve_knowledge (pinned snapshot) ◄───────────┘
+  └── pinned-snapshot retrieval (search_candidates + Cypher) ◄─┘
 ```
 
 | Surface | Role |

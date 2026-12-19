@@ -31,7 +31,6 @@ use crate::graph_summary::nowledge_graph_route_readiness_summary;
 use crate::source_mutation::{
     REQUIRED_SOURCE_MUTATION_FAMILIES, SOURCE_MUTATION_DUAL_WRITE_READINESS_PROTOCOL,
 };
-use hawdb_core::GRAPH_RAG_SCHEMA_CONTEXT_PROTOCOL;
 use hawdb_evidence::replacement_contract::{
     NOWLEDGE_GRAPH_ROUTE_WORKLOAD_FIXTURE_PROTOCOL, SEARCH_CANDIDATE_SHADOW_ENGINE,
     SEARCH_CANDIDATE_TRACE_EVIDENCE_SOURCE, SEARCH_CANDIDATE_TRACE_PRIMARY_ENGINE,
@@ -198,18 +197,6 @@ fn replacement_summary_reports_production_ready_when_all_evidence_is_ready() {
     assert_eq!(
         summary["workload_fixture_evidence"]["failed_search_metadata_probe_count"],
         0
-    );
-    assert_eq!(
-        summary["workload_fixture_evidence"]["failed_graph_rag_probe_count"],
-        0
-    );
-    assert_eq!(
-        summary["workload_fixture_evidence"]["graph_rag_reports"][0]["ready"],
-        true
-    );
-    assert_eq!(
-        summary["workload_fixture_evidence"]["graph_rag_reports"][0]["parameter_requirement_count"],
-        1
     );
     assert_eq!(
         summary["workload_fixture_evidence"]["failed_source_projection_probe_count"],
@@ -2259,59 +2246,6 @@ fn replacement_summary_rejects_failed_workload_fixture_probe_counts() {
 }
 
 #[test]
-fn replacement_summary_rejects_failed_graph_rag_workload_fixture() {
-    let mut bundle = production_ready_bundle();
-    bundle["workload_fixture_evidence"]["ready"] = serde_json::json!(false);
-    bundle["workload_fixture_evidence"]["failed_graph_rag_probe_count"] = serde_json::json!(1);
-    bundle["workload_fixture_evidence"]["graph_rag_reports"] = serde_json::json!([
-        {
-            "name": "memory-to-entity",
-            "ready": false,
-            "schema_protocol": GRAPH_RAG_SCHEMA_CONTEXT_PROTOCOL,
-            "label_count": 2,
-            "relationship_type_count": 1,
-            "route_count": 1,
-            "parameter_requirement_count": 1,
-            "row_count": 1,
-            "row_budget_exceeded": false,
-            "payload_budget_exceeded": false,
-            "blocking_operator_count": 0,
-            "streaming": false,
-            "error_class": "execution"
-        }
-    ]);
-    bundle["workload_fixture_evidence"]["blocker_codes"] =
-        serde_json::json!(["workload_fixture_graph_rag_not_ready"]);
-
-    let summary = nowledge_replacement_summary_json(&bundle);
-
-    assert_eq!(summary["production_cutover_ready"], false);
-    assert_eq!(
-        summary["workload_fixture_evidence"]["failed_graph_rag_probe_count"],
-        1
-    );
-    assert_eq!(
-        summary["workload_fixture_evidence"]["graph_rag_reports"][0]["ready"],
-        false
-    );
-    assert!(summary["blocking_categories"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .any(|item| item == "workload_fixture_evidence"));
-    assert!(summary["missing_evidence"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .any(|item| item == "workload_fixture_evidence_ready"));
-    assert!(summary["blockers"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .any(|item| item == "workload_fixture_graph_rag_not_ready"));
-}
-
-#[test]
 fn replacement_summary_rejects_failed_source_projection_workload_fixture() {
     let mut bundle = production_ready_bundle();
     bundle["workload_fixture_evidence"]["ready"] = serde_json::json!(false);
@@ -3170,9 +3104,6 @@ fn replacement_summary_groups_storage_and_background_blockers() {
                     "workload_fixture_evidence.failed_bounded_expansion_probe_count",
                     "workload_fixture_evidence.search_metadata_probe_count",
                     "workload_fixture_evidence.failed_search_metadata_probe_count",
-                    "workload_fixture_evidence.graph_rag_probe_count",
-                    "workload_fixture_evidence.failed_graph_rag_probe_count",
-                    "workload_fixture_evidence.graph_rag_reports",
                     "workload_fixture_evidence.source_projection_probe_count",
                     "workload_fixture_evidence.failed_source_projection_probe_count",
                     "workload_fixture_evidence.source_projection_reports",
@@ -3692,32 +3623,6 @@ fn ready_workload_fixture_evidence() -> serde_json::Value {
         "failed_bounded_expansion_probe_count": 0,
         "search_metadata_probe_count": 3,
         "failed_search_metadata_probe_count": 0,
-        "graph_rag_probe_count": 1,
-        "failed_graph_rag_probe_count": 0,
-        "graph_rag_reports": [
-            {
-                "name": "memory-to-entity",
-                "ready": true,
-                "schema_protocol": GRAPH_RAG_SCHEMA_CONTEXT_PROTOCOL,
-                "context_epoch": 42,
-                "schema_fingerprint": 1001,
-                "label_count": 2,
-                "relationship_type_count": 1,
-                "property_count": 3,
-                "route_count": 1,
-                "common_path_count": 1,
-                "parameter_requirement_count": 1,
-                "row_count": 1,
-                "max_rows": 4,
-                "execution_row_cap": 5,
-                "estimated_payload_bytes": 128,
-                "row_budget_exceeded": false,
-                "payload_budget_exceeded": false,
-                "blocking_operator_count": 0,
-                "streaming": false,
-                "error_class": null
-            }
-        ],
         "source_projection_probe_count": 1,
         "failed_source_projection_probe_count": 0,
         "source_projection_reports": [

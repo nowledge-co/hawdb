@@ -13,7 +13,7 @@ HawDB fails closed when a read exceeds an explicit row, payload, or memory budge
 > **Auto-generated reference** from `docs/query-limit-reports.json`. Run `python3 scripts/generate-docs.py --update` after changing the source definitions.
 
 - Checked source roots: `src`, `crates/core/src`, `crates/executor/src`, `crates/plan-cypher/src`, `crates/search/src`, `crates/relational/src`, `crates/vector-projection/src`, `crates/nowledge-contracts/src`, `crates/readiness/src`
-- Total reviewed declarations: **30**
+- Total reviewed declarations: **10**
 
 ## Resource failure (fail-closed)
 
@@ -27,29 +27,10 @@ HawDB fails closed when a read exceeds an explicit row, payload, or memory budge
 
 | Symbol | Kind | Stage | Source | Rationale |
 | --- | --- | --- | --- | --- |
-| `truncation` | `field` | `schema-summary` | `crates/core/src/graph_rag/mod.rs` | Caller-selected schema summary sizes; this is prompt context, not a complete query result. |
-| `candidate_truncated` | `field` | `knowledge-windows` | `crates/nowledge-contracts/src/retrieval.rs` | Compatibility reports describe explicit search, seed, context and final-candidate request windows; see the producer inventory. |
-| `candidate_truncation_reason_codes` | `field` | `knowledge-windows` | `crates/nowledge-contracts/src/retrieval.rs` | Compatibility reports describe explicit search, seed, context and final-candidate request windows; see the producer inventory. |
-| `candidate_truncation_reasons` | `field` | `knowledge-windows` | `crates/nowledge-contracts/src/retrieval.rs` | Compatibility reports describe explicit search, seed, context and final-candidate request windows; see the producer inventory. |
-| `graph_context_truncated` | `field` | `knowledge-windows` | `crates/nowledge-contracts/src/retrieval.rs` | Compatibility reports describe explicit search, seed, context and final-candidate request windows; see the producer inventory. |
-| `graph_context_truncation_reason_codes` | `field` | `knowledge-windows` | `crates/nowledge-contracts/src/retrieval.rs` | Compatibility reports describe explicit search, seed, context and final-candidate request windows; see the producer inventory. |
-| `graph_context_truncation_reasons` | `field` | `knowledge-windows` | `crates/nowledge-contracts/src/retrieval.rs` | Compatibility reports describe explicit search, seed, context and final-candidate request windows; see the producer inventory. |
-| `graph_seed_truncated` | `field` | `knowledge-windows` | `crates/nowledge-contracts/src/retrieval.rs` | Compatibility reports describe explicit search, seed, context and final-candidate request windows; see the producer inventory. |
-| `graph_seed_truncation_reason_codes` | `field` | `knowledge-windows` | `crates/nowledge-contracts/src/retrieval.rs` | Compatibility reports describe explicit search, seed, context and final-candidate request windows; see the producer inventory. |
-| `graph_seed_truncation_reasons` | `field` | `knowledge-windows` | `crates/nowledge-contracts/src/retrieval.rs` | Compatibility reports describe explicit search, seed, context and final-candidate request windows; see the producer inventory. |
-| `search_truncated` | `field` | `knowledge-windows` | `crates/nowledge-contracts/src/retrieval.rs` | Compatibility reports describe explicit search, seed, context and final-candidate request windows; see the producer inventory. |
-| `search_truncation_reason_codes` | `field` | `knowledge-windows` | `crates/nowledge-contracts/src/retrieval.rs` | Compatibility reports describe explicit search, seed, context and final-candidate request windows; see the producer inventory. |
-| `search_truncation_reasons` | `field` | `knowledge-windows` | `crates/nowledge-contracts/src/retrieval.rs` | Compatibility reports describe explicit search, seed, context and final-candidate request windows; see the producer inventory. |
-| `truncated` | `field` | `knowledge-windows` | `crates/nowledge-contracts/src/retrieval.rs` | Compatibility reports describe explicit search, seed, context and final-candidate request windows; see the producer inventory. |
-| `truncation_reason_codes` | `field` | `knowledge-windows` | `crates/nowledge-contracts/src/retrieval.rs` | Compatibility reports describe explicit search, seed, context and final-candidate request windows; see the producer inventory. |
-| `truncation_reasons` | `field` | `knowledge-windows` | `crates/nowledge-contracts/src/retrieval.rs` | Compatibility reports describe explicit search, seed, context and final-candidate request windows; see the producer inventory. |
 | `truncated` | `field` | `search-page` | `crates/search/src/lib.rs` | Reports caller-selected limit/offset pagination over ranked Search matches. |
 | `truncation_reason_codes` | `field` | `search-page` | `crates/search/src/lib.rs` | Reports caller-selected limit/offset pagination over ranked Search matches. |
 | `truncation_reasons` | `field` | `search-page` | `crates/search/src/lib.rs` | Reports caller-selected limit/offset pagination over ranked Search matches. |
-| `KnowledgeTruncationReasonCode` | `enum` | `knowledge-windows` | `crates/nowledge-contracts/src/retrieval.rs` | Compatibility reports describe explicit search, seed, context and final-candidate request windows; see the producer inventory. |
 | `SearchTruncationReasonCode` | `enum` | `search-page` | `crates/search/src/lib.rs` | Reports caller-selected limit/offset pagination over ranked Search matches. |
-| `truncation_reasons` | `field` | `knowledge retrieval` | `src/api/retrieval.rs` | Sibling-module visibility after facade organization; retains explicit request seed/context limits and independent resource failures. |
-| `graph_context_truncation_reasons` | `field` | `knowledge retrieval` | `src/api/retrieval.rs` | Sibling-module visibility after facade organization; retains explicit request seed/context limits and independent resource failures. |
 
 ## Diagnostic (telemetry and reporting)
 
@@ -58,4 +39,3 @@ HawDB fails closed when a read exceeds an explicit row, payload, or memory budge
 | `truncated` | `field` | `workload-report` | `crates/nowledge-contracts/src/workload.rs` | Fixture evidence copies the graph expansion report; it does not authorize partial runtime success. |
 | `truncated` | `field` | `search-evidence` | `crates/search/src/candidate_evidence/report.rs` | Copies the Search result page diagnostics without imposing a second result cap. |
 | `truncation_reason_codes` | `field` | `search-evidence` | `crates/search/src/candidate_evidence/report.rs` | Copies the Search result page diagnostics without imposing a second result cap. |
-| `truncation_reason_codes` | `field` | `mem-reports` | `src/embedded_store/reports.rs` | Aggregates already-produced retrieval reasons; it does not cut a query stream. |

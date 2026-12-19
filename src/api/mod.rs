@@ -33,27 +33,23 @@ use crate::schema::{
     TableDescriptor,
 };
 use crate::search::{
-    projection_row_from_node_with_graph_metadata, search_metadata_predicate_pushdown,
-    AdaptiveVectorSearchOptions, CompressedVectorSearchMode, MetadataRepairOptions,
-    MetadataRepairSummary, SearchCandidateSetReport, SearchDerivedArtifactReport,
-    SearchEmptyReasonCode, SearchFusionWeights, SearchIndex, SearchMatchedSpan,
-    SearchPredicatePushdownReport, SearchProjectionDelta, SearchProjectionDeltaReport,
-    SearchProjectionFreshness, SearchProjectionKind, SearchQueryOptions, SearchRebuildOptions,
-    SearchRebuildSummary, SearchResultSet, SearchRetrieverCandidateSetReport,
+    projection_row_from_node_with_graph_metadata, CompressedVectorSearchMode,
+    MetadataRepairOptions, MetadataRepairSummary, SearchDerivedArtifactReport, SearchIndex,
+    SearchProjectionDelta, SearchProjectionDeltaReport, SearchProjectionFreshness,
+    SearchProjectionKind, SearchRebuildOptions, SearchRebuildSummary,
 };
 use crate::store::{
     probe_storage, restore_storage_backup, AdjacencyConsistencyReport, AdjacencyConsolidationPlan,
-    AdjacencyConsolidationReport, AdjacencyDirection, AdjacencyLayout, AppendSegmentReadOutput,
-    AppendTableSchema, AppendTransaction, BasicStatisticsConsistencyReport,
-    DegreeStatisticsConsistencyReport, DistinctValueStatisticsConsistencyReport, DurabilityPolicy,
-    GraphMutationLockFootprint, GraphMutationSavepoint, GraphMutationTransaction,
-    GraphSnapshotNodeImport, GraphSnapshotRelationshipImport, GraphStore, HawDBSnapshotRowsImport,
-    KernelWriteBatch, MutationSummary, NodeId, NodeRecord, OptimizerStatisticsRefreshWork,
-    PreparedCheckpoint, PropertyIndexConsistencyReport, PropertyIndexProjectionRebuildAction,
-    PublishedReadView, RecoveryMode, RelId, RelRecord, SchemaMaintenanceAction,
-    SegmentCacheSnapshot, StorageBackupReport, StoragePressureSnapshot, StorageProbe,
-    StorageReclamationWatermark, StorageRecoveryReport, StorageRestoreReport, StorageScrubReport,
-    StoreStableIdMapping, WalReplayConfig,
+    AdjacencyConsolidationReport, AdjacencyDirection, AppendSegmentReadOutput, AppendTableSchema,
+    AppendTransaction, BasicStatisticsConsistencyReport, DegreeStatisticsConsistencyReport,
+    DistinctValueStatisticsConsistencyReport, DurabilityPolicy, GraphMutationLockFootprint,
+    GraphMutationSavepoint, GraphMutationTransaction, GraphSnapshotNodeImport,
+    GraphSnapshotRelationshipImport, GraphStore, HawDBSnapshotRowsImport, KernelWriteBatch,
+    MutationSummary, NodeId, OptimizerStatisticsRefreshWork, PreparedCheckpoint,
+    PropertyIndexConsistencyReport, PropertyIndexProjectionRebuildAction, PublishedReadView,
+    RecoveryMode, RelId, SchemaMaintenanceAction, SegmentCacheSnapshot, StorageBackupReport,
+    StoragePressureSnapshot, StorageProbe, StorageReclamationWatermark, StorageRecoveryReport,
+    StorageRestoreReport, StorageScrubReport, StoreStableIdMapping, WalReplayConfig,
 };
 use crate::telemetry::{
     operations_telemetry_readiness, qos_telemetry_sink, runtime_telemetry_sink, KernelTelemetry,
@@ -62,15 +58,12 @@ use crate::telemetry::{
 use crate::value::Value;
 use canonical_snapshot::export_canonical_graph_snapshot_for;
 use explain::{empty_read_execution_profile, explain_analyze_output_row, explain_output_row};
-use hawdb_optimizer::{
-    search_field_is_enum_like, SearchPredicate, SearchPredicateOp, SearchPredicateSet,
-};
 use plan_cache::{
     optimized_query_plan_for, statement_uses_plan_cache, OptimizedQueryPlan,
     OptimizerEnvironmentKey, OptimizerPlanningCache, PlanCache, PlanCacheContext, PlanCacheMode,
     PlanTraceMode, DEFAULT_PLAN_CACHE_MAX_ENTRIES,
 };
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet};
 use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -93,11 +86,8 @@ mod database_projection;
 pub use database_projection::SearchProjectionEpochAdvanceVerification;
 mod database_query;
 mod database_transactions;
-mod retrieval;
-pub(crate) use retrieval::search_hit_payload_bytes;
 mod transactions;
 pub(crate) use observability::sql_statement_kind;
-use retrieval::*;
 use transactions::*;
 pub(crate) use transactions::{
     commit_database_transaction_state, execute_concurrent_graph_transaction_request,
@@ -171,8 +161,6 @@ pub use dependency_read::{
 };
 mod explain;
 mod graph_analytics;
-mod knowledge_graph_filters;
-mod knowledge_graph_read;
 pub use graph_analytics::{
     GraphAnalyticsAlgorithm, GraphAnalyticsFreshness, GraphAnalyticsPublicationStatus,
     GraphAnalyticsRequest, PreparedGraphAnalytics,
@@ -218,12 +206,10 @@ pub use retained_query::{
 };
 mod resource_profile;
 mod runtime_cell;
-mod schema_guidance;
 mod search_projection_catch_up;
 mod search_projection_consumer;
 mod statement_shape;
 pub use search_projection_consumer::*;
-mod source_candidates;
 mod system_schema;
 mod system_variables;
 mod transaction_locks;
@@ -340,10 +326,6 @@ pub use resource_profile::{
 pub use search_projection_catch_up::{
     ScheduledSearchProjectionCatchUpReport, SearchProjectionCatchUpReport,
     SearchProjectionCatchUpStopReason,
-};
-pub use source_candidates::{
-    KnowledgeSourceCandidateRow, KnowledgeSourceCandidateScanOrigin,
-    KnowledgeSourceCandidateScanOutput, KnowledgeSourceCandidateScanRequest,
 };
 #[cfg(any(test, feature = "test-support", debug_assertions))]
 #[doc(hidden)]
@@ -1035,19 +1017,12 @@ fn search_projection_commit_lag(
     search_index: &SearchIndex,
     required_projection_commit_epoch: u64,
 ) -> u64 {
-    search_projection_freshness_commit_lag(
-        &search_index.projection_freshness(),
-        required_projection_commit_epoch,
+    required_projection_commit_epoch.saturating_sub(
+        search_index
+            .projection_freshness()
+            .source_graph_commit_epoch
+            .unwrap_or(0),
     )
-}
-
-fn knowledge_entity_from_node(catalog: &Catalog, node: &NodeRecord) -> KnowledgeEntity {
-    KnowledgeEntity {
-        node_id: node.id.0,
-        labels: node_label_names(catalog, node),
-        external_id: Some(projected_node_external_id(node)),
-        properties: node.properties.clone(),
-    }
 }
 
 impl ReaderPins {
@@ -1089,49 +1064,7 @@ impl Drop for ReaderPin {
     }
 }
 
-fn search_kind_to_label(kind: &str) -> Option<&'static str> {
-    match kind {
-        "Memory" | "memory" => Some("Memory"),
-        "Message" | "message" => Some("Message"),
-        "Entity" | "entity" => Some("Entity"),
-        "Source" | "source" => Some("Source"),
-        "SourceChunk" | "source_chunk" | "sourcechunk" | "chunk" => Some("SourceChunk"),
-        "Community" | "community" => Some("Community"),
-        _ => None,
-    }
-}
-
-fn search_label_to_kind(label: &str) -> Option<&'static str> {
-    match label {
-        "Memory" | "memory" => Some("memory"),
-        "Message" | "message" => Some("message"),
-        "Entity" | "entity" => Some("entity"),
-        "Source" | "source" => Some("source"),
-        "SourceChunk" | "source_chunk" | "sourcechunk" | "chunk" => Some("source_chunk"),
-        "Community" | "community" => Some("community"),
-        _ => None,
-    }
-}
-
-fn node_label_names(catalog: &Catalog, node: &NodeRecord) -> Vec<String> {
-    node.labels
-        .iter()
-        .filter_map(|label_id| catalog.label_name(*label_id))
-        .map(str::to_string)
-        .collect()
-}
-
-fn node_external_id(node: &NodeRecord) -> Option<String> {
-    node.properties
-        .get("id")
-        .map(value_to_external_id)
-        .filter(|external_id| !external_id.is_empty())
-}
-
-fn projected_node_external_id(node: &NodeRecord) -> String {
-    node_external_id(node).unwrap_or_else(|| node.id.0.to_string())
-}
-
+#[cfg(test)]
 fn value_to_external_id(value: &Value) -> String {
     match value {
         Value::Null => String::new(),
@@ -1321,6 +1254,3 @@ fn relational_state_counts(state: &hawdb_storage::relational::RelationalState) -
 
 #[cfg(test)]
 mod tests;
-
-#[cfg(test)]
-mod legacy_graph_seed_budget_tests;

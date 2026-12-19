@@ -40,7 +40,7 @@ HawDB combines five workloads inside one single-process embedded Rust engine on 
 
 ## Agent runtime & durability
 
-- **Fixed 6-stage `retrieve_knowledge` pipeline:** `search_candidate` → `metadata_filter` → `authorized_graph_expand` → `rerank` → `top_k` → `canonical_hydration` on a pinned snapshot.
+- **Pinned-snapshot hybrid retrieval:** Compose `search_candidates` / `CALL text_search` / `CALL vector_search` with parameterized Cypher graph expansion, `ScoringSpec` reranking, and canonical hydration on one pinned snapshot.
 - **Durable copy-on-write branches:** Writable, nestable, idempotent (`REQUEST KEY`) branches with O(1) creation cost and no TTL.
 - **Crash-safe storage:** WAL durability (`SyncOnEveryWrite` default, opt-in `SyncOnCheckpoint`), immutable copy-on-write checkpoints, native backups, and verifiable logical dumps.
 - **Fail-closed budgets & QoS:** Explicit row, payload, and execution-memory ceilings under `SharedHost` and `MobileEmbedded` deployment profiles.
