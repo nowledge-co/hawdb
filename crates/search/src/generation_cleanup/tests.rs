@@ -457,3 +457,79 @@ fn mutation_runs_are_judged_by_their_own_references() {
     };
     assert!(!run(3).is_obsolete(&unverified));
 }
+
+#[test]
+fn default_cleanup_reclaims_more_than_256_obsolete_files_in_one_pass() {
+    let root = test_root("over-256-default");
+    fs::create_dir_all(&root).unwrap();
+    for generation in 1..=320 {
+        fs::write(
+            root.join(format!("search_lexical.{generation}.hawdb")),
+            b"obsolete",
+        )
+        .unwrap();
+    }
+    let retained = root.join("search_lexical.400.hawdb");
+    fs::write(&retained, b"active").unwrap();
+
+    let generations = SearchProjectionGenerations {
+        lexical: Some(400),
+        ..Default::default()
+    };
+    let report = SearchProjectionCleanupState::default().run(
+        &root,
+        generations,
+        SearchProjectionCleanupOptions::default(),
+    );
+    assert!(!report.retry_required, "{report:?}");
+    assert_eq!(report.deleted_files, 320, "{report:?}");
+    assert_eq!(report.pending_after, 0, "{report:?}");
+    assert_eq!(fs::read_dir(&root).unwrap().count(), 1);
+    assert!(retained.exists());
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn bounded_cleanup_converges_across_batches_above_max_pending_files() {
+    let root = test_root("bounded-batch-convergence");
+    fs::create_dir_all(&root).unwrap();
+    for generation in 1..=320 {
+        fs::write(
+            root.join(format!("search_lexical.{generation}.hawdb")),
+            b"obsolete",
+        )
+        .unwrap();
+    }
+    let retained = root.join("search_lexical.400.hawdb");
+    fs::write(&retained, b"active").unwrap();
+
+    let generations = SearchProjectionGenerations {
+        lexical: Some(400),
+        ..Default::default()
+    };
+    let options = SearchProjectionCleanupOptions {
+        max_pending_files: NonZeroUsize::new(64).unwrap(),
+        max_delete_attempts: NonZeroUsize::new(64).unwrap(),
+        ..Default::default()
+    };
+    let mut state = SearchProjectionCleanupState::default();
+    let mut total_deleted = 0usize;
+    let mut passes = 0usize;
+    loop {
+        passes += 1;
+        let report = state.run(&root, generations.clone(), options);
+        total_deleted += report.deleted_files;
+        if !report.retry_required {
+            assert_eq!(report.pending_after, 0, "{report:?}");
+            break;
+        }
+        assert_eq!(report.deleted_files, 64, "pass {passes}: {report:?}");
+        assert_eq!(report.pending_after, 64, "pass {passes}: {report:?}");
+        assert!(passes < 10, "cleanup failed to converge: {report:?}");
+    }
+    assert_eq!(passes, 5);
+    assert_eq!(total_deleted, 320);
+    assert_eq!(fs::read_dir(&root).unwrap().count(), 1);
+    assert!(retained.exists());
+    fs::remove_dir_all(root).unwrap();
+}

@@ -26,7 +26,10 @@ pub const SEARCH_PROJECTION_CLEANUP_PROTOCOL: &str =
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SearchProjectionCleanupOptions {
+    /// Maximum deferred candidate names retained across sweeps in
+    /// `SearchProjectionCleanupState` when deletion fails or is pinned.
     pub max_pending_files: NonZeroUsize,
+    /// Maximum unlink attempts performed in a single cleanup pass.
     pub max_delete_attempts: NonZeroUsize,
     /// Active-closure bytes one pass may re-hash before any unlink, per file
     /// and in total. Re-hashing streams; raising this does not let a pass
@@ -37,17 +40,22 @@ pub struct SearchProjectionCleanupOptions {
     /// a pass re-hashes is admitted at any size. Every completed hash is
     /// remembered, so a closure above this ceiling is still verified over
     /// successive passes; a pass that cannot finish deletes nothing.
+    ///
+    /// Defaults to [`NonZeroU64::MAX`] so large (>128 MiB) multi-segment
+    /// closures stream-verify and converge across restarts instead of stalling
+    /// permanently when `PUBLISHED` is cold.
     pub max_verification_bytes: NonZeroU64,
+    /// Maximum active-closure artifacts inspected in a single cleanup pass.
     pub max_verification_files: NonZeroUsize,
 }
 
 impl Default for SearchProjectionCleanupOptions {
     fn default() -> Self {
         Self {
-            max_pending_files: NonZeroUsize::new(256).expect("cleanup capacity is non-zero"),
-            max_delete_attempts: NonZeroUsize::new(256).expect("cleanup delete budget is non-zero"),
-            max_verification_bytes: NonZeroU64::new(128 * 1024 * 1024).unwrap(),
-            max_verification_files: NonZeroUsize::new(4096).unwrap(),
+            max_pending_files: NonZeroUsize::new(4096).expect("cleanup capacity is non-zero"),
+            max_delete_attempts: NonZeroUsize::MAX,
+            max_verification_bytes: NonZeroU64::MAX,
+            max_verification_files: NonZeroUsize::MAX,
         }
     }
 }

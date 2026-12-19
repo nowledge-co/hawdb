@@ -234,3 +234,199 @@ fn explicit_search_cleanup_requires_an_open_projection() {
         .retry_search_projection_cleanup(SearchProjectionCleanupOptions::default())
         .is_err());
 }
+
+fn large_incompressible_blob(seed: u64, bytes: usize) -> String {
+    let mut state = seed ^ 0x9e37_79b9_7f4a_7c15;
+    let mut out = String::with_capacity(bytes);
+    for _ in 0..bytes {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        // Printable ASCII excluding quotes/backslash to avoid JSON escapes.
+        let ch = match (state % 90) as u8 {
+            b if b + 35 == b'\\' => b'~',
+            b => b + 35,
+        };
+        out.push(ch as char);
+    }
+    out
+}
+
+fn large_out_of_core_store(name: &str) -> (PathBuf, PathBuf, EmbeddedStoreHandle) {
+    let root = unique_embedded_store_test_dir(name);
+    let search_path = root.join("search");
+    bootstrap(&search_path);
+    let options = EmbeddedStoreOpenOptions::with_search_projection(
+        root.join("graph"),
+        search_path.clone(),
+        GraphMode::WritableCutover,
+    )
+    .with_incremental_search_maintenance(Default::default());
+    let (handle, _) = EmbeddedStoreHandle::open_with_options(options).unwrap();
+
+    // Write three segments with ~46 MiB incompressible metadata each so the
+    // active out-of-core closure itself exceeds 128 MiB across restarts.
+    for segment in 0..3usize {
+        let mut upserts = Vec::with_capacity(23);
+        for row_idx in 0..23usize {
+            let doc_idx = segment * 23 + row_idx;
+            let mut metadata = BTreeMap::new();
+            metadata.insert(
+                "blob".to_string(),
+                large_incompressible_blob((doc_idx as u64) + 1, 2 * 1024 * 1024),
+            );
+            upserts.push(SearchProjectionRow {
+                kind: SearchProjectionKind::Memory,
+                external_id: format!("large:{doc_idx}"),
+                title: format!("large doc {doc_idx}"),
+                body: format!("large body {doc_idx}"),
+                embedding: None,
+                source_id: None,
+                metadata,
+            });
+        }
+        handle
+            .apply_search_projection_delta_and_checkpoint(SearchProjectionDelta {
+                upserts,
+                ..Default::default()
+            })
+            .unwrap();
+    }
+    let active_bytes = projection_bytes(&search_path);
+    assert!(
+        active_bytes > 128 * 1024 * 1024,
+        "expected >128 MiB active projection, got {active_bytes}"
+    );
+    (root, search_path, handle)
+}
+
+#[test]
+fn default_cleanup_reclaims_above_128_mib_closure_and_over_256_files_across_restart() {
+    let (root, search_path, handle) = large_out_of_core_store("search_cleanup_over_128mib_and_256");
+
+    // Simulate a fresh process (empty PUBLISHED cache) with >256 obsolete files.
+    let mut planted = Vec::new();
+    for seq in 0..320usize {
+        let p = search_path.join(format!(
+            "search_projection_segment_payloads.0.hawdb.corrupt.1.{seq}"
+        ));
+        std::fs::write(&p, b"orphaned").unwrap();
+        planted.push(p);
+    }
+    let gen0_obsolete = plant_obsolete(&search_path);
+    forget_verifications(&search_path);
+
+    // 1. Bounded batch convergence when explicit limits are below orphan count.
+    let bounded = SearchProjectionCleanupOptions {
+        max_pending_files: std::num::NonZeroUsize::new(64).unwrap(),
+        max_delete_attempts: std::num::NonZeroUsize::new(64).unwrap(),
+        ..Default::default()
+    };
+    let mut total_deleted = 0usize;
+    let mut passes = 0usize;
+    loop {
+        passes += 1;
+        let report = handle.retry_search_projection_cleanup(bounded).unwrap();
+        assert!(!report.closure_unverified, "pass {passes}: {report:?}");
+        if passes > 1 {
+            assert!(
+                report.verification_rehashed_bytes < 1024 * 1024,
+                "pass {passes} must reuse PUBLISHED: {report:?}"
+            );
+            assert!(
+                report.verification_reused_bytes > 128 * 1024 * 1024,
+                "pass {passes}: {report:?}"
+            );
+        }
+        total_deleted += report.deleted_files;
+        if !report.retry_required {
+            assert_eq!(report.pending_after, 0, "{report:?}");
+            break;
+        }
+        assert!(passes < 12, "bounded cleanup did not converge: {report:?}");
+    }
+    assert_eq!(total_deleted, 321);
+    assert!(!gen0_obsolete.exists());
+    assert!(planted.iter().all(|p| !p.exists()));
+
+    // 2. Single-pass convergence under SearchProjectionCleanupOptions::default()
+    //    after another simulated restart (PUBLISHED empty, >128 MiB closure, >256 orphans).
+    for (seq, path) in planted.iter().enumerate() {
+        std::fs::write(path, format!("orphaned-again-{seq}")).unwrap();
+    }
+    forget_verifications(&search_path);
+    let report = handle
+        .retry_search_projection_cleanup(SearchProjectionCleanupOptions::default())
+        .unwrap();
+    assert!(!report.retry_required, "{report:?}");
+    assert!(!report.closure_unverified, "{report:?}");
+    assert_eq!(report.deleted_files, 320, "{report:?}");
+    assert!(
+        report.verification_rehashed_bytes > 128 * 1024 * 1024,
+        "{report:?}"
+    );
+    assert!(planted.iter().all(|p| !p.exists()));
+
+    // 3. Subsequent default cleanup pass reuses PUBLISHED with zero re-hashing.
+    let extra = plant_obsolete(&search_path);
+    let reused = handle
+        .retry_search_projection_cleanup(SearchProjectionCleanupOptions::default())
+        .unwrap();
+    assert!(!reused.retry_required, "{reused:?}");
+    assert_eq!(reused.deleted_files, 1, "{reused:?}");
+    assert!(
+        reused.verification_rehashed_bytes < 1024 * 1024,
+        "{reused:?}"
+    );
+    assert!(
+        reused.verification_reused_bytes > 128 * 1024 * 1024,
+        "{reused:?}"
+    );
+    assert!(!extra.exists());
+
+    drop(handle);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn default_cleanup_fails_closed_when_active_closure_is_corrupt() {
+    let root = unique_embedded_store_test_dir("search_cleanup_default_corrupt_closure");
+    let search_path = root.join("search");
+    bootstrap(&search_path);
+    let options = EmbeddedStoreOpenOptions::with_search_projection(
+        root.join("graph"),
+        search_path.clone(),
+        GraphMode::WritableCutover,
+    )
+    .with_incremental_search_maintenance(Default::default());
+    let (handle, _) = EmbeddedStoreHandle::open_with_options(options).unwrap();
+    handle
+        .apply_search_projection_delta_and_checkpoint(delta(DOCUMENTS + 1, 0))
+        .unwrap();
+    let active_gen = crate::SearchOutOfCoreReader::open(&search_path)
+        .unwrap()
+        .generation();
+
+    let obsolete = plant_obsolete(&search_path);
+    let active_payload = search_path.join(format!(
+        "search_projection_segment_payloads.{active_gen}.hawdb"
+    ));
+    std::thread::sleep(std::time::Duration::from_millis(50));
+    let mut bytes = std::fs::read(&active_payload).unwrap();
+    let last = bytes.len() - 1;
+    bytes[last] ^= 0x5a;
+    std::fs::write(&active_payload, bytes).unwrap();
+    forget_verifications(&search_path);
+
+    let report = handle
+        .retry_search_projection_cleanup(SearchProjectionCleanupOptions::default())
+        .unwrap();
+    assert!(report.closure_unverified, "{report:?}");
+    assert!(report.retry_required, "{report:?}");
+    assert_eq!(report.delete_attempts, 0, "{report:?}");
+    assert_eq!(report.deleted_files, 0, "{report:?}");
+    assert!(obsolete.exists());
+
+    drop(handle);
+    std::fs::remove_dir_all(root).unwrap();
+}

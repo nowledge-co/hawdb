@@ -6634,7 +6634,13 @@ pub(super) fn captured_artifact_generations(
                     previous: None,
                     admission: None,
                     fd_pool: None,
-                    max_artifact_read_bytes: limits.artifact_bytes,
+                    // The verification ceiling bounds re-hashing, which the
+                    // source enforces (and which skips files this process
+                    // already verified). Opening the closure only needs each
+                    // artifact the manifest names (#1755).
+                    max_artifact_read_bytes: limits
+                        .artifact_bytes
+                        .max(manifest.largest_closure_artifact()),
                 },
                 &manifest,
             )?;
