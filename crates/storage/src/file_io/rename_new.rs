@@ -4,7 +4,7 @@
 use std::io;
 use std::path::Path;
 
-#[cfg(any(target_os = "linux", target_vendor = "apple"))]
+#[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
 pub(super) fn native(source: &Path, destination: &Path) -> io::Result<()> {
     use std::ffi::CString;
     use std::os::unix::ffi::OsStrExt;
@@ -20,6 +20,20 @@ pub(super) fn native(source: &Path, destination: &Path) -> io::Result<()> {
             libc::AT_FDCWD,
             destination.as_ptr(),
             libc::RENAME_NOREPLACE,
+        )
+    };
+    // SAFETY: both C strings remain live for the synchronous syscall. Using
+    // SYS_renameat2 works on Linux >= 3.15 (standard on Android API 26+),
+    // whereas Bionic's libc::renameat2 wrapper requires API 30.
+    #[cfg(target_os = "android")]
+    let result = unsafe {
+        libc::syscall(
+            libc::SYS_renameat2,
+            libc::AT_FDCWD,
+            source.as_ptr(),
+            libc::AT_FDCWD,
+            destination.as_ptr(),
+            libc::RENAME_NOREPLACE as libc::c_uint,
         )
     };
     // SAFETY: same argument lifetime and no-replace contract as above.
@@ -77,7 +91,12 @@ pub(super) fn native(source: &Path, destination: &Path) -> io::Result<()> {
     }
 }
 
-#[cfg(not(any(target_os = "linux", target_vendor = "apple", windows)))]
+#[cfg(not(any(
+    target_os = "linux",
+    target_os = "android",
+    target_vendor = "apple",
+    windows
+)))]
 pub(super) fn native(_source: &Path, _destination: &Path) -> io::Result<()> {
     Err(io::Error::new(
         io::ErrorKind::Unsupported,
@@ -101,7 +120,15 @@ pub(super) fn after_destination_check() {
     });
 }
 
-#[cfg(all(test, any(target_os = "linux", target_vendor = "apple", windows)))]
+#[cfg(all(
+    test,
+    any(
+        target_os = "linux",
+        target_os = "android",
+        target_vendor = "apple",
+        windows
+    )
+))]
 mod tests {
     use crate::file_descriptors::ProjectFileDescriptors;
     use crate::file_io as fs;

@@ -15,7 +15,7 @@ thread_local! {
     pub(super) static NEXT_LINK_ERROR: std::cell::Cell<Option<io::ErrorKind>> = const { std::cell::Cell::new(None) };
 }
 
-#[cfg(any(test, feature = "test-support"))]
+#[cfg(all(not(target_os = "android"), any(test, feature = "test-support")))]
 thread_local! {
     static SEALED_INODE_SHARING_DISABLED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
@@ -27,9 +27,18 @@ thread_local! {
 #[cfg(any(test, feature = "test-support"))]
 #[doc(hidden)]
 pub fn set_sealed_inode_sharing_disabled(disabled: bool) {
+    #[cfg(target_os = "android")]
+    let _ = disabled;
+    #[cfg(not(target_os = "android"))]
     SEALED_INODE_SHARING_DISABLED.with(|slot| slot.set(disabled));
 }
 
+#[cfg(target_os = "android")]
+fn sealed_inode_sharing_disabled() -> bool {
+    true
+}
+
+#[cfg(not(target_os = "android"))]
 fn sealed_inode_sharing_disabled() -> bool {
     #[cfg(any(test, feature = "test-support"))]
     if SEALED_INODE_SHARING_DISABLED.with(std::cell::Cell::get) {
