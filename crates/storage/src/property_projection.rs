@@ -962,9 +962,10 @@ pub(crate) struct ResidentPropertyProjectionIndexes<'a> {
     pub(crate) input_record_count: u64,
 }
 
-struct PreparedReuseBlocks<'a> {
+struct PreparedReuseDefinitions<'a> {
     previous: &'a PersistentPropertyProjectionReader,
-    by_definition: BTreeMap<usize, Vec<PersistentPropertyProjectionBlockDescriptor>>,
+    reusable_indices: BTreeSet<usize>,
+    has_non_empty_blocks: bool,
     total_entries: u64,
 }
 
@@ -1452,31 +1453,34 @@ impl PersistentPropertyProjectionWriter {
         })
     }
 
-    fn prepare_reuse_blocks<'a>(
+    fn prepare_reuse_definitions<'a>(
         &self,
         definitions: &[PersistentPropertyProjectionDefinition],
         reuse: &'a PersistentPropertyProjectionReuse<'a>,
         work: &CheckpointWorkContext,
-    ) -> Result<Option<PreparedReuseBlocks<'a>>, PersistentPropertyProjectionError> {
+    ) -> Result<Option<PreparedReuseDefinitions<'a>>, PersistentPropertyProjectionError> {
         if reuse.reusable_definitions.is_empty() || reuse.previous.is_poisoned() {
             return Ok(None);
         }
-        let mut by_definition = BTreeMap::new();
+        let max_entries = self.config.max_generated_entries.get();
+        let mut reusable_indices = BTreeSet::new();
+        let mut has_non_empty_blocks = false;
         let mut total_entries = 0u64;
         for (def_idx, definition) in definitions.iter().enumerate() {
-            work.checkpoint()?;
+            let unit = work.start_unit()?;
             let key = (
                 definition.kind,
                 definition.label_id,
                 definition.property.clone(),
             );
-            if !reuse.reusable_definitions.contains(&key)
-                || !reuse.previous.manifest().supports(
+            let eligible = reuse.reusable_definitions.contains(&key)
+                && reuse.previous.manifest().supports(
                     definition.label_id,
                     &definition.property,
                     definition.kind,
-                )
-            {
+                );
+            unit.finish();
+            if !eligible {
                 continue;
             }
             let header_bytes = 8u64
@@ -1499,29 +1503,45 @@ impl PersistentPropertyProjectionWriter {
                 definition.label_id,
                 &definition.property,
             );
-            let mut blocks = Vec::new();
             let mut compatible = true;
-            let mut definition_entries = 0u64;
+            let mut def_has_blocks = false;
+            let mut running_entries = total_entries;
             let mut scan_error = None;
             let scan_result = reuse.previous.descriptor_reader.scan_prefix(
                 &prefix,
                 GraphDescriptorTreeReadLimits::default(),
                 |entry_key, entry_value| {
-                    let step =
-                        PersistentPropertyProjectionBlockDescriptor::decode_descriptor_tree_entry(
-                            entry_key,
-                            entry_value,
-                        )
-                        .map(|block| {
-                            if block.length.get() < 24 || block.length.get() > hard_max {
-                                compatible = false;
-                                return GraphDescriptorTreeScanControl::Stop;
-                            }
-                            definition_entries =
-                                definition_entries.saturating_add(u64::from(block.entry_count));
-                            blocks.push(block);
-                            GraphDescriptorTreeScanControl::Continue
-                        });
+                    let step = (|| -> Result<
+                        GraphDescriptorTreeScanControl,
+                        PersistentPropertyProjectionError,
+                    > {
+                        let unit = work.start_unit()?;
+                        let block =
+                            PersistentPropertyProjectionBlockDescriptor::decode_descriptor_tree_entry(
+                                entry_key,
+                                entry_value,
+                            )?;
+                        if block.length.get() < 24 || block.length.get() > hard_max {
+                            compatible = false;
+                            unit.finish();
+                            return Ok(GraphDescriptorTreeScanControl::Stop);
+                        }
+                        let required_entries =
+                            running_entries.saturating_add(u64::from(block.entry_count));
+                        if required_entries > max_entries {
+                            unit.finish();
+                            return Err(
+                                PersistentPropertyProjectionError::GeneratedEntryBudgetExceeded {
+                                    required_entries,
+                                    max_entries,
+                                },
+                            );
+                        }
+                        running_entries = required_entries;
+                        def_has_blocks = true;
+                        unit.finish();
+                        Ok(GraphDescriptorTreeScanControl::Continue)
+                    })();
                     match step {
                         Ok(control) => Ok(control),
                         Err(error) => {
@@ -1536,25 +1556,18 @@ impl PersistentPropertyProjectionWriter {
             }
             scan_result?;
             if compatible {
-                let required_entries = total_entries.saturating_add(definition_entries);
-                if required_entries > self.config.max_generated_entries.get() {
-                    return Err(
-                        PersistentPropertyProjectionError::GeneratedEntryBudgetExceeded {
-                            required_entries,
-                            max_entries: self.config.max_generated_entries.get(),
-                        },
-                    );
-                }
-                total_entries = required_entries;
-                by_definition.insert(def_idx, blocks);
+                total_entries = running_entries;
+                has_non_empty_blocks |= def_has_blocks;
+                reusable_indices.insert(def_idx);
             }
         }
-        if by_definition.is_empty() {
+        if reusable_indices.is_empty() {
             Ok(None)
         } else {
-            Ok(Some(PreparedReuseBlocks {
+            Ok(Some(PreparedReuseDefinitions {
                 previous: reuse.previous,
-                by_definition,
+                reusable_indices,
+                has_non_empty_blocks,
                 total_entries,
             }))
         }
@@ -1581,12 +1594,12 @@ impl PersistentPropertyProjectionWriter {
         let (definition_count, definition_bytes) =
             self.normalize_and_admit_definitions(&mut definitions, &work)?;
         let prepared_reuse = match reuse {
-            Some(reuse) => self.prepare_reuse_blocks(&definitions, reuse, &work)?,
+            Some(reuse) => self.prepare_reuse_definitions(&definitions, reuse, &work)?,
             None => None,
         };
         let skip_indices: BTreeSet<usize> = prepared_reuse
             .as_ref()
-            .map(|prepared| prepared.by_definition.keys().copied().collect())
+            .map(|prepared| prepared.reusable_indices.clone())
             .unwrap_or_default();
         let all_definitions_reused =
             !definitions.is_empty() && skip_indices.len() == definitions.len();
@@ -1937,7 +1950,7 @@ impl PersistentPropertyProjectionWriter {
         inputs: ProjectionBuildInputs,
         chunk: &mut Vec<EntryKey>,
         runs: &ProjectionSpillRuns,
-        reuse: Option<&PreparedReuseBlocks<'_>>,
+        reuse: Option<&PreparedReuseDefinitions<'_>>,
     ) -> Result<PreparedPropertyProjectionArtifact, PersistentPropertyProjectionError> {
         let work = &runs.work;
         if !chunk.is_empty() {
@@ -1965,7 +1978,7 @@ impl PersistentPropertyProjectionWriter {
         path: &Path,
         inputs: ProjectionBuildInputs,
         runs: &ProjectionSpillRuns,
-        reuse: Option<&PreparedReuseBlocks<'_>>,
+        reuse: Option<&PreparedReuseDefinitions<'_>>,
     ) -> Result<PreparedPropertyProjectionArtifact, PersistentPropertyProjectionError> {
         let work = &runs.work;
         let mut readers = runs
@@ -2026,19 +2039,14 @@ fn emit_sorted_entries_with_reuse<I>(
     artifact: &mut ProjectionArtifactBuilder,
     definitions: &[PersistentPropertyProjectionDefinition],
     mut sorted_entries: I,
-    reuse: Option<&PreparedReuseBlocks<'_>>,
+    reuse: Option<&PreparedReuseDefinitions<'_>>,
     work: &CheckpointWorkContext,
 ) -> Result<(), PersistentPropertyProjectionError>
 where
     I: Iterator<Item = Result<EntryKey, PersistentPropertyProjectionError>>,
 {
     let mut prev_file = match reuse {
-        Some(reuse)
-            if reuse
-                .by_definition
-                .values()
-                .any(|blocks| !blocks.is_empty()) =>
-        {
+        Some(reuse) if reuse.has_non_empty_blocks => {
             let unit = work.start_unit()?;
             let _wave = work.io_wave()?;
             let file = File::open(reuse.previous.path())?;
@@ -2051,14 +2059,41 @@ where
     for (def_idx, definition) in definitions.iter().enumerate() {
         work.checkpoint()?;
         if let Some(reuse) = reuse
-            && let Some(blocks) = reuse.by_definition.get(&def_idx)
+            && reuse.reusable_indices.contains(&def_idx)
         {
             if let Some(file) = prev_file.as_mut() {
                 let prev_generation = reuse.previous.manifest().generation;
                 let max_block_bytes = reuse.previous.max_block_bytes;
-                for block in blocks {
-                    artifact.push_reused_block(file, prev_generation, block, max_block_bytes)?;
+                let prefix = property_projection_descriptor_prefix(
+                    definition.kind,
+                    definition.label_id,
+                    &definition.property,
+                );
+                let mut stream_error = None;
+                let scan_result = reuse.previous.descriptor_reader.scan_prefix(
+                    &prefix,
+                    GraphDescriptorTreeReadLimits::default(),
+                    |entry_key, entry_value| {
+                        let step = PersistentPropertyProjectionBlockDescriptor::decode_descriptor_tree_entry(
+                            entry_key,
+                            entry_value,
+                        )
+                        .and_then(|block| {
+                            artifact.push_reused_block(file, prev_generation, &block, max_block_bytes)
+                        });
+                        match step {
+                            Ok(()) => Ok(GraphDescriptorTreeScanControl::Continue),
+                            Err(error) => {
+                                stream_error = Some(error);
+                                Ok(GraphDescriptorTreeScanControl::Stop)
+                            }
+                        }
+                    },
+                );
+                if let Some(error) = stream_error {
+                    return Err(error);
                 }
+                scan_result?;
             }
             continue;
         }
@@ -6608,6 +6643,207 @@ mod tests {
             matches!(err, PersistentPropertyProjectionError::Corrupt(_)),
             "expected Corrupt when reused block fails checksum, got {err:?}"
         );
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn incremental_reuse_streams_many_small_blocks_under_tiny_budget_and_cancels_cleanly() {
+        use crate::background::CheckpointWorkProbe;
+        use hawdb_qos::{LocalQosPolicy, LocalQosScheduler};
+
+        let root = checkpoint_unit_directory();
+        let definitions = vec![
+            PersistentPropertyProjectionDefinition {
+                label_id: LabelId(1),
+                property: "dirty_k".to_string(),
+                kind: PersistentPropertyProjectionKind::Equality,
+                complete: false,
+            },
+            PersistentPropertyProjectionDefinition {
+                label_id: LabelId(2),
+                property: "clean_k".to_string(),
+                kind: PersistentPropertyProjectionKind::Equality,
+                complete: false,
+            },
+        ];
+
+        // Generate 160 clean records with tiny target_block_bytes (128B) -> dozens of small blocks.
+        let mut gen1_records = Vec::new();
+        for idx in 1..=160u64 {
+            gen1_records.push(PersistentPropertyProjectionRecord::Node(NodeRecord {
+                id: NodeId(1000 + idx),
+                labels: BTreeSet::from([LabelId(2)]),
+                properties: BTreeMap::from([(
+                    "clean_k".to_string(),
+                    Value::String(format!("clean-value-{idx:04}")),
+                )]),
+            }));
+        }
+        gen1_records.push(PersistentPropertyProjectionRecord::Node(NodeRecord {
+            id: NodeId(1),
+            labels: BTreeSet::from([LabelId(1)]),
+            properties: BTreeMap::from([("dirty_k".to_string(), Value::Int(1))]),
+        }));
+
+        let tiny_config = PersistentPropertyProjectionConfig {
+            target_block_bytes: NonZeroU64::new(128).unwrap(),
+            memory_budget_bytes: NonZeroU64::new(1024).unwrap(),
+            ..PersistentPropertyProjectionConfig::default()
+        };
+        let writer = PersistentPropertyProjectionWriter::new(tiny_config);
+        let gen1_path = root.join("tiny-gen-1.hawdb");
+        let gen1_tree = PersistentPropertyProjectionDescriptorTree::new(
+            GraphDescriptorTreePaths::new(
+                root.join("tiny-desc-1.pages.hawdb"),
+                root.join("tiny-desc-1.root.hawdb"),
+            ),
+            GraphDescriptorTreeBuildConfig::default(),
+        );
+        let gen1 = writer
+            .write_fallible(
+                &gen1_path,
+                ManifestGeneration(1),
+                1,
+                definitions.clone(),
+                gen1_records.clone().into_iter().map(Ok),
+                gen1_tree.clone(),
+            )
+            .unwrap();
+        assert!(
+            gen1.manifest.block_count >= 40,
+            "expected many small blocks (>= 40), got {}",
+            gen1.manifest.block_count
+        );
+
+        let cache = Arc::new(SegmentCache::new(1024 * 1024));
+        let gen1_reader = PersistentPropertyProjectionReader::open(
+            &gen1_path,
+            gen1.manifest.clone(),
+            gen1_tree,
+            Arc::clone(&cache),
+            StoreId(1),
+            NonZeroU64::new(64 * 1024).unwrap(),
+        )
+        .unwrap();
+
+        // Gen 2: add one dirty node on LabelId(1), reuse all >=40 clean blocks on LabelId(2).
+        let mut gen2_records = gen1_records;
+        gen2_records.push(PersistentPropertyProjectionRecord::Node(NodeRecord {
+            id: NodeId(2),
+            labels: BTreeSet::from([LabelId(1)]),
+            properties: BTreeMap::from([("dirty_k".to_string(), Value::Int(2))]),
+        }));
+        let reuse = PersistentPropertyProjectionReuse {
+            previous: &gen1_reader,
+            reusable_definitions: BTreeSet::from([(
+                PersistentPropertyProjectionKind::Equality,
+                LabelId(2),
+                "clean_k".to_string(),
+            )]),
+        };
+
+        // Reference full rebuild for gen 2.
+        let ref_path = root.join("tiny-ref-2.hawdb");
+        let ref_tree = PersistentPropertyProjectionDescriptorTree::new(
+            GraphDescriptorTreePaths::new(
+                root.join("tiny-ref-desc-2.pages.hawdb"),
+                root.join("tiny-ref-desc-2.root.hawdb"),
+            ),
+            GraphDescriptorTreeBuildConfig::default(),
+        );
+        let reference = writer
+            .write_fallible(
+                &ref_path,
+                ManifestGeneration(2),
+                2,
+                definitions.clone(),
+                gen2_records.clone().into_iter().map(Ok),
+                ref_tree,
+            )
+            .unwrap();
+
+        // Exercise mid-scan cancellation during both prepare_reuse_definitions and emission,
+        // asserting exact stop unit and zero partial artifact/descriptor publication.
+        let scheduler = LocalQosScheduler::new(LocalQosPolicy {
+            max_background_operations: Some(1),
+            max_total_background_operations: Some(4),
+            ..LocalQosPolicy::default()
+        });
+        for (attempt, limit) in [10usize, 25, 220].into_iter().enumerate() {
+            let probe = Arc::new(CheckpointWorkProbe::default());
+            probe.cancel_after.store(limit, Ordering::SeqCst);
+            let cancel_path = root.join(format!("tiny-cancel-{attempt}.hawdb"));
+            let cancel_pages = root.join(format!("tiny-cancel-{attempt}.pages.hawdb"));
+            let cancel_root = root.join(format!("tiny-cancel-{attempt}.root.hawdb"));
+            let cancel_tree = PersistentPropertyProjectionDescriptorTree::new(
+                GraphDescriptorTreePaths::new(cancel_pages.clone(), cancel_root.clone()),
+                GraphDescriptorTreeBuildConfig::default(),
+            );
+            let err = PersistentPropertyProjectionWriter::new(tiny_config)
+                .with_work_context(probe.context(scheduler.clone()))
+                .write_checkpoint_steps_with_reuse(
+                    &cancel_path,
+                    ManifestGeneration(2),
+                    2,
+                    definitions.clone(),
+                    gen2_records.clone().into_iter().map(|r| Ok(Some(r))),
+                    cancel_tree,
+                    Some(&reuse),
+                )
+                .unwrap_err();
+            assert!(
+                matches!(err, PersistentPropertyProjectionError::Work(_)),
+                "attempt {attempt} (limit {limit}) expected cancellation error, got {err:?}"
+            );
+            assert_eq!(probe.completed.load(Ordering::SeqCst), limit);
+            assert!(!cancel_path.exists());
+            assert!(!cancel_path.with_extension("hawdb.tmp").exists());
+            assert!(!cancel_pages.exists());
+            assert!(!cancel_root.exists());
+            probe.assert_released(&scheduler);
+        }
+
+        // Retry completes under the tiny budget and matches the full rebuild byte-for-byte.
+        let probe = Arc::new(CheckpointWorkProbe::default());
+        let reused_path = root.join("tiny-reused-2.hawdb");
+        let reused_tree = PersistentPropertyProjectionDescriptorTree::new(
+            GraphDescriptorTreePaths::new(
+                root.join("tiny-reused-desc-2.pages.hawdb"),
+                root.join("tiny-reused-desc-2.root.hawdb"),
+            ),
+            GraphDescriptorTreeBuildConfig::default(),
+        );
+        let reused = PersistentPropertyProjectionWriter::new(tiny_config)
+            .with_work_context(probe.context(scheduler.clone()))
+            .write_checkpoint_steps_with_reuse(
+                &reused_path,
+                ManifestGeneration(2),
+                2,
+                definitions,
+                gen2_records.into_iter().map(|r| Ok(Some(r))),
+                reused_tree.clone(),
+                Some(&reuse),
+            )
+            .unwrap();
+        probe.assert_released(&scheduler);
+        assert_eq!(reused.manifest.entry_count, reference.manifest.entry_count);
+        assert_eq!(reused.manifest.block_count, reference.manifest.block_count);
+        assert_eq!(reused.manifest.definitions, reference.manifest.definitions);
+        assert_eq!(
+            reused.manifest.artifact_sha256,
+            reference.manifest.artifact_sha256
+        );
+
+        let reused_reader = PersistentPropertyProjectionReader::open(
+            &reused_path,
+            reused.manifest,
+            reused_tree,
+            cache,
+            StoreId(2),
+            NonZeroU64::new(64 * 1024).unwrap(),
+        )
+        .unwrap();
+        reused_reader.deep_scrub().unwrap();
         fs::remove_dir_all(root).unwrap();
     }
 }
