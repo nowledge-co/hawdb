@@ -275,6 +275,7 @@ fn streamed_chinese_analysis_retains_qualified_workspace_until_worker_exit() {
                 task: Some(&task),
                 workspace: Some(workspace),
                 checkpoint_throttle: None,
+                skip_term_bytes_above: None,
             },
             text.len() as u64,
             64,

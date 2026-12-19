@@ -89,6 +89,14 @@ impl SearchOutOfCoreGenerationWriter {
 }
 
 impl SearchOutOfCoreUnorderedReplacementWriter {
+    pub fn set_lexical_term_policy(&mut self, policy: crate::SearchLexicalTermPolicy) {
+        self.inner.inner.writer.set_lexical_term_policy(policy);
+    }
+
+    pub fn lexical_term_policy(&self) -> crate::SearchLexicalTermPolicy {
+        self.inner.inner.writer.lexical_term_policy()
+    }
+
     /// Bind the native captured epoch exactly once, before offering any input.
     #[doc(hidden)]
     pub fn bind_source_epoch(&mut self, epoch: u64) -> Result<()> {

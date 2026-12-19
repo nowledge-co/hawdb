@@ -389,3 +389,184 @@ fn term_policy_lifecycle_differential_campaign() {
         fs::remove_dir_all(root).unwrap();
     }
 }
+
+#[test]
+fn oversized_term_policy_skip_keeps_subtokens_strict_reader_and_reject_contract() {
+    use crate::SearchLexicalOversizedTermPolicy;
+
+    let skip_policy = SearchLexicalTermPolicy::default()
+        .with_oversized_term_policy(SearchLexicalOversizedTermPolicy::Skip);
+    let root = test_dir("term_policy_skip");
+
+    // 1. Strict Reject remains the default on SearchOutOfCoreGenerationWriter.
+    {
+        let mut writer =
+            SearchOutOfCoreGenerationWriter::create(&root, Default::default()).unwrap();
+        writer.push(term_document(0, &"x".repeat(5202))).unwrap();
+        let err = writer.finish().unwrap_err().to_string();
+        assert!(err.contains("exceeding 4096"), "{err}");
+    }
+
+    // 2. Skip drops >4096B full-segment tokens while keeping Jieba/CJK n-grams,
+    //    part_slices sub-tokens, and strict <=4096B on-disk reader compatibility.
+    let ascii_doc = format!("{} anchorword", "A".repeat(5202));
+    let cjk_run = format!(
+        "{}{}",
+        "\u{6570}\u{636e}\u{5e93}".repeat(600),
+        "\u{7d22}\u{5f15}"
+    );
+    assert!(cjk_run.len() > 4096);
+    let snake_doc = "alpha_beta_".repeat(500);
+    assert!(snake_doc.len() > 4096);
+
+    let mut writer = SearchOutOfCoreGenerationWriter::create_with_term_policy(
+        &root,
+        Default::default(),
+        skip_policy,
+    )
+    .unwrap();
+    writer.push(term_document(0, &ascii_doc)).unwrap();
+    writer.push(term_document(1, &cjk_run)).unwrap();
+    writer.push(term_document(2, &snake_doc)).unwrap();
+    writer.finish().unwrap();
+
+    // Default strict 4096-byte reader opens cleanly because required_term_bytes <= 4096.
+    let strict_reader = SearchOutOfCoreReader::open(&root).unwrap();
+    assert_eq!(strict_reader.document_count(), 3);
+    assert_eq!(
+        strict_reader
+            .hydrate_documents(&["memory:000000".into()])
+            .unwrap()
+            .documents[0]
+            .content,
+        ascii_doc
+    );
+    #[cfg(feature = "full-text-search")]
+    {
+        assert!(search(&strict_reader, &"A".repeat(5202)).is_err());
+    }
+    drop(strict_reader);
+
+    let skip_reader = SearchOutOfCoreReader::open_with_term_policy(
+        &root,
+        Default::default(),
+        Default::default(),
+        skip_policy,
+    )
+    .unwrap();
+    #[cfg(feature = "full-text-search")]
+    {
+        assert_eq!(
+            search(&skip_reader, "anchorword")
+                .unwrap()
+                .result
+                .hits
+                .len(),
+            1
+        );
+        assert_eq!(
+            search(&skip_reader, &format!("{} anchorword", "Z".repeat(5202)))
+                .unwrap()
+                .result
+                .hits
+                .len(),
+            1
+        );
+        assert!(search(&skip_reader, &"A".repeat(5202))
+            .unwrap()
+            .result
+            .hits
+            .is_empty());
+        assert_eq!(
+            search(&skip_reader, "\u{6570}\u{636e}\u{5e93}")
+                .unwrap()
+                .result
+                .hits
+                .len(),
+            1
+        );
+        assert_eq!(
+            search(&skip_reader, "\u{7d22}\u{5f15}")
+                .unwrap()
+                .result
+                .hits
+                .len(),
+            1
+        );
+        assert_eq!(search(&skip_reader, "alpha").unwrap().result.hits.len(), 1);
+        assert_eq!(
+            search(&skip_reader, "alpha_beta")
+                .unwrap()
+                .result
+                .hits
+                .len(),
+            1
+        );
+    }
+
+    // 3. Delta update & retraction work consistently under Skip.
+    let delta = SearchProjectionDelta {
+        upserts: vec![SearchProjectionRow {
+            kind: SearchProjectionKind::Memory,
+            external_id: "000001".into(),
+            title: String::new(),
+            body: format!("{} updatedcjk", "\u{56fe}".repeat(1500)),
+            embedding: None,
+            source_id: None,
+            metadata: BTreeMap::new(),
+        }],
+        deletes: vec!["memory:000000".into()],
+        max_operations: None,
+        source_graph_commit_epoch: None,
+    };
+    let update =
+        SearchOutOfCoreGenerationWriter::prepare_delta(&skip_reader, delta, Default::default())
+            .unwrap();
+    update.finish().unwrap();
+    drop(skip_reader);
+    let reopened = SearchOutOfCoreReader::open_with_term_policy(
+        &root,
+        Default::default(),
+        Default::default(),
+        skip_policy,
+    )
+    .unwrap();
+    assert_eq!(reopened.document_count(), 2);
+    #[cfg(feature = "full-text-search")]
+    {
+        assert!(search(&reopened, "anchorword")
+            .unwrap()
+            .result
+            .hits
+            .is_empty());
+        assert_eq!(
+            search(&reopened, "updatedcjk").unwrap().result.hits.len(),
+            1
+        );
+    }
+    drop(reopened);
+
+    // 4. Strict artifact guard still refuses pre-existing >4096B artifacts even under Skip.
+    let strict_root = test_dir("term_policy_skip_strict_artifact");
+    let mut writer_5202 = SearchOutOfCoreGenerationWriter::create_with_term_policy(
+        &strict_root,
+        Default::default(),
+        policy(5202),
+    )
+    .unwrap();
+    writer_5202
+        .push(term_document(0, &"x".repeat(5202)))
+        .unwrap();
+    writer_5202.finish().unwrap();
+    assert!(open(&strict_root, 4096).is_err());
+    assert!(SearchOutOfCoreReader::open_with_term_policy(
+        &strict_root,
+        Default::default(),
+        Default::default(),
+        skip_policy,
+    )
+    .is_err());
+
+    fs::remove_dir_all(root).unwrap();
+    fs::remove_dir_all(strict_root).unwrap();
+}

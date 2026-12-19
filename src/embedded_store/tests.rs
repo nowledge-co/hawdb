@@ -8093,6 +8093,7 @@ mod disk_capacity_observer_tests;
 mod disk_capacity_reclamation_tests;
 mod externally_owned_search_kinds_tests;
 mod initial_import_checkpoint_tests;
+mod lexical_oversized_term_policy_tests;
 mod lexical_query_term_policy_tests;
 mod live_overlay_report_tests;
 mod missing_search_projection_tests;

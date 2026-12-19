@@ -14,7 +14,8 @@
 
 use super::*;
 use crate::search::{
-    SearchGenerationAdmission, SearchLexicalSourcePolicy, SearchOutOfCoreGenerationBuildOptions,
+    SearchGenerationAdmission, SearchLexicalSourcePolicy, SearchLexicalTermPolicy,
+    SearchOutOfCoreGenerationBuildOptions,
 };
 use crate::{RuntimeAdmissionCode, RuntimeAdmissionRefusal, RuntimeMemoryPressure};
 use hawdb_core::time::Instant;
@@ -367,6 +368,12 @@ pub struct IncrementalSearchMaintenanceOptions {
     /// (default `None`, preserving per-call generation publication). Only valid
     /// when `projection_durability == SearchProjectionDurability::AtCheckpoint`.
     pub batch_publish: Option<SearchProjectionBatchPublishOptions>,
+    /// Lexical term admission and oversized-term policy for incremental
+    /// builds, compactions, rebuilds, and queries.
+    ///
+    /// Defaults to [`SearchLexicalTermPolicy::default()`] with
+    /// [`SearchLexicalOversizedTermPolicy::Skip`].
+    pub lexical_term_policy: SearchLexicalTermPolicy,
 }
 
 impl Default for IncrementalSearchMaintenanceOptions {
@@ -379,6 +386,7 @@ impl Default for IncrementalSearchMaintenanceOptions {
             max_unsynced_publications: NonZeroU64::new(256).unwrap(),
             max_unsynced_bytes: NonZeroU64::new(64 * 1024 * 1024).unwrap(),
             batch_publish: None,
+            lexical_term_policy: default_embedded_lexical_term_policy(),
         }
     }
 }
@@ -431,6 +439,12 @@ impl IncrementalSearchMaintenanceOptions {
     /// Configures the vector quantization mode for incremental search writes.
     pub fn with_vector_quantization(mut self, mode: crate::SearchVectorQuantizationMode) -> Self {
         self.build_options.vector_quantization = mode;
+        self
+    }
+
+    /// Configures the lexical term admission and oversized-term policy.
+    pub fn with_lexical_term_policy(mut self, policy: SearchLexicalTermPolicy) -> Self {
+        self.lexical_term_policy = policy;
         self
     }
 
@@ -688,10 +702,11 @@ impl OutOfCoreSearchProjection {
                 &graph_lease,
             )?;
         let preflighted =
-            crate::search::__startup_migration_internal::preflight_startup_storage_migration(
+            crate::search::__startup_migration_internal::preflight_startup_storage_migration_with_term_policy(
                 path,
                 options.reader_config.clone(),
                 options.build_options.analyzer_lexicon.clone(),
+                options.lexical_term_policy,
                 SearchLexicalSourcePolicy::new(
                     options.build_options.lexical_max_document_source_bytes,
                 )?
@@ -719,10 +734,11 @@ impl OutOfCoreSearchProjection {
         expected_quantization: Option<crate::SearchVectorQuantizationMode>,
     ) -> Result<Self> {
         options.validate()?;
-        let reader = SearchOutOfCoreReader::open_with_source_policy(
+        let reader = SearchOutOfCoreReader::open_with_lexical_policies(
             path,
             options.reader_config.clone(),
             options.build_options.analyzer_lexicon.clone(),
+            options.lexical_term_policy,
             SearchLexicalSourcePolicy::new(
                 options.build_options.lexical_max_document_source_bytes,
             )?

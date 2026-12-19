@@ -347,16 +347,16 @@ pub(super) fn analyze_with_control<'a>(
     let mut spilled: Option<SpillingAnalysis> = None;
     let mut ordinal = 0u64;
     let mut consume = |field, weight, term: Term, occurrence| {
+        if !admit_or_skip_term_bytes(
+            term.len() as u64,
+            config.max_term_bytes,
+            config.oversized_term_policy,
+        )? {
+            return Ok(());
+        }
         ordinal = ordinal
             .checked_add(1)
             .ok_or_else(|| HawDBError::Storage("document token ordinal overflow".into()))?;
-        if term.len() as u64 > config.max_term_bytes.get() {
-            return Err(HawDBError::Storage(format!(
-                "lexical term uses {} bytes, exceeding {}",
-                term.len(),
-                config.max_term_bytes
-            )));
-        }
         pool.prepare(term.len(), document_id.len())?;
         if let Some(analysis) = resident.as_ref() {
             let new_term = !analysis.frequencies.contains_key(&term);

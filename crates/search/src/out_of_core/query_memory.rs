@@ -175,18 +175,20 @@ impl SearchOutOfCoreReader {
         let projection = &self.primary_segment().lexical_projection;
         let Some(context) = context else {
             return Ok(Terms {
-                values: projection.tokenize_query(
+                values: projection.tokenize_query_with_policy(
                     text,
                     &self.analyzer_lexicon,
                     self.lexical_term_policy.max_term_bytes(),
+                    self.lexical_term_policy.oversized_term_policy(),
                 )?,
                 _memory: None,
             });
         };
-        let normalized = projection.tokenize_accounted(
+        let normalized = projection.tokenize_accounted_with_policy(
             text,
             &self.analyzer_lexicon,
             self.lexical_term_policy.max_term_bytes(),
+            self.lexical_term_policy.oversized_term_policy(),
             context,
         )?;
         // Hydration currently consumes String terms. Admit its separate set

@@ -15,6 +15,18 @@
 use crate::error::{HawDBError, Result};
 use std::num::NonZeroU64;
 
+/// Host-selected handling when an individual analyzed lexical term exceeds `max_term_bytes`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SearchLexicalOversizedTermPolicy {
+    /// Fail indexing or query tokenization with `HawDBError::Storage`.
+    #[default]
+    Reject,
+    /// Drop any individual analyzed term exceeding `max_term_bytes` while
+    /// retaining shorter sub-tokens emitted from the same source segment and
+    /// preserving document-level source/token budgets.
+    Skip,
+}
+
 /// Host-selected admission for the UTF-8 bytes of one analyzed lexical term.
 ///
 /// This does not change tokenization or the separate document, block, build,
@@ -23,21 +35,38 @@ use std::num::NonZeroU64;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SearchLexicalTermPolicy {
     max_term_bytes: NonZeroU64,
+    oversized_term_policy: SearchLexicalOversizedTermPolicy,
 }
 
 impl SearchLexicalTermPolicy {
-    /// Creates a finite limit representable by the v1 term-length encoding.
+    /// Creates a finite limit representable by the v1 term-length encoding
+    /// with [`SearchLexicalOversizedTermPolicy::Reject`].
     pub fn new(max_term_bytes: NonZeroU64) -> Result<Self> {
         if max_term_bytes.get() > u64::from(u32::MAX) {
             return Err(HawDBError::Storage(
                 "lexical term policy exceeds the v1 u32 length encoding".into(),
             ));
         }
-        Ok(Self { max_term_bytes })
+        Ok(Self {
+            max_term_bytes,
+            oversized_term_policy: SearchLexicalOversizedTermPolicy::Reject,
+        })
     }
 
     pub const fn max_term_bytes(self) -> NonZeroU64 {
         self.max_term_bytes
+    }
+
+    pub const fn with_oversized_term_policy(
+        mut self,
+        oversized_term_policy: SearchLexicalOversizedTermPolicy,
+    ) -> Self {
+        self.oversized_term_policy = oversized_term_policy;
+        self
+    }
+
+    pub const fn oversized_term_policy(self) -> SearchLexicalOversizedTermPolicy {
+        self.oversized_term_policy
     }
 }
 
@@ -45,6 +74,7 @@ impl Default for SearchLexicalTermPolicy {
     fn default() -> Self {
         Self {
             max_term_bytes: NonZeroU64::new(4096).unwrap(),
+            oversized_term_policy: SearchLexicalOversizedTermPolicy::Reject,
         }
     }
 }

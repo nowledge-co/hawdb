@@ -214,6 +214,7 @@ impl SearchOutOfCoreDeltaOverlay {
         let lexical_config = LexicalProjectionConfig {
             max_manifest_bytes: reader.config.max_lexical_manifest_bytes,
             max_term_bytes: reader.lexical_term_policy.max_term_bytes(),
+            oversized_term_policy: reader.lexical_term_policy.oversized_term_policy(),
             build_memory_bytes: build_options.lexical_build_memory_bytes,
             max_spill_bytes: build_options.lexical_max_spill_bytes,
             max_spill_runs: build_options.lexical_max_spill_runs,

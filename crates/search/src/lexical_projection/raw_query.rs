@@ -24,11 +24,29 @@ pub(crate) struct NormalizedQuery {
 }
 
 impl LexicalProjectionReader {
+    #[cfg(test)]
     pub(crate) fn tokenize_accounted(
         &self,
         text: &str,
         analyzer: &SearchAnalyzerLexicon,
         max_term_bytes: NonZeroU64,
+        context: QueryContext<'_>,
+    ) -> Result<NormalizedQuery> {
+        self.tokenize_accounted_with_policy(
+            text,
+            analyzer,
+            max_term_bytes,
+            self.config.oversized_term_policy,
+            context,
+        )
+    }
+
+    pub(crate) fn tokenize_accounted_with_policy(
+        &self,
+        text: &str,
+        analyzer: &SearchAnalyzerLexicon,
+        max_term_bytes: NonZeroU64,
+        oversized_term_policy: crate::lexical_term_policy::SearchLexicalOversizedTermPolicy,
         context: QueryContext<'_>,
     ) -> Result<NormalizedQuery> {
         context.checkpoint()?;
@@ -50,6 +68,12 @@ impl LexicalProjectionReader {
                 break;
             }
         }
+        let skip_term_bytes_above = match oversized_term_policy {
+            crate::lexical_term_policy::SearchLexicalOversizedTermPolicy::Reject => None,
+            crate::lexical_term_policy::SearchLexicalOversizedTermPolicy::Skip => {
+                Some(max_term_bytes)
+            }
+        };
         let normalize = |workspace: Option<&crate::analyzer_workspace::Workspace>| {
             let mut output = NormalizedQuery {
                 terms: BTreeSet::new(),
@@ -63,11 +87,18 @@ impl LexicalProjectionReader {
                     memory: Some(Memory::Query(context.memory)),
                     task: Some(context.task),
                     workspace,
+                    skip_term_bytes_above,
                     ..Default::default()
                 },
                 |term, _| {
                     context.checkpoint()?;
-                    admit_term_bytes(term.len() as u64, max_term_bytes)?;
+                    if !admit_or_skip_term_bytes(
+                        term.len() as u64,
+                        max_term_bytes,
+                        oversized_term_policy,
+                    )? {
+                        return Ok(());
+                    }
                     if !output.terms.contains(term.as_str()) {
                         if output.terms.len() >= self.effective_analyzed_query_term_limit() {
                             return Err(self.effective_analyzed_query_term_error());

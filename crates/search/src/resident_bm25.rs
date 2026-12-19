@@ -44,7 +44,11 @@ pub(super) fn select_query_terms<'d>(
     }
     let mut selected = terms.clone();
     let selection = {
-        let scorer = Scorer::from_documents(terms, documents, analyzer)?;
+        let control = Control {
+            skip_term_bytes_above: config.skip_term_bytes_above(),
+            ..Control::default()
+        };
+        let scorer = Scorer::from_documents_with_control(terms, documents, analyzer, control)?;
         retain_most_selective_terms(
             &mut selected,
             limit,
@@ -63,10 +67,20 @@ pub(super) fn select_query_terms<'d>(
 }
 
 impl<'a> Scorer<'a> {
+    #[cfg(test)]
     pub(super) fn from_documents<'d>(
         terms: &'a BTreeSet<String>,
         documents: impl Iterator<Item = &'d SearchDocument>,
         analyzer: &SearchAnalyzerLexicon,
+    ) -> Result<Self> {
+        Self::from_documents_with_control(terms, documents, analyzer, Control::default())
+    }
+
+    pub(super) fn from_documents_with_control<'d>(
+        terms: &'a BTreeSet<String>,
+        documents: impl Iterator<Item = &'d SearchDocument>,
+        analyzer: &SearchAnalyzerLexicon,
+        control: Control<'_>,
     ) -> Result<Self> {
         let mut scorer = Self {
             query_terms: terms
@@ -82,7 +96,7 @@ impl<'a> Scorer<'a> {
         let mut total_len = 0;
         for document in documents {
             scorer.document_count += 1;
-            total_len += scorer.count(document, analyzer)?;
+            total_len += scorer.count_with_control(document, analyzer, control)?;
             for (frequency, df) in scorer
                 .frequencies
                 .iter()
@@ -105,13 +119,22 @@ impl<'a> Scorer<'a> {
         document: &SearchDocument,
         analyzer: &SearchAnalyzerLexicon,
     ) -> Result<usize> {
+        self.count_with_control(document, analyzer, Control::default())
+    }
+
+    fn count_with_control(
+        &mut self,
+        document: &SearchDocument,
+        analyzer: &SearchAnalyzerLexicon,
+        control: Control<'_>,
+    ) -> Result<usize> {
         self.frequencies.fill(0);
         count_document_tokens(
             document,
             analyzer,
             &self.query_terms,
             &mut self.frequencies,
-            Control::default(),
+            control,
         )
     }
 
