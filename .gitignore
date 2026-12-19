@@ -33,3 +33,9 @@ gha-creds-*.json
 /doc/.docusaurus/
 /doc/.cache-loader/
 /doc/.wrangler/
+
+# Android Gradle and staged JNI library outputs
+/bindings/android/.gradle/
+/bindings/android/build/
+/bindings/android/local.properties
+/bindings/android/src/main/jniLibs/
