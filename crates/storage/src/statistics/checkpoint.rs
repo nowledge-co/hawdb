@@ -290,33 +290,20 @@ pub fn index_samples_with_work_context(
         samples.insert(index.id, IndexStatisticsSample::exact(size, unique));
         unit.finish();
     }
-    for index in catalog.composite_property_indexes() {
+    for (index, schema) in catalog.composite_property_indexes_with_schemas() {
         let unit = work.start_unit()?;
         unit.finish();
+        let (first, last) =
+            composite_property_index_schema_bounds(index.label_id, Arc::clone(schema));
         let mut size = 0_u64;
         let mut unique = 0_u64;
-        for ((label, key), ids) in composite_property_index.iter() {
+        for (_, ids) in
+            composite_property_index.range_bounds(Bound::Included(&first), Bound::Excluded(&last))
+        {
             let unit = work.start_unit()?;
-            let label_matches = *label == index.label_id;
-            let length_matches = key.len() == index.properties.len();
+            size = size.saturating_add(ids.len() as u64);
+            unique = unique.saturating_add(1);
             unit.finish();
-            let mut matches = label_matches && length_matches;
-            if matches {
-                for ((property, _), expected) in key.iter().zip(&index.properties) {
-                    let unit = work.start_unit()?;
-                    matches = property == expected;
-                    unit.finish();
-                    if !matches {
-                        break;
-                    }
-                }
-            }
-            if matches {
-                let unit = work.start_unit()?;
-                size = size.saturating_add(ids.len() as u64);
-                unique = unique.saturating_add(1);
-                unit.finish();
-            }
         }
         let unit = work.start_unit()?;
         samples.insert(index.id, IndexStatisticsSample::exact(size, unique));

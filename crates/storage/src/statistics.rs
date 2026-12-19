@@ -22,7 +22,9 @@ pub mod distribution;
 pub mod node_index_updates;
 
 use crate::cow::NodeRecordRead;
-use crate::graph_index::{CompositePropertyIndex, NodePropertyIndex, RelationshipPropertyIndex};
+use crate::graph_index::{
+    CompositePropertyIndex, CompositePropertyKey, NodePropertyIndex, RelationshipPropertyIndex,
+};
 use crate::statistics_refresh::{
     adaptive_histogram_sample_limit, node_property_supports_optimizer_statistics,
     relationship_property_supports_optimizer_statistics, sample_histogram_values,
@@ -36,20 +38,43 @@ use hawdb_core::{
     LabelId, RelTypeId, Value,
 };
 use std::collections::{BTreeMap, BTreeSet};
+use std::ops::Bound;
+use std::sync::Arc;
+
+pub(crate) type CompositeIndexEntryKey = (LabelId, CompositePropertyKey);
+
+pub(crate) fn composite_property_index_schema_bounds(
+    label_id: LabelId,
+    schema: Arc<[String]>,
+) -> (CompositeIndexEntryKey, CompositeIndexEntryKey) {
+    let mut successor = Vec::with_capacity(schema.len() + 1);
+    successor.extend(schema.iter().cloned());
+    successor.push(String::new());
+    (
+        (label_id, CompositePropertyKey::new(schema, Vec::new())),
+        (
+            label_id,
+            CompositePropertyKey::new(Arc::from(successor), Vec::new()),
+        ),
+    )
+}
 
 pub fn composite_property_index_key(
     node: &NodeRecord,
     properties: &[String],
-) -> Option<Vec<(String, Value)>> {
-    properties
+) -> Option<CompositePropertyKey> {
+    composite_property_index_key_with_schema(node, &Arc::<[String]>::from(properties))
+}
+
+pub(crate) fn composite_property_index_key_with_schema(
+    node: &NodeRecord,
+    schema: &Arc<[String]>,
+) -> Option<CompositePropertyKey> {
+    let values = schema
         .iter()
-        .map(|property| {
-            node.properties
-                .get(property)
-                .cloned()
-                .map(|value| (property.clone(), value))
-        })
-        .collect()
+        .map(|property| node.properties.get(property).cloned())
+        .collect::<Option<Vec<_>>>()?;
+    Some(CompositePropertyKey::new(Arc::clone(schema), values))
 }
 
 pub fn scalar_property_index_cardinality(
@@ -75,15 +100,10 @@ pub fn composite_property_index_unique_values(
     label_id: LabelId,
     properties: &[String],
 ) -> u64 {
+    let (first, last) =
+        composite_property_index_schema_bounds(label_id, Arc::<[String]>::from(properties));
     index
-        .keys()
-        .filter(|(candidate_label, key)| {
-            *candidate_label == label_id
-                && key
-                    .iter()
-                    .map(|(property, _)| property)
-                    .eq(properties.iter())
-        })
+        .range_bounds(Bound::Included(&first), Bound::Excluded(&last))
         .count() as u64
 }
 
@@ -104,24 +124,17 @@ pub fn compute_index_statistics_samples(
             IndexStatisticsSample::exact(index_size, unique_values),
         );
     }
-    for index in catalog.composite_property_indexes() {
-        let index_size = composite_property_index
-            .iter()
-            .filter(|((candidate_label, key), _)| {
-                *candidate_label == index.label_id
-                    && key
-                        .iter()
-                        .map(|(property, _)| property)
-                        .eq(index.properties.iter())
-            })
-            .fold(0_u64, |size, (_, node_ids)| {
-                size.saturating_add(node_ids.len() as u64)
+    for (index, schema) in catalog.composite_property_indexes_with_schemas() {
+        let (first, last) =
+            composite_property_index_schema_bounds(index.label_id, Arc::clone(schema));
+        let (index_size, unique_values) = composite_property_index
+            .range_bounds(Bound::Included(&first), Bound::Excluded(&last))
+            .fold((0_u64, 0_u64), |(size, unique), (_, node_ids)| {
+                (
+                    size.saturating_add(node_ids.len() as u64),
+                    unique.saturating_add(1),
+                )
             });
-        let unique_values = composite_property_index_unique_values(
-            composite_property_index,
-            index.label_id,
-            &index.properties,
-        );
         samples.insert(
             index.id,
             IndexStatisticsSample::exact(index_size, unique_values),

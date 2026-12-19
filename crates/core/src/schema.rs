@@ -474,6 +474,7 @@ pub struct Catalog {
     composite_property_indexes_by_key:
         snapshot::CatalogSnapshot<BTreeMap<(LabelId, Vec<String>), IndexId>>,
     composite_property_indexes: snapshot::CatalogSnapshot<Vec<CompositeIndexDescriptor>>,
+    composite_property_index_schemas: snapshot::CatalogSnapshot<Vec<Arc<[String]>>>,
     constraints_by_key: snapshot::CatalogSnapshot<
         BTreeMap<(ConstraintSubject, String, ConstraintKind), ConstraintId>,
     >,
@@ -1062,6 +1063,8 @@ impl Catalog {
                 label_id,
                 properties: properties.to_vec(),
             });
+        self.composite_property_index_schemas
+            .push(Arc::<[String]>::from(properties));
         self.composite_property_indexes_by_key.insert(key, id);
         self.bump_schema_revision();
         id
@@ -1083,6 +1086,8 @@ impl Catalog {
         label_id: LabelId,
         properties: Vec<String>,
     ) {
+        self.composite_property_index_schemas
+            .push(Arc::<[String]>::from(properties.as_slice()));
         self.composite_property_indexes
             .push(CompositeIndexDescriptor {
                 id,
@@ -1098,6 +1103,15 @@ impl Catalog {
         self.composite_property_indexes
             .iter()
             .filter(|index| !index.properties.is_empty())
+    }
+
+    pub fn composite_property_indexes_with_schemas(
+        &self,
+    ) -> impl Iterator<Item = (&CompositeIndexDescriptor, &Arc<[String]>)> {
+        self.composite_property_indexes
+            .iter()
+            .zip(self.composite_property_index_schemas.iter())
+            .filter(|(index, _)| !index.properties.is_empty())
     }
 
     pub fn composite_property_index_descriptor(

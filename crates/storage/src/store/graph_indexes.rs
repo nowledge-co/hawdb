@@ -1110,19 +1110,18 @@ impl GraphStore {
     ) -> usize {
         self.composite_property_index
             .retain(|(candidate_label_id, key), _| {
-                *candidate_label_id != label_id
-                    || key
-                        .iter()
-                        .map(|(property, _)| property)
-                        .ne(properties.iter())
+                *candidate_label_id != label_id || key.properties.as_ref() != properties
             });
+        let schema = Arc::<[String]>::from(properties);
         let mut indexed_entries = 0usize;
         let nodes = self.nodes.values().cloned().collect::<Vec<_>>();
         for node in nodes {
             if !node.labels.contains(&label_id) {
                 continue;
             }
-            let Some(key) = composite_property_index_key(&node, properties) else {
+            let Some(key) =
+                crate::statistics::composite_property_index_key_with_schema(&node, &schema)
+            else {
                 continue;
             };
             self.composite_property_index
@@ -1585,7 +1584,7 @@ fn add_node_composite_entries(
     node: &NodeRecord,
     changed_property: Option<&str>,
 ) {
-    for descriptor in catalog.composite_property_indexes() {
+    for (descriptor, schema) in catalog.composite_property_indexes_with_schemas() {
         if changed_property.is_some_and(|property| {
             !descriptor
                 .properties
@@ -1597,7 +1596,8 @@ fn add_node_composite_entries(
         if !node.labels.contains(&descriptor.label_id) {
             continue;
         }
-        let Some(key) = composite_property_index_key(node, &descriptor.properties) else {
+        let Some(key) = crate::statistics::composite_property_index_key_with_schema(node, schema)
+        else {
             continue;
         };
         index
@@ -1612,7 +1612,7 @@ fn remove_node_composite_entries(
     node: &NodeRecord,
     changed_property: Option<&str>,
 ) {
-    for descriptor in catalog.composite_property_indexes() {
+    for (descriptor, schema) in catalog.composite_property_indexes_with_schemas() {
         if changed_property.is_some_and(|property| {
             !descriptor
                 .properties
@@ -1624,7 +1624,8 @@ fn remove_node_composite_entries(
         if !node.labels.contains(&descriptor.label_id) {
             continue;
         }
-        let Some(key) = composite_property_index_key(node, &descriptor.properties) else {
+        let Some(key) = crate::statistics::composite_property_index_key_with_schema(node, schema)
+        else {
             continue;
         };
         let map_key = (descriptor.label_id, key);
