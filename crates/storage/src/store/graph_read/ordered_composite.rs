@@ -143,68 +143,59 @@ impl GraphStore {
             .scratch(key_bytes(seek))
             .map_err(canonical_segment_error)?;
         let target_properties = seek.index_properties.as_slice();
-        let prefix_values = seek
-            .equality_prefix
-            .iter()
-            .map(|(_, value)| value.clone())
-            .collect::<Vec<_>>();
+        let equality_prefix = seek.equality_prefix.as_slice();
         let after_values = seek.after.as_deref();
+        let descending = seek.descending;
+        let cmp_prefix = |values: &[Value]| -> KeyOrdering {
+            for (value, (_, expected)) in values.iter().zip(equality_prefix.iter()) {
+                match value.cmp(expected) {
+                    KeyOrdering::Equal => continue,
+                    non_eq => return non_eq,
+                }
+            }
+            KeyOrdering::Equal
+        };
         let ge_lower =
-            move |(candidate_label, key): &(LabelId, CompositePropertyKey)| match candidate_label
+            |(candidate_label, key): &(LabelId, CompositePropertyKey)| match candidate_label
                 .cmp(&label)
                 .then_with(|| key.properties.as_ref().cmp(target_properties))
             {
                 KeyOrdering::Less => false,
                 KeyOrdering::Greater => true,
-                KeyOrdering::Equal => {
-                    let cmp_prefix = key.values.len().min(prefix);
-                    match key.values[..cmp_prefix].cmp(&prefix_values[..cmp_prefix]) {
-                        KeyOrdering::Less => false,
-                        KeyOrdering::Greater => true,
-                        KeyOrdering::Equal => {
-                            if key.values.len() < prefix {
-                                return false;
-                            }
-                            if !seek.descending
-                                && let Some(after) = after_values
-                            {
-                                return key.values[prefix..].cmp(after).is_gt();
-                            }
-                            true
+                KeyOrdering::Equal => match cmp_prefix(&key.values) {
+                    KeyOrdering::Less => false,
+                    KeyOrdering::Greater => true,
+                    KeyOrdering::Equal => {
+                        if key.values.len() < prefix {
+                            return false;
                         }
+                        if !descending && let Some(after) = after_values {
+                            return key.values[prefix..].cmp(after).is_gt();
+                        }
+                        true
                     }
-                }
+                },
             };
-        let prefix_values_upper = seek
-            .equality_prefix
-            .iter()
-            .map(|(_, value)| value.clone())
-            .collect::<Vec<_>>();
         let le_upper =
-            move |(candidate_label, key): &(LabelId, CompositePropertyKey)| match candidate_label
+            |(candidate_label, key): &(LabelId, CompositePropertyKey)| match candidate_label
                 .cmp(&label)
                 .then_with(|| key.properties.as_ref().cmp(target_properties))
             {
                 KeyOrdering::Less => true,
                 KeyOrdering::Greater => false,
-                KeyOrdering::Equal => {
-                    let cmp_prefix = key.values.len().min(prefix);
-                    match key.values[..cmp_prefix].cmp(&prefix_values_upper[..cmp_prefix]) {
-                        KeyOrdering::Less => true,
-                        KeyOrdering::Greater => false,
-                        KeyOrdering::Equal => {
-                            if key.values.len() < prefix {
-                                return true;
-                            }
-                            if seek.descending
-                                && let Some(after) = after_values
-                            {
-                                return key.values[prefix..].cmp(after).is_lt();
-                            }
-                            true
+                KeyOrdering::Equal => match cmp_prefix(&key.values) {
+                    KeyOrdering::Less => true,
+                    KeyOrdering::Greater => false,
+                    KeyOrdering::Equal => {
+                        if key.values.len() < prefix {
+                            return true;
                         }
+                        if descending && let Some(after) = after_values {
+                            return key.values[prefix..].cmp(after).is_lt();
+                        }
+                        true
                     }
-                }
+                },
             };
         let entries = self
             .composite_property_index
