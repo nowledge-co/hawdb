@@ -930,10 +930,19 @@ impl Target {
     fn open(path: &Path, options: &LogicalDumpOptions) -> Result<Self> {
         // The target is private until publication, so per-write sync buys
         // nothing: the final checkpoint makes the complete import durable
-        // before the rename publishes it.
-        let database = HawDBEmbedded::open_with_options(
-            HawDBEmbeddedOpenOptions::new(path).with_durability(DurabilityPolicy::SyncOnCheckpoint),
-        )?;
+        // before the rename publishes it. Anchor the staging open at the
+        // destination parent (matching Stage::publish), avoiding ancestor
+        // directory opens above an app sandbox root such as Android's
+        // /data/user/0.
+        let mut open_options =
+            HawDBEmbeddedOpenOptions::new(path).with_durability(DurabilityPolicy::SyncOnCheckpoint);
+        if let Some(parent) = path
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+        {
+            open_options.config.namespace_durability_anchor = Some(parent.to_path_buf());
+        }
+        let database = HawDBEmbedded::open_with_options(open_options)?;
         Ok(Self {
             database: TargetDb::Embedded(Box::new(database)),
             has_system_schema: true,

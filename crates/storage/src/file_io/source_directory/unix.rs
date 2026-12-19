@@ -29,6 +29,7 @@ fn name_bytes(name: ChildName<'_>) -> [u8; 256] {
     bytes
 }
 
+#[cfg(not(target_os = "android"))]
 pub(super) fn link_child_new(
     source: &std::fs::File,
     source_name: ChildName<'_>,
@@ -57,6 +58,65 @@ pub(super) fn link_child_new(
     } else {
         Ok(())
     }
+}
+
+#[cfg(target_os = "android")]
+pub(super) fn link_child_new(
+    _source: &std::fs::File,
+    _source_name: ChildName<'_>,
+    expected: &std::fs::File,
+    target: &std::fs::File,
+    target_name: ChildName<'_>,
+    _context: &FileOpenContext,
+) -> io::Result<()> {
+    use std::io::Write as _;
+    use std::os::unix::fs::FileExt as _;
+
+    let target_name = name_bytes(target_name);
+    // Android SELinux denies linkat(2) across app data directories. Create the
+    // target exclusively relative to the captured directory descriptor and
+    // copy via read_at so `expected`'s cursor stays untouched.
+    // SAFETY: `target` is a live directory descriptor and `target_name` is a
+    // NUL-terminated single path component valid for the duration of openat.
+    let fd = unsafe {
+        libc::openat(
+            target.as_raw_fd(),
+            target_name.as_ptr().cast(),
+            libc::O_RDWR | libc::O_CREAT | libc::O_EXCL | libc::O_CLOEXEC | libc::O_NOFOLLOW,
+            0o600,
+        )
+    };
+    if fd == -1 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: openat returned one fresh owned file descriptor on success.
+    let mut created = unsafe { std::fs::File::from_raw_fd(fd) };
+    let copy_result = (|| -> io::Result<()> {
+        let mut buffer = [0_u8; 8192];
+        let mut offset = 0_u64;
+        loop {
+            match expected.read_at(&mut buffer, offset) {
+                Ok(0) => break,
+                Ok(read) => {
+                    created.write_all(&buffer[..read])?;
+                    offset = offset.saturating_add(read as u64);
+                }
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                Err(error) => return Err(error),
+            }
+        }
+        created.sync_all()
+    })();
+    drop(created);
+    if let Err(error) = copy_result {
+        // SAFETY: `target` and `target_name` remain live; remove only the
+        // partial exclusive file created above.
+        unsafe {
+            libc::unlinkat(target.as_raw_fd(), target_name.as_ptr().cast(), 0);
+        }
+        return Err(error);
+    }
+    Ok(())
 }
 
 pub(super) fn create_directory(root: &std::fs::File, name: ChildName<'_>) -> io::Result<()> {
@@ -185,7 +245,7 @@ pub(super) fn open_mutable_child(
 
 #[cfg(all(
     any(test, feature = "test-support"),
-    any(target_os = "linux", target_vendor = "apple")
+    any(target_os = "linux", target_os = "android", target_vendor = "apple")
 ))]
 pub(super) fn reopen_directory(root: &std::fs::File) -> io::Result<std::fs::File> {
     open_directory(root, ChildName("."))
@@ -347,7 +407,7 @@ pub(super) fn open_lock_file(
 
 // A new open file description avoids sharing enumeration offsets between
 // concurrent/repeated visitors. Duplicating root's FD would share its offset.
-#[cfg(any(target_os = "linux", target_vendor = "apple"))]
+#[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
 pub(super) fn visit_children(
     root: &std::fs::File,
     visitor: &mut dyn FnMut(&str) -> io::Result<()>,
@@ -363,7 +423,7 @@ pub(super) fn visit_children(
     })
 }
 
-#[cfg(any(target_os = "linux", target_vendor = "apple"))]
+#[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
 pub(super) fn visit_names(
     root: &std::fs::File,
     visitor: &mut dyn FnMut(&std::ffi::OsStr) -> io::Result<()>,
@@ -407,6 +467,10 @@ pub(super) fn visit_names(
             {
                 *libc::__errno_location() = 0;
             }
+            #[cfg(target_os = "android")]
+            {
+                *libc::__errno() = 0;
+            }
             #[cfg(target_vendor = "apple")]
             {
                 *libc::__error() = 0;
@@ -433,7 +497,7 @@ pub(super) fn visit_names(
 
 #[cfg(all(
     any(test, feature = "test-support"),
-    any(target_os = "linux", target_vendor = "apple")
+    any(target_os = "linux", target_os = "android", target_vendor = "apple")
 ))]
 pub(super) fn open_recorded_child(
     root: &std::fs::File,
@@ -469,8 +533,8 @@ pub(super) fn open_recorded_child(
         return Err(io::Error::last_os_error());
     }
     // SAFETY: successful fstatat initialized the entire stat record.
-    let kind = unsafe { metadata.assume_init() }.st_mode & libc::S_IFMT;
-    if kind != libc::S_IFREG && kind != libc::S_IFDIR {
+    let kind = u64::from(unsafe { metadata.assume_init() }.st_mode) & u64::from(libc::S_IFMT);
+    if kind != u64::from(libc::S_IFREG) && kind != u64::from(libc::S_IFDIR) {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             "captured project contains a nonregular file",
@@ -493,7 +557,7 @@ pub(super) fn open_recorded_child(
     Ok(unsafe { std::fs::File::from_raw_fd(fd) })
 }
 
-#[cfg(not(any(target_os = "linux", target_vendor = "apple")))]
+#[cfg(not(any(target_os = "linux", target_os = "android", target_vendor = "apple")))]
 pub(super) fn visit_children(
     _root: &std::fs::File,
     _visitor: &mut dyn FnMut(&str) -> io::Result<()>,
@@ -529,7 +593,7 @@ pub(super) fn matches_child_file(
     }
     // SAFETY: successful fstatat initialized stat above.
     let stat = unsafe { stat.assume_init() };
-    if stat.st_mode & libc::S_IFMT != libc::S_IFREG {
+    if u64::from(stat.st_mode) & u64::from(libc::S_IFMT) != u64::from(libc::S_IFREG) {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             "source child is not a regular non-symlink file",

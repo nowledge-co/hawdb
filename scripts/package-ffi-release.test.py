@@ -177,6 +177,88 @@ class PackagingTests(unittest.TestCase):
             with self.assertRaises(SystemExit):
                 packager.package(self.args("aarch64-apple-darwin", "bad"))
 
+    def test_android_checks_bionic_and_16k_alignment(self):
+        android_syms = "0000000000000000 DF *UND* 0000000000000000 (LIBC) __libc_init\n"
+        android_dyn = (
+            " 0x0000000000000001 (NEEDED) Shared library: [libdl.so]\n"
+            " 0x0000000000000001 (NEEDED) Shared library: [libm.so]\n"
+            " 0x0000000000000001 (NEEDED) Shared library: [libc.so]\n"
+        )
+        phdrs_16k = (
+            "  LOAD 0x000000 0x0000000000000000 0x0000000000000000 0x001000 0x001000 R   0x4000\n"
+            "  LOAD 0x004000 0x0000000000004000 0x0000000000004000 0x002000 0x002000 R E 0x10000\n"
+        )
+        phdrs_4k = (
+            "  LOAD 0x000000 0x0000000000000000 0x0000000000000000 0x001000 0x001000 R   0x1000\n"
+        )
+
+        def fake_tool(_candidates, *command):
+            if command[0] == "-T":
+                return android_syms
+            if command[0] == "-d":
+                return android_dyn
+            return phdrs_16k
+
+        with patch.object(packager, "run_tool", side_effect=fake_tool):
+            destination = packager.package(self.args("aarch64-linux-android", "android-ok"))
+        with tarfile.open(destination) as archive:
+            manifest = json.load(archive.extractfile("hawdb-ffi-0.30.0-aarch64-linux-android/manifest.json"))
+        self.assertEqual(
+            manifest["requirements"],
+            {
+                "os": "android",
+                "libc": "bionic",
+                "elf_min_load_align": 0x4000,
+                "elf_page_size_16k": True,
+                "static_link_flags": ["-ldl", "-lm", "-lc"],
+            },
+        )
+
+        # Reject GLIBC symbol imports on Android.
+        def fake_glibc(_candidates, *command):
+            return OBJDUMP if command[0] == "-T" else (android_dyn if command[0] == "-d" else phdrs_16k)
+
+        with patch.object(packager, "run_tool", side_effect=fake_glibc):
+            with self.assertRaisesRegex(SystemExit, "GLIBC_"):
+                packager.package(self.args("aarch64-linux-android", "android-glibc"))
+
+        # Reject missing Bionic libc.so.
+        def fake_missing_libc(_candidates, *command):
+            return android_syms if command[0] == "-T" else ("(NEEDED) Shared library: [libm.so]\n" if command[0] == "-d" else phdrs_16k)
+
+        with patch.object(packager, "run_tool", side_effect=fake_missing_libc):
+            with self.assertRaisesRegex(SystemExit, "libc.so"):
+                packager.package(self.args("aarch64-linux-android", "android-nolibc"))
+
+        # Reject non-Bionic NEEDED entries (e.g. libc++_shared.so).
+        def fake_cpp(_candidates, *command):
+            return (
+                android_syms
+                if command[0] == "-T"
+                else (android_dyn + "(NEEDED) Shared library: [libc++_shared.so]\n" if command[0] == "-d" else phdrs_16k)
+            )
+
+        with patch.object(packager, "run_tool", side_effect=fake_cpp):
+            with self.assertRaisesRegex(SystemExit, "libc\\+\\+_shared"):
+                packager.package(self.args("aarch64-linux-android", "android-cpp"))
+
+        # Reject wrapped non-wide readelf output instead of misreading PhysAddr.
+        with self.assertRaisesRegex(SystemExit, "readelf -lW"):
+            packager.elf_min_load_align("  LOAD 0x000000 0x0000000000000000 0x0000000000000000\n")
+
+        # Reject 4 KB PT_LOAD alignment on 64-bit Android ABIs, allow on 32-bit armv7.
+        def fake_4k(_candidates, *command):
+            return android_syms if command[0] == "-T" else (android_dyn if command[0] == "-d" else phdrs_4k)
+
+        with patch.object(packager, "run_tool", side_effect=fake_4k):
+            with self.assertRaisesRegex(SystemExit, "0x4000"):
+                packager.package(self.args("x86_64-linux-android", "android-x64-4k"))
+            armv7 = packager.package(self.args("armv7-linux-androideabi", "android-armv7-4k"))
+        with tarfile.open(armv7) as archive:
+            manifest = json.load(archive.extractfile("hawdb-ffi-0.30.0-armv7-linux-androideabi/manifest.json"))
+        self.assertEqual(manifest["requirements"]["elf_min_load_align"], 0x1000)
+        self.assertFalse(manifest["requirements"]["elf_page_size_16k"])
+
 
 if __name__ == "__main__":
     unittest.main()

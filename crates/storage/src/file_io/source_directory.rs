@@ -592,6 +592,16 @@ impl SourceDirectory {
         }
         #[cfg(not(any(test, feature = "test-support")))]
         native()?;
+        #[cfg(target_os = "android")]
+        if target.open_child(context, target_name.0)?.metadata()?.len()
+            != native_expected.inner.metadata()?.len()
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "immutable copied target length changed",
+            ));
+        }
+        #[cfg(not(target_os = "android"))]
         if !target.matches_child_file_scoped(context, target_name, expected)? {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,

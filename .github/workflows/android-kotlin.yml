@@ -1,0 +1,73 @@
+name: Android Kotlin
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: android-kotlin-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  android:
+    name: Android AAR and JVM contracts
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install pinned Rust and Android targets
+        uses: dtolnay/rust-toolchain@1.99.1
+        with:
+          targets: aarch64-linux-android,armv7-linux-androideabi,x86_64-linux-android
+          components: clippy
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: "21"
+      - uses: gradle/actions/setup-gradle@v6
+        with:
+          gradle-version: "8.14"
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - name: Install Android SDK and NDK 28.2.13676358
+        run: |
+          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" \
+            "platforms;android-35" \
+            "build-tools;35.0.0" \
+            "ndk;28.2.13676358"
+      - name: Test Android packaging helpers
+        run: python3 bindings/android/test_build_android.py
+      - name: Strict Android C ABI Clippy
+        run: |
+          ndk_bin="$ANDROID_HOME/ndk/28.2.13676358/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          for spec in \
+            "aarch64-linux-android:aarch64-linux-android26-clang:AARCH64_LINUX_ANDROID" \
+            "armv7-linux-androideabi:armv7a-linux-androideabi26-clang:ARMV7_LINUX_ANDROIDEABI" \
+            "x86_64-linux-android:x86_64-linux-android26-clang:X86_64_LINUX_ANDROID"; do
+            IFS=: read -r target clang env_key <<< "$spec"
+            env \
+              "CC_${target//-/_}=$ndk_bin/$clang" \
+              "CXX_${target//-/_}=$ndk_bin/${clang}++" \
+              "AR_${target//-/_}=$ndk_bin/llvm-ar" \
+              "CARGO_TARGET_${env_key}_LINKER=$ndk_bin/$clang" \
+              "CARGO_TARGET_${env_key}_AR=$ndk_bin/llvm-ar" \
+              cargo clippy --locked --release --manifest-path bindings/ffi/Cargo.toml \
+              --target "$target" --lib -j 4 -- -D warnings
+          done
+      - name: Run host JVM contract tests
+        run: |
+          python3 bindings/android/build-android.py --host-jni-only --jobs 4
+          gradle -p bindings/android --no-daemon testDebugUnitTest --info
+      - name: Build 3-ABI Android AAR
+        run: python3 bindings/android/build-android.py --jobs 4
+      - name: Upload source-bound Android AAR and manifest
+        uses: actions/upload-artifact@v7
+        with:
+          name: hawdb-android-${{ github.sha }}
+          path: |
+            target/android/package/hawdb-android.aar
+            target/android/package/manifest.json
+          if-no-files-found: error

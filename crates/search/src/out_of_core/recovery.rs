@@ -615,7 +615,7 @@ pub(crate) fn record_synced_selector(root: &Path) -> std::io::Result<()> {
         std::process::id()
     ));
     let _ = fs::remove_file(&temporary);
-    fs::hard_link(&selector, &temporary)?;
+    hawdb_storage::file_io::hard_link(&selector, &temporary)?;
     if let Err(error) = fs::rename(&temporary, root.join(SYNCED_MANIFEST_FILE)) {
         let _ = fs::remove_file(&temporary);
         return Err(error);

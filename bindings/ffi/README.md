@@ -299,6 +299,8 @@ before the database path is touched.
 
 | Key | Values | Default | Rust field |
 |---|---|---|---|
+| `deployment_profile` | `"shared_host"`, `"mobile_embedded"` | `"shared_host"` | `HawDBEmbeddedOpenOptions::deployment_profile` (applied first so explicit sibling options win) |
+| `namespace_durability_anchor` | non-empty path string, or `null` | `null` | `DatabaseConfig::namespace_durability_anchor` (existing ancestor where directory sync stops) |
 | `read_only` | bool | `false` | `DatabaseConfig::read_only` (also selects strict recovery) |
 | `durability` | `"sync_on_every_write"`, `"sync_on_checkpoint"` | `"sync_on_every_write"` | `HawDBEmbeddedOpenOptions::durability` |
 | `max_read_result_rows` | integer >= 0, or `null` | `null` (no ceiling) | `DatabaseConfig::max_read_result_rows` |

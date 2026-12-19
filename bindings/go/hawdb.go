@@ -99,6 +99,11 @@ type OpenOptions struct {
 	// Unix) of clean resident pages mapped from immutable read-only vector
 	// artifacts after each vector search completes.
 	ReleaseMappedPagesAfterSearch bool
+	// DeploymentProfile selects "shared_host" (default) or "mobile_embedded".
+	DeploymentProfile string
+	// NamespaceDurabilityAnchor stops ancestor directory synchronization at this
+	// existing directory (for example an app sandbox root).
+	NamespaceDurabilityAnchor string
 }
 
 // Result is one materialized statement result: Columns in declaration
@@ -207,6 +212,12 @@ func (lib *Library) Open(path string, opts ...*OpenOptions) (*DB, error) {
 		payload := map[string]any{"read_only": opts[0].ReadOnly}
 		if opts[0].ReleaseMappedPagesAfterSearch {
 			payload["release_mapped_pages_after_search"] = true
+		}
+		if opts[0].DeploymentProfile != "" {
+			payload["deployment_profile"] = opts[0].DeploymentProfile
+		}
+		if opts[0].NamespaceDurabilityAnchor != "" {
+			payload["namespace_durability_anchor"] = opts[0].NamespaceDurabilityAnchor
 		}
 		data, err := json.Marshal(payload)
 		if err != nil {

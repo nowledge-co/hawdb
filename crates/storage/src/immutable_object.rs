@@ -1713,8 +1713,15 @@ impl ImmutableObjectStore {
                 work,
             )?;
         }
-        match fs::hard_link(staging, destination) {
+        // Android SELinux denies hard links; move the staged file into place
+        // atomically with RENAME_NOREPLACE so existing objects stay untouched.
+        #[cfg(target_os = "android")]
+        let install_result = fs::rename_file_new(staging, destination);
+        #[cfg(not(target_os = "android"))]
+        let install_result = fs::hard_link(staging, destination);
+        match install_result {
             Ok(()) => {
+                #[cfg(not(target_os = "android"))]
                 if let Err(error) = fs::remove_file(staging) {
                     self.poisoned = true;
                     return Err(ImmutableObjectError::PublicationUncertain { source: error });

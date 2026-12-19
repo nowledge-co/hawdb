@@ -36,6 +36,8 @@ export type HawDBValue =
 export type Parameters = Record<string, HawDBValue>;
 export type Report = Record<string, string | number | bigint | null>;
 export interface OpenOptions {
+  deploymentProfile?: "shared_host" | "mobile_embedded";
+  namespaceDurabilityAnchor?: string | null;
   readOnly?: boolean;
   durability?: "sync_on_every_write" | "sync_on_checkpoint";
   maxReadResultRows?: number | bigint | null;

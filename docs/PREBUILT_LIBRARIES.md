@@ -58,8 +58,17 @@ floor is set by `--config=prebuilt` in [`.bazelrc`](../.bazelrc). The Windows
 DLL uses the dynamic MSVC runtime (`vcruntime140.dll` and the Universal CRT),
 which a host installer must provide.
 
-musl Linux, 32-bit, Windows arm64 and other targets have no prebuilt archive;
-[build from source](#building-from-source).
+musl Linux, 32-bit, Windows arm64 and other targets have no automated GitHub
+Release archive; [build from source](#building-from-source).
+
+`scripts/package-ffi-release.py` also accepts the three Android NDK triples
+(`aarch64-linux-android`, `armv7-linux-androideabi`, `x86_64-linux-android`) for
+source-built packaging. For Android targets, it verifies Bionic linkage
+(`[libc.so]` present in `NEEDED`, no `GLIBC_*` dynamic symbol versions),
+records `elf_min_load_align` and `elf_page_size_16k` in `manifest.json`, and
+refuses 64-bit Android shared libraries whose minimum `PT_LOAD` alignment is
+below `0x4000` (16 KB). For Android apps, prefer the Kotlin/JNI AAR builder in
+[`bindings/android/`](../bindings/android/README.md).
 
 ## Archive contents
 

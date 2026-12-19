@@ -749,7 +749,7 @@ fn current_resident_bytes() -> io::Result<u64> {
     Ok(info.resident_size)
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 #[expect(unsafe_code, reason = "sysconf page-size FFI")]
 fn current_resident_bytes() -> io::Result<u64> {
     let statm = std::fs::read_to_string("/proc/self/statm")?;
@@ -767,7 +767,10 @@ fn current_resident_bytes() -> io::Result<u64> {
     Ok(resident_pages.saturating_mul(page_size as u64))
 }
 
-#[cfg(all(unix, not(any(target_vendor = "apple", target_os = "linux"))))]
+#[cfg(all(
+    unix,
+    not(any(target_vendor = "apple", target_os = "linux", target_os = "android"))
+))]
 #[expect(unsafe_code, reason = "process-local getrusage FFI")]
 fn current_resident_bytes() -> io::Result<u64> {
     let mut usage = std::mem::MaybeUninit::<libc::rusage>::uninit();

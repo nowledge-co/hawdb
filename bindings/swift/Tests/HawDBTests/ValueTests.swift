@@ -69,7 +69,8 @@ final class ValueTests: XCTestCase {
         readOnly: true, durability: .syncOnCheckpoint,
         maxReadResultRows: .max, maxReadIntermediateRows: 0,
         maxReadResultPayloadBytes: 1024, relationalMonotonicAppendFastPath: true,
-        releaseMappedPagesAfterSearch: true
+        releaseMappedPagesAfterSearch: true, deploymentProfile: .mobileEmbedded,
+        namespaceDurabilityAnchor: "/sandbox/files"
       ))
     XCTAssertTrue(encoded.contains("18446744073709551615"))
     let object = try XCTUnwrap(
@@ -79,9 +80,11 @@ final class ValueTests: XCTestCase {
       Set([
         "read_only", "durability", "max_read_result_rows", "max_read_intermediate_rows",
         "max_read_result_payload_bytes", "relational_monotonic_append_fast_path",
-        "release_mapped_pages_after_search",
+        "release_mapped_pages_after_search", "deployment_profile", "namespace_durability_anchor",
       ]))
     XCTAssertEqual(object["durability"] as? String, "sync_on_checkpoint")
+    XCTAssertEqual(object["deployment_profile"] as? String, "mobile_embedded")
+    XCTAssertEqual(object["namespace_durability_anchor"] as? String, "/sandbox/files")
   }
 
   func testResourceErrorsRetainUnsignedPrecision() throws {

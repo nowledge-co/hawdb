@@ -242,6 +242,8 @@ test("configured result budgets refuse atomically and preserve error kinds", (t)
   const fixture = workspace(t);
   const { root } = fixture;
   const db = fixture.open("bounded", {
+    deploymentProfile: "mobile_embedded",
+    namespaceDurabilityAnchor: root,
     maxReadResultRows: 1,
     maxReadResultPayloadBytes: 1024,
     releaseMappedPagesAfterSearch: true,
@@ -258,6 +260,14 @@ test("configured result budgets refuse atomically and preserve error kinds", (t)
   });
   assert.throws(
     () => open(join(root, "bad"), { maxReadResultPayloadBytes: 0 }),
+    { kind: "invalid_argument" },
+  );
+  assert.throws(
+    () => open(join(root, "bad"), { deploymentProfile: "desktop" }),
+    { kind: "invalid_argument" },
+  );
+  assert.throws(
+    () => open(join(root, "bad"), { namespaceDurabilityAnchor: "" }),
     { kind: "invalid_argument" },
   );
 });
