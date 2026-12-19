@@ -1982,6 +1982,18 @@ impl GraphStore {
     }
 
     #[doc(hidden)]
+    pub fn configure_in_memory_relational_modes(
+        &mut self,
+        residency_mode: StorageResidencyMode,
+        relational_index_mode: hawdb_storage::config::RelationalIndexMode,
+        relational_index_live_limits: hawdb_storage::relational::RelationalIndexChangeCaptureLimits,
+    ) {
+        self.residency_mode = residency_mode;
+        self.relational_index_shadow = RelationalIndexShadowState::new(relational_index_mode);
+        self.relational_index_shadow.live_limits = relational_index_live_limits;
+    }
+
+    #[doc(hidden)]
     pub fn begin_authoritative_schema_migration(
         &mut self,
         catalog: &Catalog,
@@ -2095,6 +2107,18 @@ impl GraphStore {
             .requires_authoritative_indexes()
         {
             return Ok(());
+        }
+        if self
+            .relational_state
+            .table_schemas()
+            .any(|schema| schema.materialized_view.is_some())
+        {
+            return Err(HawDBError::from_storage_error(
+                hawdb_storage::relational::RelationalError::Admission(
+                    "materialized views do not support authoritative relational indexes"
+                        .to_string(),
+                ),
+            ));
         }
         let unindexed_on_disk = self
             .durable
