@@ -68,6 +68,13 @@ impl SearchLexicalTermPolicy {
     pub const fn oversized_term_policy(self) -> SearchLexicalOversizedTermPolicy {
         self.oversized_term_policy
     }
+
+    pub(crate) const fn skip_term_bytes_above(self) -> Option<NonZeroU64> {
+        match self.oversized_term_policy {
+            SearchLexicalOversizedTermPolicy::Reject => None,
+            SearchLexicalOversizedTermPolicy::Skip => Some(self.max_term_bytes),
+        }
+    }
 }
 
 impl Default for SearchLexicalTermPolicy {

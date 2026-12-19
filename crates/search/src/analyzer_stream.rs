@@ -212,6 +212,13 @@ fn visit_token_events<'a>(
     })
 }
 
+#[derive(Clone)]
+pub(in crate::analyzer_stream) enum RawIdentifierTail<'a> {
+    Empty,
+    Skipped,
+    Part(Text<'a>),
+}
+
 fn visit_word_token_events<'a>(
     text: &'a str,
     analyzer: &'a SearchAnalyzerLexicon,
@@ -227,7 +234,7 @@ fn visit_word_token_events<'a>(
         identifier += 1;
         #[cfg(test)]
         IDENTIFIER_VISITS.with(|visits| visits.set(visits.get() + 1));
-        if let Some(last) = visit_raw_identifier(
+        match visit_raw_identifier(
             raw,
             previous_part.as_ref().map(Text::as_str),
             analyzer,
@@ -244,19 +251,21 @@ fn visit_word_token_events<'a>(
                 )
             },
         )? {
-            previous_part = Some(last);
+            RawIdentifierTail::Empty => {}
+            RawIdentifierTail::Skipped => previous_part = None,
+            RawIdentifierTail::Part(last) => previous_part = Some(last),
         }
     }
     Ok(())
 }
 
-fn visit_raw_identifier<'a>(
+pub(in crate::analyzer_stream) fn visit_raw_identifier<'a>(
     raw: &'a str,
     previous: Option<&str>,
     analyzer: &'a SearchAnalyzerLexicon,
     control: Control<'_>,
     mut emit: impl FnMut(Text<'a>, bool) -> Result<()>,
-) -> Result<Option<Text<'a>>> {
+) -> Result<RawIdentifierTail<'a>> {
     let parts = part_slices(raw);
     if let Some(previous) = previous
         && let Some(first) = parts.clone().next()
@@ -300,7 +309,7 @@ pub(super) fn identifier_tokens(raw: &str, analyzer: &SearchAnalyzerLexicon) -> 
         return Vec::new();
     }
     let mut tokens = TokenSequence::default();
-    visit_identifier_tokens(
+    let _ = visit_identifier_tokens(
         raw,
         part_slices(raw),
         analyzer,
@@ -343,7 +352,7 @@ fn visit_identifier_tokens<'a>(
     analyzer: &'a SearchAnalyzerLexicon,
     control: Control<'_>,
     emit: impl FnMut(Text<'a>) -> Result<()>,
-) -> Result<Option<Text<'a>>> {
+) -> Result<RawIdentifierTail<'a>> {
     let mut tokens = TokenEmitter::new(analyzer, control, emit);
     let max_alias = analyzer.max_alias_input_bytes() as u64;
     let skip_raw = control
@@ -386,8 +395,10 @@ fn visit_identifier_tokens<'a>(
     }
     // Replay boundaries to retain the historical parts-before-pairs order
     // without keeping an owned vector of every part.
+    let mut has_parts = false;
     let mut previous = None::<Text<'_>>;
     for part in parts {
+        has_parts = true;
         let too_long_for_phrase = control
             .skip_term_bytes_above
             .is_some_and(|limit| lowercased_exceeds_bytes(part, limit.get().max(max_alias)));
@@ -421,7 +432,13 @@ fn visit_identifier_tokens<'a>(
         }
         previous = Some(part);
     }
-    Ok(previous)
+    if !has_parts {
+        Ok(RawIdentifierTail::Empty)
+    } else if let Some(last) = previous {
+        Ok(RawIdentifierTail::Part(last))
+    } else {
+        Ok(RawIdentifierTail::Skipped)
+    }
 }
 
 fn lowercase_is_identity(text: &str) -> bool {

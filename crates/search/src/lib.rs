@@ -4984,13 +4984,17 @@ impl SearchIndex {
                         candidate.id
                     ))
                 })?;
-            let (matched_terms, matched_spans) = query_matches_bounded(
+            let (matched_terms, matched_spans) = query_matches_bounded_with_control(
                 &query_terms,
                 document,
                 &self.analyzer_lexicon,
                 usize::MAX,
                 u64::MAX,
                 0,
+                analyzer_stream::Control {
+                    skip_term_bytes_above: self.lexical_config.skip_term_bytes_above(),
+                    ..analyzer_stream::Control::default()
+                },
             )
             .expect("unbounded matched-span collection cannot exhaust its admission limit");
             hits.push(SearchHit {
@@ -8150,6 +8154,7 @@ fn matched_query_spans(
 ///
 /// Up to `max_spans` spans are kept while still collecting every matched term;
 /// admitted spans remain bounded by `max_bytes` minus `used_bytes`.
+#[cfg(test)]
 fn query_matches_bounded(
     query_terms: &BTreeSet<String>,
     document: &SearchDocument,
@@ -8158,6 +8163,26 @@ fn query_matches_bounded(
     max_bytes: u64,
     used_bytes: u64,
 ) -> Result<(Vec<String>, Vec<SearchMatchedSpan>)> {
+    query_matches_bounded_with_control(
+        query_terms,
+        document,
+        analyzer_lexicon,
+        max_spans,
+        max_bytes,
+        used_bytes,
+        analyzer_stream::Control::default(),
+    )
+}
+
+fn query_matches_bounded_with_control(
+    query_terms: &BTreeSet<String>,
+    document: &SearchDocument,
+    analyzer_lexicon: &SearchAnalyzerLexicon,
+    max_spans: usize,
+    max_bytes: u64,
+    used_bytes: u64,
+    control: analyzer_stream::Control<'_>,
+) -> Result<(Vec<String>, Vec<SearchMatchedSpan>)> {
     let mut terms = BTreeSet::new();
     let mut spans = Vec::new();
     let mut span_bytes = 0u64;
@@ -8165,7 +8190,7 @@ fn query_matches_bounded(
         query_terms,
         document,
         analyzer_lexicon,
-        analyzer_stream::Control::default(),
+        control,
         |term| {
             terms.insert(term);
             Ok(())

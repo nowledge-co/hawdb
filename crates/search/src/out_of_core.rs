@@ -4848,7 +4848,7 @@ impl SearchOutOfCoreReader {
             } else {
                 0.0
             };
-            let matched = context.output_memory.matches(
+            let matched = context.output_memory.matches_with_term_limit(
                 if matches {
                     context.query_terms
                 } else {
@@ -4865,6 +4865,7 @@ impl SearchOutOfCoreReader {
                     bytes: self.config.max_matched_span_bytes.get(),
                     used: matched_span_bytes,
                 },
+                self.lexical_term_policy.skip_term_bytes_above(),
             )?;
             let matched_spans = matched.spans;
             matched_span_count = matched_span_count.saturating_add(matched_spans.len());

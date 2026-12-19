@@ -107,7 +107,7 @@ impl IdentifierBuffer {
         let raw = std::str::from_utf8(&self.bytes).expect("identifier assembled from characters");
         let mut seen = Dedup::new();
         let mut in_phrase = true;
-        let last = visit_raw_identifier(
+        match visit_raw_identifier(
             raw,
             previous.as_ref().map(Term::as_str),
             analyzer,
@@ -129,9 +129,10 @@ impl IdentifierBuffer {
                 }
                 Ok(())
             },
-        )?;
-        if let Some(last) = last {
-            *previous = Some(last.materialize(control)?);
+        )? {
+            RawIdentifierTail::Empty => {}
+            RawIdentifierTail::Skipped => *previous = None,
+            RawIdentifierTail::Part(last) => *previous = Some(last.materialize(control)?),
         }
         drop(seen);
         self.bytes.clear();

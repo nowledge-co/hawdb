@@ -19,6 +19,7 @@ pub(super) struct Scorer<'a> {
     frequencies: Vec<usize>,
     document_count: usize,
     average_document_len: f64,
+    skip_term_bytes_above: Option<std::num::NonZeroU64>,
 }
 
 /// Fits a resident query to the analyzed and scored-term caps. Document
@@ -92,6 +93,7 @@ impl<'a> Scorer<'a> {
             frequencies: vec![0; terms.len()],
             document_count: 0,
             average_document_len: 0.0,
+            skip_term_bytes_above: control.skip_term_bytes_above,
         };
         let mut total_len = 0;
         for document in documents {
@@ -112,14 +114,6 @@ impl<'a> Scorer<'a> {
             scorer.average_document_len = total_len as f64 / scorer.document_count as f64;
         }
         Ok(scorer)
-    }
-
-    fn count(
-        &mut self,
-        document: &SearchDocument,
-        analyzer: &SearchAnalyzerLexicon,
-    ) -> Result<usize> {
-        self.count_with_control(document, analyzer, Control::default())
     }
 
     fn count_with_control(
@@ -146,7 +140,14 @@ impl<'a> Scorer<'a> {
         if self.query_terms.is_empty() || self.document_count == 0 {
             return Ok(0.0);
         }
-        let document_len = self.count(document, analyzer)?;
+        let document_len = self.count_with_control(
+            document,
+            analyzer,
+            Control {
+                skip_term_bytes_above: self.skip_term_bytes_above,
+                ..Control::default()
+            },
+        )?;
         if document_len == 0 {
             return Ok(0.0);
         }
