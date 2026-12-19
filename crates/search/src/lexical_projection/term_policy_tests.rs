@@ -132,7 +132,7 @@ fn term_policy_query_and_delta_exact_memory_boundaries() {
         .map(|block| block.length)
         .max()
         .unwrap()
-        + blocks.iter().map(|block| block.length).max().unwrap() * 4
+        + blocks.iter().map(|block| block.length).max().unwrap() * 2
         + blocks
             .iter()
             .map(|block| u64::from(block.entry_count))

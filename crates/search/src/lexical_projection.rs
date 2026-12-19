@@ -2189,40 +2189,57 @@ impl LexicalProjectionReader {
         // Encoded bytes are shared by every term cursor. Decoded postings stay
         // private because cursors can advance through different frames.
         let encoded_block_bytes = self.statistics_block_bytes(&ranges);
-        let admitted_stream_bytes = encoded_block_bytes.saturating_mul(4).saturating_add(
-            document_mapping_bytes.saturating_add(
-                query_terms.iter().map(query_term).zip(&ranges).fold(
-                    0u64,
-                    |bytes, (term, range)| {
-                        let (max_entries, references) = self
-                            .posting_blocks_in(range.clone())
-                            .iter()
-                            .fold((0u64, 0u64), |(entries, count), block| {
-                                (
-                                    entries.max(u64::from(block.entry_count)),
-                                    count.saturating_add(1),
-                                )
-                            });
-                        // Reserve actual validated posting and document block extents,
-                        // old/new decoded Vec capacity during block transitions,
-                        // decoded ordinal/frequency buffers, pointer-vector growth,
-                        // and retained query term copies.
-                        bytes
-                            .saturating_add(
-                                max_entries
-                                    .saturating_mul(4 * std::mem::size_of::<QueryPosting>() as u64),
-                            )
-                            .saturating_add(
-                                references.saturating_mul(
-                                    2 * std::mem::size_of::<&BlockDescriptor>() as u64,
-                                ),
-                            )
-                            .saturating_add((term.len() as u64).saturating_mul(3))
-                            .saturating_add(32)
-                    },
-                ),
-            ),
-        );
+        // Bound simultaneous decoded postings across active streams by the tighter
+        // of (a) per-term single-block/df caps and (b) the total postings across
+        // all distinct physical blocks covered by the query, avoiding O(terms * block_entries)
+        // over-reservation when many query terms share one ~1 MiB posting block.
+        let mut per_term_cap = 0u64;
+        let mut per_term_overhead = 0u64;
+        for (term, range) in query_terms.iter().map(query_term).zip(&ranges) {
+            let (max_entries, references) = self.posting_blocks_in(range.clone()).iter().fold(
+                (0u64, 0u64),
+                |(entries, count), block| {
+                    (
+                        entries.max(u64::from(block.entry_count)),
+                        count.saturating_add(1),
+                    )
+                },
+            );
+            let term_cap = match global_statistics {
+                Some(statistics) => max_entries.min(statistics.document_frequency(term)),
+                None => max_entries,
+            };
+            per_term_cap = per_term_cap.saturating_add(term_cap);
+            per_term_overhead = per_term_overhead
+                .saturating_add(
+                    references.saturating_mul(2 * std::mem::size_of::<&BlockDescriptor>() as u64),
+                )
+                .saturating_add((term.len() as u64).saturating_mul(3))
+                .saturating_add(32);
+        }
+        let mut sorted_ranges: Vec<(usize, usize)> =
+            ranges.iter().map(|r| (r.start, r.end)).collect();
+        sorted_ranges.sort_unstable();
+        let mut distinct_block_entries = 0u64;
+        let mut visited_block = 0usize;
+        for (start, end) in sorted_ranges {
+            let from = start.max(visited_block);
+            if from < end {
+                for block in &self.manifest.blocks[from..end] {
+                    distinct_block_entries =
+                        distinct_block_entries.saturating_add(u64::from(block.entry_count));
+                }
+                visited_block = end;
+            }
+        }
+        let decoded_entry_slots = per_term_cap.min(distinct_block_entries);
+        let admitted_stream_bytes = encoded_block_bytes
+            .saturating_mul(2)
+            .saturating_add(document_mapping_bytes)
+            .saturating_add(
+                decoded_entry_slots.saturating_mul(4 * std::mem::size_of::<QueryPosting>() as u64),
+            )
+            .saturating_add(per_term_overhead);
         if admitted_stream_bytes > self.config.query_memory_bytes.get() {
             return Err(self.query_memory_error(
                 "lexical query streams",
@@ -2242,14 +2259,12 @@ impl LexicalProjectionReader {
                 let mut bytes = usize::try_from(admitted_stream_bytes).map_err(|_| {
                     HawDBError::Execution("lexical query workspace exceeds address space".into())
                 })?;
-                // Keep room for encoded document-block transitions. IDs borrow
-                // this storage; only the score collector retains owned copies.
+                // Keep room for encoded document-block transitions (`Vec::resize`
+                // growth up to 2x across `document_mapping_bytes` + this slot).
                 let document_bytes = usize::try_from(document_mapping_bytes).map_err(|_| {
                     HawDBError::Execution("lexical document block exceeds address space".into())
                 })?;
-                for _ in 0..3 {
-                    bytes = checked_add(bytes, document_bytes)?;
-                }
+                bytes = checked_add(bytes, document_bytes)?;
                 for _ in query_terms {
                     bytes = checked_add(bytes, 4 * MAP_ENTRY_BYTES)?;
                 }
@@ -4604,6 +4619,12 @@ fn decode_term_frames_with_spans(
 ) -> Result<usize> {
     output.clear();
     frames_out.clear();
+    let max_possible = payload.len().saturating_sub(offset).saturating_mul(3);
+    let reserve_entries = usize::try_from(document_frequency)
+        .unwrap_or(usize::MAX)
+        .min(max_possible);
+    output.reserve(reserve_entries);
+    frames_out.reserve(reserve_entries.div_ceil(posting_codec::BLOCK_LEN));
     let mut position = offset;
     let mut decoded_count = 0u32;
     let mut previous: Option<u64> = None;

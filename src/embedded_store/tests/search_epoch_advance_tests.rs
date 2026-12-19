@@ -194,7 +194,7 @@ fn create_corpus(handle: &EmbeddedStoreHandle) {
     let body = "imported memory text that a full checkpoint would rewrite ".repeat(8);
     handle
         .with_transaction(|transaction| {
-            for number in 0..300 {
+            for number in 0..450 {
                 transaction.query(&format!(
                     "CREATE (:Memory {{id: 'bulk{number:03}', title: 'bulk {number}', content: '{body}{number}', space_id: 'default'}})"
                 ))?;
@@ -320,7 +320,7 @@ fn resident_advance_is_metadata_only_verified_and_durable() {
             .projection_freshness
             .unwrap()
             .document_count,
-        303
+        453
     );
     assert_cleanup_verifies(&handle, &search);
     assert_eq!(projection_epochs(&handle), (Some(target), Some(target)));
@@ -961,7 +961,7 @@ fn externally_owned_kinds_allow_upsert_advance_but_refuse_deletes_and_non_owned_
             .unwrap();
     }
     // Seed large enough content files in the resident snapshot for `assert_metadata_only`.
-    let rows = (0..300)
+    let rows = (0..450)
         .map(|number| SearchProjectionRow {
             kind: SearchProjectionKind::Memory,
             external_id: format!("host{number:03}"),

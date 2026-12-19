@@ -647,3 +647,291 @@ fn pruned_query_fails_closed_on_corrupt_later_or_skipped_frame_with_valid_block_
     drop(reader);
     fs::remove_dir_all(root).unwrap();
 }
+
+#[test]
+fn wand_pruning_matches_exhaustive_across_multi_block_multi_frame_corpus() {
+    let root = projection_root("wand-multi-block-multi-frame");
+    let _ = fs::remove_dir_all(&root);
+    fs::create_dir_all(&root).unwrap();
+    let config = LexicalProjectionConfig {
+        target_block_bytes: NonZeroU64::new(32 * 1024).unwrap(),
+        max_block_bytes: NonZeroU64::new(64 * 1024).unwrap(),
+        pruning_min_postings: 128,
+        ..Default::default()
+    };
+    let documents: Vec<SearchDocument> = (0..1_536)
+        .map(|index| {
+            let mut body = String::from("common common ");
+            if index < 12 {
+                body.push_str("alpha alpha alpha alpha alpha beta beta beta beta rare ");
+            } else if index % 5 == 0 {
+                body.push_str("alpha beta ");
+            }
+            if index % 97 == 0 {
+                body.push_str("rare ");
+            }
+            // Add distinct terms per doc so the posting stream crosses multiple ~32 KiB blocks.
+            body.push_str(&format!("u{:04} v{:04}", index, index * 7));
+            document(&format!("doc-{index:05}"), "", &body)
+        })
+        .collect();
+    let analyzer = SearchAnalyzerLexicon::empty();
+    let reader = LexicalProjectionWriter::new(config)
+        .write(&root, 1, None, 11, 13, documents.iter(), &analyzer)
+        .unwrap();
+    let posting_blocks: Vec<_> = reader
+        .manifest
+        .blocks
+        .iter()
+        .filter(|b| b.kind == BlockKind::Postings)
+        .collect();
+    assert!(
+        posting_blocks.len() > 1,
+        "expected >1 posting block, got {}",
+        posting_blocks.len()
+    );
+    assert!(
+        posting_blocks.iter().any(|b| b.entry_count > 128),
+        "expected multi-frame posting block > 128 entries"
+    );
+    assert!(posting_blocks
+        .iter()
+        .all(|b| b.length <= config.max_block_bytes.get()));
+
+    let terms = BTreeSet::from([
+        "alpha".to_owned(),
+        "beta".to_owned(),
+        "common".to_owned(),
+        "rare".to_owned(),
+    ]);
+    let delta = LexicalMiniDelta::default();
+    let exhaustive = reader
+        .score_terms_with_stable_filter(
+            &terms,
+            ScoringInputs {
+                delta: &delta,
+                max_term_bytes: reader.config.max_term_bytes,
+                retained_score_limit: Some(10),
+                complete_candidate_limit: None,
+                global_statistics: None,
+                prune_blocks: false,
+                context: None,
+                posting_cache: None,
+            },
+            |_| Ok(true),
+        )
+        .unwrap();
+    let pruned = reader
+        .score_terms_with_stable_filter(
+            &terms,
+            ScoringInputs {
+                delta: &delta,
+                max_term_bytes: reader.config.max_term_bytes,
+                retained_score_limit: Some(10),
+                complete_candidate_limit: None,
+                global_statistics: None,
+                prune_blocks: true,
+                context: None,
+                posting_cache: None,
+            },
+            |_| Ok(true),
+        )
+        .unwrap();
+    assert_eq!(pruned.report.scores, exhaustive.report.scores);
+    assert!(pruned.report.blocks_skipped > 0);
+    assert!(pruned.report.postings_visited < exhaustive.report.postings_visited);
+
+    let full = reader.score(&terms, &delta, None, |_| Ok(true)).unwrap();
+    let corpus = crate::TextCorpusStats::from_documents(documents.iter(), &analyzer);
+    for doc in &documents {
+        let expected = crate::bm25_score(&terms, doc, &corpus, &analyzer);
+        assert_eq!(full.scores[&doc.id].to_bits(), expected.to_bits());
+    }
+
+    drop(reader);
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn reader_opens_legacy_128_posting_blocks_and_mixed_old_new_blocks_without_version_bump() {
+    use std::io::Write;
+
+    let root = projection_root("mixed-old-new-blocks");
+    let _ = fs::remove_dir_all(&root);
+    fs::create_dir_all(&root).unwrap();
+    let documents: Vec<SearchDocument> = (0..512)
+        .map(|index| {
+            let mut body = String::from("beta ");
+            if index < 200 {
+                body.push_str("alpha alpha ");
+            }
+            if index < 16 {
+                body.push_str("gamma gamma gamma gamma ");
+            }
+            document(&format!("doc-{index:05}"), "", &body)
+        })
+        .collect();
+    let analyzer = SearchAnalyzerLexicon::empty();
+    let reader = LexicalProjectionWriter::new(LexicalProjectionConfig::default())
+        .write(&root, 1, None, 11, 13, documents.iter(), &analyzer)
+        .unwrap();
+
+    // Decode the valid postings emitted by the writer, then rewrite the posting
+    // blocks in search_lexical.1.hawdb so that:
+    // - blocks 1 & 2 are legacy <=128-posting blocks (128 postings each)
+    // - block 3 is a multi-frame block with df > 128 ("beta" df=512, etc.)
+    // while retaining the exact document block and manifest counts/digests.
+    let artifact_path = root.join(artifact_file(1));
+    let original_artifact = fs::read(&artifact_path).unwrap();
+    let mut all_postings = Vec::new();
+    for block in reader
+        .manifest
+        .blocks
+        .iter()
+        .filter(|b| b.kind == BlockKind::Postings)
+    {
+        let slice =
+            &original_artifact[block.offset as usize..(block.offset + block.length) as usize];
+        decode_posting_block(
+            slice,
+            1,
+            block,
+            reader.config.max_term_bytes.get(),
+            |posting| {
+                all_postings.push(posting);
+                Ok(())
+            },
+        )
+        .unwrap();
+    }
+    assert!(all_postings.len() > 512);
+
+    let doc_blocks: Vec<BlockDescriptor> = reader
+        .manifest
+        .blocks
+        .iter()
+        .filter(|b| b.kind == BlockKind::Documents)
+        .cloned()
+        .collect();
+    let doc_end = doc_blocks
+        .iter()
+        .map(|b| (b.offset + b.length) as usize)
+        .max()
+        .unwrap();
+    let mut new_artifact = original_artifact[..doc_end].to_vec();
+    let mut new_blocks = doc_blocks;
+    let base_block_id = new_blocks.len() as u64;
+    let mut offset = doc_end as u64;
+
+    // Block 1 (legacy 128-posting block) + Block 2 (legacy 128-posting block) +
+    // Block 3 (new multi-frame block covering remaining postings, including beta df=512).
+    let mut posting_bytes = 0u64;
+    for (idx, chunk) in [
+        &all_postings[..128],
+        &all_postings[128..256],
+        &all_postings[256..],
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mut block_buf = Vec::new();
+        let mut descriptor = block_encoding::write_block(
+            &mut block_buf,
+            1,
+            base_block_id + idx as u64,
+            offset,
+            u64::MAX,
+            block_encoding::Entries::Postings(chunk),
+        )
+        .unwrap();
+        descriptor.checksum = checksum(&block_buf);
+        posting_bytes += descriptor.length;
+        offset += descriptor.length;
+        new_artifact.extend_from_slice(&block_buf);
+        new_blocks.push(descriptor);
+    }
+
+    let mut file = fs::File::create(&artifact_path).unwrap();
+    file.write_all(&new_artifact).unwrap();
+    file.sync_all().unwrap();
+
+    let mut manifest = reader.manifest.clone();
+    manifest.blocks = new_blocks;
+    manifest.artifact_len = new_artifact.len() as u64;
+    manifest.artifact_checksum = checksum(&new_artifact);
+    manifest.posting_bytes = posting_bytes;
+    let manifest_bytes = manifest
+        .encode(LexicalProjectionConfig::default().max_manifest_bytes.get())
+        .unwrap();
+    let manifest_path = root.join(MANIFEST_FILE);
+    let mut mfile = fs::File::create(&manifest_path).unwrap();
+    mfile.write_all(&manifest_bytes).unwrap();
+    mfile.sync_all().unwrap();
+    drop(reader);
+
+    // Reopen with default min-reader compatibility (no format/layout change)
+    // and intra-block WAND pruning enabled at 128 postings.
+    let reopen_config = LexicalProjectionConfig {
+        pruning_min_postings: 128,
+        ..Default::default()
+    };
+    let reopened = LexicalProjectionReader::load(&root, None, 11, 13, reopen_config)
+        .unwrap()
+        .unwrap();
+    assert_eq!(reopened.manifest.format, manifest.format);
+    assert_eq!(reopened.manifest.layout, manifest.layout);
+
+    let terms = BTreeSet::from(["alpha".to_owned(), "beta".to_owned(), "gamma".to_owned()]);
+    let stats = reopened
+        .query_statistics(&terms, reopened.config.max_term_bytes)
+        .unwrap();
+    assert_eq!(stats.document_frequency("alpha"), 200);
+    assert_eq!(stats.document_frequency("beta"), 512);
+    assert_eq!(stats.document_frequency("gamma"), 16);
+
+    let delta = LexicalMiniDelta::default();
+    let exhaustive = reopened
+        .score_terms_with_stable_filter(
+            &terms,
+            ScoringInputs {
+                delta: &delta,
+                max_term_bytes: reopened.config.max_term_bytes,
+                retained_score_limit: Some(10),
+                complete_candidate_limit: None,
+                global_statistics: None,
+                prune_blocks: false,
+                context: None,
+                posting_cache: None,
+            },
+            |_| Ok(true),
+        )
+        .unwrap();
+    let pruned = reopened
+        .score_terms_with_stable_filter(
+            &terms,
+            ScoringInputs {
+                delta: &delta,
+                max_term_bytes: reopened.config.max_term_bytes,
+                retained_score_limit: Some(10),
+                complete_candidate_limit: None,
+                global_statistics: None,
+                prune_blocks: true,
+                context: None,
+                posting_cache: None,
+            },
+            |_| Ok(true),
+        )
+        .unwrap();
+    assert_eq!(pruned.report.scores, exhaustive.report.scores);
+    assert!(pruned.report.blocks_skipped > 0);
+
+    let full = reopened.score(&terms, &delta, None, |_| Ok(true)).unwrap();
+    let corpus = crate::TextCorpusStats::from_documents(documents.iter(), &analyzer);
+    for doc in &documents {
+        let expected = crate::bm25_score(&terms, doc, &corpus, &analyzer);
+        assert_eq!(full.scores[&doc.id].to_bits(), expected.to_bits());
+    }
+
+    drop(reopened);
+    fs::remove_dir_all(root).unwrap();
+}

@@ -12,6 +12,19 @@ fn dictionary_fixture(
     Vec<SearchDocument>,
     BTreeSet<String>,
 ) {
+    dictionary_fixture_with_config(root, count, width, LexicalProjectionConfig::default())
+}
+
+fn dictionary_fixture_with_config(
+    root: &OwnedDirectory,
+    count: usize,
+    width: usize,
+    config: LexicalProjectionConfig,
+) -> (
+    Arc<LexicalProjectionReader>,
+    Vec<SearchDocument>,
+    BTreeSet<String>,
+) {
     let terms = (0..width)
         .map(|index| {
             format!(
@@ -25,7 +38,7 @@ fn dictionary_fixture(
     let documents = (0..count)
         .map(|index| document(&format!("doc-{index:08}"), "", words[index % width]))
         .collect::<Vec<_>>();
-    let reader = LexicalProjectionWriter::new(LexicalProjectionConfig::default())
+    let reader = LexicalProjectionWriter::new(config)
         .write(
             &root.0,
             1,
@@ -106,7 +119,11 @@ fn lexical_query_verifies_each_shared_dictionary_once() {
 fn shared_dictionary_hits_allocate_nothing_and_eviction_reuses_the_block_vec() {
     let _serial = crate::test_allocation::serial();
     let root = OwnedDirectory::new("dictionary-eviction");
-    let (reader, _, _) = dictionary_fixture(&root, 256, 4);
+    let config = LexicalProjectionConfig {
+        target_block_bytes: NonZeroU64::new(4096).unwrap(),
+        ..Default::default()
+    };
+    let (reader, _, _) = dictionary_fixture_with_config(&root, 256, 4, config);
     let first = reader.posting_blocks("wordaax").next().unwrap();
     let second = reader.posting_blocks("wordacx").next().unwrap();
     assert_ne!(first.block_id, second.block_id);
