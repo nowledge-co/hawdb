@@ -909,12 +909,10 @@ fn controlled_unshared_node_update_borrows_index_inputs_without_copying_wide_pay
         if scenario == 1 {
             assert_eq!(store.composite_property_index.len(), 1);
             let (_, key) = store.composite_property_index.keys().next().unwrap();
+            assert_eq!(key.properties.as_ref(), &["rank", "category"]);
             assert_eq!(
-                key,
-                &vec![
-                    ("rank".into(), Value::Int(1)),
-                    ("category".into(), Value::String("small".into()))
-                ]
+                key.values,
+                vec![Value::Int(1), Value::String("small".into())]
             );
         }
         assert_eq!(admission.memory_report().live_accounted_bytes, 0);

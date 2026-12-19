@@ -2164,8 +2164,17 @@ impl GraphStore {
         label_id: LabelId,
         predicates: &[(String, Value)],
     ) -> Vec<&'a NodeRecord> {
+        let properties = predicates
+            .iter()
+            .map(|(property, _)| property.clone())
+            .collect::<Vec<_>>();
+        let values = predicates
+            .iter()
+            .map(|(_, value)| value.clone())
+            .collect::<Vec<_>>();
+        let key = crate::graph_index::CompositePropertyKey::new(Arc::from(properties), values);
         self.composite_property_index
-            .get(&(label_id, predicates.to_vec()))
+            .get(&(label_id, key))
             .into_iter()
             .flat_map(|node_ids| node_ids.iter())
             .filter_map(|node_id| self.nodes.get(node_id))
@@ -2623,7 +2632,18 @@ impl GraphStore {
         if self.nodes.is_empty() {
             return Ok(GraphScanControl::Continue);
         }
-        let key = (label_id, predicates.to_vec());
+        let properties = predicates
+            .iter()
+            .map(|(property, _)| property.clone())
+            .collect::<Vec<_>>();
+        let values = predicates
+            .iter()
+            .map(|(_, value)| value.clone())
+            .collect::<Vec<_>>();
+        let key = (
+            label_id,
+            crate::graph_index::CompositePropertyKey::new(Arc::from(properties), values),
+        );
         let Some(node_ids) = self.composite_property_index.get(&key) else {
             return Ok(GraphScanControl::Continue);
         };
@@ -2657,22 +2677,74 @@ impl GraphStore {
         if self.nodes.is_empty() {
             return Ok(GraphScanControl::Continue);
         }
-        let make_bound = |property: String, value: Value| {
-            let mut key = Vec::with_capacity(seek.equality_prefix.len() + 1);
-            key.extend(seek.equality_prefix.iter().cloned());
-            key.push((property, value));
-            (label_id, key)
-        };
-        let mut successor_property = String::with_capacity(seek.range_property.len() + 1);
-        successor_property.push_str(&seek.range_property);
-        successor_property.push('\0');
-        let mut visit_range = |first: (LabelId, Vec<(String, Value)>),
-                               last: (LabelId, Vec<(String, Value)>)|
+        let prefix_values = seek
+            .equality_prefix
+            .iter()
+            .map(|(_, value)| value.clone())
+            .collect::<Vec<_>>();
+        let prefix_len = prefix_values.len();
+        let target_properties = seek.index_properties.as_slice();
+        let mut visit_range = |lower_range_value: Option<Value>,
+                               upper_range_value: Option<Value>|
          -> Result<GraphScanControl> {
+            let ge_lower =
+                |(candidate_label, key): &(LabelId, crate::graph_index::CompositePropertyKey)| {
+                    match candidate_label
+                        .cmp(&label_id)
+                        .then_with(|| key.properties.as_ref().cmp(target_properties))
+                    {
+                        std::cmp::Ordering::Less => false,
+                        std::cmp::Ordering::Greater => true,
+                        std::cmp::Ordering::Equal => {
+                            let cmp_prefix = key.values.len().min(prefix_len);
+                            match key.values[..cmp_prefix].cmp(&prefix_values[..cmp_prefix]) {
+                                std::cmp::Ordering::Less => false,
+                                std::cmp::Ordering::Greater => true,
+                                std::cmp::Ordering::Equal => {
+                                    if key.values.len() < prefix_len {
+                                        return false;
+                                    }
+                                    match (&lower_range_value, key.values.get(prefix_len)) {
+                                        (None, _) => true,
+                                        (Some(_), None) => false,
+                                        (Some(lo), Some(v)) => v >= lo,
+                                    }
+                                }
+                            }
+                        }
+                    }
+                };
+            let le_upper =
+                |(candidate_label, key): &(LabelId, crate::graph_index::CompositePropertyKey)| {
+                    match candidate_label
+                        .cmp(&label_id)
+                        .then_with(|| key.properties.as_ref().cmp(target_properties))
+                    {
+                        std::cmp::Ordering::Less => true,
+                        std::cmp::Ordering::Greater => false,
+                        std::cmp::Ordering::Equal => {
+                            let cmp_prefix = key.values.len().min(prefix_len);
+                            match key.values[..cmp_prefix].cmp(&prefix_values[..cmp_prefix]) {
+                                std::cmp::Ordering::Less => true,
+                                std::cmp::Ordering::Greater => false,
+                                std::cmp::Ordering::Equal => {
+                                    if key.values.len() < prefix_len {
+                                        return true;
+                                    }
+                                    match (&upper_range_value, key.values.get(prefix_len)) {
+                                        (None, _) => true,
+                                        (Some(_), None) => true,
+                                        (Some(hi), Some(v)) => v <= hi,
+                                    }
+                                }
+                            }
+                        }
+                    }
+                };
             for ((candidate_label, key), node_ids) in
-                self.composite_property_index.range(&first, &last)
+                self.composite_property_index.range_by(ge_lower, le_upper)
             {
-                if *candidate_label != label_id || key.len() != seek.index_properties.len() {
+                if *candidate_label != label_id || key.values.len() != seek.index_properties.len() {
                     continue;
                 }
                 for node_id in node_ids.iter() {
@@ -2701,38 +2773,27 @@ impl GraphStore {
                     return Ok(GraphScanControl::Continue);
                 }
                 visit_range(
-                    make_bound(seek.range_property.clone(), Value::String(lo.clone())),
-                    make_bound(seek.range_property.clone(), Value::String(hi.clone())),
+                    Some(Value::String(lo.clone())),
+                    Some(Value::String(hi.clone())),
                 )
             }
-            (Some(Value::String(lo)), None) => visit_range(
-                make_bound(seek.range_property.clone(), Value::String(lo.clone())),
-                make_bound(successor_property, Value::Null),
-            ),
+            (Some(Value::String(lo)), None) => visit_range(Some(Value::String(lo.clone())), None),
             (None, Some(Value::String(hi))) => visit_range(
-                make_bound(seek.range_property.clone(), Value::String(String::new())),
-                make_bound(seek.range_property.clone(), Value::String(hi.clone())),
+                Some(Value::String(String::new())),
+                Some(Value::String(hi.clone())),
             ),
             (Some(Value::Int(lo)), Some(Value::Int(hi))) => {
                 if lo > hi {
                     return Ok(GraphScanControl::Continue);
                 }
-                if visit_range(
-                    make_bound(seek.range_property.clone(), Value::Int(*lo)),
-                    make_bound(seek.range_property.clone(), Value::Int(*hi)),
-                )? == GraphScanControl::Stop
+                if visit_range(Some(Value::Int(*lo)), Some(Value::Int(*hi)))?
+                    == GraphScanControl::Stop
                 {
                     return Ok(GraphScanControl::Stop);
                 }
                 if visit_range(
-                    make_bound(
-                        seek.range_property.clone(),
-                        Value::Float((*lo as f64).next_down()),
-                    ),
-                    make_bound(
-                        seek.range_property.clone(),
-                        Value::Float((*hi as f64).next_up()),
-                    ),
+                    Some(Value::Float((*lo as f64).next_down())),
+                    Some(Value::Float((*hi as f64).next_up())),
                 )? == GraphScanControl::Stop
                 {
                     return Ok(GraphScanControl::Stop);
@@ -2741,56 +2802,34 @@ impl GraphStore {
                     hawdb_core::Decimal::new(i128::from(*lo), 0).expect("i64 fits decimal");
                 let hi_dec =
                     hawdb_core::Decimal::new(i128::from(*hi), 0).expect("i64 fits decimal");
-                visit_range(
-                    make_bound(seek.range_property.clone(), Value::Decimal(lo_dec)),
-                    make_bound(seek.range_property.clone(), Value::Decimal(hi_dec)),
-                )
+                visit_range(Some(Value::Decimal(lo_dec)), Some(Value::Decimal(hi_dec)))
             }
             (Some(Value::Int(lo)), None) => {
-                if visit_range(
-                    make_bound(seek.range_property.clone(), Value::Int(*lo)),
-                    make_bound(seek.range_property.clone(), Value::Int(i64::MAX)),
-                )? == GraphScanControl::Stop
+                if visit_range(Some(Value::Int(*lo)), Some(Value::Int(i64::MAX)))?
+                    == GraphScanControl::Stop
                 {
                     return Ok(GraphScanControl::Stop);
                 }
                 if visit_range(
-                    make_bound(
-                        seek.range_property.clone(),
-                        Value::Float((*lo as f64).next_down()),
-                    ),
-                    make_bound(
-                        seek.range_property.clone(),
-                        Value::Float(f64::from_bits(0x7fff_ffff_ffff_ffff)),
-                    ),
+                    Some(Value::Float((*lo as f64).next_down())),
+                    Some(Value::Float(f64::from_bits(0x7fff_ffff_ffff_ffff))),
                 )? == GraphScanControl::Stop
                 {
                     return Ok(GraphScanControl::Stop);
                 }
                 let lo_dec =
                     hawdb_core::Decimal::new(i128::from(*lo), 0).expect("i64 fits decimal");
-                visit_range(
-                    make_bound(seek.range_property.clone(), Value::Decimal(lo_dec)),
-                    make_bound(successor_property, Value::Null),
-                )
+                visit_range(Some(Value::Decimal(lo_dec)), None)
             }
             (None, Some(Value::Int(hi))) => {
-                if visit_range(
-                    make_bound(seek.range_property.clone(), Value::Int(i64::MIN)),
-                    make_bound(seek.range_property.clone(), Value::Int(*hi)),
-                )? == GraphScanControl::Stop
+                if visit_range(Some(Value::Int(i64::MIN)), Some(Value::Int(*hi)))?
+                    == GraphScanControl::Stop
                 {
                     return Ok(GraphScanControl::Stop);
                 }
                 if visit_range(
-                    make_bound(
-                        seek.range_property.clone(),
-                        Value::Float(f64::from_bits(u64::MAX)),
-                    ),
-                    make_bound(
-                        seek.range_property.clone(),
-                        Value::Float((*hi as f64).next_up()),
-                    ),
+                    Some(Value::Float(f64::from_bits(u64::MAX))),
+                    Some(Value::Float((*hi as f64).next_up())),
                 )? == GraphScanControl::Stop
                 {
                     return Ok(GraphScanControl::Stop);
@@ -2799,15 +2838,9 @@ impl GraphStore {
                     .expect("min decimal");
                 let hi_dec =
                     hawdb_core::Decimal::new(i128::from(*hi), 0).expect("i64 fits decimal");
-                visit_range(
-                    make_bound(seek.range_property.clone(), Value::Decimal(min_dec)),
-                    make_bound(seek.range_property.clone(), Value::Decimal(hi_dec)),
-                )
+                visit_range(Some(Value::Decimal(min_dec)), Some(Value::Decimal(hi_dec)))
             }
-            _ => visit_range(
-                make_bound(seek.range_property.clone(), Value::Null),
-                make_bound(successor_property, Value::Null),
-            ),
+            _ => visit_range(None, None),
         }
     }
 

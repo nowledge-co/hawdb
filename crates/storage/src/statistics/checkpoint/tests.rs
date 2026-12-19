@@ -246,6 +246,8 @@ fn checkpoint_units_statistics_index_samples_cover_scalar_composite_and_skipped_
         catalog.get_or_create_composite_property_index(label, &["rank".into(), "scope".into()]);
     let mut scalar = NodePropertyIndex::default();
     let mut composite = CompositePropertyIndex::default();
+    let rank_scope: Arc<[String]> = Arc::from(["rank".into(), "scope".into()]);
+    let scope_rank: Arc<[String]> = Arc::from(["scope".into(), "rank".into()]);
     for id in 0..2048u64 {
         scalar
             .entry_or_default((label, "rank".into(), Value::Int((id % 512) as i64)))
@@ -256,19 +258,19 @@ fn checkpoint_units_statistics_index_samples_cover_scalar_composite_and_skipped_
         composite
             .entry_or_default((
                 label,
-                vec![
-                    ("rank".into(), Value::Int((id % 512) as i64)),
-                    ("scope".into(), Value::String("a".into())),
-                ],
+                CompositePropertyKey::new(
+                    Arc::clone(&rank_scope),
+                    vec![Value::Int((id % 512) as i64), Value::String("a".into())],
+                ),
             ))
             .insert(NodeId(id));
         composite
             .entry_or_default((
                 label,
-                vec![
-                    ("scope".into(), Value::String("a".into())),
-                    ("rank".into(), Value::Int(id as i64)),
-                ],
+                CompositePropertyKey::new(
+                    Arc::clone(&scope_rank),
+                    vec![Value::String("a".into()), Value::Int(id as i64)],
+                ),
             ))
             .insert(NodeId(id));
     }

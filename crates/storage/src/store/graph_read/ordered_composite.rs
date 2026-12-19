@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use super::*;
+use crate::graph_index::CompositePropertyKey;
 use crate::property_projection::CompositeOrder;
 use hawdb_core::access::CompositeOrderedSeek;
 use hawdb_core::ids::projected_value_allocation_bytes;
@@ -26,21 +27,18 @@ impl<I: DoubleEndedIterator> Iterator for Directed<I> {
     }
 }
 
-fn key_matches(key: &[(String, Value)], seek: &CompositeOrderedSeek) -> bool {
-    key.len() == seek.index_properties.len()
-        && key.iter().all(|(_, value)| !matches!(value, Value::Null))
+fn key_matches(key: &CompositePropertyKey, seek: &CompositeOrderedSeek) -> bool {
+    key.values.len() == seek.index_properties.len()
+        && key.properties.as_ref() == seek.index_properties.as_slice()
+        && key.values.iter().all(|value| !matches!(value, Value::Null))
         && key
-            .iter()
-            .zip(&seek.index_properties)
-            .all(|((name, _), expected)| name == expected)
-        && key
+            .values
             .iter()
             .zip(&seek.equality_prefix)
-            .all(|((_, value), (_, expected))| value == expected)
+            .all(|(value, (_, expected))| value == expected)
         && seek.after.as_ref().is_none_or(|after| {
-            let order = key[seek.equality_prefix.len()..]
+            let order = key.values[seek.equality_prefix.len()..]
                 .iter()
-                .map(|(_, value)| value)
                 .cmp(after.iter());
             if seek.descending {
                 order.is_lt()
@@ -51,10 +49,6 @@ fn key_matches(key: &[(String, Value)], seek: &CompositeOrderedSeek) -> bool {
 }
 
 fn key_bytes(seek: &CompositeOrderedSeek) -> usize {
-    let names = seek
-        .index_properties
-        .iter()
-        .fold(0usize, |total, name| total.saturating_add(name.len()));
     let prefix = seek
         .equality_prefix
         .iter()
@@ -66,47 +60,13 @@ fn key_bytes(seek: &CompositeOrderedSeek) -> usize {
     });
     seek.index_properties
         .len()
-        .saturating_mul(2 * std::mem::size_of::<(String, Value)>())
-        .saturating_add(names.saturating_mul(2))
-        .saturating_add(1)
-        .saturating_add(prefix.saturating_mul(2))
+        .saturating_mul(std::mem::size_of::<Value>())
+        .saturating_add(prefix)
         .saturating_add(after)
 }
 
-type CompositeBound = (LabelId, Vec<(String, Value)>);
-
-fn seek_bounds(label: LabelId, seek: &CompositeOrderedSeek) -> (CompositeBound, CompositeBound) {
-    let prefix = &seek.equality_prefix;
-    let mut first = Vec::with_capacity(seek.index_properties.len());
-    first.extend(prefix.iter().cloned());
-    let mut last = Vec::with_capacity(seek.index_properties.len());
-    last.extend(prefix.iter().cloned());
-    let property = &seek.index_properties[prefix.len()];
-    first.push((property.clone(), Value::Null));
-    // The property name sorts before its own NUL extension, irrespective of value.
-    let mut successor = String::with_capacity(property.len() + 1);
-    successor.push_str(property);
-    successor.push('\0');
-    last.push((successor, Value::Null));
-    if let Some(after) = &seek.after {
-        let target = if seek.descending {
-            &mut last
-        } else {
-            &mut first
-        };
-        target.truncate(prefix.len());
-        target.extend(
-            seek.index_properties[prefix.len()..]
-                .iter()
-                .cloned()
-                .zip(after.iter().cloned()),
-        );
-    }
-    ((label, first), (label, last))
-}
-
 fn compare_live_key(
-    key: &[(String, Value)],
+    key: &CompositePropertyKey,
     id: NodeId,
     canonical: &Value,
     canonical_id: NodeId,
@@ -117,8 +77,8 @@ fn compare_live_key(
         ));
     };
     Ok(key
+        .values
         .iter()
-        .map(|(_, value)| value)
         .cmp(values.iter())
         .then_with(|| id.cmp(&canonical_id)))
 }
@@ -182,10 +142,67 @@ impl GraphStore {
         let _key_memory = admission
             .scratch(key_bytes(seek))
             .map_err(canonical_segment_error)?;
-        let (first, last) = seek_bounds(label, seek);
-        let entries = self.composite_property_index.range(&first, &last).flat_map(
-            |((candidate_label, key), ids)| ids.iter().map(move |id| (*candidate_label, key, *id)),
-        );
+        let target_properties = seek.index_properties.as_slice();
+        let equality_prefix = seek.equality_prefix.as_slice();
+        let after_values = seek.after.as_deref();
+        let descending = seek.descending;
+        let cmp_prefix = |values: &[Value]| -> KeyOrdering {
+            for (value, (_, expected)) in values.iter().zip(equality_prefix.iter()) {
+                match value.cmp(expected) {
+                    KeyOrdering::Equal => continue,
+                    non_eq => return non_eq,
+                }
+            }
+            KeyOrdering::Equal
+        };
+        let ge_lower =
+            |(candidate_label, key): &(LabelId, CompositePropertyKey)| match candidate_label
+                .cmp(&label)
+                .then_with(|| key.properties.as_ref().cmp(target_properties))
+            {
+                KeyOrdering::Less => false,
+                KeyOrdering::Greater => true,
+                KeyOrdering::Equal => match cmp_prefix(&key.values) {
+                    KeyOrdering::Less => false,
+                    KeyOrdering::Greater => true,
+                    KeyOrdering::Equal => {
+                        if key.values.len() < prefix {
+                            return false;
+                        }
+                        if !descending && let Some(after) = after_values {
+                            return key.values[prefix..].cmp(after).is_gt();
+                        }
+                        true
+                    }
+                },
+            };
+        let le_upper =
+            |(candidate_label, key): &(LabelId, CompositePropertyKey)| match candidate_label
+                .cmp(&label)
+                .then_with(|| key.properties.as_ref().cmp(target_properties))
+            {
+                KeyOrdering::Less => true,
+                KeyOrdering::Greater => false,
+                KeyOrdering::Equal => match cmp_prefix(&key.values) {
+                    KeyOrdering::Less => true,
+                    KeyOrdering::Greater => false,
+                    KeyOrdering::Equal => {
+                        if key.values.len() < prefix {
+                            return true;
+                        }
+                        if descending && let Some(after) = after_values {
+                            return key.values[prefix..].cmp(after).is_lt();
+                        }
+                        true
+                    }
+                },
+            };
+        let entries = self
+            .composite_property_index
+            .range_by(ge_lower, le_upper)
+            .flat_map(|((candidate_label, key), ids)| {
+                ids.iter().map(move |id| (*candidate_label, key, *id))
+            });
         let mut live = Directed {
             input: entries,
             descending: seek.descending,
@@ -195,7 +212,7 @@ impl GraphStore {
         .filter(|(_, _, id)| !self.node_tombstones.contains(id))
         .filter_map(|(_, key, id)| self.nodes.get(&id).map(|node| (key, node)))
         .peekable();
-        let emit_live = |key: &[(String, Value)],
+        let emit_live = |key: &CompositePropertyKey,
                          node: &NodeRecord,
                          consumer: &mut dyn FnMut(AdmittedProjection) -> GraphScanControl|
          -> std::result::Result<
@@ -203,12 +220,7 @@ impl GraphStore {
             PersistentPropertyProjectionError,
         > {
             let selected = admission.live_selection(node, properties)?;
-            validate_node(
-                &selected.node,
-                label,
-                seek,
-                key.iter().map(|(_, value)| value),
-            )?;
+            validate_node(&selected.node, label, seek, key.values.iter())?;
             Ok(consumer(selected))
         };
         if let Some(reader) = &self.canonical_base {

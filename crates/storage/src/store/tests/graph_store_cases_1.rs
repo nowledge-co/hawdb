@@ -2137,6 +2137,84 @@ fn active_snapshot_detaches_only_the_mutated_property_posting_list() {
 }
 
 #[test]
+fn composite_property_index_shares_schema_arc_and_partitions_by_schema_without_interleaving() {
+    let mut catalog = Catalog::default();
+    let mut store = GraphStore::default();
+    let idx_created = store
+        .create_composite_property_index(
+            &mut catalog,
+            "Memory",
+            &["space_id".to_string(), "created_at".to_string()],
+        )
+        .unwrap();
+    let idx_updated = store
+        .create_composite_property_index(
+            &mut catalog,
+            "Memory",
+            &["space_id".to_string(), "updated_at".to_string()],
+        )
+        .unwrap();
+    let label_id = catalog.label_id("Memory").unwrap();
+
+    for i in 0..32i64 {
+        store
+            .create_node(
+                &mut catalog,
+                "Memory",
+                properties([
+                    ("space_id", Value::String("default".to_string())),
+                    ("created_at", Value::Int(i % 16)),
+                    ("updated_at", Value::Int(i % 8)),
+                ]),
+            )
+            .unwrap();
+    }
+
+    let keys: Vec<_> = store.composite_property_index.keys().collect();
+    assert_eq!(keys.len(), 16 + 8);
+    // Keys for ["space_id", "created_at"] must come strictly before ["space_id", "updated_at"]
+    // in one contiguous block, and every entry in each index must share the exact same Arc<[String]>.
+    let created_schema = &keys[0].1.properties;
+    assert_eq!(created_schema.as_ref(), &["space_id", "created_at"]);
+    for (candidate_label, key) in &keys[..16] {
+        assert_eq!(*candidate_label, label_id);
+        assert!(std::sync::Arc::ptr_eq(&key.properties, created_schema));
+    }
+    let updated_schema = &keys[16].1.properties;
+    assert_eq!(updated_schema.as_ref(), &["space_id", "updated_at"]);
+    for (candidate_label, key) in &keys[16..] {
+        assert_eq!(*candidate_label, label_id);
+        assert!(std::sync::Arc::ptr_eq(&key.properties, updated_schema));
+    }
+
+    let samples = crate::statistics::compute_index_statistics_samples(
+        &catalog,
+        &store.property_index,
+        &store.composite_property_index,
+    );
+    assert_eq!(
+        samples[&idx_created],
+        hawdb_core::IndexStatisticsSample::exact(32, 16)
+    );
+    assert_eq!(
+        samples[&idx_updated],
+        hawdb_core::IndexStatisticsSample::exact(32, 8)
+    );
+    assert_eq!(
+        store
+            .seek_nodes_by_composite_property(
+                label_id,
+                &[
+                    ("space_id".to_string(), Value::String("default".to_string())),
+                    ("created_at".to_string(), Value::Int(3)),
+                ],
+            )
+            .len(),
+        2
+    );
+}
+
+#[test]
 fn active_snapshot_detaches_only_the_mutated_map_page() {
     let mut catalog = Catalog::default();
     let mut store = GraphStore::in_memory();

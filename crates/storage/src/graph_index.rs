@@ -20,8 +20,27 @@ use crate::{
 };
 use hawdb_core::{LabelId, RelTypeId, Value};
 use std::collections::BTreeSet;
+use std::sync::Arc;
 
-pub type CompositePropertyKey = Vec<(String, Value)>;
+/// Composite property-index entry key partitioned by shared property-name schema
+/// (`Arc<[String]>`) followed by the tuple of indexed `Value`s.
+///
+/// Storing `properties` in a shared `Arc<[String]>` eliminates per-write
+/// property-name `String` clones, and ordering `properties` ahead of `values`
+/// keeps all entries of each composite index in one contiguous, non-interleaving
+/// B-tree range.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub struct CompositePropertyKey {
+    pub properties: Arc<[String]>,
+    pub values: Vec<Value>,
+}
+
+impl CompositePropertyKey {
+    pub fn new(properties: Arc<[String]>, values: Vec<Value>) -> Self {
+        Self { properties, values }
+    }
+}
+
 pub type NodeIdPostingList = CowSegment<BTreeSet<NodeId>>;
 pub type RelIdPropertyPostingList = CowSegment<BTreeSet<RelId>>;
 pub type NodePropertyIndex = CowSegmentedMap<(LabelId, String, Value), NodeIdPostingList>;
