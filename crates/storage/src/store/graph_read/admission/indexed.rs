@@ -4,13 +4,14 @@
 //! Merge resident scalar postings without retaining a result-sized ID set.
 
 use super::*;
+use crate::graph_index::{NodeIdPostingList, PropertyPostingIter};
 use crate::read_view::{AdmittedVec, GraphReadAdmission};
 use std::cmp::{Ordering, Reverse};
-use std::collections::{btree_set, BinaryHeap};
+use std::collections::BinaryHeap;
 
 struct PostingCursor<'a> {
     head: NodeId,
-    remaining: btree_set::Iter<'a, NodeId>,
+    remaining: PropertyPostingIter<'a, NodeId>,
 }
 
 impl PartialEq for PostingCursor<'_> {
@@ -39,12 +40,12 @@ fn work(admission: &ProjectionAdmission<'_>) -> Result<()> {
 }
 
 fn advance(
-    postings: &mut btree_set::Iter<'_, NodeId>,
+    postings: &mut PropertyPostingIter<'_, NodeId>,
     admission: &ProjectionAdmission<'_>,
 ) -> Result<Option<NodeId>> {
     // Charge attempts, including end-of-list, before touching the iterator.
     work(admission)?;
-    Ok(postings.next().copied())
+    Ok(postings.next())
 }
 
 impl GraphStore {
@@ -113,7 +114,7 @@ impl GraphStore {
         property: &str,
         value: &Value,
         admission: &ProjectionAdmission<'_>,
-    ) -> Result<Option<&'a BTreeSet<NodeId>>> {
+    ) -> Result<Option<&'a NodeIdPostingList>> {
         work(admission)?;
         let bytes = std::mem::size_of::<(LabelId, String, Value)>()
             .saturating_add(property.len())
@@ -121,8 +122,7 @@ impl GraphStore {
         let _key = admission.scratch(bytes).map_err(canonical_segment_error)?;
         Ok(self
             .property_index
-            .get(&(label, property.to_owned(), value.clone()))
-            .map(|postings| &**postings))
+            .get(&(label, property.to_owned(), value.clone())))
     }
 
     fn visit_indexed_projection(
@@ -136,7 +136,7 @@ impl GraphStore {
         admission.checkpoint().map_err(canonical_segment_error)?;
         if let [value] = values {
             if let Some(postings) = self.resident_postings(label, property, value, admission)? {
-                let mut postings = postings.iter();
+                let mut postings = postings.iter_copied();
                 while let Some(id) = advance(&mut postings, admission)? {
                     if consumer(id)? == GraphScanControl::Stop {
                         return Ok(GraphScanControl::Stop);
@@ -149,7 +149,7 @@ impl GraphStore {
         let mut cursors = AdmittedVec::new(&GraphReadAdmission::new(&mut allocate))?;
         for value in values {
             if let Some(postings) = self.resident_postings(label, property, value, admission)? {
-                let mut remaining = postings.iter();
+                let mut remaining = postings.iter_copied();
                 if let Some(head) = advance(&mut remaining, admission)? {
                     cursors.try_push(Reverse(PostingCursor { head, remaining }))?;
                 }

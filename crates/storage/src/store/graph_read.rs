@@ -2593,11 +2593,11 @@ impl GraphStore {
             let Some(node_ids) = self.property_index.get(&key) else {
                 continue;
             };
-            for node_id in node_ids.iter() {
-                if self.node_tombstones.contains(node_id) {
+            for node_id in node_ids.iter_copied() {
+                if self.node_tombstones.contains(&node_id) {
                     continue;
                 }
-                let Some(node) = self.nodes.get(node_id) else {
+                let Some(node) = self.nodes.get(&node_id) else {
                     continue;
                 };
                 if node.labels.contains(&label_id)
@@ -2627,11 +2627,11 @@ impl GraphStore {
         let Some(node_ids) = self.composite_property_index.get(&key) else {
             return Ok(GraphScanControl::Continue);
         };
-        for node_id in node_ids.iter() {
-            if self.node_tombstones.contains(node_id) {
+        for node_id in node_ids.iter_copied() {
+            if self.node_tombstones.contains(&node_id) {
                 continue;
             }
-            let Some(node) = self.nodes.get(node_id) else {
+            let Some(node) = self.nodes.get(&node_id) else {
                 continue;
             };
             if node.labels.contains(&label_id)
@@ -2675,11 +2675,11 @@ impl GraphStore {
                 if *candidate_label != label_id || key.len() != seek.index_properties.len() {
                     continue;
                 }
-                for node_id in node_ids.iter() {
-                    if self.node_tombstones.contains(node_id) {
+                for node_id in node_ids.iter_copied() {
+                    if self.node_tombstones.contains(&node_id) {
                         continue;
                     }
-                    let Some(node) = self.nodes.get(node_id) else {
+                    let Some(node) = self.nodes.get(&node_id) else {
                         continue;
                     };
                     if node.labels.contains(&label_id)
@@ -3129,7 +3129,7 @@ impl GraphStore {
         let mut candidates = self
             .full_text_property_index
             .get(&(label_id, property.to_string(), first.clone()))
-            .map(|node_ids| node_ids.iter().copied().collect::<BTreeSet<_>>())
+            .map(|node_ids| node_ids.iter_copied().collect::<BTreeSet<_>>())
             .unwrap_or_default();
         for token in rest {
             let Some(ids) =
@@ -3138,7 +3138,7 @@ impl GraphStore {
             else {
                 return Vec::new();
             };
-            candidates = candidates.intersection(ids).copied().collect();
+            candidates.retain(|id| ids.contains(id));
             if candidates.is_empty() {
                 return Vec::new();
             }
