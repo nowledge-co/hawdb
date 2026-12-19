@@ -1762,7 +1762,7 @@ fn authoritative_relational_indexes_gate_constraints_and_recover_live_commits() 
 }
 
 #[test]
-fn authoritative_open_rejects_missing_and_corrupt_bound_generations() {
+fn authoritative_open_upgrades_unbound_store_and_rejects_corrupt_bound_generations() {
     let nonce = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .expect("system clock")
@@ -1787,30 +1787,29 @@ fn authoritative_open_rejects_missing_and_corrupt_bound_generations() {
             .checkpoint(&catalog)
             .expect("publish checkpoint without index binding");
     }
-    let mut catalog = Catalog::default();
-    let missing = GraphStore::open_with_durability_and_replay_config(
-        &missing_path,
-        &mut catalog,
-        DurabilityPolicy::default(),
-        WalReplayConfig {
-            relational_index_mode: RelationalIndexMode::Authoritative,
-            ..WalReplayConfig::default()
-        },
-    )
-    .expect_err("authoritative open must reject a missing binding");
-    // A checkpoint written with another index mode is a typed
-    // configuration mismatch, not corruption (#1781).
-    assert!(
-        matches!(
-            &missing,
-            HawDBError::UnsupportedStorageFormat(format)
-                if format.format() == hawdb_core::RELATIONAL_CHECKPOINT_LAYOUT_FORMAT
-        ),
-        "{missing:?}"
-    );
-    assert!(missing
-        .to_string()
-        .contains("Authoritative relational indexes require"));
+    {
+        // A writable OutOfCore + Authoritative open losslessly upgrades an
+        // unbound Materialized store by publishing persistent indexes in place.
+        let mut catalog = Catalog::default();
+        let upgraded = GraphStore::open_with_durability_and_replay_config(
+            &missing_path,
+            &mut catalog,
+            DurabilityPolicy::default(),
+            WalReplayConfig {
+                residency_mode: StorageResidencyMode::OutOfCore,
+                relational_index_mode: RelationalIndexMode::Authoritative,
+                ..WalReplayConfig::default()
+            },
+        )
+        .expect("authoritative open must losslessly upgrade unbound materialized store");
+        upgraded
+            .validate_authoritative_relational_index_open()
+            .expect("upgraded store binds authoritative indexes");
+        assert!(upgraded.relational_state().canonical_row_metadata_only());
+        assert!(!upgraded.relational_state().materialized_rows_resident());
+        assert_eq!(upgraded.relational_state().row_count("documents"), 1);
+    }
+    std::fs::remove_dir_all(&missing_path).expect("remove upgraded authoritative fixture");
 
     let corrupt_path = std::env::temp_dir().join(format!(
         "hawdb-authoritative-corrupt-index-{}-{nonce}",
@@ -1857,7 +1856,6 @@ fn authoritative_open_rejects_missing_and_corrupt_bound_generations() {
         .to_string()
         .contains("authoritative relational index"));
 
-    std::fs::remove_dir_all(missing_path).expect("remove missing binding fixture");
     std::fs::remove_dir_all(corrupt_path).expect("remove corrupt binding fixture");
 }
 

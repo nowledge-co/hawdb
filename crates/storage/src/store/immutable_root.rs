@@ -1598,10 +1598,24 @@ impl GraphStore {
                 )
             }
             .map_err(BranchAdmissionError::Recovery)?;
+            let unindexed = durable.relational_index_generation_artifacts.is_none();
+            let recovery_replay_config = if request
+                .replay_config
+                .relational_index_mode
+                .requires_authoritative_indexes()
+                && unindexed
+            {
+                crate::config::WalReplayConfig {
+                    relational_index_mode: crate::config::RelationalIndexMode::Materialized,
+                    ..request.replay_config
+                }
+            } else {
+                request.replay_config
+            };
             let (mut store, _) = GraphStore::finish_open_with_replay(
                 durable,
                 &mut catalog,
-                request.replay_config,
+                recovery_replay_config,
                 super::elapsed_micros(manifest_open_started),
                 |store, catalog, replay_config| {
                     let durable = store.durable.as_ref().expect("opened durable store");
@@ -1732,6 +1746,23 @@ impl GraphStore {
                     repair_publication: None,
                 });
                 store.branch_runtime_owner = Some(runtime_owner);
+                let finalize_started = std::time::Instant::now();
+                store
+                    .finalize_open_with_authoritative_policy(
+                        &catalog,
+                        request.replay_config,
+                        read_only && !derived_repair,
+                        !read_only,
+                    )
+                    .map_err(BranchAdmissionError::Recovery)?;
+                store
+                    .storage_recovery_report
+                    .open_timings
+                    .post_replay_open_micros = store
+                    .storage_recovery_report
+                    .open_timings
+                    .post_replay_open_micros
+                    .saturating_add(super::elapsed_micros(finalize_started));
                 Ok(AdmittedBranchStore { store, catalog })
             }
             Err(error) => {

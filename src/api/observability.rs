@@ -775,7 +775,10 @@ impl Database {
                                 store: branch_runtime.store(),
                                 relational_state: branch_runtime.store().relational_state(),
                                 append_state: branch_runtime.store().append_state(),
-                                runtime: super::system_runtime_snapshot(&self.config),
+                                runtime: super::system_runtime_snapshot(
+                                    &self.config,
+                                    branch_runtime.store().relational_index_mode(),
+                                ),
                                 plan_cache_stats: &plan_cache_stats,
                                 slow_queries: &slow_queries,
                                 statement_summaries: &statement_summaries,
@@ -855,7 +858,7 @@ impl Database {
                             {
                                 crate::relational_sql::RelationalQueryReadModes::new(
                                     super::relational_index_read_mode(
-                                        &self.config,
+                                        branch_runtime.store.relational_index_mode(),
                                         &branch_runtime.store,
                                     ),
                                     crate::relational_sql::RelationalRowReadMode::Store(

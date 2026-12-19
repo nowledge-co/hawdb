@@ -24,6 +24,11 @@ impl Database {
         let config = effective_database_config(config);
         let local_qos_scheduler = LocalQosScheduler::new(config.local_qos_policy);
         let mut store = GraphStore::default();
+        store.configure_in_memory_relational_modes(
+            config.storage_residency_mode,
+            config.relational_index_mode,
+            config.relational_index_live_limits,
+        );
         configure_search_projection_changefeed(&mut store, &config);
         configure_relational_fast_paths(&mut store, &config);
         let optimizer = optimizer_from_database_config(&config);

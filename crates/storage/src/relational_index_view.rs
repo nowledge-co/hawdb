@@ -148,6 +148,7 @@ impl RelationalIndexProbeStatistics {
 
 #[derive(Clone)]
 enum RelationalIndexReadBackend {
+    Empty,
     Base(Arc<RelationalIndexShadowReader>),
     Recovered(Arc<RelationalIndexRecoveryReader>),
 }
@@ -573,6 +574,23 @@ impl fmt::Debug for RelationalIndexReadView {
 }
 
 impl RelationalIndexReadView {
+    /// Empty base view for an uncheckpointed database at commit epoch 0
+    /// (`checkpoint_epoch == 0` with zero WAL commits). All subsequent
+    /// pre-checkpoint writes sit in its live overlay until the first checkpoint.
+    pub fn empty() -> Self {
+        Self {
+            identity: RelationalIndexReadViewIdentity {
+                base_generation: 0,
+                delta_generation: None,
+                base_commit_epoch: 0,
+                visible_commit_epoch: 0,
+                root_set_digest: Sha256Digest::from_bytes([0_u8; 32]),
+            },
+            backend: RelationalIndexReadBackend::Empty,
+            live: RelationalIndexLiveOverlay::empty(),
+        }
+    }
+
     pub fn from_base(reader: RelationalIndexShadowReader) -> Self {
         let manifest = reader.manifest();
         Self {
@@ -610,13 +628,16 @@ impl RelationalIndexReadView {
 
     pub fn kind(&self) -> RelationalIndexReadViewKind {
         match self.backend {
-            RelationalIndexReadBackend::Base(_) => RelationalIndexReadViewKind::Base,
+            RelationalIndexReadBackend::Empty | RelationalIndexReadBackend::Base(_) => {
+                RelationalIndexReadViewKind::Base
+            }
             RelationalIndexReadBackend::Recovered(_) => RelationalIndexReadViewKind::Recovered,
         }
     }
 
     pub fn is_poisoned(&self) -> bool {
         match &self.backend {
+            RelationalIndexReadBackend::Empty => false,
             RelationalIndexReadBackend::Base(reader) => reader.is_poisoned(),
             RelationalIndexReadBackend::Recovered(reader) => reader.is_poisoned(),
         }
@@ -632,11 +653,15 @@ impl RelationalIndexReadView {
         // writes to other indexes. A matching live partition or recovered
         // delta, however, cannot derive per-prefix distinct counts safely.
         if self.live.touches(table, index)
-            || matches!(&self.backend, RelationalIndexReadBackend::Recovered(_))
+            || matches!(
+                &self.backend,
+                RelationalIndexReadBackend::Empty | RelationalIndexReadBackend::Recovered(_)
+            )
         {
             return None;
         }
         let manifest = match &self.backend {
+            RelationalIndexReadBackend::Empty => unreachable!("returned early above"),
             RelationalIndexReadBackend::Base(reader) => reader.manifest(),
             RelationalIndexReadBackend::Recovered(reader) => reader.base_manifest(),
         };
@@ -818,9 +843,10 @@ impl RelationalIndexReadView {
     pub fn residency_report(&self) -> RelationalIndexStorageResidencyReport {
         let identity = self.identity();
         let (base, recovery) = match &self.backend {
-            RelationalIndexReadBackend::Base(reader) => (reader.manifest(), None),
+            RelationalIndexReadBackend::Empty => (None, None),
+            RelationalIndexReadBackend::Base(reader) => (Some(reader.manifest()), None),
             RelationalIndexReadBackend::Recovered(reader) => {
-                (reader.base_manifest(), Some(reader.manifest()))
+                (Some(reader.base_manifest()), Some(reader.manifest()))
             }
         };
         RelationalIndexStorageResidencyReport {
@@ -829,9 +855,11 @@ impl RelationalIndexReadView {
             recovery_delta_generation: identity.delta_generation,
             base_commit_epoch: Some(identity.base_commit_epoch),
             visible_commit_epoch: Some(identity.visible_commit_epoch),
-            root_count: base.roots.len(),
-            base_page_count: base.page_count,
-            base_artifact_bytes: base.page_bytes.saturating_mul(base.page_count),
+            root_count: base.map_or(0, |manifest| manifest.roots.len()),
+            base_page_count: base.map_or(0, |manifest| manifest.page_count),
+            base_artifact_bytes: base.map_or(0, |manifest| {
+                manifest.page_bytes.saturating_mul(manifest.page_count)
+            }),
             recovery_delta_pages: recovery.map_or(0, |manifest| manifest.delta_pages()),
             recovery_delta_entries: recovery.map_or(0, |manifest| manifest.delta_entries()),
             recovery_delta_artifact_bytes: recovery.map_or(0, |manifest| manifest.artifact_bytes()),
@@ -1083,6 +1111,9 @@ impl RelationalIndexReadView {
                 merge.visit_base(index_key, primary_key)
             };
             match &self.backend {
+                RelationalIndexReadBackend::Empty => RelationalIndexReadViewBackendReport::Base(
+                    crate::relational::RelationalIndexReadReport::default(),
+                ),
                 RelationalIndexReadBackend::Base(reader) => {
                     RelationalIndexReadViewBackendReport::Base(
                         reader.visit_prefix_entries_many_admitted(
@@ -1264,6 +1295,9 @@ impl RelationalIndexReadView {
                 merge.visit_base(index_key, primary_key)
             };
             match &self.backend {
+                RelationalIndexReadBackend::Empty => RelationalIndexReadViewBackendReport::Base(
+                    crate::relational::RelationalIndexReadReport::default(),
+                ),
                 RelationalIndexReadBackend::Base(reader) => {
                     RelationalIndexReadViewBackendReport::Base(
                         reader.visit_range_entries_admitted(
@@ -1459,6 +1493,12 @@ impl RelationalIndexReadView {
                 true
             };
             match (&self.backend, &selector) {
+                (RelationalIndexReadBackend::Empty, RelationalIndexReadSelector::Exact(_))
+                | (RelationalIndexReadBackend::Empty, RelationalIndexReadSelector::Prefix(_)) => {
+                    RelationalIndexReadViewBackendReport::Base(
+                        crate::relational::RelationalIndexReadReport::default(),
+                    )
+                }
                 (
                     RelationalIndexReadBackend::Base(reader),
                     RelationalIndexReadSelector::Exact(key),
@@ -1576,6 +1616,7 @@ impl RelationalIndexReadView {
 
     fn durable_commit_epoch(&self) -> u64 {
         match &self.backend {
+            RelationalIndexReadBackend::Empty => 0,
             RelationalIndexReadBackend::Base(reader) => reader.manifest().source_commit_epoch,
             RelationalIndexReadBackend::Recovered(reader) => {
                 reader.manifest().recovered_commit_epoch
@@ -1583,18 +1624,31 @@ impl RelationalIndexReadView {
         }
     }
 
-    pub(crate) fn pinned_base(&self) -> Arc<RelationalIndexShadowReader> {
+    pub(crate) fn try_pinned_base(&self) -> Option<Arc<RelationalIndexShadowReader>> {
         match &self.backend {
-            RelationalIndexReadBackend::Base(reader) => Arc::clone(reader),
-            RelationalIndexReadBackend::Recovered(reader) => reader.pinned_base(),
+            RelationalIndexReadBackend::Empty => None,
+            RelationalIndexReadBackend::Base(reader) => Some(Arc::clone(reader)),
+            RelationalIndexReadBackend::Recovered(reader) => Some(reader.pinned_base()),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn pinned_base(&self) -> Arc<RelationalIndexShadowReader> {
+        self.try_pinned_base()
+            .expect("empty relational index read view has no persistent base generation")
+    }
+
+    pub fn try_base_manifest(&self) -> Option<&RelationalIndexShadowManifest> {
+        match &self.backend {
+            RelationalIndexReadBackend::Empty => None,
+            RelationalIndexReadBackend::Base(reader) => Some(reader.manifest()),
+            RelationalIndexReadBackend::Recovered(reader) => Some(reader.base_manifest()),
         }
     }
 
     pub fn base_manifest(&self) -> &RelationalIndexShadowManifest {
-        match &self.backend {
-            RelationalIndexReadBackend::Base(reader) => reader.manifest(),
-            RelationalIndexReadBackend::Recovered(reader) => reader.base_manifest(),
-        }
+        self.try_base_manifest()
+            .expect("empty relational index read view has no persistent base manifest")
     }
 }
 

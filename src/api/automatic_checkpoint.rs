@@ -919,6 +919,25 @@ impl Control {
             .is_some_and(|governor| checkpoint_floor_denial(governor, floor).is_some())
     }
 
+    /// Whether a synchronous drain is allowed when no background owner is enabled
+    /// (for example `BackgroundMaintenance` capability disabled or built
+    /// without `background-maintenance`), excluding stopped, suspended, failed,
+    /// or floor-denied owners.
+    pub(super) fn can_sync_drain_when_unowned(&self) -> bool {
+        if self.failed.load(Ordering::Acquire) {
+            return false;
+        }
+        let (governor, floor) = match self.lock() {
+            Ok(state) if !state.enabled && !state.stopping && state.suspensions == 0 => {
+                (state.governor.clone(), checkpoint_floor(&state))
+            }
+            _ => return false,
+        };
+        !governor
+            .as_ref()
+            .is_some_and(|governor| checkpoint_floor_denial(governor, floor).is_some())
+    }
+
     fn wait_frontend<'a>(
         &'a self,
         mut state: MutexGuard<'a, State>,

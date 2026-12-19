@@ -17,7 +17,6 @@
 //! successful or refused open leaves durable database bytes unchanged.
 
 use super::*;
-use crate::{StorageFormatError, RELATIONAL_CHECKPOINT_LAYOUT_FORMAT};
 use hawdb_storage::config::{RelationalIndexMode, StorageResidencyMode};
 
 /// Writes the current row-page format with the default configuration: one
@@ -203,7 +202,7 @@ fn row_root_layout_preserves_all_configuration_and_refusal_boundaries() {
     std::fs::remove_dir_all(fixture_path).unwrap();
     let mut checked = 0;
     let mut opened = 0;
-    let mut refused = 0;
+    let mut upgraded = 0;
     let expected = (0..20i64)
         .map(|id| (Value::Int(id), Value::String(format!("body {id}"))))
         .collect::<Vec<_>>();
@@ -234,54 +233,66 @@ fn row_root_layout_preserves_all_configuration_and_refusal_boundaries() {
                     ..DatabaseConfig::default()
                 };
                 let context = format!("{residency:?}/{index:?}/read_only={read_only}");
-                let result = Database::open_with_config(&path, config)
-                    .and_then(|mut db| db.query_sql("SELECT id, body FROM docs ORDER BY id"));
-                if index == Index::Authoritative {
-                    let error = result.unwrap_err();
-                    let HawDBError::UnsupportedStorageFormat(format) = &error else {
-                        panic!("expected a typed refusal: {context}: {error:?}");
-                    };
-                    assert_eq!(
-                        format.format(),
-                        RELATIONAL_CHECKPOINT_LAYOUT_FORMAT,
-                        "{context}"
-                    );
-                    let StorageFormatError::UnsupportedFeature { feature, .. } = format else {
-                        panic!("expected an unsupported feature: {context}");
-                    };
-                    assert!(
-                        feature.contains("without a persistent relational index generation"),
-                        "{context}: {error:?}"
-                    );
-                    refused += 1;
-                } else {
-                    let rows = result.unwrap_or_else(|error| panic!("{context}: {error:?}"));
-                    let actual = rows
-                        .rows
-                        .iter()
-                        .map(|row| (row["id"].clone(), row["body"].clone()))
-                        .collect::<Vec<_>>();
-                    assert_eq!(actual, expected, "{context}");
-                    opened += 1;
-                }
+                let mut db = Database::open_with_config(&path, config)
+                    .unwrap_or_else(|error| panic!("{context}: {error:?}"));
+                let rows = db
+                    .query_sql("SELECT id, body FROM docs ORDER BY id")
+                    .unwrap_or_else(|error| panic!("{context}: {error:?}"));
+                let actual = rows
+                    .rows
+                    .iter()
+                    .map(|row| (row["id"].clone(), row["body"].clone()))
+                    .collect::<Vec<_>>();
+                assert_eq!(actual, expected, "{context}");
+                drop(db);
                 let after = database_bytes(&path);
                 let changed = before
                     .keys()
                     .chain(after.keys())
                     .filter(|file| before.get(*file) != after.get(*file))
                     .collect::<std::collections::BTreeSet<_>>();
-                assert!(
-                    changed.is_empty(),
-                    "opening changed database bytes {changed:?}: {context}"
-                );
+                if !read_only && index == Index::Authoritative {
+                    // Writable Authoritative open upgrades an unbound Materialized
+                    // checkpoint in place by publishing persistent indexes, and
+                    // subsequent read-only Authoritative opens stay zero-write.
+                    assert!(
+                        !changed.is_empty(),
+                        "expected writable Authoritative open to upgrade durable state: {context}"
+                    );
+                    let upgraded_snapshot = database_bytes(&path);
+                    let mut ro = Database::open_with_config(
+                        &path,
+                        DatabaseConfig {
+                            storage_residency_mode: residency,
+                            relational_index_mode: Index::Authoritative,
+                            read_only: true,
+                            recovery_mode: crate::RecoveryMode::Strict,
+                            ..DatabaseConfig::default()
+                        },
+                    )
+                    .unwrap();
+                    let ro_rows = ro
+                        .query_sql("SELECT id, body FROM docs ORDER BY id")
+                        .unwrap();
+                    assert_eq!(ro_rows.rows.len(), 20);
+                    drop(ro);
+                    assert_eq!(database_bytes(&path), upgraded_snapshot, "{context}");
+                    upgraded += 1;
+                } else {
+                    assert!(
+                        changed.is_empty(),
+                        "opening changed database bytes {changed:?}: {context}"
+                    );
+                    opened += 1;
+                }
                 std::fs::remove_dir_all(&path).unwrap();
                 checked += 1;
             }
         }
     }
     assert_eq!(checked, 24);
-    assert_eq!(opened, 18);
-    assert_eq!(refused, 6);
+    assert_eq!(opened, 21);
+    assert_eq!(upgraded, 3);
 }
 
 /// Authoritative reads and default resident reconstruction share the same

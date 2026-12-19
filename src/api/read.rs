@@ -1147,7 +1147,10 @@ where
                     store: &self.store,
                     relational_state: self.store.relational_state(),
                     append_state: self.store.append_state(),
-                    runtime: system_runtime_snapshot(&self.config),
+                    runtime: system_runtime_snapshot(
+                        &self.config,
+                        self.config.relational_index_mode,
+                    ),
                     plan_cache_stats: &self.plan_cache.borrow().stats(),
                     slow_queries: &self.slow_query_snapshot,
                     statement_summaries: &self.statement_summary_snapshot,
@@ -1265,7 +1268,7 @@ where
             parameters,
             self.store.relational_state(),
             hawdb_relational::query::RelationalQueryReadModes::<S>::new(
-                relational_index_read_mode(&self.config, &self.store),
+                relational_index_read_mode(self.config.relational_index_mode, &self.store),
                 row_read_mode,
             ),
             relational_query_resource_context(

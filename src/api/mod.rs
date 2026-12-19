@@ -483,13 +483,14 @@ impl<T> SharedState<T> {
 
 pub(crate) fn system_runtime_snapshot(
     config: &DatabaseConfig,
+    effective_relational_index_mode: hawdb_storage::config::RelationalIndexMode,
 ) -> system_sql::SystemRuntimeSnapshot {
     system_sql::SystemRuntimeSnapshot::new(
         config.read_only,
         config.read_result_row_limit(),
         config.max_read_result_payload_bytes,
         config.storage_residency_mode,
-        config.relational_index_mode,
+        effective_relational_index_mode,
         config.runtime_capabilities,
     )
 }

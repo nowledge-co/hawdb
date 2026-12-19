@@ -541,34 +541,56 @@ impl Database {
         }
 
         let mut applied_versions = Vec::with_capacity(plans.len());
+        let mut migration_guard = if !pending_owners.is_empty() {
+            let mut runtime = self.runtime.get_mut()?;
+            let runtime = &mut *runtime;
+            runtime
+                .store
+                .begin_authoritative_schema_migration(&runtime.catalog)?
+        } else {
+            None
+        };
         if !pending_owners.is_empty() {
-            let mut transaction = self.begin_transaction()?;
-            for plan in &plans {
-                let registry = plan.registry;
-                let mut versions = Vec::with_capacity(plan.pending.len());
-                for migration in &plan.pending {
-                    for statement in migration.statements() {
-                        if registry.owner() == ENGINE_SYSTEM_SCHEMA_OWNER {
-                            transaction.query_system_schema_sql(statement)?;
-                        } else {
-                            transaction.query_sql(statement)?;
+            let commit_result = (|| -> Result<()> {
+                let mut transaction = self.begin_transaction()?;
+                for plan in &plans {
+                    let registry = plan.registry;
+                    let mut versions = Vec::with_capacity(plan.pending.len());
+                    for migration in &plan.pending {
+                        for statement in migration.statements() {
+                            if registry.owner() == ENGINE_SYSTEM_SCHEMA_OWNER {
+                                transaction.query_system_schema_sql(statement)?;
+                            } else {
+                                transaction.query_sql(statement)?;
+                            }
                         }
+                        for statement in migration.cypher_statements() {
+                            transaction.query(statement)?;
+                        }
+                        insert_migration_record(
+                            &mut transaction,
+                            registry.owner(),
+                            migration.version(),
+                            migration.name(),
+                            &migration.checksum(registry.owner()),
+                        )?;
+                        versions.push(migration.version());
                     }
-                    for statement in migration.cypher_statements() {
-                        transaction.query(statement)?;
-                    }
-                    insert_migration_record(
-                        &mut transaction,
-                        registry.owner(),
-                        migration.version(),
-                        migration.name(),
-                        &migration.checksum(registry.owner()),
-                    )?;
-                    versions.push(migration.version());
+                    applied_versions.push(versions);
                 }
-                applied_versions.push(versions);
+                transaction.commit()?;
+                Ok(())
+            })();
+            if let Err(error) = commit_result {
+                if let Some(guard) = migration_guard.take() {
+                    let _ = self
+                        .runtime
+                        .get_mut()?
+                        .store
+                        .finish_authoritative_schema_migration(guard);
+                }
+                return Err(error);
             }
-            transaction.commit()?;
         } else {
             applied_versions.resize_with(plans.len(), Vec::new);
         }
@@ -578,8 +600,14 @@ impl Database {
         // now, before the host's first write, so that write does not scan the
         // label. The check also runs when nothing is pending, so a checkpoint
         // that failed after an earlier commit is retried on the next apply.
-        let checkpoint_due =
-            !self.config.read_only && self.registry_graph_indexes_await_checkpoint(registries)?;
+        let checkpoint_due = !self.config.read_only
+            && (self.registry_graph_indexes_await_checkpoint(registries)?
+                || migration_guard.is_some()
+                    && self
+                        .runtime
+                        .get()?
+                        .store
+                        .needs_authoritative_schema_checkpoint());
         let mut checkpoint_error = None;
         if checkpoint_due {
             // The migrations are already recorded. A failure here is reported
@@ -602,6 +630,15 @@ impl Database {
             }
         }
         let checkpointed = checkpoint_due && checkpoint_error.is_none();
+        if let Some(guard) = migration_guard.take() {
+            if let Some(error) = checkpoint_error {
+                return Err(error);
+            }
+            self.runtime
+                .get_mut()?
+                .store
+                .finish_authoritative_schema_migration(guard)?;
+        }
 
         let commit_epoch_after = self.commit_epoch()?;
         let reports = plans

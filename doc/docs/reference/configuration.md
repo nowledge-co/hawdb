@@ -14,7 +14,7 @@ sidebar_position: 1
 
 ## `DatabaseConfig`
 
-Total exported fields: **55**.
+Total exported fields: **56**.
 
 | Field | Type | Default | Description |
 | --- | --- | --- | --- |
@@ -55,6 +55,7 @@ Total exported fields: **55**.
 | `max_out_of_core_delta_bytes` | `Option<u64>` | `Some( DEFAULT_MAX_OUT_OF_CORE_DELTA_BYTES, )` | See `src/api/config.rs`. |
 | `graph_columnar_shadow_checkpoint` | `bool` | `false` | Derived columnar shadow double-write: every checkpoint also publishes a column-group catalog under `column-groups/`, and recovery validates it. Off by default; with the flag off checkpoints are byte-for-byte unchanged and no shadow directory exists. Reads are never served from the shadow. |
 | `relational_index_mode` | `RelationalIndexMode` | `RelationalIndexMode::default()` | Persistent relational-index publication and read activation mode. |
+| `relational_index_live_limits` | `RelationalIndexChangeCaptureLimits` | `RelationalIndexChangeCaptureLimits::default()` | Live overlay bounds for authoritative relational index capture and admission. |
 | `relational_monotonic_append_fast_path` | `bool` | `false` | Enables the metadata-only monotonic INSERT fast path for RowPage tables. Disabled by default until workload qualification explicitly activates it. |
 | `release_mapped_pages_after_search` | `bool` | `false` | Opt-in advisory release (`MADV_DONTNEED` on Unix) of clean resident pages mapped from immutable read-only vector artifacts (`FileProjection`, `FileDiskAnn`) after each vector search completes. Default `false`. |
 | `legacy_relational_checkpoint_file` | `bool` | `false` | Also write the legacy full-row `relational.N.hawdb` file at every checkpoint. Off by default: the canonical row-page and overflow roots carry the complete relational state, so a checkpoint writes only the row pages and overflow extents changed since the previous one (#1737). This does not keep a downgrade path to HawDB 0.37: the checkpoint still publishes a v2 storage manifest, which 0.37 refuses (#1976; see docs/STORAGE.md, "The first checkpoint by 0.38 or later is one-way"). Each checkpoint then rewrites the whole relational state. |

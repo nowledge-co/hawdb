@@ -362,6 +362,7 @@ impl BranchRuntimeCell {
         let wait = FrontendWait::new(task_context);
         let mut drain = HeadroomDrainWait::new(task_context);
         let mut drained = false;
+        let mut synced_once = false;
         loop {
             let outcome = {
                 let mut access = self.get_mut_waiting(wait)?;
@@ -387,6 +388,18 @@ impl BranchRuntimeCell {
                     if !self.needs_publication_barrier()
                         || !self.publication.can_drain_for_headroom()
                     {
+                        let can_sync_drain = !self.needs_publication_barrier()
+                            || self.publication.can_sync_drain_when_unowned();
+                        if !synced_once && can_sync_drain {
+                            let mut access = self.get_mut_waiting(wait)?;
+                            if access.store.storage_recovery_report().durable {
+                                let runtime = &mut *access;
+                                runtime.store.checkpoint(&runtime.catalog)?;
+                                synced_once = true;
+                                inputs = retained;
+                                continue;
+                            }
+                        }
                         return Err(error);
                     }
                     if yield_for_drain {

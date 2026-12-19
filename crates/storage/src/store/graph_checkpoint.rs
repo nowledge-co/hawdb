@@ -2186,6 +2186,23 @@ impl GraphStore {
         self.install_prepared_relational_index_candidate(
             prepared.relational_index_candidate.take(),
         );
+        if prepared.checkpoint_out_of_core
+            && self.residency_mode == StorageResidencyMode::OutOfCore
+            && self
+                .relational_index_shadow
+                .mode
+                .requires_authoritative_indexes()
+            && !self.relational_state.canonical_row_metadata_only()
+            && let Some(row_root) = self
+                .relational_row_pages
+                .read_view
+                .as_ref()
+                .map(|view| view.base().manifest().clone())
+        {
+            self.relational_state =
+                crate::relational::RelationalState::from_canonical_row_root(&row_root)
+                    .map_err(HawDBError::from_storage_error)?;
+        }
         self.validate_authoritative_relational_index_open()
     }
 
