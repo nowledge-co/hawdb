@@ -2045,10 +2045,7 @@ fn embedded_store_handle_streaming_collect_preserves_report_and_limits() {
         )
         .unwrap();
     assert!(collected.report.streaming);
-    assert_eq!(
-        collected.report.json()["streaming"],
-        serde_json::json!(true)
-    );
+    assert_eq!(collected.report.json()["streaming"].as_bool(), Some(true));
     assert_eq!(collected.report.row_count, 2);
     assert_eq!(collected.report.max_rows, Some(2));
     assert_eq!(collected.report.max_estimated_payload_bytes, Some(4096));
