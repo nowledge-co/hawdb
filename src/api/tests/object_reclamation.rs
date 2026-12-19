@@ -759,8 +759,8 @@ fn legacy_admission_format_refusal_preserves_durable_files() {
     let mut database = Database::open(&path).unwrap();
     database.commit_epoch().unwrap();
     let base = main_base_digest(&path);
-    // Keep the adopted generation live while the ordinary writer checkpoints
-    // a layout that Authoritative indexes cannot admit (#1737).
+    // Keep the adopted generation live while the branch WAL declares a future
+    // binary format revision that admission refuses with UnsupportedStorageFormat.
     for name in &bindings {
         restore_legacy_file(&path, &base, name);
     }
@@ -772,6 +772,23 @@ fn legacy_admission_format_refusal_preserves_durable_files() {
         .unwrap();
     database.checkpoint().unwrap();
     drop(database);
+
+    let main = main_record(&path);
+    let main_dir = path.join("branches").join(main.id.as_uuid().to_string());
+    let head_path = main_dir.join("branch.head");
+    let mut head = hawdb_storage::branch_head::read_branch_head(&head_path).unwrap();
+    let wal_path = main_dir.join(hawdb_storage::artifact_files::wal_generation_file(
+        head.active_wal.generation,
+    ));
+    let mut wal_bytes = std::fs::read(&wal_path).unwrap();
+    wal_bytes[..8].copy_from_slice(b"SKWALB99");
+    std::fs::write(&wal_path, &wal_bytes).unwrap();
+    let expected_generation = head.physical_generation;
+    head.physical_generation += 1;
+    head.active_wal.byte_length = wal_bytes.len() as u64;
+    head.active_wal.sha256 = hawdb_integrity::integrity_digest(&wal_bytes).sha256;
+    hawdb_storage::branch_head::publish_branch_head(&head_path, expected_generation, head).unwrap();
+
     let durable_snapshot = |root: &Path| {
         snapshot(root)
             .into_iter()
@@ -793,8 +810,9 @@ fn legacy_admission_format_refusal_preserves_durable_files() {
         matches!(
             &error,
             crate::HawDBError::UnsupportedStorageFormat(
-                crate::StorageFormatError::UnsupportedFeature {
-                    format: crate::RELATIONAL_CHECKPOINT_LAYOUT_FORMAT,
+                crate::StorageFormatError::UnsupportedVersion {
+                    format: crate::WAL_FILE_FORMAT,
+                    found: 99,
                     ..
                 }
             )
