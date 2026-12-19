@@ -178,6 +178,7 @@ impl SegmentCache {
             });
             admission.resident_bytes = 0;
             admission.entry_count = 0;
+            self.sync_admission_hints(&admission);
             self.elastic
                 .set(memory)
                 .expect("cache admission serializes domain attachment");
@@ -315,6 +316,9 @@ impl SegmentCache {
                         ));
                     }
                     admission.eviction_cursor = (index + 1) % CACHE_SHARD_COUNT;
+                    if evicted_count != 0 {
+                        self.sync_admission_hints(&admission);
+                    }
                 }
                 if evicted_count != 0 {
                     any_evicted = true;

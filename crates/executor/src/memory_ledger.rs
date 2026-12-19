@@ -141,10 +141,21 @@ impl std::fmt::Debug for QueryMemoryLedgerInner {
 /// reallocating the table under the ledger lock.
 const INITIAL_ACCOUNT_CAPACITY: usize = 16;
 
+/// Adaptive ledger credit refills scale up to 64 KiB as an exact multiple of
+/// `quantum` once `quantum >= 1024`, query budget is at least 512 KiB, and the
+/// query grows repeatedly without shrinking, avoiding per-4-KiB query-lock
+/// traffic on medium/large queries while keeping narrow contended budgets
+/// strictly 1-quantum fine-grained.
+const MIN_ADAPTIVE_LEDGER_QUANTUM: usize = 1024;
+const MIN_ADAPTIVE_LEDGER_BUDGET_BYTES: usize = 512 * 1024;
+const MAX_ADAPTIVE_LEDGER_STEP_BYTES: usize = 64 * 1024;
+
 #[derive(Debug)]
 struct ElasticLedgerAdmission {
     controller: Arc<dyn hawdb_core::RuntimeMemoryController>,
     quantum: usize,
+    refill_streak: u8,
+    last_step: usize,
     closed: Option<Arc<std::sync::atomic::AtomicBool>>,
     admitted: Option<Box<dyn hawdb_core::RuntimeMemoryPermit>>,
     admitted_bytes: usize,
@@ -378,6 +389,8 @@ impl QueryMemoryLedger {
                 .elastic = Some(Box::new(ElasticLedgerAdmission {
                 controller: controller.clone(),
                 quantum: quantum.get(),
+                refill_streak: 0,
+                last_step: quantum.get(),
                 closed: inner.elastic_closed.clone(),
                 admitted: None,
                 admitted_bytes: 0,
@@ -505,6 +518,13 @@ impl QueryMemoryLedger {
         }
     }
 
+    /// Returns speculative adaptive elastic credit above one quantum when
+    /// transitioning from active execution to retained-result ownership.
+    pub fn trim_elastic_to_quantum(&self) {
+        let mut state = lock_recover(&self.inner.state);
+        self.inner.trim_elastic_with_hysteresis(&mut state, false);
+    }
+
     pub fn snapshot(&self) -> QueryMemoryLedgerSnapshot {
         let state = lock_recover(&self.inner.state);
         QueryMemoryLedgerSnapshot {
@@ -625,7 +645,7 @@ impl QueryMemoryLedgerInner {
         mut state: std::sync::MutexGuard<'a, QueryMemoryLedgerState>,
         next: usize,
     ) -> Result<std::sync::MutexGuard<'a, QueryMemoryLedgerState>> {
-        let (controller, quantum, held, taken, taken_bytes) = {
+        let (controller, quantum, refill_streak, held, taken, taken_bytes) = {
             let elastic = state
                 .elastic
                 .as_mut()
@@ -640,6 +660,7 @@ impl QueryMemoryLedgerInner {
             (
                 elastic.controller.clone(),
                 elastic.quantum,
+                elastic.refill_streak,
                 held,
                 taken,
                 taken_bytes,
@@ -658,6 +679,8 @@ impl QueryMemoryLedgerInner {
                 if let Some(elastic) = &mut state.elastic {
                     elastic.in_flight_bytes =
                         elastic.in_flight_bytes.saturating_sub(self.taken_bytes);
+                    elastic.refill_streak = 0;
+                    elastic.last_step = elastic.quantum;
                     if let Some(permit) = self.taken.take() {
                         let _ = elastic.merge_permit(permit);
                     } else {
@@ -672,11 +695,22 @@ impl QueryMemoryLedgerInner {
             taken,
             taken_bytes,
         };
-        let rounding_bound = next.saturating_add(quantum - 1);
-        let desired = if quantum.is_power_of_two() {
-            rounding_bound & !(quantum - 1)
+        let max_step = MAX_ADAPTIVE_LEDGER_STEP_BYTES.min(self.budget_bytes / 16);
+        let step = if refill_streak > 0
+            && self.budget_bytes >= MIN_ADAPTIVE_LEDGER_BUDGET_BYTES
+            && (MIN_ADAPTIVE_LEDGER_QUANTUM..max_step).contains(&quantum)
+        {
+            let max_mult = (max_step / quantum).max(1);
+            let mult = (1usize << refill_streak.min(4)).min(max_mult);
+            quantum.saturating_mul(mult)
         } else {
-            rounding_bound / quantum * quantum
+            quantum
+        };
+        let rounding_bound = next.saturating_add(step - 1);
+        let desired = if step.is_power_of_two() {
+            rounding_bound & !(step - 1)
+        } else {
+            rounding_bound / step * step
         };
         let desired = desired.max(next).min(self.budget_bytes);
         let budget = self.budget_bytes as u64;
@@ -690,9 +724,11 @@ impl QueryMemoryLedgerInner {
             controller.reserve(delta, budget).map(Some)
         };
         // A speculative refill must not reject an otherwise viable exact draw.
+        let mut exact_fallback = false;
         let extra = try_reserve(&mut restore.taken, (desired - held) as u64)
             .or_else(|error| {
                 if desired > next {
+                    exact_fallback = true;
                     try_reserve(&mut restore.taken, (next - held) as u64)
                 } else {
                     Err(error)
@@ -703,6 +739,13 @@ impl QueryMemoryLedgerInner {
         if let Some(elastic) = &mut state.elastic {
             elastic.in_flight_bytes = elastic.in_flight_bytes.saturating_sub(restore.taken_bytes);
             restore.taken_bytes = 0;
+            if exact_fallback {
+                elastic.refill_streak = 0;
+                elastic.last_step = elastic.quantum;
+            } else {
+                elastic.refill_streak = elastic.refill_streak.saturating_add(1);
+                elastic.last_step = step;
+            }
             if let Some(permit) = restore.taken.take() {
                 elastic.merge_permit(permit)?;
             }
@@ -717,6 +760,15 @@ impl QueryMemoryLedgerInner {
 
     #[inline]
     fn trim_elastic(&self, state: &mut QueryMemoryLedgerState) {
+        self.trim_elastic_with_hysteresis(state, true);
+    }
+
+    #[inline]
+    fn trim_elastic_with_hysteresis(
+        &self,
+        state: &mut QueryMemoryLedgerState,
+        allow_adaptive_hysteresis: bool,
+    ) {
         let Some(elastic) = &mut state.elastic else {
             return;
         };
@@ -736,15 +788,21 @@ impl QueryMemoryLedgerInner {
             // Keep live bytes charged even if the backend cannot shrink.
             if lease.shrink_to(0) {
                 elastic.admitted_bytes = 0;
+                elastic.refill_streak = 0;
+                elastic.last_step = elastic.quantum;
             }
         } else {
-            // Retain hysteresis above a single quantum when quantum > 1 to
-            // avoid shrink/refill lock ping-pong across batch boundaries.
             let quantum = elastic.quantum;
-            let threshold = if quantum <= 1 {
+            let closed = elastic
+                .closed
+                .as_ref()
+                .is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Acquire));
+            let threshold = if !allow_adaptive_hysteresis || closed || quantum <= 1 {
                 1
             } else {
-                quantum.saturating_mul(2)
+                // Retain hysteresis above the active refill step when quantum > 1
+                // to avoid shrink/refill lock ping-pong across batch boundaries.
+                elastic.last_step.max(quantum).saturating_mul(2)
             };
             if held.saturating_sub(state.used_bytes) >= threshold {
                 let rounding_bound = state.used_bytes.saturating_add(quantum - 1);
@@ -756,6 +814,8 @@ impl QueryMemoryLedgerInner {
                 let target = target.max(state.used_bytes).min(held);
                 if target < held && lease.shrink_to(target as u64) {
                     elastic.admitted_bytes = target;
+                    elastic.refill_streak = 0;
+                    elastic.last_step = quantum;
                 }
             }
         }
@@ -1397,6 +1457,25 @@ impl QueryMemoryLease {
         self.owner.ledger.reserve(self.owner.account_id, bytes)?;
         self.bytes = self.bytes.saturating_add(bytes);
         Ok(())
+    }
+
+    /// Opportunistically grows this lease without invoking reclaimers so
+    /// optional optimizations (such as spill key interning) degrade gracefully
+    /// under tight budgets instead of evicting peer caches or failing writes.
+    pub(crate) fn try_grow_opportunistic(&mut self, bytes: usize) -> bool {
+        if bytes == 0 {
+            return true;
+        }
+        if self
+            .owner
+            .ledger
+            .reserve_without_reclaim(self.owner.account_id, bytes)
+            .is_err()
+        {
+            return false;
+        }
+        self.bytes = self.bytes.saturating_add(bytes);
+        true
     }
 
     /// Try one exact charge without refilling the root or starting reclamation.

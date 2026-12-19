@@ -331,3 +331,47 @@ fn local_reclaim_keeps_freed_credit_for_retry_under_growth_pause() {
     drop((mandatory, query));
     assert_eq!(pool.snapshot().granted_bytes, 0);
 }
+
+#[test]
+fn adaptive_ledger_trims_speculative_credit_to_quantum_for_retained_results() {
+    let quantum = 4096u64;
+    let hard = 1024 * 1024u64;
+    let (pool, query, task) = setup(2 * 1024 * 1024, hard, quantum);
+    let ledger = ledger(&task);
+    let result_account = ledger.account(
+        QueryMemoryClass::ResultMaterialization,
+        "retained-result",
+        ledger.budget_bytes(),
+    );
+    let work_account = ledger.account(
+        QueryMemoryClass::BlockingState,
+        "working-state",
+        ledger.budget_bytes(),
+    );
+
+    let retained_a = result_account.reserve(4096).unwrap();
+    let retained_b = result_account.reserve(4096).unwrap();
+    // Grow repeatedly across refills so adaptive ledger step widens above 1 * quantum.
+    let mut work_leases = Vec::new();
+    for _ in 0..24 {
+        work_leases.push(work_account.reserve(4096).unwrap());
+    }
+    // Release working memory while keeping small retained results live.
+    drop(work_leases);
+    // Explicit handoff trim must release speculative adaptive hysteresis down to
+    // quantum alignment (`8 KiB` for `8 KiB` retained) before closing the owner.
+    ledger.trim_elastic_to_quantum();
+    drop(query);
+    assert_eq!(
+        pool.snapshot().granted_bytes,
+        8192,
+        "retained result must not hold speculative adaptive credit after trim_elastic_to_quantum"
+    );
+
+    // Dropping one retained lease after the query owner is closed must trim
+    // tightly to quantum alignment without waiting for adaptive hysteresis.
+    drop(retained_b);
+    assert_eq!(pool.snapshot().granted_bytes, 4096);
+    drop(retained_a);
+    assert_eq!(pool.snapshot().granted_bytes, 0);
+}

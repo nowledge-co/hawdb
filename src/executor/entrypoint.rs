@@ -319,6 +319,7 @@ fn execute_profiled_output_pinned<S: ExecutionStore>(
         }
     });
     let rows = output.take_owned_rows();
+    memory_ledger.trim_elastic_to_quantum();
     Ok((
         ProfiledQueryStream {
             fully_streamed,

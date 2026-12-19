@@ -83,7 +83,7 @@ impl SpillBindingRecord {
     }
 
     fn key(&self, key: &SortKey) -> Result<Key<'_>> {
-        let dict = self.key_dict.as_deref();
+        let dict = self.key_dict.as_deref().map(SpillKeyDict::as_slice);
         let mut input = Cursor::new(self.payload());
         read_u64(&mut input)?;
         let column = match key {
