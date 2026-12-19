@@ -76,8 +76,8 @@ pub(crate) fn relational_index_recovery_prefix_file(
 
 pub const RELATIONAL_INDEX_RECOVERY_MANIFEST_FILE: &str =
     "relational-index-recovery.manifest.hawdb";
-pub const DEFAULT_RELATIONAL_INDEX_RECOVERY_DIRTY_ENTRIES: usize = 100_000;
-pub const DEFAULT_RELATIONAL_INDEX_RECOVERY_DIRTY_BYTES: usize = 8 * 1024 * 1024;
+pub const DEFAULT_RELATIONAL_INDEX_RECOVERY_DIRTY_ENTRIES: usize = 500_000;
+pub const DEFAULT_RELATIONAL_INDEX_RECOVERY_DIRTY_BYTES: usize = 64 * 1024 * 1024;
 pub const DEFAULT_RELATIONAL_INDEX_RECOVERY_PAGES: usize = 4096;
 pub const DEFAULT_RELATIONAL_INDEX_RECOVERY_MANIFEST_BYTES: usize = 1024 * 1024;
 

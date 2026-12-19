@@ -474,13 +474,14 @@ impl GraphStore {
                     "canonical manifest does not bind a relational index generation".to_string(),
                 )
             })?;
+        let recovery_config = self.relational_index_recovery_config();
         let fence = RelationalRecoveryFence::new(recovered_commit_epoch, expected_recovery_source);
         let reader = if let Some(path) = private_manifest {
             let pinned = self
                 .relational_index_shadow
                 .read_view
                 .as_ref()
-                .map(|view| view.pinned_base())
+                .and_then(|view| view.try_pinned_base())
                 .filter(|base| base.matches_generation_binding(generation_artifacts));
             let base = match pinned {
                 Some(base) => base,
@@ -499,7 +500,7 @@ impl GraphStore {
                 path,
                 base,
                 fence,
-                RelationalIndexRecoveryConfig::default(),
+                recovery_config,
                 Arc::clone(&durable.segment_cache),
                 durable.store_id(),
                 work.unwrap_or(&crate::background::CheckpointWorkContext::default()),
@@ -510,7 +511,7 @@ impl GraphStore {
                 generation_artifacts,
                 fence,
                 RelationalIndexShadowConfig::default(),
-                RelationalIndexRecoveryConfig::default(),
+                recovery_config,
                 Arc::clone(&durable.segment_cache),
                 durable.store_id(),
             )?
@@ -592,6 +593,14 @@ impl GraphStore {
             };
         self.relational_index_shadow.recovery_report = Some(report);
         Ok(Some(selector))
+    }
+
+    pub(super) fn relational_index_recovery_config(&self) -> RelationalIndexRecoveryConfig {
+        let mut config = RelationalIndexRecoveryConfig::default();
+        let live = self.relational_index_shadow.live_limits;
+        config.max_dirty_entries = config.max_dirty_entries.max(live.max_entries);
+        config.max_dirty_bytes = config.max_dirty_bytes.max(live.max_bytes);
+        config
     }
 
     pub(super) fn relational_index_live_capture_limits(
@@ -699,8 +708,23 @@ impl GraphStore {
         let read_only = !durable.recovery_artifact_writes_allowed;
         let Some(binding) = durable.relational_index_generation_artifacts else {
             self.relational_index_shadow.generation_artifacts = None;
-            self.relational_index_shadow.recovery_status =
-                RelationalIndexShadowRecoveryStatus::Missing;
+            if checkpoint_generation == 0
+                && self.commit_epoch == 0
+                && self.relational_state.is_empty()
+            {
+                self.relational_index_shadow.read_view =
+                    Some(Arc::new(RelationalIndexReadView::empty()));
+                self.relational_index_shadow.recovery_status =
+                    RelationalIndexShadowRecoveryStatus::CheckpointReady {
+                        generation: 0,
+                        source_commit_epoch: 0,
+                        index_roots: 0,
+                        page_count: 0,
+                    };
+            } else {
+                self.relational_index_shadow.recovery_status =
+                    RelationalIndexShadowRecoveryStatus::Missing;
+            }
             return;
         };
         self.relational_index_shadow.generation_artifacts = Some(binding);
@@ -724,12 +748,13 @@ impl GraphStore {
                 if manifest.generation == checkpoint_generation
                     && manifest.source_commit_epoch == checkpoint_commit_epoch
                 {
+                    let recovery_config = self.relational_index_recovery_config();
                     let recovery_builder = (!read_only).then(|| {
                         RelationalIndexRecoveryBuilder::new(
                             &root,
                             manifest.generation,
                             manifest.source_commit_epoch,
-                            RelationalIndexRecoveryConfig::default(),
+                            recovery_config,
                         )
                     });
                     match recovery_builder {

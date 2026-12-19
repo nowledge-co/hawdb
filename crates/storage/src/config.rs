@@ -181,6 +181,8 @@ pub struct WalReplayConfig {
     pub graph_columnar_shadow_checkpoint: bool,
     /// Persistent relational-index publication and read activation mode.
     pub relational_index_mode: RelationalIndexMode,
+    /// Live overlay bounds for authoritative relational index capture and admission.
+    pub relational_index_live_limits: crate::relational::RelationalIndexChangeCaptureLimits,
     /// Checkpoint generations retained after publication. Reader pins still
     /// protect every generation a live snapshot can reference.
     pub checkpoint_generation_retention: CheckpointGenerationRetention,
@@ -217,6 +219,8 @@ impl Default for WalReplayConfig {
             max_out_of_core_delta_bytes: Some(DEFAULT_MAX_OUT_OF_CORE_DELTA_BYTES),
             graph_columnar_shadow_checkpoint: false,
             relational_index_mode: RelationalIndexMode::default(),
+            relational_index_live_limits:
+                crate::relational::RelationalIndexChangeCaptureLimits::default(),
             checkpoint_generation_retention: CheckpointGenerationRetention::default(),
             checkpoint_block_mode: CheckpointBlockMode::default(),
             relational_only_v9_recovery: false,

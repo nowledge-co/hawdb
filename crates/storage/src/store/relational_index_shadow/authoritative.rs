@@ -48,32 +48,51 @@ impl GraphStore {
         {
             return Ok(());
         }
-        let binding = self
-            .relational_index_shadow
-            .generation_artifacts
-            .ok_or_else(|| {
-                // A durable checkpoint that never published a relational
-                // index generation was written with another index mode: a
-                // configuration mismatch rather than corruption.
-                match self.durable.as_ref() {
-                    Some(durable)
-                        if durable.checkpoint_epoch != 0
-                            && durable.relational_index_generation_artifacts.is_none() =>
-                    {
-                        HawDBError::UnsupportedStorageFormat(
-                            hawdb_core::StorageFormatError::UnsupportedFeature {
-                                format: hawdb_core::RELATIONAL_CHECKPOINT_LAYOUT_FORMAT,
-                                feature: "checkpoint without a persistent relational index generation, which Authoritative relational indexes require; reopen with another relational index mode, or publish one with Shadow indexes first",
-                                tag: durable.checkpoint_epoch,
-                            },
-                        )
-                    }
-                    _ => HawDBError::StorageIntegrity(
-                        "authoritative relational indexes require a canonical generation binding"
-                            .to_string(),
-                    ),
+        let Some(binding) = self.relational_index_shadow.generation_artifacts else {
+            if let Some(durable) = self.durable.as_ref()
+                && durable.checkpoint_epoch != 0
+                && durable.relational_index_generation_artifacts.is_none()
+            {
+                return Err(HawDBError::UnsupportedStorageFormat(
+                    hawdb_core::StorageFormatError::UnsupportedFeature {
+                        format: hawdb_core::RELATIONAL_CHECKPOINT_LAYOUT_FORMAT,
+                        feature: "checkpoint without a persistent relational index generation, which Authoritative relational indexes require; reopen with another relational index mode, or publish one with Shadow indexes first",
+                        tag: durable.checkpoint_epoch,
+                    },
+                ));
+            }
+            if self.durable.as_ref().is_none_or(|durable| {
+                durable.checkpoint_epoch == 0
+                    && durable.relational_index_generation_artifacts.is_none()
+            }) && let Some(view) = self
+                .relational_index_shadow
+                .current_read_view(self.commit_epoch)
+            {
+                let identity = view.identity();
+                if identity.base_generation != 0
+                    || identity.base_commit_epoch != 0
+                    || identity.visible_commit_epoch != self.commit_epoch
+                {
+                    return Err(HawDBError::StorageIntegrity(format!(
+                        "authoritative relational index identity {}/{}/{} does not match uncheckpointed empty state at visible epoch {}",
+                        identity.base_generation,
+                        identity.base_commit_epoch,
+                        identity.root_set_digest,
+                        self.commit_epoch,
+                    )));
                 }
-            })?;
+                if view.is_poisoned() {
+                    return Err(HawDBError::StorageIntegrity(
+                        "authoritative relational index view is poisoned".to_string(),
+                    ));
+                }
+                return Ok(());
+            }
+            return Err(HawDBError::StorageIntegrity(
+                "authoritative relational indexes require a canonical generation binding"
+                    .to_string(),
+            ));
+        };
         if self
             .durable
             .as_ref()

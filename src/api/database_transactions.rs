@@ -251,7 +251,11 @@ impl Database {
                 optimizer_planning_cache: Arc::clone(&runtime.optimizer_planning_cache),
                 slow_query_snapshot: Vec::new(),
                 statement_summary_snapshot: Vec::new(),
-                config: self.config.clone(),
+                config: {
+                    let mut config = self.config.clone();
+                    config.relational_index_mode = runtime.store.relational_index_mode();
+                    config
+                },
                 branch_catalog_path: self.branch_catalog_path_from_runtime(&runtime).ok(),
                 current_branch: self.current_branch_from_runtime(&runtime),
                 projection_relational,

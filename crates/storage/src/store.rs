@@ -1967,9 +1967,186 @@ fn ensure_graph_read_flags_usable(
     Ok(())
 }
 
+#[doc(hidden)]
+pub struct AuthoritativeSchemaMigrationGuard {
+    requested: WalReplayConfig,
+}
+
 impl GraphStore {
     pub fn in_memory() -> Self {
         Self::default()
+    }
+
+    pub fn relational_index_mode(&self) -> hawdb_storage::config::RelationalIndexMode {
+        self.relational_index_shadow.mode
+    }
+
+    #[doc(hidden)]
+    pub fn begin_authoritative_schema_migration(
+        &mut self,
+        catalog: &Catalog,
+    ) -> Result<Option<AuthoritativeSchemaMigrationGuard>> {
+        if !self
+            .relational_index_shadow
+            .mode
+            .requires_authoritative_indexes()
+            || self
+                .durable
+                .as_ref()
+                .is_none_or(|durable| durable.read_only)
+        {
+            return Ok(None);
+        }
+        let requested = WalReplayConfig {
+            residency_mode: self.residency_mode,
+            relational_index_mode: self.relational_index_shadow.mode,
+            relational_index_live_limits: self.relational_index_shadow.live_limits,
+            ..WalReplayConfig::default()
+        };
+        if !self.relational_state.materialized_rows_resident() {
+            let needs_pre_checkpoint = self.durable.as_ref().is_some_and(|durable| {
+                durable.checkpoint_epoch == 0
+                    || durable.checkpoint_commit_epoch != self.commit_epoch
+            });
+            if needs_pre_checkpoint {
+                self.checkpoint(catalog)?;
+            }
+            if !self.relational_state.materialized_rows_resident()
+                && let Some(durable) = self
+                    .durable
+                    .as_ref()
+                    .filter(|durable| durable.checkpoint_epoch != 0)
+            {
+                let overflow = durable.open_bound_relational_overflow()?;
+                let rows = durable.open_bound_relational_row_pages(&overflow)?;
+                let decoded = hawdb_storage::relational::decode_relational_checkpoint_from_row_root(
+                    durable.root_path(),
+                    &rows,
+                    &overflow,
+                    hawdb_storage::relational::RelationalDecodeLimits::checkpoint(),
+                    hawdb_storage::relational::RelationalCheckpointIndexLoad::MaterializedPostings,
+                )
+                .map_err(HawDBError::from_storage_error)?;
+                self.relational_state = decoded.state;
+            }
+        }
+        self.relational_index_shadow =
+            RelationalIndexShadowState::new(hawdb_storage::config::RelationalIndexMode::Shadow);
+        self.relational_index_shadow.live_limits = requested.relational_index_live_limits;
+        Ok(Some(AuthoritativeSchemaMigrationGuard { requested }))
+    }
+
+    #[doc(hidden)]
+    pub fn needs_authoritative_schema_checkpoint(&self) -> bool {
+        self.durable.as_ref().is_some_and(|durable| {
+            durable.checkpoint_commit_epoch != self.commit_epoch
+                || durable.relational_index_generation_artifacts.is_none()
+        })
+    }
+
+    #[doc(hidden)]
+    pub fn finish_authoritative_schema_migration(
+        &mut self,
+        guard: AuthoritativeSchemaMigrationGuard,
+    ) -> Result<()> {
+        self.relational_index_shadow =
+            RelationalIndexShadowState::new(guard.requested.relational_index_mode);
+        self.relational_index_shadow.live_limits = guard.requested.relational_index_live_limits;
+        self.residency_mode = guard.requested.residency_mode;
+        self.mount_relational_index_shadow_for_recovery();
+        self.mount_relational_row_pages_for_recovery()?;
+        if self.residency_mode == StorageResidencyMode::OutOfCore
+            && self
+                .relational_index_shadow
+                .mode
+                .requires_authoritative_indexes()
+        {
+            self.relational_state.omit_materialized_index_postings();
+            if !self.relational_state.is_empty()
+                && !self.relational_state.canonical_row_metadata_only()
+                && let Some(durable) = self
+                    .durable
+                    .as_ref()
+                    .filter(|durable| durable.checkpoint_epoch != 0)
+            {
+                let overflow = durable.open_bound_relational_overflow()?;
+                let rows = durable.open_bound_relational_row_pages(&overflow)?;
+                self.relational_state =
+                    hawdb_storage::relational::RelationalState::from_canonical_row_root(
+                        rows.manifest(),
+                    )
+                    .map_err(HawDBError::from_storage_error)?;
+            }
+        }
+        self.validate_authoritative_relational_index_open()?;
+        self.activate_out_of_core_relational_rows()?;
+        Ok(())
+    }
+
+    pub(super) fn finalize_open_with_authoritative_policy(
+        &mut self,
+        catalog: &Catalog,
+        requested: WalReplayConfig,
+        read_only_effective: bool,
+        perform_upgrade_checkpoint: bool,
+    ) -> Result<()> {
+        if !requested
+            .relational_index_mode
+            .requires_authoritative_indexes()
+        {
+            return Ok(());
+        }
+        let unindexed_on_disk = self
+            .durable
+            .as_ref()
+            .is_some_and(|durable| durable.relational_index_generation_artifacts.is_none());
+        if !unindexed_on_disk
+            && self
+                .relational_index_shadow
+                .mode
+                .requires_authoritative_indexes()
+        {
+            return Ok(());
+        }
+        let empty_store = self.durable.as_ref().is_some_and(|durable| {
+            durable.checkpoint_epoch == 0 && durable.relational_index_generation_artifacts.is_none()
+        }) && self.commit_epoch == 0
+            && self.relational_state.is_empty();
+        if empty_store {
+            self.relational_index_shadow =
+                RelationalIndexShadowState::new(requested.relational_index_mode);
+            self.relational_index_shadow.live_limits = requested.relational_index_live_limits;
+            self.mount_relational_index_shadow_for_recovery();
+            self.validate_authoritative_relational_index_open()?;
+            return Ok(());
+        }
+        if read_only_effective {
+            // Read-only / inspect handles must never mutate durable storage or
+            // WAL when inspecting a store without authoritative persistent
+            // indexes; keep the recovered session materialized in memory.
+            self.relational_index_shadow.mode =
+                hawdb_storage::config::RelationalIndexMode::Materialized;
+            self.relational_index_shadow.live_limits = requested.relational_index_live_limits;
+            return Ok(());
+        }
+        self.relational_index_shadow =
+            RelationalIndexShadowState::new(requested.relational_index_mode);
+        self.relational_index_shadow.live_limits = requested.relational_index_live_limits;
+        self.residency_mode = requested.residency_mode;
+        if perform_upgrade_checkpoint {
+            self.checkpoint(catalog)?;
+            self.validate_authoritative_relational_index_open()?;
+            self.activate_out_of_core_relational_rows()?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn is_missing_authoritative_replay_access_error(error: &HawDBError) -> bool {
+        matches!(
+            error,
+            HawDBError::Storage(message) | HawDBError::StorageIntegrity(message)
+                if message.contains("authoritative relational WAL is missing its exact replay access set")
+        )
     }
 
     #[doc(hidden)]
@@ -2177,22 +2354,62 @@ impl GraphStore {
         };
         let _descriptor_operation = _project_files.io_context().internal_operation()?;
         let durable_manifest_open_started = std::time::Instant::now();
-        let durable = match mode {
+        let initial_catalog = catalog.clone();
+        let open_durable = || match mode {
             DurableOpenMode::CreateIfMissing => {
-                DurableStore::open(path.as_ref(), durability, replay_config)?
+                DurableStore::open(path.as_ref(), durability, replay_config)
             }
             DurableOpenMode::ExistingOnly => {
-                DurableStore::open_existing_only(path.as_ref(), durability, replay_config)?
+                DurableStore::open_existing_only(path.as_ref(), durability, replay_config)
             }
         };
+        let durable = open_durable()?;
         let durable_manifest_open_micros = elapsed_micros(durable_manifest_open_started);
-        let (mut store, _) = Self::finish_open(
-            durable,
+        let read_only_effective =
+            matches!(mode, DurableOpenMode::ExistingOnly) || durable.read_only;
+        let unindexed = durable.relational_index_generation_artifacts.is_none();
+        let materialized_replay = WalReplayConfig {
+            relational_index_mode: hawdb_storage::config::RelationalIndexMode::Materialized,
+            ..replay_config
+        };
+        let first_replay = if replay_config
+            .relational_index_mode
+            .requires_authoritative_indexes()
+            && unindexed
+        {
+            materialized_replay
+        } else {
+            replay_config
+        };
+        let mut store =
+            match Self::finish_open(durable, catalog, first_replay, durable_manifest_open_micros) {
+                Ok((store, _)) => store,
+                Err(error)
+                    if replay_config
+                        .relational_index_mode
+                        .requires_authoritative_indexes()
+                        && !unindexed
+                        && Self::is_missing_authoritative_replay_access_error(&error) =>
+                {
+                    *catalog = initial_catalog;
+                    let durable = open_durable()?;
+                    let (store, _) = Self::finish_open(
+                        durable,
+                        catalog,
+                        materialized_replay,
+                        durable_manifest_open_micros,
+                    )?;
+                    store
+                }
+                Err(error) => return Err(error),
+            };
+        let activation_started = std::time::Instant::now();
+        store.finalize_open_with_authoritative_policy(
             catalog,
             replay_config,
-            durable_manifest_open_micros,
+            read_only_effective,
+            !read_only_effective,
         )?;
-        let activation_started = std::time::Instant::now();
         store.activate_out_of_core_relational_rows()?;
         store
             .storage_recovery_report
@@ -2342,9 +2559,12 @@ impl GraphStore {
             relational_overflow_config: RelationalOverflowConfig::default(),
             legacy_relational_checkpoint_file: false,
             columnar_shadow: ColumnarShadowState::default(),
-            relational_index_shadow: RelationalIndexShadowState::new(
-                replay_config.relational_index_mode,
-            ),
+            relational_index_shadow: {
+                let mut shadow =
+                    RelationalIndexShadowState::new(replay_config.relational_index_mode);
+                shadow.live_limits = replay_config.relational_index_live_limits;
+                shadow
+            },
             relational_row_pages: RelationalRowPageState::default(),
             projection_generations,
             runtime_governor: None,

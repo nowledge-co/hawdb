@@ -33,7 +33,11 @@ impl DatabaseTransactionRuntime {
             optimizer_planning_cache: SharedState::new(
                 runtime.optimizer_planning_cache.borrow().clone(),
             ),
-            config: db.config.clone(),
+            config: {
+                let mut config = db.config.clone();
+                config.relational_index_mode = runtime.store.relational_index_mode();
+                config
+            },
             system_variables,
             branch_catalog_path: db.branch_catalog_path_from_runtime(&runtime).ok(),
             current_branch: db.current_branch_from_runtime(&runtime),
@@ -1189,7 +1193,10 @@ fn execute_database_transaction_prepared_sql_at_clock(
                 store: graph_transaction.store(),
                 relational_state: &state.relational_state,
                 append_state: &state.append_state,
-                runtime: system_runtime_snapshot(&runtime.config),
+                runtime: system_runtime_snapshot(
+                    &runtime.config,
+                    runtime.config.relational_index_mode,
+                ),
                 plan_cache_stats: &plan_cache_stats,
                 slow_queries: &[],
                 statement_summaries: &[],

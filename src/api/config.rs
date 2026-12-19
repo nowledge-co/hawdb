@@ -146,6 +146,8 @@ pub struct DatabaseConfig {
     pub graph_columnar_shadow_checkpoint: bool,
     /// Persistent relational-index publication and read activation mode.
     pub relational_index_mode: hawdb_storage::config::RelationalIndexMode,
+    /// Live overlay bounds for authoritative relational index capture and admission.
+    pub relational_index_live_limits: hawdb_storage::relational::RelationalIndexChangeCaptureLimits,
     /// Enables the metadata-only monotonic INSERT fast path for RowPage tables.
     /// Disabled by default until workload qualification explicitly activates it.
     pub relational_monotonic_append_fast_path: bool,
@@ -285,6 +287,7 @@ impl DatabaseConfig {
             max_out_of_core_delta_bytes: self.max_out_of_core_delta_bytes,
             graph_columnar_shadow_checkpoint: self.graph_columnar_shadow_checkpoint,
             relational_index_mode: self.relational_index_mode,
+            relational_index_live_limits: self.relational_index_live_limits,
             checkpoint_generation_retention: self.checkpoint_generation_retention,
             checkpoint_block_mode: self.checkpoint_block_mode,
             relational_only_v9_recovery: self.relational_only_v9_recovery,
@@ -349,6 +352,8 @@ impl Default for DatabaseConfig {
             ),
             graph_columnar_shadow_checkpoint: false,
             relational_index_mode: hawdb_storage::config::RelationalIndexMode::default(),
+            relational_index_live_limits:
+                hawdb_storage::relational::RelationalIndexChangeCaptureLimits::default(),
             relational_monotonic_append_fast_path: false,
             release_mapped_pages_after_search: false,
             legacy_relational_checkpoint_file: false,
@@ -511,10 +516,10 @@ pub(super) fn relational_index_read_mode<
     'a,
     R: hawdb_relational::index_runtime::RelationalIndexStoreReader,
 >(
-    config: &DatabaseConfig,
+    mode: hawdb_storage::config::RelationalIndexMode,
     store: &'a R,
 ) -> hawdb_relational::index_runtime::RelationalIndexReadMode<'a, R> {
-    match config.relational_index_mode {
+    match mode {
         hawdb_storage::config::RelationalIndexMode::Materialized => {
             hawdb_relational::index_runtime::RelationalIndexReadMode::Materialized
         }
