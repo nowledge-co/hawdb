@@ -1486,14 +1486,107 @@ impl GraphStore {
             eprintln!("bounded-preparation-stage property-projection-start");
             if plan.property_projection.is_none() {
                 plan.property_projection = Some(if let Some(bundle) = reused_graph { bundle.property_projection_manifest } else { match property_projection_records {
-                Some(records) => durable.write_persistent_property_projection(
-                    property_projection_definitions,
-                    records,
-                    generation,
-                    commit_epoch,
-                    build_config.property_projection,
-                    work,
-                )?,
+                Some(records) => {
+                    let reuse = if let Some(previous) = self
+                        .persistent_property_projection
+                        .as_ref()
+                        .filter(|previous| !previous.is_poisoned())
+                    {
+                        let dirty_node_labels = if self.node_tombstones.is_empty() {
+                            let mut dirty = BTreeSet::new();
+                            for node in self.nodes.values() {
+                                let unit =
+                                    work.start_unit().map_err(HawDBError::from_storage_error)?;
+                                dirty.extend(node.labels.iter().copied());
+                                unit.finish();
+                            }
+                            Some(dirty)
+                        } else {
+                            None
+                        };
+                        let dirty_rel_types = if self.relationship_tombstones.is_empty() {
+                            let mut dirty = BTreeSet::new();
+                            for relationship in self.relationships.values() {
+                                let unit =
+                                    work.start_unit().map_err(HawDBError::from_storage_error)?;
+                                dirty.insert(relationship.rel_type);
+                                unit.finish();
+                            }
+                            Some(dirty)
+                        } else {
+                            None
+                        };
+                        let mut reusable_definitions = BTreeSet::new();
+                        for definition in &property_projection_definitions {
+                            let unit =
+                                work.start_unit().map_err(HawDBError::from_storage_error)?;
+                            let clean = previous.manifest().supports(
+                                definition.label_id,
+                                &definition.property,
+                                definition.kind,
+                            ) && match definition.kind {
+                                PersistentPropertyProjectionKind::Equality
+                                | PersistentPropertyProjectionKind::Range
+                                | PersistentPropertyProjectionKind::FullText
+                                | PersistentPropertyProjectionKind::CompositeEquality => {
+                                    dirty_node_labels
+                                        .as_ref()
+                                        .is_some_and(|dirty| !dirty.contains(&definition.label_id))
+                                }
+                                PersistentPropertyProjectionKind::RelationshipEquality
+                                | PersistentPropertyProjectionKind::RelationshipRange => {
+                                    dirty_rel_types.as_ref().is_some_and(|dirty| {
+                                        !dirty.contains(&RelTypeId(definition.label_id.0))
+                                    })
+                                }
+                            };
+                            if clean {
+                                reusable_definitions.insert((
+                                    definition.kind,
+                                    definition.label_id,
+                                    definition.property.clone(),
+                                ));
+                            }
+                            unit.finish();
+                        }
+                        (!reusable_definitions.is_empty()).then_some(
+                            crate::property_projection::PersistentPropertyProjectionReuse {
+                                previous,
+                                reusable_definitions,
+                            },
+                        )
+                    } else {
+                        None
+                    };
+                    durable.write_persistent_property_projection_with_reuse(
+                        property_projection_definitions,
+                        records,
+                        generation,
+                        commit_epoch,
+                        build_config.property_projection,
+                        work,
+                        reuse.as_ref(),
+                    )?
+                }
+                None if self.node_tombstones.is_empty()
+                    && self.relationship_tombstones.is_empty() =>
+                {
+                    durable.write_persistent_property_projection_from_resident_indexes(
+                        property_projection_definitions,
+                        crate::property_projection::ResidentPropertyProjectionIndexes {
+                            property_index: &self.property_index,
+                            composite_property_index: &self.composite_property_index,
+                            full_text_property_index: &self.full_text_property_index,
+                            relationship_property_index: &self.relationship_property_index,
+                            input_record_count: (self.nodes.len() as u64)
+                                .saturating_add(self.relationships.len() as u64),
+                        },
+                        generation,
+                        commit_epoch,
+                        build_config.property_projection,
+                        work,
+                    )?
+                }
                 None => durable.write_persistent_property_projection(
                     property_projection_definitions,
                     self.nodes

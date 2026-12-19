@@ -2137,6 +2137,141 @@ fn active_snapshot_detaches_only_the_mutated_property_posting_list() {
 }
 
 #[test]
+fn out_of_core_checkpoint_reuses_untouched_label_and_relationship_projections_end_to_end() {
+    let path = unique_test_dir("ooc_projection_reuse_e2e");
+    let replay_config = WalReplayConfig {
+        residency_mode: StorageResidencyMode::OutOfCore,
+        ..WalReplayConfig::default()
+    };
+    let composite_props = vec!["space_id".to_string(), "rank".to_string()];
+    let mem_a;
+    let mem_b;
+    let doc_a;
+    {
+        let mut catalog = Catalog::default();
+        let mut store = GraphStore::open_with_durability_and_replay_config(
+            &path,
+            &mut catalog,
+            DurabilityPolicy::default(),
+            replay_config,
+        )
+        .unwrap();
+        store
+            .create_property_index(&mut catalog, "Memory", "space_id")
+            .unwrap();
+        store
+            .create_range_property_index(&mut catalog, "Memory", "rank")
+            .unwrap();
+        store
+            .create_composite_property_index(&mut catalog, "Memory", &composite_props)
+            .unwrap();
+        store
+            .create_property_index(&mut catalog, "Document", "slug")
+            .unwrap();
+        mem_a = store
+            .create_node(
+                &mut catalog,
+                "Memory",
+                properties([
+                    ("space_id", Value::String("default".to_string())),
+                    ("rank", Value::Int(10)),
+                ]),
+            )
+            .unwrap();
+        doc_a = store
+            .create_node(
+                &mut catalog,
+                "Document",
+                properties([("slug", Value::String("guide".to_string()))]),
+            )
+            .unwrap();
+        store
+            .create_relationship(
+                &mut catalog,
+                mem_a,
+                doc_a,
+                "CITES",
+                properties([("weight", Value::Int(42))]),
+            )
+            .unwrap();
+        // Gen 1: resident checkpoint streams directly from sorted in-memory indexes.
+        store.checkpoint(&catalog).unwrap();
+        store
+            .persistent_property_projection
+            .as_ref()
+            .unwrap()
+            .deep_scrub()
+            .unwrap();
+
+        // Mutate only :Memory; :Document and :CITES remain clean and reusable.
+        mem_b = store
+            .create_node(
+                &mut catalog,
+                "Memory",
+                properties([
+                    ("space_id", Value::String("default".to_string())),
+                    ("rank", Value::Int(20)),
+                ]),
+            )
+            .unwrap();
+        // Gen 2: out-of-core checkpoint reuses :Document and :CITES blocks.
+        store.checkpoint(&catalog).unwrap();
+        store
+            .persistent_property_projection
+            .as_ref()
+            .unwrap()
+            .deep_scrub()
+            .unwrap();
+    }
+
+    // Reopen and verify full scrub + exact query results for both dirty and reused definitions.
+    let mut catalog = Catalog::default();
+    let store = GraphStore::open_with_durability_and_replay_config(
+        &path,
+        &mut catalog,
+        DurabilityPolicy::default(),
+        replay_config,
+    )
+    .unwrap();
+    store
+        .persistent_property_projection
+        .as_ref()
+        .unwrap()
+        .deep_scrub()
+        .unwrap();
+    let mem_label = catalog.label_id("Memory").unwrap();
+    let doc_label = catalog.label_id("Document").unwrap();
+    let mut mem_ids = Vec::new();
+    store
+        .visit_nodes_by_property_owned(
+            mem_label,
+            "space_id",
+            &[Value::String("default".to_string())],
+            |node| {
+                mem_ids.push(node.id);
+                GraphScanControl::Continue
+            },
+        )
+        .unwrap();
+    mem_ids.sort();
+    assert_eq!(mem_ids, vec![mem_a, mem_b]);
+    let mut doc_ids = Vec::new();
+    store
+        .visit_nodes_by_property_owned(
+            doc_label,
+            "slug",
+            &[Value::String("guide".to_string())],
+            |node| {
+                doc_ids.push(node.id);
+                GraphScanControl::Continue
+            },
+        )
+        .unwrap();
+    assert_eq!(doc_ids, vec![doc_a]);
+    let _ = fs::remove_dir_all(&path);
+}
+
+#[test]
 fn active_snapshot_detaches_only_the_mutated_map_page() {
     let mut catalog = Catalog::default();
     let mut store = GraphStore::in_memory();
