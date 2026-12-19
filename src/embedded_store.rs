@@ -15,13 +15,12 @@
 //! Embedded graph and search-projection coordination for host applications.
 
 use crate::search::{
-    AdaptiveVectorSearchOptions, CompressedVectorSearchMode, LexicalQueryTermPolicy,
-    SearchFallbackReasonCode, SearchLexicalOversizedTermPolicy,
-    SearchLexicalProductionQualificationReport, SearchLexicalTermPolicy, SearchOutOfCoreConfig,
-    SearchOutOfCoreDocumentLookup, SearchOutOfCoreHydrationOutput, SearchOutOfCoreMetrics,
-    SearchOutOfCoreReader, SearchProjectionKind, SearchQueryOptions, SearchRangeReadConfig,
-    VectorRecallProductionQualificationReport, VectorRecallValidationOptions,
-    VectorRecallValidationReport, VectorSearchExecutionOptions,
+    CompressedVectorSearchMode, LexicalQueryTermPolicy, SearchFallbackReasonCode,
+    SearchLexicalOversizedTermPolicy, SearchLexicalProductionQualificationReport,
+    SearchLexicalTermPolicy, SearchOutOfCoreConfig, SearchOutOfCoreDocumentLookup,
+    SearchOutOfCoreHydrationOutput, SearchOutOfCoreMetrics, SearchOutOfCoreReader,
+    SearchProjectionKind, SearchRangeReadConfig, VectorRecallProductionQualificationReport,
+    VectorRecallValidationOptions, VectorRecallValidationReport, VectorSearchExecutionOptions,
     NOWLEDGE_SEARCH_PROJECTION_SCAN_FILTER_FIELDS,
 };
 use crate::search_projection_evidence::{
@@ -31,20 +30,18 @@ use crate::search_projection_evidence::{
 use crate::{
     cypher, BackgroundMaintenanceOptions, BackgroundMaintenanceSummary, BackgroundWorkHint,
     BackgroundWorkPlan, BoundedReadQueryOutput, Database, DatabaseConfig, DatabaseReadTransaction,
-    ExternallyOwnedRowsToken, GraphRagGeneratedQuery, GraphRagSchemaContext,
-    GraphRagSchemaContextOptions, HawDBError, HawDBLightningBootstrapManifest,
+    ExternallyOwnedRowsToken, HawDBError, HawDBLightningBootstrapManifest,
     HawDBLightningInitialImportApplyReport, HawDBLightningInitialImportCheckpoint,
     HawDBLightningInitialImportCutoverCatchUpReport, HawDBLightningInitialImportDocumentIdentity,
-    HawDBLightningInitialImportRecoveryReadinessReport, KnowledgeRetrievalOutput,
-    KnowledgeRetrievalRequest, LocalQosPolicy, LocalQosState, NowledgeGraphStatement,
-    PlanCacheLookup, QueryOutput, QueryStreamOptions, QueryStreamReport, ReadBudgetResource,
-    ReadExecutionProfile, Result, ScheduledSearchProjectionCatchUpReport, SearchCheckpointReport,
-    SearchDocument, SearchIndex, SearchProjectionCatchUpReport, SearchProjectionChangeBatch,
-    SearchProjectionChangefeedReadiness, SearchProjectionCleanupOptions,
-    SearchProjectionCleanupReport, SearchProjectionDelta, SearchProjectionDeltaReport,
-    SearchProjectionFreshness, SearchProjectionGraphDeltaRequest, SearchProjectionProbeOptions,
-    SearchProjectionRelationalDelta, StorageResourceProfileLimits, StorageResourceProfileReport,
-    TelemetrySink, Value, STORAGE_RESOURCE_PROFILE_PROTOCOL,
+    HawDBLightningInitialImportRecoveryReadinessReport, LocalQosPolicy, LocalQosState,
+    NowledgeGraphStatement, PlanCacheLookup, QueryOutput, QueryStreamOptions, QueryStreamReport,
+    ReadBudgetResource, ReadExecutionProfile, Result, ScheduledSearchProjectionCatchUpReport,
+    SearchCheckpointReport, SearchDocument, SearchIndex, SearchProjectionCatchUpReport,
+    SearchProjectionChangeBatch, SearchProjectionChangefeedReadiness,
+    SearchProjectionCleanupOptions, SearchProjectionCleanupReport, SearchProjectionDelta,
+    SearchProjectionDeltaReport, SearchProjectionFreshness, SearchProjectionGraphDeltaRequest,
+    SearchProjectionProbeOptions, SearchProjectionRelationalDelta, StorageResourceProfileLimits,
+    StorageResourceProfileReport, TelemetrySink, Value, STORAGE_RESOURCE_PROFILE_PROTOCOL,
 };
 use crate::{
     graph_route_readiness::NMEM_GRAPH_ROUTE_READINESS_PROTOCOL,
@@ -81,7 +78,6 @@ pub use projections::{
 use reports::*;
 pub use reports::{
     EmbeddedReadOptions, EmbeddedReadOutput, EmbeddedStoreOpenReport, ReadinessOptions,
-    RetrievalOutput, RetrievalReport,
 };
 
 pub use hawdb_readiness::runtime_status::{
@@ -153,7 +149,6 @@ pub use hawdb_readiness::previous_wrapper_preflight::{
     CUTOVER_CONTROLS_PROTOCOL, LIBRARY_READINESS_PROTOCOL,
     NOWLEDGE_QUERY_RUNTIME_PREFLIGHT_PROTOCOL, OPERATIONS_READINESS_PROTOCOL,
 };
-pub const RETRIEVAL_REPORT_PROTOCOL: &str = "hawdb-nowledge-mem-retrieval-report";
 
 pub use hawdb_route_ownership::graph::{
     graph_read_route_catalog_digest, graph_read_route_spec, graph_read_route_spec_json,
@@ -468,7 +463,6 @@ fn default_embedded_lexical_term_policy() -> SearchLexicalTermPolicy {
 pub struct EmbeddedStore {
     graph: EmbeddedGraph,
     active_search_projection: Option<ActiveSearchProjection>,
-    retrieval_projection_advisor: RetrievalProjectionAdvisor,
     /// Fixed at open by `with_non_projection_relational_tables`.
     non_projection_relational_tables: Arc<BTreeSet<String>>,
     /// Fixed at open by `with_externally_owned_search_kinds` (#1814).
@@ -543,7 +537,6 @@ impl EmbeddedStore {
             graph,
             active_search_projection: search_projection
                 .map(|projection| ActiveSearchProjection::Resident(Box::new(projection))),
-            retrieval_projection_advisor: RetrievalProjectionAdvisor::default(),
             non_projection_relational_tables: Arc::default(),
             externally_owned_search_kinds: Arc::default(),
             externally_owned_search_kinds_recorded: false,
@@ -556,14 +549,13 @@ impl EmbeddedStore {
     fn new_with_out_of_core_search(
         graph: EmbeddedGraph,
         out_of_core_search_projection: OutOfCoreSearchProjection,
-        retrieval_projection_advisor: RetrievalProjectionAdvisor,
+        _retrieval_projection_advisor: RetrievalProjectionAdvisor,
     ) -> Self {
         Self {
             graph,
             active_search_projection: Some(ActiveSearchProjection::OutOfCore(Box::new(
                 out_of_core_search_projection,
             ))),
-            retrieval_projection_advisor,
             non_projection_relational_tables: Arc::default(),
             externally_owned_search_kinds: Arc::default(),
             externally_owned_search_kinds_recorded: false,
@@ -1827,49 +1819,6 @@ impl EmbeddedStore {
             .search_candidate_shadow_evidence_json(request, primary_candidate_ids)
     }
 
-    pub fn retrieve_knowledge(
-        &self,
-        request: &KnowledgeRetrievalRequest,
-    ) -> Result<KnowledgeRetrievalOutput> {
-        Ok(self.retrieve_knowledge_with_report(request)?.output)
-    }
-
-    pub fn retrieve_knowledge_with_report(
-        &self,
-        request: &KnowledgeRetrievalRequest,
-    ) -> Result<RetrievalOutput> {
-        let (output, out_of_core_search_metrics) = match self.active_search_projection.as_ref() {
-            Some(ActiveSearchProjection::Resident(search_projection)) => (
-                self.graph
-                    .database()
-                    .try_retrieve_knowledge(search_projection.index(), request)?,
-                None,
-            ),
-            Some(ActiveSearchProjection::OutOfCore(search_projection)) => {
-                let search = search_projection
-                    .search_candidates_with_report(&self.search_request_for_retrieval(request))?
-                    .into_bounded();
-                let output = self.graph.database().try_retrieve_knowledge_from_search(
-                    search.result,
-                    search_projection.freshness(),
-                    request,
-                )?;
-                (output, search.out_of_core_metrics)
-            }
-            None => return Err(missing_search_projection_error()),
-        };
-        let report = retrieval_report(
-            self.graph.mode(),
-            self.graph.database().config().compressed_vector_search_mode,
-            &output,
-        );
-        Ok(RetrievalOutput {
-            output,
-            report,
-            out_of_core_search_metrics,
-        })
-    }
-
     pub fn read_query(&self, cypher: &str) -> Result<EmbeddedReadOutput> {
         self.graph.read_query(cypher)
     }
@@ -1880,14 +1829,6 @@ impl EmbeddedStore {
             &BTreeMap::new(),
             EmbeddedQueryReportOptions::default(),
         )
-    }
-
-    pub fn query_with_report_options(
-        &mut self,
-        cypher: &str,
-        options: EmbeddedQueryReportOptions,
-    ) -> Result<EmbeddedQueryOutput> {
-        self.query_with_params_with_report_options(cypher, &BTreeMap::new(), options)
     }
 
     pub fn query_with_params_with_report(
@@ -1976,14 +1917,6 @@ impl EmbeddedStore {
         self.slow_query_report().json()
     }
 
-    pub fn read_query_with_options(
-        &self,
-        cypher: &str,
-        options: &EmbeddedReadOptions,
-    ) -> Result<EmbeddedReadOutput> {
-        self.graph.read_query_with_options(cypher, options)
-    }
-
     pub fn read_query_with_params(
         &self,
         cypher: &str,
@@ -1992,90 +1925,6 @@ impl EmbeddedStore {
     ) -> Result<EmbeddedReadOutput> {
         self.graph
             .read_query_with_params(cypher, parameters, options)
-    }
-
-    pub fn read_query_with_params_streaming(
-        &self,
-        cypher: &str,
-        parameters: &BTreeMap<String, Value>,
-        options: &EmbeddedReadOptions,
-        consumer: impl FnMut(BTreeMap<String, Value>) -> Result<()>,
-    ) -> Result<QueryStreamReport> {
-        self.graph
-            .read_query_with_params_streaming(cypher, parameters, options, consumer)
-    }
-
-    pub fn read_query_with_params_streaming_context(
-        &self,
-        cypher: &str,
-        parameters: &BTreeMap<String, Value>,
-        options: &EmbeddedReadOptions,
-        task_context: &RuntimeTaskContext,
-        consumer: impl FnMut(BTreeMap<String, Value>) -> Result<()>,
-    ) -> Result<QueryStreamReport> {
-        self.graph.read_query_with_params_streaming_context(
-            cypher,
-            parameters,
-            options,
-            task_context,
-            consumer,
-        )
-    }
-
-    pub fn read_query_with_params_streaming_incremental(
-        &self,
-        cypher: &str,
-        parameters: &BTreeMap<String, Value>,
-        options: &EmbeddedReadOptions,
-        consumer: impl FnMut(BTreeMap<String, Value>) -> Result<()>,
-    ) -> Result<QueryStreamReport> {
-        self.graph
-            .read_query_with_params_streaming_incremental(cypher, parameters, options, consumer)
-    }
-
-    pub fn read_query_with_params_streaming_incremental_context(
-        &self,
-        cypher: &str,
-        parameters: &BTreeMap<String, Value>,
-        options: &EmbeddedReadOptions,
-        task_context: &RuntimeTaskContext,
-        consumer: impl FnMut(BTreeMap<String, Value>) -> Result<()>,
-    ) -> Result<QueryStreamReport> {
-        self.graph
-            .read_query_with_params_streaming_incremental_context(
-                cypher,
-                parameters,
-                options,
-                task_context,
-                consumer,
-            )
-    }
-
-    pub fn read_query_with_params_streaming_collect(
-        &self,
-        cypher: &str,
-        parameters: &BTreeMap<String, Value>,
-        options: &EmbeddedReadOptions,
-    ) -> Result<EmbeddedReadOutput> {
-        self.graph
-            .read_query_with_params_streaming_collect(cypher, parameters, options)
-    }
-
-    pub fn graph_rag_schema_context(
-        &self,
-        options: GraphRagSchemaContextOptions,
-    ) -> Result<GraphRagSchemaContext> {
-        self.graph.graph_rag_schema_context(options)
-    }
-
-    pub fn read_generated_graph_rag(
-        &self,
-        query: &GraphRagGeneratedQuery,
-        parameters: &BTreeMap<String, Value>,
-        options: &EmbeddedReadOptions,
-    ) -> Result<EmbeddedReadOutput> {
-        self.graph
-            .read_generated_graph_rag(query, parameters, options)
     }
 }
 impl EmbeddedStore {
@@ -2329,17 +2178,6 @@ impl EmbeddedStore {
         self.active_search_projection
             .as_ref()
             .map_or(0, ActiveSearchProjection::external_seed_io_slots)
-    }
-
-    fn search_request_for_retrieval(
-        &self,
-        request: &KnowledgeRetrievalRequest,
-    ) -> SearchCandidateRequest {
-        search_read::retrieval_request(
-            self.graph.database().config(),
-            &self.retrieval_projection_advisor,
-            request,
-        )
     }
 
     fn require_search_projection(&self) -> Result<&SearchProjection> {

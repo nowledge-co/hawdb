@@ -21,7 +21,6 @@
 
 #![cfg_attr(not(test), warn(clippy::print_stdout, clippy::print_stderr))]
 
-mod graph;
 mod maintenance;
 mod read_snapshot;
 mod retrieval;
@@ -30,7 +29,6 @@ mod workload;
 
 /// Stable host-neutral contracts exposed to the root HawDB facade.
 pub mod public {
-    pub use crate::graph::*;
     pub use crate::maintenance::*;
     pub use crate::read_snapshot::*;
     pub use crate::retrieval::*;
@@ -38,7 +36,6 @@ pub mod public {
     pub use crate::workload::*;
 }
 
-pub use graph::*;
 pub use maintenance::*;
 pub use read_snapshot::*;
 pub use retrieval::*;

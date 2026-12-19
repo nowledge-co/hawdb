@@ -2018,3 +2018,98 @@ fn unlimited_rows_still_refuse_wide_json_payload_before_delivery() {
         Value::Int(1000)
     );
 }
+
+#[test]
+fn embedded_store_handle_streaming_collect_preserves_report_and_limits() {
+    let mut database = hawdb::Database::new();
+    database
+        .query(
+            "CREATE (:Memory {id: 'mem-1', space: 'alpha', title: 'first streamed payload'}), \
+             (:Memory {id: 'mem-2', space: 'alpha', title: 'second streamed payload'})",
+        )
+        .unwrap();
+    let graph = hawdb::EmbeddedGraph::from_database(database, hawdb::GraphMode::ShadowReadOnly);
+    let handle = hawdb::EmbeddedStoreHandle::new(hawdb::EmbeddedStore::new(graph, None)).unwrap();
+    let query =
+        "MATCH (m:Memory) WHERE m.space = $space RETURN m.id AS id, m.title AS title ORDER BY m.id";
+    let params = BTreeMap::from([("space".to_string(), Value::String("alpha".to_string()))]);
+
+    let collected = handle
+        .read_query_with_params_streaming_collect(
+            query,
+            &params,
+            &hawdb::EmbeddedReadOptions {
+                max_rows: Some(2),
+                max_estimated_payload_bytes: Some(4096),
+            },
+        )
+        .unwrap();
+    assert!(collected.report.streaming);
+    assert_eq!(collected.report.json()["streaming"].as_bool(), Some(true));
+    assert_eq!(collected.report.row_count, 2);
+    assert_eq!(collected.report.max_rows, Some(2));
+    assert_eq!(collected.report.max_estimated_payload_bytes, Some(4096));
+    assert_eq!(
+        collected.output.rows[0].get("id"),
+        Some(&Value::String("mem-1".to_string()))
+    );
+    assert_eq!(
+        collected.output.rows[1].get("id"),
+        Some(&Value::String("mem-2".to_string()))
+    );
+
+    let non_streaming = handle
+        .read_query_with_params(
+            query,
+            &params,
+            &hawdb::EmbeddedReadOptions {
+                max_rows: Some(2),
+                max_estimated_payload_bytes: Some(4096),
+            },
+        )
+        .unwrap();
+    assert!(!non_streaming.report.streaming);
+
+    let row_limit_error = handle
+        .read_query_with_params_streaming_collect(
+            query,
+            &params,
+            &hawdb::EmbeddedReadOptions {
+                max_rows: Some(1),
+                max_estimated_payload_bytes: Some(4096),
+            },
+        )
+        .unwrap_err();
+    assert!(
+        matches!(
+            &row_limit_error,
+            hawdb::HawDBError::ReadBudgetExceeded(cause)
+                if cause.resource == hawdb::ReadBudgetResource::Rows && cause.limit == 1
+        ),
+        "unexpected row-limit error: {row_limit_error:?}"
+    );
+
+    let payload_limit_error = handle
+        .read_query_with_params_streaming_collect(
+            query,
+            &params,
+            &hawdb::EmbeddedReadOptions {
+                max_rows: Some(2),
+                max_estimated_payload_bytes: Some(1),
+            },
+        )
+        .unwrap_err();
+    assert!(
+        matches!(
+            &payload_limit_error,
+            hawdb::HawDBError::ReadBudgetExceeded(cause)
+                if cause.resource == hawdb::ReadBudgetResource::PayloadBytes && cause.limit == 1
+        ),
+        "unexpected payload-limit error: {payload_limit_error:?}"
+    );
+
+    let snapshot = handle.runtime_governor_snapshot().unwrap();
+    assert_eq!(snapshot.admissions, snapshot.completions);
+    assert_eq!(snapshot.active_foreground_io_slots, 0);
+    assert_eq!(snapshot.admitted_memory_bytes, 0);
+}

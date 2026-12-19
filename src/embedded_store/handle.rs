@@ -176,7 +176,6 @@ pub(super) struct PublishedCanonicalRead {
     // nothing new; leases that outlive it are charged when it is retired.
     pub(super) search_projection: Option<PublishedSearchProjection>,
     pub(super) external_seed_io_slots: usize,
-    pub(super) retrieval_projection_advisor: RetrievalProjectionAdvisor,
 }
 
 impl PublishedCanonicalRead {
@@ -193,7 +192,6 @@ impl PublishedCanonicalRead {
                 .as_ref()
                 .map(ActiveSearchProjection::publish),
             external_seed_io_slots: store.external_seed_io_slots(),
-            retrieval_projection_advisor: store.retrieval_projection_advisor.clone(),
         })
     }
 }
@@ -594,7 +592,7 @@ impl<'a> EmbeddedReadSnapshot<'a> {
             .accept_bounded()
             .hits
             .iter()
-            .map(crate::api::search_hit_payload_bytes)
+            .map(search_hit_payload_bytes)
             .fold(0usize, usize::saturating_add);
         self.consume(rows, payload_bytes)?;
         Ok(output)
@@ -1867,7 +1865,6 @@ impl EmbeddedStoreHandle {
     /// admissions: bounded and graph read snapshots, admitted queries and
     /// streaming reads, `transaction_context` and `with_transaction_context`,
     /// typed search (`search_candidates_with_report_context`,
-    /// `retrieve_knowledge_with_report_context`,
     /// `search_projection_documents_with_report_context`), search projection
     /// ID pages, `checkpoint_context` and
     /// `compact_search_projection_segments_with_context`. Other typed
@@ -2323,50 +2320,6 @@ impl EmbeddedStoreHandle {
             },
         )
     }
-
-    pub fn graph_rag_schema_context(
-        &self,
-        options: GraphRagSchemaContextOptions,
-    ) -> Result<GraphRagSchemaContext> {
-        let view = {
-            let publication = self.lock_published_read()?;
-            let publication = publication.as_ref().ok_or_else(|| {
-                HawDBError::Execution("embedded schema source is unavailable".into())
-            })?;
-            Arc::clone(&publication.view)
-        };
-        // Schema guidance is metadata, not an executable query. Preserve its
-        // existing options while constructing statistics outside publication.
-        let read = view
-            .snapshot
-            .begin_read_transaction(&RuntimeTaskContext::default())?;
-        drop(view);
-        self.finish_canonical_read(Ok(read.graph_rag_schema_context(options)))
-    }
-
-    pub fn read_generated_graph_rag(
-        &self,
-        query: &GraphRagGeneratedQuery,
-        parameters: &BTreeMap<String, Value>,
-        options: &EmbeddedReadOptions,
-    ) -> Result<EmbeddedReadOutput> {
-        query
-            .validate_parameters(parameters)
-            .map_err(|error| HawDBError::Semantic(error.to_string()))?;
-        self.with_admitted_graph_read(
-            query.cypher(),
-            parameters,
-            options,
-            &RuntimeTaskContext::default(),
-            |read, prepared, limits, context, mode| {
-                read.validate_generated_graph_rag(query, parameters)?;
-                let bounded = read.query_prepared_with_params_profiled_context(
-                    prepared, parameters, limits, context,
-                )?;
-                bounded_embedded_read_output(mode, bounded, options)
-            },
-        )
-    }
 }
 impl EmbeddedStoreHandle {
     pub fn search_candidates(
@@ -2413,30 +2366,6 @@ impl EmbeddedStoreHandle {
                 evidence_binding,
                 expected_identity,
             )
-    }
-
-    pub fn retrieve_knowledge(
-        &self,
-        request: &KnowledgeRetrievalRequest,
-    ) -> Result<KnowledgeRetrievalOutput> {
-        Ok(self.retrieve_knowledge_with_report(request)?.output)
-    }
-
-    pub fn retrieve_knowledge_with_report(
-        &self,
-        request: &KnowledgeRetrievalRequest,
-    ) -> Result<RetrievalOutput> {
-        self.with_admitted_search(|read| read.retrieve(request))
-    }
-
-    /// Runs [`Self::retrieve_knowledge_with_report`] under the caller's
-    /// admission policy, cancellation and deadline.
-    pub fn retrieve_knowledge_with_report_context(
-        &self,
-        request: &KnowledgeRetrievalRequest,
-        task_context: &RuntimeTaskContext,
-    ) -> Result<RetrievalOutput> {
-        self.with_admitted_search_context(task_context, |read| read.retrieve(request))
     }
 
     pub fn search_candidate_readiness(
@@ -3659,4 +3588,32 @@ impl EmbeddedStoreHandle {
             hook();
         }
     }
+}
+
+fn search_hit_payload_bytes(hit: &crate::search::SearchHit) -> usize {
+    let option_len = |value: &Option<String>| value.as_ref().map_or(0, String::len);
+    let slice_len = |values: &[String]| {
+        values
+            .iter()
+            .map(String::len)
+            .fold(0usize, usize::saturating_add)
+    };
+    hit.id
+        .len()
+        .saturating_add(option_len(&hit.kind))
+        .saturating_add(option_len(&hit.external_id))
+        .saturating_add(option_len(&hit.source_id))
+        .saturating_add(slice_len(&hit.matched_terms))
+        .saturating_add(
+            hit.matched_spans
+                .iter()
+                .map(|span| {
+                    span.field
+                        .len()
+                        .saturating_add(span.text.len())
+                        .saturating_add(span.term.len())
+                })
+                .fold(0usize, usize::saturating_add),
+        )
+        .saturating_add(slice_len(&hit.fallback_reasons))
 }

@@ -15,7 +15,7 @@
 use super::{
     check_by_name, nowledge_previous_wrapper_preflight_check_json,
     run_nowledge_previous_wrapper_preflight_check, PreviousWrapperPreflightCheckInputs,
-    GRAPH_RAG_SCHEMA_CONTEXT_PROTOCOL, HAWDB_NOWLEDGE_SEARCH_PROJECTION_EVIDENCE_PROTOCOL,
+    HAWDB_NOWLEDGE_SEARCH_PROJECTION_EVIDENCE_PROTOCOL,
     HAWDB_NOWLEDGE_SEARCH_PROJECTION_SHADOW_EVIDENCE_PROTOCOL,
     HAWDB_SEARCH_PROJECTION_SHADOW_EVIDENCE_SOURCE,
 };
@@ -347,21 +347,6 @@ fn preflight_check_reports_ready_when_all_artifacts_are_ready() {
     assert_release_summary_field(summary, "library_readiness_local_paths_copied", false);
     assert_release_summary_field(summary, "library_readiness_graph_opened", true);
     assert_release_summary_field(summary, "library_readiness_search_projection_opened", true);
-    assert_release_summary_field(
-        summary,
-        "library_readiness_workload_fixture_graph_rag_ready",
-        true,
-    );
-    assert_release_summary_field(
-        summary,
-        "library_readiness_workload_fixture_graph_rag_probe_count",
-        1,
-    );
-    assert_release_summary_field(
-        summary,
-        "library_readiness_workload_fixture_failed_graph_rag_probe_count",
-        0,
-    );
     assert_release_summary_field(
         summary,
         "library_readiness_workload_fixture_source_projection_ready",
@@ -1327,50 +1312,6 @@ fn preflight_check_requires_library_workload_fixture_readiness_area() {
             "workload_fixture_bounded_expansion_not_ready",
             "workload_fixture_evidence_not_ready"
         ])
-    );
-}
-
-#[test]
-fn preflight_check_requires_library_graph_rag_workload_evidence() {
-    let mut inputs = ready_inputs();
-    let library_readiness = inputs.library_readiness.as_mut().unwrap();
-    library_readiness["workload_fixture_evidence"]["graph_rag_probe_count"] = serde_json::json!(1);
-    library_readiness["workload_fixture_evidence"]["failed_graph_rag_probe_count"] =
-        serde_json::json!(1);
-    library_readiness["workload_fixture_evidence"]["graph_rag_reports"] = serde_json::json!([
-        {
-            "name": "memory-to-entity",
-            "ready": false,
-            "schema_protocol": GRAPH_RAG_SCHEMA_CONTEXT_PROTOCOL,
-            "label_count": 2,
-            "relationship_type_count": 1,
-            "route_count": 1,
-            "parameter_requirement_count": 1,
-            "row_count": 1,
-            "row_budget_exceeded": false,
-            "payload_budget_exceeded": false,
-            "blocking_operator_count": 0,
-            "streaming": false,
-            "error_class": "execution"
-        }
-    ]);
-    library_readiness["workload_fixture_evidence"]["blocker_codes"] =
-        serde_json::json!(["workload_fixture_graph_rag_not_ready"]);
-
-    let report = nowledge_previous_wrapper_preflight_check_json(inputs).unwrap();
-
-    assert_eq!(report["ready"], false);
-    assert_eq!(
-        report["failed_checks"],
-        serde_json::json!(["library_readiness"])
-    );
-    assert_eq!(
-        check_by_name(&report, "library_readiness")["failed_evidence_fields"],
-        serde_json::json!(["library_readiness.workload_fixture_evidence.graph_rag_reports"])
-    );
-    assert_eq!(
-        check_by_name(&report, "library_readiness")["blocker_codes"],
-        serde_json::json!(["workload_fixture_graph_rag_not_ready"])
     );
 }
 
@@ -2343,32 +2284,6 @@ fn ready_workload_fixture_evidence() -> serde_json::Value {
         "failed_bounded_expansion_probe_count": 0,
         "search_metadata_probe_count": 3,
         "failed_search_metadata_probe_count": 0,
-        "graph_rag_probe_count": 1,
-        "failed_graph_rag_probe_count": 0,
-        "graph_rag_reports": [
-            {
-                "name": "memory-to-entity",
-                "ready": true,
-                "schema_protocol": GRAPH_RAG_SCHEMA_CONTEXT_PROTOCOL,
-                "context_epoch": 42,
-                "schema_fingerprint": 4242,
-                "label_count": 2,
-                "relationship_type_count": 1,
-                "property_count": 3,
-                "route_count": 1,
-                "common_path_count": 1,
-                "parameter_requirement_count": 1,
-                "row_count": 1,
-                "max_rows": 4,
-                "execution_row_cap": 5,
-                "estimated_payload_bytes": 128,
-                "row_budget_exceeded": false,
-                "payload_budget_exceeded": false,
-                "blocking_operator_count": 0,
-                "streaming": false,
-                "error_class": null
-            }
-        ],
         "source_projection_probe_count": 1,
         "failed_source_projection_probe_count": 0,
         "source_projection_reports": [

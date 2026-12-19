@@ -142,22 +142,20 @@ db.close()
 
 ## Context, in one pipeline
 
-Search hits enter the pipeline as candidates.
+Search hits enter query-driven retrieval as candidates on one pinned snapshot (`EmbeddedReadSnapshot` or `DatabaseReadTransaction`):
 
-`Database::retrieve_knowledge` and `DatabaseReadTransaction::retrieve_knowledge` run one fixed pipeline against a pinned graph snapshot:
+1. `search_candidate` — lexical or vector hits from `search_candidates` or `CALL text_search` / `CALL vector_search`
+2. `metadata_filter` — relevance predicates pushed down on projection metadata
+3. `authorized_graph_expand` — parameterized Cypher rebinds hits to canonical IDs, enforces authorization scope on canonical nodes, and expands bounded neighborhoods
+4. `rerank` — declarative `ScoringSpec` / `ScoringProgram` or host-supplied `HostScorer` via `QueryRequest`
+5. `top_k` — bounded `LIMIT` before full entity materialization
+6. `canonical_hydration` — load identity, properties, and graph context from the pinned canonical snapshot
 
-1. `search_candidate` — lexical or vector hits from the published search projection
-2. `metadata_filter` — relevance predicates on projection metadata
-3. `authorized_graph_expand` — rebinds hits to canonical IDs, rechecks authorization scope on canonical nodes, and expands bounded neighborhoods
-4. `rerank` — `Max`, a weighted sum, or a host-supplied `ScoringSpec`
-5. `top_k` — truncate before any output entity is built
-6. `canonical_hydration` — load identity, properties, and graph context from the snapshot
-
-A projection epoch is reported beside the graph commit epoch. A stale search hit that no longer matches canonical identity is dropped and counted. Missing score features are reported on the candidate; they are never treated as zero. The whole request fails if it exceeds the query memory budget or the result payload budget. Partial context is not returned.
+A projection epoch is reported beside the graph commit epoch. A stale search hit that no longer matches canonical identity is filtered out during canonical hydration. Missing score features are reported explicitly; they are never silently treated as zero. The whole request fails closed if it exceeds the query memory budget or the result payload budget. Partial context is not returned.
 
 `ScoringSpec` is a weighted sum of features, each optionally decayed. Features are the search score, the graph-seed score, hop distance, a numeric node property, and a timestamp aged against the request clock. Changing weights does not invalidate a cached plan.
 
-The stage order, snapshot binding, and fail-closed budgets are specified in [`docs/specs/KNOWLEDGE_RETRIEVAL_PIPELINE_SPEC.md`](docs/specs/KNOWLEDGE_RETRIEVAL_PIPELINE_SPEC.md) and modeled in [`docs/tla/HawDBKnowledgeRetrievalPipeline.tla`](docs/tla/HawDBKnowledgeRetrievalPipeline.tla).
+The historical six-stage contract and formal reference model for stage ordering, snapshot binding, authorization re-checking, and fail-closed budgets live in [`docs/specs/KNOWLEDGE_RETRIEVAL_PIPELINE_SPEC.md`](docs/specs/KNOWLEDGE_RETRIEVAL_PIPELINE_SPEC.md) and [`docs/tla/HawDBKnowledgeRetrievalPipeline.tla`](docs/tla/HawDBKnowledgeRetrievalPipeline.tla).
 
 ```text
 derived search projection (lexical · DiskANN/RaBitQ)
@@ -207,7 +205,7 @@ host process (embedded library · single writer lease · local QoS & memory budg
   │                                  derived/rebuildable projections
   │                                  (lexical · DiskANN/RaBitQ · CSR/CSC analytics)
   │                                                    │
-  └── retrieve_knowledge (pinned snapshot) ◄───────────┘
+  └── pinned-snapshot retrieval (search_candidates + Cypher) ◄─┘
 ```
 
 | Surface | Role |

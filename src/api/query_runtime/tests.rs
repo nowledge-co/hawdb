@@ -36,7 +36,8 @@ fn fast_scheduling_requires_a_proven_identity_point_read() {
 fn plain_explain_uses_a_read_snapshot_without_executing_writes() {
     let mut db = Database::new();
     db.query("CREATE (:Memory {id: 'existing'})").unwrap();
-    let before = db.graph_rag_schema_context(Default::default()).unwrap();
+    let before_epoch = db.commit_epoch().unwrap();
+    let before_stats = db.begin_read_transaction().unwrap().statistics();
     let publication = crate::api::PublishedConcurrentRead::capture(&db).unwrap();
     for statement in [
         "CREATE (:Memory {id: 'planned'})",
@@ -84,11 +85,12 @@ fn plain_explain_uses_a_read_snapshot_without_executing_writes() {
                 .query_request(request.with_output_limits(limits))
                 .is_err());
         }
-        assert_eq!(read.graph_rag_schema_context(Default::default()), before);
+        assert_eq!(read.statistics(), before_stats);
     }
+    assert_eq!(db.commit_epoch().unwrap(), before_epoch);
     assert_eq!(
-        db.graph_rag_schema_context(Default::default()).unwrap(),
-        before
+        db.begin_read_transaction().unwrap().statistics(),
+        before_stats
     );
     assert_eq!(
         db.query("MATCH (m:Memory) RETURN m.id AS id")

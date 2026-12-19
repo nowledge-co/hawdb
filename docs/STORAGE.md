@@ -2115,7 +2115,7 @@ After the read itself is admitted, the read funds the retained search generation
 it pins from the same governor memory. Concurrent readers of one generation
 share that charge. This step is refused with the same typed error. The reads
 that pin the resident projection are:
-- typed search: `search_candidates*`, `retrieve_knowledge*`,
+- typed search: `search_candidates*`,
   `search_projection_documents*` and `search_candidate_shadow_evidence_json`;
 - `with_bounded_read_snapshot*`;
 - Cypher reads seeded by `text_search` or `vector_search`.

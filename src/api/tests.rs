@@ -13,18 +13,13 @@
 // limitations under the License.
 
 use super::{
-    nowledge_deep_search_graph_seed_limit, validate_hawdb_lightning_graph_stream,
-    BackgroundMaintenanceKind, BackgroundMaintenanceOptions, CanonicalStableIdMapping, Database,
-    DatabaseConfig, DatabaseReadTransaction, DerivedArtifactJobStatus,
-    ExternalContentArtifactJobCompletion, ExternalContentArtifactRuntimeManifest,
-    KnowledgeCandidateScoringPolicy, KnowledgeCandidateSource, KnowledgeFallbackReasonCode,
-    KnowledgeFanoutReasonCode, KnowledgeGraphPathDirection, KnowledgeRetrievalEmptyReasonCode,
-    KnowledgeRetrievalRequest, KnowledgeRetrievalStage, KnowledgeTruncationReasonCode,
-    NowledgeGraphAdapter, NowledgeGraphStatement, PlanCacheBypassReason, PlanCacheLookup,
-    QueryOutput, QueryStreamOptions, RecoveryMode, SearchProjectionGraphDeltaRequest,
-    HAWDB_LIGHTNING_BOOTSTRAP_PROTOCOL_VERSION, NOWLEDGE_DEEP_SEARCH_FILTERED_RANK_WINDOW,
-    NOWLEDGE_DEEP_SEARCH_GRAPH_CONTEXT_MAX_HOPS, NOWLEDGE_DEEP_SEARCH_MIN_GRAPH_SEED_LIMIT,
-    NOWLEDGE_DEEP_SEARCH_MIN_RANK_WINDOW,
+    validate_hawdb_lightning_graph_stream, BackgroundMaintenanceKind, BackgroundMaintenanceOptions,
+    CanonicalStableIdMapping, Database, DatabaseConfig, DatabaseReadTransaction,
+    DerivedArtifactJobStatus, ExternalContentArtifactJobCompletion,
+    ExternalContentArtifactRuntimeManifest, KnowledgeFanoutReasonCode, NowledgeGraphAdapter,
+    NowledgeGraphStatement, PlanCacheBypassReason, PlanCacheLookup, QueryOutput,
+    QueryStreamOptions, RecoveryMode, SearchProjectionGraphDeltaRequest,
+    HAWDB_LIGHTNING_BOOTSTRAP_PROTOCOL_VERSION,
 };
 use crate::optimizer::PlanCost;
 use crate::qos::{
@@ -35,9 +30,8 @@ use crate::schema::{
     ConstraintKind, ConstraintSubject, IndexKind, PropertyType, SchemaObjectState, TableKind,
 };
 use crate::search::{
-    MetadataRepairOptions, SearchDocument, SearchFallbackReasonCode, SearchFusionWeights,
-    SearchIndex, SearchMode, SearchProjectionDelta, SearchProjectionKind, SearchProjectionRow,
-    SearchRebuildOptions, SearchTruncationReasonCode,
+    MetadataRepairOptions, SearchDocument, SearchFusionWeights, SearchIndex, SearchMode,
+    SearchProjectionDelta, SearchProjectionKind, SearchProjectionRow, SearchRebuildOptions,
 };
 use crate::store::{DatabaseDoctor, NodeId, WalDoctorOptions, DENSE_ADJACENCY_DEGREE_THRESHOLD};
 use crate::EmbeddedStorageRecoveryReport;
@@ -91,7 +85,6 @@ mod graph_hash_join;
 mod graph_match_reads;
 mod graph_meta;
 mod graph_query_streaming_memory;
-mod graph_rag_schema_guidance;
 mod hidden_row_id;
 mod identity_group_keys;
 #[cfg(feature = "test-support")]
@@ -132,15 +125,6 @@ mod knowledge_relationship_batch_deletes;
 mod knowledge_relationship_create_upserts;
 mod knowledge_relationship_deletes;
 mod knowledge_relationship_updates;
-mod knowledge_retrieval;
-mod knowledge_retrieval_candidates;
-mod knowledge_retrieval_diagnostics;
-mod knowledge_retrieval_fallbacks;
-mod knowledge_retrieval_filters;
-mod knowledge_retrieval_graph_context;
-mod knowledge_retrieval_identity;
-mod knowledge_retrieval_pipeline;
-mod knowledge_retrieval_ranking;
 mod kuzu_string_cast;
 mod label_lifecycle;
 mod list_functions;

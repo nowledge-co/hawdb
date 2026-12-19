@@ -1,5 +1,19 @@
 # Knowledge Retrieval Pipeline Specification
 
+> **Historical specification**: The dedicated six-stage `retrieve_knowledge`
+> Rust facade (`Database::retrieve_knowledge`,
+> `DatabaseReadTransaction::retrieve_knowledge`,
+> `EmbeddedStoreHandle::retrieve_knowledge`, and
+> `KnowledgeRetrievalPipelineReport`) was removed in #2504 in favor of
+> composable `EmbeddedStoreHandle::search_candidates` /
+> `EmbeddedReadSnapshot::search_candidates` paired with bounded, parameterized
+> Cypher/SQL queries over pinned snapshots (`with_bounded_read_snapshot` /
+> `DatabaseReadTransaction`). This document and
+> `docs/tla/HawDBKnowledgeRetrievalPipeline.tla` are retained as the historical
+> specification of that facade and as a reference for the stage-ordering,
+> snapshot-binding, canonical authorization-rechecking, and fail-closed budget
+> invariants that callers must enforce when composing retrieval queries.
+
 ## Scope
 
 This specification defines the embedded knowledge-retrieval execution contract
@@ -99,17 +113,24 @@ allocations.
 
 ## Snapshot contract
 
-`DatabaseReadTransaction::retrieve_knowledge` binds canonical identity,
-authorized graph expansion, reranking inputs, and canonical output hydration to
-one immutable graph snapshot and reports its commit epoch. Projection freshness
-is reported separately because the search projection is asynchronous derived
-state. A projection epoch is never presented as canonical graph identity.
+In the historical facade, `DatabaseReadTransaction::retrieve_knowledge` bound
+canonical identity, authorized graph expansion, reranking inputs, and canonical
+output hydration to one immutable graph snapshot and reported its commit epoch.
+In the current composable API, hosts uphold the same contract by executing
+`search_candidates` and subsequent parameterized Cypher/SQL hydration inside one
+`EmbeddedStoreHandle::with_bounded_read_snapshot` (or pinned
+`DatabaseReadTransaction`) and checking canonical authorization scope and
+projection freshness explicitly. Projection freshness is reported separately
+because the search projection is asynchronous derived state. A projection epoch
+is never presented as canonical graph identity.
 
 ## Formal refinement
 
-`docs/tla/HawDBKnowledgeRetrievalPipeline.tla` models the stage machine,
-snapshot binding, authorization gate, TopK-before-hydration rule, query memory
-bound, result payload bound, and fail-closed terminal states. The Rust
-refinement points are `KnowledgeRetrievalGraphContext`,
+`docs/tla/HawDBKnowledgeRetrievalPipeline.tla` models the historical stage
+machine, snapshot binding, authorization gate, TopK-before-hydration rule,
+query memory bound, result payload bound, and fail-closed terminal states. The
+original Rust refinement points (`KnowledgeRetrievalGraphContext`,
 `KnowledgeRetrievalPipelineBudget`, `expand_knowledge_context`,
-`knowledge_candidates`, and `hydrate_knowledge_output`.
+`knowledge_candidates`, and `hydrate_knowledge_output`) were removed with the
+facade in #2504; `ScoringSpec` / `ScoringProgram` remain in `hawdb-core` and
+`hawdb-executor` for query-driven scoring.

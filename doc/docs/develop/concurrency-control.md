@@ -15,7 +15,7 @@ HawDB runs inside one host process with **MVCC snapshot isolation** and a **sing
 ## Snapshot isolation and epochs
 
 - Every committed write advances the branch's monotonic `Database::commit_epoch`.
-- Read transactions (`DatabaseReadTransaction`) and `retrieve_knowledge` calls pin one published snapshot (`commit_epoch`), guaranteeing consistent multi-step reads without seeing uncommitted or partially committed writes.
+- Read transactions (`DatabaseReadTransaction`) and `EmbeddedReadSnapshot` scopes pin one published snapshot (`commit_epoch`), guaranteeing consistent multi-step reads without seeing uncommitted or partially committed writes.
 - Explicit write transactions (`DatabaseTransaction` / `session.transaction(...)`) observe **read-your-own-writes**, including staged updates to synchronous materialized views and SQL search indexes.
 
 ## Pessimistic row locks and write conflicts

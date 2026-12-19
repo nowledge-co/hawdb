@@ -387,10 +387,10 @@ export default function Home(): React.ReactElement {
           <div className={styles.container}>
             <h2 className={styles.sectionTitle}>Context, in one pipeline</h2>
             <p className={styles.sectionLead}>
-              <code>retrieve_knowledge</code> runs one fixed pipeline against a
-              pinned snapshot — filtering search hits, expanding the authorized
-              graph, reranking, and hydrating bounded context without partial
-              results.
+              Pinned snapshots compose <code>search_candidates</code> and
+              parameterized Cypher — filtering search hits, expanding the
+              authorized graph, reranking, and hydrating bounded context without
+              partial results.
             </p>
             <ol className={styles.pipelineList}>
               {PIPELINE.map((step, idx) => (
