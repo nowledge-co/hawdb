@@ -900,6 +900,13 @@ fn counters_to_json(counters: &hawdb::QueryCounters) -> serde_json::Value {
 /// Rust configuration field it sets; an absent key keeps the embedded
 /// default. Unknown keys and ill-typed values fail with `invalid_argument`.
 ///
+/// - `"deployment_profile": "shared_host" | "mobile_embedded"` (default
+///   `"shared_host"`). Selects the embedded resource profile defaults; explicit
+///   sibling options override the profile defaults regardless of key order.
+/// - `"namespace_durability_anchor": string | null` (default null). Existing
+///   ancestor directory where namespace durability synchronization stops. Use
+///   the app sandbox directory (for example Android `noBackupFilesDir`) when
+///   parent directories cannot be opened.
 /// - `"read_only": bool` (default false). A read-only open uses strict
 ///   recovery and never repairs a torn WAL tail.
 /// - `"durability": "sync_on_every_write" | "sync_on_checkpoint"` (default

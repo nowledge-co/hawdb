@@ -19,6 +19,8 @@ import { parseLosslessJson, stringifyParameters } from "./json.js";
 
 const constructorToken = Symbol("HawDB database");
 const optionKeys = {
+  deploymentProfile: "deployment_profile",
+  namespaceDurabilityAnchor: "namespace_durability_anchor",
   readOnly: "read_only",
   durability: "durability",
   maxReadResultRows: "max_read_result_rows",

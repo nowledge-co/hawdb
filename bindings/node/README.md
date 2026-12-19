@@ -47,7 +47,8 @@ Unsafe numeric integers, sparse arrays and undefined parameter values refuse.
 The package build compiles the Bun adapter's pure lossless codec and platform
 table; neither generated module imports `bun:ffi`.
 
-Open options are `readOnly`, `durability`, `maxReadResultRows`,
+Open options are `deploymentProfile`, `namespaceDurabilityAnchor`, `readOnly`,
+`durability`, `maxReadResultRows`,
 `maxReadIntermediateRows`, `maxReadResultPayloadBytes`,
 `relationalMonotonicAppendFastPath` and `releaseMappedPagesAfterSearch`, mapped to the corresponding
 [C ABI options](../ffi/README.md#open-options). Unknown options refuse.
