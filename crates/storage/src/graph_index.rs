@@ -26,6 +26,8 @@ pub const PROPERTY_POSTING_DELTA_CONSOLIDATION_ENTRIES: usize =
     PROPERTY_POSTING_MINI_DELTA_MAX_ENTRIES * 2;
 pub const PROPERTY_POSTING_DELTA_HARD_MAX_ENTRIES: usize =
     PROPERTY_POSTING_MINI_DELTA_MAX_ENTRIES * 8;
+pub const PROPERTY_POSTING_MAX_DELTA_LAYERS: usize =
+    PROPERTY_POSTING_DELTA_HARD_MAX_ENTRIES / PROPERTY_POSTING_MINI_DELTA_MAX_ENTRIES;
 
 /// A snapshot-friendly property-index posting list with an immutable pivot and
 /// bounded mini-deltas for high-cardinality shared buckets.
@@ -234,6 +236,20 @@ impl<T: Ord + Copy> PropertyPostingList<T> {
         PropertyPostingIter::new(self)
     }
 
+    /// Exact heap bytes allocated by [`Self::iter_copied`] for this posting
+    /// list (`0` for pivot-backed buckets, `size_of::<DeltaPropertyPostingIter>`
+    /// for delta-backed buckets). Callers enforcing strict read-memory
+    /// admission can reserve this before constructing the iterator.
+    #[inline]
+    pub fn iter_copied_heap_bytes(&self) -> usize {
+        match self.state.as_ref() {
+            PropertyPostingState::Pivot(_) => 0,
+            PropertyPostingState::Delta { .. } => {
+                std::mem::size_of::<DeltaPropertyPostingIter<'_, T>>()
+            }
+        }
+    }
+
     pub fn pivot_len(&self) -> usize {
         match self.state.as_ref() {
             PropertyPostingState::Pivot(pivot) => pivot.len(),
@@ -347,12 +363,13 @@ pub struct PropertyPostingIter<'a, T: Ord + Copy> {
 
 enum PropertyPostingIterInner<'a, T: Ord + Copy> {
     Pivot(btree_set::Iter<'a, T>),
-    Delta(DeltaPropertyPostingIter<'a, T>),
+    Delta(Box<DeltaPropertyPostingIter<'a, T>>),
 }
 
 struct DeltaPropertyPostingIter<'a, T: Ord + Copy> {
     pivot: Peekable<btree_set::Iter<'a, T>>,
-    deltas: Vec<Peekable<btree_map::Iter<'a, T, bool>>>,
+    deltas: [Option<Peekable<btree_map::Iter<'a, T, bool>>>; PROPERTY_POSTING_MAX_DELTA_LAYERS],
+    delta_count: usize,
     remaining: usize,
 }
 
@@ -369,17 +386,26 @@ impl<'a, T: Ord + Copy> PropertyPostingIter<'a, T> {
                 len,
                 ..
             } => {
-                let mut deltas = Vec::with_capacity(sealed.len() + usize::from(!active.is_empty()));
-                deltas.extend(sealed.iter().map(|block| block.iter().peekable()));
+                let mut deltas: [Option<Peekable<btree_map::Iter<'a, T, bool>>>;
+                    PROPERTY_POSTING_MAX_DELTA_LAYERS] = std::array::from_fn(|_| None);
+                let mut delta_count = 0usize;
+                for block in sealed {
+                    debug_assert!(delta_count < PROPERTY_POSTING_MAX_DELTA_LAYERS);
+                    deltas[delta_count] = Some(block.iter().peekable());
+                    delta_count += 1;
+                }
                 if !active.is_empty() {
-                    deltas.push(active.iter().peekable());
+                    debug_assert!(delta_count < PROPERTY_POSTING_MAX_DELTA_LAYERS);
+                    deltas[delta_count] = Some(active.iter().peekable());
+                    delta_count += 1;
                 }
                 Self {
-                    inner: PropertyPostingIterInner::Delta(DeltaPropertyPostingIter {
+                    inner: PropertyPostingIterInner::Delta(Box::new(DeltaPropertyPostingIter {
                         pivot: pivot_set(pivot).iter().peekable(),
                         deltas,
+                        delta_count,
                         remaining: *len,
-                    }),
+                    })),
                 }
             }
         }
@@ -392,8 +418,10 @@ impl<T: Ord + Copy> Iterator for DeltaPropertyPostingIter<'_, T> {
     fn next(&mut self) -> Option<Self::Item> {
         loop {
             let mut next_entry = self.pivot.peek().map(|entry| **entry);
-            for delta in &mut self.deltas {
-                if let Some(entry) = delta.peek().map(|entry| *entry.0) {
+            for slot in &mut self.deltas[..self.delta_count] {
+                if let Some(delta) = slot.as_mut()
+                    && let Some(entry) = delta.peek().map(|entry| *entry.0)
+                {
                     next_entry = Some(next_entry.map_or(entry, |current| current.min(entry)));
                 }
             }
@@ -403,8 +431,10 @@ impl<T: Ord + Copy> Iterator for DeltaPropertyPostingIter<'_, T> {
                 self.pivot.next();
                 present = true;
             }
-            for delta in &mut self.deltas {
-                if delta.peek().is_some_and(|entry| *entry.0 == next_entry) {
+            for slot in &mut self.deltas[..self.delta_count] {
+                if let Some(delta) = slot.as_mut()
+                    && delta.peek().is_some_and(|entry| *entry.0 == next_entry)
+                {
                     let (_, override_present) =
                         delta.next().expect("peeked delta entry must exist");
                     present = *override_present;
