@@ -230,7 +230,7 @@
     },
     {
       "kind": "field",
-      "path": "src/embedded_store.rs",
+      "path": "src/embedded_store/reports.rs",
       "name": "truncation_reason_codes",
       "count": 1,
       "classification": "diagnostic",
