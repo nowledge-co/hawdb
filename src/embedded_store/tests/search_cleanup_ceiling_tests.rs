@@ -430,3 +430,238 @@ fn default_cleanup_fails_closed_when_active_closure_is_corrupt() {
     drop(handle);
     std::fs::remove_dir_all(root).unwrap();
 }
+
+fn plant_orphans(search_path: &Path, count: usize) -> Vec<PathBuf> {
+    (0..count)
+        .map(|seq| {
+            let path = search_path.join(format!(
+                "search_projection_segment_payloads.0.hawdb.corrupt.1.{seq}"
+            ));
+            std::fs::write(&path, b"orphaned").unwrap();
+            path
+        })
+        .collect()
+}
+
+fn tight_batch_flush_options(
+    graph_path: &Path,
+    search_path: &Path,
+    quantization: crate::SearchVectorQuantizationMode,
+    working_memory_bytes: u64,
+) -> EmbeddedStoreOpenOptions {
+    let mut maintenance = super::super::IncrementalSearchMaintenanceOptions::default()
+        .with_projection_durability(crate::SearchProjectionDurability::AtCheckpoint)
+        .with_batch_publish(Default::default())
+        .with_vector_quantization(quantization)
+        .with_working_memory_bytes(NonZeroU64::new(working_memory_bytes).unwrap());
+    maintenance.build_options.lexical_build_memory_bytes = NonZeroU64::new(512 * 1024).unwrap();
+    maintenance.build_options.rabitq_build_memory_bytes =
+        std::num::NonZeroUsize::new(512 * 1024).unwrap();
+    EmbeddedStoreOpenOptions::with_search_projection(
+        graph_path,
+        search_path,
+        GraphMode::WritableCutover,
+    )
+    .with_incremental_search_maintenance(maintenance)
+}
+
+#[test]
+fn governed_flush_reclaims_large_closure_with_rich_descriptors_under_tight_working_memory() {
+    let root = unique_embedded_store_test_dir("search_cleanup_governed_tight_mem");
+    let search_path = root.join("search");
+    let graph_path = root.join("graph");
+    {
+        let mut idx = SearchIndex::open(&search_path).unwrap();
+        let mut r0 = row(0, 0);
+        r0.embedding = Some((0..32).map(|axis| (axis % 13) as f32 + 0.25).collect());
+        idx.upsert_projection_row(r0).unwrap();
+        idx.checkpoint_with_report().unwrap();
+        drop(idx);
+        let init_opts = EmbeddedStoreOpenOptions::with_search_projection(
+            &graph_path,
+            &search_path,
+            GraphMode::WritableCutover,
+        )
+        .with_incremental_search_maintenance(Default::default());
+        let (init_handle, _) = EmbeddedStoreHandle::open_with_options(init_opts).unwrap();
+        init_handle
+            .adopt_legacy_search_projection_binding()
+            .unwrap();
+        drop(init_handle);
+    }
+    {
+        let init_maint = super::super::IncrementalSearchMaintenanceOptions::default()
+            .with_vector_quantization(crate::SearchVectorQuantizationMode::Float16DiskAnnRaBitQ);
+        let opts = EmbeddedStoreOpenOptions::with_search_projection(
+            &graph_path,
+            &search_path,
+            GraphMode::WritableCutover,
+        )
+        .with_incremental_search_maintenance(init_maint)
+        .with_search_storage_format_migration(
+            crate::SearchStorageMigrationOptions::new(
+                crate::SearchOutOfCoreStorageFormat::CompactDeduplicated,
+                true,
+            )
+            .with_vector_quantization(crate::SearchVectorQuantizationMode::Float16DiskAnnRaBitQ),
+        );
+        let (handle, _) = EmbeddedStoreHandle::open_with_options(opts).unwrap();
+        // Keep per-subsegment field values below SEARCH_SEGMENT_VALUE_SUMMARY_MAX_FIELD_BYTES
+        // across many fields (14 * 1024 = 14,336 short values plus incompressible payloads)
+        // so legacy SET_ENTRY_BYTES (1024) descriptor overcharging plus payload size exceeds
+        // the 16 MiB governed flush budget tested below.
+        for batch in 0..2usize {
+            let upserts: Vec<_> = (0..1024usize)
+                .map(|i| {
+                    let doc_id = batch * 1024 + i;
+                    let mut meta = BTreeMap::new();
+                    for f in 0..14usize {
+                        meta.insert(format!("f{f:02}"), format!("v{doc_id:04}_{f}"));
+                    }
+                    meta.insert(
+                        "blob".to_string(),
+                        large_incompressible_blob((doc_id as u64) + 1, 10 * 1024),
+                    );
+                    SearchProjectionRow {
+                        kind: SearchProjectionKind::Memory,
+                        external_id: format!("doc:{doc_id:06}"),
+                        title: format!("title {doc_id}"),
+                        body: format!("body text for document {doc_id}"),
+                        embedding: Some(
+                            (0..32)
+                                .map(|axis| ((doc_id + axis) % 13) as f32 + 0.25)
+                                .collect(),
+                        ),
+                        source_id: Some(format!("t_{}", doc_id % 20)),
+                        metadata: meta,
+                    }
+                })
+                .collect();
+            handle
+                .apply_search_projection_delta_and_checkpoint(SearchProjectionDelta {
+                    upserts,
+                    ..Default::default()
+                })
+                .unwrap();
+        }
+        let deletes: Vec<String> = (0..128usize).map(|i| format!("doc:{:06}", i * 8)).collect();
+        handle
+            .apply_search_projection_delta_and_checkpoint(SearchProjectionDelta {
+                deletes,
+                ..Default::default()
+            })
+            .unwrap();
+        drop(handle);
+    }
+
+    let tight_budget = 16 * 1024 * 1024;
+    let closure_bytes = projection_bytes(&search_path);
+    assert!(
+        closure_bytes > tight_budget,
+        "expected closure ({closure_bytes}) > tight_budget ({tight_budget})"
+    );
+    let planted = plant_orphans(&search_path, 300);
+    forget_verifications(&search_path);
+
+    let tight_opts = tight_batch_flush_options(
+        &graph_path,
+        &search_path,
+        crate::SearchVectorQuantizationMode::Float16DiskAnnRaBitQ,
+        tight_budget,
+    );
+    let (handle, _) = EmbeddedStoreHandle::open_with_options(tight_opts).unwrap();
+    handle
+        .apply_search_projection_delta_and_checkpoint(SearchProjectionDelta {
+            upserts: vec![SearchProjectionRow {
+                kind: SearchProjectionKind::Memory,
+                external_id: "doc:999999".to_string(),
+                title: "small".to_string(),
+                body: "tiny delta".to_string(),
+                embedding: Some((0..32).map(|axis| (axis % 13) as f32 + 0.25).collect()),
+                source_id: Some("t_0".to_string()),
+                metadata: BTreeMap::new(),
+            }],
+            max_operations: Some(1),
+            ..Default::default()
+        })
+        .unwrap();
+    let report = handle
+        .flush_search_projection()
+        .unwrap()
+        .expect("pending batch flushes");
+    let cleanup = report.projection_cleanup.unwrap();
+    assert!(!cleanup.closure_unverified, "{cleanup:?}");
+    assert!(!cleanup.retry_required, "{cleanup:?}");
+    assert_eq!(cleanup.pending_files, 0, "{cleanup:?}");
+    assert_eq!(cleanup.deleted_files, 300, "{cleanup:?}");
+    assert!(planted.iter().all(|path| !path.exists()));
+
+    drop(handle);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn governed_flush_fails_closed_on_corrupt_closure_under_tight_working_memory() {
+    let (root, search_path, handle) =
+        large_out_of_core_store("search_cleanup_governed_tight_corrupt");
+    drop(handle);
+
+    let planted = plant_orphans(&search_path, 10);
+    let active_payload = {
+        let mut candidates: Vec<PathBuf> = std::fs::read_dir(&search_path)
+            .unwrap()
+            .filter_map(|entry| {
+                let path = entry.unwrap().path();
+                let name = path.file_name()?.to_str()?;
+                (name.starts_with("search_projection_segment_payloads.")
+                    && name.ends_with(".hawdb"))
+                .then_some(path)
+            })
+            .collect();
+        candidates.sort();
+        candidates.pop().expect("active segment payload exists")
+    };
+    forget_verifications(&search_path);
+
+    let tight_opts = tight_batch_flush_options(
+        &root.join("graph"),
+        &search_path,
+        crate::SearchVectorQuantizationMode::Float32,
+        16 * 1024 * 1024,
+    );
+    let (handle, _) = EmbeddedStoreHandle::open_with_options(tight_opts).unwrap();
+    handle
+        .apply_search_projection_delta_and_checkpoint(SearchProjectionDelta {
+            upserts: vec![SearchProjectionRow {
+                kind: SearchProjectionKind::Memory,
+                external_id: "m9999".to_string(),
+                title: "small".to_string(),
+                body: "tiny delta".to_string(),
+                embedding: Some((0..16).map(|axis| (axis % 7) as f32 + 0.5).collect()),
+                source_id: None,
+                metadata: BTreeMap::new(),
+            }],
+            max_operations: Some(1),
+            ..Default::default()
+        })
+        .unwrap();
+
+    // Corrupt a retained active closure file after open and before flush so
+    // governed off-lease cleanup verification catches the damage and fails closed (#1755).
+    let mut damaged = std::fs::read(&active_payload).unwrap();
+    damaged[0] ^= 0xff;
+    std::fs::write(&active_payload, &damaged).unwrap();
+
+    let report = handle
+        .flush_search_projection()
+        .unwrap()
+        .expect("pending batch flushes");
+    let cleanup = report.projection_cleanup.unwrap();
+    assert!(cleanup.closure_unverified, "{cleanup:?}");
+    assert!(cleanup.retry_required, "{cleanup:?}");
+    assert_eq!(cleanup.deleted_files, 0, "{cleanup:?}");
+    assert!(planted.iter().all(|path| path.exists()));
+
+    drop(handle);
+    std::fs::remove_dir_all(root).unwrap();
+}
