@@ -236,6 +236,7 @@ pub unsafe extern "C" fn hawdb_restore(
                 },
                 "dest_path",
             )?;
+            hawdb_binding_zstd::install();
             Database::restore_backup(Path::new(source), Path::new(destination))
                 .map(|report| restore_report_json(&report))
                 .map_err(|error| FfiError::open(&error))
