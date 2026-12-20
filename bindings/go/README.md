@@ -7,7 +7,13 @@ for the process lifetime. `DB.Close` releases the database independently.
 `Result.Counters` holds the write operations a Cypher statement executed
 (`NodesCreated`, `PropertiesSet`, ... and `ContainsUpdates()`), with the
 [C ABI counting rules](../ffi/README.md#value-encoding); it is nil when the
-loaded library predates write counters.
+loaded library predates write counters. Both `Open` and `Library.Open` retain their
+two-field `OpenOptions` type. For sandboxed hosts, use `OpenWithDeployment`
+or `Library.OpenWithDeployment` with `DeploymentOptions`. It embeds
+`OpenOptions` and forwards
+`DeploymentProfile` (`"shared_host"` or `"mobile_embedded"`) and
+`NamespaceDurabilityAnchor` (the existing ancestor directory where namespace
+durability sync stops) to the [C ABI options](../ffi/README.md#options).
 
 ## Experimental retained numeric views
 

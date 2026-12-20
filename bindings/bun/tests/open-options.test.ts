@@ -136,6 +136,8 @@ describe("Bun open options", () => {
       [{ maxReadResultPayloadBytes: 0 }, '"max_read_result_payload_bytes" must be a positive integer'],
       [{ relationalMonotonicAppendFastPath: 1 }, '"relational_monotonic_append_fast_path" must be a bool'],
       [{ releaseMappedPagesAfterSearch: 1 }, '"release_mapped_pages_after_search" must be a bool'],
+      [{ deploymentProfile: "desktop" }, '"deployment_profile" must be'],
+      [{ namespaceDurabilityAnchor: "" }, '"namespace_durability_anchor" must be'],
     ] as const) {
       const error = nativeError(() => library.open(path, options as unknown as OpenOptions));
       expect(error.kind).toBe("invalid_argument");
@@ -143,4 +145,23 @@ describe("Bun open options", () => {
     }
     expect(existsSync(path)).toBe(false);
   });
+
+  test("deployment profile and namespace anchor reach the native open", () => {
+    const path = databasePath();
+    const anchor = join(path, "..");
+    const db = library.open(path, {
+      deploymentProfile: "mobile_embedded",
+      namespaceDurabilityAnchor: anchor,
+    });
+    db.querySQL("CREATE TABLE anchored (id BIGINT PRIMARY KEY)");
+    db.querySQL("INSERT INTO anchored (id) VALUES (7)");
+    db.close();
+
+    const reader = library.open(path, {
+      readOnly: true,
+      namespaceDurabilityAnchor: anchor,
+    });
+    expect(reader.querySQL("SELECT id FROM anchored").rows).toEqual([[7]]);
+    reader.close();
+  }, 30_000);
 });

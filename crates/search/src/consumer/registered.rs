@@ -215,6 +215,7 @@ impl ConsumerProjection {
             scratch: None,
             locator: locator.to_owned(),
             target_children: Vec::new(),
+            staged_links: Vec::new(),
             cleaned: false,
             _memory: Some(recovery_memory),
         };
@@ -318,21 +319,31 @@ impl ConsumerProjection {
             )?;
             {
                 let mut output = target.begin_candidate_output(total)?;
-                output.install_sealed_artifact_link(
-                    scratch_directory,
-                    crate::out_of_core::OUT_OF_CORE_MANIFEST_FILE,
-                    crate::out_of_core::OUT_OF_CORE_MANIFEST_FILE,
-                    manifest,
-                )?;
-                for artifact in &artifacts {
+                let mut pending_staging = None;
+                let install = (|| -> Result<()> {
                     output.install_sealed_artifact_link(
                         scratch_directory,
-                        artifact.name,
-                        artifact.name,
-                        artifact.reference,
+                        crate::out_of_core::OUT_OF_CORE_MANIFEST_FILE,
+                        crate::out_of_core::OUT_OF_CORE_MANIFEST_FILE,
+                        manifest,
+                        &mut pending_staging,
                     )?;
+                    for artifact in &artifacts {
+                        output.install_sealed_artifact_link(
+                            scratch_directory,
+                            artifact.name,
+                            artifact.name,
+                            artifact.reference,
+                            &mut pending_staging,
+                        )?;
+                    }
+                    output.seal_generation_metadata(&input, limits.metadata)?;
+                    Ok(())
+                })();
+                if let Some(staging) = pending_staging {
+                    cleanup.staged_links.push(staging);
                 }
-                output.seal_generation_metadata(&input, limits.metadata)?;
+                install?;
             }
             target.prepare_candidate_view(limits.generation_bytes)?;
             let detached = target.detach_candidate()?;
@@ -714,7 +725,20 @@ impl ConsumerProjection {
                             &mut buffer,
                             None,
                         )?;
-                        source.link_child_new(&context, name, &file, destination, name)?;
+                        source.link_child_new_with_controls(
+                            &context,
+                            name,
+                            &file,
+                            destination,
+                            name,
+                            hawdb_storage::file_io::LinkChildControls {
+                                cancel: &mut || {
+                                    crate::build_control::checkpoint(task)
+                                        .map_err(std::io::Error::other)
+                                },
+                                retained_staging: None,
+                            },
+                        )?;
                     }
                     destination.sync(&destination.operation_context())?;
                     Ok(())

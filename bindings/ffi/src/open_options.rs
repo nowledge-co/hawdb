@@ -11,13 +11,19 @@
 //! dropped.
 
 use std::num::NonZeroUsize;
+use std::path::PathBuf;
 
-use hawdb::{DiskCapacityPolicy, DurabilityPolicy, HawDBEmbeddedOpenOptions, RecoveryMode};
+use hawdb::{
+    DiskCapacityPolicy, DurabilityPolicy, EmbeddedDeploymentProfile, HawDBEmbeddedOpenOptions,
+    RecoveryMode,
+};
 
 use super::FfiError;
 
 /// Keys accepted by `hawdb_open`, in documentation order.
-pub(crate) const OPEN_OPTION_KEYS: [&str; 8] = [
+pub(crate) const OPEN_OPTION_KEYS: [&str; 10] = [
+    "deployment_profile",
+    "namespace_durability_anchor",
     "read_only",
     "durability",
     "max_read_result_rows",
@@ -52,6 +58,35 @@ pub(crate) fn apply_open_options(
                 .collect::<Vec<_>>()
                 .join(", ")
         )));
+    }
+    // Apply deployment_profile first so explicit sibling options always override
+    // profile defaults regardless of JSON key order.
+    if let Some(value) = object.get("deployment_profile") {
+        let profile = match value.as_str() {
+            Some("shared_host") => EmbeddedDeploymentProfile::SharedHost,
+            Some("mobile_embedded") => EmbeddedDeploymentProfile::MobileEmbedded,
+            _ => {
+                return Err(FfiError::invalid(
+                    "hawdb: \"deployment_profile\" must be \"shared_host\" or \"mobile_embedded\"",
+                ));
+            }
+        };
+        *options = HawDBEmbeddedOpenOptions::for_profile(options.path.clone(), profile);
+    }
+    if let Some(value) = object.get("namespace_durability_anchor") {
+        options.config.namespace_durability_anchor = if value.is_null() {
+            None
+        } else {
+            let anchor = value
+                .as_str()
+                .filter(|path| !path.is_empty())
+                .ok_or_else(|| {
+                    FfiError::invalid(
+                        "hawdb: \"namespace_durability_anchor\" must be a non-empty string or null",
+                    )
+                })?;
+            Some(PathBuf::from(anchor))
+        };
     }
     if let Some(value) = object.get("read_only") {
         let read_only = bool_option(value, "read_only")?;

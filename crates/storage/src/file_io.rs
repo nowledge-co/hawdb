@@ -30,12 +30,16 @@ mod source_directory;
 pub(crate) use source_directory::lock_requires_read_only_open;
 #[cfg(any(test, feature = "test-support"))]
 pub(crate) use source_directory::native_component_within_input_bound;
+#[cfg(all(any(test, feature = "test-support"), target_os = "linux"))]
+#[doc(hidden)]
+pub use source_directory::LinuxCopyLinkFaultPlan;
 #[cfg(any(test, feature = "test-support"))]
 pub(crate) use source_directory::PowerLossRoot;
 #[doc(hidden)]
 pub use source_directory::{
     CapturedControlCandidate, CapturedDirectoryCandidate, CapturedDirectoryComponentCandidate,
-    PendingControlPublication, SourceDirectory, SourceDirectoryIdentity, SourceDirectoryLockMode,
+    CopiedLinkStaging, LinkChildControls, PendingControlPublication, SourceDirectory,
+    SourceDirectoryIdentity, SourceDirectoryLockMode,
 };
 
 pub(crate) mod captured_immutable;
@@ -369,17 +373,31 @@ impl File {
         self.writable_native()?.set_permissions(permissions)
     }
     pub fn lock(&self) -> io::Result<()> {
-        self.writable_native()?.lock()
+        let native = self.writable_native()?;
+        #[cfg(target_os = "android")]
+        {
+            return android_flock(native, libc::LOCK_EX);
+        }
+        #[cfg(not(target_os = "android"))]
+        native.lock()
     }
     pub fn try_lock(&self) -> Result<(), TryLockError> {
-        self.writable_native()
-            .map_err(TryLockError::Error)?
-            .try_lock()
+        let native = self.writable_native().map_err(TryLockError::Error)?;
+        #[cfg(target_os = "android")]
+        {
+            return android_try_flock(native, libc::LOCK_EX | libc::LOCK_NB);
+        }
+        #[cfg(not(target_os = "android"))]
+        native.try_lock()
     }
     pub fn try_lock_shared(&self) -> Result<(), TryLockError> {
-        self.writable_native()
-            .map_err(TryLockError::Error)?
-            .try_lock_shared()
+        let native = self.writable_native().map_err(TryLockError::Error)?;
+        #[cfg(target_os = "android")]
+        {
+            return android_try_flock(native, libc::LOCK_SH | libc::LOCK_NB);
+        }
+        #[cfg(not(target_os = "android"))]
+        native.try_lock_shared()
     }
     /// Own successful acquisition and explicit unlock independently of native
     /// descriptions inherited by a fork before close-on-exec. A failed acquire
@@ -391,7 +409,13 @@ impl File {
     }
 
     pub fn unlock(&self) -> io::Result<()> {
-        self.writable_native()?.unlock()
+        let native = self.writable_native()?;
+        #[cfg(target_os = "android")]
+        {
+            return android_flock(native, libc::LOCK_UN);
+        }
+        #[cfg(not(target_os = "android"))]
+        native.unlock()
     }
 
     fn read_sequential(&self, buffer: &mut [u8]) -> io::Result<usize> {
@@ -1297,6 +1321,85 @@ pub fn rename_directory_new(
 
 mod rename_new;
 
+#[cfg(any(target_os = "android", test))]
+pub(crate) fn rename_file_new(
+    source: impl AsRef<Path>,
+    destination: impl AsRef<Path>,
+) -> io::Result<()> {
+    let source = source.as_ref();
+    let destination = destination.as_ref();
+    let prepared = crate::durability::prepare_deferred_two_paths(source, destination);
+    two_paths(source, destination, || {
+        namespace_io(
+            NamespaceOperation::RenameNew,
+            source,
+            Some(destination),
+            || rename_new::native(source, destination),
+        )
+    })?;
+    crate::durability::record_deferred_rename(prepared)
+}
+
+#[cfg(any(target_os = "android", test))]
+pub(crate) fn exclusive_copy_file(source: &Path, destination: &Path) -> io::Result<()> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    let mut source_options = std::fs::OpenOptions::new();
+    source_options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        source_options.custom_flags(libc::O_NOFOLLOW);
+    }
+    let mut input = source_options.open(source)?;
+    let metadata = input.metadata()?;
+    if !metadata.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "hard_link source must be a regular file",
+        ));
+    }
+    let parent = destination.parent().unwrap_or_else(|| Path::new("."));
+    let file_name = destination
+        .file_name()
+        .map(|name| name.to_string_lossy())
+        .unwrap_or_else(|| "file".into());
+    static COPY_SEQ: AtomicU64 = AtomicU64::new(0);
+    let (temp_path, mut output) = loop {
+        let seq = COPY_SEQ.fetch_add(1, Ordering::Relaxed);
+        let candidate = parent.join(format!(
+            ".{file_name}.hawdb-copy-{}-{seq}",
+            std::process::id()
+        ));
+        let mut temp_options = std::fs::OpenOptions::new();
+        temp_options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            temp_options.mode(0o600);
+        }
+        match temp_options.open(&candidate) {
+            Ok(file) => break (candidate, file),
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(error),
+        }
+    };
+    let install_result = (|| -> io::Result<()> {
+        io::copy(&mut input, &mut output)?;
+        output.set_permissions(metadata.permissions())?;
+        output.sync_all()?;
+        drop(output);
+        // Atomically publish via no-replace rename so a crash mid-copy never
+        // leaves a partial file visible at `destination`.
+        rename_new::native(&temp_path, destination)
+    })();
+    if let Err(error) = install_result {
+        let _ = std::fs::remove_file(&temp_path);
+        return Err(error);
+    }
+    Ok(())
+}
+
 pub fn hard_link(source: impl AsRef<Path>, destination: impl AsRef<Path>) -> io::Result<()> {
     let prepared =
         crate::durability::prepare_deferred_two_paths(source.as_ref(), destination.as_ref());
@@ -1305,7 +1408,18 @@ pub fn hard_link(source: impl AsRef<Path>, destination: impl AsRef<Path>) -> io:
             NamespaceOperation::HardLink,
             source.as_ref(),
             Some(destination.as_ref()),
-            || std::fs::hard_link(source.as_ref(), destination.as_ref()),
+            || {
+                // Android SELinux denies link(2)/linkat(2) across app data
+                // directories (`neverallow untrusted_app_all file_type:file link`).
+                #[cfg(target_os = "android")]
+                {
+                    exclusive_copy_file(source.as_ref(), destination.as_ref())
+                }
+                #[cfg(not(target_os = "android"))]
+                {
+                    std::fs::hard_link(source.as_ref(), destination.as_ref())
+                }
+            },
         )
     })?;
     crate::durability::record_deferred_hard_link(prepared)
@@ -1468,13 +1582,19 @@ fn directory_access(directory: &Path) -> io::Result<()> {
     use std::os::unix::ffi::OsStrExt;
     let path = std::ffi::CString::new(directory.as_os_str().as_bytes())
         .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
+    // Android Bionic omits AT_EACCESS and rejects non-zero flags with EINVAL;
+    // Android app processes do not run setuid, so real and effective IDs match.
+    #[cfg(target_os = "android")]
+    let flags = 0;
+    #[cfg(not(target_os = "android"))]
+    let flags = libc::AT_EACCESS;
     // SAFETY: `path` is a NUL-terminated string that outlives the call.
     let status = unsafe {
         libc::faccessat(
             libc::AT_FDCWD,
             path.as_ptr(),
             libc::W_OK | libc::X_OK,
-            libc::AT_EACCESS,
+            flags,
         )
     };
     if status == 0 {
@@ -1487,4 +1607,111 @@ fn directory_access(directory: &Path) -> io::Result<()> {
 #[cfg(not(unix))]
 fn directory_access(_directory: &Path) -> io::Result<()> {
     Ok(())
+}
+
+#[cfg(target_os = "android")]
+fn android_flock(file: &std::fs::File, operation: libc::c_int) -> io::Result<()> {
+    use std::os::fd::AsRawFd;
+    loop {
+        // SAFETY: `file` owns a live descriptor for the duration of `flock`.
+        let status = unsafe { libc::flock(file.as_raw_fd(), operation) };
+        if status == 0 {
+            return Ok(());
+        }
+        let error = io::Error::last_os_error();
+        if error.kind() != io::ErrorKind::Interrupted {
+            return Err(error);
+        }
+    }
+}
+
+#[cfg(target_os = "android")]
+fn android_try_flock(file: &std::fs::File, operation: libc::c_int) -> Result<(), TryLockError> {
+    match android_flock(file, operation) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == io::ErrorKind::WouldBlock => Err(TryLockError::WouldBlock),
+        Err(error) => Err(TryLockError::Error(error)),
+    }
+}
+
+#[cfg(test)]
+mod android_fallback_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    struct ScratchDir(PathBuf);
+
+    impl ScratchDir {
+        fn new(name: &str) -> Self {
+            static SEQ: AtomicU64 = AtomicU64::new(0);
+            let path = std::env::temp_dir().join(format!(
+                "hawdb-android-fallback-{name}-{}-{}",
+                std::process::id(),
+                SEQ.fetch_add(1, Ordering::Relaxed)
+            ));
+            let _ = std::fs::remove_dir_all(&path);
+            std::fs::create_dir_all(&path).unwrap();
+            Self(path)
+        }
+    }
+
+    impl Drop for ScratchDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn exclusive_copy_file_copies_regular_file_and_refuses_overwrite_or_dir() {
+        let scratch = ScratchDir::new("copy");
+        let source = scratch.0.join("source");
+        let destination = scratch.0.join("dest");
+        std::fs::write(&source, b"immutable payload").unwrap();
+
+        exclusive_copy_file(&source, &destination).unwrap();
+        assert_eq!(std::fs::read(&destination).unwrap(), b"immutable payload");
+
+        std::fs::write(&source, b"replacement").unwrap();
+        let error = exclusive_copy_file(&source, &destination).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::AlreadyExists);
+        assert_eq!(std::fs::read(&destination).unwrap(), b"immutable payload");
+        assert_eq!(std::fs::read(&source).unwrap(), b"replacement");
+
+        let missing_dest = scratch.0.join("missing-dest");
+        assert!(exclusive_copy_file(&scratch.0.join("absent"), &missing_dest).is_err());
+        assert!(!missing_dest.exists());
+
+        let subdir = scratch.0.join("subdir");
+        std::fs::create_dir(&subdir).unwrap();
+        assert!(exclusive_copy_file(&subdir, &missing_dest).is_err());
+        assert!(!missing_dest.exists());
+
+        // No staged temp files should remain after success or refused overwrite.
+        let mut names: Vec<_> = std::fs::read_dir(&scratch.0)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        assert_eq!(names, vec!["dest", "source", "subdir"]);
+    }
+
+    #[test]
+    fn rename_file_new_moves_exclusively_without_replacing_existing_target() {
+        let scratch = ScratchDir::new("rename");
+        let _project =
+            crate::file_descriptors::ProjectFileDescriptors::acquire(&scratch.0, 8).unwrap();
+        let source = scratch.0.join("source");
+        let destination = scratch.0.join("dest");
+        std::fs::write(&source, b"first").unwrap();
+
+        rename_file_new(&source, &destination).unwrap();
+        assert!(!source.exists());
+        assert_eq!(std::fs::read(&destination).unwrap(), b"first");
+
+        std::fs::write(&source, b"second").unwrap();
+        let error = rename_file_new(&source, &destination).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::AlreadyExists);
+        assert_eq!(std::fs::read(&source).unwrap(), b"second");
+        assert_eq!(std::fs::read(&destination).unwrap(), b"first");
+    }
 }

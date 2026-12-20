@@ -53,6 +53,9 @@ export type HawDBValue =
 
 export type HawDBParameter = HawDBValue;
 
+/** Resource profile for `HawDBLibrary.open`; see the C ABI `hawdb_open` docs. */
+export type DeploymentProfile = "shared_host" | "mobile_embedded";
+
 /** WAL synchronization policy; see the C ABI `hawdb_open` documentation. */
 export type Durability = "sync_on_every_write" | "sync_on_checkpoint";
 
@@ -63,6 +66,8 @@ export type Durability = "sync_on_every_write" | "sync_on_checkpoint";
  * monotonic-append fast path off). The native library validates every value.
  */
 export interface OpenOptions {
+  deploymentProfile?: DeploymentProfile;
+  namespaceDurabilityAnchor?: string | null;
   readOnly?: boolean;
   durability?: Durability;
   /** Host-wide read row ceiling; `0` and `null` mean no row ceiling. */
@@ -74,6 +79,8 @@ export interface OpenOptions {
 }
 
 const openOptionKeys: Record<keyof OpenOptions, string> = {
+  deploymentProfile: "deployment_profile",
+  namespaceDurabilityAnchor: "namespace_durability_anchor",
   readOnly: "read_only",
   durability: "durability",
   maxReadResultRows: "max_read_result_rows",

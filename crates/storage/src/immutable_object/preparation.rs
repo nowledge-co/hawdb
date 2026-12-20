@@ -323,7 +323,11 @@ impl ObjectPublication {
                 {
                     return Err(ImmutableObjectError::ReferenceMismatch);
                 }
-                match fs::hard_link(staging.0.as_path(), destination) {
+                #[cfg(target_os = "android")]
+                let link_result = fs::rename_file_new(staging.0.as_path(), destination);
+                #[cfg(not(target_os = "android"))]
+                let link_result = fs::hard_link(staging.0.as_path(), destination);
+                match link_result {
                     Ok(()) => self.installed = true,
                     Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
                     Err(source) => {
@@ -352,8 +356,16 @@ impl ObjectPublication {
         };
         BlockWork(Some(work)).block(block_work_error, || {
             let staging = self.staging.as_ref().expect("owned staging name");
-            if let Err(source) = fs::remove_file(staging.0.as_path())
-                .and_then(|_| sync_publication_directories(destination, staging.parent()))
+            #[cfg(target_os = "android")]
+            let cleanup = if self.installed {
+                Ok(())
+            } else {
+                fs::remove_file(staging.0.as_path())
+            };
+            #[cfg(not(target_os = "android"))]
+            let cleanup = fs::remove_file(staging.0.as_path());
+            if let Err(source) =
+                cleanup.and_then(|_| sync_publication_directories(destination, staging.parent()))
             {
                 store.poisoned = true;
                 return Err(ImmutableObjectError::PublicationUncertain { source });

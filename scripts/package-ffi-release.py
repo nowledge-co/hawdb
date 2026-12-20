@@ -42,9 +42,16 @@ TARGETS = {
     "x86_64-apple-darwin": ("macos", "libhawdb_ffi.dylib", "libhawdb_ffi.a", None),
     "x86_64-unknown-linux-gnu": ("linux", "libhawdb_ffi.so", "libhawdb_ffi.a", None),
     "aarch64-unknown-linux-gnu": ("linux", "libhawdb_ffi.so", "libhawdb_ffi.a", None),
+    "aarch64-linux-android": ("android", "libhawdb_ffi.so", "libhawdb_ffi.a", None),
+    "armv7-linux-androideabi": ("android", "libhawdb_ffi.so", "libhawdb_ffi.a", None),
+    "x86_64-linux-android": ("android", "libhawdb_ffi.so", "libhawdb_ffi.a", None),
     # The Windows static archive is not link-qualified; ship the DLL and import library.
     "x86_64-pc-windows-msvc": ("windows", "hawdb_ffi.dll", None, "hawdb_ffi.dll.lib"),
 }
+
+ANDROID_64_TARGETS = frozenset({"aarch64-linux-android", "x86_64-linux-android"})
+ANDROID_MIN_LOAD_ALIGN_64 = 0x4000
+ANDROID_ALLOWED_NEEDED = frozenset({"libc.so", "libm.so", "libdl.so"})
 
 ABI_COMPATIBILITY = (
     "Pre-1.0: the ordinary C ABI is versioned with the HawDB release and may change "
@@ -111,6 +118,33 @@ def linux_link_flags(readelf_dynamic: str) -> list[str]:
     return flags
 
 
+def elf_min_load_align(readelf_program_headers: str) -> int | None:
+    """Minimum PT_LOAD alignment from ``readelf -lW`` single-line LOAD entries."""
+    aligns: list[int] = []
+    for line in readelf_program_headers.splitlines():
+        stripped = line.strip()
+        if not stripped.startswith("LOAD "):
+            continue
+        tokens = stripped.split()
+        # Wide format (`-lW`): LOAD Offset VirtAddr PhysAddr FileSiz MemSiz Flg Align (>= 8 tokens).
+        if len(tokens) < 8:
+            raise SystemExit(
+                f"expected single-line readelf -lW LOAD entry, got {stripped!r}"
+            )
+        candidate = tokens[-1]
+        if not re.fullmatch(r"0x[0-9a-fA-F]+|\d+", candidate):
+            raise SystemExit(f"could not parse PT_LOAD alignment from {stripped!r}")
+        aligns.append(int(candidate, 0))
+    return min(aligns) if aligns else None
+
+
+def run_tool(candidates: tuple[str, ...], *args: str) -> str:
+    for candidate in candidates:
+        if shutil.which(candidate):
+            return run(candidate, *args)
+    raise SystemExit(f"none of {candidates!r} is available on PATH")
+
+
 def default_features() -> list[str]:
     manifest = tomllib.loads((ROOT / "Cargo.toml").read_text(encoding="utf-8"))
     return sorted(manifest["features"]["default"])
@@ -147,6 +181,38 @@ def prepare_linux(library: Path) -> dict:
         "libc": "glibc",
         "min_glibc": glibc,
         "static_link_flags": linux_link_flags(run("readelf", "-d", str(library))),
+    }
+
+
+def prepare_android(library: Path, target: str) -> dict:
+    # Prefer LLVM binutils so cross-arch Android ELFs work without binutils-multiarch.
+    dynamic_symbols = run_tool(("llvm-objdump", "objdump"), "-T", str(library))
+    glibc = max_glibc(dynamic_symbols)
+    if glibc is not None:
+        raise SystemExit(f"Android library {library} unexpectedly imports GLIBC_{glibc}")
+    dynamic = run_tool(("llvm-readelf", "readelf"), "-d", str(library))
+    needed = re.findall(r"\(NEEDED\)\s+Shared library: \[([^\]]+)\]", dynamic)
+    if "libc.so" not in needed:
+        raise SystemExit(f"Android library {library} is missing NEEDED [libc.so], found {needed!r}")
+    unexpected = sorted(set(needed) - ANDROID_ALLOWED_NEEDED)
+    if unexpected:
+        raise SystemExit(
+            f"Android library {library} has unexpected NEEDED entries: {unexpected!r}"
+        )
+    min_align = elf_min_load_align(run_tool(("llvm-readelf", "readelf"), "-lW", str(library)))
+    if min_align is None:
+        raise SystemExit(f"could not read PT_LOAD segments from {library}")
+    if target in ANDROID_64_TARGETS and min_align < ANDROID_MIN_LOAD_ALIGN_64:
+        raise SystemExit(
+            f"Android 64-bit target {target} requires PT_LOAD alignment >= "
+            f"{hex(ANDROID_MIN_LOAD_ALIGN_64)}, found {hex(min_align)}"
+        )
+    return {
+        "os": "android",
+        "libc": "bionic",
+        "elf_min_load_align": min_align,
+        "elf_page_size_16k": min_align >= ANDROID_MIN_LOAD_ALIGN_64,
+        "static_link_flags": linux_link_flags(dynamic),
     }
 
 
@@ -204,7 +270,7 @@ def package(args: argparse.Namespace) -> Path:
         shutil.copyfile(args.shared, shared)
         if static_name is not None:
             if args.static is None:
-                raise SystemExit("--static is required for macOS and Linux targets")
+                raise SystemExit("--static is required for macOS, Linux, and Android targets")
             shutil.copyfile(args.static, lib_dir / static_name)
         if import_name is not None:
             if args.import_lib is None:
@@ -212,7 +278,10 @@ def package(args: argparse.Namespace) -> Path:
             shutil.copyfile(args.import_lib, lib_dir / import_name)
         shutil.copyfile(args.header, staging / "include" / "hawdb_ffi.h")
         shutil.copyfile(args.license, staging / "LICENSE")
-        requirements = {"macos": prepare_macos, "linux": prepare_linux, "windows": prepare_windows}[family](shared)
+        if family == "android":
+            requirements = prepare_android(shared, args.target)
+        else:
+            requirements = {"macos": prepare_macos, "linux": prepare_linux, "windows": prepare_windows}[family](shared)
         files = {
             path.relative_to(staging).as_posix(): {"sha256": sha256(path), "size": path.stat().st_size}
             for path in sorted(staging.rglob("*"))

@@ -28,6 +28,8 @@ const value: HawDBValue = memory.querySQL("SELECT $1 AS id", [
   9223372036854775807n,
 ]).rows[0][0];
 const persisted = open("/unused/typecheck-only", {
+  deploymentProfile: "mobile_embedded",
+  namespaceDurabilityAnchor: "/sandbox/files",
   maxReadResultRows: 1n,
   releaseMappedPagesAfterSearch: true,
 });

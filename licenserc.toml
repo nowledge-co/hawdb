@@ -36,6 +36,11 @@ excludes = [
     "doc/.cache-loader/**",
     "doc/wrangler.jsonc",
     "doc/static/img/**",
+    # Generated Android Gradle caches, local SDK paths, and staged native binaries.
+    "bindings/android/.gradle/**",
+    "bindings/android/build/**",
+    "bindings/android/local.properties",
+    "bindings/android/src/main/jniLibs/**",
 ]
 
 [[rules]]

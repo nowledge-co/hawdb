@@ -345,3 +345,47 @@ func TestLoadLibraryMissing(t *testing.T) {
 		t.Fatal("expected error loading a nonexistent library")
 	}
 }
+
+func TestOpenOptionsProfileAndAnchor(t *testing.T) {
+	dir := t.TempDir()
+	db, err := OpenWithDeployment(filepath.Join(dir, "anchored"), DeploymentOptions{
+		DeploymentProfile:         "mobile_embedded",
+		NamespaceDurabilityAnchor: dir,
+	})
+	if err != nil {
+		t.Fatalf("Open with profile and anchor: %v", err)
+	}
+	t.Cleanup(func() { db.Close() })
+	if _, err := db.QuerySQL("CREATE TABLE items (id BIGINT PRIMARY KEY)"); err != nil {
+		t.Fatalf("CREATE TABLE: %v", err)
+	}
+	if _, err := db.QuerySQL("INSERT INTO items (id) VALUES (9)"); err != nil {
+		t.Fatalf("INSERT: %v", err)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+
+	reopened, err := OpenWithDeployment(filepath.Join(dir, "anchored"), DeploymentOptions{
+		OpenOptions:               OpenOptions{ReadOnly: true},
+		NamespaceDurabilityAnchor: dir,
+	})
+	if err != nil {
+		t.Fatalf("reopen anchored: %v", err)
+	}
+	defer reopened.Close()
+	if _, err := reopened.QuerySQL("INSERT INTO items (id) VALUES (10)"); err == nil {
+		t.Fatal("read-only deployment accepted a write")
+	}
+	res, err := reopened.QuerySQL("SELECT id FROM items")
+	if err != nil {
+		t.Fatalf("SELECT: %v", err)
+	}
+	if len(res.Rows) != 1 || res.Rows[0][0] != int64(9) {
+		t.Fatalf("unexpected rows: %v", res.Rows)
+	}
+
+	if _, err := OpenWithDeployment(filepath.Join(dir, "bad-profile"), DeploymentOptions{DeploymentProfile: "desktop"}); err == nil {
+		t.Fatal("expected invalid deployment profile to fail")
+	}
+}

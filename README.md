@@ -52,6 +52,7 @@ documented in each guide.
 | JavaScript / TypeScript — Node.js / Electron | Source build of `@nowledge/hawdb-node` (Node-API 8, Node.js 22.16+); not yet published on npm | [Node.js / Electron binding](bindings/node/README.md) |
 | Go | Module `github.com/nowledge-co/hawdb/bindings/go`; load a matching C ABI library with `LoadLibrary(path)`, with cgo disabled | [Go binding](bindings/go/README.md) · [Native libraries](docs/PREBUILT_LIBRARIES.md) |
 | Swift | SwiftPM `HawDB` product (Swift 6, macOS / iOS / iPadOS / Linux) plus a matching C ABI library; build the static XCFramework package for iOS/iPadOS | [Swift binding](bindings/swift/README.md) |
+| Kotlin / Android | Android AAR (`ai.hawdb`, minSdk 26, `arm64-v8a` / `armeabi-v7a` / `x86_64`) built over the C ABI via a thin C11 JNI shim with 16 KB ELF alignment | [Android binding](bindings/android/README.md) |
 | C / C++ | [Release archives](https://github.com/nowledge-co/hawdb/releases/latest) with `hawdb_ffi.h` and native libraries, or build from source | [C ABI](bindings/ffi/README.md) · [Platforms and linking](docs/PREBUILT_LIBRARIES.md) |
 | MoonBit | In-tree native binding built from the checkout; no separately published SDK | [MoonBit binding](bindings/moonbit/README.md) |
 | WebAssembly / browser | Experimental in-memory Rust/WASM runtime with a wasm-bindgen example; no persistent browser storage or published browser SDK | [Browser runtime](docs/WASM.md) · [Playground](https://hawdb.ai) |

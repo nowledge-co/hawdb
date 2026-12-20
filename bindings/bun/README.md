@@ -91,6 +91,10 @@ trusted-publisher setup are described in
 - `library.open(path, options)` and `library.openInMemory()` return a
   database handle. `options` mirrors the C ABI `hawdb_open` options; omitted
   or `undefined` keys keep the native defaults:
+  - `deploymentProfile?: "shared_host" | "mobile_embedded"` (default
+    `"shared_host"`; applied first so explicit sibling options override it);
+  - `namespaceDurabilityAnchor?: string | null` (default `null`; existing
+    ancestor directory where namespace durability sync stops);
   - `readOnly?: boolean` (default `false`);
   - `durability?: "sync_on_every_write" | "sync_on_checkpoint"` (default
     `"sync_on_every_write"`, power-loss safe; `"sync_on_checkpoint"` may lose

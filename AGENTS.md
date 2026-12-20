@@ -22,7 +22,7 @@
   APIs, query/error/result semantics, wire/JSON envelopes, or defaults — must
   explicitly check compatibility across all affected language and native
   bindings (`bindings/ffi`, `bindings/python`, `bindings/node`, `bindings/bun`,
-  `bindings/go`, `bindings/swift`, `bindings/moonbit`, and
+  `bindings/go`, `bindings/swift`, `bindings/android`, `bindings/moonbit`, and
   `bindings/compression-zstd`). Verify public exported types, struct-literal
   and pattern-matching contracts (for example MoonBit `pub(all) struct` fields,
   Go/Rust struct fields, TypeScript/Python/Swift signatures), C ABI symbols and

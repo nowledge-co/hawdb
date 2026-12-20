@@ -183,7 +183,9 @@ let database = try Database(
         maxReadResultRows: 10_000,
         maxReadIntermediateRows: 100_000,
         maxReadResultPayloadBytes: 8_388_608,
-        relationalMonotonicAppendFastPath: false
+        relationalMonotonicAppendFastPath: false,
+        deploymentProfile: .mobileEmbedded,
+        namespaceDurabilityAnchor: appSupportDirectory.path
     )
 )
 ```

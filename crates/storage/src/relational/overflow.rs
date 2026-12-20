@@ -502,6 +502,7 @@ fn runtime_checkpoint(
     })
 }
 
+#[cfg(any(test, debug_assertions))]
 thread_local! {
     static REACHABILITY_ROWS_VISITED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
@@ -510,11 +511,13 @@ thread_local! {
 /// of reachable overflow digests after a transaction. A test hook: the
 /// structural bound that pruning work follows the rows a transaction changed,
 /// not the size of the database, is asserted on this counter.
+#[cfg(any(test, debug_assertions))]
 #[doc(hidden)]
 pub fn relational_overflow_reachability_rows_visited() -> u64 {
     REACHABILITY_ROWS_VISITED.with(std::cell::Cell::get)
 }
 
+#[cfg(any(test, debug_assertions))]
 fn note_reachability_rows_visited(rows: usize) {
     REACHABILITY_ROWS_VISITED.with(|visited| {
         visited.set(
@@ -524,6 +527,9 @@ fn note_reachability_rows_visited(rows: usize) {
         );
     });
 }
+
+#[cfg(not(any(test, debug_assertions)))]
+fn note_reachability_rows_visited(_rows: usize) {}
 
 fn overflow_digests(row: &RelationalRow) -> impl Iterator<Item = Sha256Digest> + '_ {
     row.values.iter().filter_map(|value| match value {
