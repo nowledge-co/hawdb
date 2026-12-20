@@ -314,7 +314,10 @@ pub(super) fn copy_child_new(
                 target,
                 &temp_name,
                 temp_bytes,
-                CopiedLinkIdentity::HeldFile(created),
+                CopiedLinkIdentity {
+                    file: created,
+                    known: None,
+                },
                 primary_error,
             ));
         }
@@ -340,7 +343,6 @@ pub(super) fn copy_child_new(
             return Err(io::Error::other("injected staging sync failure"));
         }
         created.sync_all()?;
-        drop(created);
         cancel()?;
         #[cfg(all(any(test, feature = "test-support"), target_os = "linux"))]
         if take_injected_rename_failure() {
@@ -348,6 +350,8 @@ pub(super) fn copy_child_new(
         }
         // SAFETY: `target` is a live directory descriptor and both C strings
         // are NUL-terminated single path components valid through the call.
+        // Keeping `created` open through renameat2 prevents inode reuse if
+        // publication and inline cleanup both fail.
         #[cfg(target_os = "android")]
         let status = unsafe {
             libc::syscall(
@@ -382,10 +386,14 @@ pub(super) fn copy_child_new(
             target,
             &temp_name,
             temp_bytes,
-            CopiedLinkIdentity::Known(file_identity),
+            CopiedLinkIdentity {
+                file: created,
+                known: Some(file_identity),
+            },
             primary_error,
         ));
     }
+    drop(created);
     Ok(())
 }
 
@@ -398,9 +406,13 @@ pub(super) fn remove_copied_child_staging(
     name: ChildName<'_>,
     identity: &mut CopiedLinkIdentity,
 ) -> io::Result<()> {
-    let expected_identity = match identity {
-        CopiedLinkIdentity::Known(known) => *known,
-        CopiedLinkIdentity::HeldFile(held) => capture_staging_identity(held)?,
+    let expected_identity = match identity.known {
+        Some(known) => known,
+        None => {
+            let resolved = capture_staging_identity(&identity.file)?;
+            identity.known = Some(resolved);
+            resolved
+        }
     };
     let stat = stat_regular_child(
         root,
@@ -997,6 +1009,28 @@ mod android_copy_child_tests {
         }
     }
 
+    fn has_open_fd_for_identity(expected: crate::native_file_identity::NativeIdentity) -> bool {
+        let entries = std::fs::read_dir("/proc/self/fd").expect("read /proc/self/fd");
+        for entry in entries.flatten() {
+            let Ok(fd) = entry.file_name().to_string_lossy().parse::<libc::c_int>() else {
+                continue;
+            };
+            let mut stat = std::mem::MaybeUninit::<libc::stat>::uninit();
+            // SAFETY: `fd` is a numeric descriptor from `/proc/self/fd` and
+            // `stat` is writable; concurrent closes in sibling tests return -1.
+            if unsafe { libc::fstat(fd, stat.as_mut_ptr()) } == 0 {
+                // SAFETY: successful `fstat` initialized `stat`.
+                let stat = unsafe { stat.assume_init() };
+                if crate::native_file_identity::of_unix_dev_ino(stat.st_dev, stat.st_ino)
+                    == expected
+                {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
     #[test]
     fn copy_child_new_publishes_atomically_preserves_cursor_and_refuses_overwrite() {
         let scratch = ScratchDir::new("atomic");
@@ -1017,6 +1051,13 @@ mod android_copy_child_tests {
             &mut || Ok(()),
         )
         .unwrap();
+        let published_identity = crate::native_file_identity::of_metadata(
+            &std::fs::symlink_metadata(target_dir.join("seg.bin")).unwrap(),
+        );
+        assert!(
+            !has_open_fd_for_identity(published_identity),
+            "published staging descriptor must be closed after renameat2"
+        );
         assert_eq!(source_file.stream_position().unwrap(), 7);
         assert_eq!(std::fs::read(target_dir.join("seg.bin")).unwrap(), payload);
         assert!(matches_copied_child_file(
@@ -1123,8 +1164,16 @@ mod android_copy_child_tests {
             let mut staging = retained.expect("failed unlink must retain exact staging custody");
             assert!(staging.is_active());
             assert_eq!(staging.parent_identity(), target.identity());
-            assert!(target_dir_path.join(staging.name()).is_file());
+            let staged_path = target_dir_path.join(staging.name());
+            assert!(staged_path.is_file());
             assert_ne!(staging.name(), lookalike_name);
+            let staged_identity = crate::native_file_identity::of_metadata(
+                &std::fs::symlink_metadata(&staged_path).unwrap(),
+            );
+            assert!(
+                has_open_fd_for_identity(staged_identity),
+                "retained staging custody must keep original descriptor open after failed {label}"
+            );
 
             // Wrong captured parent must be refused without touching the file.
             let wrong_dir_err = source
@@ -1132,12 +1181,18 @@ mod android_copy_child_tests {
                 .unwrap_err();
             assert_eq!(wrong_dir_err.kind(), io::ErrorKind::InvalidInput);
             assert!(staging.is_active());
-            assert!(target_dir_path.join(staging.name()).is_file());
+            assert!(staged_path.is_file());
+            assert!(has_open_fd_for_identity(staged_identity));
 
-            // Retrying with the original retained custody removes only our staging file.
+            // Retrying with the original retained custody removes only our staging file
+            // and releases the held descriptor immediately on success.
             staging.retire().unwrap();
             assert!(staging.is_removed());
-            assert!(!target_dir_path.join(staging.name()).exists());
+            assert!(
+                !has_open_fd_for_identity(staged_identity),
+                "staging descriptor must be released after successful retire ({label})"
+            );
+            assert!(!staged_path.exists());
             assert!(!target_dir_path.join("seg.bin").exists());
             assert_eq!(
                 std::fs::read(&lookalike_path).unwrap(),
@@ -1145,55 +1200,82 @@ mod android_copy_child_tests {
             );
         }
 
-        // Swapping the staged filename for a different inode must be refused on retry.
-        let scratch = ScratchDir::new("swapped-inode");
-        let _project =
-            crate::file_descriptors::ProjectFileDescriptors::acquire(&scratch.0, 16).unwrap();
-        let source_dir_path = scratch.0.join("source");
-        let target_dir_path = scratch.0.join("target");
-        std::fs::create_dir(&source_dir_path).unwrap();
-        std::fs::create_dir(&target_dir_path).unwrap();
-        std::fs::write(source_dir_path.join("seg.bin"), b"original").unwrap();
+        // Swapping the staged filename for a replacement file must be refused on
+        // retry after both sync and rename failures: keeping the original staging
+        // descriptor open prevents the filesystem from reusing its inode.
+        for (label, fail_sync, fail_rename) in [
+            ("sync-swapped-inode", true, false),
+            ("rename-swapped-inode", false, true),
+        ] {
+            let scratch = ScratchDir::new(label);
+            let _project =
+                crate::file_descriptors::ProjectFileDescriptors::acquire(&scratch.0, 16).unwrap();
+            let source_dir_path = scratch.0.join("source");
+            let target_dir_path = scratch.0.join("target");
+            std::fs::create_dir(&source_dir_path).unwrap();
+            std::fs::create_dir(&target_dir_path).unwrap();
+            std::fs::write(source_dir_path.join("seg.bin"), b"original").unwrap();
 
-        let source = SourceDirectory::capture_for_path(&source_dir_path).unwrap();
-        let target = SourceDirectory::capture_for_path(&target_dir_path).unwrap();
-        let input = source
-            .open_child(&source.operation_context(), "seg.bin")
-            .unwrap();
-        let mut retained = None;
-        let _ = SourceDirectory::with_linux_copy_link_fallback(
-            LinuxCopyLinkFaultPlan {
-                fail_sync: true,
-                fail_rename: false,
-                fail_unlinks: 1,
-                ..Default::default()
-            },
-            || {
-                source.link_child_new_with_controls(
-                    &target.operation_context(),
-                    "seg.bin",
-                    &input,
-                    &target,
-                    "seg.bin",
-                    LinkChildControls {
-                        cancel: &mut || Ok(()),
-                        retained_staging: Some(&mut retained),
-                    },
-                )
-            },
-        )
-        .unwrap()
-        .unwrap_err();
-        let mut staging = retained.expect("staging custody");
-        let staged_path = target_dir_path.join(staging.name());
-        std::fs::remove_file(&staged_path).unwrap();
-        std::fs::write(&staged_path, b"different-inode-file").unwrap();
-        let swapped_err = staging.retire().unwrap_err();
-        assert_eq!(swapped_err.kind(), io::ErrorKind::InvalidData);
-        assert_eq!(
-            std::fs::read(&staged_path).unwrap(),
-            b"different-inode-file"
-        );
+            let source = SourceDirectory::capture_for_path(&source_dir_path).unwrap();
+            let target = SourceDirectory::capture_for_path(&target_dir_path).unwrap();
+            let input = source
+                .open_child(&source.operation_context(), "seg.bin")
+                .unwrap();
+            let mut retained = None;
+            let _ = SourceDirectory::with_linux_copy_link_fallback(
+                LinuxCopyLinkFaultPlan {
+                    fail_sync,
+                    fail_rename,
+                    fail_unlinks: 1,
+                    ..Default::default()
+                },
+                || {
+                    source.link_child_new_with_controls(
+                        &target.operation_context(),
+                        "seg.bin",
+                        &input,
+                        &target,
+                        "seg.bin",
+                        LinkChildControls {
+                            cancel: &mut || Ok(()),
+                            retained_staging: Some(&mut retained),
+                        },
+                    )
+                },
+            )
+            .unwrap()
+            .unwrap_err();
+            let mut staging = retained.expect("staging custody");
+            let staged_path = target_dir_path.join(staging.name());
+            let original_identity = crate::native_file_identity::of_metadata(
+                &std::fs::symlink_metadata(&staged_path).unwrap(),
+            );
+            assert!(
+                has_open_fd_for_identity(original_identity),
+                "{label}: original staging descriptor must stay open while custody is active"
+            );
+            std::fs::remove_file(&staged_path).unwrap();
+            std::fs::write(&staged_path, b"different-inode-file").unwrap();
+            let replacement_identity = crate::native_file_identity::of_metadata(
+                &std::fs::symlink_metadata(&staged_path).unwrap(),
+            );
+            assert_ne!(
+                replacement_identity, original_identity,
+                "{label}: held staging descriptor must prevent inode reuse"
+            );
+            let swapped_err = staging.retire().unwrap_err();
+            assert_eq!(swapped_err.kind(), io::ErrorKind::InvalidData);
+            assert!(staging.is_active());
+            assert_eq!(
+                std::fs::read(&staged_path).unwrap(),
+                b"different-inode-file"
+            );
+            drop(staging);
+            assert!(
+                !has_open_fd_for_identity(original_identity),
+                "{label}: dropping staging custody must release held descriptor"
+            );
+        }
     }
 
     #[test]
@@ -1350,11 +1432,20 @@ mod android_copy_child_tests {
             assert!(!target_dir_path.join("seg.bin").exists());
             let mut staging = retained.expect("identity + cleanup failure must retain custody");
             assert!(staging.is_active());
-            assert!(target_dir_path.join(staging.name()).is_file());
+            let staged_path = target_dir_path.join(staging.name());
+            assert!(staged_path.is_file());
+            let staged_identity = crate::native_file_identity::of_metadata(
+                &std::fs::symlink_metadata(&staged_path).unwrap(),
+            );
+            assert!(has_open_fd_for_identity(staged_identity));
 
             staging.retire().unwrap();
             assert!(staging.is_removed());
-            assert!(!target_dir_path.join(staging.name()).exists());
+            assert!(
+                !has_open_fd_for_identity(staged_identity),
+                "{label}: staging descriptor must be released after successful retire"
+            );
+            assert!(!staged_path.exists());
             assert!(!target_dir_path.join("seg.bin").exists());
             assert_eq!(std::fs::read(&lookalike_path).unwrap(), b"keep lookalike");
         }

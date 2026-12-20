@@ -187,12 +187,11 @@ enum CopiedLinkStagingState {
     all(any(test, feature = "test-support"), target_os = "linux")
 ))]
 #[derive(Debug)]
-pub(super) enum CopiedLinkIdentity {
-    Known(crate::native_file_identity::NativeIdentity),
-    /// Original descriptor kept open when identity capture failed right after
-    /// exclusive creation so retry can resolve `(dev, ino)` from the held file
-    /// (preventing inode reuse) before verifying the directory entry.
-    HeldFile(std::fs::File),
+pub(super) struct CopiedLinkIdentity {
+    /// Original staging descriptor kept open while unpublished custody is
+    /// active so the OS cannot reuse `(dev, ino)` before verified removal.
+    pub(super) file: std::fs::File,
+    pub(super) known: Option<crate::native_file_identity::NativeIdentity>,
 }
 
 #[cfg(not(any(
@@ -228,12 +227,12 @@ impl CopyChildError {
 /// one captured target directory (used when native hard links are unavailable,
 /// such as Android SELinux).
 ///
-/// Retains the exact single-component staging filename, native file identity
-/// `(dev, ino)` (or the original open descriptor when initial identity capture
-/// failed), captured parent directory identity, and (when descriptor capacity
-/// allows) a duplicated handle to the original captured parent so failed
-/// cleanup can be retried until removal succeeds. Never adopts or deletes
-/// unrelated files sharing a prefix.
+/// Retains the exact single-component staging filename, the original open
+/// staging descriptor (preventing `(dev, ino)` reuse while unpublished custody
+/// is active), any captured native file identity, captured parent directory
+/// identity, and (when descriptor capacity allows) a duplicated handle to the
+/// original captured parent so failed cleanup can be retried until removal
+/// succeeds. Never adopts or deletes unrelated files sharing a prefix.
 #[doc(hidden)]
 #[derive(Debug)]
 pub struct CopiedLinkStaging {
