@@ -1360,17 +1360,10 @@ pub(crate) fn exclusive_copy_file(source: &Path, destination: &Path) -> io::Resu
         ));
     }
     let parent = destination.parent().unwrap_or_else(|| Path::new("."));
-    let file_name = destination
-        .file_name()
-        .map(|name| name.to_string_lossy())
-        .unwrap_or_else(|| "file".into());
     static COPY_SEQ: AtomicU64 = AtomicU64::new(0);
     let (temp_path, mut output) = loop {
         let seq = COPY_SEQ.fetch_add(1, Ordering::Relaxed);
-        let candidate = parent.join(format!(
-            ".{file_name}.hawdb-copy-{}-{seq}",
-            std::process::id()
-        ));
+        let candidate = parent.join(format!(".hawdb-copy-{}-{seq}", std::process::id()));
         let mut temp_options = std::fs::OpenOptions::new();
         temp_options.write(true).create_new(true);
         #[cfg(unix)]
@@ -1686,13 +1679,27 @@ mod android_fallback_tests {
         assert!(exclusive_copy_file(&subdir, &missing_dest).is_err());
         assert!(!missing_dest.exists());
 
+        // Destination filenames near NAME_MAX must still stage without ENAMETOOLONG.
+        let long_name = "a".repeat(240);
+        let long_dest = scratch.0.join(&long_name);
+        exclusive_copy_file(&source, &long_dest).unwrap();
+        assert_eq!(std::fs::read(&long_dest).unwrap(), b"replacement");
+
         // No staged temp files should remain after success or refused overwrite.
         let mut names: Vec<_> = std::fs::read_dir(&scratch.0)
             .unwrap()
             .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
             .collect();
         names.sort();
-        assert_eq!(names, vec!["dest", "source", "subdir"]);
+        assert_eq!(
+            names,
+            vec![
+                long_name,
+                "dest".to_owned(),
+                "source".to_owned(),
+                "subdir".to_owned()
+            ]
+        );
     }
 
     #[test]
