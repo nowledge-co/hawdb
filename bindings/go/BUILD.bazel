@@ -35,6 +35,7 @@ go_test(
     srcs = [
         "bazel_test.go",
         "hawdb_test.go",
+        "open_compat_test.go",
         "retained_bench_test.go",
         "retained_test.go",
         "retained_node_test.go",

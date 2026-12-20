@@ -348,7 +348,7 @@ func TestLoadLibraryMissing(t *testing.T) {
 
 func TestOpenOptionsProfileAndAnchor(t *testing.T) {
 	dir := t.TempDir()
-	db, err := Open(filepath.Join(dir, "anchored"), &OpenOptions{
+	db, err := OpenWithDeployment(filepath.Join(dir, "anchored"), DeploymentOptions{
 		DeploymentProfile:         "mobile_embedded",
 		NamespaceDurabilityAnchor: dir,
 	})
@@ -366,14 +366,17 @@ func TestOpenOptionsProfileAndAnchor(t *testing.T) {
 		t.Fatalf("Close: %v", err)
 	}
 
-	reopened, err := Open(filepath.Join(dir, "anchored"), &OpenOptions{
-		ReadOnly:                  true,
+	reopened, err := OpenWithDeployment(filepath.Join(dir, "anchored"), DeploymentOptions{
+		OpenOptions:               OpenOptions{ReadOnly: true},
 		NamespaceDurabilityAnchor: dir,
 	})
 	if err != nil {
 		t.Fatalf("reopen anchored: %v", err)
 	}
 	defer reopened.Close()
+	if _, err := reopened.QuerySQL("INSERT INTO items (id) VALUES (10)"); err == nil {
+		t.Fatal("read-only deployment accepted a write")
+	}
 	res, err := reopened.QuerySQL("SELECT id FROM items")
 	if err != nil {
 		t.Fatalf("SELECT: %v", err)
@@ -382,7 +385,7 @@ func TestOpenOptionsProfileAndAnchor(t *testing.T) {
 		t.Fatalf("unexpected rows: %v", res.Rows)
 	}
 
-	if _, err := Open(filepath.Join(dir, "bad-profile"), &OpenOptions{DeploymentProfile: "desktop"}); err == nil {
+	if _, err := OpenWithDeployment(filepath.Join(dir, "bad-profile"), DeploymentOptions{DeploymentProfile: "desktop"}); err == nil {
 		t.Fatal("expected invalid deployment profile to fail")
 	}
 }
