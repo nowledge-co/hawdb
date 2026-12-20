@@ -56,9 +56,9 @@ mod platform {
     pub(super) fn remove_copied_child_staging(
         _root: &std::fs::File,
         _name: ChildName<'_>,
-        _identity: &mut CopiedLinkIdentity,
+        identity: &mut CopiedLinkIdentity,
     ) -> io::Result<()> {
-        Err(unsupported())
+        match *identity {}
     }
     pub(super) fn matches_copied_child_file(
         _root: &std::fs::File,
@@ -173,12 +173,12 @@ mod power_loss_root;
 #[cfg(any(test, feature = "test-support"))]
 pub(crate) use power_loss_root::PowerLossRoot;
 
-/// Physical identity copied while a counted directory handle is live. A
-/// registry must retain that handle while using the key; this is not a logical
-/// incarnation token and must not be reused after all capturing handles close.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug)]
 enum CopiedLinkStagingState {
-    Active,
+    Active {
+        parent: Option<SourceDirectory>,
+        identity: CopiedLinkIdentity,
+    },
     Removed,
 }
 
@@ -237,11 +237,9 @@ impl CopyChildError {
 #[doc(hidden)]
 #[derive(Debug)]
 pub struct CopiedLinkStaging {
-    parent: Option<SourceDirectory>,
     parent_identity: SourceDirectoryIdentity,
     name: [u8; 256],
     length: usize,
-    identity: Option<CopiedLinkIdentity>,
     state: CopiedLinkStagingState,
 }
 
@@ -255,28 +253,32 @@ impl CopiedLinkStaging {
     }
 
     pub fn is_active(&self) -> bool {
-        self.state == CopiedLinkStagingState::Active
+        matches!(self.state, CopiedLinkStagingState::Active { .. })
     }
 
     pub fn is_removed(&self) -> bool {
-        self.state == CopiedLinkStagingState::Removed
+        matches!(self.state, CopiedLinkStagingState::Removed)
     }
 
     /// Retry removal using the captured parent retained inside this custody.
     pub fn retire(&mut self) -> io::Result<()> {
-        if !self.is_active() {
-            return Ok(());
-        }
-        let parent = self.parent.take().ok_or_else(|| {
-            io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "copied link staging has no retained captured parent",
-            )
-        })?;
+        let parent = match &mut self.state {
+            CopiedLinkStagingState::Active { parent, .. } => parent.take().ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "copied link staging has no retained captured parent",
+                )
+            })?,
+            CopiedLinkStagingState::Removed => return Ok(()),
+        };
         let context = parent.operation_context();
         let result = parent.remove_copied_link_staging(&context, self);
-        if self.is_active() {
-            self.parent = Some(parent);
+        if let CopiedLinkStagingState::Active {
+            parent: retained_parent,
+            ..
+        } = &mut self.state
+        {
+            *retained_parent = Some(parent);
         }
         result
     }
@@ -312,6 +314,9 @@ impl SourceDirectory {
     }
 }
 
+/// Physical identity copied while a counted directory handle is live. A
+/// registry must retain that handle while using the key; this is not a logical
+/// incarnation token and must not be reused after all capturing handles close.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct SourceDirectoryIdentity(crate::native_file_identity::NativeIdentity);
 
@@ -693,27 +698,19 @@ impl SourceDirectory {
                 "copied link staging belongs to another captured directory",
             ));
         }
-        if !staging.is_active() {
+        let CopiedLinkStagingState::Active { identity, .. } = &mut staging.state else {
             return Ok(());
-        }
+        };
         let scope = native_scope(context)?;
         self.require_scope(&scope)?;
         let name = ChildName(
             std::str::from_utf8(&staging.name[..staging.length])
                 .expect("validated ASCII component"),
         );
-        let identity = staging.identity.as_mut().ok_or_else(|| {
-            io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "copied link staging is missing identity custody",
-            )
-        })?;
         self.root
             .with_native(|root| platform::remove_copied_child_staging(root, name, identity))
             .map_err(|error| context.map_open_error(error))?;
         staging.state = CopiedLinkStagingState::Removed;
-        staging.identity = None;
-        staging.parent = None;
         Ok(())
     }
 
@@ -854,12 +851,13 @@ impl SourceDirectory {
         if let Err(error) = native_result {
             if let Some(stage) = uncleaned_stage {
                 let staging = CopiedLinkStaging {
-                    parent: target.duplicate(&target.operation_context()).ok(),
                     parent_identity: target.identity(),
                     name: stage.name,
                     length: stage.length,
-                    identity: Some(stage.identity),
-                    state: CopiedLinkStagingState::Active,
+                    state: CopiedLinkStagingState::Active {
+                        parent: target.duplicate(&target.operation_context()).ok(),
+                        identity: stage.identity,
+                    },
                 };
                 if let Some(slot) = retained_staging {
                     *slot = Some(staging);

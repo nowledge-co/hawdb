@@ -207,6 +207,15 @@ impl std::error::Error for CopiedLinkCleanupError {
     target_os = "android",
     all(any(test, feature = "test-support"), target_os = "linux")
 ))]
+// Match the search consumer's SPOOL_BUFFER_BYTES (8 KiB) scratch budget so
+// copy-fallback avoids heap allocation, keeps Android thread stacks lean, and
+// checks task cancellation at bounded intervals.
+const COPY_FALLBACK_CHUNK_BYTES: usize = 8192;
+
+#[cfg(any(
+    target_os = "android",
+    all(any(test, feature = "test-support"), target_os = "linux")
+))]
 fn capture_staging_identity(
     file: &std::fs::File,
 ) -> io::Result<crate::native_file_identity::NativeIdentity> {
@@ -215,6 +224,36 @@ fn capture_staging_identity(
         return Err(io::Error::other("injected staging identity failure"));
     }
     crate::native_file_identity::of_file(file)
+}
+
+#[cfg(any(
+    target_os = "android",
+    all(any(test, feature = "test-support"), target_os = "linux")
+))]
+fn cleanup_or_retain_staging(
+    target: &std::fs::File,
+    temp_name: &str,
+    temp_bytes: [u8; 256],
+    mut identity: CopiedLinkIdentity,
+    primary_error: io::Error,
+) -> CopyChildError {
+    match remove_copied_child_staging(target, ChildName(temp_name), &mut identity) {
+        Ok(()) => CopyChildError::plain(primary_error),
+        Err(cleanup_error) => CopyChildError {
+            error: io::Error::new(
+                cleanup_error.kind(),
+                CopiedLinkCleanupError {
+                    primary: primary_error,
+                    cleanup: cleanup_error,
+                },
+            ),
+            uncleaned: Some(Box::new(CopiedChildStage {
+                name: temp_bytes,
+                length: temp_name.len(),
+                identity,
+            })),
+        },
+    }
 }
 
 #[cfg(any(
@@ -271,30 +310,17 @@ pub(super) fn copy_child_new(
         Err(primary_error) => {
             // Retain the original open staging descriptor through cleanup and
             // retry so the OS cannot reuse its inode before identity is proved.
-            let mut identity = CopiedLinkIdentity::HeldFile(created);
-            match remove_copied_child_staging(target, ChildName(&temp_name), &mut identity) {
-                Ok(()) => return Err(CopyChildError::plain(primary_error)),
-                Err(cleanup_error) => {
-                    return Err(CopyChildError {
-                        error: io::Error::new(
-                            cleanup_error.kind(),
-                            CopiedLinkCleanupError {
-                                primary: primary_error,
-                                cleanup: cleanup_error,
-                            },
-                        ),
-                        uncleaned: Some(Box::new(CopiedChildStage {
-                            name: temp_bytes,
-                            length: temp_name.len(),
-                            identity,
-                        })),
-                    });
-                }
-            }
+            return Err(cleanup_or_retain_staging(
+                target,
+                &temp_name,
+                temp_bytes,
+                CopiedLinkIdentity::HeldFile(created),
+                primary_error,
+            ));
         }
     };
     let install_result = (|| -> io::Result<()> {
-        let mut buffer = [0_u8; 8192];
+        let mut buffer = [0_u8; COPY_FALLBACK_CHUNK_BYTES];
         let mut offset = 0_u64;
         loop {
             cancel()?;
@@ -352,26 +378,13 @@ pub(super) fn copy_child_new(
         }
     })();
     if let Err(primary_error) = install_result {
-        let mut identity = CopiedLinkIdentity::Known(file_identity);
-        match remove_copied_child_staging(target, ChildName(&temp_name), &mut identity) {
-            Ok(()) => return Err(CopyChildError::plain(primary_error)),
-            Err(cleanup_error) => {
-                return Err(CopyChildError {
-                    error: io::Error::new(
-                        cleanup_error.kind(),
-                        CopiedLinkCleanupError {
-                            primary: primary_error,
-                            cleanup: cleanup_error,
-                        },
-                    ),
-                    uncleaned: Some(Box::new(CopiedChildStage {
-                        name: temp_bytes,
-                        length: temp_name.len(),
-                        identity,
-                    })),
-                });
-            }
-        }
+        return Err(cleanup_or_retain_staging(
+            target,
+            &temp_name,
+            temp_bytes,
+            CopiedLinkIdentity::Known(file_identity),
+            primary_error,
+        ));
     }
     Ok(())
 }
@@ -389,29 +402,11 @@ pub(super) fn remove_copied_child_staging(
         CopiedLinkIdentity::Known(known) => *known,
         CopiedLinkIdentity::HeldFile(held) => capture_staging_identity(held)?,
     };
-    let encoded = name_bytes(name);
-    let mut stat = std::mem::MaybeUninit::<libc::stat>::uninit();
-    // SAFETY: live root, fixed terminated component, writable stat, and no
-    // symlink traversal. On success fstatat initializes the whole stat object.
-    if unsafe {
-        libc::fstatat(
-            root.as_raw_fd(),
-            encoded.as_ptr().cast(),
-            stat.as_mut_ptr(),
-            libc::AT_SYMLINK_NOFOLLOW,
-        )
-    } == -1
-    {
-        return Err(io::Error::last_os_error());
-    }
-    // SAFETY: successful fstatat initialized stat above.
-    let stat = unsafe { stat.assume_init() };
-    if u64::from(stat.st_mode) & u64::from(libc::S_IFMT) != u64::from(libc::S_IFREG) {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "copied link staging is not a regular non-symlink file",
-        ));
-    }
+    let stat = stat_regular_child(
+        root,
+        name,
+        "copied link staging is not a regular non-symlink file",
+    )?;
     if crate::native_file_identity::of_unix_dev_ino(stat.st_dev, stat.st_ino) != expected_identity {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
@@ -422,6 +417,7 @@ pub(super) fn remove_copied_child_staging(
     if take_injected_unlink_failure() {
         return Err(io::Error::other("injected staging unlink failure"));
     }
+    let encoded = name_bytes(name);
     // SAFETY: `root` and `encoded` remain live; remove only the verified
     // staging file whose inode matched `expected_identity` above.
     if unsafe { libc::unlinkat(root.as_raw_fd(), encoded.as_ptr().cast(), 0) } == -1 {
@@ -891,22 +887,19 @@ pub(super) fn visit_children(
     ))
 }
 
-// Do not open/close another descriptor to a POSIX process-owned lock inode.
-pub(super) fn matches_child_file(
+fn stat_regular_child(
     root: &std::fs::File,
     name: ChildName<'_>,
-    file: &std::fs::File,
-    _context: &FileOpenContext,
-) -> io::Result<bool> {
-    use std::os::unix::fs::MetadataExt;
-    let name = name_bytes(name);
+    non_regular_message: &str,
+) -> io::Result<libc::stat> {
+    let encoded = name_bytes(name);
     let mut stat = std::mem::MaybeUninit::<libc::stat>::uninit();
     // SAFETY: live root, fixed terminated component, writable stat, and no
     // symlink traversal. On success fstatat initializes the whole stat object.
     if unsafe {
         libc::fstatat(
             root.as_raw_fd(),
-            name.as_ptr().cast(),
+            encoded.as_ptr().cast(),
             stat.as_mut_ptr(),
             libc::AT_SYMLINK_NOFOLLOW,
         )
@@ -919,9 +912,21 @@ pub(super) fn matches_child_file(
     if u64::from(stat.st_mode) & u64::from(libc::S_IFMT) != u64::from(libc::S_IFREG) {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
-            "source child is not a regular non-symlink file",
+            non_regular_message,
         ));
     }
+    Ok(stat)
+}
+
+// Do not open/close another descriptor to a POSIX process-owned lock inode.
+pub(super) fn matches_child_file(
+    root: &std::fs::File,
+    name: ChildName<'_>,
+    file: &std::fs::File,
+    _context: &FileOpenContext,
+) -> io::Result<bool> {
+    use std::os::unix::fs::MetadataExt;
+    let stat = stat_regular_child(root, name, "source child is not a regular non-symlink file")?;
     let held = file.metadata()?;
     // Darwin's dev_t is signed; normalize its sign extension just as MetadataExt
     // does. Other Unix device types are unsigned. Both fit exactly in i128.
@@ -936,29 +941,7 @@ pub(super) fn matches_copied_child_file(
     name: ChildName<'_>,
     file: &std::fs::File,
 ) -> io::Result<bool> {
-    let name = name_bytes(name);
-    let mut stat = std::mem::MaybeUninit::<libc::stat>::uninit();
-    // SAFETY: live root, fixed terminated component, writable stat, and no
-    // symlink traversal. On success fstatat initializes the whole stat object.
-    if unsafe {
-        libc::fstatat(
-            root.as_raw_fd(),
-            name.as_ptr().cast(),
-            stat.as_mut_ptr(),
-            libc::AT_SYMLINK_NOFOLLOW,
-        )
-    } == -1
-    {
-        return Err(io::Error::last_os_error());
-    }
-    // SAFETY: successful fstatat initialized stat above.
-    let stat = unsafe { stat.assume_init() };
-    if u64::from(stat.st_mode) & u64::from(libc::S_IFMT) != u64::from(libc::S_IFREG) {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "source child is not a regular non-symlink file",
-        ));
-    }
+    let stat = stat_regular_child(root, name, "source child is not a regular non-symlink file")?;
     let held = file.metadata()?;
     Ok(held.is_file() && u64::try_from(stat.st_size).ok() == Some(held.len()))
 }
@@ -1222,8 +1205,8 @@ mod android_copy_child_tests {
         let target_dir_path = scratch.0.join("target");
         std::fs::create_dir(&source_dir_path).unwrap();
         std::fs::create_dir(&target_dir_path).unwrap();
-        // 32 KiB = four 8 KiB chunks so mid-copy cancellation stops early.
-        let payload = vec![0xAB_u8; 32 * 1024];
+        // Four copy chunks so mid-copy cancellation stops early.
+        let payload = vec![0xAB_u8; 4 * COPY_FALLBACK_CHUNK_BYTES];
         std::fs::write(source_dir_path.join("large.bin"), &payload).unwrap();
 
         let source = SourceDirectory::capture_for_path(&source_dir_path).unwrap();
@@ -1435,7 +1418,7 @@ mod android_copy_child_tests {
         let target_dir_path = scratch.0.join("target");
         std::fs::create_dir(&source_dir_path).unwrap();
         std::fs::create_dir(&target_dir_path).unwrap();
-        let payload = vec![0xCD_u8; 32 * 1024];
+        let payload = vec![0xCD_u8; 4 * COPY_FALLBACK_CHUNK_BYTES];
         std::fs::write(source_dir_path.join("large.bin"), &payload).unwrap();
 
         let lookalike_name = format!(".hawdb-link-{}-lookalike", std::process::id());
