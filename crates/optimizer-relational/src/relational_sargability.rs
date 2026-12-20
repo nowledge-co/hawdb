@@ -20,7 +20,7 @@
 //! schema/type checks, parameter binding, index enumeration, and cost selection.
 
 use hawdb_expression::sql::{
-    ExprKind, SqlColumnRef, SqlComparisonOp, SqlOrderDirection, SqlOrderItem, SqlPredicate,
+    Expr, ExprKind, SqlColumnRef, SqlComparisonOp, SqlOrderDirection, SqlOrderItem, SqlPredicate,
     SqlValue,
 };
 use std::collections::{BTreeMap, BTreeSet};
@@ -285,6 +285,30 @@ pub fn collect_conjunctive_equalities<'a>(
         } => {
             if let (Some(left), Some(right)) = (left.as_column(), right.as_value()) {
                 output.push((left, right));
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Appends positive column `IN (...)` value lists reachable only through conjunctions.
+/// Preserves traversal order and duplicates for the caller's intersection checks.
+pub fn collect_conjunctive_in_lists<'a>(
+    predicate: &'a SqlPredicate,
+    output: &mut Vec<(&'a SqlColumnRef, &'a [Expr])>,
+) {
+    match &predicate.kind {
+        ExprKind::And(left, right) => {
+            collect_conjunctive_in_lists(left, output);
+            collect_conjunctive_in_lists(right, output);
+        }
+        ExprKind::InList {
+            left,
+            values,
+            negated: false,
+        } => {
+            if let Some(left) = left.as_column() {
+                output.push((left, values.as_slice()));
             }
         }
         _ => {}

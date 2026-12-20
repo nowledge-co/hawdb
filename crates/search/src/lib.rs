@@ -9134,45 +9134,51 @@ fn decode_search_segment_descriptor_text(text: &str) -> Result<SearchSegmentDesc
     decode_search_segment_descriptor_with_context(text, None, false)
 }
 
-/// Decode a segment descriptor. With `bound_value_summaries`, a value set
-/// above the segment value-summary bounds is omitted while it is decoded, so
-/// a descriptor written before #1746 does not keep document bodies resident.
-fn decode_search_segment_descriptor_with_context(
-    text: &str,
-    task: Option<&hawdb_core::RuntimeTaskContext>,
+/// Incremental line decoder and CRC32C body verifier for segment descriptors.
+pub(crate) struct SearchSegmentDescriptorStreamDecoder {
     bound_value_summaries: bool,
-) -> Result<SearchSegmentDescriptor> {
-    let (body, checksum) = split_checksum(text)?;
-    let mut hasher = hawdb_integrity::Crc32cHasher::new();
-    for chunk in body.as_bytes().chunks(8192) {
-        task.map_or(Ok(()), build_control::checkpoint)?;
-        hasher.update(chunk);
-    }
-    let actual = hasher.finish();
-    if checksum != actual {
-        return Err(HawDBError::Storage(format!(
-            "search segment descriptor checksum mismatch: expected {checksum}, got {actual}"
-        )));
+    retain_metadata: bool,
+    target_documents: Option<usize>,
+    document_count: Option<usize>,
+    segments: Vec<SearchSegmentDescriptorEntry>,
+    current_segment: Option<SearchSegmentDescriptorEntry>,
+    omitted_values_allowed: bool,
+    hasher: hawdb_integrity::Crc32cHasher,
+}
+
+impl SearchSegmentDescriptorStreamDecoder {
+    pub(crate) fn new(bound_value_summaries: bool, retain_metadata: bool) -> Self {
+        Self {
+            bound_value_summaries,
+            retain_metadata,
+            target_documents: None,
+            document_count: None,
+            segments: Vec::new(),
+            current_segment: None,
+            omitted_values_allowed: false,
+            hasher: hawdb_integrity::Crc32cHasher::new(),
+        }
     }
 
-    let mut target_documents = None;
-    let mut document_count = None;
-    let mut segments = Vec::new();
-    let mut current_segment = None::<SearchSegmentDescriptorEntry>;
-    // Only a V4 descriptor may mark a value set as omitted.
-    let mut omitted_values_allowed = false;
+    pub(crate) fn hash_body_bytes(&mut self, bytes: &[u8]) {
+        self.hasher.update(bytes);
+    }
 
-    for line in body.lines() {
+    pub(crate) fn feed_line(
+        &mut self,
+        line: &str,
+        task: Option<&hawdb_core::RuntimeTaskContext>,
+    ) -> Result<()> {
         task.map_or(Ok(()), build_control::checkpoint)?;
         if line == "HAWDB_SEARCH_SEGMENTS_V1"
             || line == "HAWDB_SEARCH_SEGMENTS_V2"
             || line == "HAWDB_SEARCH_SEGMENTS_V3"
         {
-            continue;
+            return Ok(());
         }
         if line == SEARCH_SEGMENT_DESCRIPTOR_V4_HEADER {
-            omitted_values_allowed = true;
-            continue;
+            self.omitted_values_allowed = true;
+            return Ok(());
         }
         // The longest descriptor production has nine fields. Keep the field
         // table on the stack: rejected input may contain a tab per byte, and
@@ -9190,17 +9196,17 @@ fn decode_search_segment_descriptor_with_context(
         }
         match &fields[..count] {
             ["target_documents", raw] => {
-                target_documents = Some(parse_usize(raw, "search segment target documents")?);
+                self.target_documents = Some(parse_usize(raw, "search segment target documents")?);
             }
             ["document_count", raw] => {
-                document_count = Some(parse_usize(raw, "search segment document count")?);
+                self.document_count = Some(parse_usize(raw, "search segment document count")?);
             }
             ["segment", raw_first, raw_last, raw_count] => {
-                if let Some(segment) = current_segment.take() {
-                    segments.push(segment);
+                if let Some(segment) = self.current_segment.take() {
+                    self.segments.push(segment);
                 }
-                current_segment = Some(SearchSegmentDescriptorEntry {
-                    segment_id: segments.len() as u64,
+                self.current_segment = Some(SearchSegmentDescriptorEntry {
+                    segment_id: self.segments.len() as u64,
                     first_document_id: decode_string(raw_first)?,
                     last_document_id: decode_string(raw_last)?,
                     document_count: parse_usize(raw_count, "search segment document count")?,
@@ -9210,11 +9216,11 @@ fn decode_search_segment_descriptor_with_context(
             }
             ["segment", raw_segment_id, raw_first, raw_last, raw_count, raw_artifact_id, raw_offset, raw_length, raw_checksum] =>
             {
-                if let Some(segment) = current_segment.take() {
-                    segments.push(segment);
+                if let Some(segment) = self.current_segment.take() {
+                    self.segments.push(segment);
                 }
                 let length = parse_u64(raw_length, "search segment payload length")?;
-                current_segment = Some(SearchSegmentDescriptorEntry {
+                self.current_segment = Some(SearchSegmentDescriptorEntry {
                     segment_id: parse_u64(raw_segment_id, "search segment id")?,
                     first_document_id: decode_string(raw_first)?,
                     last_document_id: decode_string(raw_last)?,
@@ -9234,39 +9240,49 @@ fn decode_search_segment_descriptor_with_context(
             ["field", raw_field, raw_present_count, raw_values, ranges @ ..]
                 if matches!(ranges.len(), 0 | 2 | 4) =>
             {
-                let Some(segment) = current_segment.as_mut() else {
+                let Some(segment) = self.current_segment.as_mut() else {
                     return Err(HawDBError::Storage(
                         "search segment descriptor field appeared before segment".to_string(),
                     ));
                 };
-                let (values, values_omitted) = decode_segment_value_summary(
-                    raw_values,
-                    omitted_values_allowed,
-                    bound_value_summaries,
-                )?;
-                segment.metadata.insert(
-                    decode_string(raw_field)?,
-                    SearchSegmentFieldSummary {
-                        present_count: parse_usize(
-                            raw_present_count,
-                            "search segment field present count",
-                        )?,
-                        values,
-                        values_omitted,
-                        numeric_range: match ranges {
-                            [raw_numeric_min, raw_numeric_max, ..] => {
-                                decode_search_numeric_range(raw_numeric_min, raw_numeric_max)?
-                            }
-                            _ => None,
+                let present_count =
+                    parse_usize(raw_present_count, "search segment field present count")?;
+                let numeric_range = match ranges {
+                    [raw_numeric_min, raw_numeric_max, ..] => {
+                        decode_search_numeric_range(raw_numeric_min, raw_numeric_max)?
+                    }
+                    _ => None,
+                };
+                let timestamp_range = match ranges {
+                    [_, _, raw_timestamp_min, raw_timestamp_max] => {
+                        decode_search_timestamp_range(raw_timestamp_min, raw_timestamp_max)?
+                    }
+                    _ => None,
+                };
+                if self.retain_metadata {
+                    let (values, values_omitted) = decode_segment_value_summary(
+                        raw_values,
+                        self.omitted_values_allowed,
+                        self.bound_value_summaries,
+                    )?;
+                    segment.metadata.insert(
+                        decode_string(raw_field)?,
+                        SearchSegmentFieldSummary {
+                            present_count,
+                            values,
+                            values_omitted,
+                            numeric_range,
+                            timestamp_range,
                         },
-                        timestamp_range: match ranges {
-                            [_, _, raw_timestamp_min, raw_timestamp_max] => {
-                                decode_search_timestamp_range(raw_timestamp_min, raw_timestamp_max)?
-                            }
-                            _ => None,
-                        },
-                    },
-                );
+                    );
+                } else {
+                    let _ = decode_string(raw_field)?;
+                    validate_segment_value_summary(
+                        raw_values,
+                        self.omitted_values_allowed,
+                        self.bound_value_summaries,
+                    )?;
+                }
             }
             [""] => {}
             _ => {
@@ -9275,21 +9291,79 @@ fn decode_search_segment_descriptor_with_context(
                 )));
             }
         }
+        Ok(())
     }
-    if let Some(segment) = current_segment.take() {
-        segments.push(segment);
-    }
-    validate_search_segment_payload_ranges(&segments)?;
 
-    Ok(SearchSegmentDescriptor {
-        target_documents: target_documents.ok_or_else(|| {
-            HawDBError::Storage("search segment descriptor missing target_documents".to_string())
-        })?,
-        document_count: document_count.ok_or_else(|| {
-            HawDBError::Storage("search segment descriptor missing document_count".to_string())
-        })?,
-        segments,
-    })
+    pub(crate) fn segment_count(&self) -> usize {
+        self.segments.len() + usize::from(self.current_segment.is_some())
+    }
+
+    pub(crate) fn segment_bytes_since(&self, accounted: usize) -> Result<usize> {
+        let mut total = 0usize;
+        for segment in self
+            .segments
+            .iter()
+            .chain(self.current_segment.iter())
+            .skip(accounted)
+        {
+            total = build_memory::checked_add(
+                total,
+                build_memory::checked_add(
+                    std::mem::size_of::<SearchSegmentDescriptorEntry>(),
+                    build_memory::checked_add(
+                        segment.first_document_id.capacity(),
+                        segment.last_document_id.capacity(),
+                    )?,
+                )?,
+            )?;
+        }
+        Ok(total)
+    }
+
+    pub(crate) fn finish(mut self, expected_checksum: u64) -> Result<SearchSegmentDescriptor> {
+        let actual = self.hasher.finish();
+        if expected_checksum != actual {
+            return Err(HawDBError::Storage(format!(
+                "search segment descriptor checksum mismatch: expected {expected_checksum}, got {actual}"
+            )));
+        }
+        if let Some(segment) = self.current_segment.take() {
+            self.segments.push(segment);
+        }
+        validate_search_segment_payload_ranges(&self.segments)?;
+
+        Ok(SearchSegmentDescriptor {
+            target_documents: self.target_documents.ok_or_else(|| {
+                HawDBError::Storage(
+                    "search segment descriptor missing target_documents".to_string(),
+                )
+            })?,
+            document_count: self.document_count.ok_or_else(|| {
+                HawDBError::Storage("search segment descriptor missing document_count".to_string())
+            })?,
+            segments: self.segments,
+        })
+    }
+}
+
+/// Decode a segment descriptor. With `bound_value_summaries`, a value set
+/// above the segment value-summary bounds is omitted while it is decoded, so
+/// a descriptor written before #1746 does not keep document bodies resident.
+fn decode_search_segment_descriptor_with_context(
+    text: &str,
+    task: Option<&hawdb_core::RuntimeTaskContext>,
+    bound_value_summaries: bool,
+) -> Result<SearchSegmentDescriptor> {
+    let (body, checksum) = split_checksum(text)?;
+    let mut decoder = SearchSegmentDescriptorStreamDecoder::new(bound_value_summaries, true);
+    for chunk in body.as_bytes().chunks(8192) {
+        task.map_or(Ok(()), build_control::checkpoint)?;
+        decoder.hash_body_bytes(chunk);
+    }
+    for line in body.lines() {
+        decoder.feed_line(line, task)?;
+    }
+    decoder.finish(checksum)
 }
 
 fn validate_search_segment_payload_ranges(segments: &[SearchSegmentDescriptorEntry]) -> Result<()> {
@@ -9418,10 +9492,11 @@ const SEARCH_SEGMENT_OMITTED_VALUES: &str = "~";
 /// requires reader version 4 (`docs/SEARCH_PROJECTION_MANIFEST_VERSION.md`).
 const SEARCH_SEGMENT_DESCRIPTOR_V4_HEADER: &str = "HAWDB_SEARCH_SEGMENTS_V4";
 
-fn decode_segment_value_summary(
+fn decode_segment_value_summary_inner(
     input: &str,
     omitted_values_allowed: bool,
     bound_value_summaries: bool,
+    retain: bool,
 ) -> Result<(BTreeSet<String>, bool)> {
     if input == SEARCH_SEGMENT_OMITTED_VALUES {
         if !omitted_values_allowed {
@@ -9431,11 +9506,15 @@ fn decode_segment_value_summary(
         }
         return Ok((BTreeSet::new(), true));
     }
+    if input.is_empty() {
+        return Ok((BTreeSet::new(), false));
+    }
     if bound_value_summaries && segment_values_exceed_summary_bounds(input) {
         // Each hex pair is one value byte. Validate the column without
         // materializing the values it would have retained.
         for value in input.split(',') {
-            if value.len() % 2 != 0 || !value.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+            if !value.len().is_multiple_of(2) || !value.bytes().all(|byte| byte.is_ascii_hexdigit())
+            {
                 return Err(HawDBError::Storage(format!(
                     "invalid search segment descriptor hex value of {} bytes",
                     value.len()
@@ -9444,7 +9523,31 @@ fn decode_segment_value_summary(
         }
         return Ok((BTreeSet::new(), true));
     }
-    Ok((decode_segment_values(input)?, false))
+    if retain {
+        Ok((decode_segment_values(input)?, false))
+    } else {
+        for value in input.split(',') {
+            let _ = decode_string(value)?;
+        }
+        Ok((BTreeSet::new(), false))
+    }
+}
+
+fn validate_segment_value_summary(
+    input: &str,
+    omitted_values_allowed: bool,
+    bound_value_summaries: bool,
+) -> Result<()> {
+    decode_segment_value_summary_inner(input, omitted_values_allowed, bound_value_summaries, false)
+        .map(|_| ())
+}
+
+fn decode_segment_value_summary(
+    input: &str,
+    omitted_values_allowed: bool,
+    bound_value_summaries: bool,
+) -> Result<(BTreeSet<String>, bool)> {
+    decode_segment_value_summary_inner(input, omitted_values_allowed, bound_value_summaries, true)
 }
 
 /// Whether a hex value column exceeds the segment value-summary bounds. Each
@@ -9568,7 +9671,7 @@ fn decode_string(input: &str) -> Result<String> {
     String::from_utf8(bytes).map_err(|error| HawDBError::Storage(error.to_string()))
 }
 
-fn split_checksum(text: &str) -> Result<(&str, u64)> {
+pub(crate) fn split_checksum(text: &str) -> Result<(&str, u64)> {
     let Some((body, footer)) = text.rsplit_once("checksum\t") else {
         return Err(HawDBError::Storage(
             "search projection missing checksum footer".to_string(),

@@ -268,7 +268,25 @@ pub fn index_samples_with_work_context(
     composite_property_index: &CompositePropertyIndex,
     work: &CheckpointWorkContext,
 ) -> Result<BTreeMap<IndexId, IndexStatisticsSample>, CheckpointWorkError> {
+    let mut _comparisons = 0_u64;
+    index_samples_with_work_context_counted(
+        catalog,
+        property_index,
+        composite_property_index,
+        work,
+        &mut _comparisons,
+    )
+}
+
+pub(crate) fn index_samples_with_work_context_counted(
+    catalog: &Catalog,
+    property_index: &NodePropertyIndex,
+    composite_property_index: &CompositePropertyIndex,
+    work: &CheckpointWorkContext,
+    _composite_schema_comparisons: &mut u64,
+) -> Result<BTreeMap<IndexId, IndexStatisticsSample>, CheckpointWorkError> {
     let mut samples = BTreeMap::new();
+    let mut scalar_groups = BTreeMap::<(LabelId, &str), Vec<IndexId>>::new();
     for index in catalog.property_indexes() {
         let unit = work.start_unit()?;
         let full_text = index.kind == IndexKind::FullText;
@@ -276,25 +294,40 @@ pub fn index_samples_with_work_context(
         if full_text {
             continue;
         }
+        scalar_groups
+            .entry((index.label_id, index.property.as_str()))
+            .or_default()
+            .push(index.id);
+    }
+    for ((label_id, property), index_ids) in scalar_groups {
+        let (first, last) = scalar_property_index_bounds(label_id, property);
         let mut size = 0_u64;
         let mut unique = 0_u64;
-        for ((label, property, _), ids) in property_index.iter() {
+        for (_, ids) in property_index.range_bounds(Bound::Included(&first), Bound::Excluded(&last))
+        {
             let unit = work.start_unit()?;
-            if *label == index.label_id && *property == index.property {
-                size = size.saturating_add(ids.len() as u64);
-                unique = unique.saturating_add(1);
-            }
+            size = size.saturating_add(ids.len() as u64);
+            unique = unique.saturating_add(1);
             unit.finish();
         }
-        let unit = work.start_unit()?;
-        samples.insert(index.id, IndexStatisticsSample::exact(size, unique));
-        unit.finish();
+        let sample = IndexStatisticsSample::exact(size, unique);
+        for index_id in index_ids {
+            let unit = work.start_unit()?;
+            samples.insert(index_id, sample);
+            unit.finish();
+        }
     }
+    let mut composite_groups = BTreeMap::<(LabelId, Arc<[String]>), Vec<IndexId>>::new();
     for (index, schema) in catalog.composite_property_indexes_with_schemas() {
         let unit = work.start_unit()?;
+        composite_groups
+            .entry((index.label_id, Arc::clone(schema)))
+            .or_default()
+            .push(index.id);
         unit.finish();
-        let (first, last) =
-            composite_property_index_schema_bounds(index.label_id, Arc::clone(schema));
+    }
+    for ((label_id, schema), index_ids) in composite_groups {
+        let (first, last) = composite_property_index_schema_bounds(label_id, schema);
         let mut size = 0_u64;
         let mut unique = 0_u64;
         for (_, ids) in
@@ -305,9 +338,12 @@ pub fn index_samples_with_work_context(
             unique = unique.saturating_add(1);
             unit.finish();
         }
-        let unit = work.start_unit()?;
-        samples.insert(index.id, IndexStatisticsSample::exact(size, unique));
-        unit.finish();
+        let sample = IndexStatisticsSample::exact(size, unique);
+        for index_id in index_ids {
+            let unit = work.start_unit()?;
+            samples.insert(index_id, sample);
+            unit.finish();
+        }
     }
     work.checkpoint()?;
     Ok(samples)

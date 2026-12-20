@@ -56,11 +56,16 @@ pub struct RelationalPhysicalOutputBindingRef<'a> {
 #[derive(Debug, Clone)]
 pub enum RelationalBaseAccess {
     PrimaryKey(RelationalKey),
+    PrimaryKeyIn(Vec<RelationalKey>),
     /// Clustered rows inside one bound primary-key interval, in key order.
     PrimaryKeyRange(RelationalPrimaryKeyRange),
     Index {
         name: String,
         scan: RelationalIndexRangeScan,
+    },
+    IndexIn {
+        name: String,
+        prefixes: Vec<RelationalKey>,
     },
     FullScan,
 }
@@ -1571,9 +1576,27 @@ pub fn base_access_matches_descriptor(candidate: &RelationalAccessCandidate) -> 
                 && candidate.descriptor.access_columns
                     == candidate.descriptor.index_columns.iter().cloned().collect()
         }
+        (RelationalAccessPathKind::PrimaryKey, RelationalBaseAccess::PrimaryKeyIn(keys)) => {
+            candidate.descriptor.equality_prefix_len == candidate.descriptor.index_columns.len()
+                && !candidate.descriptor.unique_point
+                && keys
+                    .iter()
+                    .all(|key| key.0.len() == candidate.descriptor.equality_prefix_len)
+                && candidate.descriptor.access_columns
+                    == candidate.descriptor.index_columns.iter().cloned().collect()
+        }
         (RelationalAccessPathKind::Index, RelationalBaseAccess::Index { name, scan }) => {
             candidate.descriptor.name == *name
                 && candidate.descriptor.equality_prefix_len == scan.prefix.0.len()
+        }
+        (RelationalAccessPathKind::Index, RelationalBaseAccess::IndexIn { name, prefixes }) => {
+            candidate.descriptor.name == *name
+                && candidate.descriptor.equality_prefix_len > 0
+                && candidate.descriptor.order_prefix_len == 0
+                && !candidate.descriptor.unique_point
+                && prefixes
+                    .iter()
+                    .all(|prefix| prefix.0.len() == candidate.descriptor.equality_prefix_len)
         }
         (RelationalAccessPathKind::PrimaryKeyRange, RelationalBaseAccess::PrimaryKeyRange(_)) => {
             candidate.descriptor.equality_prefix_len < candidate.descriptor.index_columns.len()

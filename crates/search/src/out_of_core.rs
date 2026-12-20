@@ -1985,63 +1985,110 @@ impl SearchOutOfCoreSegmentReader {
                 },
             )
         };
-        let descriptor_path = match admission {
-            Some(context) => Some(crate::build_memory::path::OwnedPath::join(
-                root,
-                Path::new(&manifest.descriptor_file),
-                context.memory,
-                context.task,
-            )?),
-            None => None,
-        };
-        let descriptor_bytes = match admission {
-            Some(_) if capture.is_some() => read_captured(
-                &manifest.descriptor_file,
-                manifest.objects.descriptor,
-                manifest.descriptor_checksum,
-                config.max_descriptor_bytes.get(),
-            )?,
-            Some(context) if cleanup_source.is_some() => cleanup_source.unwrap().read_admitted(
-                &manifest.descriptor_file,
-                manifest.objects.descriptor,
-                manifest.descriptor_checksum,
-                config.max_descriptor_bytes.get(),
-                context,
-            )?,
-            Some(context) => {
+        let (descriptor, v4) = if verify_vector_only && let Some(context) = admission {
+            let file = if let Some(capture) = capture {
                 context.require_read_limit(manifest.descriptor_len, max_artifact_read_bytes)?;
-                context.read_bound(
-                    descriptor_path.as_ref().expect("admitted path"),
+                capture.open_artifact(
+                    &manifest.descriptor_file,
+                    manifest.objects.descriptor.reference(),
+                )?
+            } else if let Some(source) = cleanup_source {
+                source.open_admitted(
+                    &manifest.descriptor_file,
+                    manifest.objects.descriptor,
+                    context,
+                )?
+            } else {
+                let path = crate::build_memory::path::OwnedPath::join(
+                    root,
+                    Path::new(&manifest.descriptor_file),
+                    context.memory,
+                    context.task,
+                )?;
+                context.open_bound_length(
+                    &path,
+                    manifest.descriptor_len,
+                    max_artifact_read_bytes,
+                )?
+            };
+            let decoded =
+                crate::document_encoding::DecodedDescriptor::decode_admitted_file_without_metadata(
+                    &file,
                     manifest.descriptor_len,
                     manifest.descriptor_checksum,
                     config.max_descriptor_bytes.get(),
-                )?
-            }
-
-            None if cleanup_source.is_some() => {
-                crate::build_memory::read::ReadBytes::unaccounted(cleanup_source.unwrap().read(
+                    context,
+                )?;
+            drop(file);
+            decoded
+        } else {
+            let descriptor_path = match admission {
+                Some(context) => Some(crate::build_memory::path::OwnedPath::join(
+                    root,
+                    Path::new(&manifest.descriptor_file),
+                    context.memory,
+                    context.task,
+                )?),
+                None => None,
+            };
+            let descriptor_bytes = match admission {
+                Some(_) if capture.is_some() => read_captured(
                     &manifest.descriptor_file,
                     manifest.objects.descriptor,
                     manifest.descriptor_checksum,
                     config.max_descriptor_bytes.get(),
-                )?)
-            }
-            None => crate::build_memory::read::ReadBytes::unaccounted(read_bound_artifact(
-                &root.join(&manifest.descriptor_file),
-                manifest.descriptor_len,
-                manifest.descriptor_checksum,
-                config.max_descriptor_bytes.get(),
-                "search segment descriptor",
-            )?),
+                )?,
+                Some(context) if cleanup_source.is_some() => {
+                    cleanup_source.unwrap().read_admitted(
+                        &manifest.descriptor_file,
+                        manifest.objects.descriptor,
+                        manifest.descriptor_checksum,
+                        config.max_descriptor_bytes.get(),
+                        context,
+                    )?
+                }
+                Some(context) => {
+                    context.require_read_limit(manifest.descriptor_len, max_artifact_read_bytes)?;
+                    context.read_bound(
+                        descriptor_path.as_ref().expect("admitted path"),
+                        manifest.descriptor_len,
+                        manifest.descriptor_checksum,
+                        config.max_descriptor_bytes.get(),
+                    )?
+                }
+
+                None if cleanup_source.is_some() => {
+                    crate::build_memory::read::ReadBytes::unaccounted(
+                        cleanup_source.unwrap().read(
+                            &manifest.descriptor_file,
+                            manifest.objects.descriptor,
+                            manifest.descriptor_checksum,
+                            config.max_descriptor_bytes.get(),
+                        )?,
+                    )
+                }
+                None => crate::build_memory::read::ReadBytes::unaccounted(read_bound_artifact(
+                    &root.join(&manifest.descriptor_file),
+                    manifest.descriptor_len,
+                    manifest.descriptor_checksum,
+                    config.max_descriptor_bytes.get(),
+                    "search segment descriptor",
+                )?),
+            };
+            let descriptor_text = std::str::from_utf8(&descriptor_bytes).map_err(|error| {
+                HawDBError::or_stop(&error, || {
+                    HawDBError::Storage(format!("search segment descriptor is not UTF-8: {error}"))
+                })
+            })?;
+            let v4 = descriptor_text.starts_with(crate::SEARCH_SEGMENT_DESCRIPTOR_V4_HEADER)
+                && descriptor_text[crate::SEARCH_SEGMENT_DESCRIPTOR_V4_HEADER.len()..]
+                    .starts_with('\n');
+            let descriptor =
+                crate::document_encoding::DecodedDescriptor::decode(descriptor_text, admission)?;
+            drop(descriptor_bytes);
+            drop(descriptor_path);
+            (descriptor, v4)
         };
-        let descriptor_text = std::str::from_utf8(&descriptor_bytes).map_err(|error| {
-            HawDBError::or_stop(&error, || {
-                HawDBError::Storage(format!("search segment descriptor is not UTF-8: {error}"))
-            })
-        })?;
-        let v4 = descriptor_text.starts_with(crate::SEARCH_SEGMENT_DESCRIPTOR_V4_HEADER)
-            && descriptor_text[crate::SEARCH_SEGMENT_DESCRIPTOR_V4_HEADER.len()..]
-                .starts_with('\n');
         match manifest.descriptor_version {
             None if !v4 => {}
             Some(VALUE_SUMMARY_DESCRIPTOR_VERSION) if v4 => {}
@@ -2051,10 +2098,6 @@ impl SearchOutOfCoreSegmentReader {
                 )))
             }
         }
-        let descriptor =
-            crate::document_encoding::DecodedDescriptor::decode(descriptor_text, admission)?;
-        drop(descriptor_bytes);
-        drop(descriptor_path);
         if descriptor.document_count != manifest.document_count {
             return Err(HawDBError::Storage(format!(
                 "search out-of-core manifest expects {} documents, descriptor has {}",
@@ -5886,7 +5929,9 @@ fn validate_closure_mutation_metadata(
     let validation_memory = context
         .admission
         .map(|admission| {
-            use crate::build_memory::{checked_add, checked_mul, SET_ENTRY_BYTES};
+            use crate::build_memory::{
+                btree_entry_bytes, btree_root_bytes, checked_add, checked_mul,
+            };
             let entries = manifest
                 .mutation_runs
                 .iter()
@@ -5894,10 +5939,21 @@ fn validate_closure_mutation_metadata(
                     closure_checkpoint(context.admission)?;
                     checked_add(count, run.entry_count)
                 })?;
-            admission.scratch(checked_mul(
-                checked_add(manifest.segments.len(), entries)?,
-                SET_ENTRY_BYTES,
-            )?)
+            let segments_bytes = checked_add(
+                btree_root_bytes(std::mem::size_of::<u64>(), 0),
+                checked_mul(
+                    manifest.segments.len(),
+                    btree_entry_bytes(std::mem::size_of::<u64>(), 0),
+                )?,
+            )?;
+            let entries_bytes = checked_add(
+                btree_root_bytes(std::mem::size_of::<(u64, &str)>(), 0),
+                checked_mul(
+                    entries,
+                    btree_entry_bytes(std::mem::size_of::<(u64, &str)>(), 0),
+                )?,
+            )?;
+            admission.scratch(checked_add(segments_bytes, entries_bytes)?)
         })
         .transpose()?;
     match context.admission {
@@ -6634,7 +6690,13 @@ pub(super) fn captured_artifact_generations(
                     previous: None,
                     admission: None,
                     fd_pool: None,
-                    max_artifact_read_bytes: limits.artifact_bytes,
+                    // The verification ceiling bounds re-hashing, which the
+                    // source enforces (and which skips files this process
+                    // already verified). Opening the closure only needs each
+                    // artifact the manifest names (#1755).
+                    max_artifact_read_bytes: limits
+                        .artifact_bytes
+                        .max(manifest.largest_closure_artifact()),
                 },
                 &manifest,
             )?;

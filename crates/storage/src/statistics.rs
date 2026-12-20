@@ -41,6 +41,19 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Bound;
 use std::sync::Arc;
 
+pub(crate) fn scalar_property_index_bounds(
+    label_id: LabelId,
+    property: &str,
+) -> ((LabelId, String, Value), (LabelId, String, Value)) {
+    let mut upper_property = String::with_capacity(property.len() + 1);
+    upper_property.push_str(property);
+    upper_property.push('\0');
+    (
+        (label_id, property.to_string(), Value::Null),
+        (label_id, upper_property, Value::Null),
+    )
+}
+
 pub(crate) type CompositeIndexEntryKey = (LabelId, CompositePropertyKey);
 
 pub(crate) fn composite_property_index_schema_bounds(
@@ -82,11 +95,9 @@ pub fn scalar_property_index_cardinality(
     label_id: LabelId,
     property: &str,
 ) -> (u64, u64) {
+    let (first, last) = scalar_property_index_bounds(label_id, property);
     index
-        .iter()
-        .filter(|((candidate_label, candidate_property, _), _)| {
-            *candidate_label == label_id && candidate_property == property
-        })
+        .range_bounds(Bound::Included(&first), Bound::Excluded(&last))
         .fold((0_u64, 0_u64), |(size, unique), (_, node_ids)| {
             (
                 size.saturating_add(node_ids.len() as u64),
@@ -112,21 +123,50 @@ pub fn compute_index_statistics_samples(
     property_index: &NodePropertyIndex,
     composite_property_index: &CompositePropertyIndex,
 ) -> BTreeMap<IndexId, IndexStatisticsSample> {
+    let mut _comparisons = 0_u64;
+    compute_index_statistics_samples_counted(
+        catalog,
+        property_index,
+        composite_property_index,
+        &mut _comparisons,
+    )
+}
+
+pub(crate) fn compute_index_statistics_samples_counted(
+    catalog: &Catalog,
+    property_index: &NodePropertyIndex,
+    composite_property_index: &CompositePropertyIndex,
+    _composite_schema_comparisons: &mut u64,
+) -> BTreeMap<IndexId, IndexStatisticsSample> {
     let mut samples = BTreeMap::new();
+    let mut scalar_groups = BTreeMap::<(LabelId, &str), Vec<IndexId>>::new();
     for index in catalog
         .property_indexes()
         .filter(|index| index.kind != IndexKind::FullText)
     {
-        let (index_size, unique_values) =
-            scalar_property_index_cardinality(property_index, index.label_id, &index.property);
-        samples.insert(
-            index.id,
-            IndexStatisticsSample::exact(index_size, unique_values),
-        );
+        scalar_groups
+            .entry((index.label_id, index.property.as_str()))
+            .or_default()
+            .push(index.id);
     }
+    for ((label_id, property), index_ids) in scalar_groups {
+        let (index_size, unique_values) =
+            scalar_property_index_cardinality(property_index, label_id, property);
+        let sample = IndexStatisticsSample::exact(index_size, unique_values);
+        for index_id in index_ids {
+            samples.insert(index_id, sample);
+        }
+    }
+
+    let mut composite_groups = BTreeMap::<(LabelId, Arc<[String]>), Vec<IndexId>>::new();
     for (index, schema) in catalog.composite_property_indexes_with_schemas() {
-        let (first, last) =
-            composite_property_index_schema_bounds(index.label_id, Arc::clone(schema));
+        composite_groups
+            .entry((index.label_id, Arc::clone(schema)))
+            .or_default()
+            .push(index.id);
+    }
+    for ((label_id, schema), index_ids) in composite_groups {
+        let (first, last) = composite_property_index_schema_bounds(label_id, schema);
         let (index_size, unique_values) = composite_property_index
             .range_bounds(Bound::Included(&first), Bound::Excluded(&last))
             .fold((0_u64, 0_u64), |(size, unique), (_, node_ids)| {
@@ -135,10 +175,10 @@ pub fn compute_index_statistics_samples(
                     unique.saturating_add(1),
                 )
             });
-        samples.insert(
-            index.id,
-            IndexStatisticsSample::exact(index_size, unique_values),
-        );
+        let sample = IndexStatisticsSample::exact(index_size, unique_values);
+        for index_id in index_ids {
+            samples.insert(index_id, sample);
+        }
     }
     samples
 }

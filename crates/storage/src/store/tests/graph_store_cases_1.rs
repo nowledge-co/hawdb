@@ -2215,6 +2215,74 @@ fn composite_property_index_shares_schema_arc_and_partitions_by_schema_without_i
 }
 
 #[test]
+fn high_cardinality_shared_property_bucket_uses_mini_delta_instead_of_cloning_pivot() {
+    let mut catalog = Catalog::default();
+    let mut store = GraphStore::default();
+    store
+        .create_property_index(&mut catalog, "Memory", "space_id")
+        .unwrap();
+    let label_id = catalog.label_id("Memory").unwrap();
+    for idx in 0..80 {
+        store
+            .create_node(
+                &mut catalog,
+                "Memory",
+                properties([
+                    ("id", Value::Int(idx)),
+                    ("space_id", Value::String("default".to_string())),
+                ]),
+            )
+            .unwrap();
+    }
+    let key = (
+        label_id,
+        "space_id".to_string(),
+        Value::String("default".to_string()),
+    );
+    let snapshot = store.snapshot();
+    assert!(store
+        .property_index
+        .get(&key)
+        .unwrap()
+        .shares_storage_with(snapshot.property_index.get(&key).unwrap()));
+
+    store
+        .create_node(
+            &mut catalog,
+            "Memory",
+            properties([
+                ("id", Value::Int(80)),
+                ("space_id", Value::String("default".to_string())),
+            ]),
+        )
+        .unwrap();
+
+    let live_posting = store.property_index.get(&key).unwrap();
+    let snap_posting = snapshot.property_index.get(&key).unwrap();
+    assert!(!live_posting.shares_storage_with(snap_posting));
+    assert!(live_posting.shares_pivot_with(snap_posting));
+    assert_eq!(live_posting.mini_delta_len(), 1);
+    assert_eq!(live_posting.len(), 81);
+    assert_eq!(snap_posting.len(), 80);
+    assert_eq!(
+        store.estimated_delta_resident_bytes(),
+        store.estimated_delta_resident_bytes_reference()
+    );
+    assert_eq!(
+        snapshot
+            .seek_nodes_by_property(label_id, "space_id", &Value::String("default".to_string()))
+            .count(),
+        80
+    );
+    assert_eq!(
+        store
+            .seek_nodes_by_property(label_id, "space_id", &Value::String("default".to_string()))
+            .count(),
+        81
+    );
+}
+
+#[test]
 fn active_snapshot_detaches_only_the_mutated_map_page() {
     let mut catalog = Catalog::default();
     let mut store = GraphStore::in_memory();

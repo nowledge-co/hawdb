@@ -12,15 +12,13 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Shared graph property-index map aliases.
+//! Shared graph property-index map aliases and snapshot-friendly posting lists.
 
-use crate::{
-    cow::{CowSegment, CowSegmentedMap},
-    NodeId, RelId,
-};
+use crate::{cow::CowSegmentedMap, NodeId, RelId};
 use hawdb_core::{LabelId, RelTypeId, Value};
-use std::collections::BTreeSet;
-use std::sync::Arc;
+use std::collections::{btree_map, btree_set, BTreeMap, BTreeSet};
+use std::iter::{FusedIterator, Peekable};
+use std::sync::{Arc, OnceLock};
 
 /// Composite property-index entry key partitioned by shared property-name schema
 /// (`Arc<[String]>`) followed by the tuple of indexed `Value`s.
@@ -41,11 +39,607 @@ impl CompositePropertyKey {
     }
 }
 
-pub type NodeIdPostingList = CowSegment<BTreeSet<NodeId>>;
-pub type RelIdPropertyPostingList = CowSegment<BTreeSet<RelId>>;
+pub const PROPERTY_POSTING_PIVOT_MIN_LEN: usize = 64;
+pub const PROPERTY_POSTING_MINI_DELTA_MAX_ENTRIES: usize = 64;
+pub const PROPERTY_POSTING_DELTA_CONSOLIDATION_ENTRIES: usize =
+    PROPERTY_POSTING_MINI_DELTA_MAX_ENTRIES * 2;
+pub const PROPERTY_POSTING_DELTA_HARD_MAX_ENTRIES: usize =
+    PROPERTY_POSTING_MINI_DELTA_MAX_ENTRIES * 8;
+pub const PROPERTY_POSTING_MAX_DELTA_LAYERS: usize =
+    PROPERTY_POSTING_DELTA_HARD_MAX_ENTRIES / PROPERTY_POSTING_MINI_DELTA_MAX_ENTRIES;
+
+/// A snapshot-friendly property-index posting list with an immutable pivot and
+/// bounded mini-deltas for high-cardinality shared buckets.
+///
+/// Unshared pivots and small shared pivots retain the direct `BTreeSet` update
+/// path (zero extra overhead for unique primary-key buckets). A shared bucket
+/// at or above [`PROPERTY_POSTING_PIVOT_MIN_LEN`] records insert/remove
+/// overrides in bounded mini-deltas instead of deep-cloning the entire
+/// `BTreeSet` on every write while a snapshot or checkpoint is alive.
+/// Consolidation materializes one unshared replacement pivot after a bounded
+/// number of overrides. Full scans can merge the pivot and delta blocks via
+/// [`Self::iter_copied`] without materializing a replacement set; [`Self::iter`]
+/// keeps a lazily materialized `BTreeSet` view for borrowed-iterator callers.
+#[derive(Debug, Clone)]
+pub struct PropertyPostingList<T: Ord + Copy> {
+    state: Arc<PropertyPostingState<T>>,
+}
+
+#[derive(Debug)]
+enum PropertyPostingState<T: Ord + Copy> {
+    Pivot(BTreeSet<T>),
+    Delta {
+        pivot: Arc<PropertyPostingState<T>>,
+        sealed: Vec<Arc<BTreeMap<T, bool>>>,
+        active: BTreeMap<T, bool>,
+        len: usize,
+        read_view: OnceLock<Arc<BTreeSet<T>>>,
+    },
+}
+
+impl<T: Ord + Copy> Clone for PropertyPostingState<T> {
+    fn clone(&self) -> Self {
+        match self {
+            Self::Pivot(pivot) => Self::Pivot(pivot.clone()),
+            Self::Delta {
+                pivot,
+                sealed,
+                active,
+                len,
+                ..
+            } => Self::Delta {
+                pivot: Arc::clone(pivot),
+                sealed: sealed.clone(),
+                active: active.clone(),
+                len: *len,
+                read_view: OnceLock::new(),
+            },
+        }
+    }
+}
+
+impl<T: Ord + Copy> Default for PropertyPostingList<T> {
+    fn default() -> Self {
+        Self {
+            state: Arc::new(PropertyPostingState::Pivot(BTreeSet::new())),
+        }
+    }
+}
+
+impl<T: Ord + Copy> From<BTreeSet<T>> for PropertyPostingList<T> {
+    fn from(pivot: BTreeSet<T>) -> Self {
+        Self {
+            state: Arc::new(PropertyPostingState::Pivot(pivot)),
+        }
+    }
+}
+
+impl<T: Ord + Copy> PartialEq for PropertyPostingList<T> {
+    fn eq(&self, other: &Self) -> bool {
+        self.len() == other.len() && self.iter_copied().eq(other.iter_copied())
+    }
+}
+
+impl<T: Ord + Copy> Eq for PropertyPostingList<T> {}
+
+impl<T: Ord + Copy> PropertyPostingList<T> {
+    #[inline]
+    pub fn len(&self) -> usize {
+        match self.state.as_ref() {
+            PropertyPostingState::Pivot(pivot) => pivot.len(),
+            PropertyPostingState::Delta { len, .. } => *len,
+        }
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    #[inline]
+    pub fn contains(&self, entry: &T) -> bool {
+        match self.state.as_ref() {
+            PropertyPostingState::Pivot(pivot) => pivot.contains(entry),
+            PropertyPostingState::Delta {
+                pivot,
+                sealed,
+                active,
+                ..
+            } => override_presence(sealed, active, entry)
+                .unwrap_or_else(|| pivot_set(pivot).contains(entry)),
+        }
+    }
+
+    pub fn insert(&mut self, entry: T) -> bool {
+        if self.contains(&entry) {
+            return false;
+        }
+        match self.state.as_ref() {
+            PropertyPostingState::Pivot(pivot)
+                if Arc::strong_count(&self.state) > 1
+                    && pivot.len() >= PROPERTY_POSTING_PIVOT_MIN_LEN =>
+            {
+                self.state = Arc::new(PropertyPostingState::Delta {
+                    pivot: Arc::clone(&self.state),
+                    sealed: Vec::new(),
+                    active: BTreeMap::from([(entry, true)]),
+                    len: pivot.len().saturating_add(1),
+                    read_view: OnceLock::new(),
+                });
+            }
+            PropertyPostingState::Pivot(_) => {
+                let PropertyPostingState::Pivot(pivot) = Arc::make_mut(&mut self.state) else {
+                    unreachable!("matched pivot state");
+                };
+                pivot.insert(entry);
+            }
+            PropertyPostingState::Delta { .. } => {
+                let PropertyPostingState::Delta {
+                    pivot,
+                    sealed,
+                    active,
+                    len,
+                    read_view,
+                } = Arc::make_mut(&mut self.state)
+                else {
+                    unreachable!("matched delta state");
+                };
+                read_view.take();
+                if presence_before_active(pivot, sealed, &entry) {
+                    active.remove(&entry);
+                } else {
+                    active.insert(entry, true);
+                }
+                *len = len.saturating_add(1);
+            }
+        }
+        self.finish_mutation();
+        true
+    }
+
+    pub fn remove(&mut self, entry: &T) -> bool {
+        if !self.contains(entry) {
+            return false;
+        }
+        match self.state.as_ref() {
+            PropertyPostingState::Pivot(pivot)
+                if Arc::strong_count(&self.state) > 1
+                    && pivot.len() >= PROPERTY_POSTING_PIVOT_MIN_LEN =>
+            {
+                self.state = Arc::new(PropertyPostingState::Delta {
+                    pivot: Arc::clone(&self.state),
+                    sealed: Vec::new(),
+                    active: BTreeMap::from([(*entry, false)]),
+                    len: pivot.len().saturating_sub(1),
+                    read_view: OnceLock::new(),
+                });
+            }
+            PropertyPostingState::Pivot(_) => {
+                let PropertyPostingState::Pivot(pivot) = Arc::make_mut(&mut self.state) else {
+                    unreachable!("matched pivot state");
+                };
+                pivot.remove(entry);
+            }
+            PropertyPostingState::Delta { .. } => {
+                let PropertyPostingState::Delta {
+                    pivot,
+                    sealed,
+                    active,
+                    len,
+                    read_view,
+                } = Arc::make_mut(&mut self.state)
+                else {
+                    unreachable!("matched delta state");
+                };
+                read_view.take();
+                if presence_before_active(pivot, sealed, entry) {
+                    active.insert(*entry, false);
+                } else {
+                    active.remove(entry);
+                }
+                *len = len.saturating_sub(1);
+            }
+        }
+        self.finish_mutation();
+        true
+    }
+
+    #[inline]
+    pub fn iter(&self) -> btree_set::Iter<'_, T> {
+        self.read_view().iter()
+    }
+
+    /// Iterates posting entries in sorted order without materializing a full
+    /// `BTreeSet` read view for delta-backed buckets.
+    pub fn iter_copied(&self) -> PropertyPostingIter<'_, T> {
+        PropertyPostingIter::new(self)
+    }
+
+    /// Exact heap bytes allocated by [`Self::iter_copied`] for this posting
+    /// list (`0` for pivot-backed buckets, `size_of::<DeltaPropertyPostingIter>`
+    /// for delta-backed buckets). Callers enforcing strict read-memory
+    /// admission can reserve this before constructing the iterator.
+    #[inline]
+    pub fn iter_copied_heap_bytes(&self) -> usize {
+        match self.state.as_ref() {
+            PropertyPostingState::Pivot(_) => 0,
+            PropertyPostingState::Delta { .. } => {
+                std::mem::size_of::<DeltaPropertyPostingIter<'_, T>>()
+            }
+        }
+    }
+
+    pub fn pivot_len(&self) -> usize {
+        match self.state.as_ref() {
+            PropertyPostingState::Pivot(pivot) => pivot.len(),
+            PropertyPostingState::Delta { pivot, .. } => pivot_set(pivot).len(),
+        }
+    }
+
+    pub fn mini_delta_len(&self) -> usize {
+        match self.state.as_ref() {
+            PropertyPostingState::Pivot(_) => 0,
+            PropertyPostingState::Delta { sealed, active, .. } => {
+                sealed.iter().map(|block| block.len()).sum::<usize>() + active.len()
+            }
+        }
+    }
+
+    pub fn sealed_delta_count(&self) -> usize {
+        match self.state.as_ref() {
+            PropertyPostingState::Pivot(_) => 0,
+            PropertyPostingState::Delta { sealed, .. } => sealed.len(),
+        }
+    }
+
+    pub fn needs_consolidation(&self) -> bool {
+        self.mini_delta_len() >= PROPERTY_POSTING_DELTA_CONSOLIDATION_ENTRIES
+    }
+
+    pub fn consolidation_estimated_entries(&self) -> usize {
+        if self.needs_consolidation() {
+            self.pivot_len().saturating_add(self.mini_delta_len())
+        } else {
+            0
+        }
+    }
+
+    pub fn consolidate(&mut self) -> bool {
+        if !matches!(self.state.as_ref(), PropertyPostingState::Delta { .. }) {
+            return false;
+        }
+        self.state = Arc::new(PropertyPostingState::Pivot(self.materialize()));
+        true
+    }
+
+    pub fn shares_storage_with(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.state, &other.state)
+    }
+
+    pub fn shares_pivot_with(&self, other: &Self) -> bool {
+        std::ptr::eq(self.pivot_identity(), other.pivot_identity())
+    }
+
+    fn finish_mutation(&mut self) {
+        if let PropertyPostingState::Delta {
+            sealed,
+            active,
+            read_view,
+            ..
+        } = Arc::make_mut(&mut self.state)
+            && active.len() >= PROPERTY_POSTING_MINI_DELTA_MAX_ENTRIES
+        {
+            read_view.take();
+            sealed.push(Arc::new(std::mem::take(active)));
+        }
+
+        let next_state = match self.state.as_ref() {
+            PropertyPostingState::Pivot(_) => None,
+            PropertyPostingState::Delta {
+                pivot,
+                sealed,
+                active,
+                ..
+            } if sealed.is_empty() && active.is_empty() => Some(Arc::clone(pivot)),
+            PropertyPostingState::Delta { sealed, active, .. }
+                if sealed.iter().map(|block| block.len()).sum::<usize>() + active.len()
+                    >= PROPERTY_POSTING_DELTA_HARD_MAX_ENTRIES =>
+            {
+                Some(Arc::new(PropertyPostingState::Pivot(self.materialize())))
+            }
+            PropertyPostingState::Delta { .. } => None,
+        };
+        if let Some(next_state) = next_state {
+            self.state = next_state;
+        }
+    }
+
+    fn materialize(&self) -> BTreeSet<T> {
+        self.iter_copied().collect()
+    }
+
+    #[inline]
+    fn read_view(&self) -> &BTreeSet<T> {
+        match self.state.as_ref() {
+            PropertyPostingState::Pivot(pivot) => pivot,
+            PropertyPostingState::Delta { read_view, .. } => read_view
+                .get_or_init(|| Arc::new(self.materialize()))
+                .as_ref(),
+        }
+    }
+
+    fn pivot_identity(&self) -> *const PropertyPostingState<T> {
+        match self.state.as_ref() {
+            PropertyPostingState::Pivot(_) => Arc::as_ptr(&self.state),
+            PropertyPostingState::Delta { pivot, .. } => Arc::as_ptr(pivot),
+        }
+    }
+}
+
+pub struct PropertyPostingIter<'a, T: Ord + Copy> {
+    inner: PropertyPostingIterInner<'a, T>,
+}
+
+enum PropertyPostingIterInner<'a, T: Ord + Copy> {
+    Pivot(btree_set::Iter<'a, T>),
+    Delta(Box<DeltaPropertyPostingIter<'a, T>>),
+}
+
+struct DeltaPropertyPostingIter<'a, T: Ord + Copy> {
+    pivot: Peekable<btree_set::Iter<'a, T>>,
+    deltas: [Option<Peekable<btree_map::Iter<'a, T, bool>>>; PROPERTY_POSTING_MAX_DELTA_LAYERS],
+    delta_count: usize,
+    remaining: usize,
+}
+
+impl<'a, T: Ord + Copy> PropertyPostingIter<'a, T> {
+    fn new(posting: &'a PropertyPostingList<T>) -> Self {
+        match posting.state.as_ref() {
+            PropertyPostingState::Pivot(pivot) => Self {
+                inner: PropertyPostingIterInner::Pivot(pivot.iter()),
+            },
+            PropertyPostingState::Delta {
+                pivot,
+                sealed,
+                active,
+                len,
+                ..
+            } => {
+                let mut deltas: [Option<Peekable<btree_map::Iter<'a, T, bool>>>;
+                    PROPERTY_POSTING_MAX_DELTA_LAYERS] = std::array::from_fn(|_| None);
+                let mut delta_count = 0usize;
+                for block in sealed {
+                    debug_assert!(delta_count < PROPERTY_POSTING_MAX_DELTA_LAYERS);
+                    deltas[delta_count] = Some(block.iter().peekable());
+                    delta_count += 1;
+                }
+                if !active.is_empty() {
+                    debug_assert!(delta_count < PROPERTY_POSTING_MAX_DELTA_LAYERS);
+                    deltas[delta_count] = Some(active.iter().peekable());
+                    delta_count += 1;
+                }
+                Self {
+                    inner: PropertyPostingIterInner::Delta(Box::new(DeltaPropertyPostingIter {
+                        pivot: pivot_set(pivot).iter().peekable(),
+                        deltas,
+                        delta_count,
+                        remaining: *len,
+                    })),
+                }
+            }
+        }
+    }
+}
+
+impl<T: Ord + Copy> Iterator for DeltaPropertyPostingIter<'_, T> {
+    type Item = T;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        loop {
+            let mut next_entry = self.pivot.peek().map(|entry| **entry);
+            for slot in &mut self.deltas[..self.delta_count] {
+                if let Some(delta) = slot.as_mut()
+                    && let Some(entry) = delta.peek().map(|entry| *entry.0)
+                {
+                    next_entry = Some(next_entry.map_or(entry, |current| current.min(entry)));
+                }
+            }
+            let next_entry = next_entry?;
+            let mut present = false;
+            if self.pivot.peek().is_some_and(|entry| **entry == next_entry) {
+                self.pivot.next();
+                present = true;
+            }
+            for slot in &mut self.deltas[..self.delta_count] {
+                if let Some(delta) = slot.as_mut()
+                    && delta.peek().is_some_and(|entry| *entry.0 == next_entry)
+                {
+                    let (_, override_present) =
+                        delta.next().expect("peeked delta entry must exist");
+                    present = *override_present;
+                }
+            }
+            if present {
+                self.remaining = self.remaining.saturating_sub(1);
+                return Some(next_entry);
+            }
+        }
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        (self.remaining, Some(self.remaining))
+    }
+}
+
+impl<T: Ord + Copy> Iterator for PropertyPostingIter<'_, T> {
+    type Item = T;
+
+    #[inline]
+    fn next(&mut self) -> Option<Self::Item> {
+        match &mut self.inner {
+            PropertyPostingIterInner::Pivot(pivot) => pivot.next().copied(),
+            PropertyPostingIterInner::Delta(delta) => delta.next(),
+        }
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        match &self.inner {
+            PropertyPostingIterInner::Pivot(pivot) => pivot.size_hint(),
+            PropertyPostingIterInner::Delta(delta) => delta.size_hint(),
+        }
+    }
+}
+
+impl<T: Ord + Copy> ExactSizeIterator for PropertyPostingIter<'_, T> {}
+impl<T: Ord + Copy> FusedIterator for PropertyPostingIter<'_, T> {}
+
+fn pivot_set<T: Ord + Copy>(state: &PropertyPostingState<T>) -> &BTreeSet<T> {
+    let PropertyPostingState::Pivot(pivot) = state else {
+        unreachable!("mini-delta pivots are always consolidated states");
+    };
+    pivot
+}
+
+fn presence_before_active<T: Ord + Copy>(
+    pivot: &PropertyPostingState<T>,
+    sealed: &[Arc<BTreeMap<T, bool>>],
+    entry: &T,
+) -> bool {
+    sealed
+        .iter()
+        .rev()
+        .find_map(|block| block.get(entry).copied())
+        .unwrap_or_else(|| pivot_set(pivot).contains(entry))
+}
+
+fn override_presence<T: Ord + Copy>(
+    sealed: &[Arc<BTreeMap<T, bool>>],
+    active: &BTreeMap<T, bool>,
+    entry: &T,
+) -> Option<bool> {
+    active.get(entry).copied().or_else(|| {
+        sealed
+            .iter()
+            .rev()
+            .find_map(|block| block.get(entry).copied())
+    })
+}
+
+pub type NodeIdPostingList = PropertyPostingList<NodeId>;
+pub type RelIdPropertyPostingList = PropertyPostingList<RelId>;
 pub type NodePropertyIndex = CowSegmentedMap<(LabelId, String, Value), NodeIdPostingList>;
 pub type CompositePropertyIndex =
     CowSegmentedMap<(LabelId, CompositePropertyKey), NodeIdPostingList>;
 pub type FullTextPropertyIndex = CowSegmentedMap<(LabelId, String, String), NodeIdPostingList>;
 pub type RelationshipPropertyIndex =
     CowSegmentedMap<(RelTypeId, String, Value), RelIdPropertyPostingList>;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn node_ids(range: std::ops::Range<u64>) -> BTreeSet<NodeId> {
+        range.map(NodeId).collect()
+    }
+
+    #[test]
+    fn property_posting_handle_stays_pointer_sized() {
+        assert_eq!(
+            std::mem::size_of::<NodeIdPostingList>(),
+            std::mem::size_of::<Arc<()>>()
+        );
+        assert_eq!(
+            std::mem::size_of::<RelIdPropertyPostingList>(),
+            std::mem::size_of::<Arc<()>>()
+        );
+    }
+
+    #[test]
+    fn small_shared_property_posting_detaches_pivot_directly() {
+        let mut posting = NodeIdPostingList::from(node_ids(0..8));
+        let snapshot = posting.clone();
+        assert!(posting.shares_storage_with(&snapshot));
+        assert!(posting.insert(NodeId(99)));
+        assert!(!posting.shares_storage_with(&snapshot));
+        assert!(!posting.shares_pivot_with(&snapshot));
+        assert_eq!(posting.mini_delta_len(), 0);
+        assert_eq!(snapshot.len(), 8);
+        assert_eq!(posting.len(), 9);
+    }
+
+    #[test]
+    fn shared_large_property_posting_uses_mini_delta_and_preserves_snapshot() {
+        let mut posting = NodeIdPostingList::from(node_ids(0..128));
+        let snapshot = posting.clone();
+        assert!(posting.insert(NodeId(200)));
+        assert!(posting.remove(&NodeId(10)));
+        assert!(!posting.shares_storage_with(&snapshot));
+        assert!(posting.shares_pivot_with(&snapshot));
+        assert_eq!(posting.pivot_len(), 128);
+        assert_eq!(posting.mini_delta_len(), 2);
+        assert_eq!(posting.len(), 128);
+        assert!(posting.contains(&NodeId(200)));
+        assert!(!posting.contains(&NodeId(10)));
+        assert!(!snapshot.contains(&NodeId(200)));
+        assert!(snapshot.contains(&NodeId(10)));
+
+        let mut expected = node_ids(0..128);
+        expected.insert(NodeId(200));
+        expected.remove(&NodeId(10));
+        assert_eq!(posting.iter_copied().collect::<BTreeSet<_>>(), expected);
+        assert_eq!(posting.iter().copied().collect::<BTreeSet<_>>(), expected);
+
+        // Undoing the overrides returns directly to sharing the original pivot.
+        assert!(posting.remove(&NodeId(200)));
+        assert!(posting.insert(NodeId(10)));
+        assert_eq!(posting.mini_delta_len(), 0);
+        assert!(posting.shares_storage_with(&snapshot));
+    }
+
+    #[test]
+    fn shared_large_property_posting_seals_and_auto_consolidates_at_hard_limit() {
+        let mut posting = NodeIdPostingList::from(node_ids(0..128));
+        let snapshot = posting.clone();
+        for id in 128..(128 + PROPERTY_POSTING_DELTA_HARD_MAX_ENTRIES as u64 - 1) {
+            assert!(posting.insert(NodeId(id)));
+            assert!(posting.shares_pivot_with(&snapshot));
+        }
+        assert!(posting.needs_consolidation());
+        assert!(posting.sealed_delta_count() >= 1);
+        // Reaching the hard limit materializes one unshared replacement pivot.
+        assert!(posting.insert(NodeId(128 + PROPERTY_POSTING_DELTA_HARD_MAX_ENTRIES as u64)));
+        assert_eq!(posting.mini_delta_len(), 0);
+        assert!(!posting.needs_consolidation());
+        assert!(!posting.shares_pivot_with(&snapshot));
+        assert_eq!(snapshot.len(), 128);
+        assert_eq!(posting.len(), 128 + PROPERTY_POSTING_DELTA_HARD_MAX_ENTRIES);
+    }
+
+    #[test]
+    fn delta_snapshot_chain_isolates_overrides_across_sealed_blocks() {
+        let mut posting =
+            RelIdPropertyPostingList::from((0..96).map(RelId).collect::<BTreeSet<_>>());
+        let snap0 = posting.clone();
+        for id in 100..170 {
+            assert!(posting.insert(RelId(id)));
+        }
+        let snap1 = posting.clone();
+        assert!(posting.remove(&RelId(105)));
+        assert!(posting.insert(RelId(250)));
+
+        assert!(posting.shares_pivot_with(&snap0));
+        assert!(snap1.shares_pivot_with(&snap0));
+        assert!(!snap0.contains(&RelId(105)));
+        assert!(snap1.contains(&RelId(105)));
+        assert!(!posting.contains(&RelId(105)));
+        assert!(!snap1.contains(&RelId(250)));
+        assert!(posting.contains(&RelId(250)));
+        assert_eq!(snap0.len(), 96);
+        assert_eq!(snap1.len(), 166);
+        assert_eq!(posting.len(), 166);
+        assert_eq!(
+            posting.iter_copied().collect::<Vec<_>>(),
+            posting.iter().copied().collect::<Vec<_>>()
+        );
+    }
+}
