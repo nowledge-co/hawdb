@@ -19,8 +19,18 @@ plugins {
     id("org.jetbrains.kotlin.android") version "2.0.21"
 }
 
+val ffiCargoToml = rootProject.projectDir.resolve("../ffi/Cargo.toml")
+val ffiVersion = ffiCargoToml.readLines()
+    .dropWhile { it.trim() != "[package]" }
+    .drop(1)
+    .takeWhile { !it.trimStart().startsWith("[") }
+    .firstNotNullOfOrNull { line ->
+        Regex("""^\s*version\s*=\s*"([^"]+)"\s*$""").matchEntire(line)?.groupValues?.get(1)
+    }
+    ?: error("Could not read [package].version from ${ffiCargoToml.path}")
+
 group = "ai.hawdb"
-version = "0.52.0"
+version = ffiVersion
 
 android {
     namespace = "ai.hawdb.android"

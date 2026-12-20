@@ -214,7 +214,49 @@ class DatabaseTest {
             assertKind("invalid_argument") {
                 Database.open(bad.path, OpenOptions(maxReadResultPayloadBytes = 0uL))
             }
+            assertKind("invalid_argument") {
+                Database.open(
+                    bad.path,
+                    OpenOptions(
+                        diskCapacityPolicy = DiskCapacityPolicy(
+                            stopPercent = 50,
+                            warningPercent = 40,
+                            recoveryPercent = 60,
+                        ),
+                    ),
+                )
+            }
+            assertKind("invalid_argument") {
+                Database.open(File(dir, "\uD800").path)
+            }
             assertFalse(bad.exists())
+
+            val configured = File(dir, "configured")
+            Database.open(
+                configured.path,
+                OpenOptions(
+                    deploymentProfile = DeploymentProfile.MOBILE_EMBEDDED,
+                    durability = Durability.SYNC_ON_CHECKPOINT,
+                    maxReadIntermediateRows = 16uL,
+                    relationalMonotonicAppendFastPath = true,
+                    releaseMappedPagesAfterSearch = true,
+                    diskCapacityPolicy = DiskCapacityPolicy(
+                        stopPercent = 1,
+                        warningPercent = 2,
+                        recoveryPercent = 3,
+                        maxBytes = 1024uL * 1024uL * 1024uL,
+                    ),
+                ),
+            ).use { db ->
+                db.querySql("CREATE TABLE tuned (id BIGINT PRIMARY KEY)")
+                db.querySql("INSERT INTO tuned (id) VALUES (1)")
+            }
+            Database.open(configured.path, OpenOptions(readOnly = true)).use { db ->
+                assertEquals(
+                    listOf(listOf(Value.Int64(1))),
+                    db.querySql("SELECT id FROM tuned").rows,
+                )
+            }
 
             val dbFile = File(dir, "bounded")
             Database.open(dbFile.path).use { db ->
@@ -229,6 +271,7 @@ class DatabaseTest {
             }
 
             val mem = Database.inMemory()
+            assertKind("invalid_argument") { mem.query("RETURN '\uD800'") }
             mem.close()
             mem.close()
             assertKind("closed") { mem.query("RETURN 1") }

@@ -516,6 +516,17 @@ impl SourceDirectory {
         })
     }
 
+    #[cfg(target_os = "android")]
+    fn matches_copied_child_file_scoped(
+        &self,
+        name: ChildName<'_>,
+        file: &File,
+    ) -> io::Result<bool> {
+        self.root.with_native(|root| {
+            file.with_native(|file| platform::matches_copied_child_file(root, name, file))
+        })
+    }
+
     /// Reuse one immutable regular file in another captured directory without
     /// copying its bytes or resolving either directory's diagnostic pathname.
     /// Both directories must belong to the same project/recorder; `expected`
@@ -593,9 +604,7 @@ impl SourceDirectory {
         #[cfg(not(any(test, feature = "test-support")))]
         native()?;
         #[cfg(target_os = "android")]
-        if target.open_child(context, target_name.0)?.metadata()?.len()
-            != native_expected.inner.metadata()?.len()
-        {
+        if !target.matches_copied_child_file_scoped(target_name, expected)? {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 "immutable copied target length changed",

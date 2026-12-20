@@ -25,6 +25,23 @@ import java.util.Base64
  */
 internal object JsonCodec {
     private const val MAX_DEPTH = 128
+    private const val HEX_DIGITS = "0123456789abcdef"
+
+    fun encodeUtf8(text: String): ByteArray {
+        var index = 0
+        while (index < text.length) {
+            val ch = text[index++]
+            if (ch.isHighSurrogate()) {
+                if (index >= text.length || !text[index].isLowSurrogate()) {
+                    throw invalidArgument("unpaired UTF-16 high surrogate in string")
+                }
+                index++
+            } else if (ch.isLowSurrogate()) {
+                throw invalidArgument("unpaired UTF-16 low surrogate in string")
+            }
+        }
+        return text.toByteArray(Charsets.UTF_8)
+    }
 
     fun encodeOpenOptions(options: OpenOptions): ByteArray {
         val map = LinkedHashMap<String, Any?>()
@@ -401,7 +418,12 @@ internal object JsonCodec {
                     ch.isLowSurrogate() -> {
                         throw invalidArgument("unpaired UTF-16 low surrogate in string")
                     }
-                    ch.code < 0x20 -> out.append(String.format("\\u%04x", ch.code))
+                    ch.code < 0x20 -> {
+                        val code = ch.code
+                        out.append("\\u00")
+                        out.append(HEX_DIGITS[(code ushr 4) and 0xF])
+                        out.append(HEX_DIGITS[code and 0xF])
+                    }
                     else -> out.append(ch)
                 }
             }

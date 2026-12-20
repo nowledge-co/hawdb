@@ -50,6 +50,8 @@ class BuildAndroidTests(unittest.TestCase):
         )
         self.assertIn("-fvisibility=hidden", cmd)
         self.assertIn("-Wl,--exclude-libs,ALL", cmd)
+        self.assertIn(f"-Wl,--version-script={builder.JNI_VERSION_SCRIPT}", cmd)
+        self.assertTrue(builder.JNI_VERSION_SCRIPT.is_file())
         self.assertIn("-Wl,--gc-sections", cmd)
         self.assertIn("-Wl,-z,max-page-size=16384", cmd)
         self.assertEqual(cmd[-3:], ["-ldl", "-lm", "-lc"])
@@ -101,6 +103,13 @@ class BuildAndroidTests(unittest.TestCase):
                 "arm64-v8a", True, GOOD_DYNAMIC,
                 GOOD_SYMBOLS, GOOD_PHDRS_16K, missing_open,
             )
+        # Leaked C ABI or extra non-JNI exports must be rejected.
+        with self.assertRaisesRegex(SystemExit, "hawdb_open"):
+            builder.verify_android_so(
+                "arm64-v8a", True, GOOD_DYNAMIC,
+                GOOD_SYMBOLS, GOOD_PHDRS_16K,
+                GOOD_EXPORTS + "\n0000000000002000 T hawdb_open\n",
+            )
         with self.assertRaisesRegex(SystemExit, "readelf -lW"):
             builder.elf_min_load_align("  LOAD 0x000000 0x0000000000000000 0x0000000000000000\n")
         with self.assertRaisesRegex(SystemExit, "0x4000"):
@@ -120,6 +129,11 @@ class BuildAndroidTests(unittest.TestCase):
             prebuilt = sdk / "ndk" / builder.DEFAULT_NDK_VERSION / "toolchains" / "llvm" / "prebuilt"
             prebuilt.mkdir(parents=True)
             self.assertEqual(builder.resolve_ndk(None, sdk), sdk / "ndk" / builder.DEFAULT_NDK_VERSION)
+
+    def test_gradle_version_reads_ffi_cargo_toml(self):
+        gradle_text = (builder.ANDROID_DIR / "build.gradle.kts").read_text(encoding="utf-8")
+        self.assertIn("../ffi/Cargo.toml", gradle_text)
+        self.assertNotIn(f'version = "{builder.ffi_version()}"', gradle_text)
 
 
 if __name__ == "__main__":

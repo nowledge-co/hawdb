@@ -60,6 +60,10 @@ sealed interface Value {
 
     data class Duration(val value: String) : Value
 
+    /**
+     * Dense embedding vector. HawDB stores vector coordinates as 32-bit floats (`f32`), so values
+     * without an exact single-precision representation round to `f32` on round-trip.
+     */
     data class Vector(val values: List<Double>) : Value
 }
 

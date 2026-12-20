@@ -69,29 +69,51 @@ pub(super) fn link_child_new(
     target_name: ChildName<'_>,
     _context: &FileOpenContext,
 ) -> io::Result<()> {
+    copy_child_new(expected, target, target_name)
+}
+
+#[cfg(any(target_os = "android", all(test, target_os = "linux")))]
+pub(super) fn copy_child_new(
+    expected: &std::fs::File,
+    target: &std::fs::File,
+    target_name: ChildName<'_>,
+) -> io::Result<()> {
     use std::io::Write as _;
     use std::os::unix::fs::FileExt as _;
+    use std::sync::atomic::{AtomicU64, Ordering};
 
-    let target_name = name_bytes(target_name);
-    // Android SELinux denies linkat(2) across app data directories. Create the
-    // target exclusively relative to the captured directory descriptor and
-    // copy via read_at so `expected`'s cursor stays untouched.
-    // SAFETY: `target` is a live directory descriptor and `target_name` is a
-    // NUL-terminated single path component valid for the duration of openat.
-    let fd = unsafe {
-        libc::openat(
-            target.as_raw_fd(),
-            target_name.as_ptr().cast(),
-            libc::O_RDWR | libc::O_CREAT | libc::O_EXCL | libc::O_CLOEXEC | libc::O_NOFOLLOW,
-            0o600,
-        )
+    let target_bytes = name_bytes(target_name);
+    // Android SELinux denies linkat(2) across app data directories. Stage the
+    // copy into a unique hidden sibling inside `target` (using read_at so
+    // `expected`'s seek cursor stays untouched), sync it, and publish
+    // atomically via renameat2(RENAME_NOREPLACE) so a crash mid-copy never
+    // leaves a partial file visible at `target_name`.
+    static COPY_SEQ: AtomicU64 = AtomicU64::new(0);
+    let (temp_bytes, mut created) = loop {
+        let seq = COPY_SEQ.fetch_add(1, Ordering::Relaxed);
+        let temp_name = format!(".hawdb-link-{}-{seq}", std::process::id());
+        let temp_bytes = name_bytes(ChildName(&temp_name));
+        // SAFETY: `target` is a live directory descriptor and `temp_bytes` is a
+        // NUL-terminated single path component valid for the duration of openat.
+        let fd = unsafe {
+            libc::openat(
+                target.as_raw_fd(),
+                temp_bytes.as_ptr().cast(),
+                libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_CLOEXEC | libc::O_NOFOLLOW,
+                0o600,
+            )
+        };
+        if fd != -1 {
+            // SAFETY: openat returned one fresh owned file descriptor on success.
+            break (temp_bytes, unsafe { std::fs::File::from_raw_fd(fd) });
+        }
+        let error = io::Error::last_os_error();
+        if error.kind() == io::ErrorKind::AlreadyExists {
+            continue;
+        }
+        return Err(error);
     };
-    if fd == -1 {
-        return Err(io::Error::last_os_error());
-    }
-    // SAFETY: openat returned one fresh owned file descriptor on success.
-    let mut created = unsafe { std::fs::File::from_raw_fd(fd) };
-    let copy_result = (|| -> io::Result<()> {
+    let install_result = (|| -> io::Result<()> {
         let mut buffer = [0_u8; 8192];
         let mut offset = 0_u64;
         loop {
@@ -105,14 +127,44 @@ pub(super) fn link_child_new(
                 Err(error) => return Err(error),
             }
         }
-        created.sync_all()
+        created.sync_all()?;
+        drop(created);
+        // SAFETY: `target` is a live directory descriptor and both C strings
+        // are NUL-terminated single path components valid through the call.
+        #[cfg(target_os = "android")]
+        let status = unsafe {
+            libc::syscall(
+                libc::SYS_renameat2,
+                target.as_raw_fd(),
+                temp_bytes.as_ptr().cast::<libc::c_char>(),
+                target.as_raw_fd(),
+                target_bytes.as_ptr().cast::<libc::c_char>(),
+                libc::RENAME_NOREPLACE as libc::c_uint,
+            )
+        };
+        #[cfg(not(target_os = "android"))]
+        // SAFETY: `target` is a live directory descriptor and both C strings
+        // are NUL-terminated single path components valid through the call.
+        let status = unsafe {
+            libc::renameat2(
+                target.as_raw_fd(),
+                temp_bytes.as_ptr().cast(),
+                target.as_raw_fd(),
+                target_bytes.as_ptr().cast(),
+                libc::RENAME_NOREPLACE,
+            )
+        };
+        if status == 0 {
+            Ok(())
+        } else {
+            Err(io::Error::last_os_error())
+        }
     })();
-    drop(created);
-    if let Err(error) = copy_result {
-        // SAFETY: `target` and `target_name` remain live; remove only the
-        // partial exclusive file created above.
+    if let Err(error) = install_result {
+        // SAFETY: `target` and `temp_bytes` remain live; remove only the
+        // unpublished staging file created above.
         unsafe {
-            libc::unlinkat(target.as_raw_fd(), target_name.as_ptr().cast(), 0);
+            libc::unlinkat(target.as_raw_fd(), temp_bytes.as_ptr().cast(), 0);
         }
         return Err(error);
     }
@@ -608,6 +660,39 @@ pub(super) fn matches_child_file(
     Ok(held.is_file() && held.dev() == device_number(stat.st_dev) && held.ino() == stat.st_ino)
 }
 
+#[cfg(any(target_os = "android", all(test, target_os = "linux")))]
+pub(super) fn matches_copied_child_file(
+    root: &std::fs::File,
+    name: ChildName<'_>,
+    file: &std::fs::File,
+) -> io::Result<bool> {
+    let name = name_bytes(name);
+    let mut stat = std::mem::MaybeUninit::<libc::stat>::uninit();
+    // SAFETY: live root, fixed terminated component, writable stat, and no
+    // symlink traversal. On success fstatat initializes the whole stat object.
+    if unsafe {
+        libc::fstatat(
+            root.as_raw_fd(),
+            name.as_ptr().cast(),
+            stat.as_mut_ptr(),
+            libc::AT_SYMLINK_NOFOLLOW,
+        )
+    } == -1
+    {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: successful fstatat initialized stat above.
+    let stat = unsafe { stat.assume_init() };
+    if u64::from(stat.st_mode) & u64::from(libc::S_IFMT) != u64::from(libc::S_IFREG) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "source child is not a regular non-symlink file",
+        ));
+    }
+    let held = file.metadata()?;
+    Ok(held.is_file() && u64::try_from(stat.st_size).ok() == Some(held.len()))
+}
+
 pub(super) fn volume_space(root: &std::fs::File) -> io::Result<(u64, u64)> {
     fn to_u64(value: impl Into<u64>) -> u64 {
         value.into()
@@ -628,4 +713,91 @@ pub(super) fn volume_space(root: &std::fs::File) -> io::Result<(u64, u64)> {
     let available = to_u64(stat.f_bavail).saturating_mul(unit);
     let total = to_u64(stat.f_blocks).saturating_mul(unit);
     Ok((available, total))
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod android_copy_child_tests {
+    use super::*;
+    use std::io::{Seek, SeekFrom};
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    struct ScratchDir(PathBuf);
+
+    impl ScratchDir {
+        fn new(name: &str) -> Self {
+            static SEQ: AtomicU64 = AtomicU64::new(0);
+            let path = std::env::temp_dir().join(format!(
+                "hawdb-android-copy-child-{name}-{}-{}",
+                std::process::id(),
+                SEQ.fetch_add(1, Ordering::Relaxed)
+            ));
+            let _ = std::fs::remove_dir_all(&path);
+            std::fs::create_dir_all(&path).unwrap();
+            Self(path)
+        }
+    }
+
+    impl Drop for ScratchDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn copy_child_new_publishes_atomically_preserves_cursor_and_refuses_overwrite() {
+        let scratch = ScratchDir::new("atomic");
+        let source_path = scratch.0.join("source");
+        let target_dir = scratch.0.join("target");
+        std::fs::create_dir(&target_dir).unwrap();
+        let payload = b"immutable search segment bytes";
+        std::fs::write(&source_path, payload).unwrap();
+
+        let mut source_file = std::fs::File::open(&source_path).unwrap();
+        source_file.seek(SeekFrom::Start(7)).unwrap();
+        let target_fd = open_root(&target_dir).unwrap();
+
+        copy_child_new(&source_file, &target_fd, ChildName::new("seg.bin").unwrap()).unwrap();
+        assert_eq!(source_file.stream_position().unwrap(), 7);
+        assert_eq!(std::fs::read(target_dir.join("seg.bin")).unwrap(), payload);
+        assert!(matches_copied_child_file(
+            &target_fd,
+            ChildName::new("seg.bin").unwrap(),
+            &source_file
+        )
+        .unwrap());
+
+        let replacement_path = scratch.0.join("replacement");
+        std::fs::write(&replacement_path, b"different-length-payload").unwrap();
+        let replacement_file = std::fs::File::open(&replacement_path).unwrap();
+        let error = copy_child_new(
+            &replacement_file,
+            &target_fd,
+            ChildName::new("seg.bin").unwrap(),
+        )
+        .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::AlreadyExists);
+        assert_eq!(std::fs::read(target_dir.join("seg.bin")).unwrap(), payload);
+        assert!(!matches_copied_child_file(
+            &target_fd,
+            ChildName::new("seg.bin").unwrap(),
+            &replacement_file,
+        )
+        .unwrap());
+
+        // Symlinks at the target name must be rejected without following.
+        std::os::unix::fs::symlink(target_dir.join("seg.bin"), target_dir.join("sym.bin")).unwrap();
+        let symlink_err =
+            matches_copied_child_file(&target_fd, ChildName::new("sym.bin").unwrap(), &source_file)
+                .unwrap_err();
+        assert_eq!(symlink_err.kind(), io::ErrorKind::InvalidData);
+
+        // No temporary staging files may remain in target_dir.
+        let mut names: Vec<_> = std::fs::read_dir(&target_dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        assert_eq!(names, vec!["seg.bin", "sym.bin"]);
+    }
 }

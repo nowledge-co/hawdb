@@ -62,7 +62,9 @@ Database.openAndroid(context, "knowledge").use { db ->
 }
 ```
 
-Calls and `close()` are serialized per handle with a `ReentrantLock`. Commit
+Calls and `close()` are serialized per handle with a `ReentrantLock`. Handles
+do not install a finalizer; always close every `Database` (for example with
+`.use { ... }`) to release native memory and the exclusive database lock. Commit
 durability defaults to `Durability.SYNC_ON_EVERY_WRITE` (power-loss safe).
 
 ## Boundary rules
@@ -76,7 +78,8 @@ durability defaults to `Durability.SYNC_ON_EVERY_WRITE` (power-loss safe).
   HawDB tagged JSON envelopes (`$binary`, `$decimal`, `$uuid`, `$date`,
   `$localtime`, `$localdatetime`, `$datetime`, `$duration`, `$vector`).
 - All non-JNI symbols in `libhawdb_android.so` are hidden via
-  `-fvisibility=hidden -Wl,--exclude-libs,ALL`.
+  `-fvisibility=hidden -Wl,--exclude-libs,ALL` and the linker version script
+  `cpp/hawdb_android.map`, and the builder rejects missing or unexpected exports.
 - Because Android SELinux denies `link(2)`/`linkat(2)`, immutable object
   publication uses `SYS_renameat2(RENAME_NOREPLACE)` and alias/copy fallbacks
   allocate distinct inodes. On reopen, `mount_alias` cannot match alias inodes

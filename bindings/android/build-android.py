@@ -33,6 +33,7 @@ ROOT = Path(__file__).resolve().parents[2]
 ANDROID_DIR = ROOT / "bindings" / "android"
 FFI_MANIFEST = ROOT / "bindings" / "ffi" / "Cargo.toml"
 JNI_SOURCE = ANDROID_DIR / "cpp" / "hawdb_jni.c"
+JNI_VERSION_SCRIPT = ANDROID_DIR / "cpp" / "hawdb_android.map"
 FFI_HEADER = ROOT / "bindings" / "ffi" / "include" / "hawdb_ffi.h"
 JNI_LIBS_DIR = ANDROID_DIR / "src" / "main" / "jniLibs"
 OUT_ROOT = ROOT / "target" / "android"
@@ -138,6 +139,7 @@ def android_link_command(
     static_lib: Path,
     output_so: Path,
     jni_source: Path = JNI_SOURCE,
+    version_script: Path = JNI_VERSION_SCRIPT,
 ) -> list[str]:
     return [
         str(clang),
@@ -153,6 +155,7 @@ def android_link_command(
         "-Werror",
         "-Wl,--gc-sections",
         "-Wl,--exclude-libs,ALL",
+        f"-Wl,--version-script={version_script}",
         "-Wl,-z,max-page-size=16384",
         "-Wl,-soname,libhawdb_android.so",
         str(jni_source),
@@ -211,9 +214,13 @@ def verify_android_so(
     if glibc:
         raise SystemExit(f"{abi}: unexpected GLIBC symbol versions: {sorted(set(glibc))[:5]}")
     defined = parse_defined_symbols(exported_symbols)
-    for symbol in REQUIRED_JNI_EXPORTS:
-        if symbol not in defined:
-            raise SystemExit(f"{abi}: missing required JNI export {symbol}")
+    required = set(REQUIRED_JNI_EXPORTS)
+    missing = sorted(required - defined)
+    if missing:
+        raise SystemExit(f"{abi}: missing required JNI exports: {missing!r}")
+    unexpected_exports = sorted(defined - required)
+    if unexpected_exports:
+        raise SystemExit(f"{abi}: unexpected exported symbols: {unexpected_exports!r}")
     min_align = elf_min_load_align(program_headers)
     if min_align is None:
         raise SystemExit(f"{abi}: no PT_LOAD segments found")
@@ -284,7 +291,16 @@ def build_host_jni(java_home: Path, jobs: int) -> Path:
     else:
         include_os = java_home / "include" / "linux"
         output = host_dir / "libhawdb_android.so"
-        link_flags = ["-Wl,--gc-sections", "-Wl,--exclude-libs,ALL", "-ldl", "-lm", "-lpthread", "-lrt", "-lgcc_s"]
+        link_flags = [
+            "-Wl,--gc-sections",
+            "-Wl,--exclude-libs,ALL",
+            f"-Wl,--version-script={JNI_VERSION_SCRIPT}",
+            "-ldl",
+            "-lm",
+            "-lpthread",
+            "-lrt",
+            "-lgcc_s",
+        ]
     compiler = shutil.which("cc") or shutil.which("clang")
     if compiler is None:
         raise SystemExit("no host C compiler (cc or clang) found on PATH")

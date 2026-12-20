@@ -98,7 +98,8 @@ class Transaction internal constructor(
 /**
  * Embedded HawDB database handle backed by the native C ABI via JNI.
  *
- * Calls and [close] are serialized per handle with a [ReentrantLock].
+ * Calls and [close] are serialized per handle with a [ReentrantLock]. Handles do not install a
+ * finalizer; always call [close] (or use [use]) to release native memory and exclusive file locks.
  */
 class Database private constructor(
     private var handle: Long,
@@ -159,7 +160,7 @@ class Database private constructor(
     fun backup(destination: String): BackupReport = lock.withLock {
         if (activeTransaction != null) throw transactionOpen()
         val ptr = requireHandle()
-        val report = translateErrors { Native.backup(ptr, destination.toByteArray(Charsets.UTF_8)) }
+        val report = translateErrors { Native.backup(ptr, JsonCodec.encodeUtf8(destination)) }
         JsonCodec.decodeBackupReport(report)
     }
 
@@ -174,7 +175,7 @@ class Database private constructor(
         if (activeTransaction != null) throw transactionOpen()
         val ptr = requireHandle()
         val report = translateErrors {
-            Native.exportDump(ptr, destination.toByteArray(Charsets.UTF_8))
+            Native.exportDump(ptr, JsonCodec.encodeUtf8(destination))
         }
         JsonCodec.decodeExportReport(report)
     }
@@ -208,7 +209,7 @@ class Database private constructor(
         val response = translateErrors {
             Native.query(
                 ptr,
-                statement.toByteArray(Charsets.UTF_8),
+                JsonCodec.encodeUtf8(statement),
                 encodedParams,
                 isSql,
                 transactionToken != null,
@@ -235,9 +236,10 @@ class Database private constructor(
         }
 
         fun open(path: String, options: OpenOptions = OpenOptions()): Database {
+            val encodedPath = JsonCodec.encodeUtf8(path)
             val encodedOptions = JsonCodec.encodeOpenOptions(options)
             val ptr = translateErrors {
-                Native.open(path.toByteArray(Charsets.UTF_8), encodedOptions)
+                Native.open(encodedPath, encodedOptions)
             }
             return Database(ptr)
         }
@@ -279,8 +281,8 @@ class Database private constructor(
         fun restore(source: String, destination: String): BackupReport {
             val report = translateErrors {
                 Native.restore(
-                    source.toByteArray(Charsets.UTF_8),
-                    destination.toByteArray(Charsets.UTF_8),
+                    JsonCodec.encodeUtf8(source),
+                    JsonCodec.encodeUtf8(destination),
                 )
             }
             return JsonCodec.decodeBackupReport(report)
@@ -289,8 +291,8 @@ class Database private constructor(
         fun importDump(source: String, destination: String): ImportReport {
             val report = translateErrors {
                 Native.importDump(
-                    source.toByteArray(Charsets.UTF_8),
-                    destination.toByteArray(Charsets.UTF_8),
+                    JsonCodec.encodeUtf8(source),
+                    JsonCodec.encodeUtf8(destination),
                 )
             }
             return JsonCodec.decodeImportReport(report)
@@ -298,14 +300,14 @@ class Database private constructor(
 
         fun verifyDump(path: String): VerifyDumpReport {
             val report = translateErrors {
-                Native.verifyDump(path.toByteArray(Charsets.UTF_8))
+                Native.verifyDump(JsonCodec.encodeUtf8(path))
             }
             return JsonCodec.decodeVerifyDumpReport(report)
         }
 
         fun confirmDumpPublication(path: String) {
             translateErrors {
-                Native.confirmDumpPublication(path.toByteArray(Charsets.UTF_8))
+                Native.confirmDumpPublication(JsonCodec.encodeUtf8(path))
             }
         }
 
