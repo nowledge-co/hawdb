@@ -194,17 +194,24 @@ pub(super) fn decode_with_header_into(
     output: &mut Vec<Posting>,
 ) -> Result<usize> {
     let start = output.len();
-    let result = decode_frame_with_header(bytes, header, output);
+    let result = decode_or_validate_frame::<true>(bytes, header, Some(output));
     if result.is_err() {
         output.truncate(start);
     }
     result
 }
 
-fn decode_frame_with_header(
+/// Structurally validate a frame payload whose 32-byte header was already parsed
+/// without allocating or appending decoded postings to a `Vec`.
+pub(super) fn validate_with_header(bytes: &[u8], header: FrameHeader) -> Result<usize> {
+    decode_or_validate_frame::<false>(bytes, header, None)
+}
+
+#[inline(always)]
+fn decode_or_validate_frame<const EMIT: bool>(
     bytes: &[u8],
     header: FrameHeader,
-    output: &mut Vec<Posting>,
+    mut output: Option<&mut Vec<Posting>>,
 ) -> Result<usize> {
     let count = header.count;
     let mode = header.mode;
@@ -227,7 +234,9 @@ fn decode_frame_with_header(
         2 if count == BLOCK_LEN && doc_bits == 0 && tf_bits == 0 => {}
         _ => return Err("invalid posting encoding"),
     }
-    output.reserve(count);
+    if EMIT && let Some(output) = output.as_deref_mut() {
+        output.reserve(count);
+    }
     let mut position = 0;
     let mut ordinal = header.base;
     let mut actual_max_tf = 0u32;
@@ -247,7 +256,9 @@ fn decode_frame_with_header(
         wide |= delta > u64::from(u32::MAX);
         ordinal = ordinal.checked_add(delta).ok_or("ordinal overflow")?;
         actual_max_tf = actual_max_tf.max(tf);
-        output.push(Posting { ordinal, tf });
+        if EMIT && let Some(output) = output.as_deref_mut() {
+            output.push(Posting { ordinal, tf });
+        }
     }
     if ordinal != header.last
         || (mode != 0 && position != payload.len())
@@ -482,6 +493,50 @@ mod tests {
         assert_eq!(decode(&overflow), Err("ordinal overflow"));
         for input in [&[128, 0][..], &[255; 10][..], &[128; 11][..]] {
             assert!(get_varint(input, &mut 0).is_err());
+        }
+    }
+
+    #[test]
+    fn validate_with_header_matches_decode_across_valid_and_corrupt_frames() {
+        let mode0: Vec<_> = (0..BLOCK_LEN)
+            .map(|i| Posting {
+                ordinal: (i as u64) * 3,
+                tf: (i as u32 % 7) + 1,
+            })
+            .collect();
+        let mode1: Vec<_> = (0..17)
+            .map(|i| Posting {
+                ordinal: (i as u64) * 5,
+                tf: (i as u32) + 1,
+            })
+            .collect();
+        let mode2: Vec<_> = (0..BLOCK_LEN)
+            .map(|i| Posting {
+                ordinal: if i == 0 {
+                    0
+                } else {
+                    (u64::from(u32::MAX) + 10) + (i as u64)
+                },
+                tf: 2,
+            })
+            .collect();
+        for postings in [mode0, mode1, mode2] {
+            let bytes = encode(&postings).unwrap();
+            let header = parse_header(&bytes).unwrap();
+            assert_eq!(validate_with_header(&bytes, header), Ok(bytes.len()));
+
+            // Flipping payload bytes must produce identical Ok/Err decisions as decode_with_header_into.
+            for idx in HEADER_LEN..bytes.len().min(HEADER_LEN + 48) {
+                let mut mutated = bytes.clone();
+                mutated[idx] ^= 0xff;
+                let mut decoded = Vec::new();
+                let decode_res = decode_with_header_into(&mutated, header, &mut decoded);
+                let validate_res = validate_with_header(&mutated, header);
+                assert_eq!(
+                    validate_res, decode_res,
+                    "validation/decode mismatch at payload byte {idx}"
+                );
+            }
         }
     }
 }

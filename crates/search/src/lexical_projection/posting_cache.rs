@@ -66,6 +66,10 @@ impl std::ops::Deref for DictionaryStorage {
 }
 
 impl DictionaryStorage {
+    pub(super) fn is_shared(&self) -> bool {
+        matches!(self, Self::Shared(_))
+    }
+
     pub(super) fn into_bytes(self) -> Option<Vec<u8>> {
         let dictionary = match self {
             Self::Owned(dictionary) => dictionary,
@@ -200,7 +204,7 @@ pub(crate) struct PostingBlockCache {
 
 impl PostingBlockCache {
     pub(crate) fn new(working_bytes: usize) -> Self {
-        let limit = (working_bytes / 8).min(2 * 1024 * 1024);
+        let limit = (working_bytes / 8).min(8 * 1024 * 1024);
         Self {
             inner: Arc::new(PostingBlockCacheInner {
                 entries: Mutex::default(),
@@ -406,5 +410,28 @@ impl PostingBlockCache {
             }
             result => result,
         }
+    }
+
+    pub(super) fn can_hold_distinct_blocks(
+        &self,
+        reader: &LexicalProjectionReader,
+        distinct_block_bytes: u64,
+    ) -> bool {
+        let limit =
+            self.inner.effective_limit.load(Ordering::Relaxed).min(
+                usize::try_from(reader.config.query_memory_bytes.get() / 8).unwrap_or(usize::MAX),
+            );
+        self.inner.accepting.load(Ordering::Relaxed)
+            && usize::try_from(distinct_block_bytes).is_ok_and(|bytes| bytes <= limit)
+    }
+
+    #[cfg(test)]
+    pub(super) fn limit_bytes(&self) -> usize {
+        self.inner.limit
+    }
+
+    #[cfg(test)]
+    pub(super) fn effective_limit_bytes(&self) -> usize {
+        self.inner.effective_limit.load(Ordering::Relaxed)
     }
 }
