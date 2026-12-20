@@ -57,7 +57,15 @@ fn oracle(db: &mut Database, query: &str, top_k: usize) -> Vec<(i64, f64)> {
 /// Every matching document in rank order (score descending, then id), scored
 /// with the whole corpus's statistics, keeping only rows of `stream` if set.
 fn ranked_oracle(db: &mut Database, query: &str, stream: Option<&str>) -> Vec<(i64, f64)> {
-    let analyzer = SearchIndexAnalyzer::CjkNgram;
+    ranked_oracle_with_analyzer(db, SearchIndexAnalyzer::CjkNgram, query, stream)
+}
+
+fn ranked_oracle_with_analyzer(
+    db: &mut Database,
+    analyzer: SearchIndexAnalyzer,
+    query: &str,
+    stream: Option<&str>,
+) -> Vec<(i64, f64)> {
     let rows = db.query_sql("SELECT id, stream, text FROM events").unwrap();
     let mut streams = BTreeMap::new();
     let documents = rows
@@ -1973,6 +1981,103 @@ fn search_index_chunked_backfill_authoritative_out_of_core_maintains_live_writes
         assert_matches_oracle(&mut db, "inserted_ahead");
     }
     std::fs::remove_dir_all(&path).unwrap();
+}
+
+#[test]
+fn search_index_unicode_fold_oracle_persistence_and_logical_dump() {
+    let path = unique_test_dir("search_index_unicode_fold");
+    let expected_queries = [
+        "verlangern",
+        "verlängern",
+        "verla\u{0308}ngern",
+        "strasse",
+        "Straße",
+        "cafe",
+        "数据库",
+        "がっこう",
+    ];
+    let expected_by_query;
+    {
+        let mut db = Database::open(&path).unwrap();
+        db.query_sql(SCHEMA).unwrap();
+        db.query_sql(
+            "CREATE SEARCH INDEX events_text ON events (text) WITH (analyzer = 'unicode_fold')",
+        )
+        .unwrap();
+        let indexes = db
+            .query_sql("SELECT indexdef FROM pg_indexes WHERE indexname = 'events_text'")
+            .unwrap();
+        assert_eq!(
+            indexes.rows[0]["indexdef"],
+            Value::String(
+                "CREATE SEARCH INDEX \"events_text\" ON public.\"events\" (\"text\") WITH (analyzer = 'unicode_fold')"
+                    .into()
+            )
+        );
+        insert(&mut db, 1, "de", Some("Vertrag verlängern"));
+        insert(&mut db, 2, "de", Some("Frist verla\u{0308}ngern"));
+        insert(&mut db, 3, "de", Some("Berliner Straße 12"));
+        insert(&mut db, 4, "fr", Some("café au lait"));
+        insert(&mut db, 5, "cjk", Some("数据库的全文搜索 がっこう"));
+        // Exact BM25 oracle parity across every folded and ideographic query.
+        for query in expected_queries {
+            let actual = search(&mut db, query, 50);
+            let mut expected =
+                ranked_oracle_with_analyzer(&mut db, SearchIndexAnalyzer::UnicodeFold, query, None);
+            expected.truncate(50);
+            assert_eq!(ids(&actual), ids(&expected), "query={query}");
+            for ((_, a), (_, e)) in actual.iter().zip(&expected) {
+                assert_eq!(a.to_bits(), e.to_bits(), "query={query}: {a} != {e}");
+            }
+        }
+        assert_eq!(ids(&search(&mut db, "verlangern", 10)), [1, 2]);
+        assert_eq!(ids(&search(&mut db, "strasse", 10)), [3]);
+        assert_eq!(ids(&search(&mut db, "cafe", 10)), [4]);
+        assert_eq!(ids(&search(&mut db, "数据库", 10)), [5]);
+        assert_eq!(ids(&search(&mut db, "がっこう", 10)), [5]);
+        expected_by_query = expected_queries
+            .iter()
+            .map(|query| search(&mut db, query, 50))
+            .collect::<Vec<_>>();
+    }
+    // WAL replay then checkpoint reopen preserve exact rankings and analyzer.
+    for checkpoint in [false, true] {
+        let mut db = Database::open(&path).unwrap();
+        let actual = expected_queries
+            .iter()
+            .map(|query| search(&mut db, query, 50))
+            .collect::<Vec<_>>();
+        assert_eq!(actual, expected_by_query, "checkpoint={checkpoint}");
+        if !checkpoint {
+            db.checkpoint().unwrap();
+        }
+    }
+    // Logical dump archive preserves analyzer = 'unicode_fold' and rankings.
+    let db = Database::open(&path).unwrap();
+    let (archive, _) = db.export_logical_dump_archive().unwrap();
+    drop(db);
+    let (mut imported, _) = Database::import_logical_dump_archive_with_config(
+        &archive,
+        crate::DatabaseConfig::default(),
+    )
+    .unwrap();
+    let imported_actual = expected_queries
+        .iter()
+        .map(|query| search(&mut imported, query, 50))
+        .collect::<Vec<_>>();
+    assert_eq!(imported_actual, expected_by_query);
+    let indexes = imported
+        .query_sql("SELECT indexdef FROM pg_indexes WHERE indexname = 'events_text'")
+        .unwrap();
+    assert_eq!(
+        indexes.rows[0]["indexdef"],
+        Value::String(
+            "CREATE SEARCH INDEX \"events_text\" ON public.\"events\" (\"text\") WITH (analyzer = 'unicode_fold')"
+                .into()
+        )
+    );
+    drop(imported);
+    std::fs::remove_dir_all(path).unwrap();
 }
 
 mod scan;
