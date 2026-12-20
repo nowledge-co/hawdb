@@ -361,6 +361,7 @@ dependencies = [
  "num-traits",
  "regex",
  "time",
+ "unicode-normalization",
  "uuid",
  "wasm-bindgen-test",
  "web-time",
