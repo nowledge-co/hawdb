@@ -268,13 +268,13 @@ pub fn index_samples_with_work_context(
     composite_property_index: &CompositePropertyIndex,
     work: &CheckpointWorkContext,
 ) -> Result<BTreeMap<IndexId, IndexStatisticsSample>, CheckpointWorkError> {
-    let mut _comparisons = 0_u64;
+    let mut visited = 0_u64;
     index_samples_with_work_context_counted(
         catalog,
         property_index,
         composite_property_index,
         work,
-        &mut _comparisons,
+        &mut visited,
     )
 }
 
@@ -283,7 +283,7 @@ pub(crate) fn index_samples_with_work_context_counted(
     property_index: &NodePropertyIndex,
     composite_property_index: &CompositePropertyIndex,
     work: &CheckpointWorkContext,
-    _composite_schema_comparisons: &mut u64,
+    composite_entries_visited: &mut u64,
 ) -> Result<BTreeMap<IndexId, IndexStatisticsSample>, CheckpointWorkError> {
     let mut samples = BTreeMap::new();
     let mut scalar_groups = BTreeMap::<(LabelId, &str), Vec<IndexId>>::new();
@@ -334,6 +334,7 @@ pub(crate) fn index_samples_with_work_context_counted(
             composite_property_index.range_bounds(Bound::Included(&first), Bound::Excluded(&last))
         {
             let unit = work.start_unit()?;
+            *composite_entries_visited = composite_entries_visited.saturating_add(1);
             size = size.saturating_add(ids.len() as u64);
             unique = unique.saturating_add(1);
             unit.finish();

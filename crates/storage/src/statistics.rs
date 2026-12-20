@@ -123,12 +123,12 @@ pub fn compute_index_statistics_samples(
     property_index: &NodePropertyIndex,
     composite_property_index: &CompositePropertyIndex,
 ) -> BTreeMap<IndexId, IndexStatisticsSample> {
-    let mut _comparisons = 0_u64;
+    let mut visited = 0_u64;
     compute_index_statistics_samples_counted(
         catalog,
         property_index,
         composite_property_index,
-        &mut _comparisons,
+        &mut visited,
     )
 }
 
@@ -136,7 +136,7 @@ pub(crate) fn compute_index_statistics_samples_counted(
     catalog: &Catalog,
     property_index: &NodePropertyIndex,
     composite_property_index: &CompositePropertyIndex,
-    _composite_schema_comparisons: &mut u64,
+    composite_entries_visited: &mut u64,
 ) -> BTreeMap<IndexId, IndexStatisticsSample> {
     let mut samples = BTreeMap::new();
     let mut scalar_groups = BTreeMap::<(LabelId, &str), Vec<IndexId>>::new();
@@ -170,6 +170,7 @@ pub(crate) fn compute_index_statistics_samples_counted(
         let (index_size, unique_values) = composite_property_index
             .range_bounds(Bound::Included(&first), Bound::Excluded(&last))
             .fold((0_u64, 0_u64), |(size, unique), (_, node_ids)| {
+                *composite_entries_visited = composite_entries_visited.saturating_add(1);
                 (
                     size.saturating_add(node_ids.len() as u64),
                     unique.saturating_add(1),

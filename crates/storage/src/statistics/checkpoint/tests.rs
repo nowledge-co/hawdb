@@ -445,8 +445,8 @@ fn checkpoint_units_statistics_index_samples_scale_linearly_with_entries_not_ind
     assert_eq!(actual[&comp_c], IndexStatisticsSample::exact(150, 25));
 
     // Quadratic full-map scanning would visit 25 scalar indexes * 2525 entries (>63,000 units)
-    // plus 3 composite indexes * 255 entries. Bounded range + trie dispatch visits only indexed
-    // entries once (~24*101 + 105 entries plus O(log N) trie comparison units per composite entry).
+    // plus 3 composite indexes * 255 entries. Bounded schema ranges visit only indexed entries
+    // once (~24*101 + 105 entries plus per-index registration/sample units).
     let completed = probe.completed.load(Ordering::SeqCst);
     assert!(
         completed < 3_500,
@@ -456,8 +456,7 @@ fn checkpoint_units_statistics_index_samples_scale_linearly_with_entries_not_ind
 }
 
 #[test]
-fn checkpoint_units_statistics_shared_leading_composite_schemas_avoid_quadratic_comparisons_and_cancel(
-) {
+fn checkpoint_units_statistics_shared_leading_composite_schemas_visit_each_entry_once_and_cancel() {
     let mut catalog = Catalog::default();
     let label = catalog.get_or_create_label("Memory");
     let scalar = NodePropertyIndex::default();
@@ -485,27 +484,37 @@ fn checkpoint_units_statistics_shared_leading_composite_schemas_avoid_quadratic_
                 .insert(NodeId((idx as u64) * 1000 + row));
         }
     }
+    // Add unindexed sibling entries under the same label and same leading property "space_id"
+    // so any widened prefix or full-label scan visits unindexed noise too.
+    let noise_schema: Arc<[String]> =
+        Arc::from(["space_id".to_string(), "unindexed_noise".to_string()]);
+    for row in 0..200u64 {
+        composite
+            .entry_or_default((
+                label,
+                CompositePropertyKey::new(
+                    Arc::clone(&noise_schema),
+                    vec![Value::String("default".into()), Value::Int(row as i64)],
+                ),
+            ))
+            .insert(NodeId(900_000 + row));
+    }
 
-    let mut sync_comparisons = 0_u64;
-    let expected = compute_index_statistics_samples_counted(
-        &catalog,
-        &scalar,
-        &composite,
-        &mut sync_comparisons,
-    );
+    let mut sync_visited = 0_u64;
+    let expected =
+        compute_index_statistics_samples_counted(&catalog, &scalar, &composite, &mut sync_visited);
     let scheduler = scheduler();
     let probe = Arc::new(CheckpointWorkProbe::default());
-    let mut checkpoint_comparisons = 0_u64;
+    let mut checkpoint_visited = 0_u64;
     let actual = index_samples_with_work_context_counted(
         &catalog,
         &scalar,
         &composite,
         &probe.context(scheduler.clone()),
-        &mut checkpoint_comparisons,
+        &mut checkpoint_visited,
     )
     .unwrap();
     assert_eq!(actual, expected);
-    assert_eq!(checkpoint_comparisons, sync_comparisons);
     for index_id in &index_ids {
         assert_eq!(
             actual[index_id],
@@ -513,34 +522,50 @@ fn checkpoint_units_statistics_shared_leading_composite_schemas_avoid_quadratic_
         );
     }
 
-    // M * N = 1280 keys. Linear schema scan would do M * N^2 = 40,960 schema comparisons
-    // (or >81,920 property comparisons). Trie binary search does <= (1 + 6) = 7 comparisons/key.
+    // M * N = 1,280 indexed entries. Widening each schema scan to the label or leading-property
+    // prefix would visit N * (M * N + noise) = 32 * 1,480 = 47,360 entries (40,960 even without
+    // noise). Exact schema-partitioned bounds visit each indexed entry strictly once.
     let total_keys = (schema_count as u64) * keys_per_schema;
-    assert!(
-        checkpoint_comparisons <= total_keys * 7,
-        "expected O(M * N * log N) comparisons (<= {}), got {checkpoint_comparisons}",
-        total_keys * 7
+    assert_eq!(
+        sync_visited, total_keys,
+        "sync path must visit only the {total_keys} indexed entries before filtering, got {sync_visited}"
     );
-    let total_units = probe.completed.load(Ordering::SeqCst);
+    assert_eq!(
+        checkpoint_visited, total_keys,
+        "checkpoint path must visit only the {total_keys} indexed entries before filtering, got {checkpoint_visited}"
+    );
+    let total_units = probe.completed.load(Ordering::SeqCst) as u64;
     assert!(
-        total_units as u64 >= checkpoint_comparisons,
-        "checkpoint work units ({total_units}) must cover every schema comparison ({checkpoint_comparisons})"
+        total_units >= checkpoint_visited,
+        "checkpoint work units ({total_units}) must cover every visited entry ({checkpoint_visited})"
+    );
+    // 1 unit per schema registration + 1 unit per visited entry + 1 unit per sample insert.
+    assert_eq!(
+        total_units,
+        total_keys + (schema_count as u64) * 2,
+        "expected exact linear checkpoint work units ({} + 2 * {}), got {total_units}",
+        total_keys,
+        schema_count
     );
     probe.assert_released(&scheduler);
 
-    // Verify cancellation inside schema lookup stops at the exact bounded unit limit.
+    // Verify cancellation inside composite range scanning stops at the exact bounded unit limit.
     for limit in [1usize, 33, 67, 129, 257] {
         let probe = Arc::new(CheckpointWorkProbe::default());
         probe.cancel_after.store(limit, Ordering::SeqCst);
-        let mut cancelled_comparisons = 0_u64;
+        let mut cancelled_visited = 0_u64;
         assert_cancelled(index_samples_with_work_context_counted(
             &catalog,
             &scalar,
             &composite,
             &probe.context(scheduler.clone()),
-            &mut cancelled_comparisons,
+            &mut cancelled_visited,
         ));
         assert_eq!(probe.completed.load(Ordering::SeqCst), limit);
+        assert!(
+            cancelled_visited <= limit as u64,
+            "cancelled scan visited {cancelled_visited} entries beyond unit limit {limit}"
+        );
         probe.assert_released(&scheduler);
     }
 }
