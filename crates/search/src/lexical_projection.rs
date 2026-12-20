@@ -2364,6 +2364,7 @@ impl LexicalProjectionReader {
             ranges.iter().map(|r| (r.start, r.end)).collect();
         sorted_ranges.sort_unstable();
         let mut distinct_block_entries = 0u64;
+        let mut distinct_block_bytes = 0u64;
         let mut distinct_blocks = 0usize;
         let mut visited_block = 0usize;
         for (start, end) in sorted_ranges {
@@ -2373,6 +2374,9 @@ impl LexicalProjectionReader {
                 for block in &self.manifest.blocks[from..end] {
                     distinct_block_entries =
                         distinct_block_entries.saturating_add(u64::from(block.entry_count));
+                    distinct_block_bytes = distinct_block_bytes
+                        .saturating_add(block.length)
+                        .saturating_add(MAP_ENTRY_BYTES as u64);
                 }
                 visited_block = end;
             }
@@ -2485,17 +2489,29 @@ impl LexicalProjectionReader {
         let encoded = RefCell::new(PostingReadBuffer::default());
         let mut stream_idf = Vec::new();
         let mut stream_remaining_upper = Vec::new();
+        let mut active_stream_count = 0usize;
         let mut candidate_postings = 0u64;
-        let active_stream_count = query_terms
-            .iter()
-            .map(query_term)
-            .filter(|term| document_frequency.get(*term).copied().unwrap_or(0) > 0)
-            .count();
-        let single_stream = active_stream_count <= 1;
-        let shares_single_block = distinct_blocks <= 1;
-        for (term, range) in query_terms.iter().map(query_term).zip(&ranges) {
+        for term in query_terms.iter().map(query_term) {
             let df = document_frequency.get(term).copied().unwrap_or(0);
             candidate_postings = candidate_postings.saturating_add(df as u64);
+            if df > 0 {
+                active_stream_count += 1;
+            }
+        }
+        let prune = prune_blocks
+            && collector.has_floor()
+            && candidate_postings >= self.config.pruning_min_postings;
+        let single_stream = active_stream_count <= 1;
+        let shares_single_block = distinct_blocks <= 1;
+        // For exhaustive multi-block queries, only allow cache-backed lazy
+        // decoding when the cache can hold all distinct blocks concurrently;
+        // pruned queries and dynamic evictions are additionally bounded by
+        // switching the remaining run to eager decoding on the first reload.
+        let allow_cached_lazy = prune
+            || posting_cache
+                .is_some_and(|cache| cache.can_hold_distinct_blocks(self, distinct_block_bytes));
+        for (term, range) in query_terms.iter().map(query_term).zip(&ranges) {
+            let df = document_frequency.get(term).copied().unwrap_or(0);
             if df > 0 {
                 let term_idf = idf(document_count, df);
                 streams.push(
@@ -2507,7 +2523,7 @@ impl LexicalProjectionReader {
                         &encoded,
                     )
                     .with_cache(posting_cache)
-                    .with_lazy_eligibility(single_stream, shares_single_block)
+                    .with_lazy_eligibility(single_stream, shares_single_block, allow_cached_lazy)
                     .with_scoring_upper_bound(term_idf, average_document_len),
                 );
                 stream_idf.push(term_idf);
@@ -2521,9 +2537,6 @@ impl LexicalProjectionReader {
         let mut documents = DocumentLookup::new(self, context.map(|context| context.task));
         let mut group: Vec<(usize, QueryPosting)> = Vec::new();
         let mut blocks_skipped = 0u64;
-        let prune = prune_blocks
-            && collector.has_floor()
-            && candidate_postings >= self.config.pruning_min_postings;
         let mut frontier = (!prune && streams.len() >= 8)
             .then(|| posting_merge::OrdinalFrontier::new(streams.len()));
         let mut order: Vec<(u64, usize)> = Vec::with_capacity(if prune && streams.len() > 1 {
@@ -3061,6 +3074,28 @@ impl LazyFrameMeta {
     }
 }
 
+fn decode_lazy_meta_into(
+    payload: &[u8],
+    meta: LazyFrameMeta,
+    output: &mut Vec<QueryPosting>,
+) -> Result<(usize, usize)> {
+    let slice = payload
+        .get(meta.payload_offset..)
+        .ok_or_else(|| HawDBError::Storage("lexical term offset exceeds payload".to_string()))?;
+    let start = output.len();
+    #[cfg(test)]
+    FRAME_PAYLOAD_DECODES.with(|count| count.set(count.get() + 1));
+    let length = posting_codec::decode_with_header_into(slice, meta.header, output)
+        .map_err(|error| HawDBError::Storage(format!("invalid lexical posting frame: {error}")))?;
+    let end = output.len();
+    if length != meta.header.length || end - start != meta.header.count {
+        return Err(HawDBError::Storage(
+            "invalid lexical posting frame length or count".to_string(),
+        ));
+    }
+    Ok((start, end))
+}
+
 struct TermPostingStream<'a> {
     projection: &'a LexicalProjectionReader,
     term: &'a str,
@@ -3092,6 +3127,7 @@ struct TermPostingStream<'a> {
     posting_cache: Option<&'a PostingBlockCache>,
     single_stream: bool,
     shares_single_block: bool,
+    allow_cached_lazy: bool,
 }
 
 impl<'a> TermPostingStream<'a> {
@@ -3102,8 +3138,11 @@ impl<'a> TermPostingStream<'a> {
         encoded: &'a RefCell<PostingReadBuffer>,
     ) -> Self {
         let blocks = projection.posting_blocks_in(projection.posting_block_range(term));
-        Self::with_context(projection, term, blocks, None, encoded)
-            .with_lazy_eligibility(true, blocks.len() <= 1)
+        Self::with_context(projection, term, blocks, None, encoded).with_lazy_eligibility(
+            true,
+            blocks.len() <= 1,
+            true,
+        )
     }
 
     fn with_context(
@@ -3138,6 +3177,7 @@ impl<'a> TermPostingStream<'a> {
             posting_cache: None,
             single_stream: false,
             shares_single_block: false,
+            allow_cached_lazy: false,
         }
     }
 
@@ -3146,9 +3186,15 @@ impl<'a> TermPostingStream<'a> {
         self
     }
 
-    fn with_lazy_eligibility(mut self, single_stream: bool, shares_single_block: bool) -> Self {
+    fn with_lazy_eligibility(
+        mut self,
+        single_stream: bool,
+        shares_single_block: bool,
+        allow_cached_lazy: bool,
+    ) -> Self {
         self.single_stream = single_stream;
         self.shares_single_block = shares_single_block;
+        self.allow_cached_lazy = allow_cached_lazy;
         self
     }
 
@@ -3195,29 +3241,58 @@ impl<'a> TermPostingStream<'a> {
 
     fn decode_lazy_frame_from_payload(&mut self, payload: &[u8], frame_index: usize) -> Result<()> {
         let meta = self.lazy_frames[frame_index];
-        let slice = payload.get(meta.payload_offset..).ok_or_else(|| {
-            self.clear_active_block();
-            self.set_bounds(None);
-            HawDBError::Storage("lexical term offset exceeds payload".to_string())
-        })?;
         self.current.clear();
         self.current.reserve(posting_codec::BLOCK_LEN);
-        #[cfg(test)]
-        FRAME_PAYLOAD_DECODES.with(|count| count.set(count.get() + 1));
-        let length = posting_codec::decode_with_header_into(slice, meta.header, &mut self.current)
-            .map_err(|error| {
-                self.clear_active_block();
-                self.set_bounds(None);
-                HawDBError::Storage(format!("invalid lexical posting frame: {error}"))
-            })?;
-        if length != meta.header.length || self.current.len() != meta.header.count {
+        if let Err(error) = decode_lazy_meta_into(payload, meta, &mut self.current) {
             self.clear_active_block();
             self.set_bounds(None);
-            return Err(HawDBError::Storage(
-                "invalid lexical posting frame length or count".to_string(),
-            ));
+            return Err(error);
         }
         self.activate_decoded_lazy_frame(frame_index);
+        Ok(())
+    }
+
+    fn materialize_remaining_lazy_frames(
+        &mut self,
+        payload: &[u8],
+        start_frame: usize,
+    ) -> Result<()> {
+        let lazy_frames = std::mem::take(&mut self.lazy_frames);
+        self.lazy_block = None;
+        self.current.clear();
+        let remaining = &lazy_frames[start_frame..];
+        let remaining_entries: usize = remaining.iter().map(|meta| meta.header.count).sum();
+        self.current.reserve(remaining_entries);
+        let decode_result = if remaining.len() == 1 {
+            let meta = remaining[0];
+            decode_lazy_meta_into(payload, meta, &mut self.current).map(|(start, end)| {
+                self.frames.set_single(FrameSpan {
+                    start,
+                    end,
+                    bounds: meta.bounds(),
+                });
+            })
+        } else {
+            let spans = self.frames.as_mut_vec();
+            spans.reserve(remaining.len());
+            remaining.iter().try_for_each(|&meta| {
+                let (start, end) = decode_lazy_meta_into(payload, meta, &mut self.current)?;
+                spans.push(FrameSpan {
+                    start,
+                    end,
+                    bounds: meta.bounds(),
+                });
+                Ok(())
+            })
+        };
+        if let Err(error) = decode_result {
+            self.clear_active_block();
+            self.set_bounds(None);
+            return Err(error);
+        }
+        self.block_last = remaining.last().map(|meta| meta.header.last);
+        self.position = 0;
+        self.activate_frame(0);
         Ok(())
     }
 
@@ -3229,11 +3304,14 @@ impl<'a> TermPostingStream<'a> {
         let encoded = self.encoded;
         let mut buffer = encoded.borrow_mut();
         let identity = (block.offset, block.length, block.checksum);
-        let dictionary = if buffer.block == Some(identity) {
-            buffer
-                .dictionary
-                .as_deref()
-                .expect("validated block has a dictionary")
+        let (dictionary, reloaded) = if buffer.block == Some(identity) {
+            (
+                buffer
+                    .dictionary
+                    .as_deref()
+                    .expect("validated block has a dictionary"),
+                false,
+            )
         } else {
             let (dictionary, bytes_read) = buffer.read_cached(
                 self.projection,
@@ -3243,10 +3321,17 @@ impl<'a> TermPostingStream<'a> {
                 self.context,
             )?;
             self.bytes_read = self.bytes_read.saturating_add(bytes_read);
-            dictionary
+            (dictionary, bytes_read > 0)
         };
         let storage = dictionary.as_fst().as_inner();
         let payload = &storage.bytes[storage.payload_start..];
+        if reloaded {
+            // A cache eviction forced a full physical block re-read and
+            // verification. Materialize the remaining frames of this block
+            // within the already-admitted workspace so partial cache residency
+            // or dynamic reclamation can cause at most one reload per block.
+            return self.materialize_remaining_lazy_frames(payload, frame_index);
+        }
         self.decode_lazy_frame_from_payload(payload, frame_index)
     }
 
@@ -3362,10 +3447,12 @@ impl<'a> TermPostingStream<'a> {
                     }
                 }
             }
-            let remaining_frames = self
-                .lazy_frames
-                .len()
-                .saturating_sub(self.frame_index.saturating_add(1));
+            let active_len = if self.lazy_block.is_some() {
+                self.lazy_frames.len()
+            } else {
+                self.frames.len()
+            };
+            let remaining_frames = active_len.saturating_sub(self.frame_index.saturating_add(1));
             self.blocks_skipped = self
                 .blocks_skipped
                 .saturating_add(u64::try_from(remaining_frames).unwrap_or(u64::MAX));
@@ -3567,7 +3654,9 @@ impl<'a> TermPostingStream<'a> {
                     continue;
                 }
             }
-            let can_lazy = self.single_stream || self.shares_single_block || is_shared_cached;
+            let can_lazy = self.single_stream
+                || self.shares_single_block
+                || (self.allow_cached_lazy && is_shared_cached);
             if can_lazy {
                 self.frames.clear();
                 let run_key =

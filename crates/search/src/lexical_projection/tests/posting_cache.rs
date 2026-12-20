@@ -369,3 +369,272 @@ fn cache_limit_scales_up_to_8_mib_within_working_budget_headroom() {
     large.prepare_scoring(126 * 1024 * 1024, 128 * 1024 * 1024);
     assert_eq!(large.effective_limit_bytes(), 2 * 1024 * 1024);
 }
+
+/// Builds a two-block-separated multi-frame fixture where `"alpha"` and
+/// `"zeta"` live in distinct physical posting blocks (separated by filler
+/// terms) and appear in every document so their ordinals interleave across all
+/// `frame_count` 128-posting `LXP1` frames.
+fn partial_cache_two_block_reader(root: &Path, frame_count: usize) -> Arc<LexicalProjectionReader> {
+    let doc_count = frame_count * posting_codec::BLOCK_LEN;
+    let analyzer = SearchAnalyzerLexicon::default();
+    let alpha_tag = |prefix: &str, value: usize| -> String {
+        let a = (b'a' + ((value / (26 * 26)) % 26) as u8) as char;
+        let b = (b'a' + ((value / 26) % 26) as u8) as char;
+        let c = (b'a' + (value % 26) as u8) as char;
+        format!("{prefix}{a}{b}{c}")
+    };
+    let documents: Vec<_> = (0..doc_count)
+        .map(|index| {
+            // Pure-alphabetic filler pools (`m...` between `"alpha"` and
+            // `"zeta"`, `zz...` after `"zeta"`) avoid digit-prefixed tokens
+            // sorting ahead of `"alpha"` and keep `"alpha"` and `"zeta"` in
+            // two distinct single-block runs of comparable compressed size.
+            let extra = if index < 200 {
+                let mid = (0..18)
+                    .map(|slot| alpha_tag("mterm", index * 18 + slot))
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                let tail = if index < 150 {
+                    (0..16)
+                        .map(|slot| alpha_tag("zzterm", index * 16 + slot))
+                        .collect::<Vec<_>>()
+                        .join(" ")
+                } else {
+                    String::new()
+                };
+                format!(" {mid} {tail}")
+            } else {
+                String::new()
+            };
+            document(
+                &format!("doc-{index:05}"),
+                "",
+                &format!("alpha zeta{extra}"),
+            )
+        })
+        .collect();
+    let config = LexicalProjectionConfig {
+        target_block_bytes: NonZeroU64::new(224 * 1024).unwrap(),
+        max_block_bytes: NonZeroU64::new(512 * 1024).unwrap(),
+        pruning_min_postings: 128,
+        ..Default::default()
+    };
+    LexicalProjectionWriter::new(config)
+        .write(root, 1, None, 11, 13, documents.iter(), &analyzer)
+        .unwrap()
+}
+
+#[test]
+fn partial_cache_residency_bounds_full_block_reads_as_frame_count_grows() {
+    let terms = BTreeSet::from(["alpha".to_owned(), "zeta".to_owned()]);
+    let delta = LexicalMiniDelta::default();
+
+    for frame_count in [4usize, 16usize] {
+        let root = projection_root(&format!("partial-cache-residency-{frame_count}"));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        let reader = partial_cache_two_block_reader(&root, frame_count);
+
+        let alpha_blocks: Vec<_> = reader.posting_blocks("alpha").collect();
+        let zeta_blocks: Vec<_> = reader.posting_blocks("zeta").collect();
+        assert_eq!(
+            alpha_blocks.len(),
+            1,
+            "alpha should stay in one multi-frame block (frames={frame_count})"
+        );
+        assert_eq!(
+            zeta_blocks.len(),
+            1,
+            "zeta should stay in one multi-frame block (frames={frame_count})"
+        );
+        let block_a = alpha_blocks[0];
+        let block_b = zeta_blocks[0];
+        assert_ne!(
+            block_a.block_id, block_b.block_id,
+            "alpha and zeta must reside in distinct physical blocks"
+        );
+        let pair_bytes = block_a.length + block_b.length;
+        let max_single = block_a.length.max(block_b.length) as usize;
+        let sum_both = pair_bytes as usize;
+        // Pick a cache limit that fits either block individually (including
+        // `MAP_ENTRY_BYTES`) but cannot hold both blocks simultaneously.
+        let single_entry_need = max_single + MAP_ENTRY_BYTES + 256;
+        assert!(
+            single_entry_need < sum_both,
+            "fixture blocks must allow partial cache sizing: need={single_entry_need}, sum={sum_both}"
+        );
+        let partial_limit = (single_entry_need + sum_both) / 2;
+        let partial_working = partial_limit * 8;
+
+        // Verify the partial cache actually caches one block and evicts the other.
+        let probe_cache = PostingBlockCache::new(partial_working);
+        let mut probe_buf = PostingReadBuffer::default();
+        let (_, _, shared_a) = probe_buf
+            .read_cached_with_sharing(&reader, block_a, None, Some(&probe_cache), None)
+            .unwrap();
+        assert!(shared_a, "block A must fit in the partial cache");
+        assert!(probe_cache.get(&reader, block_a).is_some());
+        let (_, _, shared_b) = probe_buf
+            .read_cached_with_sharing(&reader, block_b, None, Some(&probe_cache), None)
+            .unwrap();
+        assert!(shared_b, "block B must fit in the partial cache");
+        assert!(
+            probe_cache.get(&reader, block_a).is_none(),
+            "inserting block B must evict block A under partial cache residency"
+        );
+        drop(probe_buf);
+        drop(probe_cache);
+
+        let stats = reader
+            .query_statistics(&terms, reader.config.max_term_bytes)
+            .unwrap();
+
+        // 1. Exhaustive scoring (`prune_blocks: false`) under partial cache vs
+        //    cache-disabled scoring.
+        let uncached_exhaustive = reader
+            .score_terms_with_stable_filter(
+                &terms,
+                ScoringInputs {
+                    delta: &delta,
+                    max_term_bytes: reader.config.max_term_bytes,
+                    retained_score_limit: Some(10),
+                    complete_candidate_limit: None,
+                    global_statistics: Some(&stats),
+                    prune_blocks: false,
+                    context: None,
+                    posting_cache: None,
+                },
+                |_| Ok(true),
+            )
+            .unwrap();
+        let partial_cache = PostingBlockCache::new(partial_working);
+        let cached_exhaustive = reader
+            .score_terms_with_stable_filter(
+                &terms,
+                ScoringInputs {
+                    delta: &delta,
+                    max_term_bytes: reader.config.max_term_bytes,
+                    retained_score_limit: Some(10),
+                    complete_candidate_limit: None,
+                    global_statistics: Some(&stats),
+                    prune_blocks: false,
+                    context: None,
+                    posting_cache: Some(&partial_cache),
+                },
+                |_| Ok(true),
+            )
+            .unwrap();
+        assert_eq!(
+            cached_exhaustive.report.scores,
+            uncached_exhaustive.report.scores
+        );
+        assert_eq!(
+            cached_exhaustive.report.matching_document_count,
+            uncached_exhaustive.report.matching_document_count
+        );
+        let exhaustive_posting_bytes =
+            cached_exhaustive.report.bytes_read - cached_exhaustive.report.document_bytes_read;
+        let exhaustive_reads_per_pair = exhaustive_posting_bytes as f64 / pair_bytes as f64;
+        assert!(
+            exhaustive_posting_bytes <= pair_bytes,
+            "partial-cache exhaustive scoring must not re-read blocks (frames={frame_count}, normalized={exhaustive_reads_per_pair:.2})"
+        );
+
+        // 2. Pruned scoring (`prune_blocks: true`, where uniform TF visits
+        //    every interleaved frame so streams start lazy and hit eviction on
+        //    frame 1) must switch the remaining run to eager on the first
+        //    reload, keeping normalized full-block reads <= 2.0 regardless of
+        //    frame count.
+        let uncached_pruned = reader
+            .score_terms_with_stable_filter(
+                &terms,
+                ScoringInputs {
+                    delta: &delta,
+                    max_term_bytes: reader.config.max_term_bytes,
+                    retained_score_limit: Some(10),
+                    complete_candidate_limit: None,
+                    global_statistics: Some(&stats),
+                    prune_blocks: true,
+                    context: None,
+                    posting_cache: None,
+                },
+                |_| Ok(true),
+            )
+            .unwrap();
+        let pruned_cache = PostingBlockCache::new(partial_working);
+        let cached_pruned = reader
+            .score_terms_with_stable_filter(
+                &terms,
+                ScoringInputs {
+                    delta: &delta,
+                    max_term_bytes: reader.config.max_term_bytes,
+                    retained_score_limit: Some(10),
+                    complete_candidate_limit: None,
+                    global_statistics: Some(&stats),
+                    prune_blocks: true,
+                    context: None,
+                    posting_cache: Some(&pruned_cache),
+                },
+                |_| Ok(true),
+            )
+            .unwrap();
+        assert_eq!(cached_pruned.report.scores, uncached_pruned.report.scores);
+        assert_eq!(
+            cached_pruned.report.matching_document_count,
+            uncached_pruned.report.matching_document_count
+        );
+        let pruned_posting_bytes =
+            cached_pruned.report.bytes_read - cached_pruned.report.document_bytes_read;
+        let pruned_reads_per_pair = pruned_posting_bytes as f64 / pair_bytes as f64;
+        assert!(
+            pruned_posting_bytes <= pair_bytes * 2,
+            "pruned partial-cache reload must switch to eager after first reload (frames={frame_count}, normalized={pruned_reads_per_pair:.2})"
+        );
+
+        // 3. Exhaustive scoring where the cache initially fits both blocks
+        //    (so both streams start lazy) and then loses cache residency
+        //    mid-query (modeling dynamic reclaimer eviction) must also bound
+        //    full-block reads to <= 2.0 per block across all frames.
+        let generous_cache = PostingBlockCache::new(16 * 1024 * 1024);
+        let evicted_once = std::cell::Cell::new(false);
+        let dynamic_eviction = reader
+            .score_terms_with_stable_filter(
+                &terms,
+                ScoringInputs {
+                    delta: &delta,
+                    max_term_bytes: reader.config.max_term_bytes,
+                    retained_score_limit: Some(10),
+                    complete_candidate_limit: None,
+                    global_statistics: Some(&stats),
+                    prune_blocks: false,
+                    context: None,
+                    posting_cache: Some(&generous_cache),
+                },
+                |_| {
+                    if !evicted_once.replace(true) {
+                        generous_cache.clear();
+                    }
+                    Ok(true)
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            dynamic_eviction.report.scores,
+            uncached_exhaustive.report.scores
+        );
+        assert_eq!(
+            dynamic_eviction.report.matching_document_count,
+            uncached_exhaustive.report.matching_document_count
+        );
+        let dynamic_posting_bytes =
+            dynamic_eviction.report.bytes_read - dynamic_eviction.report.document_bytes_read;
+        let dynamic_reads_per_pair = dynamic_posting_bytes as f64 / pair_bytes as f64;
+        assert!(
+            dynamic_posting_bytes <= pair_bytes * 2,
+            "mid-query eviction must bound reloads to at most one per block (frames={frame_count}, normalized={dynamic_reads_per_pair:.2})"
+        );
+
+        drop(reader);
+        fs::remove_dir_all(root).unwrap();
+    }
+}
