@@ -304,32 +304,10 @@ pub(super) fn replace_control(
         )
     };
     if result < 0 {
-        Err(CopyChildError::plain(ntstatus_to_io_error(result)))
+        Err(ntstatus_to_io_error(result))
     } else {
-        Ok(false)
+        Ok(())
     }
-}
-
-pub(super) fn remove_copied_child_staging(
-    _root: &std::fs::File,
-    _name: ChildName<'_>,
-    _identity: &mut CopiedLinkIdentity,
-) -> io::Result<()> {
-    Err(io::Error::new(
-        io::ErrorKind::Unsupported,
-        "copied link staging removal is only used on Unix copy-fallback platforms",
-    ))
-}
-
-pub(super) fn matches_copied_child_file(
-    _root: &std::fs::File,
-    _name: ChildName<'_>,
-    _file: &std::fs::File,
-) -> io::Result<bool> {
-    Err(io::Error::new(
-        io::ErrorKind::Unsupported,
-        "copied link verification is only used on Unix copy-fallback platforms",
-    ))
 }
 
 pub(super) fn open_root(path: &Path) -> io::Result<std::fs::File> {
