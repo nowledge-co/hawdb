@@ -5075,10 +5075,20 @@ impl RelationalState {
             if !definition.role.is_unique() {
                 continue;
             }
+            let logical_key = if change.index_key.0.len() == definition.columns.len() {
+                change.index_key.clone()
+            } else if change.index_key.0.len() > definition.columns.len() {
+                RelationalKey(change.index_key.0[..definition.columns.len()].to_vec())
+            } else {
+                return Err(RelationalError::Corruption(format!(
+                    "authoritative index change {}.{} has an invalid physical key width",
+                    change.table, change.index
+                )));
+            };
             probes.insert(RelationalSparseIndexProbe {
                 table: change.table.clone(),
                 index: change.index.clone(),
-                index_key: change.index_key.clone(),
+                index_key: logical_key.clone(),
             });
             if change.kind != RelationalIndexChangeKind::Delete {
                 continue;
@@ -5091,7 +5101,7 @@ impl RelationalState {
                         probes.insert(RelationalSparseIndexProbe {
                             table: referencing_schema.name.clone(),
                             index: relational_foreign_key_index_name(ordinal),
-                            index_key: change.index_key.clone(),
+                            index_key: logical_key.clone(),
                         });
                     }
                 }
@@ -7881,6 +7891,7 @@ fn apply_transaction_inner(
                 .expect("authoritative constraints require index change capture")
                 .changes()?;
             constraints::validate_authoritative_constraints(
+                state,
                 &next,
                 &changed_keys,
                 changes,

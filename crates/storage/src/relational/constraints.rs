@@ -219,6 +219,7 @@ pub(super) fn authoritative_conflict_primary_key(
 }
 
 pub(super) fn validate_authoritative_constraints(
+    previous: &RelationalState,
     next: &RelationalState,
     changed_keys: &BTreeMap<String, BTreeSet<RelationalKey>>,
     changes: &[RelationalIndexChange],
@@ -267,10 +268,17 @@ pub(super) fn validate_authoritative_constraints(
             }
         }
     }
-    validate_authoritative_foreign_keys(next, changed_keys, &transaction_overlay, constraint_index)
+    validate_authoritative_foreign_keys(
+        previous,
+        next,
+        changed_keys,
+        &transaction_overlay,
+        constraint_index,
+    )
 }
 
 fn validate_authoritative_foreign_keys(
+    previous: &RelationalState,
     next: &RelationalState,
     changed_keys: &BTreeMap<String, BTreeSet<RelationalKey>>,
     transaction_overlay: &TransactionConstraintOverlay,
@@ -311,6 +319,12 @@ fn validate_authoritative_foreign_keys(
                     let Some(row) = segment.rows.get(primary_key) else {
                         continue;
                     };
+                    // Row-change capture and sparse constraint probing skip keys whose
+                    // net row value did not change across the transaction; skip them
+                    // here as well so sparse staging never probes an unhydrated parent.
+                    if previous.row(&schema.name, primary_key) == Some(row) {
+                        continue;
+                    }
                     let key = row_key(row, &local_positions);
                     if key_contains_null(&key) {
                         continue;
