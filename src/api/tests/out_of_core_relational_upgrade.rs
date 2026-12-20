@@ -19,7 +19,9 @@
 //! headroom drain fallback.
 
 use super::*;
-use crate::{SchemaMigration, SchemaMigrationRegistry};
+use crate::{
+    ConcurrentDatabase, ConcurrentTransactionOptions, SchemaMigration, SchemaMigrationRegistry,
+};
 use hawdb_storage::config::{RelationalIndexMode, StorageResidencyMode};
 use hawdb_storage::relational::RelationalIndexChangeCaptureLimits;
 use std::num::NonZeroUsize;
@@ -644,5 +646,275 @@ fn interrupted_upgrade_and_auto_residency_boundaries_hold() {
         );
     }
 
+    let _ = std::fs::remove_dir_all(path);
+}
+
+#[test]
+fn out_of_core_authoritative_noop_update_upsert_and_roundtrip_preserve_fk_integrity() {
+    let path = unique_test_dir("authoritative_noop_fk_integrity");
+    let registry = SchemaMigrationRegistry::new(
+        "test.content_store_fk",
+        [SchemaMigration::new(
+            1,
+            "content_store_v1",
+            [
+                "CREATE TABLE content_documents (content_doc_id TEXT PRIMARY KEY, owner_kind TEXT NOT NULL, owner_id TEXT NOT NULL, space_id TEXT NOT NULL DEFAULT 'default', UNIQUE (owner_kind, owner_id))",
+                "CREATE TABLE thread_messages (content_message_id TEXT PRIMARY KEY, thread_storage_id TEXT NOT NULL, content_doc_id TEXT NOT NULL REFERENCES content_documents(content_doc_id), space_id TEXT NOT NULL DEFAULT 'default')",
+                "CREATE TABLE content_anchors (anchor_id TEXT PRIMARY KEY, content_doc_id TEXT NOT NULL REFERENCES content_documents(content_doc_id))",
+                "CREATE INDEX idx_thread_messages_space ON thread_messages (space_id, thread_storage_id)",
+            ],
+        )],
+    );
+    {
+        let mut db = Database::open(&path).unwrap();
+        db.apply_schema_migration_registry(&registry).unwrap();
+        db.query("CREATE (t:Thread {id: 'thread-a', space_id: 'default'})")
+            .unwrap();
+    }
+
+    let db = ConcurrentDatabase::new(
+        Database::open_with_config(&path, out_of_core_authoritative_config(false)).unwrap(),
+    );
+
+    // Seed parent + FK child in live overlay (no checkpoint).
+    {
+        let mut tx = db
+            .begin_transaction(ConcurrentTransactionOptions::default())
+            .unwrap();
+        tx.query_sql_with_params(
+            "INSERT INTO content_documents (content_doc_id, owner_kind, owner_id, space_id) \
+             VALUES ($1, $2, $3, $4) \
+             ON CONFLICT (owner_kind, owner_id) DO UPDATE SET space_id = EXCLUDED.space_id",
+            &[
+                Value::String("thread_msgdoc_thread-a".into()),
+                Value::String("thread".into()),
+                Value::String("thread-a".into()),
+                Value::String("default".into()),
+            ],
+        )
+        .unwrap();
+        tx.query_sql_with_params(
+            "INSERT INTO thread_messages (content_message_id, thread_storage_id, content_doc_id, space_id) \
+             VALUES ($1, $2, $3, $4)",
+            &[
+                Value::String("cm-1".into()),
+                Value::String("thread-a".into()),
+                Value::String("thread_msgdoc_thread-a".into()),
+                Value::String("default".into()),
+            ],
+        )
+        .unwrap();
+        tx.commit().unwrap();
+    }
+
+    // 1. No-op UPDATE on FK child (space_id stays 'default') without touching parent.
+    {
+        let mut tx = db
+            .begin_transaction(ConcurrentTransactionOptions::default())
+            .unwrap();
+        let res = tx
+            .query_sql_with_params(
+                "UPDATE thread_messages SET space_id = $1 WHERE thread_storage_id = $2",
+                &[
+                    Value::String("default".into()),
+                    Value::String("thread-a".into()),
+                ],
+            )
+            .unwrap();
+        assert!(res.rows.is_empty());
+        tx.commit().unwrap();
+    }
+
+    // 2. No-op ON CONFLICT DO UPDATE on both parent and FK child.
+    {
+        let mut tx = db
+            .begin_transaction(ConcurrentTransactionOptions::default())
+            .unwrap();
+        tx.query_sql_with_params(
+            "INSERT INTO content_documents (content_doc_id, owner_kind, owner_id, space_id) \
+             VALUES ($1, $2, $3, $4) \
+             ON CONFLICT (owner_kind, owner_id) DO UPDATE SET space_id = EXCLUDED.space_id",
+            &[
+                Value::String("thread_msgdoc_thread-a".into()),
+                Value::String("thread".into()),
+                Value::String("thread-a".into()),
+                Value::String("default".into()),
+            ],
+        )
+        .unwrap();
+        tx.query_sql_with_params(
+            "INSERT INTO thread_messages (content_message_id, thread_storage_id, content_doc_id, space_id) \
+             VALUES ($1, $2, $3, $4) \
+             ON CONFLICT (content_message_id) DO UPDATE SET space_id = EXCLUDED.space_id",
+            &[
+                Value::String("cm-1".into()),
+                Value::String("thread-a".into()),
+                Value::String("thread_msgdoc_thread-a".into()),
+                Value::String("default".into()),
+            ],
+        )
+        .unwrap();
+        tx.commit().unwrap();
+    }
+
+    // 3. Multi-statement roundtrip ('default' -> 'space-b' -> 'default') on FK child in one txn.
+    {
+        let mut tx = db
+            .begin_transaction(ConcurrentTransactionOptions::default())
+            .unwrap();
+        tx.query_sql(
+            "UPDATE thread_messages SET space_id = 'space-b' WHERE thread_storage_id = 'thread-a'",
+        )
+        .unwrap();
+        tx.query_sql(
+            "UPDATE thread_messages SET space_id = 'default' WHERE thread_storage_id = 'thread-a'",
+        )
+        .unwrap();
+        tx.commit().unwrap();
+    }
+
+    // 4. Genuine FK violation (deleting parent while child still references it) still fails cleanly.
+    {
+        let mut tx = db
+            .begin_transaction(ConcurrentTransactionOptions::default())
+            .unwrap();
+        let error = tx
+            .query_sql(
+                "DELETE FROM content_documents WHERE content_doc_id = 'thread_msgdoc_thread-a'",
+            )
+            .unwrap_err();
+        assert_eq!(
+            error.relational_error_kind(),
+            Some(hawdb_core::RelationalErrorKind::Constraint),
+            "expected relational Constraint error deleting referenced parent, got {error:?}"
+        );
+        tx.rollback();
+    }
+
+    // 5. Real space move + anchor insert + delete cascade sequence succeeds cleanly.
+    {
+        let mut tx = db
+            .begin_transaction(ConcurrentTransactionOptions::default())
+            .unwrap();
+        tx.query_sql(
+            "UPDATE content_documents SET space_id = 'space-b' WHERE content_doc_id = 'thread_msgdoc_thread-a'",
+        )
+        .unwrap();
+        tx.query_sql(
+            "UPDATE thread_messages SET space_id = 'space-b' WHERE thread_storage_id = 'thread-a'",
+        )
+        .unwrap();
+        tx.query("MATCH (t:Thread {id: 'thread-a'}) SET t.space_id = 'space-b'")
+            .unwrap();
+        tx.query_sql(
+            "INSERT INTO content_anchors (anchor_id, content_doc_id) VALUES ('anchor-1', 'thread_msgdoc_thread-a')",
+        )
+        .unwrap();
+        tx.commit().unwrap();
+    }
+    {
+        let mut tx = db
+            .begin_transaction(ConcurrentTransactionOptions::default())
+            .unwrap();
+        tx.query_sql("DELETE FROM content_anchors WHERE content_doc_id = 'thread_msgdoc_thread-a'")
+            .unwrap();
+        tx.query_sql("DELETE FROM thread_messages WHERE thread_storage_id = 'thread-a'")
+            .unwrap();
+        tx.query_sql(
+            "DELETE FROM content_documents WHERE content_doc_id = 'thread_msgdoc_thread-a'",
+        )
+        .unwrap();
+        tx.commit().unwrap();
+    }
+
+    drop(db);
+    let _ = std::fs::remove_dir_all(path);
+}
+
+#[test]
+fn out_of_core_authoritative_covering_unique_index_and_in_tx_ddl_contract() {
+    let path = unique_test_dir("authoritative_covering_unique_and_ddl");
+    let initial_registry = SchemaMigrationRegistry::new(
+        "test.covering_unique",
+        [SchemaMigration::new(
+            1,
+            "create_users",
+            [
+                "CREATE TABLE users (id BIGINT PRIMARY KEY, email TEXT NOT NULL, note TEXT NOT NULL)",
+                "CREATE UNIQUE INDEX users_email_cov ON users (email) INCLUDE (note)",
+            ],
+        )],
+    );
+    {
+        let mut db = Database::open(&path).unwrap();
+        db.apply_schema_migration_registry(&initial_registry)
+            .unwrap();
+        db.query_sql("INSERT INTO users (id, email, note) VALUES (1, 'a@example.com', 'old')")
+            .unwrap();
+        db.checkpoint().unwrap();
+    }
+
+    let mut db =
+        Database::open_with_config(&path, out_of_core_authoritative_config(false)).unwrap();
+
+    // Duplicate logical key with a different INCLUDE payload must fail as ConstraintViolation.
+    let dup = db
+        .query_sql("INSERT INTO users (id, email, note) VALUES (2, 'a@example.com', 'new')")
+        .unwrap_err();
+    assert_eq!(
+        dup.relational_error_kind(),
+        Some(hawdb_core::RelationalErrorKind::Constraint),
+        "expected relational Constraint error on covering unique index, got {dup:?}"
+    );
+
+    // Payload-only update on covering unique index succeeds and remains readable.
+    db.query_sql("UPDATE users SET note = 'updated' WHERE id = 1")
+        .unwrap();
+    let row = db
+        .query_sql("SELECT note FROM users WHERE email = 'a@example.com'")
+        .unwrap();
+    assert_eq!(row.rows[0]["note"], Value::String("updated".to_string()));
+
+    // In-transaction DDL is explicitly rejected under OutOfCore + Authoritative sparse live staging.
+    {
+        let mut tx = db.begin_transaction().unwrap();
+        let ddl_err = tx
+            .query_sql("CREATE TABLE shared_probe (id BIGINT PRIMARY KEY)")
+            .unwrap_err();
+        assert!(
+            matches!(ddl_err, HawDBError::Execution(_))
+                && ddl_err.to_string().contains(
+                    "sparse relational live staging rejects schema-changing transactions"
+                ),
+            "unexpected in-tx DDL error: {ddl_err:?}"
+        );
+        tx.rollback();
+    }
+
+    // Supported DDL path under OutOfCore + Authoritative uses SchemaMigrationRegistry.
+    let v2_registry = SchemaMigrationRegistry::new(
+        "test.covering_unique",
+        [
+            SchemaMigration::new(
+                1,
+                "create_users",
+                [
+                    "CREATE TABLE users (id BIGINT PRIMARY KEY, email TEXT NOT NULL, note TEXT NOT NULL)",
+                    "CREATE UNIQUE INDEX users_email_cov ON users (email) INCLUDE (note)",
+                ],
+            ),
+            SchemaMigration::new(
+                2,
+                "create_shared_probe",
+                ["CREATE TABLE shared_probe (id BIGINT PRIMARY KEY)"],
+            ),
+        ],
+    );
+    let report = db.apply_schema_migration_registry(&v2_registry).unwrap();
+    assert_eq!(report.applied_versions, vec![2]);
+    db.query_sql("INSERT INTO shared_probe (id) VALUES (42)")
+        .unwrap();
+
+    drop(db);
     let _ = std::fs::remove_dir_all(path);
 }
