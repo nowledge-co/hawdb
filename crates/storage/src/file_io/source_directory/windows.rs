@@ -172,7 +172,7 @@ pub(super) fn link_child_new(
 pub(super) fn remove_copied_child_staging(
     _root: &std::fs::File,
     _name: ChildName<'_>,
-    _expected_identity: crate::native_file_identity::NativeIdentity,
+    _identity: &mut CopiedLinkIdentity,
 ) -> io::Result<()> {
     Err(io::Error::new(
         io::ErrorKind::Unsupported,
@@ -313,7 +313,7 @@ pub(super) fn replace_control(
 pub(super) fn remove_copied_child_staging(
     _root: &std::fs::File,
     _name: ChildName<'_>,
-    _expected_identity: crate::native_file_identity::NativeIdentity,
+    _identity: &mut CopiedLinkIdentity,
 ) -> io::Result<()> {
     Err(io::Error::new(
         io::ErrorKind::Unsupported,

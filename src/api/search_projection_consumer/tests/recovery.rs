@@ -766,6 +766,7 @@ fn registered_stationary_android_copy_fallback_failed_unlink_retries_custody_and
             fail_sync: true,
             fail_rename: false,
             fail_unlinks: 2,
+            ..Default::default()
         },
         || {
             db.create_search_projection_consumer(
@@ -852,6 +853,68 @@ fn registered_stationary_android_copy_fallback_failed_unlink_retries_custody_and
     let consumer = db
         .open_or_create_search_projection_consumer(
             id("android-fallback"),
+            &path,
+            options(100),
+            initialize,
+        )
+        .unwrap();
+    assert_eq!(consumer.search_index().unwrap().document_count(), 1);
+    assert!(db
+        .runtime
+        .get()
+        .unwrap()
+        .projection_consumers
+        .recovery
+        .is_empty());
+}
+
+#[cfg(all(target_os = "linux", feature = "test-support"))]
+#[test]
+fn registered_stationary_android_copy_fallback_identity_and_unlink_failure_recovers_on_retry() {
+    let fixture = Fixture::new();
+    let mut db = fixture.database();
+    append(&mut db, 1);
+    let path = fixture.0.join("projection");
+
+    let error = hawdb_storage::file_io::SourceDirectory::with_linux_copy_link_fallback(
+        hawdb_storage::file_io::LinuxCopyLinkFaultPlan {
+            fail_identities: 1,
+            fail_unlinks: 2,
+            ..Default::default()
+        },
+        || {
+            db.create_search_projection_consumer(
+                id("android-identity-fallback"),
+                &path,
+                options(100),
+                initialize,
+            )
+        },
+    )
+    .unwrap()
+    .unwrap_err();
+    assert!(
+        error.to_string().contains("staging cleanup failed"),
+        "failed cleanup must be surfaced: {error}"
+    );
+    assert_eq!(
+        db.runtime
+            .get()
+            .unwrap()
+            .projection_consumers
+            .recovery
+            .len(),
+        1
+    );
+    assert!(!path
+        .join("search_projection.out_of_core.manifest.hawdb")
+        .exists());
+
+    // Once I/O recovers, retry resolves identity from the held descriptor,
+    // removes the exact staged file, retires the unsealed birth, and succeeds.
+    let consumer = db
+        .open_or_create_search_projection_consumer(
+            id("android-identity-fallback"),
             &path,
             options(100),
             initialize,

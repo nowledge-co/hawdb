@@ -33,7 +33,10 @@ pub(crate) fn of_metadata(metadata: &std::fs::Metadata) -> NativeIdentity {
     }
 }
 
-#[cfg(unix)]
+#[cfg(any(
+    target_os = "android",
+    all(any(test, feature = "test-support"), target_os = "linux")
+))]
 pub(crate) fn of_unix_dev_ino(dev: impl Into<i128>, ino: impl Into<u128>) -> NativeIdentity {
     NativeIdentity {
         volume: dev.into() as u64,
