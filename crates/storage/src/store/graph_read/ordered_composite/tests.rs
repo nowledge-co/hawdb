@@ -190,3 +190,178 @@ fn ordered_composite_pages_merge_base_and_delta_on_each_retained_view() {
     drop(store);
     std::fs::remove_dir_all(path).unwrap();
 }
+
+#[test]
+fn ordered_composite_large_prefix_shares_borrowed_bounds_under_tight_scratch_cap() {
+    use crate::read_view::{GraphReadAllocation, GraphReadAllocator};
+    use std::cell::Cell;
+    use std::rc::Rc;
+
+    fn memory_budget_error(requested: usize, budget: usize) -> HawDBError {
+        HawDBError::ResourceBudgetExceeded(Box::new(hawdb_core::ResourceBudgetError {
+            resource: hawdb_core::ResourceBudgetKind::MemoryBytes,
+            scope: hawdb_core::ResourceBudgetScope::Query,
+            owner: "test_ordered_composite_admission".to_string(),
+            memory_class: Some("scratch"),
+            requested: requested as u64,
+            used: requested as u64,
+            budget: budget as u64,
+            budget_option: "test_cap",
+            message: format!("memory budget exceeded: {requested} > {budget}"),
+            retryable: false,
+        }))
+    }
+
+    struct Tracked {
+        bytes: usize,
+        cap: usize,
+        live: Rc<Cell<usize>>,
+        peak: Rc<Cell<usize>>,
+    }
+    impl Drop for Tracked {
+        fn drop(&mut self) {
+            self.live.set(self.live.get() - self.bytes);
+        }
+    }
+    impl GraphReadAllocation for Tracked {
+        fn bytes(&self) -> usize {
+            self.bytes
+        }
+
+        fn grow(&mut self, additional: usize) -> Result<()> {
+            let next = self.live.get().saturating_add(additional);
+            if next > self.cap {
+                return Err(memory_budget_error(next, self.cap));
+            }
+            self.live.set(next);
+            if next > self.peak.get() {
+                self.peak.set(next);
+            }
+            self.bytes = self.bytes.saturating_add(additional);
+            Ok(())
+        }
+    }
+
+    let mut catalog = Catalog::default();
+    let mut store = GraphStore::default();
+    store
+        .create_composite_property_index(
+            &mut catalog,
+            "Item",
+            &["kind".into(), "rank".into(), "id".into()],
+        )
+        .unwrap();
+    let large_prefix = "p".repeat(16 * 1024);
+    for rank in [1i64, 2, 3] {
+        store
+            .create_node(
+                &mut catalog,
+                "Item",
+                BTreeMap::from([
+                    ("kind".into(), Value::String(large_prefix.clone())),
+                    ("rank".into(), Value::Int(rank)),
+                    ("id".into(), Value::String(format!("id-{rank}"))),
+                ]),
+            )
+            .unwrap();
+    }
+    let label = catalog.label_id("Item").unwrap();
+    let props = BTreeSet::from(["kind".to_string(), "rank".to_string(), "id".to_string()]);
+
+    for descending in [false, true] {
+        let seek = CompositeOrderedSeek {
+            index_properties: vec!["kind".into(), "rank".into(), "id".into()],
+            equality_prefix: vec![("kind".into(), Value::String(large_prefix.clone()))],
+            descending,
+            after: None,
+        };
+        let key_charge = key_bytes(&seek);
+
+        // Tight cap below key_bytes refuses before emitting any row.
+        let live = Rc::new(Cell::new(0usize));
+        let peak = Rc::new(Cell::new(0usize));
+        let live_alloc = Rc::clone(&live);
+        let peak_alloc = Rc::clone(&peak);
+        let deny_cap = key_charge - 1;
+        let mut deny = move |bytes: usize| -> Result<Box<dyn GraphReadAllocation>> {
+            let next = live_alloc.get().saturating_add(bytes);
+            if next > deny_cap {
+                return Err(memory_budget_error(next, deny_cap));
+            }
+            live_alloc.set(next);
+            if next > peak_alloc.get() {
+                peak_alloc.set(next);
+            }
+            Ok(Box::new(Tracked {
+                bytes,
+                cap: deny_cap,
+                live: Rc::clone(&live_alloc),
+                peak: Rc::clone(&peak_alloc),
+            }))
+        };
+        let mut allocator = GraphReadAllocator::new(&mut deny, None);
+        let admission = ProjectionAdmission::new(&mut allocator);
+        let result = store.visit_projected_nodes_by_composite_order_with_admission(
+            label,
+            &seek,
+            Some(&props),
+            &admission,
+            |_| GraphScanControl::Continue,
+        );
+        let err = admission.finish(result);
+        assert!(
+            matches!(err, Err(HawDBError::ResourceBudgetExceeded(_))),
+            "expected ResourceBudgetExceeded, got {err:?}"
+        );
+        assert_eq!(live.get(), 0);
+
+        // Cap sized for key_bytes + one projected row (without a second prefix clone) succeeds.
+        let tight_ok_cap = key_charge + large_prefix.len() + 4096;
+        let live = Rc::new(Cell::new(0usize));
+        let peak = Rc::new(Cell::new(0usize));
+        let live_alloc = Rc::clone(&live);
+        let peak_alloc = Rc::clone(&peak);
+        let mut admit = move |bytes: usize| -> Result<Box<dyn GraphReadAllocation>> {
+            let next = live_alloc.get().saturating_add(bytes);
+            if next > tight_ok_cap {
+                return Err(memory_budget_error(next, tight_ok_cap));
+            }
+            live_alloc.set(next);
+            if next > peak_alloc.get() {
+                peak_alloc.set(next);
+            }
+            Ok(Box::new(Tracked {
+                bytes,
+                cap: tight_ok_cap,
+                live: Rc::clone(&live_alloc),
+                peak: Rc::clone(&peak_alloc),
+            }))
+        };
+        let mut allocator = GraphReadAllocator::new(&mut admit, None);
+        let admission = ProjectionAdmission::new(&mut allocator);
+        let mut ranks = Vec::new();
+        let control = store
+            .visit_projected_nodes_by_composite_order_with_admission(
+                label,
+                &seek,
+                Some(&props),
+                &admission,
+                |projected| {
+                    if let Some(Value::Int(rank)) = projected.node.properties.get("rank") {
+                        ranks.push(*rank);
+                    }
+                    GraphScanControl::Continue
+                },
+            )
+            .unwrap();
+        assert_eq!(control, GraphScanControl::Continue);
+        let expected = if descending {
+            vec![3, 2, 1]
+        } else {
+            vec![1, 2, 3]
+        };
+        assert_eq!(ranks, expected);
+        assert_eq!(live.get(), 0);
+        assert!(peak.get() <= tight_ok_cap);
+    }
+}

@@ -268,13 +268,13 @@ pub fn index_samples_with_work_context(
     composite_property_index: &CompositePropertyIndex,
     work: &CheckpointWorkContext,
 ) -> Result<BTreeMap<IndexId, IndexStatisticsSample>, CheckpointWorkError> {
-    let mut _comparisons = 0_u64;
+    let mut visited = 0_u64;
     index_samples_with_work_context_counted(
         catalog,
         property_index,
         composite_property_index,
         work,
-        &mut _comparisons,
+        &mut visited,
     )
 }
 
@@ -283,7 +283,7 @@ pub(crate) fn index_samples_with_work_context_counted(
     property_index: &NodePropertyIndex,
     composite_property_index: &CompositePropertyIndex,
     work: &CheckpointWorkContext,
-    composite_schema_comparisons: &mut u64,
+    composite_entries_visited: &mut u64,
 ) -> Result<BTreeMap<IndexId, IndexStatisticsSample>, CheckpointWorkError> {
     let mut samples = BTreeMap::new();
     let mut scalar_groups = BTreeMap::<(LabelId, &str), Vec<IndexId>>::new();
@@ -317,61 +317,32 @@ pub(crate) fn index_samples_with_work_context_counted(
             unit.finish();
         }
     }
-
-    let mut composite_groups =
-        BTreeMap::<(LabelId, Option<&str>), Vec<(IndexId, &[String])>>::new();
-    for index in catalog.composite_property_indexes() {
+    let mut composite_groups = BTreeMap::<(LabelId, Arc<[String]>), Vec<IndexId>>::new();
+    for (index, schema) in catalog.composite_property_indexes_with_schemas() {
         let unit = work.start_unit()?;
-        let first_property = index.properties.first().map(String::as_str);
         composite_groups
-            .entry((index.label_id, first_property))
+            .entry((index.label_id, Arc::clone(schema)))
             .or_default()
-            .push((index.id, index.properties.as_slice()));
+            .push(index.id);
         unit.finish();
     }
-    for ((label_id, first_property), group_indexes) in composite_groups {
-        let mut counts = vec![(0_u64, 0_u64); group_indexes.len()];
-        let mut trie = CompositeSchemaTrie::default();
-        for (slot, (_, properties)) in group_indexes.iter().enumerate() {
+    for ((label_id, schema), index_ids) in composite_groups {
+        let (first, last) = composite_property_index_schema_bounds(label_id, schema);
+        let mut size = 0_u64;
+        let mut unique = 0_u64;
+        for (_, ids) in
+            composite_property_index.range_bounds(Bound::Included(&first), Bound::Excluded(&last))
+        {
             let unit = work.start_unit()?;
-            trie.insert(properties, slot);
+            *composite_entries_visited = composite_entries_visited.saturating_add(1);
+            size = size.saturating_add(ids.len() as u64);
+            unique = unique.saturating_add(1);
             unit.finish();
         }
-        let mut visit_entry = |key: &[(String, Value)],
-                               posting_len: usize|
-         -> Result<(), CheckpointWorkError> {
+        let sample = IndexStatisticsSample::exact(size, unique);
+        for index_id in index_ids {
             let unit = work.start_unit()?;
-            unit.finish();
-            let slots = trie.lookup_with_work_context(key, work, composite_schema_comparisons)?;
-            for &slot in slots {
-                let unit = work.start_unit()?;
-                let (size, unique) = &mut counts[slot];
-                *size = size.saturating_add(posting_len as u64);
-                *unique = unique.saturating_add(1);
-                unit.finish();
-            }
-            Ok(())
-        };
-        if let Some(first_property) = first_property {
-            let (first, last) =
-                composite_property_index_first_property_bounds(label_id, first_property);
-            for ((_, key), ids) in composite_property_index
-                .range_bounds(Bound::Included(&first), Bound::Excluded(&last))
-            {
-                visit_entry(key, ids.len())?;
-            }
-        } else {
-            let (first, upper) = composite_property_index_label_bounds(label_id);
-            let upper_bound = upper.as_ref().map_or(Bound::Unbounded, Bound::Excluded);
-            for ((_, key), ids) in
-                composite_property_index.range_bounds(Bound::Included(&first), upper_bound)
-            {
-                visit_entry(key, ids.len())?;
-            }
-        }
-        for ((index_id, _), (size, unique)) in group_indexes.into_iter().zip(counts) {
-            let unit = work.start_unit()?;
-            samples.insert(index_id, IndexStatisticsSample::exact(size, unique));
+            samples.insert(index_id, sample);
             unit.finish();
         }
     }

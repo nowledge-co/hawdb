@@ -363,6 +363,12 @@ impl CowPageWeight for Value {
     }
 }
 
+impl CowPageWeight for crate::graph_index::CompositePropertyKey {
+    fn cow_page_bytes(&self) -> usize {
+        std::mem::size_of::<Self>().saturating_add(self.values.cow_page_bytes())
+    }
+}
+
 impl<T: CowPageWeight> CowPageWeight for Vec<T> {
     fn cow_page_bytes(&self) -> usize {
         std::mem::size_of::<Self>().saturating_add(
@@ -841,6 +847,36 @@ impl<K: Ord, V> CowSegmentedMap<K, V> {
                 ),
             }
         }
+    }
+
+    /// Borrow an ordered key interval defined by monotone lower/upper predicates
+    /// (`ge_lower` transitions false -> true, `le_upper` transitions true -> false).
+    /// Jumps directly to overlapping segments in `O(log segments)` and supports
+    /// both ascending and descending iteration.
+    pub(crate) fn range_by<'a>(
+        &'a self,
+        ge_lower: impl Fn(&K) -> bool + 'a,
+        le_upper: impl Fn(&K) -> bool + 'a,
+    ) -> impl DoubleEndedIterator<Item = (&'a K, &'a V)> + 'a {
+        let start = self.segments.partition_point(|segment| {
+            segment
+                .last_key_value()
+                .is_some_and(|(key, _)| !ge_lower(key))
+        });
+        let end = self.segments.partition_point(|segment| {
+            segment
+                .first_key_value()
+                .is_some_and(|(key, _)| le_upper(key))
+        });
+        let slice = if start < end {
+            &self.segments[start..end]
+        } else {
+            &[]
+        };
+        slice
+            .iter()
+            .flat_map(|segment| segment.iter())
+            .filter(move |(key, _)| ge_lower(key) && le_upper(key))
     }
 
     /// Seek the next captured record without visiting completed pages.

@@ -20,6 +20,25 @@ use std::collections::{btree_map, btree_set, BTreeMap, BTreeSet};
 use std::iter::{FusedIterator, Peekable};
 use std::sync::{Arc, OnceLock};
 
+/// Composite property-index entry key partitioned by shared property-name schema
+/// (`Arc<[String]>`) followed by the tuple of indexed `Value`s.
+///
+/// Storing `properties` in a shared `Arc<[String]>` eliminates per-write
+/// property-name `String` clones, and ordering `properties` ahead of `values`
+/// keeps all entries of each composite index in one contiguous, non-interleaving
+/// B-tree range.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub struct CompositePropertyKey {
+    pub properties: Arc<[String]>,
+    pub values: Vec<Value>,
+}
+
+impl CompositePropertyKey {
+    pub fn new(properties: Arc<[String]>, values: Vec<Value>) -> Self {
+        Self { properties, values }
+    }
+}
+
 pub const PROPERTY_POSTING_PIVOT_MIN_LEN: usize = 64;
 pub const PROPERTY_POSTING_MINI_DELTA_MAX_ENTRIES: usize = 64;
 pub const PROPERTY_POSTING_DELTA_CONSOLIDATION_ENTRIES: usize =
@@ -506,7 +525,6 @@ fn override_presence<T: Ord + Copy>(
     })
 }
 
-pub type CompositePropertyKey = Vec<(String, Value)>;
 pub type NodeIdPostingList = PropertyPostingList<NodeId>;
 pub type RelIdPropertyPostingList = PropertyPostingList<RelId>;
 pub type NodePropertyIndex = CowSegmentedMap<(LabelId, String, Value), NodeIdPostingList>;

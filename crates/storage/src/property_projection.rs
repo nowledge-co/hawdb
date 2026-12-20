@@ -1216,31 +1216,18 @@ impl PersistentPropertyProjectionWriter {
                 PersistentPropertyProjectionKind::CompositeEquality => {
                     let composite_properties =
                         decode_composite_property_identity_inner(&definition.property, None)?;
-                    let Some(first_prop) = composite_properties.first() else {
+                    if composite_properties.is_empty() {
                         continue;
-                    };
-                    let mut upper_prop = String::with_capacity(first_prop.len() + 1);
-                    upper_prop.push_str(first_prop);
-                    upper_prop.push('\0');
-                    let first = (definition.label_id, vec![(first_prop.clone(), Value::Null)]);
-                    let last = (definition.label_id, vec![(upper_prop, Value::Null)]);
+                    }
+                    let (first, last) = crate::statistics::composite_property_index_schema_bounds(
+                        definition.label_id,
+                        Arc::from(composite_properties),
+                    );
                     for ((_, key), posting) in indexes
                         .composite_property_index
                         .range_bounds(Bound::Included(&first), Bound::Excluded(&last))
                     {
-                        if key.len() != composite_properties.len()
-                            || !key
-                                .iter()
-                                .map(|(property, _)| property)
-                                .eq(composite_properties.iter())
-                        {
-                            continue;
-                        }
-                        let value = Value::List(
-                            key.iter()
-                                .map(|(_, value)| value.clone())
-                                .collect::<Vec<_>>(),
-                        );
+                        let value = Value::List(key.values.clone());
                         if encoded_standalone_value_len(&value)? > max_key_bytes {
                             artifact.mark_definition_incomplete(def_idx);
                             continue;
@@ -6241,6 +6228,7 @@ mod tests {
 
         let mut property_index = crate::graph_index::NodePropertyIndex::default();
         let mut composite_property_index = crate::graph_index::CompositePropertyIndex::default();
+        let composite_schema: Arc<[String]> = Arc::from(["space".to_string(), "rank".to_string()]);
         let mut full_text_property_index = crate::graph_index::FullTextPropertyIndex::default();
         let mut relationship_property_index =
             crate::graph_index::RelationshipPropertyIndex::default();
@@ -6276,10 +6264,10 @@ mod tests {
             composite_property_index
                 .entry_or_default((
                     LabelId(1),
-                    vec![
-                        ("space".to_string(), Value::String(space.to_string())),
-                        ("rank".to_string(), rank.clone()),
-                    ],
+                    crate::graph_index::CompositePropertyKey::new(
+                        Arc::clone(&composite_schema),
+                        vec![Value::String(space.to_string()), rank.clone()],
+                    ),
                 ))
                 .insert(node_id);
             records.push(PersistentPropertyProjectionRecord::Node(NodeRecord {

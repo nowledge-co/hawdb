@@ -23,8 +23,7 @@ pub mod node_index_updates;
 
 use crate::cow::NodeRecordRead;
 use crate::graph_index::{
-    CompositePropertyIndex, CompositePropertyKey, NodeIdPostingList, NodePropertyIndex,
-    RelationshipPropertyIndex,
+    CompositePropertyIndex, CompositePropertyKey, NodePropertyIndex, RelationshipPropertyIndex,
 };
 use crate::statistics_refresh::{
     adaptive_histogram_sample_limit, node_property_supports_optimizer_statistics,
@@ -40,6 +39,7 @@ use hawdb_core::{
 };
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Bound;
+use std::sync::Arc;
 
 pub(crate) fn scalar_property_index_bounds(
     label_id: LabelId,
@@ -56,43 +56,38 @@ pub(crate) fn scalar_property_index_bounds(
 
 pub(crate) type CompositeIndexEntryKey = (LabelId, CompositePropertyKey);
 
-pub(crate) fn composite_property_index_label_bounds(
+pub(crate) fn composite_property_index_schema_bounds(
     label_id: LabelId,
-) -> (CompositeIndexEntryKey, Option<CompositeIndexEntryKey>) {
-    let first = (label_id, Vec::new());
-    let upper = label_id
-        .0
-        .checked_add(1)
-        .map(|next| (LabelId(next), Vec::new()));
-    (first, upper)
-}
-
-pub(crate) fn composite_property_index_first_property_bounds(
-    label_id: LabelId,
-    first_property: &str,
+    schema: Arc<[String]>,
 ) -> (CompositeIndexEntryKey, CompositeIndexEntryKey) {
-    let mut upper_property = String::with_capacity(first_property.len() + 1);
-    upper_property.push_str(first_property);
-    upper_property.push('\0');
+    let mut successor = Vec::with_capacity(schema.len() + 1);
+    successor.extend(schema.iter().cloned());
+    successor.push(String::new());
     (
-        (label_id, vec![(first_property.to_string(), Value::Null)]),
-        (label_id, vec![(upper_property, Value::Null)]),
+        (label_id, CompositePropertyKey::new(schema, Vec::new())),
+        (
+            label_id,
+            CompositePropertyKey::new(Arc::from(successor), Vec::new()),
+        ),
     )
 }
 
 pub fn composite_property_index_key(
     node: &NodeRecord,
     properties: &[String],
-) -> Option<Vec<(String, Value)>> {
-    properties
+) -> Option<CompositePropertyKey> {
+    composite_property_index_key_with_schema(node, &Arc::<[String]>::from(properties))
+}
+
+pub(crate) fn composite_property_index_key_with_schema(
+    node: &NodeRecord,
+    schema: &Arc<[String]>,
+) -> Option<CompositePropertyKey> {
+    let values = schema
         .iter()
-        .map(|property| {
-            node.properties
-                .get(property)
-                .cloned()
-                .map(|value| (property.clone(), value))
-        })
-        .collect()
+        .map(|property| node.properties.get(property).cloned())
+        .collect::<Option<Vec<_>>>()?;
+    Some(CompositePropertyKey::new(Arc::clone(schema), values))
 }
 
 pub fn scalar_property_index_cardinality(
@@ -116,124 +111,11 @@ pub fn composite_property_index_unique_values(
     label_id: LabelId,
     properties: &[String],
 ) -> u64 {
-    fn count_matching<'a>(
-        iter: impl Iterator<Item = (&'a CompositeIndexEntryKey, &'a NodeIdPostingList)>,
-        properties: &[String],
-    ) -> u64 {
-        iter.filter(|((_, key), _)| {
-            key.len() == properties.len()
-                && key
-                    .iter()
-                    .map(|(property, _)| property)
-                    .eq(properties.iter())
-        })
+    let (first, last) =
+        composite_property_index_schema_bounds(label_id, Arc::<[String]>::from(properties));
+    index
+        .range_bounds(Bound::Included(&first), Bound::Excluded(&last))
         .count() as u64
-    }
-    if let Some(first_property) = properties.first() {
-        let (first, last) =
-            composite_property_index_first_property_bounds(label_id, first_property);
-        count_matching(
-            index.range_bounds(Bound::Included(&first), Bound::Excluded(&last)),
-            properties,
-        )
-    } else {
-        let (first, upper) = composite_property_index_label_bounds(label_id);
-        let upper_bound = upper.as_ref().map_or(Bound::Unbounded, Bound::Excluded);
-        count_matching(
-            index.range_bounds(Bound::Included(&first), upper_bound),
-            properties,
-        )
-    }
-}
-
-#[derive(Default)]
-pub(crate) struct CompositeSchemaTrie<'a> {
-    children: Vec<(&'a str, CompositeSchemaTrie<'a>)>,
-    target_slots: Vec<usize>,
-}
-
-impl<'a> CompositeSchemaTrie<'a> {
-    pub(crate) fn insert(&mut self, properties: &'a [String], slot: usize) {
-        let mut node = self;
-        for property in properties {
-            let prop = property.as_str();
-            match node.children.binary_search_by(|(name, _)| name.cmp(&prop)) {
-                Ok(pos) => node = &mut node.children[pos].1,
-                Err(pos) => {
-                    node.children
-                        .insert(pos, (prop, CompositeSchemaTrie::default()));
-                    node = &mut node.children[pos].1;
-                }
-            }
-        }
-        node.target_slots.push(slot);
-    }
-
-    pub(crate) fn lookup_counted(
-        &self,
-        key: &[(String, Value)],
-        comparisons: &mut u64,
-    ) -> &[usize] {
-        let mut node = self;
-        for (property, _) in key {
-            let prop = property.as_str();
-            let mut lo = 0usize;
-            let mut hi = node.children.len();
-            let mut found = None;
-            while lo < hi {
-                let mid = lo + (hi - lo) / 2;
-                *comparisons = comparisons.saturating_add(1);
-                match node.children[mid].0.cmp(prop) {
-                    std::cmp::Ordering::Less => lo = mid + 1,
-                    std::cmp::Ordering::Greater => hi = mid,
-                    std::cmp::Ordering::Equal => {
-                        found = Some(&node.children[mid].1);
-                        break;
-                    }
-                }
-            }
-            let Some(child) = found else {
-                return &[];
-            };
-            node = child;
-        }
-        &node.target_slots
-    }
-
-    pub(crate) fn lookup_with_work_context(
-        &self,
-        key: &[(String, Value)],
-        work: &crate::background::CheckpointWorkContext,
-        comparisons: &mut u64,
-    ) -> Result<&[usize], crate::background::CheckpointWorkError> {
-        let mut node = self;
-        for (property, _) in key {
-            let prop = property.as_str();
-            let mut lo = 0usize;
-            let mut hi = node.children.len();
-            let mut found = None;
-            while lo < hi {
-                let unit = work.start_unit()?;
-                let mid = lo + (hi - lo) / 2;
-                *comparisons = comparisons.saturating_add(1);
-                let ord = node.children[mid].0.cmp(prop);
-                unit.finish();
-                match ord {
-                    std::cmp::Ordering::Less => lo = mid + 1,
-                    std::cmp::Ordering::Greater => hi = mid,
-                    std::cmp::Ordering::Equal => {
-                        found = Some(&node.children[mid].1);
-                        break;
-                    }
-                }
-            }
-            let Some(child) = found else {
-                return Ok(&[]);
-            };
-            node = child;
-        }
-        Ok(&node.target_slots)
-    }
 }
 
 pub fn compute_index_statistics_samples(
@@ -241,12 +123,12 @@ pub fn compute_index_statistics_samples(
     property_index: &NodePropertyIndex,
     composite_property_index: &CompositePropertyIndex,
 ) -> BTreeMap<IndexId, IndexStatisticsSample> {
-    let mut _comparisons = 0_u64;
+    let mut visited = 0_u64;
     compute_index_statistics_samples_counted(
         catalog,
         property_index,
         composite_property_index,
-        &mut _comparisons,
+        &mut visited,
     )
 }
 
@@ -254,7 +136,7 @@ pub(crate) fn compute_index_statistics_samples_counted(
     catalog: &Catalog,
     property_index: &NodePropertyIndex,
     composite_property_index: &CompositePropertyIndex,
-    composite_schema_comparisons: &mut u64,
+    composite_entries_visited: &mut u64,
 ) -> BTreeMap<IndexId, IndexStatisticsSample> {
     let mut samples = BTreeMap::new();
     let mut scalar_groups = BTreeMap::<(LabelId, &str), Vec<IndexId>>::new();
@@ -276,50 +158,27 @@ pub(crate) fn compute_index_statistics_samples_counted(
         }
     }
 
-    let mut composite_groups =
-        BTreeMap::<(LabelId, Option<&str>), Vec<(IndexId, &[String])>>::new();
-    for index in catalog.composite_property_indexes() {
-        let first_property = index.properties.first().map(String::as_str);
+    let mut composite_groups = BTreeMap::<(LabelId, Arc<[String]>), Vec<IndexId>>::new();
+    for (index, schema) in catalog.composite_property_indexes_with_schemas() {
         composite_groups
-            .entry((index.label_id, first_property))
+            .entry((index.label_id, Arc::clone(schema)))
             .or_default()
-            .push((index.id, index.properties.as_slice()));
+            .push(index.id);
     }
-    for ((label_id, first_property), group_indexes) in composite_groups {
-        let mut counts = vec![(0_u64, 0_u64); group_indexes.len()];
-        let mut trie = CompositeSchemaTrie::default();
-        for (slot, (_, properties)) in group_indexes.iter().enumerate() {
-            trie.insert(properties, slot);
-        }
-        let mut accumulate = |key: &[(String, Value)], posting_len: usize| {
-            for &slot in trie.lookup_counted(key, composite_schema_comparisons) {
-                let (size, unique) = &mut counts[slot];
-                *size = size.saturating_add(posting_len as u64);
-                *unique = unique.saturating_add(1);
-            }
-        };
-        if let Some(first_property) = first_property {
-            let (first, last) =
-                composite_property_index_first_property_bounds(label_id, first_property);
-            for ((_, key), node_ids) in composite_property_index
-                .range_bounds(Bound::Included(&first), Bound::Excluded(&last))
-            {
-                accumulate(key, node_ids.len());
-            }
-        } else {
-            let (first, upper) = composite_property_index_label_bounds(label_id);
-            let upper_bound = upper.as_ref().map_or(Bound::Unbounded, Bound::Excluded);
-            for ((_, key), node_ids) in
-                composite_property_index.range_bounds(Bound::Included(&first), upper_bound)
-            {
-                accumulate(key, node_ids.len());
-            }
-        }
-        for ((index_id, _), (index_size, unique_values)) in group_indexes.into_iter().zip(counts) {
-            samples.insert(
-                index_id,
-                IndexStatisticsSample::exact(index_size, unique_values),
-            );
+    for ((label_id, schema), index_ids) in composite_groups {
+        let (first, last) = composite_property_index_schema_bounds(label_id, schema);
+        let (index_size, unique_values) = composite_property_index
+            .range_bounds(Bound::Included(&first), Bound::Excluded(&last))
+            .fold((0_u64, 0_u64), |(size, unique), (_, node_ids)| {
+                *composite_entries_visited = composite_entries_visited.saturating_add(1);
+                (
+                    size.saturating_add(node_ids.len() as u64),
+                    unique.saturating_add(1),
+                )
+            });
+        let sample = IndexStatisticsSample::exact(index_size, unique_values);
+        for index_id in index_ids {
+            samples.insert(index_id, sample);
         }
     }
     samples
