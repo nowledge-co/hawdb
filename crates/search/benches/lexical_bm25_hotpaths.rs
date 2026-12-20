@@ -263,6 +263,74 @@ fn main() {
 
     drop(wide_reader);
     let _ = std::fs::remove_dir_all(wide_root);
+
+    // High-DF multi-frame WAND pruning case (#2210): a common term spans 128
+    // 128-posting LXP1 frames (16,384 postings), while rare anchor terms appear
+    // only in frame 0 and establish a Top-10 BM25 floor that prunes frames 1..127.
+    let pruned_root = temp_dir("lexical_bm25_pruned_high_df_frames");
+    {
+        let mut writer = SearchOutOfCoreGenerationWriter::create(
+            &pruned_root,
+            SearchOutOfCoreGenerationBuildOptions::default(),
+        )
+        .unwrap();
+        for id in 0..doc_count {
+            let content = if id < 16 {
+                "rareanchor rareanchor rareanchor beacon beacon commonword filler payload body"
+                    .to_string()
+            } else {
+                format!(
+                    "commonword ordinary{} document payload body words text",
+                    id % 128
+                )
+            };
+            writer
+                .push(SearchDocument {
+                    id: format!("pdoc:{id:06}"),
+                    title: format!("pruned {id}"),
+                    content,
+                    embedding: None,
+                    metadata: BTreeMap::new(),
+                })
+                .unwrap();
+        }
+        writer.finish().unwrap();
+    }
+    let pruned_reader = SearchOutOfCoreReader::open(&pruned_root).unwrap();
+    let pruned_top10 = SearchQueryOptions {
+        limit: 10,
+        rank_window: Some(10),
+        ..top10.clone()
+    };
+    run_case("bm25_wand_16k_top10_pruned_high_df_frames", 80, || {
+        let out = pruned_reader
+            .search_with_hydration(
+                "rareanchor beacon commonword",
+                None,
+                SearchMode::Hybrid,
+                pruned_top10.clone(),
+                SearchOutOfCoreExecutionContext::default(),
+                SearchHitHydration::ScoresOnly,
+            )
+            .unwrap();
+        (out.result.hits.len(), digest_hits(&out.result.hits))
+    });
+    run_case("bm25_text_16k_top10_exhaustive_high_df", 40, || {
+        let out = pruned_reader
+            .search_with_hydration(
+                "rareanchor beacon commonword",
+                None,
+                SearchMode::Text,
+                top10.clone(),
+                SearchOutOfCoreExecutionContext::default(),
+                SearchHitHydration::ScoresOnly,
+            )
+            .unwrap();
+        (out.result.hits.len(), digest_hits(&out.result.hits))
+    });
+    drop(pruned_reader);
+    let _ = std::fs::remove_dir_all(pruned_root);
+
     drop(reader);
     let _ = std::fs::remove_dir_all(root);
 }

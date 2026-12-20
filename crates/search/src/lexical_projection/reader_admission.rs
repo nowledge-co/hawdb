@@ -243,6 +243,7 @@ impl LexicalProjectionReader {
             ),
             required_term_bytes,
             producer_references: None,
+            verified_term_runs: super::VerifiedTermRuns::new(),
             _build_memory: None,
             _reader_memory: Some(retained),
         }))

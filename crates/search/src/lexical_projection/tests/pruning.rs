@@ -935,3 +935,274 @@ fn reader_opens_legacy_128_posting_blocks_and_mixed_old_new_blocks_without_versi
     drop(reopened);
     fs::remove_dir_all(root).unwrap();
 }
+
+#[test]
+fn lazy_frame_decode_skips_pruned_and_skipped_frame_payloads_after_initial_verification() {
+    use std::cell::Cell;
+    use std::io::{Seek, SeekFrom, Write};
+
+    let root = projection_root("lazy-frame-decode-skip-payloads");
+    fs::create_dir_all(&root).unwrap();
+    let config = LexicalProjectionConfig {
+        target_block_bytes: NonZeroU64::new(1024 * 1024).unwrap(),
+        max_block_bytes: NonZeroU64::new(2 * 1024 * 1024).unwrap(),
+        pruning_min_postings: 128,
+        ..Default::default()
+    };
+    let doc_count = 2_048usize;
+    let documents: Vec<SearchDocument> = (0..doc_count)
+        .map(|index| {
+            let body = if index < 20 {
+                "alpha alpha alpha alpha alpha beta beta beta beta beta gamma gamma gamma gamma"
+                    .to_string()
+            } else {
+                "alpha common filler padding text body words extra terms".to_string()
+            };
+            document(&format!("doc-{index:05}"), "", &body)
+        })
+        .collect();
+    let reader = LexicalProjectionWriter::new(config)
+        .write(
+            &root,
+            1,
+            None,
+            11,
+            13,
+            documents.iter(),
+            &SearchAnalyzerLexicon::empty(),
+        )
+        .unwrap();
+
+    // All 16 LXP1 frames (2,048 postings) of "alpha" reside in one physical posting block.
+    let alpha_range = reader.posting_block_range("alpha");
+    assert_eq!(
+        alpha_range.len(),
+        1,
+        "alpha must live in a single multi-frame posting block"
+    );
+    let block_idx = alpha_range.start;
+    let block_offset = reader.manifest.blocks[block_idx].offset;
+    let block_len = reader.manifest.blocks[block_idx].length as usize;
+
+    let terms = BTreeSet::from(["alpha".to_string(), "beta".to_string(), "gamma".to_string()]);
+    let delta = LexicalMiniDelta::default();
+    let exhaustive = reader
+        .score_terms_with_stable_filter(
+            &terms,
+            ScoringInputs {
+                delta: &delta,
+                max_term_bytes: reader.config.max_term_bytes,
+                retained_score_limit: Some(10),
+                complete_candidate_limit: None,
+                global_statistics: None,
+                prune_blocks: false,
+                context: None,
+                posting_cache: None,
+            },
+            |_| Ok(true),
+        )
+        .unwrap();
+
+    // Reopen a fresh reader so `verified_term_runs` starts empty.
+    let mut fresh = LexicalProjectionReader::load(&root, None, 11, 13, config)
+        .unwrap()
+        .unwrap();
+    let cache = PostingBlockCache::new(16 * 1024 * 1024);
+
+    // Query 1 (cold): validates all 15 non-active frames on the stack and decodes only active frame 0
+    // for "alpha" (+ 1 single-frame decode each for "beta" and "gamma").
+    let decodes_before = FRAME_PAYLOAD_DECODES.with(Cell::get);
+    let validations_before = FRAME_PAYLOAD_VALIDATIONS.with(Cell::get);
+    let cold = fresh
+        .score_terms_with_stable_filter(
+            &terms,
+            ScoringInputs {
+                delta: &delta,
+                max_term_bytes: fresh.config.max_term_bytes,
+                retained_score_limit: Some(10),
+                complete_candidate_limit: None,
+                global_statistics: None,
+                prune_blocks: true,
+                context: None,
+                posting_cache: Some(&cache),
+            },
+            |_| Ok(true),
+        )
+        .unwrap();
+    let cold_decodes = FRAME_PAYLOAD_DECODES.with(Cell::get) - decodes_before;
+    let cold_validations = FRAME_PAYLOAD_VALIDATIONS.with(Cell::get) - validations_before;
+    assert_eq!(cold.report.scores, exhaustive.report.scores);
+    assert!(cold.report.blocks_skipped >= 15);
+    assert_eq!(
+        cold_decodes, 3,
+        "cold pruned query should decode only 1 active frame per term (alpha/beta/gamma)"
+    );
+    assert_eq!(
+        cold_validations, 15,
+        "cold pruned query must structurally validate all 15 remaining frames of alpha"
+    );
+
+    // Query 2 (warm): exact (offset, length, checksum, term_offset, df) is verified;
+    // pruned frames 1..15 are neither decoded nor re-validated.
+    let decodes_before = FRAME_PAYLOAD_DECODES.with(Cell::get);
+    let validations_before = FRAME_PAYLOAD_VALIDATIONS.with(Cell::get);
+    let warm = fresh
+        .score_terms_with_stable_filter(
+            &terms,
+            ScoringInputs {
+                delta: &delta,
+                max_term_bytes: fresh.config.max_term_bytes,
+                retained_score_limit: Some(10),
+                complete_candidate_limit: None,
+                global_statistics: None,
+                prune_blocks: true,
+                context: None,
+                posting_cache: Some(&cache),
+            },
+            |_| Ok(true),
+        )
+        .unwrap();
+    let warm_decodes = FRAME_PAYLOAD_DECODES.with(Cell::get) - decodes_before;
+    let warm_validations = FRAME_PAYLOAD_VALIDATIONS.with(Cell::get) - validations_before;
+    assert_eq!(warm.report.scores, exhaustive.report.scores);
+    assert_eq!(
+        warm_decodes, 3,
+        "warm pruned query must decode only 3 frames"
+    );
+    assert_eq!(
+        warm_validations, 0,
+        "warm pruned query must skip re-validating already-verified frames"
+    );
+
+    // Warm skip_to(1_950) jumps directly over frames 0..14 by header and decodes ONLY frame 15,
+    // keeping stream.current capacity strictly O(128) (<= 128 postings).
+    {
+        let encoded = RefCell::new(PostingReadBuffer::default());
+        let mut stream = TermPostingStream::new(&fresh, "alpha", &encoded);
+        let decodes_before = FRAME_PAYLOAD_DECODES.with(Cell::get);
+        let validations_before = FRAME_PAYLOAD_VALIDATIONS.with(Cell::get);
+        stream.skip_to(1_950).unwrap();
+        assert_eq!(stream.peek_ordinal().unwrap(), Some(1_950));
+        assert_eq!(stream.blocks_skipped, 15);
+        assert_eq!(stream.postings_visited, 128);
+        assert_eq!(
+            FRAME_PAYLOAD_DECODES.with(Cell::get) - decodes_before,
+            1,
+            "warm skip_to must decode only the target 128-posting frame"
+        );
+        assert_eq!(
+            FRAME_PAYLOAD_VALIDATIONS.with(Cell::get) - validations_before,
+            0
+        );
+        assert!(
+            stream.current.capacity() <= posting_codec::BLOCK_LEN,
+            "lazy stream buffer must stay bounded to 128 postings, got capacity {}",
+            stream.current.capacity()
+        );
+    }
+
+    // Full multi-frame iteration over all 2,048 postings keeps current buffer O(128).
+    {
+        let encoded = RefCell::new(PostingReadBuffer::default());
+        let mut stream = TermPostingStream::new(&fresh, "alpha", &encoded);
+        let mut count = 0u64;
+        while let Some(ordinal) = stream.peek_ordinal().unwrap() {
+            assert_eq!(ordinal, count);
+            stream.take().unwrap();
+            count += 1;
+        }
+        assert_eq!(count, doc_count as u64);
+        assert!(
+            stream.current.capacity() <= posting_codec::BLOCK_LEN,
+            "full multi-frame iteration must keep current buffer <= 128 postings, got {}",
+            stream.current.capacity()
+        );
+    }
+
+    // Tampering with frame 14's payload AFTER warm caching and recomputing the outer block
+    // checksum must miss `verified_term_runs` and fail closed on both WAND and skip_to.
+    cache.clear();
+    let artifact_path = root.join(&fresh.manifest.artifact_file);
+    let mut original = vec![0u8; block_len];
+    {
+        let mut file = fs::File::open(&artifact_path).unwrap();
+        file.seek(SeekFrom::Start(block_offset)).unwrap();
+        file.read_exact(&mut original).unwrap();
+    }
+    let split = split_posting_block(
+        &original,
+        fresh.manifest.generation,
+        &fresh.manifest.blocks[block_idx],
+    )
+    .unwrap();
+    let payload_start = original.len() - split.payload.len();
+    let mut alpha_frame14_offset = None;
+    dictionary_map(split.dictionary, |dict| {
+        let (mut pos, df) = unpack_dictionary_value(dict.get("alpha").unwrap()).unwrap();
+        let mut seen = 0u32;
+        let mut idx = 0usize;
+        while seen < df {
+            let hdr = posting_codec::parse_header(&split.payload[pos..]).unwrap();
+            if idx == 14 {
+                alpha_frame14_offset = Some(pos);
+                break;
+            }
+            pos += hdr.length;
+            seen += hdr.count as u32;
+            idx += 1;
+        }
+        Ok(())
+    })
+    .unwrap();
+    let frame14_rel = alpha_frame14_offset.expect("alpha must have frame 14");
+    let mut mutated = original;
+    mutated[payload_start + frame14_rel + 32] ^= 0xff;
+    Arc::get_mut(&mut fresh).unwrap().manifest.blocks[block_idx].checksum = checksum(&mutated);
+    {
+        let mut file = fs::OpenOptions::new()
+            .write(true)
+            .open(&artifact_path)
+            .unwrap();
+        file.seek(SeekFrom::Start(block_offset)).unwrap();
+        file.write_all(&mutated).unwrap();
+        file.sync_data().unwrap();
+    }
+    let err = fresh
+        .score_terms_with_stable_filter(
+            &terms,
+            ScoringInputs {
+                delta: &delta,
+                max_term_bytes: fresh.config.max_term_bytes,
+                retained_score_limit: Some(10),
+                complete_candidate_limit: None,
+                global_statistics: None,
+                prune_blocks: true,
+                context: None,
+                posting_cache: None,
+            },
+            |_| Ok(true),
+        )
+        .err()
+        .expect(
+            "mutated block with recomputed checksum must invalidate warm entry and fail closed",
+        );
+    assert!(
+        err.to_string().contains("invalid lexical posting frame"),
+        "unexpected error: {err}"
+    );
+    {
+        let encoded = RefCell::new(PostingReadBuffer::default());
+        let mut stream = TermPostingStream::new(&fresh, "alpha", &encoded);
+        let err = stream
+            .skip_to(1_950)
+            .expect_err("skip_to past mutated frame 14 must fail closed");
+        assert!(
+            err.to_string().contains("invalid lexical posting frame"),
+            "unexpected error: {err}"
+        );
+    }
+
+    drop(fresh);
+    drop(reader);
+    fs::remove_dir_all(root).unwrap();
+}

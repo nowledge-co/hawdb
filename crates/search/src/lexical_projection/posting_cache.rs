@@ -66,6 +66,10 @@ impl std::ops::Deref for DictionaryStorage {
 }
 
 impl DictionaryStorage {
+    pub(super) fn is_shared(&self) -> bool {
+        matches!(self, Self::Shared(_))
+    }
+
     pub(super) fn into_bytes(self) -> Option<Vec<u8>> {
         let dictionary = match self {
             Self::Owned(dictionary) => dictionary,
@@ -200,7 +204,7 @@ pub(crate) struct PostingBlockCache {
 
 impl PostingBlockCache {
     pub(crate) fn new(working_bytes: usize) -> Self {
-        let limit = (working_bytes / 8).min(2 * 1024 * 1024);
+        let limit = (working_bytes / 8).min(8 * 1024 * 1024);
         Self {
             inner: Arc::new(PostingBlockCacheInner {
                 entries: Mutex::default(),
@@ -406,5 +410,15 @@ impl PostingBlockCache {
             }
             result => result,
         }
+    }
+
+    #[cfg(test)]
+    pub(super) fn limit_bytes(&self) -> usize {
+        self.inner.limit
+    }
+
+    #[cfg(test)]
+    pub(super) fn effective_limit_bytes(&self) -> usize {
+        self.inner.effective_limit.load(Ordering::Relaxed)
     }
 }

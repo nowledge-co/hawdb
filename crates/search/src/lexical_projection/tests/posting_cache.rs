@@ -353,3 +353,19 @@ fn registered_reclaimer_preserves_budget_and_results_across_statistics_and_scori
 
     fs::remove_dir_all(root).unwrap();
 }
+
+#[test]
+fn cache_limit_scales_up_to_8_mib_within_working_budget_headroom() {
+    let small = PostingBlockCache::new(16 * 1024 * 1024);
+    assert_eq!(small.limit_bytes(), 2 * 1024 * 1024);
+
+    let medium = PostingBlockCache::new(64 * 1024 * 1024);
+    assert_eq!(medium.limit_bytes(), 8 * 1024 * 1024);
+
+    let large = PostingBlockCache::new(128 * 1024 * 1024);
+    assert_eq!(large.limit_bytes(), 8 * 1024 * 1024);
+
+    // `prepare_scoring` must clamp the effective limit to remaining headroom.
+    large.prepare_scoring(126 * 1024 * 1024, 128 * 1024 * 1024);
+    assert_eq!(large.effective_limit_bytes(), 2 * 1024 * 1024);
+}
