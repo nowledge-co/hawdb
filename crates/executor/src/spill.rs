@@ -55,7 +55,7 @@ fn spill_io_error(action: &str, path: &std::path::Path, error: std::io::Error) -
 
 #[derive(Debug)]
 pub(crate) struct SpillKeyDict {
-    strings: Vec<String>,
+    strings: Box<[Arc<str>]>,
     _lease: Option<QueryMemoryLease>,
 }
 
@@ -63,8 +63,8 @@ const MAX_SHARED_SLICE_DICT_LEN: usize = 16;
 
 #[derive(Clone, Copy)]
 enum SpillKeyLookup<'a> {
-    Map(&'a HashMap<String, u32>),
-    Slice(&'a [String]),
+    Map(&'a HashMap<Arc<str>, u32>),
+    Slice(&'a [Arc<str>]),
 }
 
 impl SpillKeyLookup<'_> {
@@ -72,7 +72,10 @@ impl SpillKeyLookup<'_> {
     fn get(self, key: &str) -> Option<u32> {
         match self {
             Self::Map(map) => map.get(key).copied(),
-            Self::Slice(slice) => slice.iter().position(|s| s == key).map(|idx| idx as u32),
+            Self::Slice(slice) => slice
+                .iter()
+                .position(|s| s.as_ref() == key)
+                .map(|idx| idx as u32),
         }
     }
 
@@ -83,11 +86,11 @@ impl SpillKeyLookup<'_> {
 }
 
 impl SpillKeyDict {
-    fn as_slice(&self) -> &[String] {
+    fn as_slice(&self) -> &[Arc<str>] {
         &self.strings
     }
 
-    fn matches_prefix(&self, src: &[String]) -> bool {
+    fn matches_prefix(&self, src: &[Arc<str>]) -> bool {
         self.strings.len() >= src.len()
             && self
                 .strings
@@ -95,55 +98,17 @@ impl SpillKeyDict {
                 .zip(src.iter())
                 .all(|(lhs, rhs)| lhs == rhs)
     }
-
-    fn contains_all_binding_keys(&self, binding: &Binding) -> bool {
-        if self.strings.len() > MAX_SHARED_SLICE_DICT_LEN {
-            return false;
-        }
-        self.contains_all_value_map_keys(&binding.values, 0)
-            && binding.nodes.iter().all(|(name, node)| {
-                self.contains_key(name) && self.contains_all_value_map_keys(&node.properties, 0)
-            })
-            && binding.relationships.iter().all(|(name, rel)| {
-                self.contains_key(name) && self.contains_all_value_map_keys(&rel.properties, 0)
-            })
-    }
-
-    fn contains_key(&self, key: &str) -> bool {
-        self.strings.iter().any(|s| s == key)
-    }
-
-    fn contains_all_value_map_keys(&self, values: &BTreeMap<String, Value>, depth: usize) -> bool {
-        if depth >= MAX_VALUE_DEPTH {
-            return true;
-        }
-        values.iter().all(|(key, value)| {
-            self.contains_key(key) && self.contains_all_value_keys(value, depth + 1)
-        })
-    }
-
-    fn contains_all_value_keys(&self, value: &Value, depth: usize) -> bool {
-        if depth >= MAX_VALUE_DEPTH {
-            return true;
-        }
-        match value {
-            Value::List(items) => items
-                .iter()
-                .all(|item| self.contains_all_value_keys(item, depth + 1)),
-            Value::Map(map) => self.contains_all_value_map_keys(map, depth + 1),
-            _ => true,
-        }
-    }
 }
 
 #[derive(Default)]
 struct SpillKeyDictBuilder {
-    ids: HashMap<String, u32>,
-    strings: Vec<String>,
+    ids: HashMap<Arc<str>, u32>,
+    strings: Vec<Arc<str>>,
     total_bytes: usize,
-    string_cap_bytes: usize,
+    arc_bytes: usize,
     lease: Option<QueryMemoryLease>,
     admission_exhausted: bool,
+    last_verified_prefix: Option<std::sync::Weak<SpillKeyDict>>,
 }
 
 impl SpillKeyDictBuilder {
@@ -152,6 +117,12 @@ impl SpillKeyDictBuilder {
             lease,
             ..Self::default()
         }
+    }
+
+    #[inline]
+    fn arc_str_heap_bytes(len: usize) -> usize {
+        // ArcInner header (strong + weak atomic counts) plus UTF-8 payload.
+        (2 * std::mem::size_of::<usize>()).saturating_add(len)
     }
 
     fn map_table_bytes(entries: usize) -> usize {
@@ -166,7 +137,7 @@ impl SpillKeyDictBuilder {
             .unwrap_or(usize::MAX / 64)
             .max(4);
         buckets
-            .saturating_mul(std::mem::size_of::<(String, u32)>().saturating_add(1))
+            .saturating_mul(std::mem::size_of::<(Arc<str>, u32)>().saturating_add(1))
             .saturating_add(64)
     }
 
@@ -177,9 +148,9 @@ impl SpillKeyDictBuilder {
             let next_cap = cur_vec_cap.saturating_mul(2).max(4);
             cur_vec_cap
                 .saturating_add(next_cap)
-                .saturating_mul(std::mem::size_of::<String>())
+                .saturating_mul(std::mem::size_of::<Arc<str>>())
         } else {
-            cur_vec_cap.saturating_mul(std::mem::size_of::<String>())
+            cur_vec_cap.saturating_mul(std::mem::size_of::<Arc<str>>())
         };
         let cur_map_cap = self.ids.capacity();
         let map_bytes = if self.ids.len() == cur_map_cap {
@@ -190,9 +161,8 @@ impl SpillKeyDictBuilder {
             Self::map_table_bytes(cur_map_cap)
         };
         let string_bytes = self
-            .string_cap_bytes
-            .saturating_add(next_key_len)
-            .saturating_mul(2);
+            .arc_bytes
+            .saturating_add(Self::arc_str_heap_bytes(next_key_len));
         std::mem::size_of::<SpillKeyDict>()
             .saturating_add(2 * std::mem::size_of::<usize>())
             .saturating_add(vec_bytes)
@@ -220,35 +190,57 @@ impl SpillKeyDictBuilder {
         }
         let id = self.strings.len() as u32;
         self.total_bytes = self.total_bytes.saturating_add(key.len());
-        let owned = key.to_owned();
-        let map_owned = key.to_owned();
-        self.string_cap_bytes = self
-            .string_cap_bytes
-            .saturating_add(owned.capacity().max(map_owned.capacity()));
-        self.strings.push(owned);
-        self.ids.insert(map_owned, id);
+        self.arc_bytes = self
+            .arc_bytes
+            .saturating_add(Self::arc_str_heap_bytes(key.len()));
+        let owned: Arc<str> = Arc::from(key);
+        self.strings.push(Arc::clone(&owned));
+        self.ids.insert(owned, id);
+    }
+
+    fn intern_arc(&mut self, key: &Arc<str>) {
+        if self.admission_exhausted
+            || self.ids.contains_key(key.as_ref())
+            || self.strings.len() >= MAX_SPILL_KEY_DICT_ENTRIES
+            || self.total_bytes.saturating_add(key.len()) > MAX_SPILL_KEY_DICT_BYTES
+        {
+            return;
+        }
+        if self.lease.is_some() {
+            let required = self.builder_memory_bound(key.len());
+            if let Some(lease) = &mut self.lease
+                && required > lease.bytes()
+                && !lease.try_grow_opportunistic(required - lease.bytes())
+            {
+                self.admission_exhausted = true;
+                return;
+            }
+        }
+        let id = self.strings.len() as u32;
+        self.total_bytes = self.total_bytes.saturating_add(key.len());
+        self.arc_bytes = self
+            .arc_bytes
+            .saturating_add(Self::arc_str_heap_bytes(key.len()));
+        self.strings.push(Arc::clone(key));
+        self.ids.insert(Arc::clone(key), id);
     }
 
     fn freeze(mut self) -> Arc<SpillKeyDict> {
         drop(self.ids);
+        let strings = self.strings.into_boxed_slice();
         if let Some(lease) = &mut self.lease {
             let retained = std::mem::size_of::<SpillKeyDict>()
                 .saturating_add(2 * std::mem::size_of::<usize>())
                 .saturating_add(
-                    self.strings
-                        .capacity()
-                        .saturating_mul(std::mem::size_of::<String>()),
+                    strings
+                        .len()
+                        .saturating_mul(std::mem::size_of::<Arc<str>>()),
                 )
-                .saturating_add(
-                    self.strings
-                        .iter()
-                        .map(String::capacity)
-                        .fold(0usize, usize::saturating_add),
-                );
+                .saturating_add(self.arc_bytes);
             lease.shrink(lease.bytes().saturating_sub(retained));
         }
         Arc::new(SpillKeyDict {
-            strings: self.strings,
+            strings,
             _lease: self.lease,
         })
     }
@@ -290,19 +282,36 @@ impl SpillKeyDictBuilder {
         }
     }
 
-    fn adopt(&mut self, src: &[String]) {
+    fn adopt(&mut self, src: &[Arc<str>]) {
         for key in src {
-            self.intern(key);
+            self.intern_arc(key);
         }
     }
 
-    fn matches_prefix(&self, src: &[String]) -> bool {
+    fn matches_prefix(&self, src: &[Arc<str>]) -> bool {
         self.strings.len() >= src.len()
             && self
                 .strings
                 .iter()
                 .zip(src.iter())
                 .all(|(lhs, rhs)| lhs == rhs)
+    }
+
+    fn matches_prefix_arc(&mut self, src: &Arc<SpillKeyDict>) -> bool {
+        if self
+            .last_verified_prefix
+            .as_ref()
+            .and_then(std::sync::Weak::upgrade)
+            .is_some_and(|cached| Arc::ptr_eq(&cached, src))
+        {
+            return true;
+        }
+        if self.matches_prefix(src.as_slice()) {
+            self.last_verified_prefix = Some(Arc::downgrade(src));
+            true
+        } else {
+            false
+        }
     }
 }
 
@@ -594,15 +603,27 @@ enum SpillWriterKeyDict {
 }
 
 impl SpillWriterKeyDict {
-    fn prepare_for_binding(&mut self, binding: &Binding) {
-        let next = match std::mem::replace(self, Self::Inline) {
+    fn activate_shared_if_unstarted(&mut self) {
+        if matches!(
+            self,
             Self::Unstarted {
-                shared_candidate: Some(shared),
+                shared_candidate: Some(_),
+                ..
+            }
+        ) {
+            let Self::Unstarted {
+                shared_candidate: Some(dict),
                 lease,
-            } if shared.contains_all_binding_keys(binding) => Self::Shared {
-                dict: shared,
-                lease,
-            },
+            } = std::mem::replace(self, Self::Inline)
+            else {
+                unreachable!()
+            };
+            *self = Self::Shared { dict, lease };
+        }
+    }
+
+    fn promote_for_binding(&mut self, binding: &Binding) {
+        let next = match std::mem::replace(self, Self::Inline) {
             Self::Unstarted { lease, .. } => {
                 // Nothing has been emitted yet, so a fresh run without a
                 // matching shared dictionary starts with its own keys.
@@ -616,23 +637,19 @@ impl SpillWriterKeyDict {
             }
             Self::Inline => Self::Inline,
             Self::Shared { dict, lease } => {
-                if dict.contains_all_binding_keys(binding) {
-                    Self::Shared { dict, lease }
+                // Preserve already-written dict IDs as exact prefix before
+                // extending with new keys.
+                let mut builder = SpillKeyDictBuilder::new(lease);
+                builder.adopt(dict.as_slice());
+                if builder.matches_prefix(dict.as_slice()) {
+                    builder.intern_binding(binding);
+                    Self::Building(builder)
                 } else {
-                    // Preserve already-written dict IDs as exact prefix before
-                    // extending with new keys.
-                    let mut builder = SpillKeyDictBuilder::new(lease);
-                    builder.adopt(dict.as_slice());
-                    if builder.matches_prefix(dict.as_slice()) {
-                        builder.intern_binding(binding);
-                        Self::Building(builder)
-                    } else {
-                        // Tight budget refused copying the shared prefix;
-                        // dropping `builder` immediately releases any partial
-                        // lease, and `FrozenShared` encodes unknown keys inline
-                        // without per-row retry storms.
-                        Self::FrozenShared(dict)
-                    }
+                    // Tight budget refused copying the shared prefix;
+                    // dropping `builder` immediately releases any partial
+                    // lease, and `FrozenShared` encodes unknown keys inline
+                    // without per-row retry storms.
+                    Self::FrozenShared(dict)
                 }
             }
             Self::FrozenShared(dict) => Self::FrozenShared(dict),
@@ -716,14 +733,13 @@ impl SpillWriterKeyDict {
             (Self::Building(builder), None) => {
                 (Self::Building(builder), SpillRecordWriteMode::Remap)
             }
-            (Self::Building(builder), Some(src_arc))
-                if builder.matches_prefix(src_arc.as_slice()) =>
-            {
-                (Self::Building(builder), SpillRecordWriteMode::CopyPayload)
-            }
             (Self::Building(mut builder), Some(src_arc)) => {
-                builder.adopt(src_arc.as_slice());
-                (Self::Building(builder), SpillRecordWriteMode::Remap)
+                if builder.matches_prefix_arc(src_arc) {
+                    (Self::Building(builder), SpillRecordWriteMode::CopyPayload)
+                } else {
+                    builder.adopt(src_arc.as_slice());
+                    (Self::Building(builder), SpillRecordWriteMode::Remap)
+                }
             }
         };
         *self = next;
@@ -803,9 +819,32 @@ impl SpillWriter {
         binding: &Binding,
         spill_budget: &SpillBudgetTracker,
     ) -> Result<u64> {
-        self.key_dict.prepare_for_binding(binding);
+        let encoded_len = match &self.key_dict {
+            SpillWriterKeyDict::Unstarted {
+                shared_candidate: Some(shared),
+                ..
+            }
+            | SpillWriterKeyDict::Shared { dict: shared, .. }
+                if shared.as_slice().len() <= MAX_SHARED_SLICE_DICT_LEN =>
+            {
+                let (len, all_hit) = binding_record_encoded_len_checking_dict(
+                    binding,
+                    Some(SpillKeyLookup::Slice(shared.as_slice())),
+                )?;
+                if all_hit {
+                    self.key_dict.activate_shared_if_unstarted();
+                    len
+                } else {
+                    self.key_dict.promote_for_binding(binding);
+                    binding_record_encoded_len_with_dict(binding, self.key_dict.lookup())?
+                }
+            }
+            _ => {
+                self.key_dict.promote_for_binding(binding);
+                binding_record_encoded_len_with_dict(binding, self.key_dict.lookup())?
+            }
+        };
         let dict = self.key_dict.lookup();
-        let encoded_len = binding_record_encoded_len_with_dict(binding, dict)?;
         self.note_merge_record_bytes(crate::binding::binding_memory_bytes(binding));
         self.memory
             .staging
@@ -886,7 +925,7 @@ impl SpillWriter {
     fn write_remapped_binding_record(
         &mut self,
         src_payload: &[u8],
-        src_dict: Option<&[String]>,
+        src_dict: Option<&[Arc<str>]>,
         spill_budget: &SpillBudgetTracker,
     ) -> Result<u64> {
         let dst_dict = self.key_dict.lookup();
@@ -1210,7 +1249,7 @@ impl SpillReader {
 
 fn decode_binding_record_with_dict(
     payload: &[u8],
-    dict: Option<&[String]>,
+    dict: Option<&[Arc<str>]>,
 ) -> Result<(u64, Binding)> {
     let mut cursor = Cursor::new(payload);
     let ordinal = read_u64(&mut cursor)?;
@@ -1230,7 +1269,7 @@ fn estimate_binding_memory_bytes(input: &mut Cursor<&[u8]>) -> Result<usize> {
 
 fn estimate_binding_memory_bytes_with_dict(
     input: &mut Cursor<&[u8]>,
-    dict: Option<&[String]>,
+    dict: Option<&[Arc<str>]>,
 ) -> Result<usize> {
     let (mut payload_bytes, values) = estimate_value_map_memory_with_dict(input, 0, false, dict)?;
     let nodes = read_len(input)?;
@@ -1278,7 +1317,7 @@ fn estimate_value_map_memory_with_dict(
     input: &mut Cursor<&[u8]>,
     depth: usize,
     include_entry_storage: bool,
-    dict: Option<&[String]>,
+    dict: Option<&[Arc<str>]>,
 ) -> Result<(usize, usize)> {
     check_depth(depth)?;
     let count = read_len(input)?;
@@ -1307,7 +1346,7 @@ fn estimate_value_memory_with_dict(
     input: &mut Cursor<&[u8]>,
     depth: usize,
     include_value_slot: bool,
-    dict: Option<&[String]>,
+    dict: Option<&[Arc<str>]>,
 ) -> Result<usize> {
     check_depth(depth)?;
     let (storage_bytes, inline_bytes) = match read_u8(input)? {
@@ -1436,7 +1475,7 @@ fn skip_binary(input: &mut Cursor<&[u8]>) -> Result<usize> {
     Ok(len)
 }
 
-fn skip_key(input: &mut Cursor<&[u8]>, dict: Option<&[String]>) -> Result<usize> {
+fn skip_key(input: &mut Cursor<&[u8]>, dict: Option<&[Arc<str>]>) -> Result<usize> {
     if let Some(dict) = dict {
         match read_u8(input)? {
             SPILL_KEY_TAG_DICT => {
@@ -1477,7 +1516,7 @@ fn write_key(output: &mut impl Write, key: &str, dict: Option<SpillKeyLookup<'_>
     }
 }
 
-fn read_key(input: &mut Cursor<&[u8]>, dict: Option<&[String]>) -> Result<String> {
+fn read_key(input: &mut Cursor<&[u8]>, dict: Option<&[Arc<str>]>) -> Result<String> {
     if let Some(dict) = dict {
         match read_u8(input)? {
             SPILL_KEY_TAG_DICT => {
@@ -1488,7 +1527,7 @@ fn read_key(input: &mut Cursor<&[u8]>, dict: Option<&[String]>) -> Result<String
                     })
                 })?;
                 let id = u32::from_le_bytes(buf) as usize;
-                dict.get(id).cloned().ok_or_else(|| {
+                dict.get(id).map(|key| key.to_string()).ok_or_else(|| {
                     HawDBError::Execution(format!("invalid spill key dictionary id {id}"))
                 })
             }
@@ -1503,10 +1542,20 @@ fn read_key(input: &mut Cursor<&[u8]>, dict: Option<&[String]>) -> Result<String
 }
 
 fn key_encoded_len(key: &str, dict: Option<SpillKeyLookup<'_>>) -> Result<usize> {
+    let mut ignored = true;
+    key_encoded_len_checking(key, dict, &mut ignored)
+}
+
+fn key_encoded_len_checking(
+    key: &str,
+    dict: Option<SpillKeyLookup<'_>>,
+    all_hit: &mut bool,
+) -> Result<usize> {
     if let Some(dict) = dict {
         if dict.contains_key(key) {
             Ok(5)
         } else {
+            *all_hit = false;
             encoded_len_add(1, string_encoded_len(key)?)
         }
     } else {
@@ -1514,7 +1563,7 @@ fn key_encoded_len(key: &str, dict: Option<SpillKeyLookup<'_>>) -> Result<usize>
     }
 }
 
-fn key_ref<'a>(input: &mut Cursor<&'a [u8]>, dict: Option<&'a [String]>) -> Result<&'a str> {
+fn key_ref<'a>(input: &mut Cursor<&'a [u8]>, dict: Option<&'a [Arc<str>]>) -> Result<&'a str> {
     if let Some(dict) = dict {
         match read_u8(input)? {
             SPILL_KEY_TAG_DICT => {
@@ -1525,7 +1574,7 @@ fn key_ref<'a>(input: &mut Cursor<&'a [u8]>, dict: Option<&'a [String]>) -> Resu
                     })
                 })?;
                 let id = u32::from_le_bytes(buf) as usize;
-                dict.get(id).map(String::as_str).ok_or_else(|| {
+                dict.get(id).map(Arc::as_ref).ok_or_else(|| {
                     HawDBError::Execution(format!("invalid spill key dictionary id {id}"))
                 })
             }
@@ -1555,7 +1604,7 @@ fn key_ref<'a>(input: &mut Cursor<&'a [u8]>, dict: Option<&'a [String]>) -> Resu
 
 fn remap_binding_record_len<'a>(
     payload: &'a [u8],
-    src_dict: Option<&'a [String]>,
+    src_dict: Option<&'a [Arc<str>]>,
     dst_dict: Option<SpillKeyLookup<'_>>,
 ) -> Result<usize> {
     let mut input = Cursor::new(payload);
@@ -1604,7 +1653,7 @@ fn remap_binding_record_len<'a>(
 fn remap_value_map_len<'a>(
     input: &mut Cursor<&'a [u8]>,
     depth: usize,
-    src_dict: Option<&'a [String]>,
+    src_dict: Option<&'a [Arc<str>]>,
     dst_dict: Option<SpillKeyLookup<'_>>,
 ) -> Result<usize> {
     check_depth(depth)?;
@@ -1624,7 +1673,7 @@ fn remap_value_map_len<'a>(
 fn remap_value_len<'a>(
     input: &mut Cursor<&'a [u8]>,
     depth: usize,
-    src_dict: Option<&'a [String]>,
+    src_dict: Option<&'a [Arc<str>]>,
     dst_dict: Option<SpillKeyLookup<'_>>,
 ) -> Result<usize> {
     check_depth(depth)?;
@@ -1656,7 +1705,7 @@ fn remap_value_len<'a>(
 fn remap_binding_record_write<'a>(
     output: &mut impl Write,
     payload: &'a [u8],
-    src_dict: Option<&'a [String]>,
+    src_dict: Option<&'a [Arc<str>]>,
     dst_dict: Option<SpillKeyLookup<'_>>,
 ) -> Result<()> {
     let mut input = Cursor::new(payload);
@@ -1693,7 +1742,7 @@ fn remap_value_map_write<'a>(
     output: &mut impl Write,
     input: &mut Cursor<&'a [u8]>,
     depth: usize,
-    src_dict: Option<&'a [String]>,
+    src_dict: Option<&'a [Arc<str>]>,
     dst_dict: Option<SpillKeyLookup<'_>>,
 ) -> Result<()> {
     check_depth(depth)?;
@@ -1711,7 +1760,7 @@ fn remap_value_write<'a>(
     output: &mut impl Write,
     input: &mut Cursor<&'a [u8]>,
     depth: usize,
-    src_dict: Option<&'a [String]>,
+    src_dict: Option<&'a [Arc<str>]>,
     dst_dict: Option<SpillKeyLookup<'_>>,
 ) -> Result<()> {
     check_depth(depth)?;
@@ -1746,12 +1795,14 @@ pub(crate) fn binding_record_encoded_len(binding: &Binding) -> Result<usize> {
 
 #[cfg(test)]
 fn binding_encoded_len(binding: &Binding) -> Result<usize> {
-    binding_encoded_len_with_dict(binding, None)
+    let mut ignored = true;
+    binding_encoded_len_with_dict(binding, None, &mut ignored)
 }
 
 #[cfg(test)]
 fn value_encoded_len(value: &Value, depth: usize) -> Result<usize> {
-    value_encoded_len_with_dict(value, depth, None)
+    let mut ignored = true;
+    value_encoded_len_with_dict(value, depth, None, &mut ignored)
 }
 
 #[cfg(test)]
@@ -1778,32 +1829,49 @@ fn binding_record_encoded_len_with_dict(
     binding: &Binding,
     dict: Option<SpillKeyLookup<'_>>,
 ) -> Result<usize> {
-    encoded_len_add(8, binding_encoded_len_with_dict(binding, dict)?)
+    let mut ignored = true;
+    encoded_len_add(
+        8,
+        binding_encoded_len_with_dict(binding, dict, &mut ignored)?,
+    )
+}
+
+fn binding_record_encoded_len_checking_dict(
+    binding: &Binding,
+    dict: Option<SpillKeyLookup<'_>>,
+) -> Result<(usize, bool)> {
+    let mut all_hit = true;
+    let len = encoded_len_add(
+        8,
+        binding_encoded_len_with_dict(binding, dict, &mut all_hit)?,
+    )?;
+    Ok((len, all_hit))
 }
 
 fn binding_encoded_len_with_dict(
     binding: &Binding,
     dict: Option<SpillKeyLookup<'_>>,
+    all_hit: &mut bool,
 ) -> Result<usize> {
-    let mut bytes = value_map_encoded_len_with_dict(&binding.values, 0, dict)?;
+    let mut bytes = value_map_encoded_len_with_dict(&binding.values, 0, dict, all_hit)?;
     bytes = encoded_len_add(bytes, 8)?;
     for (name, node) in &binding.nodes {
-        bytes = encoded_len_add(bytes, key_encoded_len(name, dict)?)?;
+        bytes = encoded_len_add(bytes, key_encoded_len_checking(name, dict, all_hit)?)?;
         bytes = encoded_len_add(bytes, 8)?;
         bytes = encoded_len_add(bytes, 8)?;
         bytes = encoded_len_add(bytes, encoded_len_mul(node.labels.len(), 8)?)?;
         bytes = encoded_len_add(
             bytes,
-            value_map_encoded_len_with_dict(&node.properties, 0, dict)?,
+            value_map_encoded_len_with_dict(&node.properties, 0, dict, all_hit)?,
         )?;
     }
     bytes = encoded_len_add(bytes, 8)?;
     for (name, relationship) in &binding.relationships {
-        bytes = encoded_len_add(bytes, key_encoded_len(name, dict)?)?;
+        bytes = encoded_len_add(bytes, key_encoded_len_checking(name, dict, all_hit)?)?;
         bytes = encoded_len_add(bytes, 8 * 4)?;
         bytes = encoded_len_add(
             bytes,
-            value_map_encoded_len_with_dict(&relationship.properties, 0, dict)?,
+            value_map_encoded_len_with_dict(&relationship.properties, 0, dict, all_hit)?,
         )?;
     }
     Ok(bytes)
@@ -1813,12 +1881,13 @@ fn value_map_encoded_len_with_dict(
     values: &BTreeMap<String, Value>,
     depth: usize,
     dict: Option<SpillKeyLookup<'_>>,
+    all_hit: &mut bool,
 ) -> Result<usize> {
     check_depth(depth)?;
     values.iter().try_fold(8usize, |bytes, (name, value)| {
         encoded_len_add(
-            encoded_len_add(bytes, key_encoded_len(name, dict)?)?,
-            value_encoded_len_with_dict(value, depth + 1, dict)?,
+            encoded_len_add(bytes, key_encoded_len_checking(name, dict, all_hit)?)?,
+            value_encoded_len_with_dict(value, depth + 1, dict, all_hit)?,
         )
     })
 }
@@ -1827,6 +1896,7 @@ fn value_encoded_len_with_dict(
     value: &Value,
     depth: usize,
     dict: Option<SpillKeyLookup<'_>>,
+    all_hit: &mut bool,
 ) -> Result<usize> {
     check_depth(depth)?;
     match value {
@@ -1848,11 +1918,15 @@ fn value_encoded_len_with_dict(
                 .payload_len(),
         ),
         Value::List(values) => values.iter().try_fold(9usize, |bytes, value| {
-            encoded_len_add(bytes, value_encoded_len_with_dict(value, depth + 1, dict)?)
+            encoded_len_add(
+                bytes,
+                value_encoded_len_with_dict(value, depth + 1, dict, all_hit)?,
+            )
         }),
-        Value::Map(values) => {
-            encoded_len_add(1, value_map_encoded_len_with_dict(values, depth + 1, dict)?)
-        }
+        Value::Map(values) => encoded_len_add(
+            1,
+            value_map_encoded_len_with_dict(values, depth + 1, dict, all_hit)?,
+        ),
     }
 }
 
@@ -1911,7 +1985,7 @@ pub(crate) fn round_trip_binding_for_tests(binding: &Binding) -> Result<Binding>
     read_binding_with_dict(&mut Cursor::new(encoded.as_slice()), None)
 }
 
-fn read_binding_with_dict(input: &mut Cursor<&[u8]>, dict: Option<&[String]>) -> Result<Binding> {
+fn read_binding_with_dict(input: &mut Cursor<&[u8]>, dict: Option<&[Arc<str>]>) -> Result<Binding> {
     let values = read_value_map_with_dict(input, 0, dict)?;
     let mut nodes = BTreeMap::new();
     for _ in 0..read_len(input)? {
@@ -1970,7 +2044,7 @@ fn write_value_map_with_dict(
 fn read_value_map_with_dict(
     input: &mut Cursor<&[u8]>,
     depth: usize,
-    dict: Option<&[String]>,
+    dict: Option<&[Arc<str>]>,
 ) -> Result<BTreeMap<String, Value>> {
     check_depth(depth)?;
     let mut values = BTreeMap::new();
@@ -2059,7 +2133,7 @@ fn write_value_with_dict(
 fn read_value_with_dict(
     input: &mut Cursor<&[u8]>,
     depth: usize,
-    dict: Option<&[String]>,
+    dict: Option<&[Arc<str>]>,
 ) -> Result<Value> {
     check_depth(depth)?;
     Ok(match read_u8(input)? {
@@ -2857,7 +2931,14 @@ mod tests {
             .key_dict
             .get()
             .expect("elastic run with headroom should freeze an admitted key dictionary");
-        assert_eq!(frozen_dict.as_slice(), &["shared_long_property_key_name"]);
+        assert_eq!(
+            frozen_dict
+                .as_slice()
+                .iter()
+                .map(Arc::as_ref)
+                .collect::<Vec<_>>(),
+            vec!["shared_long_property_key_name"]
+        );
         let dict_lease_bytes = frozen_dict
             ._lease
             .as_ref()
@@ -2995,8 +3076,16 @@ mod tests {
             probe_record_bytes * probe_rows as u64
         );
         assert_eq!(
-            probe_run.memory.key_dict.get().unwrap().as_slice(),
-            &[probe_key]
+            probe_run
+                .memory
+                .key_dict
+                .get()
+                .unwrap()
+                .as_slice()
+                .iter()
+                .map(Arc::as_ref)
+                .collect::<Vec<_>>(),
+            vec![probe_key]
         );
         let mut build_reader = build_run.reader().unwrap();
         assert_eq!(
@@ -3051,8 +3140,16 @@ mod tests {
             probe_record_bytes * probe_rows as u64
         );
         assert_eq!(
-            e_probe.memory.key_dict.get().unwrap().as_slice(),
-            &[probe_key]
+            e_probe
+                .memory
+                .key_dict
+                .get()
+                .unwrap()
+                .as_slice()
+                .iter()
+                .map(Arc::as_ref)
+                .collect::<Vec<_>>(),
+            vec![probe_key]
         );
         let mut e_probe_reader = e_probe.reader().unwrap();
         for idx in 0..probe_rows {
@@ -3118,7 +3215,7 @@ mod tests {
                 if idx == 0 {
                     single_key_bound = probe.builder_memory_bound(key.len());
                 }
-                probe.intern(key);
+                probe.intern_arc(key);
             }
             let full_bound = probe.builder_memory_bound(1);
             (single_key_bound, full_bound)

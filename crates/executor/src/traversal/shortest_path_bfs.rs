@@ -152,6 +152,9 @@ impl Side {
         tracker: &mut OperatorMemoryTracker,
         checkpoint: &mut dyn FnMut() -> Result<()>,
     ) -> Result<Self> {
+        if let Some(index) = self.external_index.as_mut() {
+            index.materialize(tracker)?;
+        }
         self.insert(node, 0, tracker, checkpoint)?;
         self.level = 0..1;
         Ok(self)

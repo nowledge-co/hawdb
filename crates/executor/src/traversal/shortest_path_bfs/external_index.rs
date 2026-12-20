@@ -13,19 +13,36 @@ use std::sync::Arc;
 
 const MIN_BUFFER_ENTRIES: usize = 256;
 const MAX_BUFFER_ENTRIES: usize = 2048;
-const ENTRY_BYTES: usize = size_of::<NodeId>() + size_of::<u32>();
+const HASH_SLOTS_PER_ENTRY: usize = 2;
+const EMPTY_SLOT: u16 = u16::MAX;
+const ENTRY_BYTES: usize =
+    size_of::<NodeId>() + size_of::<u32>() + HASH_SLOTS_PER_ENTRY * size_of::<u16>();
 const LEVELS: usize = 32;
 const RECORD_BYTES: u64 = 12;
 
 pub(super) struct Index {
-    // Compact Structure-of-Arrays layout eliminates 4 bytes of struct padding
-    // per entry (12 B vs 16 B) and doubles cache-line density during linear
-    // key probes.
+    // Compact Structure-of-Arrays layout paired with an open-addressed `u16`
+    // slot table (<= 50% load factor, 16 B/entry total) for O(1) resident
+    // probes even at `MAX_BUFFER_ENTRIES = 2048`.
     keys: Vec<NodeId>,
     values: Vec<u32>,
+    hash_slots: Vec<u16>,
     capacity: usize,
+    // Set once `flush` sorts `keys`/`values` in place so lookups after a
+    // failed or cancelled flush remain exact via binary search without
+    // rebuilding `hash_slots`.
+    sorted: bool,
     runs: [Option<SortedRun>; LEVELS],
     spill: Arc<SpillBudgetTracker>,
+}
+
+#[inline]
+fn hash_slot(node: NodeId, mask: usize) -> usize {
+    let mut x = node.0;
+    x = (x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    x = (x ^ (x >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    x ^= x >> 31;
+    (x as usize) & mask
 }
 
 struct SortedRun {
@@ -41,38 +58,58 @@ impl Index {
         tracker: &mut OperatorMemoryTracker,
     ) -> Result<Self> {
         charge(tracker, Self::min_memory_bytes())?;
-        Self::allocate(spill, MIN_BUFFER_ENTRIES)
+        Ok(Self {
+            keys: Vec::new(),
+            values: Vec::new(),
+            hash_slots: Vec::new(),
+            capacity: MIN_BUFFER_ENTRIES,
+            sorted: false,
+            runs: std::array::from_fn(|_| None),
+            spill,
+        })
     }
 
     pub(super) fn try_grow_to_budget(&mut self, tracker: &mut OperatorMemoryTracker) {
-        debug_assert!(self.keys.is_empty() && self.values.is_empty());
+        debug_assert!(self.keys.is_empty() && self.values.is_empty() && self.hash_slots.is_empty());
         let mut capacity = Self::target_capacity(tracker.budget_bytes);
         while capacity > self.capacity {
             let delta =
                 Self::memory_bytes_for_capacity(capacity).saturating_sub(self.memory_bytes());
             if tracker.try_charge_opportunistic(delta) {
-                // Free the empty minimum buffers before allocating the wider
-                // replacement so peak heap bytes never exceed the charged bound.
-                let old_keys = std::mem::take(&mut self.keys);
-                let old_values = std::mem::take(&mut self.values);
-                drop((old_keys, old_values));
-                let mut new_keys = Vec::new();
-                let mut new_values = Vec::new();
-                if new_keys.try_reserve_exact(capacity).is_ok()
-                    && new_values.try_reserve_exact(capacity).is_ok()
-                {
-                    self.keys = new_keys;
-                    self.values = new_values;
-                    self.capacity = capacity;
-                    return;
-                }
-                drop((new_keys, new_values));
-                tracker.release(delta);
-                self.keys.reserve_exact(self.capacity);
-                self.values.reserve_exact(self.capacity);
+                self.capacity = capacity;
                 return;
             }
             capacity /= 2;
+        }
+    }
+
+    /// Materializes the resident SoA buffers once at their final admitted
+    /// capacity, falling back cleanly to `MIN_BUFFER_ENTRIES` if an
+    /// opportunistic wider allocation hits OS OOM.
+    pub(super) fn materialize(&mut self, tracker: &mut OperatorMemoryTracker) -> Result<()> {
+        if !self.hash_slots.is_empty() {
+            return Ok(());
+        }
+        match Self::allocate_buffers(self.capacity) {
+            Ok((keys, values, hash_slots)) => {
+                self.keys = keys;
+                self.values = values;
+                self.hash_slots = hash_slots;
+                Ok(())
+            }
+            Err(error) => {
+                if self.capacity == MIN_BUFFER_ENTRIES {
+                    return Err(error);
+                }
+                let extra = self.memory_bytes().saturating_sub(Self::min_memory_bytes());
+                tracker.release(extra);
+                self.capacity = MIN_BUFFER_ENTRIES;
+                let (keys, values, hash_slots) = Self::allocate_buffers(MIN_BUFFER_ENTRIES)?;
+                self.keys = keys;
+                self.values = values;
+                self.hash_slots = hash_slots;
+                Ok(())
+            }
         }
     }
 
@@ -83,6 +120,7 @@ impl Index {
     ) -> Result<Self> {
         let mut index = Self::new_min(spill, tracker)?;
         index.try_grow_to_budget(tracker);
+        index.materialize(tracker)?;
         Ok(index)
     }
 
@@ -92,11 +130,22 @@ impl Index {
         tracker: &mut OperatorMemoryTracker,
         capacity: usize,
     ) -> Result<Self> {
+        assert!(capacity.is_power_of_two() && capacity <= MAX_BUFFER_ENTRIES);
         charge(tracker, Self::memory_bytes_for_capacity(capacity))?;
-        Self::allocate(spill, capacity)
+        let (keys, values, hash_slots) = Self::allocate_buffers(capacity)?;
+        Ok(Self {
+            keys,
+            values,
+            hash_slots,
+            capacity,
+            sorted: false,
+            runs: std::array::from_fn(|_| None),
+            spill,
+        })
     }
 
-    fn allocate(spill: Arc<SpillBudgetTracker>, capacity: usize) -> Result<Self> {
+    fn allocate_buffers(capacity: usize) -> Result<(Vec<NodeId>, Vec<u32>, Vec<u16>)> {
+        debug_assert!(capacity.is_power_of_two() && capacity <= MAX_BUFFER_ENTRIES);
         let mut keys = Vec::new();
         keys.try_reserve_exact(capacity).map_err(|error| {
             HawDBError::or_stop(&error, || {
@@ -109,13 +158,17 @@ impl Index {
                 HawDBError::Execution(format!("cannot allocate external visited values: {error}"))
             })
         })?;
-        Ok(Self {
-            keys,
-            values,
-            capacity,
-            runs: std::array::from_fn(|_| None),
-            spill,
-        })
+        let slot_count = capacity * HASH_SLOTS_PER_ENTRY;
+        let mut hash_slots = Vec::new();
+        hash_slots.try_reserve_exact(slot_count).map_err(|error| {
+            HawDBError::or_stop(&error, || {
+                HawDBError::Execution(format!(
+                    "cannot allocate external visited hash slots: {error}"
+                ))
+            })
+        })?;
+        hash_slots.resize(slot_count, EMPTY_SLOT);
+        Ok((keys, values, hash_slots))
     }
 
     fn target_capacity(budget_bytes: usize) -> usize {
@@ -144,8 +197,24 @@ impl Index {
         checkpoint: &mut dyn FnMut() -> Result<()>,
     ) -> Result<Option<u32>> {
         checkpoint()?;
-        if let Some(pos) = self.keys.iter().position(|&key| key == node) {
-            return Ok(Some(self.values[pos]));
+        if self.sorted {
+            if let Ok(pos) = self.keys.binary_search(&node) {
+                return Ok(Some(self.values[pos]));
+            }
+        } else if !self.keys.is_empty() {
+            let mask = self.hash_slots.len() - 1;
+            let mut slot = hash_slot(node, mask);
+            loop {
+                let idx = self.hash_slots[slot];
+                if idx == EMPTY_SLOT {
+                    break;
+                }
+                let pos = usize::from(idx);
+                if self.keys[pos] == node {
+                    return Ok(Some(self.values[pos]));
+                }
+                slot = (slot + 1) & mask;
+            }
         }
         for run in self.runs.iter().flatten() {
             if let Some(value) = run.get(node, checkpoint)? {
@@ -166,6 +235,14 @@ impl Index {
         if self.keys.len() == self.capacity {
             self.flush(checkpoint)?;
         }
+        debug_assert!(!self.sorted);
+        let pos = self.keys.len();
+        let mask = self.hash_slots.len() - 1;
+        let mut slot = hash_slot(node, mask);
+        while self.hash_slots[slot] != EMPTY_SLOT {
+            slot = (slot + 1) & mask;
+        }
+        self.hash_slots[slot] = pos as u16;
         self.keys.push(node);
         self.values.push(value);
         Ok(())
@@ -176,7 +253,10 @@ impl Index {
         let level = self.runs.iter().position(Option::is_none).ok_or_else(|| {
             HawDBError::Execution("external visited index exceeds its level limit".into())
         })?;
-        sort_soa_by_key(&mut self.keys, &mut self.values);
+        if !self.sorted {
+            sort_soa_by_key(&mut self.keys, &mut self.values);
+            self.sorted = true;
+        }
         // When level >= 1, merge level 0 directly with the sorted resident
         // buffer into one run instead of spilling the buffer to a throwaway file.
         let (mut candidate, start_level) = if level > 0 {
@@ -215,17 +295,42 @@ impl Index {
         self.runs[..level].fill_with(|| None);
         self.keys.clear();
         self.values.clear();
+        self.hash_slots.fill(EMPTY_SLOT);
+        self.sorted = false;
         Ok(())
     }
 }
 
-/// Zero-allocation in-place heapsort over parallel `(keys, values)` slices.
+/// Zero-allocation in-place introsort (median-of-three quicksort + insertion
+/// sort for small partitions + heapsort depth guard) over parallel
+/// `(keys, values)` slices.
 fn sort_soa_by_key(keys: &mut [NodeId], values: &mut [u32]) {
     debug_assert_eq!(keys.len(), values.len());
     let len = keys.len();
     if len < 2 {
         return;
     }
+    let max_depth = (usize::BITS - len.leading_zeros()) * 2;
+    introsort_soa(keys, values, max_depth);
+}
+
+fn insertion_sort_soa(keys: &mut [NodeId], values: &mut [u32]) {
+    for i in 1..keys.len() {
+        let key = keys[i];
+        let val = values[i];
+        let mut j = i;
+        while j > 0 && keys[j - 1] > key {
+            keys[j] = keys[j - 1];
+            values[j] = values[j - 1];
+            j -= 1;
+        }
+        keys[j] = key;
+        values[j] = val;
+    }
+}
+
+fn heapsort_soa(keys: &mut [NodeId], values: &mut [u32]) {
+    let len = keys.len();
     fn sift_down(keys: &mut [NodeId], values: &mut [u32], mut root: usize, end: usize) {
         loop {
             let left = root * 2 + 1;
@@ -254,6 +359,73 @@ fn sort_soa_by_key(keys: &mut [NodeId], values: &mut [u32]) {
         values.swap(0, end);
         sift_down(keys, values, 0, end);
     }
+}
+
+fn introsort_soa(mut keys: &mut [NodeId], mut values: &mut [u32], mut depth_limit: u32) {
+    const INSERTION_THRESHOLD: usize = 24;
+    while keys.len() > INSERTION_THRESHOLD {
+        if depth_limit == 0 {
+            heapsort_soa(keys, values);
+            return;
+        }
+        depth_limit -= 1;
+        let last = keys.len() - 1;
+        let mid = last / 2;
+        if keys[mid] < keys[0] {
+            keys.swap(0, mid);
+            values.swap(0, mid);
+        }
+        if keys[last] < keys[0] {
+            keys.swap(0, last);
+            values.swap(0, last);
+        }
+        if keys[last] < keys[mid] {
+            keys.swap(mid, last);
+            values.swap(mid, last);
+        }
+        let pivot = keys[mid];
+        keys.swap(mid, last - 1);
+        values.swap(mid, last - 1);
+        let mut i = 0usize;
+        let mut j = last - 1;
+        loop {
+            loop {
+                i += 1;
+                if keys[i] >= pivot {
+                    break;
+                }
+            }
+            loop {
+                j -= 1;
+                if keys[j] <= pivot {
+                    break;
+                }
+            }
+            if i >= j {
+                break;
+            }
+            keys.swap(i, j);
+            values.swap(i, j);
+        }
+        keys.swap(i, last - 1);
+        values.swap(i, last - 1);
+
+        let (left_keys, right_with_pivot_keys) = keys.split_at_mut(i);
+        let (left_values, right_with_pivot_values) = values.split_at_mut(i);
+        let right_keys = &mut right_with_pivot_keys[1..];
+        let right_values = &mut right_with_pivot_values[1..];
+        // Always recurse on the smaller partition to guarantee O(log n) stack.
+        if left_keys.len() < right_keys.len() {
+            introsort_soa(left_keys, left_values, depth_limit);
+            keys = right_keys;
+            values = right_values;
+        } else {
+            introsort_soa(right_keys, right_values, depth_limit);
+            keys = left_keys;
+            values = left_values;
+        }
+    }
+    insertion_sort_soa(keys, values);
 }
 
 impl SortedRun {

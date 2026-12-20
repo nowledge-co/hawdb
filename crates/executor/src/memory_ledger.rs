@@ -150,6 +150,17 @@ const MIN_ADAPTIVE_LEDGER_QUANTUM: usize = 1024;
 const MIN_ADAPTIVE_LEDGER_BUDGET_BYTES: usize = 512 * 1024;
 const MAX_ADAPTIVE_LEDGER_STEP_BYTES: usize = 64 * 1024;
 
+#[inline]
+fn align_up_step(value: usize, step: usize, cap: usize) -> usize {
+    let rounding_bound = value.saturating_add(step - 1);
+    let aligned = if step.is_power_of_two() {
+        rounding_bound & !(step - 1)
+    } else {
+        rounding_bound / step * step
+    };
+    aligned.max(value).min(cap)
+}
+
 #[derive(Debug)]
 struct ElasticLedgerAdmission {
     controller: Arc<dyn hawdb_core::RuntimeMemoryController>,
@@ -706,13 +717,7 @@ impl QueryMemoryLedgerInner {
         } else {
             quantum
         };
-        let rounding_bound = next.saturating_add(step - 1);
-        let desired = if step.is_power_of_two() {
-            rounding_bound & !(step - 1)
-        } else {
-            rounding_bound / step * step
-        };
-        let desired = desired.max(next).min(self.budget_bytes);
+        let desired = align_up_step(next, step, self.budget_bytes);
         let budget = self.budget_bytes as u64;
         let try_reserve = |taken: &mut Option<Box<dyn hawdb_core::RuntimeMemoryPermit>>,
                            delta: u64| {
@@ -805,13 +810,7 @@ impl QueryMemoryLedgerInner {
                 elastic.last_step.max(quantum).saturating_mul(2)
             };
             if held.saturating_sub(state.used_bytes) >= threshold {
-                let rounding_bound = state.used_bytes.saturating_add(quantum - 1);
-                let target = if quantum.is_power_of_two() {
-                    rounding_bound & !(quantum - 1)
-                } else {
-                    rounding_bound / quantum * quantum
-                };
-                let target = target.max(state.used_bytes).min(held);
+                let target = align_up_step(state.used_bytes, quantum, held);
                 if target < held && lease.shrink_to(target as u64) {
                     elastic.admitted_bytes = target;
                     elastic.refill_streak = 0;

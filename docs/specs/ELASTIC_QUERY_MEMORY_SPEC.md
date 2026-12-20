@@ -226,12 +226,15 @@ growth admits replacement storage while the old capacity remains charged.
 Preflight runs outside cache locks and stale observations refuse before allocation.
 Unused capacity remains charged until deallocated; reclamation retires empty
 shards outside locks using bounded stack arrays.
-Ordinary insertion eviction uses a bounded 64-entry stack retirement buffer
-with lockless admission hints for common cache sizes, pre-admitting overflow
-retirement vector slots outside locks only when resident entry count exceeds 64,
-and still refuses stale insufficient capacity before removing entries.
+Ordinary insertion eviction uses an uninitialized 64-entry stack retirement
+buffer on its initial attempt (avoiding heap allocation, control admission, and
+extra admission locks even on large caches during steady-state evictions),
+retiring a full inline batch outside locks and pre-admitting overflow
+retirement vector slots only when one eviction exceeds 64 entries, and never
+allocates retirement storage under cache locks.
 Cache-miss inserts probe the target shard under a read lock before taking
-admission locks for duplicate-key reuse. Public resident-byte snapshots
+admission locks for duplicate-key reuse, and non-evicting inserts reuse the
+held shard write lock directly. Public resident-byte snapshots
 continue to describe payload extent rather than silently changing their meaning.
 Full read-buffer transfer accounting, wider refault/race qualification and cache
 performance measurements remain required. Benefit-aware scheduling has an opt-in

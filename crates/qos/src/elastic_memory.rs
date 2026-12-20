@@ -245,6 +245,17 @@ const MIN_ADAPTIVE_GRANT_QUANTUM_BYTES: u64 = 1024;
 /// step is always an exact integer multiple of `pool.quantum`.
 const MAX_ADAPTIVE_GRANT_STEP_BYTES: u64 = 64 * 1024;
 
+#[inline]
+fn align_up_step(value: u64, step: u64, cap: u64) -> u64 {
+    let rounding_bound = value.saturating_add(step - 1);
+    let aligned = if step.is_power_of_two() {
+        rounding_bound & !(step - 1)
+    } else {
+        rounding_bound / step * step
+    };
+    aligned.max(value).min(cap)
+}
+
 #[derive(Debug, Default)]
 struct QueryState {
     backing: Option<RuntimeRetainedMemory>,
@@ -1900,13 +1911,7 @@ impl Query {
             } else {
                 quantum
             };
-            let rounding_bound = next.saturating_add(step - 1);
-            let desired = if step.is_power_of_two() {
-                rounding_bound & !(step - 1)
-            } else {
-                rounding_bound / step * step
-            };
-            let desired = desired.max(next).min(hard);
+            let desired = align_up_step(next, step, hard);
             let (previous_demand, demand_changed, entry_floor) = {
                 let entry = pool.entry_mut(self.slot, self.id)?;
                 let previous_demand = entry.demand;
