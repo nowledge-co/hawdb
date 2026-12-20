@@ -61,9 +61,13 @@ pub(super) const QUANTIZED_F16_DISKANN_RABITQ_VERSION: u16 = 7;
 /// without raw `f32`/`f16` vectors (`HDVSEG03` ID-only).
 pub(super) const QUANTIZED_RABITQ_4BIT_ONLY_VERSION: u16 = 8;
 
+/// Version 9 adds `lexical_analyzer_mode: "unicode_fold"` on the selector
+/// manifest, selecting the v4 Unicode diacritic/ligature folding analyzer.
+pub(crate) const UNICODE_FOLD_ANALYZER_VERSION: u16 = 9;
+
 /// The highest selector version this reader decodes. It is also the
 /// `format_version` this writer stamps on a selector above the base version.
-pub(super) const READER_VERSION: u16 = QUANTIZED_RABITQ_4BIT_ONLY_VERSION;
+pub(super) const READER_VERSION: u16 = UNICODE_FOLD_ANALYZER_VERSION;
 
 pub(super) const fn base_version() -> u16 {
     BASE_VERSION

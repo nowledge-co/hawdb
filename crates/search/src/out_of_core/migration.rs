@@ -178,6 +178,9 @@ pub struct SearchStorageMigrationOptions {
     /// [`SearchVectorQuantizationMode::RaBitQ4BitOnly`], which irreversibly drops
     /// raw `f32`/`f16` vectors.
     pub authorize_lossy_vector_drop: bool,
+    /// Optional target lexical analyzer mode for the rewritten generation.
+    /// `None` preserves the opened source generation's mode.
+    pub lexical_analyzer_mode: Option<crate::SearchLexicalAnalyzerMode>,
     /// Optional build options override; manifest metadata (epochs, embedding
     /// manifest, vector index descriptor, scoring, analyzer lexicon) is
     /// preserved from the opened source generation.
@@ -194,6 +197,7 @@ impl SearchStorageMigrationOptions {
             authorize_one_way_upgrade,
             vector_quantization: SearchVectorQuantizationMode::default(),
             authorize_lossy_vector_drop: false,
+            lexical_analyzer_mode: None,
             build_options: SearchOutOfCoreGenerationBuildOptions::default(),
         }
     }
@@ -206,6 +210,19 @@ impl SearchStorageMigrationOptions {
     pub fn with_authorize_lossy_vector_drop(mut self, authorize: bool) -> Self {
         self.authorize_lossy_vector_drop = authorize;
         self
+    }
+
+    pub fn with_lexical_analyzer_mode(mut self, mode: crate::SearchLexicalAnalyzerMode) -> Self {
+        self.lexical_analyzer_mode = Some(mode);
+        self
+    }
+
+    pub fn with_unicode_folding(self, enabled: bool) -> Self {
+        self.with_lexical_analyzer_mode(if enabled {
+            crate::SearchLexicalAnalyzerMode::UnicodeFold
+        } else {
+            crate::SearchLexicalAnalyzerMode::Legacy
+        })
     }
 }
 
@@ -278,14 +295,17 @@ pub(in crate::out_of_core) fn source_vector_quantization(
             mode = segment.vector_quantization;
         }
     }
-    if manifest.min_reader_version >= manifest_version::QUANTIZED_RABITQ_4BIT_ONLY_VERSION
-        && mode.rank() < SearchVectorQuantizationMode::RaBitQ4BitOnly.rank()
-    {
-        mode = SearchVectorQuantizationMode::RaBitQ4BitOnly;
-    } else if manifest.min_reader_version >= manifest_version::QUANTIZED_F16_DISKANN_RABITQ_VERSION
-        && mode.rank() < SearchVectorQuantizationMode::Float16DiskAnnRaBitQ.rank()
-    {
-        mode = SearchVectorQuantizationMode::Float16DiskAnnRaBitQ;
+    if manifest.min_reader_version < manifest_version::UNICODE_FOLD_ANALYZER_VERSION {
+        if manifest.min_reader_version >= manifest_version::QUANTIZED_RABITQ_4BIT_ONLY_VERSION
+            && mode.rank() < SearchVectorQuantizationMode::RaBitQ4BitOnly.rank()
+        {
+            mode = SearchVectorQuantizationMode::RaBitQ4BitOnly;
+        } else if manifest.min_reader_version
+            >= manifest_version::QUANTIZED_F16_DISKANN_RABITQ_VERSION
+            && mode.rank() < SearchVectorQuantizationMode::Float16DiskAnnRaBitQ.rank()
+        {
+            mode = SearchVectorQuantizationMode::Float16DiskAnnRaBitQ;
+        }
     }
     mode
 }
@@ -293,14 +313,18 @@ pub(in crate::out_of_core) fn source_vector_quantization(
 pub(in crate::out_of_core) fn source_storage_format(
     manifest: &SearchOutOfCoreManifestBody,
 ) -> SearchOutOfCoreStorageFormat {
-    if manifest.min_reader_version >= manifest_version::COMPACT_VECTOR_STORAGE_VERSION
+    let legacy_version_fallback =
+        manifest.min_reader_version < manifest_version::UNICODE_FOLD_ANALYZER_VERSION;
+    if (legacy_version_fallback
+        && manifest.min_reader_version >= manifest_version::COMPACT_VECTOR_STORAGE_VERSION)
         || manifest
             .segments
             .iter()
             .any(|segment| segment.vector_storage.is_deduplicated())
     {
         SearchOutOfCoreStorageFormat::CompactDeduplicated
-    } else if manifest.min_reader_version >= manifest_version::METADATA_BLOCKS_VERSION
+    } else if (legacy_version_fallback
+        && manifest.min_reader_version >= manifest_version::METADATA_BLOCKS_VERSION)
         || manifest
             .segments
             .iter()
@@ -418,7 +442,7 @@ pub fn adopt_legacy_graph_binding(
 pub struct StartupSearchStorageMigration {
     root: std::path::PathBuf,
     config: SearchOutOfCoreConfig,
-    analyzer_lexicon: crate::SearchAnalyzerLexicon,
+    target_analyzer_lexicon: crate::SearchAnalyzerLexicon,
     lexical_term_policy: crate::SearchLexicalTermPolicy,
     lexical_source_policy: crate::SearchLexicalSourcePolicy,
     options: SearchStorageMigrationOptions,
@@ -485,23 +509,27 @@ impl StartupSearchStorageMigration {
         )?;
         let expected_docs = self.reader.manifest.document_count;
         drop(self.reader);
-        let mut verified = SearchOutOfCoreReader::open_for_exclusive_migration(
+        let verified = SearchOutOfCoreReader::open_for_exclusive_migration(
             &self.root,
             self.config,
-            self.analyzer_lexicon,
+            self.target_analyzer_lexicon.clone(),
             self.lexical_term_policy,
             self.lexical_source_policy,
         )?;
+        let mut verified = verified;
+        let expected_analyzer = self.target_analyzer_lexicon.lexical_analyzer_mode();
         if verified.manifest.generation != report.new_generation
             || verified.manifest.document_count != report.document_count
             || verified.manifest.document_count != expected_docs
             || verified.manifest.min_reader_version != report.new_min_reader_version
+            || verified.lexical_analyzer_mode() != expected_analyzer
         {
             return Err(HawDBError::Storage(format!(
-                "reopened migrated search generation {} (docs={}, v{}) disagrees with committed migration {} (docs={}, v{})",
+                "reopened migrated search generation {} (docs={}, v{}, analyzer={:?}) disagrees with committed migration {} (docs={}, v{}, analyzer={expected_analyzer:?})",
                 verified.manifest.generation,
                 verified.manifest.document_count,
                 verified.manifest.min_reader_version,
+                verified.lexical_analyzer_mode(),
                 report.new_generation,
                 report.document_count,
                 report.new_min_reader_version,
@@ -587,10 +615,32 @@ pub fn preflight_startup_storage_migration_with_term_policy(
         &root,
         ownership.binding_identity(),
     )?;
+    let active_bytes = read_bounded_file(
+        &root.join(OUT_OF_CORE_MANIFEST_FILE),
+        MAX_OUT_OF_CORE_MANIFEST_BYTES,
+    )?;
+    let active_manifest = SearchOutOfCoreManifestBody::decode(&active_bytes)?;
+    let source_analyzer = active_manifest.lexical_analyzer_mode;
+    let source_lexicon = analyzer_lexicon
+        .clone()
+        .with_lexical_analyzer_mode(source_analyzer);
+    let requested_analyzer = analyzer_lexicon.lexical_analyzer_mode();
+    let target_analyzer = options.lexical_analyzer_mode.unwrap_or(source_analyzer);
+    if !requested_analyzer.is_default() && requested_analyzer != target_analyzer {
+        return Err(HawDBError::Semantic(format!(
+            "configured lexical analyzer mode {requested_analyzer:?} disagrees with migration target {target_analyzer:?}; set SearchStorageMigrationOptions::with_lexical_analyzer_mode({requested_analyzer:?}) to migrate or match the active projection's mode ({source_analyzer:?})"
+        )));
+    }
+    let target_analyzer_lexicon = analyzer_lexicon.with_lexical_analyzer_mode(target_analyzer);
+    if target_analyzer.rank() < source_analyzer.rank() {
+        return Err(HawDBError::Semantic(format!(
+            "cannot downgrade lexical analyzer mode from {source_analyzer:?} to {target_analyzer:?}; migrations support upgrades and same-mode compaction only"
+        )));
+    }
     let reader = SearchOutOfCoreReader::open_for_exclusive_migration(
         &root,
         config.clone(),
-        analyzer_lexicon.clone(),
+        source_lexicon,
         lexical_term_policy,
         lexical_source_policy,
     )?;
@@ -608,7 +658,8 @@ pub fn preflight_startup_storage_migration_with_term_policy(
     }
     let target_min_version = target
         .min_reader_version()
-        .max(target_quantization.min_reader_version().unwrap_or(0));
+        .max(target_quantization.min_reader_version().unwrap_or(0))
+        .max(target_analyzer.min_reader_version().unwrap_or(0));
     let source_format = source_storage_format(&reader.manifest);
     let source_quantization = source_vector_quantization(&reader.manifest);
 
@@ -643,7 +694,8 @@ pub fn preflight_startup_storage_migration_with_term_policy(
     // version (which would skip upgrade authorization and let subsequent
     // ordinary writes inherit the old Compatible profile).
     let version_meets_target = (target == SearchOutOfCoreStorageFormat::Compatible
-        && target_quantization == SearchVectorQuantizationMode::Float32)
+        && target_quantization == SearchVectorQuantizationMode::Float32
+        && target_analyzer == crate::SearchLexicalAnalyzerMode::Legacy)
         || previous_min_reader_version >= target_min_version;
     let quantization_matches = reader.manifest.vector_quantization == target_quantization
         && reader
@@ -651,30 +703,33 @@ pub fn preflight_startup_storage_migration_with_term_policy(
             .segments
             .iter()
             .all(|segment| segment.vector_quantization == target_quantization);
+    let analyzer_matches = reader.lexical_analyzer_mode() == target_analyzer;
     let resident_snapshot_cleaned = target != SearchOutOfCoreStorageFormat::CompactDeduplicated
         || (reader.manifest.resident_snapshot.is_none()
             && reader.manifest.resident_snapshot_absent);
     let already_migrated = version_meets_target
         && quantization_matches
+        && analyzer_matches
         && resident_snapshot_cleaned
         && reader.manifest.mutation_runs.is_empty()
         && reader.manifest.segments.iter().all(|segment| {
             segment.metadata_encoding == target.metadata_encoding()
                 && segment.vector_storage == target.vector_storage_mode()
         });
-    if !already_migrated
-        && target_min_version > previous_min_reader_version
-        && !options.authorize_one_way_upgrade
-    {
+    let upgrades_profile = target_min_version > previous_min_reader_version
+        || target.format_rank() > source_format.format_rank()
+        || target_quantization.rank() > source_quantization.rank()
+        || target_analyzer.rank() > source_analyzer.rank();
+    if !already_migrated && upgrades_profile && !options.authorize_one_way_upgrade {
         return Err(HawDBError::Execution(format!(
-            "migrating search storage format from selector version {previous_min_reader_version} to {target_min_version} is a one-way upgrade for older readers and requires authorize_one_way_upgrade=true"
+            "migrating search storage format from ({source_format:?}, {source_quantization:?}, {source_analyzer:?}, selector version {previous_min_reader_version}) to ({target:?}, {target_quantization:?}, {target_analyzer:?}, selector version {target_min_version}) is a one-way upgrade and requires authorize_one_way_upgrade=true"
         )));
     }
 
     Ok(StartupSearchStorageMigration {
         root,
         config,
-        analyzer_lexicon,
+        target_analyzer_lexicon,
         lexical_term_policy,
         lexical_source_policy,
         options: options.clone(),
@@ -701,13 +756,19 @@ impl SearchOutOfCoreReader {
         let previous_generation = self.manifest.generation;
         let previous_disk_bytes = manifest_artifact_bytes(&self.manifest);
         let target = options.target_format;
+        let target_analyzer = options
+            .lexical_analyzer_mode
+            .unwrap_or_else(|| self.lexical_analyzer_mode());
 
         let mut build_options = options.build_options.clone();
         build_options.source_graph_commit_epoch = self.manifest.source_graph_commit_epoch;
         build_options.import_source_graph_commit_epoch =
             self.manifest.import_source_graph_commit_epoch;
         build_options.vector_scoring = self.manifest.vector_scoring;
-        build_options.analyzer_lexicon = self.analyzer_lexicon.clone();
+        build_options.analyzer_lexicon = self
+            .analyzer_lexicon
+            .clone()
+            .with_lexical_analyzer_mode(target_analyzer);
         build_options.embedding_manifest = self.embedding_manifest();
         build_options.vector_index_descriptor = self.vector_index_descriptor()?;
         build_options.lexical_max_document_source_bytes =
@@ -732,16 +793,21 @@ impl SearchOutOfCoreReader {
         writer.expect_active_generation(previous_generation);
         // Pin the upgraded storage profile's minimum reader version (`v5` for
         // `MetadataBlocks`, `v6` for `CompactDeduplicated`, `v7` for
-        // `Float16DiskAnnRaBitQ`, `v8` for `RaBitQ4BitOnly`). For `Compatible`
-        // (`<= v4`, `Float32`), `min_reader_version` follows `#1763`/`#1746`.
-        let floor_version = target.min_reader_version().max(
-            options
-                .vector_quantization
-                .min_reader_version()
-                .unwrap_or(0),
-        );
+        // `Float16DiskAnnRaBitQ`, `v8` for `RaBitQ4BitOnly`, `v9` for
+        // `UnicodeFold`). For `Compatible` (`<= v4`, `Float32`),
+        // `min_reader_version` follows `#1763`/`#1746`.
+        let floor_version = target
+            .min_reader_version()
+            .max(
+                options
+                    .vector_quantization
+                    .min_reader_version()
+                    .unwrap_or(0),
+            )
+            .max(target_analyzer.min_reader_version().unwrap_or(0));
         if target != SearchOutOfCoreStorageFormat::Compatible
             || options.vector_quantization != SearchVectorQuantizationMode::Float32
+            || target_analyzer != crate::SearchLexicalAnalyzerMode::Legacy
         {
             writer.set_min_reader_version_floor(floor_version);
         }

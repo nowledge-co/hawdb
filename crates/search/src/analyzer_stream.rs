@@ -27,7 +27,7 @@ use crate::build_term::Term;
 pub(crate) use control::Control;
 use control::{CheckpointThrottle, Dedup};
 use std::collections::HashMap;
-use text::Text;
+use text::{FoldSource, Text};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum TokenOccurrence {
@@ -216,7 +216,94 @@ fn visit_token_events<'a>(
 pub(in crate::analyzer_stream) enum RawIdentifierTail<'a> {
     Empty,
     Skipped,
-    Part(Text<'a>),
+    Lower(Text<'a>),
+    FoldedOnly(Text<'a>),
+}
+
+#[derive(Clone)]
+pub(in crate::analyzer_stream) enum PhrasePart<'a> {
+    Lower(Text<'a>),
+    FoldedOnly(Text<'a>),
+}
+
+impl<'a> PhrasePart<'a> {
+    fn as_fold_source(&self) -> FoldSource<'_> {
+        match self {
+            Self::Lower(text) => FoldSource::Lower(text.as_str()),
+            Self::FoldedOnly(text) => FoldSource::Folded(text.as_str()),
+        }
+    }
+
+    fn as_ref(&self) -> PreviousPart<'_> {
+        match self {
+            Self::Lower(text) => PreviousPart::Lower(text.as_str()),
+            Self::FoldedOnly(text) => PreviousPart::FoldedOnly(text.as_str()),
+        }
+    }
+
+    fn into_tail(self) -> RawIdentifierTail<'a> {
+        match self {
+            Self::Lower(text) => RawIdentifierTail::Lower(text),
+            Self::FoldedOnly(text) => RawIdentifierTail::FoldedOnly(text),
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(in crate::analyzer_stream) enum PreviousPart<'a> {
+    Lower(&'a str),
+    FoldedOnly(&'a str),
+}
+
+impl<'a> PreviousPart<'a> {
+    fn as_fold_source(self) -> FoldSource<'a> {
+        match self {
+            Self::Lower(text) => FoldSource::Lower(text),
+            Self::FoldedOnly(text) => FoldSource::Folded(text),
+        }
+    }
+}
+
+/// Visits maximal word slices in `text`. A word starts on an alphanumeric or
+/// `_` character. When `unicode_folding` is enabled, combining diacritical and
+/// vocalization marks (`is_word_combining_mark`) are checked before
+/// `char::is_alphanumeric()` and continue a word only after a non-ideographic
+/// alphanumeric base character, so NFD words stay whole while orphan marks
+/// (including `Other_Alphabetic` marks) never start words, attach to
+/// underscores, or bridge ideographs.
+pub(crate) fn visit_raw_words<'a>(
+    text: &'a str,
+    unicode_folding: bool,
+    mut emit: impl FnMut(usize, &'a str) -> Result<()>,
+) -> Result<()> {
+    let mut run_start = None::<usize>;
+    let mut in_mark_word = false;
+    for (index, ch) in text.char_indices() {
+        if ch == '_' {
+            run_start.get_or_insert(index);
+            in_mark_word = false;
+        } else if unicode_folding && hawdb_core::text_analysis::is_word_combining_mark(ch) {
+            if in_mark_word {
+                continue;
+            }
+            in_mark_word = false;
+            if let Some(start) = run_start.take() {
+                emit(start, &text[start..index])?;
+            }
+        } else if ch.is_alphanumeric() {
+            run_start.get_or_insert(index);
+            in_mark_word = unicode_folding && !hawdb_core::text_analysis::is_ideographic(ch);
+        } else {
+            in_mark_word = false;
+            if let Some(start) = run_start.take() {
+                emit(start, &text[start..index])?;
+            }
+        }
+    }
+    if let Some(start) = run_start {
+        emit(start, &text[start..])?;
+    }
+    Ok(())
 }
 
 fn visit_word_token_events<'a>(
@@ -225,18 +312,16 @@ fn visit_word_token_events<'a>(
     control: Control<'_>,
     mut emit: impl FnMut(&'a str, Text<'a>, TokenScope) -> Result<()>,
 ) -> Result<()> {
-    let mut previous_part = None::<Text<'_>>;
+    let mut previous_part = None::<PhrasePart<'_>>;
     let mut identifier = 0;
-    for raw in text.split(|ch: char| !ch.is_alphanumeric() && ch != '_') {
-        if raw.is_empty() {
-            continue;
-        }
+    let unicode_folding = analyzer.unicode_folding();
+    visit_raw_words(text, unicode_folding, |_, raw| {
         identifier += 1;
         #[cfg(test)]
         IDENTIFIER_VISITS.with(|visits| visits.set(visits.get() + 1));
         match visit_raw_identifier(
             raw,
-            previous_part.as_ref().map(Text::as_str),
+            previous_part.as_ref().map(PhrasePart::as_ref),
             analyzer,
             control,
             |token, phrase| {
@@ -253,15 +338,60 @@ fn visit_word_token_events<'a>(
         )? {
             RawIdentifierTail::Empty => {}
             RawIdentifierTail::Skipped => previous_part = None,
-            RawIdentifierTail::Part(last) => previous_part = Some(last),
+            RawIdentifierTail::Lower(last) => previous_part = Some(PhrasePart::Lower(last)),
+            RawIdentifierTail::FoldedOnly(last) => {
+                previous_part = Some(PhrasePart::FoldedOnly(last))
+            }
+        }
+        Ok(())
+    })
+}
+
+fn emit_phrase_join<'a>(
+    previous: FoldSource<'_>,
+    next: FoldSource<'_>,
+    emitter: &mut TokenEmitter<'a, '_, impl FnMut(Text<'a>) -> Result<()>>,
+    control: Control<'_>,
+    bound: Option<u64>,
+) -> Result<()> {
+    if let (FoldSource::Lower(left), FoldSource::Lower(right)) = (previous, next) {
+        let fits_unfolded = bound.is_none_or(|limit| {
+            (left.len() as u64)
+                .saturating_add(1)
+                .saturating_add(right.len() as u64)
+                <= limit
+        });
+        if fits_unfolded {
+            return emitter.analyzed(Text::join(left, "_", right, control)?);
         }
     }
-    Ok(())
+    if !emitter.analyzer.unicode_folding() {
+        return Ok(());
+    }
+    let Some(limit) = bound else {
+        return Ok(());
+    };
+    let Some(left_len) = previous.folded_len_up_to(limit, control)? else {
+        return Ok(());
+    };
+    let Some(remaining) = limit.checked_sub((left_len as u64).saturating_add(1)) else {
+        return Ok(());
+    };
+    let Some(right_len) = next.folded_len_up_to(remaining, control)? else {
+        return Ok(());
+    };
+    let total = left_len
+        .checked_add(1)
+        .and_then(|bytes| bytes.checked_add(right_len))
+        .ok_or_else(|| {
+            crate::HawDBError::Execution("search folded phrase length overflow".into())
+        })?;
+    emitter.emit_with_expansions(Text::join_folded(previous, next, total, control)?)
 }
 
 pub(in crate::analyzer_stream) fn visit_raw_identifier<'a>(
     raw: &'a str,
-    previous: Option<&str>,
+    previous: Option<PreviousPart<'_>>,
     analyzer: &'a SearchAnalyzerLexicon,
     control: Control<'_>,
     mut emit: impl FnMut(Text<'a>, bool) -> Result<()>,
@@ -270,33 +400,29 @@ pub(in crate::analyzer_stream) fn visit_raw_identifier<'a>(
     if let Some(previous) = previous
         && let Some(first) = parts.clone().next()
     {
-        let skip_join = control.skip_term_bytes_above.is_some_and(|limit| {
-            let max_alias = analyzer.max_alias_input_bytes() as u64;
-            let bound = limit.get().max(max_alias);
-            let joined_min =
-                (previous.len() as u64)
-                    .saturating_add(1)
-                    .saturating_add(if first.is_ascii() {
-                        first.len() as u64
-                    } else {
-                        // Any non-ASCII Unicode char lowers to at least 1 byte.
-                        (first.len() as u64) / 3
-                    });
-            joined_min > bound
-        });
-        if !skip_join {
-            let mut phrase = TokenEmitter::new(analyzer, control, |token| emit(token, true));
+        let bound = control
+            .skip_term_bytes_above
+            .map(|limit| limit.get().max(analyzer.max_alias_input_bytes() as u64));
+        let mut phrase = TokenEmitter::new(analyzer, control, |token| emit(token, true));
+        let use_folded_raw = matches!(previous, PreviousPart::FoldedOnly(_))
+            || bound.is_some_and(|limit| lowercased_exceeds_bytes(first, limit));
+        if use_folded_raw {
+            emit_phrase_join(
+                previous.as_fold_source(),
+                FoldSource::Raw(first),
+                &mut phrase,
+                control,
+                bound,
+            )?;
+        } else {
             let first = Text::lowercase(first, true, control)?;
-            let skip_after_lowercase = control.skip_term_bytes_above.is_some_and(|limit| {
-                let bound = limit.get().max(analyzer.max_alias_input_bytes() as u64);
-                (previous.len() as u64)
-                    .saturating_add(1)
-                    .saturating_add(first.as_str().len() as u64)
-                    > bound
-            });
-            if !skip_after_lowercase {
-                phrase.analyzed(Text::join(previous, "_", first.as_str(), control)?)?;
-            }
+            emit_phrase_join(
+                previous.as_fold_source(),
+                FoldSource::Lower(first.as_str()),
+                &mut phrase,
+                control,
+                bound,
+            )?;
         }
     }
     visit_identifier_tokens(raw, parts, analyzer, control, |token| emit(token, false))
@@ -354,12 +480,22 @@ fn visit_identifier_tokens<'a>(
     emit: impl FnMut(Text<'a>) -> Result<()>,
 ) -> Result<RawIdentifierTail<'a>> {
     let mut tokens = TokenEmitter::new(analyzer, control, emit);
+    let unicode_folding = analyzer.unicode_folding();
     let max_alias = analyzer.max_alias_input_bytes() as u64;
-    let skip_raw = control
-        .skip_term_bytes_above
-        .is_some_and(|limit| lowercased_exceeds_bytes(raw, limit.get().max(max_alias)));
+    let raw_bound = control.skip_term_bytes_above.map(|limit| limit.get());
+    let skip_raw = raw_bound.is_some_and(|bound| lowercased_exceeds_bytes(raw, bound));
     if !skip_raw {
-        tokens.emit_token(Text::lowercase(raw, false, control)?)?;
+        let raw_lower = Text::lowercase(raw, false, control)?;
+        tokens.emit_token(raw_lower.clone())?;
+        if unicode_folding && let Some(raw_folded) = raw_lower.fold_diacritics(control)? {
+            tokens.emit_token(raw_folded)?;
+        }
+    } else if unicode_folding
+        && let Some(bound) = raw_bound
+        && let Some(folded_len) = FoldSource::Raw(raw).folded_len_up_to(bound, control)?
+        && folded_len > 0
+    {
+        tokens.emit_token(Text::fold_from_raw(raw, folded_len, control)?)?;
     }
     // ASCII words have no CJK characters, so neither Jieba nor the n-gram
     // runs below can emit anything for them.
@@ -388,54 +524,57 @@ fn visit_identifier_tokens<'a>(
         .skip_term_bytes_above
         .map(|limit| limit.get().saturating_add(4).max(max_alias));
     for part in parts.clone() {
-        if part_alloc_bound.is_some_and(|bound| lowercased_exceeds_bytes(part, bound)) {
+        if let Some(bound) = part_alloc_bound
+            && lowercased_exceeds_bytes(part, bound)
+        {
+            if unicode_folding
+                && let Some(folded_len) = FoldSource::Raw(part).folded_len_up_to(bound, control)?
+                && folded_len > 0
+            {
+                tokens.emit_with_expansions(Text::fold_from_raw(part, folded_len, control)?)?;
+            }
             continue;
         }
         tokens.analyzed(Text::lowercase(part, true, control)?)?;
     }
     // Replay boundaries to retain the historical parts-before-pairs order
     // without keeping an owned vector of every part.
+    let phrase_bound = control
+        .skip_term_bytes_above
+        .map(|limit| limit.get().max(max_alias));
     let mut has_parts = false;
-    let mut previous = None::<Text<'_>>;
+    let mut previous = None::<PhrasePart<'_>>;
     for part in parts {
         has_parts = true;
-        let too_long_for_phrase = control
-            .skip_term_bytes_above
-            .is_some_and(|limit| lowercased_exceeds_bytes(part, limit.get().max(max_alias)));
-        if too_long_for_phrase {
-            previous = None;
-            continue;
-        }
-        let part = Text::lowercase(part, true, control)?;
-        let part_over_limit = control
-            .skip_term_bytes_above
-            .is_some_and(|limit| part.as_str().len() as u64 > limit.get().max(max_alias));
-        if part_over_limit {
-            previous = None;
-            continue;
-        }
-        if let Some(previous_part) = previous.as_ref() {
-            let skip_join = control.skip_term_bytes_above.is_some_and(|limit| {
-                (previous_part.as_str().len() as u64)
-                    .saturating_add(1)
-                    .saturating_add(part.as_str().len() as u64)
-                    > limit.get().max(max_alias)
-            });
-            if !skip_join {
-                tokens.analyzed(Text::join(
-                    previous_part.as_str(),
-                    "_",
-                    part.as_str(),
-                    control,
-                )?)?;
+        let next_part = if let Some(bound) = phrase_bound
+            && lowercased_exceeds_bytes(part, bound)
+        {
+            if unicode_folding
+                && let Some(folded_len) = FoldSource::Raw(part).folded_len_up_to(bound, control)?
+            {
+                PhrasePart::FoldedOnly(Text::fold_from_raw(part, folded_len, control)?)
+            } else {
+                previous = None;
+                continue;
             }
+        } else {
+            PhrasePart::Lower(Text::lowercase(part, true, control)?)
+        };
+        if let Some(previous_part) = previous.as_ref() {
+            emit_phrase_join(
+                previous_part.as_fold_source(),
+                next_part.as_fold_source(),
+                &mut tokens,
+                control,
+                phrase_bound,
+            )?;
         }
-        previous = Some(part);
+        previous = Some(next_part);
     }
     if !has_parts {
         Ok(RawIdentifierTail::Empty)
     } else if let Some(last) = previous {
-        Ok(RawIdentifierTail::Part(last))
+        Ok(last.into_tail())
     } else {
         Ok(RawIdentifierTail::Skipped)
     }
@@ -479,7 +618,7 @@ impl<'text, 'control, F: FnMut(Text<'text>) -> Result<()>> TokenEmitter<'text, '
         (self.emit)(token)
     }
 
-    fn analyzed(&mut self, token: Text<'text>) -> Result<()> {
+    fn emit_with_expansions(&mut self, token: Text<'text>) -> Result<()> {
         self.emit_token(token.clone())?;
         for (stem, tail) in crate::english_suffix_parts(token.as_str())
             .into_iter()
@@ -489,6 +628,16 @@ impl<'text, 'control, F: FnMut(Text<'text>) -> Result<()>> TokenEmitter<'text, '
         }
         for alias in self.analyzer.semantic_alias_slices(token.as_str()) {
             self.emit_token(Text::Borrowed(alias))?;
+        }
+        Ok(())
+    }
+
+    fn analyzed(&mut self, token: Text<'text>) -> Result<()> {
+        self.emit_with_expansions(token.clone())?;
+        if self.analyzer.unicode_folding()
+            && let Some(folded) = token.fold_diacritics(self.control)?
+        {
+            self.emit_with_expansions(folded)?;
         }
         Ok(())
     }

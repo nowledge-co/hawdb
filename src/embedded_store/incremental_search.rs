@@ -655,6 +655,7 @@ impl PreflightedIncrementalSearchMigration {
     )> {
         let (reader, report) = self.migration.execute()?;
         self.options.build_options.vector_quantization = reader.vector_quantization();
+        self.options.build_options.analyzer_lexicon = reader.analyzer_lexicon().clone();
         let deferred_sync = DeferredProjectionSync::register(&self.path, &self.options)?;
         if let Some(sync) = &deferred_sync {
             // The migrated generation is the durable baseline (see

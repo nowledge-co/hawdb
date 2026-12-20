@@ -881,7 +881,7 @@ pub(super) struct PublishedOutOfCoreProjection {
 
 mod artifact_reference;
 mod captured_cleanup;
-mod manifest_version;
+pub(crate) mod manifest_version;
 mod metadata_inspection;
 #[cfg(test)]
 pub(crate) use captured_cleanup::set_snapshot_decode_limit_for_test;
@@ -944,6 +944,11 @@ struct SearchOutOfCoreManifestBody<S = String> {
         skip_serializing_if = "SearchVectorQuantizationMode::is_default"
     )]
     vector_quantization: SearchVectorQuantizationMode,
+    #[serde(
+        default,
+        skip_serializing_if = "crate::SearchLexicalAnalyzerMode::is_default"
+    )]
+    lexical_analyzer_mode: crate::SearchLexicalAnalyzerMode,
 }
 
 /// One immutable artifact closure selected by an out-of-core manifest.
@@ -1233,7 +1238,9 @@ impl SearchOutOfCoreManifestBody {
     /// field is present, so a selector without one stays readable by the
     /// base reader.
     fn required_reader_version(&self) -> u16 {
-        if self.vector_quantization == SearchVectorQuantizationMode::RaBitQ4BitOnly
+        if self.lexical_analyzer_mode == crate::SearchLexicalAnalyzerMode::UnicodeFold {
+            manifest_version::UNICODE_FOLD_ANALYZER_VERSION
+        } else if self.vector_quantization == SearchVectorQuantizationMode::RaBitQ4BitOnly
             || self.segments.iter().any(|segment| {
                 segment.vector_quantization == SearchVectorQuantizationMode::RaBitQ4BitOnly
             })
@@ -2892,6 +2899,10 @@ impl SearchOutOfCoreReader {
 
     pub fn vector_quantization(&self) -> SearchVectorQuantizationMode {
         self.manifest.vector_quantization
+    }
+
+    pub fn lexical_analyzer_mode(&self) -> crate::SearchLexicalAnalyzerMode {
+        self.manifest.lexical_analyzer_mode
     }
 
     /// Changes admission for subsequent queries and prepared updates.
@@ -6003,11 +6014,26 @@ fn allocate_mutation_budget(
 /// most one `SearchOutOfCoreSegmentReader` at a time, keeping cleanup
 /// verification `O(1)` in segment `blocking_state` memory regardless of
 /// corpus segment count.
+fn validate_closure_analyzer_mode(
+    manifest: &SearchOutOfCoreManifestBody,
+    analyzer_lexicon: &SearchAnalyzerLexicon,
+) -> Result<()> {
+    let expected = manifest.lexical_analyzer_mode;
+    let actual = analyzer_lexicon.lexical_analyzer_mode();
+    if expected != actual {
+        return Err(HawDBError::Semantic(format!(
+            "search projection uses lexical analyzer mode {expected:?}, but {actual:?} was requested; reopen with matching mode, run an authorized startup migration, or rebuild into a new directory with EmbeddedStoreHandle::rebuild_out_of_core_search_projection"
+        )));
+    }
+    Ok(())
+}
+
 fn verify_artifact_closure_with_context(
     context: ClosureLoadContext<'_, '_>,
     manifest: &SearchOutOfCoreManifestBody,
 ) -> Result<()> {
     validate_closure_context(&context)?;
+    validate_closure_analyzer_mode(manifest, context.analyzer_lexicon)?;
     let has_mutations = !manifest.mutation_runs.is_empty();
     let cache_enabled = context.validation_source.is_some() || context.cleanup_source.is_some();
     let mut target_keys = BTreeMap::new();
@@ -6113,6 +6139,7 @@ fn load_artifact_closure_with_context(
     manifest: SearchOutOfCoreManifestBody,
 ) -> Result<LoadedArtifactClosure> {
     validate_closure_context(&context)?;
+    validate_closure_analyzer_mode(&manifest, context.analyzer_lexicon)?;
     let ClosureLoadContext {
         cleanup_source,
         validation_source,
@@ -7107,6 +7134,7 @@ fn publish_out_of_core_projection(
             .or(index.embedding_dimension),
         vector_scoring: index.vector_scoring,
         vector_quantization: SearchVectorQuantizationMode::default(),
+        lexical_analyzer_mode: index.analyzer_lexicon.lexical_analyzer_mode(),
         vector_index_binding: index
             .vector_index_descriptor
             .as_ref()

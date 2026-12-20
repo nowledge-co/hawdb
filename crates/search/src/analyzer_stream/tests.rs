@@ -200,3 +200,304 @@ fn oversized_word_clears_cross_word_phrase_state_without_phantom_pairs() {
     .unwrap();
     assert!(underscore_emitted.iter().any(|token| token == "alpha_beta"));
 }
+
+#[test]
+fn diacritic_folding_and_nfd_marks_preserve_words_and_skip_ascii() {
+    let analyzer = SearchAnalyzerLexicon::empty().with_unicode_folding(true);
+    let legacy = SearchAnalyzerLexicon::empty();
+    assert_eq!(collect_token_list("verlängern", &legacy), ["verlängern"]);
+    assert_eq!(
+        collect_token_list("verla\u{0308}ngern", &legacy),
+        ["verla", "verla_ngern", "ngern"]
+    );
+    let nfc = collect_token_list("verlängern Straße café Łódź İstanbul ёлка ΟΔΟΣ", &analyzer);
+    for expected in [
+        "verlängern",
+        "verlangern",
+        "straße",
+        "strasse",
+        "café",
+        "cafe",
+        "łódź",
+        "lodz",
+        "i\u{0307}stanbul",
+        "istanbul",
+        "ёлка",
+        "елка",
+        "οδος",
+        "οδοσ",
+    ] {
+        assert!(
+            nfc.iter().any(|token| token == expected),
+            "{expected} missing from {nfc:?}"
+        );
+    }
+    let nfd = collect_token_list("verla\u{0308}ngern cafe\u{0301}", &analyzer);
+    assert!(nfd.iter().any(|token| token == "verlangern"), "{nfd:?}");
+    assert!(nfd.iter().any(|token| token == "cafe"), "{nfd:?}");
+    assert!(!nfd.iter().any(|token| token == "verla"), "{nfd:?}");
+    assert!(!nfd.iter().any(|token| token == "ngern"), "{nfd:?}");
+
+    // Pure ASCII and Kana/Hangul/Han emit no extra folded tokens.
+    assert_eq!(
+        collect_token_list("plain ascii", &analyzer),
+        ["plain", "plain_ascii", "ascii"]
+    );
+    let kana = collect_token_list("がっこう", &analyzer);
+    assert!(kana.iter().any(|token| token == "がっこう"), "{kana:?}");
+}
+
+#[test]
+fn combining_marks_do_not_attach_to_underscores_or_bridge_ideographs() {
+    let analyzer = SearchAnalyzerLexicon::empty().with_unicode_folding(true);
+    let underscore_mark = collect_token_list("foo __\u{0308} bar", &analyzer);
+    assert!(
+        !underscore_mark
+            .iter()
+            .any(|token| token.contains('\u{0308}')),
+        "bare combining mark leaked: {underscore_mark:?}"
+    );
+    assert!(
+        underscore_mark.iter().any(|token| token == "foo_bar"),
+        "phrase join broken: {underscore_mark:?}"
+    );
+    assert_eq!(collect_token_list("_\u{0308}", &analyzer), ["_"]);
+    let split_underscore = collect_token_list("foo_\u{0308}_bar", &analyzer);
+    assert!(
+        !split_underscore
+            .iter()
+            .any(|token| token.contains('\u{0308}')),
+        "{split_underscore:?}"
+    );
+    assert!(
+        split_underscore.iter().any(|token| token == "foo_bar"),
+        "{split_underscore:?}"
+    );
+
+    let cjk_mark = collect_token_list("数\u{0308}据", &analyzer);
+    assert!(
+        !cjk_mark.iter().any(|token| token == "数据"),
+        "combining mark bridged ideographs: {cjk_mark:?}"
+    );
+    assert!(cjk_mark.iter().any(|token| token == "数"), "{cjk_mark:?}");
+    assert!(cjk_mark.iter().any(|token| token == "据"), "{cjk_mark:?}");
+
+    // Hebrew Pd/Po punctuation splits words instead of continuing them.
+    for punct in ['\u{05BE}', '\u{05C0}', '\u{05C3}', '\u{05C6}'] {
+        let text = format!("בית{punct}ספר");
+        let tokens = collect_token_list(&text, &analyzer);
+        assert!(tokens.iter().any(|token| token == "בית"), "{tokens:?}");
+        assert!(tokens.iter().any(|token| token == "ספר"), "{tokens:?}");
+        assert!(!tokens.iter().any(|token| token == "ביתספר"), "{tokens:?}");
+    }
+    // Kana voiced sound marks stay unsplit and un-folded.
+    let voiced = collect_token_list("が ぱ か\u{3099}", &analyzer);
+    assert!(voiced.iter().any(|token| token == "が"), "{voiced:?}");
+    assert!(voiced.iter().any(|token| token == "ぱ"), "{voiced:?}");
+}
+
+#[test]
+fn alphabetic_combining_marks_do_not_start_words_attach_to_underscores_or_bridge_ideographs() {
+    let analyzer = SearchAnalyzerLexicon::empty().with_unicode_folding(true);
+    // U+05B0 (Hebrew sheva), U+064B (Arabic fathatan), and U+0345 (Greek ypogegrammeni)
+    // are Other_Alphabetic in Unicode, so char::is_alphanumeric() returns true for them.
+    let mut raw_words = Vec::new();
+    visit_raw_words("\u{05B0}", true, |_, raw| {
+        raw_words.push(raw);
+        Ok(())
+    })
+    .unwrap();
+    assert!(raw_words.is_empty(), "raw words for U+05B0: {raw_words:?}");
+    assert!(collect_token_list("\u{05B0}", &analyzer).is_empty());
+
+    assert_eq!(collect_token_list("_\u{064B}", &analyzer), ["_"]);
+    let underscore_arabic = collect_token_list("foo _\u{064B} bar", &analyzer);
+    assert!(
+        !underscore_arabic
+            .iter()
+            .any(|token| token.contains('\u{064B}')),
+        "alphabetic mark attached to underscore: {underscore_arabic:?}"
+    );
+
+    let cjk_ypogegrammeni = collect_token_list("数\u{0345}据", &analyzer);
+    assert!(
+        !cjk_ypogegrammeni.iter().any(|token| token == "数据"),
+        "alphabetic mark bridged ideographs: {cjk_ypogegrammeni:?}"
+    );
+    assert!(
+        !cjk_ypogegrammeni
+            .iter()
+            .any(|token| token.contains('\u{0345}')),
+        "alphabetic mark leaked into CJK tokens: {cjk_ypogegrammeni:?}"
+    );
+    assert!(cjk_ypogegrammeni.iter().any(|token| token == "数"));
+    assert!(cjk_ypogegrammeni.iter().any(|token| token == "据"));
+
+    // Valid vocalized Hebrew and NFD Latin words still stay intact and fold.
+    let hebrew = collect_token_list("שָׁלוֹם", &analyzer);
+    assert!(hebrew.iter().any(|token| token == "שלום"), "{hebrew:?}");
+    let nfd = collect_token_list("verla\u{0308}ngern", &analyzer);
+    assert!(nfd.iter().any(|token| token == "verlangern"), "{nfd:?}");
+}
+
+#[test]
+fn skip_accounts_for_folding_shrinkage_without_unbounded_allocation() {
+    let legacy = SearchAnalyzerLexicon::empty();
+    let analyzer = SearchAnalyzerLexicon::empty().with_unicode_folding(true);
+    let collect_skip = |text: &str, limit: u64, lexicon: &SearchAnalyzerLexicon| {
+        let mut emitted = Vec::new();
+        visit_admitted_token_list(
+            text,
+            lexicon,
+            Control {
+                skip_term_bytes_above: Some(std::num::NonZeroU64::new(limit).unwrap()),
+                ..Default::default()
+            },
+            |term, _| {
+                emitted.push(term.into_untracked()?);
+                Ok(())
+            },
+        )
+        .unwrap();
+        emitted
+    };
+
+    // Exact repro: 8 * 'é' = 16 lowercase bytes -> "eeeeeeee" (8 folded bytes).
+    assert_eq!(collect_skip(&"é".repeat(8), 8, &analyzer), ["eeeeeeee"]);
+    assert!(collect_skip(&"é".repeat(9), 8, &analyzer).is_empty());
+
+    // Folded suffix stemming: "ééééérunning" (17 lowercase bytes -> 12 folded -> "eeeeerun" 8 bytes).
+    let stem_input = format!("{}running", "é".repeat(5));
+    assert!(
+        collect_skip(&stem_input, 8, &analyzer)
+            .iter()
+            .any(|token| token == "eeeeerun"),
+        "{:?}",
+        collect_skip(&stem_input, 8, &analyzer)
+    );
+
+    // Phrase guards: intra-identifier and cross-word joins that fold into budget.
+    for text in ["éééé éééé", "éééé_éééé"] {
+        let tokens = collect_skip(text, 10, &analyzer);
+        assert!(
+            tokens.iter().any(|token| token == "eeee_eeee"),
+            "text={text:?} tokens={tokens:?}"
+        );
+    }
+    for text in ["ééééééé a", "ééééééé_a"] {
+        let tokens = collect_skip(text, 10, &analyzer);
+        assert!(
+            tokens.iter().any(|token| token == "eeeeeee_a"),
+            "text={text:?} tokens={tokens:?}"
+        );
+    }
+
+    // Greek final sigma matches folded scalar lowercasing under Skip.
+    let greek = "ΑΒΓΔΕΖΗΘΣ";
+    assert_eq!(
+        collect_skip(greek, 18, &analyzer),
+        collect_token_list(greek, &analyzer)
+            .into_iter()
+            .filter(|t| t.len() <= 18)
+            .collect::<Vec<_>>()
+    );
+
+    // Adversarial combining-mark flood and oversized uppercase stay within a 64 KiB budget.
+    let budget = std::num::NonZeroUsize::new(64 * 1024).unwrap();
+    let ledger = hawdb_executor::QueryMemoryLedger::new(budget);
+    let account = ledger.account(
+        hawdb_executor::QueryMemoryClass::ExternalRead,
+        "folded skip budget",
+        budget,
+    );
+    let flood = format!("x{} y", "\u{0308}".repeat(256 * 1024));
+    let mut flood_tokens = Vec::new();
+    visit_admitted_token_list(
+        &flood,
+        &analyzer,
+        Control {
+            memory: Some(crate::analyzer_memory::Memory::Query(&account)),
+            skip_term_bytes_above: Some(std::num::NonZeroU64::new(8).unwrap()),
+            ..Default::default()
+        },
+        |term, _| {
+            flood_tokens.push(term.as_str().to_owned());
+            Ok(())
+        },
+    )
+    .unwrap();
+    assert_eq!(flood_tokens, ["x", "x_y", "y"]);
+    assert_eq!(ledger.snapshot().used_bytes, 0);
+
+    let big_e = "É".repeat(256 * 1024);
+    let mut big_e_tokens = Vec::new();
+    visit_admitted_token_list(
+        &big_e,
+        &analyzer,
+        Control {
+            memory: Some(crate::analyzer_memory::Memory::Query(&account)),
+            skip_term_bytes_above: Some(std::num::NonZeroU64::new(8).unwrap()),
+            ..Default::default()
+        },
+        |term, _| {
+            big_e_tokens.push(term.as_str().to_owned());
+            Ok(())
+        },
+    )
+    .unwrap();
+    assert!(big_e_tokens.is_empty());
+    assert_eq!(ledger.snapshot().used_bytes, 0);
+
+    // Equivalence oracle: Skip matches filtering full analysis by byte length.
+    let alias_lexicon = SearchAnalyzerLexicon::empty()
+        .with_unicode_folding(true)
+        .with_normalized_alias_rule(["cafe"], ["coffee"]);
+    let corpus = [
+        "éééééééé",
+        "éééé éééé",
+        "éééé_éééé",
+        "ééééééé a",
+        "ééééééé_a",
+        "ééééérunning",
+        "café Straße ﬀoo ﬃbar verla\u{0308}ngern",
+        "foo_café bar_verlängern",
+        "ΟΔΟΣ ΑΒΓΔΕΖΗΘΣ",
+        "数据库 café",
+        "plain ascii_word running",
+    ];
+    for lexicon in [&legacy, &analyzer, &alias_lexicon] {
+        for limit in [4u64, 8, 10, 16] {
+            for text in corpus {
+                let mut full_filtered = Vec::new();
+                visit_admitted_token_list(text, lexicon, Control::default(), |term, occ| {
+                    let s = term.into_untracked()?;
+                    if s.len() as u64 <= limit {
+                        full_filtered.push((s, occ));
+                    }
+                    Ok(())
+                })
+                .unwrap();
+                let mut skipped = Vec::new();
+                visit_admitted_token_list(
+                    text,
+                    lexicon,
+                    Control {
+                        skip_term_bytes_above: Some(std::num::NonZeroU64::new(limit).unwrap()),
+                        ..Default::default()
+                    },
+                    |term, occ| {
+                        skipped.push((term.into_untracked()?, occ));
+                        Ok(())
+                    },
+                )
+                .unwrap();
+                assert_eq!(
+                    skipped,
+                    full_filtered,
+                    "limit={limit} text={text:?} aliases={}",
+                    lexicon == &alias_lexicon
+                );
+            }
+        }
+    }
+}

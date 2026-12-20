@@ -56,6 +56,7 @@ fn every_byte_split_preserves_exact_field_events() {
         "alpha beta alpha_beta alpha beta __ HTTPServer getURLValue running runners",
         "  \t\n __a___b___ __ __ c a_b a b __ ",
         "caf\u{e9} \u{130}stanbul \u{1f642} Stra\u{df}e \u{3a3}\u{391}\u{3a3}",
+        "verla\u{0308}ngern cafe\u{0301} Stra\u{df}e",
         "\u{4e2d}\u{6587}\u{641c}\u{7d22} \u{5927}\u{6587}\u{6863}HTTPServer \u{5317}\u{4eac}\u{5927}\u{5b66}",
         "", "_", "...", "only_identifier",
     ] {
@@ -103,6 +104,146 @@ fn physical_split_does_not_create_or_lose_phrase_events() {
             ("right".into(), TokenOccurrence::Repeated),
         ]
     );
+}
+
+#[test]
+fn nfd_split_between_base_and_combining_mark_stays_one_word() {
+    let text = "verla\u{0308}ngern";
+    // Split immediately after 'a' (byte 5), right before U+0308.
+    let mut input = ShortReads {
+        remaining: text.as_bytes(),
+        first: 5,
+        width: 1,
+    };
+    let mut actual = Vec::new();
+    visit_reader(
+        &mut input,
+        &SearchAnalyzerLexicon::empty().with_unicode_folding(true),
+        Control::default(),
+        text.len() as u64,
+        1024,
+        |term, _| {
+            actual.push(term.into_untracked()?);
+            Ok(())
+        },
+    )
+    .unwrap();
+    assert!(
+        actual.iter().any(|token| token == "verlangern"),
+        "{actual:?}"
+    );
+    assert!(!actual.iter().any(|token| token == "verla"), "{actual:?}");
+    assert!(!actual.iter().any(|token| token == "ngern"), "{actual:?}");
+}
+
+#[test]
+fn reader_drops_orphan_underscore_and_ideograph_combining_marks() {
+    for (text, forbidden, required) in [
+        ("\u{0308}foo", "\u{0308}", "foo"),
+        ("foo __\u{0308} bar", "\u{0308}", "foo_bar"),
+        ("数\u{0308}据", "数据", "数"),
+    ] {
+        for split in 1..=text.len() {
+            let mut input = ShortReads {
+                remaining: text.as_bytes(),
+                first: split,
+                width: 1,
+            };
+            let mut actual = Vec::new();
+            visit_reader(
+                &mut input,
+                &SearchAnalyzerLexicon::empty().with_unicode_folding(true),
+                Control::default(),
+                text.len() as u64,
+                1024,
+                |term, _| {
+                    actual.push(term.into_untracked()?);
+                    Ok(())
+                },
+            )
+            .unwrap();
+            assert!(
+                !actual.iter().any(|token| token.contains(forbidden)),
+                "text={text:?} split={split} actual={actual:?}"
+            );
+            assert!(
+                actual.iter().any(|token| token == required),
+                "text={text:?} split={split} actual={actual:?}"
+            );
+        }
+    }
+    // Raw combining marks count against max_identifier_bytes verbatim.
+    let text = "abcd\u{0308}";
+    let mut input = ShortReads {
+        remaining: text.as_bytes(),
+        first: 4,
+        width: 1,
+    };
+    let error = visit_reader(
+        &mut input,
+        &SearchAnalyzerLexicon::empty().with_unicode_folding(true),
+        Control::default(),
+        text.len() as u64,
+        5,
+        |_, _| Ok(()),
+    )
+    .unwrap_err();
+    assert!(error.to_string().contains("exceeding 5"), "{error}");
+}
+
+#[test]
+fn reader_drops_orphan_alphabetic_combining_marks_across_splits() {
+    let analyzer = SearchAnalyzerLexicon::empty().with_unicode_folding(true);
+    for text in [
+        "\u{05B0}",
+        "_\u{064B}",
+        "数\u{0345}据",
+        "שָׁלוֹם",
+        "verla\u{0308}ngern",
+    ] {
+        let mut expected = Vec::new();
+        visit_admitted_token_list(text, &analyzer, Control::default(), |term, occurrence| {
+            expected.push((term.into_untracked()?, occurrence));
+            Ok(())
+        })
+        .unwrap();
+        for split in 1..=text.len() {
+            let mut input = ShortReads {
+                remaining: text.as_bytes(),
+                first: split,
+                width: 1,
+            };
+            let mut actual = Vec::new();
+            visit_reader(
+                &mut input,
+                &analyzer,
+                Control::default(),
+                text.len() as u64,
+                1024,
+                |term, occurrence| {
+                    actual.push((term.into_untracked()?, occurrence));
+                    Ok(())
+                },
+            )
+            .unwrap();
+            assert_eq!(actual, expected, "text={text:?} split={split}");
+        }
+        assert!(
+            !expected.iter().any(|(token, _)| token.contains('\u{05B0}')
+                || token.contains('\u{064B}')
+                || token.contains('\u{0345}')),
+            "text={text:?} expected={expected:?}"
+        );
+        if text == "数\u{0345}据" {
+            assert!(!expected.iter().any(|(token, _)| token == "数据"));
+        }
+        if text == "שָׁלוֹם" {
+            assert!(expected.iter().any(|(token, _)| token == "שלום"));
+        }
+        if text == "verla\u{0308}ngern" {
+            assert!(expected.iter().any(|(token, _)| token == "verlangern"));
+        }
+    }
 }
 
 #[test]
@@ -321,4 +462,53 @@ fn streamed_oversized_word_clears_cross_word_phrase_state() {
     );
     assert!(result.iter().any(|token| token == "alpha"));
     assert!(result.iter().any(|token| token == "beta"));
+}
+
+#[test]
+fn streamed_skip_matches_folded_byte_limit_across_splits() {
+    let analyzer = SearchAnalyzerLexicon::empty().with_unicode_folding(true);
+    for (text, limit, required) in [
+        ("éééééééé", 8u64, "eeeeeeee"),
+        ("éééé éééé", 10, "eeee_eeee"),
+        ("ééééééé a", 10, "eeeeeee_a"),
+    ] {
+        let control = Control {
+            skip_term_bytes_above: Some(std::num::NonZeroU64::new(limit).unwrap()),
+            ..Default::default()
+        };
+        let mut expected = Vec::new();
+        visit_admitted_token_list(text, &analyzer, control, |term, occ| {
+            expected.push((term.into_untracked()?, occ));
+            Ok(())
+        })
+        .unwrap();
+        assert!(
+            expected.iter().any(|(token, _)| token == required),
+            "text={text:?} limit={limit} expected={expected:?}"
+        );
+        for split in 1..=text.len() {
+            let mut input = ShortReads {
+                remaining: text.as_bytes(),
+                first: split,
+                width: 1,
+            };
+            let mut actual = Vec::new();
+            visit_reader(
+                &mut input,
+                &analyzer,
+                control,
+                text.len() as u64,
+                1024,
+                |term, occ| {
+                    actual.push((term.into_untracked()?, occ));
+                    Ok(())
+                },
+            )
+            .unwrap();
+            assert_eq!(
+                actual, expected,
+                "text={text:?} limit={limit} split={split}"
+            );
+        }
+    }
 }

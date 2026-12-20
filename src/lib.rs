@@ -661,7 +661,7 @@ pub use search::{
     SearchDocumentBody, SearchDocumentHeader, SearchDocumentSetDigest, SearchEmbeddingManifest,
     SearchEmptyReasonCode, SearchFallbackReasonCode, SearchFusionWeights,
     SearchGenerationAdmission, SearchHit, SearchHitHydration, SearchIndex,
-    SearchLexicalFeasibilityCoverage, SearchLexicalFeasibilityMetrics,
+    SearchLexicalAnalyzerMode, SearchLexicalFeasibilityCoverage, SearchLexicalFeasibilityMetrics,
     SearchLexicalOversizedTermPolicy, SearchLexicalProductionQualificationReport,
     SearchLexicalSourcePolicy, SearchLexicalTermPolicy, SearchMatchedBaseline, SearchMode,
     SearchMutationInspectionInput, SearchMutationInspectionStep, SearchMutationSortStep,

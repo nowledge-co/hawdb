@@ -39,13 +39,15 @@ Both are omitted when `min_reader_version` is 1, and an absent field reads as
 | 6 | `vector_storage: "deduplicated"` (`CompactDeduplicated`): `HDCBLK01` sets `FLAG_EXTERNAL_EMBEDDINGS` and `HDVSEG03` stores only the ordinal-to-ID head when `HDANN002` holds canonical raw vectors. |
 | 7 | `vector_quantization: "float16_diskann_rabitq"` (#2493): requires `CompactDeduplicated`; writes `HDANN003` separating DiskANN graph adjacency and an embedded 4-bit `SKRQBF01` section (mapped prefix) from IEEE-754 `f16` raw vectors (unmapped, read on demand via `pread`). |
 | 8 | `vector_quantization: "rabitq_4bit_only"` (#2493): requires `CompactDeduplicated`; stores only 4-bit `SKRQBF01` with ID-only `HDVSEG03` and drops all raw `f32`/`f16` vectors. |
+| 9 | `lexical_analyzer_mode: "unicode_fold"` (#2532): opts into the v4 Unicode diacritic/ligature folding and NFD combining-mark continuation analyzer. Absent means `legacy` (v3). |
 
-This reader supports version 8. New out-of-core content artifacts use
+This reader supports version 9. New out-of-core content artifacts use
 `blocks1`, `HDMBLK01`, and `CompactDeduplicated` (`Float32` precision at
 minimum reader version 6 unless upgraded to v7/v8 via explicit quantization
-mode or migration). Selectors with only legacy artifacts retain minimum reader
-version 1..5. The writer stamps `format_version: 8` on every selector above the
-base version; the minimum reader version controls compatibility.
+mode or v9 via opt-in `unicode_fold` lexical analyzer mode/migration).
+Selectors with only legacy artifacts retain minimum reader version 1..5. The
+writer stamps `format_version: 9` on every selector above the base version;
+the minimum reader version controls compatibility.
 
 ## Reading
 

@@ -78,6 +78,7 @@ mod build_term;
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 mod cjk_dictionary;
 mod cjk_tokenizer;
+pub use cjk_tokenizer::SearchLexicalAnalyzerMode;
 #[cfg(test)]
 mod compression_tests;
 /// Internal assembly support for the embedded database facade.
@@ -1597,6 +1598,7 @@ impl VectorSearchBackend<'_> {
 pub struct SearchAnalyzerLexicon {
     alias_rules: Vec<SearchAnalyzerAliasRule>,
     stopwords: BTreeSet<String>,
+    lexical_analyzer_mode: SearchLexicalAnalyzerMode,
 }
 
 impl SearchAnalyzerLexicon {
@@ -1613,7 +1615,36 @@ impl SearchAnalyzerLexicon {
         Self {
             alias_rules: Vec::new(),
             stopwords: BTreeSet::new(),
+            lexical_analyzer_mode: SearchLexicalAnalyzerMode::Legacy,
         }
+    }
+
+    /// Selects the lexical analyzer mode (`Legacy` v3 by default, or opt-in
+    /// `UnicodeFold` v4).
+    pub fn with_lexical_analyzer_mode(mut self, mode: SearchLexicalAnalyzerMode) -> Self {
+        self.lexical_analyzer_mode = mode;
+        self
+    }
+
+    /// Convenience builder to opt into or out of the v4 `UnicodeFold` analyzer.
+    pub fn with_unicode_folding(self, enabled: bool) -> Self {
+        self.with_lexical_analyzer_mode(if enabled {
+            SearchLexicalAnalyzerMode::UnicodeFold
+        } else {
+            SearchLexicalAnalyzerMode::Legacy
+        })
+    }
+
+    pub fn lexical_analyzer_mode(&self) -> SearchLexicalAnalyzerMode {
+        self.lexical_analyzer_mode
+    }
+
+    pub fn unicode_folding(&self) -> bool {
+        self.lexical_analyzer_mode == SearchLexicalAnalyzerMode::UnicodeFold
+    }
+
+    pub(crate) fn format_version_bytes(&self) -> &'static [u8] {
+        self.lexical_analyzer_mode.format_version_bytes()
     }
 
     pub fn with_alias_rule<I, A, S, T>(mut self, inputs: I, aliases: A) -> Self
@@ -8275,18 +8306,10 @@ struct MatchedSpanCollector<'a> {
 #[cfg(test)]
 impl MatchedSpanCollector<'_> {
     fn collect(&mut self, field: &str, text: &str) -> Result<()> {
-        let mut run_start = None::<usize>;
-        for (index, ch) in text.char_indices() {
-            if ch.is_alphanumeric() || ch == '_' {
-                run_start.get_or_insert(index);
-            } else if let Some(start) = run_start.take() {
-                self.push(field, text, start, index)?;
-            }
-        }
-        if let Some(start) = run_start {
-            self.push(field, text, start, text.len())?;
-        }
-        Ok(())
+        let unicode_folding = self.analyzer_lexicon.unicode_folding();
+        crate::analyzer_stream::visit_raw_words(text, unicode_folding, |start, raw| {
+            self.push(field, text, start, start + raw.len())
+        })
     }
 
     fn push(&mut self, field: &str, text: &str, start_byte: usize, end_byte: usize) -> Result<()> {
@@ -8459,17 +8482,34 @@ fn push_unique_token(
 }
 
 #[cfg(test)]
+fn push_token_with_expansions(
+    tokens: &mut TokenSequence,
+    token: &str,
+    analyzer_lexicon: &SearchAnalyzerLexicon,
+) {
+    push_unique_token(tokens, token.to_owned(), analyzer_lexicon);
+    for normalized in normalize_english_suffixes(token) {
+        push_unique_token(tokens, normalized, analyzer_lexicon);
+    }
+    for alias in analyzer_lexicon.semantic_aliases(token) {
+        push_unique_token(tokens, alias, analyzer_lexicon);
+    }
+}
+
+#[cfg(test)]
 fn push_analyzed_token(
     tokens: &mut TokenSequence,
     token: String,
     analyzer_lexicon: &SearchAnalyzerLexicon,
 ) {
-    push_unique_token(tokens, token.clone(), analyzer_lexicon);
-    for normalized in normalize_english_suffixes(&token) {
-        push_unique_token(tokens, normalized, analyzer_lexicon);
-    }
-    for alias in analyzer_lexicon.semantic_aliases(&token) {
-        push_unique_token(tokens, alias, analyzer_lexicon);
+    push_token_with_expansions(tokens, &token, analyzer_lexicon);
+    if analyzer_lexicon.unicode_folding()
+        && !hawdb_core::text_analysis::folded_lowercased_is_identity(&token)
+    {
+        let folded = hawdb_core::text_analysis::fold_lowercased_word(&token);
+        if !folded.is_empty() {
+            push_token_with_expansions(tokens, &folded, analyzer_lexicon);
+        }
     }
 }
 
