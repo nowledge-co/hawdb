@@ -345,3 +345,87 @@ fn bounded_decode_keeps_value_sets_at_the_exact_bounds() {
     let over = field(over);
     assert!(over.values_omitted && over.values.is_empty());
 }
+
+#[test]
+fn streaming_descriptor_validation_succeeds_under_tight_budget_and_rejects_corruption() {
+    let _serial = allocation::serial();
+    assert_eq!(allocation::live(), 0);
+    // 16 fields * 2048 + 16 * 128 * 1024 > 2 MiB under full metadata Plan::inspect,
+    // while streaming validation without metadata stays well within a 1 MiB budget.
+    let text = encoded(16, 128);
+    let raw_bytes = text.as_bytes();
+    let checksum = crate::checksum_bytes(raw_bytes);
+    let dir = crate::test_temp_dir().join(format!(
+        "hawdb-stream-desc-{}",
+        hawdb_core::generate_uuidv7().unwrap()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("search_projection_segments.1.hawdb");
+    std::fs::write(&path, raw_bytes).unwrap();
+
+    let governor = governor();
+    let request = RuntimeWorkRequest::background_maintenance(1 << 20).with_io_wave_slots(1);
+    let permit = governor.try_admit(request).unwrap();
+    let task = permit.bind_task_context(RuntimeTaskContext::default());
+    let memory = BuildMemory::new(&task).unwrap();
+    warm(&memory);
+    let admission = ReadAdmission {
+        memory: &memory,
+        task: &task,
+        permit: crate::build_memory::read::ReadPermit::Governed(&permit),
+    };
+    // Full metadata decode refuses under 1 MiB budget.
+    assert!(DecodedDescriptor::decode(&text, Some(&admission)).is_err());
+
+    let file = hawdb_storage::file_io::File::open(&path).unwrap();
+    let (decoded, is_v4) = DecodedDescriptor::decode_admitted_file_without_metadata(
+        &file,
+        raw_bytes.len() as u64,
+        checksum,
+        64 << 20,
+        &admission,
+    )
+    .unwrap();
+    assert!(!is_v4);
+    assert_eq!(decoded.document_count, 1);
+    assert_eq!(decoded.segments.len(), 1);
+    assert!(decoded.segments[0].metadata.is_empty());
+    drop(decoded);
+    drop(file);
+
+    // Checksum mismatch fails closed.
+    let file = hawdb_storage::file_io::File::open(&path).unwrap();
+    assert!(DecodedDescriptor::decode_admitted_file_without_metadata(
+        &file,
+        raw_bytes.len() as u64,
+        checksum ^ 1,
+        64 << 20,
+        &admission,
+    )
+    .is_err());
+    drop(file);
+
+    // Corrupt body line fails closed.
+    let corrupt_path = dir.join("search_projection_segments.2.hawdb");
+    let mut bad = raw_bytes.to_vec();
+    bad[0] ^= 0xff;
+    std::fs::write(&corrupt_path, &bad).unwrap();
+    let bad_crc = crate::checksum_bytes(&bad);
+    let bad_file = hawdb_storage::file_io::File::open(&corrupt_path).unwrap();
+    assert!(DecodedDescriptor::decode_admitted_file_without_metadata(
+        &bad_file,
+        bad.len() as u64,
+        bad_crc,
+        64 << 20,
+        &admission,
+    )
+    .is_err());
+    drop(bad_file);
+
+    drop(memory);
+    drop(task);
+    drop(permit);
+    assert_eq!(allocation::live(), 0);
+    assert_eq!(governor.snapshot().admitted_memory_bytes, 0);
+    std::fs::remove_dir_all(dir).unwrap();
+}
