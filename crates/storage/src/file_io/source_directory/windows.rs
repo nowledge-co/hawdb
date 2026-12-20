@@ -110,7 +110,9 @@ pub(super) fn link_child_new(
     target: &std::fs::File,
     target_name: ChildName<'_>,
     context: &FileOpenContext,
-) -> io::Result<()> {
+    cancel: &mut dyn FnMut() -> io::Result<()>,
+) -> Result<bool, CopyChildError> {
+    cancel().map_err(CopyChildError::plain)?;
     #[repr(C)]
     struct FileLinkInformation {
         replace_if_exists: u8,
@@ -121,15 +123,17 @@ pub(super) fn link_child_new(
     // Modern Windows hard-link creation requires FILE_WRITE_ATTRIBUTES.
     // Open through the captured source directory and compare the fresh handle
     // before the first target effect; no saved path or reparse traversal.
-    let _permit = context.acquire(DescriptorKind::Transient)?;
-    let input = relative_open(source, source_name, 0x100, false)?;
-    if crate::native_file_identity::of_file(&input)?
-        != crate::native_file_identity::of_file(expected)?
+    let _permit = context
+        .acquire(DescriptorKind::Transient)
+        .map_err(CopyChildError::plain)?;
+    let input = relative_open(source, source_name, 0x100, false).map_err(CopyChildError::plain)?;
+    if crate::native_file_identity::of_file(&input).map_err(CopyChildError::plain)?
+        != crate::native_file_identity::of_file(expected).map_err(CopyChildError::plain)?
     {
-        return Err(io::Error::new(
+        return Err(CopyChildError::plain(io::Error::new(
             io::ErrorKind::InvalidData,
             "immutable link source binding changed",
-        ));
+        )));
     }
     let mut information = FileLinkInformation {
         replace_if_exists: 0,
@@ -159,10 +163,32 @@ pub(super) fn link_child_new(
         )
     };
     if result < 0 {
-        Err(ntstatus_to_io_error(result))
+        Err(CopyChildError::plain(ntstatus_to_io_error(result)))
     } else {
-        Ok(())
+        Ok(false)
     }
+}
+
+pub(super) fn remove_copied_child_staging(
+    _root: &std::fs::File,
+    _name: ChildName<'_>,
+    _expected_identity: crate::native_file_identity::NativeIdentity,
+) -> io::Result<()> {
+    Err(io::Error::new(
+        io::ErrorKind::Unsupported,
+        "copied link staging removal is only used on Unix copy-fallback platforms",
+    ))
+}
+
+pub(super) fn matches_copied_child_file(
+    _root: &std::fs::File,
+    _name: ChildName<'_>,
+    _file: &std::fs::File,
+) -> io::Result<bool> {
+    Err(io::Error::new(
+        io::ErrorKind::Unsupported,
+        "copied link verification is only used on Unix copy-fallback platforms",
+    ))
 }
 
 pub(super) fn create_directory(root: &std::fs::File, name: ChildName<'_>) -> io::Result<()> {
@@ -278,10 +304,32 @@ pub(super) fn replace_control(
         )
     };
     if result < 0 {
-        Err(ntstatus_to_io_error(result))
+        Err(CopyChildError::plain(ntstatus_to_io_error(result)))
     } else {
-        Ok(())
+        Ok(false)
     }
+}
+
+pub(super) fn remove_copied_child_staging(
+    _root: &std::fs::File,
+    _name: ChildName<'_>,
+    _expected_identity: crate::native_file_identity::NativeIdentity,
+) -> io::Result<()> {
+    Err(io::Error::new(
+        io::ErrorKind::Unsupported,
+        "copied link staging removal is only used on Unix copy-fallback platforms",
+    ))
+}
+
+pub(super) fn matches_copied_child_file(
+    _root: &std::fs::File,
+    _name: ChildName<'_>,
+    _file: &std::fs::File,
+) -> io::Result<bool> {
+    Err(io::Error::new(
+        io::ErrorKind::Unsupported,
+        "copied link verification is only used on Unix copy-fallback platforms",
+    ))
 }
 
 pub(super) fn open_root(path: &Path) -> io::Result<std::fs::File> {

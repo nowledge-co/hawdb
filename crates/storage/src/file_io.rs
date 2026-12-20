@@ -30,12 +30,16 @@ mod source_directory;
 pub(crate) use source_directory::lock_requires_read_only_open;
 #[cfg(any(test, feature = "test-support"))]
 pub(crate) use source_directory::native_component_within_input_bound;
+#[cfg(all(any(test, feature = "test-support"), target_os = "linux"))]
+#[doc(hidden)]
+pub use source_directory::LinuxCopyLinkFaultPlan;
 #[cfg(any(test, feature = "test-support"))]
 pub(crate) use source_directory::PowerLossRoot;
 #[doc(hidden)]
 pub use source_directory::{
     CapturedControlCandidate, CapturedDirectoryCandidate, CapturedDirectoryComponentCandidate,
-    PendingControlPublication, SourceDirectory, SourceDirectoryIdentity, SourceDirectoryLockMode,
+    CopiedLinkStaging, LinkChildControls, PendingControlPublication, SourceDirectory,
+    SourceDirectoryIdentity, SourceDirectoryLockMode,
 };
 
 pub(crate) mod captured_immutable;

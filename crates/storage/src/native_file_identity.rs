@@ -34,6 +34,14 @@ pub(crate) fn of_metadata(metadata: &std::fs::Metadata) -> NativeIdentity {
 }
 
 #[cfg(unix)]
+pub(crate) fn of_unix_dev_ino(dev: impl Into<i128>, ino: impl Into<u128>) -> NativeIdentity {
+    NativeIdentity {
+        volume: dev.into() as u64,
+        file: ino.into().to_le_bytes(),
+    }
+}
+
+#[cfg(unix)]
 pub(crate) fn of_file(file: &File) -> io::Result<NativeIdentity> {
     Ok(of_metadata(&file.metadata()?))
 }

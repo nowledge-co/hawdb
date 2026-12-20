@@ -49,7 +49,22 @@ mod platform {
         _target: &std::fs::File,
         _target_name: ChildName<'_>,
         _context: &FileOpenContext,
+        _cancel: &mut dyn FnMut() -> io::Result<()>,
+    ) -> Result<bool, CopyChildError> {
+        Err(CopyChildError::plain(unsupported()))
+    }
+    pub(super) fn remove_copied_child_staging(
+        _root: &std::fs::File,
+        _name: ChildName<'_>,
+        _expected_identity: crate::native_file_identity::NativeIdentity,
     ) -> io::Result<()> {
+        Err(unsupported())
+    }
+    pub(super) fn matches_copied_child_file(
+        _root: &std::fs::File,
+        _name: ChildName<'_>,
+        _file: &std::fs::File,
+    ) -> io::Result<bool> {
         Err(unsupported())
     }
     pub(super) fn create_control_candidate(
@@ -161,6 +176,120 @@ pub(crate) use power_loss_root::PowerLossRoot;
 /// Physical identity copied while a counted directory handle is live. A
 /// registry must retain that handle while using the key; this is not a logical
 /// incarnation token and must not be reused after all capturing handles close.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CopiedLinkStagingState {
+    Active,
+    Removed,
+}
+
+#[derive(Debug)]
+pub(super) struct CopiedChildStage {
+    pub(super) name: [u8; 256],
+    pub(super) length: usize,
+    pub(super) file_identity: crate::native_file_identity::NativeIdentity,
+}
+
+#[derive(Debug)]
+pub(super) struct CopyChildError {
+    pub(super) error: io::Error,
+    pub(super) uncleaned: Option<Box<CopiedChildStage>>,
+}
+
+impl CopyChildError {
+    pub(super) fn plain(error: io::Error) -> Self {
+        Self {
+            error,
+            uncleaned: None,
+        }
+    }
+}
+
+/// Process-local custody for an unpublished copy-fallback staging file inside
+/// one captured target directory (used when native hard links are unavailable,
+/// such as Android SELinux).
+///
+/// Retains the exact single-component staging filename, native file identity
+/// `(dev, ino)`, captured parent directory identity, and (when descriptor
+/// capacity allows) a duplicated handle to the original captured parent so
+/// failed cleanup can be retried until removal succeeds. Never adopts or
+/// deletes unrelated files sharing a prefix.
+#[doc(hidden)]
+#[derive(Debug)]
+pub struct CopiedLinkStaging {
+    parent: Option<SourceDirectory>,
+    parent_identity: SourceDirectoryIdentity,
+    name: [u8; 256],
+    length: usize,
+    file_identity: crate::native_file_identity::NativeIdentity,
+    state: CopiedLinkStagingState,
+}
+
+impl CopiedLinkStaging {
+    pub fn name(&self) -> &str {
+        std::str::from_utf8(&self.name[..self.length]).expect("validated ASCII component")
+    }
+
+    pub fn parent_identity(&self) -> SourceDirectoryIdentity {
+        self.parent_identity
+    }
+
+    pub fn is_active(&self) -> bool {
+        self.state == CopiedLinkStagingState::Active
+    }
+
+    pub fn is_removed(&self) -> bool {
+        self.state == CopiedLinkStagingState::Removed
+    }
+
+    /// Retry removal using the captured parent retained inside this custody.
+    pub fn retire(&mut self) -> io::Result<()> {
+        if !self.is_active() {
+            return Ok(());
+        }
+        let parent = self.parent.take().ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "copied link staging has no retained captured parent",
+            )
+        })?;
+        let context = parent.operation_context();
+        let result = parent.remove_copied_link_staging(&context, self);
+        if self.is_active() {
+            self.parent = Some(parent);
+        }
+        result
+    }
+}
+
+/// Controls carried into [`SourceDirectory::link_child_new_with_controls`].
+#[doc(hidden)]
+pub struct LinkChildControls<'a> {
+    pub cancel: &'a mut dyn FnMut() -> io::Result<()>,
+    pub retained_staging: Option<&'a mut Option<CopiedLinkStaging>>,
+}
+
+#[cfg(all(any(test, feature = "test-support"), target_os = "linux"))]
+#[doc(hidden)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct LinuxCopyLinkFaultPlan {
+    pub fail_sync: bool,
+    pub fail_rename: bool,
+    pub fail_unlinks: usize,
+}
+
+#[cfg(all(any(test, feature = "test-support"), target_os = "linux"))]
+impl SourceDirectory {
+    /// Route `link_child_new*` through the Android copy-fallback path on Linux
+    /// with injectable sync, rename, and unlink faults for recovery testing.
+    #[doc(hidden)]
+    pub fn with_linux_copy_link_fallback<T>(
+        plan: LinuxCopyLinkFaultPlan,
+        operation: impl FnOnce() -> T,
+    ) -> io::Result<T> {
+        platform::with_linux_copy_link_fallback(plan, operation)
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct SourceDirectoryIdentity(crate::native_file_identity::NativeIdentity);
 
@@ -516,7 +645,6 @@ impl SourceDirectory {
         })
     }
 
-    #[cfg(target_os = "android")]
     fn matches_copied_child_file_scoped(
         &self,
         name: ChildName<'_>,
@@ -525,6 +653,38 @@ impl SourceDirectory {
         self.root.with_native(|root| {
             file.with_native(|file| platform::matches_copied_child_file(root, name, file))
         })
+    }
+
+    /// Remove an unpublished copy-fallback staging file using its exact
+    /// captured parent identity, filename, and native inode identity. Never
+    /// adopts or deletes unrelated files sharing the staging prefix.
+    #[doc(hidden)]
+    pub fn remove_copied_link_staging(
+        &self,
+        context: &FileOpenContext,
+        staging: &mut CopiedLinkStaging,
+    ) -> io::Result<()> {
+        self.require_context(context)?;
+        if self.identity != staging.parent_identity {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "copied link staging belongs to another captured directory",
+            ));
+        }
+        if !staging.is_active() {
+            return Ok(());
+        }
+        let scope = native_scope(context)?;
+        self.require_scope(&scope)?;
+        let name = ChildName(staging.name());
+        self.root
+            .with_native(|root| {
+                platform::remove_copied_child_staging(root, name, staging.file_identity)
+            })
+            .map_err(|error| context.map_open_error(error))?;
+        staging.state = CopiedLinkStagingState::Removed;
+        staging.parent = None;
+        Ok(())
     }
 
     /// Reuse one immutable regular file in another captured directory without
@@ -545,6 +705,37 @@ impl SourceDirectory {
         target: &Self,
         target_name: &str,
     ) -> io::Result<()> {
+        self.link_child_new_with_controls(
+            context,
+            source_name,
+            expected,
+            target,
+            target_name,
+            LinkChildControls {
+                cancel: &mut || Ok(()),
+                retained_staging: None,
+            },
+        )
+    }
+
+    /// Same contract as [`Self::link_child_new`], carrying a bounded
+    /// cancellation check through copy-fallback loops and returning exact
+    /// [`CopiedLinkStaging`] custody if fallback publication and inline cleanup
+    /// both fail.
+    #[doc(hidden)]
+    pub fn link_child_new_with_controls(
+        &self,
+        context: &FileOpenContext,
+        source_name: &str,
+        expected: &File,
+        target: &Self,
+        target_name: &str,
+        controls: LinkChildControls<'_>,
+    ) -> io::Result<()> {
+        let LinkChildControls {
+            cancel,
+            retained_staging,
+        } = controls;
         self.require_context(context)?;
         target.require_context(context)?;
         let FileBacking::Native(native_expected) = &expected.backing else {
@@ -565,53 +756,78 @@ impl SourceDirectory {
                 "immutable link source binding changed",
             ));
         }
-        let native = || {
-            self.root
-                .with_native(|source| {
-                    target.root.with_native(|destination| {
-                        // The directory recorder owns model exclusion around
-                        // this native call. Re-entering the file trace would
-                        // recursively lock that same model. Native custody was
-                        // checked above; no cache lookup or fresh open occurs.
-                        platform::link_child_new(
-                            source,
-                            source_name,
-                            &native_expected.inner,
-                            destination,
-                            target_name,
-                            context,
-                        )
-                    })
+        let mut used_copy_fallback = false;
+        let mut uncleaned_stage: Option<Box<CopiedChildStage>> = None;
+        let mut native = || -> io::Result<()> {
+            let outcome = self.root.with_native(|source| {
+                target.root.with_native(|destination| {
+                    // The directory recorder owns model exclusion around
+                    // this native call. Re-entering the file trace would
+                    // recursively lock that same model. Native custody was
+                    // checked above; no cache lookup or fresh open occurs.
+                    Ok(platform::link_child_new(
+                        source,
+                        source_name,
+                        &native_expected.inner,
+                        destination,
+                        target_name,
+                        context,
+                        cancel,
+                    ))
                 })
-                .map_err(|error| context.map_open_error(error))
+            })?;
+            match outcome {
+                Ok(copied) => {
+                    used_copy_fallback = copied;
+                    Ok(())
+                }
+                Err(CopyChildError { error, uncleaned }) => {
+                    uncleaned_stage = uncleaned;
+                    Err(context.map_open_error(error))
+                }
+            }
         };
         #[cfg(any(test, feature = "test-support"))]
-        match (self.trace.as_deref(), target.trace.as_deref()) {
+        let native_result = match (self.trace.as_deref(), target.trace.as_deref()) {
             (Some(source), Some(target)) => source.link_child_new(
                 Path::new(source_name.0),
                 target,
                 Path::new(target_name.0),
                 native,
-            )?,
-            (None, None) => native()?,
-            _ => {
-                return Err(io::Error::new(
-                    io::ErrorKind::Unsupported,
-                    "immutable link has mismatched recorder custody",
-                ))
-            }
-        }
+            ),
+            (None, None) => native(),
+            _ => Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "immutable link has mismatched recorder custody",
+            )),
+        };
         #[cfg(not(any(test, feature = "test-support")))]
-        native()?;
-        #[cfg(target_os = "android")]
-        if !target.matches_copied_child_file_scoped(target_name, expected)? {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "immutable copied target length changed",
-            ));
+        let native_result = native();
+        if let Err(error) = native_result {
+            drop(scope);
+            if let Some(stage) = uncleaned_stage {
+                let staging = CopiedLinkStaging {
+                    parent: target.duplicate(&target.operation_context()).ok(),
+                    parent_identity: target.identity(),
+                    name: stage.name,
+                    length: stage.length,
+                    file_identity: stage.file_identity,
+                    state: CopiedLinkStagingState::Active,
+                };
+                if let Some(slot) = retained_staging {
+                    *slot = Some(staging);
+                }
+            }
+            return Err(error);
         }
-        #[cfg(not(target_os = "android"))]
-        if !target.matches_child_file_scoped(context, target_name, expected)? {
+        if used_copy_fallback {
+            if !target.matches_copied_child_file_scoped(target_name, expected)? {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "immutable copied target length changed",
+                ));
+            }
+        } else if !target.matches_child_file_scoped(context, target_name, expected)? {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 "immutable linked target binding changed",

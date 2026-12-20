@@ -746,3 +746,123 @@ fn registered_stationary_terminal_cleanup_retries_after_completed_row_is_compact
     )
     .unwrap();
 }
+
+#[cfg(all(target_os = "linux", feature = "test-support"))]
+#[test]
+fn registered_stationary_android_copy_fallback_failed_unlink_retries_custody_and_preserves_lookalike(
+) {
+    let fixture = Fixture::new();
+    let mut db = fixture.database();
+    append(&mut db, 1);
+    let path = fixture.0.join("projection");
+    let lookalike_name = format!(".hawdb-link-{}-lookalike", std::process::id());
+    let lookalike = path.join(&lookalike_name);
+
+    // Inject failed sync + two failed unlinks (inline cleanup and immediate
+    // retire) so UnsealedRegisteredConsumer must retain the exact staging
+    // custody and captured parent across retries.
+    let error = hawdb_storage::file_io::SourceDirectory::with_linux_copy_link_fallback(
+        hawdb_storage::file_io::LinuxCopyLinkFaultPlan {
+            fail_sync: true,
+            fail_rename: false,
+            fail_unlinks: 2,
+        },
+        || {
+            db.create_search_projection_consumer(
+                id("android-fallback"),
+                &path,
+                options(100),
+                |snapshot, index| {
+                    initialize(snapshot, index)?;
+                    std::fs::write(&lookalike, b"unrelated lookalike must survive").unwrap();
+                    Ok(())
+                },
+            )
+        },
+    )
+    .unwrap()
+    .unwrap_err();
+    assert!(
+        error.to_string().contains("staging cleanup failed"),
+        "failed cleanup must be surfaced: {error}"
+    );
+    assert_eq!(
+        db.runtime
+            .get()
+            .unwrap()
+            .projection_consumers
+            .recovery
+            .len(),
+        1
+    );
+    assert!(
+        !path
+            .join("search_projection.out_of_core.manifest.hawdb")
+            .exists(),
+        "failed fallback must leave no final manifest file"
+    );
+
+    let staged_files: Vec<String> = std::fs::read_dir(&path)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+        .filter(|name| name.starts_with(".hawdb-link-") && name != &lookalike_name)
+        .collect();
+    assert_eq!(
+        staged_files.len(),
+        1,
+        "expected exactly one uncleaned staging file beside lookalike: {staged_files:?}"
+    );
+    let staged_path = path.join(&staged_files[0]);
+    assert!(staged_path.is_file());
+    assert_eq!(
+        std::fs::read(&lookalike).unwrap(),
+        b"unrelated lookalike must survive"
+    );
+
+    // Retry once I/O recovers: our exact staged file is removed using the
+    // original custody, while the unrelated lookalike with the same prefix is
+    // still refused and preserved.
+    let retry_err = db
+        .open_or_create_search_projection_consumer(
+            id("android-fallback"),
+            &path,
+            options(100),
+            initialize,
+        )
+        .unwrap_err();
+    assert!(
+        retry_err.to_string().contains("unknown child"),
+        "unrelated lookalike must still refuse cleanup: {retry_err}"
+    );
+    assert!(
+        !staged_path.exists(),
+        "original staging custody must remove our staged file on retry"
+    );
+    assert!(!path
+        .join("search_projection.out_of_core.manifest.hawdb")
+        .exists());
+    assert_eq!(
+        std::fs::read(&lookalike).unwrap(),
+        b"unrelated lookalike must survive"
+    );
+
+    // Only the test that planted the unrelated lookalike removes it; the next
+    // retry retires the unsealed birth and completes creation cleanly.
+    std::fs::remove_file(&lookalike).unwrap();
+    let consumer = db
+        .open_or_create_search_projection_consumer(
+            id("android-fallback"),
+            &path,
+            options(100),
+            initialize,
+        )
+        .unwrap();
+    assert_eq!(consumer.search_index().unwrap().document_count(), 1);
+    assert!(db
+        .runtime
+        .get()
+        .unwrap()
+        .projection_consumers
+        .recovery
+        .is_empty());
+}

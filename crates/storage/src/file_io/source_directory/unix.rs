@@ -29,15 +29,98 @@ fn name_bytes(name: ChildName<'_>) -> [u8; 256] {
     bytes
 }
 
+#[cfg(all(any(test, feature = "test-support"), target_os = "linux"))]
+thread_local! {
+    static LINUX_COPY_LINK_FALLBACK: std::cell::RefCell<Option<LinuxCopyLinkFaultPlan>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(all(any(test, feature = "test-support"), target_os = "linux"))]
+pub(super) fn with_linux_copy_link_fallback<T>(
+    plan: LinuxCopyLinkFaultPlan,
+    operation: impl FnOnce() -> T,
+) -> io::Result<T> {
+    LINUX_COPY_LINK_FALLBACK.with(|slot| {
+        let mut guard = slot.borrow_mut();
+        if guard.is_some() {
+            return Err(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                "a Linux copy-link fallback scope is already installed",
+            ));
+        }
+        *guard = Some(plan);
+        Ok(())
+    })?;
+    struct Reset;
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            LINUX_COPY_LINK_FALLBACK.with(|slot| *slot.borrow_mut() = None);
+        }
+    }
+    let _reset = Reset;
+    Ok(operation())
+}
+
+#[cfg(all(any(test, feature = "test-support"), target_os = "linux"))]
+fn linux_copy_fallback_active() -> bool {
+    LINUX_COPY_LINK_FALLBACK.with(|slot| slot.borrow().is_some())
+}
+
+#[cfg(all(any(test, feature = "test-support"), target_os = "linux"))]
+fn take_injected_sync_failure() -> bool {
+    LINUX_COPY_LINK_FALLBACK.with(|slot| {
+        if let Some(plan) = slot.borrow_mut().as_mut()
+            && plan.fail_sync
+        {
+            plan.fail_sync = false;
+            return true;
+        }
+        false
+    })
+}
+
+#[cfg(all(any(test, feature = "test-support"), target_os = "linux"))]
+fn take_injected_rename_failure() -> bool {
+    LINUX_COPY_LINK_FALLBACK.with(|slot| {
+        if let Some(plan) = slot.borrow_mut().as_mut()
+            && plan.fail_rename
+        {
+            plan.fail_rename = false;
+            return true;
+        }
+        false
+    })
+}
+
+#[cfg(all(any(test, feature = "test-support"), target_os = "linux"))]
+fn take_injected_unlink_failure() -> bool {
+    LINUX_COPY_LINK_FALLBACK.with(|slot| {
+        if let Some(plan) = slot.borrow_mut().as_mut()
+            && plan.fail_unlinks > 0
+        {
+            plan.fail_unlinks -= 1;
+            return true;
+        }
+        false
+    })
+}
+
 #[cfg(not(target_os = "android"))]
 pub(super) fn link_child_new(
     source: &std::fs::File,
     source_name: ChildName<'_>,
-    _expected: &std::fs::File,
+    expected: &std::fs::File,
     target: &std::fs::File,
     target_name: ChildName<'_>,
     _context: &FileOpenContext,
-) -> io::Result<()> {
+    cancel: &mut dyn FnMut() -> io::Result<()>,
+) -> Result<bool, CopyChildError> {
+    #[cfg(all(any(test, feature = "test-support"), target_os = "linux"))]
+    if linux_copy_fallback_active() {
+        return copy_child_new(expected, target, target_name, cancel).map(|()| true);
+    }
+    let _ = expected;
+    cancel().map_err(CopyChildError::plain)?;
     let source_name = name_bytes(source_name);
     let target_name = name_bytes(target_name);
     // SAFETY: both captured roots and terminated single components remain
@@ -54,9 +137,9 @@ pub(super) fn link_child_new(
         )
     };
     if status == -1 {
-        Err(io::Error::last_os_error())
+        Err(CopyChildError::plain(io::Error::last_os_error()))
     } else {
-        Ok(())
+        Ok(false)
     }
 }
 
@@ -68,28 +151,35 @@ pub(super) fn link_child_new(
     target: &std::fs::File,
     target_name: ChildName<'_>,
     _context: &FileOpenContext,
-) -> io::Result<()> {
-    copy_child_new(expected, target, target_name)
+    cancel: &mut dyn FnMut() -> io::Result<()>,
+) -> Result<bool, CopyChildError> {
+    copy_child_new(expected, target, target_name, cancel).map(|()| true)
 }
 
-#[cfg(any(target_os = "android", all(test, target_os = "linux")))]
+#[cfg(any(
+    target_os = "android",
+    all(any(test, feature = "test-support"), target_os = "linux")
+))]
 pub(super) fn copy_child_new(
     expected: &std::fs::File,
     target: &std::fs::File,
     target_name: ChildName<'_>,
-) -> io::Result<()> {
+    cancel: &mut dyn FnMut() -> io::Result<()>,
+) -> Result<(), CopyChildError> {
     use std::io::Write as _;
     use std::os::unix::fs::FileExt as _;
     use std::sync::atomic::{AtomicU64, Ordering};
 
+    cancel().map_err(CopyChildError::plain)?;
     let target_bytes = name_bytes(target_name);
     // Android SELinux denies linkat(2) across app data directories. Stage the
     // copy into a unique hidden sibling inside `target` (using read_at so
-    // `expected`'s seek cursor stays untouched), sync it, and publish
+    // `expected`'s seek cursor stays untouched), observe bounded task
+    // cancellation on every chunk and before publication, sync it, and publish
     // atomically via renameat2(RENAME_NOREPLACE) so a crash mid-copy never
     // leaves a partial file visible at `target_name`.
     static COPY_SEQ: AtomicU64 = AtomicU64::new(0);
-    let (temp_bytes, mut created) = loop {
+    let (temp_name, temp_bytes, mut created) = loop {
         let seq = COPY_SEQ.fetch_add(1, Ordering::Relaxed);
         let temp_name = format!(".hawdb-link-{}-{seq}", std::process::id());
         let temp_bytes = name_bytes(ChildName(&temp_name));
@@ -105,18 +195,43 @@ pub(super) fn copy_child_new(
         };
         if fd != -1 {
             // SAFETY: openat returned one fresh owned file descriptor on success.
-            break (temp_bytes, unsafe { std::fs::File::from_raw_fd(fd) });
+            break (temp_name, temp_bytes, unsafe {
+                std::fs::File::from_raw_fd(fd)
+            });
         }
         let error = io::Error::last_os_error();
         if error.kind() == io::ErrorKind::AlreadyExists {
             continue;
         }
-        return Err(error);
+        return Err(CopyChildError::plain(error));
+    };
+    let file_identity = match crate::native_file_identity::of_file(&created) {
+        Ok(identity) => identity,
+        Err(error) => {
+            drop(created);
+            // SAFETY: `target` and `temp_bytes` remain live; best-effort cleanup
+            // before an identity could even be observed.
+            let unlink_status =
+                unsafe { libc::unlinkat(target.as_raw_fd(), temp_bytes.as_ptr().cast(), 0) };
+            let reported = if unlink_status == -1 {
+                let cleanup_error = io::Error::last_os_error();
+                io::Error::new(
+                    cleanup_error.kind(),
+                    format!(
+                        "copied link staging identity capture failed ({error}); staging cleanup failed ({cleanup_error})"
+                    ),
+                )
+            } else {
+                error
+            };
+            return Err(CopyChildError::plain(reported));
+        }
     };
     let install_result = (|| -> io::Result<()> {
         let mut buffer = [0_u8; 8192];
         let mut offset = 0_u64;
         loop {
+            cancel()?;
             match expected.read_at(&mut buffer, offset) {
                 Ok(0) => break,
                 Ok(read) => {
@@ -127,8 +242,18 @@ pub(super) fn copy_child_new(
                 Err(error) => return Err(error),
             }
         }
+        cancel()?;
+        #[cfg(all(any(test, feature = "test-support"), target_os = "linux"))]
+        if take_injected_sync_failure() {
+            return Err(io::Error::other("injected staging sync failure"));
+        }
         created.sync_all()?;
         drop(created);
+        cancel()?;
+        #[cfg(all(any(test, feature = "test-support"), target_os = "linux"))]
+        if take_injected_rename_failure() {
+            return Err(io::Error::other("injected staging rename failure"));
+        }
         // SAFETY: `target` is a live directory descriptor and both C strings
         // are NUL-terminated single path components valid through the call.
         #[cfg(target_os = "android")]
@@ -160,13 +285,71 @@ pub(super) fn copy_child_new(
             Err(io::Error::last_os_error())
         }
     })();
-    if let Err(error) = install_result {
-        // SAFETY: `target` and `temp_bytes` remain live; remove only the
-        // unpublished staging file created above.
-        unsafe {
-            libc::unlinkat(target.as_raw_fd(), temp_bytes.as_ptr().cast(), 0);
+    if let Err(primary_error) = install_result {
+        match remove_copied_child_staging(target, ChildName(&temp_name), file_identity) {
+            Ok(()) => return Err(CopyChildError::plain(primary_error)),
+            Err(cleanup_error) => {
+                return Err(CopyChildError {
+                    error: io::Error::new(
+                        cleanup_error.kind(),
+                        format!(
+                            "copied link fallback failed ({primary_error}); staging cleanup failed ({cleanup_error})"
+                        ),
+                    ),
+                    uncleaned: Some(Box::new(CopiedChildStage {
+                        name: temp_bytes,
+                        length: temp_name.len(),
+                        file_identity,
+                    })),
+                });
+            }
         }
-        return Err(error);
+    }
+    Ok(())
+}
+
+pub(super) fn remove_copied_child_staging(
+    root: &std::fs::File,
+    name: ChildName<'_>,
+    expected_identity: crate::native_file_identity::NativeIdentity,
+) -> io::Result<()> {
+    let encoded = name_bytes(name);
+    let mut stat = std::mem::MaybeUninit::<libc::stat>::uninit();
+    // SAFETY: live root, fixed terminated component, writable stat, and no
+    // symlink traversal. On success fstatat initializes the whole stat object.
+    if unsafe {
+        libc::fstatat(
+            root.as_raw_fd(),
+            encoded.as_ptr().cast(),
+            stat.as_mut_ptr(),
+            libc::AT_SYMLINK_NOFOLLOW,
+        )
+    } == -1
+    {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: successful fstatat initialized stat above.
+    let stat = unsafe { stat.assume_init() };
+    if u64::from(stat.st_mode) & u64::from(libc::S_IFMT) != u64::from(libc::S_IFREG) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "copied link staging is not a regular non-symlink file",
+        ));
+    }
+    if crate::native_file_identity::of_unix_dev_ino(stat.st_dev, stat.st_ino) != expected_identity {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "copied link staging identity changed",
+        ));
+    }
+    #[cfg(all(any(test, feature = "test-support"), target_os = "linux"))]
+    if take_injected_unlink_failure() {
+        return Err(io::Error::other("injected staging unlink failure"));
+    }
+    // SAFETY: `root` and `encoded` remain live; remove only the verified
+    // staging file whose inode matched `expected_identity` above.
+    if unsafe { libc::unlinkat(root.as_raw_fd(), encoded.as_ptr().cast(), 0) } == -1 {
+        return Err(io::Error::last_os_error());
     }
     Ok(())
 }
@@ -660,7 +843,6 @@ pub(super) fn matches_child_file(
     Ok(held.is_file() && held.dev() == device_number(stat.st_dev) && held.ino() == stat.st_ino)
 }
 
-#[cfg(any(target_os = "android", all(test, target_os = "linux")))]
 pub(super) fn matches_copied_child_file(
     root: &std::fs::File,
     name: ChildName<'_>,
@@ -757,7 +939,13 @@ mod android_copy_child_tests {
         source_file.seek(SeekFrom::Start(7)).unwrap();
         let target_fd = open_root(&target_dir).unwrap();
 
-        copy_child_new(&source_file, &target_fd, ChildName::new("seg.bin").unwrap()).unwrap();
+        copy_child_new(
+            &source_file,
+            &target_fd,
+            ChildName::new("seg.bin").unwrap(),
+            &mut || Ok(()),
+        )
+        .unwrap();
         assert_eq!(source_file.stream_position().unwrap(), 7);
         assert_eq!(std::fs::read(target_dir.join("seg.bin")).unwrap(), payload);
         assert!(matches_copied_child_file(
@@ -770,13 +958,15 @@ mod android_copy_child_tests {
         let replacement_path = scratch.0.join("replacement");
         std::fs::write(&replacement_path, b"different-length-payload").unwrap();
         let replacement_file = std::fs::File::open(&replacement_path).unwrap();
-        let error = copy_child_new(
+        let copy_error = copy_child_new(
             &replacement_file,
             &target_fd,
             ChildName::new("seg.bin").unwrap(),
+            &mut || Ok(()),
         )
         .unwrap_err();
-        assert_eq!(error.kind(), io::ErrorKind::AlreadyExists);
+        assert_eq!(copy_error.error.kind(), io::ErrorKind::AlreadyExists);
+        assert!(copy_error.uncleaned.is_none());
         assert_eq!(std::fs::read(target_dir.join("seg.bin")).unwrap(), payload);
         assert!(!matches_copied_child_file(
             &target_fd,
@@ -799,5 +989,236 @@ mod android_copy_child_tests {
             .collect();
         names.sort();
         assert_eq!(names, vec!["seg.bin", "sym.bin"]);
+    }
+
+    #[test]
+    fn copy_fallback_failed_publication_and_unlink_retains_custody_and_preserves_lookalike() {
+        for (label, fail_sync, fail_rename) in [("sync", true, false), ("rename", false, true)] {
+            let scratch = ScratchDir::new(label);
+            let _project =
+                crate::file_descriptors::ProjectFileDescriptors::acquire(&scratch.0, 16).unwrap();
+            let source_dir_path = scratch.0.join("source");
+            let target_dir_path = scratch.0.join("target");
+            std::fs::create_dir(&source_dir_path).unwrap();
+            std::fs::create_dir(&target_dir_path).unwrap();
+            std::fs::write(source_dir_path.join("seg.bin"), b"verified artifact bytes").unwrap();
+
+            // Plant an unrelated lookalike sharing the exact staging prefix.
+            let lookalike_name = format!(".hawdb-link-{}-lookalike", std::process::id());
+            let lookalike_path = target_dir_path.join(&lookalike_name);
+            std::fs::write(&lookalike_path, b"unrelated lookalike must survive").unwrap();
+
+            let source = SourceDirectory::capture_for_path(&source_dir_path).unwrap();
+            let target = SourceDirectory::capture_for_path(&target_dir_path).unwrap();
+            let context = target.operation_context();
+            let input = source
+                .open_child(&source.operation_context(), "seg.bin")
+                .unwrap();
+
+            let mut retained: Option<CopiedLinkStaging> = None;
+            let error = SourceDirectory::with_linux_copy_link_fallback(
+                LinuxCopyLinkFaultPlan {
+                    fail_sync,
+                    fail_rename,
+                    fail_unlinks: 1,
+                },
+                || {
+                    source.link_child_new_with_controls(
+                        &context,
+                        "seg.bin",
+                        &input,
+                        &target,
+                        "seg.bin",
+                        LinkChildControls {
+                            cancel: &mut || Ok(()),
+                            retained_staging: Some(&mut retained),
+                        },
+                    )
+                },
+            )
+            .unwrap()
+            .unwrap_err();
+            let message = error.to_string();
+            assert!(
+                message.contains("staging cleanup failed"),
+                "failed cleanup must be surfaced: {message}"
+            );
+            assert!(
+                !target_dir_path.join("seg.bin").exists(),
+                "final file must not exist after failed {label}"
+            );
+
+            let mut staging = retained.expect("failed unlink must retain exact staging custody");
+            assert!(staging.is_active());
+            assert_eq!(staging.parent_identity(), target.identity());
+            assert!(target_dir_path.join(staging.name()).is_file());
+            assert_ne!(staging.name(), lookalike_name);
+
+            // Wrong captured parent must be refused without touching the file.
+            let wrong_dir_err = source
+                .remove_copied_link_staging(&source.operation_context(), &mut staging)
+                .unwrap_err();
+            assert_eq!(wrong_dir_err.kind(), io::ErrorKind::InvalidInput);
+            assert!(staging.is_active());
+            assert!(target_dir_path.join(staging.name()).is_file());
+
+            // Retrying with the original retained custody removes only our staging file.
+            staging.retire().unwrap();
+            assert!(staging.is_removed());
+            assert!(!target_dir_path.join(staging.name()).exists());
+            assert!(!target_dir_path.join("seg.bin").exists());
+            assert_eq!(
+                std::fs::read(&lookalike_path).unwrap(),
+                b"unrelated lookalike must survive"
+            );
+        }
+
+        // Swapping the staged filename for a different inode must be refused on retry.
+        let scratch = ScratchDir::new("swapped-inode");
+        let _project =
+            crate::file_descriptors::ProjectFileDescriptors::acquire(&scratch.0, 16).unwrap();
+        let source_dir_path = scratch.0.join("source");
+        let target_dir_path = scratch.0.join("target");
+        std::fs::create_dir(&source_dir_path).unwrap();
+        std::fs::create_dir(&target_dir_path).unwrap();
+        std::fs::write(source_dir_path.join("seg.bin"), b"original").unwrap();
+
+        let source = SourceDirectory::capture_for_path(&source_dir_path).unwrap();
+        let target = SourceDirectory::capture_for_path(&target_dir_path).unwrap();
+        let input = source
+            .open_child(&source.operation_context(), "seg.bin")
+            .unwrap();
+        let mut retained = None;
+        let _ = SourceDirectory::with_linux_copy_link_fallback(
+            LinuxCopyLinkFaultPlan {
+                fail_sync: true,
+                fail_rename: false,
+                fail_unlinks: 1,
+            },
+            || {
+                source.link_child_new_with_controls(
+                    &target.operation_context(),
+                    "seg.bin",
+                    &input,
+                    &target,
+                    "seg.bin",
+                    LinkChildControls {
+                        cancel: &mut || Ok(()),
+                        retained_staging: Some(&mut retained),
+                    },
+                )
+            },
+        )
+        .unwrap()
+        .unwrap_err();
+        let mut staging = retained.expect("staging custody");
+        let staged_path = target_dir_path.join(staging.name());
+        std::fs::remove_file(&staged_path).unwrap();
+        std::fs::write(&staged_path, b"different-inode-file").unwrap();
+        let swapped_err = staging.retire().unwrap_err();
+        assert_eq!(swapped_err.kind(), io::ErrorKind::InvalidData);
+        assert_eq!(
+            std::fs::read(&staged_path).unwrap(),
+            b"different-inode-file"
+        );
+    }
+
+    #[test]
+    fn copy_fallback_observes_cancellation_mid_copy_and_before_publication() {
+        let scratch = ScratchDir::new("cancel");
+        let _project =
+            crate::file_descriptors::ProjectFileDescriptors::acquire(&scratch.0, 16).unwrap();
+        let source_dir_path = scratch.0.join("source");
+        let target_dir_path = scratch.0.join("target");
+        std::fs::create_dir(&source_dir_path).unwrap();
+        std::fs::create_dir(&target_dir_path).unwrap();
+        // 32 KiB = four 8 KiB chunks so mid-copy cancellation stops early.
+        let payload = vec![0xAB_u8; 32 * 1024];
+        std::fs::write(source_dir_path.join("large.bin"), &payload).unwrap();
+
+        let source = SourceDirectory::capture_for_path(&source_dir_path).unwrap();
+        let target = SourceDirectory::capture_for_path(&target_dir_path).unwrap();
+        let input = source
+            .open_child(&source.operation_context(), "large.bin")
+            .unwrap();
+
+        // Cancel on the 3rd check (pre-open + 2 chunk checks -> stops before chunk 3).
+        let mut checks = 0_usize;
+        let mut retained = None;
+        let error = SourceDirectory::with_linux_copy_link_fallback(
+            LinuxCopyLinkFaultPlan::default(),
+            || {
+                source.link_child_new_with_controls(
+                    &target.operation_context(),
+                    "large.bin",
+                    &input,
+                    &target,
+                    "mid.bin",
+                    LinkChildControls {
+                        cancel: &mut || {
+                            checks += 1;
+                            if checks == 3 {
+                                Err(io::Error::new(
+                                    io::ErrorKind::Interrupted,
+                                    "cancelled mid-copy",
+                                ))
+                            } else {
+                                Ok(())
+                            }
+                        },
+                        retained_staging: Some(&mut retained),
+                    },
+                )
+            },
+        )
+        .unwrap()
+        .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::Interrupted);
+        assert_eq!(checks, 3);
+        assert!(retained.is_none(), "clean cancellation must remove staging");
+        assert!(std::fs::read_dir(&target_dir_path)
+            .unwrap()
+            .next()
+            .is_none());
+
+        // Cancel right before renameat2 publication (pre-open + 4 chunks + EOF check + pre-sync + pre-rename = 8).
+        let mut checks = 0_usize;
+        let mut retained = None;
+        let error = SourceDirectory::with_linux_copy_link_fallback(
+            LinuxCopyLinkFaultPlan::default(),
+            || {
+                source.link_child_new_with_controls(
+                    &target.operation_context(),
+                    "large.bin",
+                    &input,
+                    &target,
+                    "prepub.bin",
+                    LinkChildControls {
+                        cancel: &mut || {
+                            checks += 1;
+                            if checks == 8 {
+                                Err(io::Error::new(
+                                    io::ErrorKind::Interrupted,
+                                    "cancelled before publication",
+                                ))
+                            } else {
+                                Ok(())
+                            }
+                        },
+                        retained_staging: Some(&mut retained),
+                    },
+                )
+            },
+        )
+        .unwrap()
+        .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::Interrupted);
+        assert_eq!(checks, 8);
+        assert!(retained.is_none());
+        assert!(!target_dir_path.join("prepub.bin").exists());
+        assert!(std::fs::read_dir(&target_dir_path)
+            .unwrap()
+            .next()
+            .is_none());
     }
 }
