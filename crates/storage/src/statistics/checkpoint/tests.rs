@@ -305,6 +305,233 @@ fn checkpoint_units_statistics_index_samples_cover_scalar_composite_and_skipped_
 }
 
 #[test]
+fn checkpoint_units_statistics_index_samples_scale_linearly_with_entries_not_index_product() {
+    let mut catalog = Catalog::default();
+    let mut scalar = NodePropertyIndex::default();
+    let mut composite = CompositePropertyIndex::default();
+    let mut expected_scalar = Vec::new();
+
+    // 24 distinct (label, property) scalar indexes plus duplicate Equality/Range on label 0
+    // and prefix-adjacent property names ("p0" vs "p0_extra" vs "p0\0") + unindexed noise.
+    let mut label0 = LabelId(0);
+    for idx in 0..24u64 {
+        let label = catalog.get_or_create_label(&format!("L{idx}"));
+        if idx == 0 {
+            label0 = label;
+        }
+        let prop = format!("p{idx}");
+        let eq_id =
+            catalog.get_or_create_property_index_with_kind(label, &prop, IndexKind::Equality);
+        expected_scalar.push((eq_id, 200u64, 100u64));
+        if idx == 0 {
+            let range_id =
+                catalog.get_or_create_property_index_with_kind(label, &prop, IndexKind::Range);
+            expected_scalar.push((range_id, 200u64, 100u64));
+            let _fulltext_id =
+                catalog.get_or_create_property_index_with_kind(label, &prop, IndexKind::FullText);
+            // Prefix-adjacent and NUL-suffixed unindexed entries must never bleed into "p0".
+            for extra in 0..50u64 {
+                scalar
+                    .entry_or_default((label, "p0_extra".into(), Value::Int(extra as i64)))
+                    .insert(NodeId(10_000 + extra));
+                scalar
+                    .entry_or_default((label, "p0\0".into(), Value::Int(extra as i64)))
+                    .insert(NodeId(20_000 + extra));
+                scalar
+                    .entry_or_default((label, "p0\0".into(), Value::Null))
+                    .insert(NodeId(30_000 + extra));
+            }
+        }
+        for row in 0..200u64 {
+            let value = if row == 0 {
+                Value::Null
+            } else {
+                Value::Int((row % 100) as i64)
+            };
+            scalar
+                .entry_or_default((label, prop.clone(), value))
+                .insert(NodeId(idx * 1000 + row));
+        }
+    }
+    // Note: row == 0 inserts Value::Null, while rows 1..200 hit Int(0..100) => 101 unique values
+    // (Value::Null + Int(0..=99)). Adjust expectation for exact unique count.
+    for (_, _, unique) in &mut expected_scalar {
+        *unique = 101;
+    }
+
+    // Multiple composite indexes sharing the same leading property ("space_id") plus a distinct
+    // leading property ("kind") and unindexed composite entries.
+    let comp_a = catalog
+        .get_or_create_composite_property_index(label0, &["space_id".into(), "created_at".into()]);
+    let comp_b = catalog
+        .get_or_create_composite_property_index(label0, &["space_id".into(), "updated_at".into()]);
+    let comp_c = catalog
+        .get_or_create_composite_property_index(label0, &["kind".into(), "created_at".into()]);
+    for row in 0..150u64 {
+        composite
+            .entry_or_default((
+                label0,
+                vec![
+                    ("space_id".into(), Value::String("default".into())),
+                    ("created_at".into(), Value::Int((row % 50) as i64)),
+                ],
+            ))
+            .insert(NodeId(row));
+        composite
+            .entry_or_default((
+                label0,
+                vec![
+                    ("space_id".into(), Value::String("default".into())),
+                    ("updated_at".into(), Value::Int((row % 30) as i64)),
+                ],
+            ))
+            .insert(NodeId(row));
+        composite
+            .entry_or_default((
+                label0,
+                vec![
+                    ("kind".into(), Value::String("note".into())),
+                    ("created_at".into(), Value::Int((row % 25) as i64)),
+                ],
+            ))
+            .insert(NodeId(row));
+        // Unindexed composite entries on another leading property must be skipped by prefix range.
+        composite
+            .entry_or_default((
+                label0,
+                vec![
+                    ("unindexed".into(), Value::String("noise".into())),
+                    ("created_at".into(), Value::Int(row as i64)),
+                ],
+            ))
+            .insert(NodeId(row));
+    }
+
+    let scheduler = scheduler();
+    let probe = Arc::new(CheckpointWorkProbe::default());
+    let actual = index_samples_with_work_context(
+        &catalog,
+        &scalar,
+        &composite,
+        &probe.context(scheduler.clone()),
+    )
+    .unwrap();
+    assert_eq!(
+        actual,
+        compute_index_statistics_samples(&catalog, &scalar, &composite)
+    );
+    for (index_id, expected_size, expected_unique) in expected_scalar {
+        assert_eq!(
+            actual[&index_id],
+            IndexStatisticsSample::exact(expected_size, expected_unique),
+            "scalar index {index_id:?}"
+        );
+    }
+    assert_eq!(actual[&comp_a], IndexStatisticsSample::exact(150, 50));
+    assert_eq!(actual[&comp_b], IndexStatisticsSample::exact(150, 30));
+    assert_eq!(actual[&comp_c], IndexStatisticsSample::exact(150, 25));
+
+    // Quadratic full-map scanning would visit 25 scalar indexes * 2525 entries (>63,000 units)
+    // plus 3 composite indexes * 255 entries. Bounded range + trie dispatch visits only indexed
+    // entries once (~24*101 + 105 entries plus O(log N) trie comparison units per composite entry).
+    let completed = probe.completed.load(Ordering::SeqCst);
+    assert!(
+        completed < 3_500,
+        "expected linear work units (< 3500), got {completed}"
+    );
+    probe.assert_released(&scheduler);
+}
+
+#[test]
+fn checkpoint_units_statistics_shared_leading_composite_schemas_avoid_quadratic_comparisons_and_cancel(
+) {
+    let mut catalog = Catalog::default();
+    let label = catalog.get_or_create_label("Memory");
+    let scalar = NodePropertyIndex::default();
+    let mut composite = CompositePropertyIndex::default();
+
+    // Scale N=32 composite schemas all sharing leading property "space_id" with M=40 keys each.
+    let schema_count = 32usize;
+    let keys_per_schema = 40u64;
+    let mut index_ids = Vec::with_capacity(schema_count);
+    for idx in 0..schema_count {
+        let second = format!("p_{idx:02}");
+        let id = catalog
+            .get_or_create_composite_property_index(label, &["space_id".into(), second.clone()]);
+        index_ids.push(id);
+        for row in 0..keys_per_schema {
+            composite
+                .entry_or_default((
+                    label,
+                    vec![
+                        ("space_id".into(), Value::String("default".into())),
+                        (second.clone(), Value::Int(row as i64)),
+                    ],
+                ))
+                .insert(NodeId((idx as u64) * 1000 + row));
+        }
+    }
+
+    let mut sync_comparisons = 0_u64;
+    let expected = compute_index_statistics_samples_counted(
+        &catalog,
+        &scalar,
+        &composite,
+        &mut sync_comparisons,
+    );
+    let scheduler = scheduler();
+    let probe = Arc::new(CheckpointWorkProbe::default());
+    let mut checkpoint_comparisons = 0_u64;
+    let actual = index_samples_with_work_context_counted(
+        &catalog,
+        &scalar,
+        &composite,
+        &probe.context(scheduler.clone()),
+        &mut checkpoint_comparisons,
+    )
+    .unwrap();
+    assert_eq!(actual, expected);
+    assert_eq!(checkpoint_comparisons, sync_comparisons);
+    for index_id in &index_ids {
+        assert_eq!(
+            actual[index_id],
+            IndexStatisticsSample::exact(keys_per_schema, keys_per_schema)
+        );
+    }
+
+    // M * N = 1280 keys. Linear schema scan would do M * N^2 = 40,960 schema comparisons
+    // (or >81,920 property comparisons). Trie binary search does <= (1 + 6) = 7 comparisons/key.
+    let total_keys = (schema_count as u64) * keys_per_schema;
+    assert!(
+        checkpoint_comparisons <= total_keys * 7,
+        "expected O(M * N * log N) comparisons (<= {}), got {checkpoint_comparisons}",
+        total_keys * 7
+    );
+    let total_units = probe.completed.load(Ordering::SeqCst);
+    assert!(
+        total_units as u64 >= checkpoint_comparisons,
+        "checkpoint work units ({total_units}) must cover every schema comparison ({checkpoint_comparisons})"
+    );
+    probe.assert_released(&scheduler);
+
+    // Verify cancellation inside schema lookup stops at the exact bounded unit limit.
+    for limit in [1usize, 33, 67, 129, 257] {
+        let probe = Arc::new(CheckpointWorkProbe::default());
+        probe.cancel_after.store(limit, Ordering::SeqCst);
+        let mut cancelled_comparisons = 0_u64;
+        assert_cancelled(index_samples_with_work_context_counted(
+            &catalog,
+            &scalar,
+            &composite,
+            &probe.context(scheduler.clone()),
+            &mut cancelled_comparisons,
+        ));
+        assert_eq!(probe.completed.load(Ordering::SeqCst), limit);
+        probe.assert_released(&scheduler);
+    }
+}
+
+#[test]
 fn checkpoint_units_statistics_retained_clone_matches_supported_groups_and_stale_epoch() {
     let (nodes, relationships) = chain(4);
     let mut catalog = Catalog::default();

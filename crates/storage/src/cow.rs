@@ -438,6 +438,20 @@ impl CowPageWeight for AdjacencyPostingList {
     }
 }
 
+impl<T: Ord + Copy> CowPageWeight for crate::graph_index::PropertyPostingList<T> {
+    fn cow_page_bytes(&self) -> usize {
+        std::mem::size_of::<Self>()
+    }
+
+    fn delta_pressure_bytes(&self) -> u64 {
+        64u64.saturating_add((self.len() as u64).saturating_mul(24))
+    }
+
+    fn consolidation_debt_entries(&self) -> u64 {
+        u64::try_from(self.consolidation_estimated_entries()).unwrap_or(u64::MAX)
+    }
+}
+
 impl<T: CowPageWeight> CowPageWeight for CowSegment<T> {
     fn cow_page_bytes(&self) -> usize {
         std::mem::size_of::<Self>()

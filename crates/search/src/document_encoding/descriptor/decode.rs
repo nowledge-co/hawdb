@@ -21,11 +21,15 @@ use crate::build_memory::{
 use crate::{HawDBError, Result, SearchSegmentDescriptor, SearchSegmentDescriptorEntry};
 use std::mem::size_of;
 
+const STREAM_READ_BYTES: usize = 8192;
+const STREAM_SCRATCH_BASE_BYTES: usize = 64 << 10;
+const SEGMENT_RESERVE_BATCH: usize = 256;
+
 #[derive(Debug)]
 pub(crate) struct DecodedDescriptor {
     value: SearchSegmentDescriptor,
     // Neither this guard nor the decoded result retains construction execution.
-    _memory: Option<ReaderMemory>,
+    _memory: Vec<ReaderMemory>,
 }
 
 impl std::ops::Deref for DecodedDescriptor {
@@ -40,11 +44,11 @@ impl DecodedDescriptor {
         let (memory, scratch) = if let Some(admission) = admission {
             let plan = Plan::inspect(text, admission)?;
             (
-                Some(admission.retained(plan.retained)?),
+                vec![admission.retained(plan.retained)?],
                 Some(admission.scratch(plan.scratch)?),
             )
         } else {
-            (None, None)
+            (Vec::new(), None)
         };
         // Bound value sets while decoding, including descriptors written
         // before #1746, so a reader never keeps document bodies resident.
@@ -62,6 +66,181 @@ impl DecodedDescriptor {
             value,
             _memory: memory,
         })
+    }
+
+    /// Streams and validates a descriptor file for cleanup closure verification
+    /// without loading the entire file or retaining field metadata maps/sets.
+    pub(crate) fn decode_admitted_file_without_metadata(
+        file: &hawdb_storage::file_io::File,
+        expected_len: u64,
+        expected_file_checksum: u64,
+        maximum: u64,
+        admission: &ReadAdmission<'_>,
+    ) -> Result<(Self, bool)> {
+        use std::io::Read as _;
+
+        admission.require_read_limit(expected_len, maximum)?;
+        let _io_scratch = admission.scratch(STREAM_SCRATCH_BASE_BYTES)?;
+        let mut extra_scratch = Vec::new();
+        let mut reserved_line_bytes = STREAM_SCRATCH_BASE_BYTES / 2;
+        let max_line_bytes = usize::try_from(maximum).unwrap_or(usize::MAX);
+
+        let mut memory = vec![admission.retained(size_of::<SearchSegmentDescriptor>())?];
+        let mut decoder = crate::SearchSegmentDescriptorStreamDecoder::new(true, false);
+        let mut file_checksum = hawdb_integrity::Crc32cHasher::new();
+        let mut total_read = 0u64;
+        let mut line_buf = Vec::<u8>::new();
+        let mut pending = Vec::<u8>::new();
+        let mut has_pending = false;
+        let mut first_line_checked = false;
+        let mut is_v4 = false;
+        let mut accounted_segments = 0usize;
+
+        let ensure_line_scratch = |needed: usize,
+                                   reserved: &mut usize,
+                                   leases: &mut Vec<hawdb_executor::QueryMemoryLease>|
+         -> Result<()> {
+            if needed > max_line_bytes {
+                return Err(HawDBError::Storage(
+                    "search segment descriptor exceeds maximum read length".to_string(),
+                ));
+            }
+            if needed > *reserved {
+                let delta = needed - *reserved;
+                leases.push(admission.scratch(delta)?);
+                *reserved = needed;
+            }
+            Ok(())
+        };
+
+        let check_first_line = |raw_line: &[u8], first_checked: &mut bool, v4: &mut bool| {
+            if !*first_checked {
+                *first_checked = true;
+                let line_no_nl = raw_line.strip_suffix(b"\n").unwrap_or(raw_line);
+                *v4 = line_no_nl == crate::SEARCH_SEGMENT_DESCRIPTOR_V4_HEADER.as_bytes();
+            }
+        };
+
+        let mut feed_body_raw = |raw_line: &[u8]| -> Result<()> {
+            check_first_line(raw_line, &mut first_line_checked, &mut is_v4);
+            let line_str = std::str::from_utf8(raw_line).map_err(|error| {
+                HawDBError::or_stop(&error, || {
+                    HawDBError::Storage(format!("search segment descriptor is not UTF-8: {error}"))
+                })
+            })?;
+            decoder.hash_body_bytes(raw_line);
+            let trimmed = line_str
+                .strip_suffix('\n')
+                .unwrap_or(line_str)
+                .strip_suffix('\r')
+                .unwrap_or_else(|| line_str.strip_suffix('\n').unwrap_or(line_str));
+            decoder.feed_line(trimmed, Some(admission.task))?;
+            if decoder.segment_count() >= accounted_segments + SEGMENT_RESERVE_BATCH {
+                let added = decoder.segment_bytes_since(accounted_segments)?;
+                accounted_segments = decoder.segment_count();
+                if added > 0 {
+                    memory.push(admission.retained(added)?);
+                }
+            }
+            Ok(())
+        };
+
+        let (final_has_pending, final_line_empty) =
+            admission.with_read_scope(file, expected_len, maximum, |reader| {
+                let mut buf = [0u8; STREAM_READ_BYTES];
+                loop {
+                    crate::build_control::checkpoint(admission.task)?;
+                    let count = match reader.read(&mut buf) {
+                        Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+                        result => result?,
+                    };
+                    if count == 0 {
+                        break;
+                    }
+                    if count as u64 > expected_len - total_read {
+                        return Err(HawDBError::Storage(
+                            "search segment descriptor grew during read".into(),
+                        ));
+                    }
+                    total_read += count as u64;
+                    file_checksum.update(&buf[..count]);
+                    let mut rest = &buf[..count];
+                    while let Some(pos) = rest.iter().position(|&b| b == b'\n') {
+                        let part = &rest[..=pos];
+                        let needed = pending.len().saturating_add(line_buf.len() + part.len());
+                        ensure_line_scratch(needed, &mut reserved_line_bytes, &mut extra_scratch)?;
+                        line_buf.extend_from_slice(part);
+                        if has_pending {
+                            feed_body_raw(&pending)?;
+                            pending.clear();
+                        }
+                        std::mem::swap(&mut pending, &mut line_buf);
+                        has_pending = true;
+                        rest = &rest[pos + 1..];
+                    }
+                    if !rest.is_empty() {
+                        let needed = pending.len().saturating_add(line_buf.len() + rest.len());
+                        ensure_line_scratch(needed, &mut reserved_line_bytes, &mut extra_scratch)?;
+                        line_buf.extend_from_slice(rest);
+                    }
+                }
+                if total_read != expected_len {
+                    return Err(HawDBError::Storage(
+                        "search segment descriptor ended before expected length".into(),
+                    ));
+                }
+                if file_checksum.finish() != expected_file_checksum {
+                    return Err(HawDBError::SearchProjectionIntegrity {
+                        detail: "reader range checksum mismatch".into(),
+                        artifact: None,
+                    });
+                }
+                if !line_buf.is_empty() && has_pending {
+                    feed_body_raw(&pending)?;
+                    pending.clear();
+                    return Ok((false, false));
+                }
+                Ok((has_pending, line_buf.is_empty()))
+            })?;
+
+        let last_raw: &[u8] = if !final_line_empty {
+            &line_buf
+        } else if final_has_pending {
+            &pending
+        } else {
+            return Err(HawDBError::Storage(
+                "search projection missing checksum footer".to_string(),
+            ));
+        };
+        if !first_line_checked {
+            // Single-line (missing \n) cannot match the multi-line V4 header.
+            is_v4 = false;
+        }
+        let last_str = std::str::from_utf8(last_raw).map_err(|error| {
+            HawDBError::or_stop(&error, || {
+                HawDBError::Storage(format!("search segment descriptor is not UTF-8: {error}"))
+            })
+        })?;
+        let (tail_body, inner_checksum) = crate::split_checksum(last_str)?;
+        if !tail_body.is_empty() {
+            decoder.hash_body_bytes(tail_body.as_bytes());
+            for line in tail_body.lines() {
+                decoder.feed_line(line, Some(admission.task))?;
+            }
+        }
+        let remaining_bytes = decoder.segment_bytes_since(accounted_segments)?;
+        let value = decoder.finish(inner_checksum)?;
+        if remaining_bytes > 0 {
+            memory.push(admission.retained(remaining_bytes)?);
+        }
+        drop(extra_scratch);
+        Ok((
+            Self {
+                value,
+                _memory: memory,
+            },
+            is_v4,
+        ))
     }
 }
 

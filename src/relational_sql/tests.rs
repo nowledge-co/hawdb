@@ -6025,3 +6025,370 @@ fn relational_sort_and_distinct_spill_and_pipeline_cancellation_are_bounded() {
 
     std::fs::remove_dir_all(&memory.spill_directory).expect("remove spill test directory");
 }
+
+#[test]
+fn in_list_plans_pk_and_secondary_index_lookups_across_modes_and_ryow() {
+    use hawdb_storage::config::{DurabilityPolicy, RelationalIndexMode};
+
+    for index_mode in [
+        RelationalIndexMode::Materialized,
+        RelationalIndexMode::Shadow,
+        RelationalIndexMode::Authoritative,
+    ] {
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("system clock")
+            .as_nanos();
+        let path = std::env::temp_dir().join(format!(
+            "hawdb-in-list-{index_mode:?}-{}-{nonce}",
+            std::process::id()
+        ));
+        {
+            let mut db = Database::open_with_durability_and_config(
+                &path,
+                DurabilityPolicy::default(),
+                DatabaseConfig {
+                    relational_index_mode: RelationalIndexMode::Shadow,
+                    ..DatabaseConfig::default()
+                },
+            )
+            .expect("open setup db");
+            db.query_sql(
+                "CREATE TABLE thread_messages (\
+                 id BIGINT PRIMARY KEY, \
+                 tenant_id BIGINT NOT NULL, \
+                 thread_storage_id TEXT NOT NULL, \
+                 role TEXT NOT NULL)",
+            )
+            .unwrap();
+            db.query_sql(
+                "CREATE INDEX idx_thread_messages_thread ON thread_messages (thread_storage_id)",
+            )
+            .unwrap();
+            db.query_sql(
+                "CREATE INDEX idx_thread_messages_tenant_thread \
+                 ON thread_messages (tenant_id, thread_storage_id)",
+            )
+            .unwrap();
+            for id in 1..=120_i64 {
+                let tenant = if id % 2 == 0 { 2 } else { 1 };
+                let thread = format!("thread-{:03}", id % 30);
+                let role = if id % 3 == 0 { "assistant" } else { "user" };
+                db.query_sql_with_params(
+                    "INSERT INTO thread_messages (id, tenant_id, thread_storage_id, role) \
+                     VALUES ($1, $2, $3, $4)",
+                    &[
+                        Value::Int(id),
+                        Value::Int(tenant),
+                        text(&thread),
+                        text(role),
+                    ],
+                )
+                .unwrap();
+            }
+            db.checkpoint().expect("checkpoint setup db");
+        }
+
+        let mut db = Database::open_with_durability_and_config(
+            &path,
+            DurabilityPolicy::default(),
+            DatabaseConfig {
+                relational_index_mode: index_mode,
+                ..DatabaseConfig::default()
+            },
+        )
+        .expect("reopen target mode db");
+
+        // 1. Secondary index covering GROUP BY + COUNT(*) with parameterized IN list,
+        //    duplicates, NULL, and missing keys.
+        let explain_count = db
+            .query_sql_with_params(
+                "EXPLAIN ANALYZE SELECT thread_storage_id, COUNT(*) AS message_count \
+                 FROM thread_messages \
+                 WHERE thread_storage_id IN ($1, $2, $3, $4, $5) \
+                 GROUP BY thread_storage_id",
+                &[
+                    text("thread-001"),
+                    text("thread-001"),
+                    Value::Null,
+                    text("thread-005"),
+                    text("thread-missing"),
+                ],
+            )
+            .expect("explain count query");
+        let index_info = relational_explain_operator_info(&explain_count, "IndexRangeScanExec");
+        assert!(
+            index_info.contains("covering=true"),
+            "expected covering index scan for GROUP BY COUNT(*), got: {index_info}"
+        );
+        assert!(
+            index_info.contains("row_fetch=false"),
+            "expected no row fetch for covering IN scan, got: {index_info}"
+        );
+        assert!(
+            index_info.contains("row_index_covered_rows=8"),
+            "expected 8 index-covered rows across two matching threads, got: {index_info}"
+        );
+        assert!(
+            index_info.contains("row_logical_pages=0"),
+            "expected zero row-page reads for covering IN scan, got: {index_info}"
+        );
+
+        let grouped = db
+            .query_sql_with_params(
+                "SELECT thread_storage_id, COUNT(*) AS message_count \
+                 FROM thread_messages \
+                 WHERE thread_storage_id IN ($1, $2, $3, $4, $5) \
+                 GROUP BY thread_storage_id",
+                &[
+                    text("thread-001"),
+                    text("thread-001"),
+                    Value::Null,
+                    text("thread-005"),
+                    text("thread-missing"),
+                ],
+            )
+            .expect("grouped count query");
+        let mut grouped_pairs = grouped
+            .rows
+            .iter()
+            .map(|row| {
+                (
+                    row["thread_storage_id"].clone(),
+                    row["message_count"].clone(),
+                )
+            })
+            .collect::<Vec<_>>();
+        grouped_pairs.sort_by(|left, right| format!("{:?}", left.0).cmp(&format!("{:?}", right.0)));
+        assert_eq!(
+            grouped_pairs,
+            vec![
+                (text("thread-001"), Value::Int(4)),
+                (text("thread-005"), Value::Int(4)),
+            ]
+        );
+
+        // 2. Primary key IN lookup (duplicates, NULL, missing key) + compound AND predicate.
+        let pk_explain = db
+            .query_sql_with_params(
+                "EXPLAIN SELECT id, role FROM thread_messages \
+                 WHERE id IN ($1, $2, $3, $4, $5) AND role = 'user'",
+                &[
+                    Value::Int(1),
+                    Value::Int(1),
+                    Value::Null,
+                    Value::Int(3),
+                    Value::Int(9999),
+                ],
+            )
+            .expect("explain pk IN");
+        let pk_row = relational_explain_access_row(&pk_explain, "thread_messages");
+        assert!(matches!(
+            pk_row.get("access object"),
+            Some(Value::String(access)) if access.contains("primary_key")
+        ));
+        let pk_rows = db
+            .query_sql_with_params(
+                "SELECT id FROM thread_messages \
+                 WHERE id IN ($1, $2, $3, $4, $5) AND role = 'user' \
+                 ORDER BY id ASC",
+                &[
+                    Value::Int(1),
+                    Value::Int(1),
+                    Value::Null,
+                    Value::Int(3),
+                    Value::Int(9999),
+                ],
+            )
+            .expect("pk IN query");
+        assert_eq!(
+            pk_rows
+                .rows
+                .iter()
+                .map(|row| row["id"].clone())
+                .collect::<Vec<_>>(),
+            vec![Value::Int(1)]
+        );
+
+        // 3. All-NULL IN list short-circuits to 0 rows without error or full scan.
+        let all_null = db
+            .query_sql(
+                "EXPLAIN ANALYZE SELECT id FROM thread_messages WHERE thread_storage_id IN (NULL)",
+            )
+            .expect("all-NULL IN explain");
+        let all_null_info = relational_explain_operator_info(&all_null, "IndexRangeScanExec");
+        assert!(
+            all_null_info.contains("row_rows=0"),
+            "all-NULL IN should read 0 rows: {all_null_info}"
+        );
+        let all_null_rows = db
+            .query_sql("SELECT id FROM thread_messages WHERE thread_storage_id IN (NULL)")
+            .expect("all-NULL IN query");
+        assert!(all_null_rows.rows.is_empty());
+
+        // 4. Composite index (tenant_id = 1 AND thread_storage_id IN (...)) + non-covering fetch.
+        let composite = db
+            .query_sql_with_params(
+                "SELECT id FROM thread_messages \
+                 WHERE tenant_id = 1 AND thread_storage_id IN ($1, $2) AND role = 'user' \
+                 ORDER BY id ASC",
+                &[text("thread-001"), text("thread-002")],
+            )
+            .expect("composite IN query");
+        let expected_composite = (1..=120_i64)
+            .filter(|id| {
+                let tenant = if id % 2 == 0 { 2 } else { 1 };
+                let thread_num = id % 30;
+                let role_ok = id % 3 != 0;
+                tenant == 1 && (thread_num == 1 || thread_num == 2) && role_ok
+            })
+            .map(Value::Int)
+            .collect::<Vec<_>>();
+        assert_eq!(
+            composite
+                .rows
+                .iter()
+                .map(|row| row["id"].clone())
+                .collect::<Vec<_>>(),
+            expected_composite
+        );
+
+        // 5. NOT IN must never use positive InList index shortcut and preserves SQL NULL semantics.
+        let not_in_rows = db
+            .query_sql(
+                "SELECT id FROM thread_messages WHERE id NOT IN (1, 2) AND id <= 4 ORDER BY id",
+            )
+            .expect("NOT IN query");
+        assert_eq!(
+            not_in_rows
+                .rows
+                .iter()
+                .map(|row| row["id"].clone())
+                .collect::<Vec<_>>(),
+            vec![Value::Int(3), Value::Int(4)]
+        );
+        let not_in_null = db
+            .query_sql("SELECT id FROM thread_messages WHERE id NOT IN (1, NULL)")
+            .expect("NOT IN with NULL");
+        assert!(not_in_null.rows.is_empty());
+
+        // 6. Cross-domain numeric IN (1, 1.0) remains exact via residual evaluation.
+        let cross_domain = db
+            .query_sql("SELECT id FROM thread_messages WHERE id IN (1, 2.0) ORDER BY id ASC")
+            .expect("cross-domain IN query");
+        assert_eq!(
+            cross_domain
+                .rows
+                .iter()
+                .map(|row| row["id"].clone())
+                .collect::<Vec<_>>(),
+            vec![Value::Int(1), Value::Int(2)]
+        );
+
+        // 7. Transaction RYW (insert, update into/out of IN set, delete, rollback, commit).
+        {
+            let mut tx = db.begin_transaction().unwrap();
+            tx.query_sql(
+                "INSERT INTO thread_messages (id, tenant_id, thread_storage_id, role) \
+                 VALUES (500, 1, 'thread-001', 'user')",
+            )
+            .unwrap();
+            tx.query_sql(
+                "UPDATE thread_messages SET thread_storage_id = 'thread-005' WHERE id = 1",
+            )
+            .unwrap();
+            tx.query_sql("DELETE FROM thread_messages WHERE id = 35")
+                .unwrap();
+            let tx_grouped = tx
+                .query_sql(
+                    "SELECT thread_storage_id, COUNT(*) AS message_count \
+                     FROM thread_messages \
+                     WHERE thread_storage_id IN ('thread-001', 'thread-005') \
+                     GROUP BY thread_storage_id",
+                )
+                .expect("in-tx grouped count");
+            // id=1 moved from thread-001 to thread-005 (-1/+1), id=500 inserted into thread-001 (+1),
+            // id=35 (35 % 30 == 5) deleted from thread-005 (-1).
+            let mut tx_pairs = tx_grouped
+                .rows
+                .iter()
+                .map(|row| {
+                    (
+                        row["thread_storage_id"].clone(),
+                        row["message_count"].clone(),
+                    )
+                })
+                .collect::<Vec<_>>();
+            tx_pairs.sort_by(|left, right| format!("{:?}", left.0).cmp(&format!("{:?}", right.0)));
+            assert_eq!(
+                tx_pairs,
+                vec![
+                    (text("thread-001"), Value::Int(4)),
+                    (text("thread-005"), Value::Int(4)),
+                ]
+            );
+            let tx_pk = tx
+                .query_sql(
+                    "SELECT id FROM thread_messages WHERE id IN (1, 35, 500) ORDER BY id ASC",
+                )
+                .expect("in-tx pk IN");
+            assert_eq!(
+                tx_pk
+                    .rows
+                    .iter()
+                    .map(|row| row["id"].clone())
+                    .collect::<Vec<_>>(),
+                vec![Value::Int(1), Value::Int(500)]
+            );
+            tx.rollback();
+        }
+
+        let post_rollback = db
+            .query_sql("SELECT id FROM thread_messages WHERE id IN (1, 35, 500) ORDER BY id ASC")
+            .expect("post-rollback pk IN");
+        assert_eq!(
+            post_rollback
+                .rows
+                .iter()
+                .map(|row| row["id"].clone())
+                .collect::<Vec<_>>(),
+            vec![Value::Int(1), Value::Int(35)]
+        );
+
+        // Live overlay (committed without checkpoint) RYW check.
+        db.query_sql(
+            "INSERT INTO thread_messages (id, tenant_id, thread_storage_id, role) \
+             VALUES (501, 1, 'thread-001', 'user')",
+        )
+        .unwrap();
+        let overlay_grouped = db
+            .query_sql(
+                "SELECT thread_storage_id, COUNT(*) AS message_count \
+                 FROM thread_messages \
+                 WHERE thread_storage_id IN ('thread-001', 'thread-005') \
+                 GROUP BY thread_storage_id",
+            )
+            .expect("live overlay grouped count");
+        let mut overlay_pairs = overlay_grouped
+            .rows
+            .iter()
+            .map(|row| {
+                (
+                    row["thread_storage_id"].clone(),
+                    row["message_count"].clone(),
+                )
+            })
+            .collect::<Vec<_>>();
+        overlay_pairs.sort_by(|left, right| format!("{:?}", left.0).cmp(&format!("{:?}", right.0)));
+        assert_eq!(
+            overlay_pairs,
+            vec![
+                (text("thread-001"), Value::Int(5)),
+                (text("thread-005"), Value::Int(4)),
+            ]
+        );
+
+        drop(db);
+        std::fs::remove_dir_all(&path).expect("remove in_list test directory");
+    }
+}

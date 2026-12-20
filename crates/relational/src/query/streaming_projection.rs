@@ -299,9 +299,12 @@ pub(super) fn execute_streaming_projection<'a>(
     // for every point read. Joined plans reserve an initial batch.
     let capacity = if joins.is_empty()
         && tree_execution.is_none_or(|execution| execution.tree.root.relation_count() == 1)
-        && matches!(base_access, RelationalBaseAccess::PrimaryKey(_))
     {
-        capacity.min(1)
+        match base_access {
+            RelationalBaseAccess::PrimaryKey(_) => capacity.min(1),
+            RelationalBaseAccess::PrimaryKeyIn(keys) => capacity.min(keys.len().max(1)),
+            _ => capacity,
+        }
     } else {
         capacity
     };

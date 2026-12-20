@@ -1171,7 +1171,7 @@ impl PersistentPropertyProjectionWriter {
                             artifact.mark_definition_incomplete(def_idx);
                             continue;
                         }
-                        for node_id in posting.iter() {
+                        for node_id in posting.iter_copied() {
                             push_entry(
                                 &mut artifact,
                                 EntryKey {
@@ -1179,7 +1179,7 @@ impl PersistentPropertyProjectionWriter {
                                     label_id: definition.label_id,
                                     property: definition.property.clone(),
                                     value: value.clone(),
-                                    node_id: *node_id,
+                                    node_id,
                                 },
                             )?;
                         }
@@ -1199,7 +1199,7 @@ impl PersistentPropertyProjectionWriter {
                         .full_text_property_index
                         .range_bounds(Bound::Included(&first), Bound::Excluded(&last))
                     {
-                        for node_id in posting.iter() {
+                        for node_id in posting.iter_copied() {
                             push_entry(
                                 &mut artifact,
                                 EntryKey {
@@ -1207,7 +1207,7 @@ impl PersistentPropertyProjectionWriter {
                                     label_id: definition.label_id,
                                     property: definition.property.clone(),
                                     value: Value::String(token.clone()),
-                                    node_id: *node_id,
+                                    node_id,
                                 },
                             )?;
                         }
@@ -1245,7 +1245,7 @@ impl PersistentPropertyProjectionWriter {
                             artifact.mark_definition_incomplete(def_idx);
                             continue;
                         }
-                        for node_id in posting.iter() {
+                        for node_id in posting.iter_copied() {
                             push_entry(
                                 &mut artifact,
                                 EntryKey {
@@ -1253,7 +1253,7 @@ impl PersistentPropertyProjectionWriter {
                                     label_id: definition.label_id,
                                     property: definition.property.clone(),
                                     value: value.clone(),
-                                    node_id: *node_id,
+                                    node_id,
                                 },
                             )?;
                         }
@@ -1280,7 +1280,7 @@ impl PersistentPropertyProjectionWriter {
                             artifact.mark_definition_incomplete(def_idx);
                             continue;
                         }
-                        for rel_id in posting.iter() {
+                        for rel_id in posting.iter_copied() {
                             push_entry(
                                 &mut artifact,
                                 EntryKey {
