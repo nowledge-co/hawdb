@@ -374,6 +374,7 @@ fn search_index_definitions_round_trip_and_refuse_unknown_analyzers_and_layouts(
         search: Some(SearchIndexSpec {
             column: "search_body_column".into(),
             analyzer: SearchIndexAnalyzer::CjkNgram,
+            filter_columns: vec![],
             backfill_pending: false,
         }),
     }
@@ -452,6 +453,103 @@ fn search_index_definitions_round_trip_and_refuse_unknown_analyzers_and_layouts(
 }
 
 #[test]
+fn search_index_filtered_layout_4_round_trips_and_refuses_unknown_or_empty_filter_list() {
+    use crate::relational::{SearchIndexAnalyzer, SearchIndexSpec};
+    let column = |name: &str, scalar_type| RelationalColumnSchema {
+        name: name.into(),
+        scalar_type,
+        nullable: true,
+        default: None,
+    };
+    let base = RelationalTableSchema {
+        name: "events".into(),
+        columns: vec![
+            RelationalColumnSchema {
+                nullable: false,
+                ..column("id", RelationalScalarType::BigInt)
+            },
+            column("stream", RelationalScalarType::Text),
+            column("search_body_column", RelationalScalarType::Text),
+        ],
+        primary_key: vec!["id".into()],
+        unique_constraints: vec![],
+        foreign_keys: vec![],
+        indexes: vec![],
+        materialized_view: None,
+    };
+    let index = MaterializedViewDefinition {
+        source: "events".into(),
+        columns: vec![],
+        group_by: vec![],
+        filter: None,
+        search: Some(SearchIndexSpec {
+            column: "search_body_column".into(),
+            analyzer: SearchIndexAnalyzer::CjkNgram,
+            filter_columns: vec!["stream".into()],
+            backfill_pending: false,
+        }),
+    }
+    .table_schema("events_filtered".into(), &base)
+    .unwrap();
+    let transaction = RelationalTransaction {
+        writes: vec![
+            RelationalWrite::CreateTable(base),
+            RelationalWrite::CreateTable(index.clone()),
+            RelationalWrite::Insert {
+                table: "events".into(),
+                rows: vec![RelationalRow::new(vec![
+                    RelationalValue::BigInt(1),
+                    RelationalValue::Text("s0".into()),
+                    RelationalValue::Text("数据库 search".into()),
+                ])],
+                mode: RelationalInsertMode::Error,
+            },
+        ],
+    };
+    let state = RelationalState::default()
+        .stage_transaction(transaction.clone(), Default::default(), Default::default())
+        .unwrap();
+    // 6 term dictionary rows + 1 filter dictionary row (stream='s0') + document + lengths + stats.
+    assert_eq!(state.row_count("events_filtered"), 10);
+    let wal = encode_relational_wal_batch(1, &transaction).unwrap();
+    assert_eq!(
+        decode_relational_wal_batch(&wal, RelationalDecodeLimits::wal())
+            .unwrap()
+            .transaction,
+        transaction
+    );
+    let checkpoint = encode_relational_checkpoint(1, &state).unwrap();
+    let decoded = decode_relational_checkpoint(&checkpoint, RelationalDecodeLimits::checkpoint())
+        .unwrap()
+        .state;
+    assert_eq!(decoded.table_schema("events_filtered"), Some(&index));
+    assert_eq!(
+        decoded.rows("events_filtered").collect::<Vec<_>>(),
+        state.rows("events_filtered").collect::<Vec<_>>()
+    );
+    // Verify layout tag is 4 and unknown tag 255 is refused.
+    let expected = StorageFormatError::UnsupportedFeature {
+        format: "relational schema",
+        feature: "search index layout",
+        tag: 255,
+    };
+    let mut mutated = checkpoint.clone();
+    let name = b"search_body_column";
+    let offset = mutated
+        .windows(name.len())
+        .rposition(|bytes| bytes == name)
+        .unwrap()
+        + name.len()
+        + 1;
+    assert_eq!(mutated[offset], 4);
+    mutated[offset] = 255;
+    let digest = integrity_digest(&mutated[HEADER_BYTES..]);
+    mutated[28..32].copy_from_slice(&digest.crc32c.get().to_le_bytes());
+    mutated[32..64].copy_from_slice(digest.sha256.as_bytes());
+    verify_checkpoint(&mutated, &expected);
+}
+
+#[test]
 fn search_index_deferred_and_chunked_backfill_wal_writes_round_trip() {
     use crate::relational::{SearchIndexAnalyzer, SearchIndexBackfillCursor, SearchIndexSpec};
     let column = |name: &str, scalar_type| RelationalColumnSchema {
@@ -483,6 +581,7 @@ fn search_index_deferred_and_chunked_backfill_wal_writes_round_trip() {
         search: Some(SearchIndexSpec {
             column: "body".into(),
             analyzer: SearchIndexAnalyzer::CjkNgram,
+            filter_columns: vec![],
             backfill_pending: true,
         }),
     }
@@ -533,6 +632,7 @@ fn search_index_pending_backfill_checkpoint_uses_pending_layout_until_completion
                 nullable: false,
                 ..column("id", RelationalScalarType::BigInt)
             },
+            column("stream", RelationalScalarType::Text),
             column("search_body_column", RelationalScalarType::Text),
         ],
         primary_key: vec!["id".into()],
@@ -549,12 +649,27 @@ fn search_index_pending_backfill_checkpoint_uses_pending_layout_until_completion
         search: Some(SearchIndexSpec {
             column: "search_body_column".into(),
             analyzer: SearchIndexAnalyzer::CjkNgram,
+            filter_columns: vec![],
             backfill_pending: true,
         }),
     }
     .table_schema("events_body".into(), &base)
     .unwrap();
-    // Create table + 2 rows + deferred index + 1-row chunk -> still pending.
+    let filtered_pending_index = MaterializedViewDefinition {
+        source: "events".into(),
+        columns: vec![],
+        group_by: vec![],
+        filter: None,
+        search: Some(SearchIndexSpec {
+            column: "search_body_column".into(),
+            analyzer: SearchIndexAnalyzer::CjkNgram,
+            filter_columns: vec!["stream".into()],
+            backfill_pending: true,
+        }),
+    }
+    .table_schema("events_filtered_body".into(), &base)
+    .unwrap();
+    // Create table + 2 rows + deferred indexes (plain + INCLUDE) + 1-row chunks -> still pending.
     let state = RelationalState::default()
         .stage_transaction(
             RelationalTransaction {
@@ -565,18 +680,26 @@ fn search_index_pending_backfill_checkpoint_uses_pending_layout_until_completion
                         rows: vec![
                             RelationalRow::new(vec![
                                 RelationalValue::BigInt(1),
+                                RelationalValue::Text("s0".into()),
                                 RelationalValue::Text("alpha beta".into()),
                             ]),
                             RelationalRow::new(vec![
                                 RelationalValue::BigInt(2),
+                                RelationalValue::Text("s1".into()),
                                 RelationalValue::Text("gamma delta".into()),
                             ]),
                         ],
                         mode: RelationalInsertMode::Error,
                     },
                     RelationalWrite::CreateSearchIndexDeferred(pending_index),
+                    RelationalWrite::CreateSearchIndexDeferred(filtered_pending_index),
                     RelationalWrite::BackfillSearchIndexChunk {
                         table: "events_body".into(),
+                        max_rows: 1,
+                        max_work_units: 100,
+                    },
+                    RelationalWrite::BackfillSearchIndexChunk {
+                        table: "events_filtered_body".into(),
                         max_rows: 1,
                         max_work_units: 100,
                     },
@@ -588,51 +711,68 @@ fn search_index_pending_backfill_checkpoint_uses_pending_layout_until_completion
         .unwrap();
     let pending_checkpoint = encode_relational_checkpoint(1, &state).unwrap();
     let name = b"search_body_column";
-    let layout_offset = pending_checkpoint
+    let layout_offsets: Vec<usize> = pending_checkpoint
         .windows(name.len())
-        .rposition(|bytes| bytes == name)
-        .unwrap()
-        + name.len()
-        + 1;
-    // Pending checkpoint emits layout tag 5 (refused by previous readers that only
-    // recognize layout tag 3, even after backfill WAL is retired).
-    assert_eq!(pending_checkpoint[layout_offset], 5);
+        .enumerate()
+        .filter_map(|(idx, bytes)| (bytes == name).then_some(idx + name.len() + 1))
+        .collect();
+    // `search_body_column` appears once in the base table schema (`events`) and
+    // once in each search index definition (`events_body`, `events_filtered_body`
+    // in BTreeMap table-name order). Plain pending index emits layout tag 5;
+    // filtered pending index emits layout tag 6.
+    assert_eq!(layout_offsets.len(), 3);
+    assert_eq!(pending_checkpoint[layout_offsets[1]], 5);
+    assert_eq!(pending_checkpoint[layout_offsets[2]], 6);
     let reopened =
         decode_relational_checkpoint(&pending_checkpoint, RelationalDecodeLimits::checkpoint())
             .unwrap()
             .state;
-    assert!(
-        reopened
-            .table_schema("events_body")
-            .unwrap()
-            .search_index()
-            .unwrap()
-            .backfill_pending
-    );
+    let plain_spec = reopened
+        .table_schema("events_body")
+        .unwrap()
+        .search_index()
+        .unwrap();
+    assert!(plain_spec.backfill_pending);
+    assert!(plain_spec.filter_columns.is_empty());
+    let filtered_spec = reopened
+        .table_schema("events_filtered_body")
+        .unwrap()
+        .search_index()
+        .unwrap();
+    assert!(filtered_spec.backfill_pending);
+    assert_eq!(filtered_spec.filter_columns, vec!["stream"]);
 
-    // Completing the remaining chunk atomically clears the cursor and flips the
-    // persisted checkpoint layout back to ordinary layout tag 3.
+    // Completing the remaining chunks atomically clears the cursors and flips
+    // persisted checkpoint layouts back to layout tag 3 (plain) and 4 (INCLUDE).
     let completed = reopened
         .stage_transaction(
             RelationalTransaction {
-                writes: vec![RelationalWrite::BackfillSearchIndexChunk {
-                    table: "events_body".into(),
-                    max_rows: 10,
-                    max_work_units: 100,
-                }],
+                writes: vec![
+                    RelationalWrite::BackfillSearchIndexChunk {
+                        table: "events_body".into(),
+                        max_rows: 10,
+                        max_work_units: 100,
+                    },
+                    RelationalWrite::BackfillSearchIndexChunk {
+                        table: "events_filtered_body".into(),
+                        max_rows: 10,
+                        max_work_units: 100,
+                    },
+                ],
             },
             Default::default(),
             Default::default(),
         )
         .unwrap();
     let completed_checkpoint = encode_relational_checkpoint(2, &completed).unwrap();
-    let completed_offset = completed_checkpoint
+    let completed_offsets: Vec<usize> = completed_checkpoint
         .windows(name.len())
-        .rposition(|bytes| bytes == name)
-        .unwrap()
-        + name.len()
-        + 1;
-    assert_eq!(completed_checkpoint[completed_offset], 3);
+        .enumerate()
+        .filter_map(|(idx, bytes)| (bytes == name).then_some(idx + name.len() + 1))
+        .collect();
+    assert_eq!(completed_offsets.len(), 3);
+    assert_eq!(completed_checkpoint[completed_offsets[1]], 3);
+    assert_eq!(completed_checkpoint[completed_offsets[2]], 4);
     let reopened_complete =
         decode_relational_checkpoint(&completed_checkpoint, RelationalDecodeLimits::checkpoint())
             .unwrap()
@@ -645,4 +785,11 @@ fn search_index_pending_backfill_checkpoint_uses_pending_layout_until_completion
             .unwrap()
             .backfill_pending
     );
+    let reopened_filtered = reopened_complete
+        .table_schema("events_filtered_body")
+        .unwrap()
+        .search_index()
+        .unwrap();
+    assert!(!reopened_filtered.backfill_pending);
+    assert_eq!(reopened_filtered.filter_columns, vec!["stream"]);
 }

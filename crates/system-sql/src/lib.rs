@@ -1356,11 +1356,23 @@ fn search_index_rows(
     let Some(view) = schema.materialized_view.as_deref() else {
         return Vec::new();
     };
+    let include_clause = if spec.filter_columns.is_empty() {
+        String::new()
+    } else {
+        let columns = spec
+            .filter_columns
+            .iter()
+            .map(|column| quote_postgres_identifier(column))
+            .collect::<Vec<_>>()
+            .join(", ");
+        format!(" INCLUDE ({columns})")
+    };
     let index_definition = format!(
-        "CREATE SEARCH INDEX {} ON public.{} ({}) WITH (analyzer = '{}')",
+        "CREATE SEARCH INDEX {} ON public.{} ({}){} WITH (analyzer = '{}')",
         quote_postgres_identifier(&schema.name),
         quote_postgres_identifier(&view.source),
         quote_postgres_identifier(&spec.column),
+        include_clause,
         spec.analyzer.name(),
     );
     vec![BTreeMap::from([

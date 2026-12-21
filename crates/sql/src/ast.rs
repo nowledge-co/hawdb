@@ -246,13 +246,15 @@ pub struct DropMaterializedViewStatement {
 }
 
 /// `CREATE SEARCH INDEX [IF NOT EXISTS] name ON table (column)
-/// [WITH (analyzer = '...')]`: an engine-maintained BM25 index over one TEXT
-/// column of a RowPage table.
+/// [INCLUDE (filter_col, ...)] [WITH (analyzer = '...')]`: an engine-maintained
+/// BM25 index over one TEXT column of a RowPage table, with optional pre-filtered
+/// equality columns.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CreateSearchIndexStatement {
     pub name: SqlTableName,
     pub table: SqlTableName,
     pub column: String,
+    pub filter_columns: Vec<String>,
     pub analyzer: Option<String>,
     pub if_not_exists: bool,
 }

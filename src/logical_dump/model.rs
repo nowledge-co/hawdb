@@ -207,6 +207,9 @@ pub(super) struct SearchIndex {
     /// The analyzer name as `CREATE SEARCH INDEX ... WITH (analyzer = ...)`
     /// spells it, e.g. `cjk_ngram`.
     pub analyzer: String,
+    /// Optional `INCLUDE (...)` filter columns for in-index pre-filtering.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub filter_columns: Vec<String>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]

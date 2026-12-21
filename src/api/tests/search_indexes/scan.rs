@@ -627,3 +627,999 @@ fn search_index_source_writers_take_row_footprints_and_readers_the_source_domain
         .unwrap();
     reader.commit().unwrap();
 }
+
+#[test]
+fn search_index_include_filter_columns_pre_filter_wand_and_persist() {
+    let path = unique_test_dir("search_index_include_filter");
+    let mut db = Database::open(&path).unwrap();
+    db.query_sql(
+        "CREATE TABLE docs (
+            id BIGINT PRIMARY KEY,
+            stream TEXT NOT NULL,
+            tenant TEXT,
+            seq BIGINT NOT NULL,
+            score_extra DOUBLE PRECISION,
+            body TEXT
+        )",
+    )
+    .unwrap();
+    // DDL validation guards for INCLUDE filter columns.
+    for (sql, expected) in [
+        (
+            "CREATE SEARCH INDEX bad ON docs (body) INCLUDE (body)",
+            "cannot repeat the indexed text column",
+        ),
+        (
+            "CREATE SEARCH INDEX bad ON docs (body) INCLUDE (stream, stream)",
+            "duplicate search index INCLUDE column",
+        ),
+        (
+            "CREATE SEARCH INDEX bad ON docs (body) INCLUDE (missing_col)",
+            "missing_col",
+        ),
+        (
+            "CREATE SEARCH INDEX bad ON docs (body) INCLUDE (score_extra)",
+            "unsupported filter type",
+        ),
+    ] {
+        let error = db.query_sql(sql).unwrap_err().to_string();
+        assert!(error.contains(expected), "{sql}: {error}");
+    }
+    // Create both an unfiltered index (Layout 3 oracle) and a filtered index (Layout 4).
+    db.query_sql("CREATE SEARCH INDEX docs_plain ON docs (body) WITH (analyzer = 'cjk_ngram')")
+        .unwrap();
+    db.query_sql(
+        "CREATE SEARCH INDEX docs_filtered ON docs (body) INCLUDE (stream, tenant) WITH (analyzer = 'cjk_ngram')",
+    )
+    .unwrap();
+
+    // Populate > 512 rows so both term and filter posting lists flush multiple sealed blocks.
+    let mut values = Vec::new();
+    for id in 0..600i64 {
+        let stream = match id % 20 {
+            0 => "rare",
+            1..=10 => "common",
+            _ => "other",
+        };
+        let tenant = match id % 7 {
+            0 => "NULL".to_owned(),
+            1 | 2 => "'t1'".to_owned(),
+            _ => "'t2'".to_owned(),
+        };
+        let body = if id % 29 == 0 {
+            "NULL".to_owned()
+        } else {
+            let extra = "filler ".repeat((id % 9) as usize);
+            format!("'deploy failed {extra} doc{id}'")
+        };
+        values.push(format!("({id}, '{stream}', {tenant}, {id}, 1.5, {body})"));
+    }
+    for chunk in values.chunks(100) {
+        db.query_sql(&format!(
+            "INSERT INTO docs (id, stream, tenant, seq, score_extra, body) VALUES {}",
+            chunk.join(", ")
+        ))
+        .unwrap();
+    }
+
+    let query_pairs = |db: &mut Database, sql: &str, params: &[Value]| -> Vec<(i64, f64)> {
+        db.query_sql_with_params(sql, params)
+            .unwrap()
+            .rows
+            .iter()
+            .map(|row| {
+                let (Value::Int(id), Value::Float(score)) = (&row["id"], &row["score"]) else {
+                    panic!("unexpected row {row:?}");
+                };
+                (*id, *score)
+            })
+            .collect()
+    };
+
+    // 1. Reject-all filter (`stream = 's3'`): 0 rounds, 0 term blocks read, 0 hydrated rows.
+    let empty_sql =
+        "SELECT id, score FROM text_search('docs_filtered', 'deploy failed', top_k => 10) WHERE stream = 's3'";
+    assert!(query_pairs(&mut db, empty_sql, &[]).is_empty());
+    let empty_ev = scan_evidence(&mut db, empty_sql, &[]);
+    assert_eq!(number(&empty_ev, "rounds"), 0, "{empty_ev:?}");
+    assert_eq!(number(&empty_ev, "blocks_read"), 0, "{empty_ev:?}");
+    assert_eq!(number(&empty_ev, "blocks_decoded"), 0, "{empty_ev:?}");
+    assert_eq!(number(&empty_ev, "documents_scored"), 0, "{empty_ev:?}");
+
+    // 2. Selective single-column equality (`stream = 'rare'`): bit-exact vs plain index,
+    // 1 round, no 4x over-fetch, no SelectionExec in EXPLAIN, filter_skips > 0.
+    let plain_rare = query_pairs(
+        &mut db,
+        "SELECT id, score FROM text_search('docs_plain', 'deploy failed', top_k => 5) WHERE stream = 'rare'",
+        &[],
+    );
+    let filtered_rare_sql =
+        "SELECT id, score FROM text_search('docs_filtered', 'deploy failed', top_k => 5) WHERE stream = $1";
+    let filtered_rare = query_pairs(&mut db, filtered_rare_sql, &[Value::String("rare".into())]);
+    assert_eq!(filtered_rare.len(), 5);
+    assert_bit_exact(&filtered_rare, &plain_rare, "stream = 'rare'");
+    // Reversed equality (`'rare' = stream`) also pushes down identically.
+    let reversed_rare = query_pairs(
+        &mut db,
+        "SELECT id, score FROM text_search('docs_filtered', 'deploy failed', top_k => 5) WHERE 'rare' = stream",
+        &[],
+    );
+    assert_bit_exact(&reversed_rare, &plain_rare, "'rare' = stream");
+    let rare_explain = db
+        .query_sql_with_params(
+            &format!("EXPLAIN {filtered_rare_sql}"),
+            &[Value::String("rare".into())],
+        )
+        .unwrap();
+    assert!(
+        rare_explain
+            .rows
+            .iter()
+            .all(|row| !matches!(&row["id"], Value::String(id) if id.contains("SelectionExec"))),
+        "fully pushed filter should not emit post-filter SelectionExec: {:?}",
+        rare_explain.rows
+    );
+    let rare_ev = scan_evidence(&mut db, filtered_rare_sql, &[Value::String("rare".into())]);
+    assert_eq!(number(&rare_ev, "rounds"), 1, "{rare_ev:?}");
+    assert_eq!(number(&rare_ev, "final_k"), 5, "{rare_ev:?}");
+    assert_eq!(number(&rare_ev, "pushed_filters"), 1, "{rare_ev:?}");
+    assert!(number(&rare_ev, "filter_skips") > 0, "{rare_ev:?}");
+
+    // 3. Disjunction (`IN`) with missing value & NULL, `IS NULL`, and compound `AND`.
+    for (label, where_clause) in [
+        ("in_list", "stream IN ('rare', 'other', 'missing', NULL)"),
+        ("is_null", "tenant IS NULL"),
+        ("compound_and", "stream = 'rare' AND tenant = 't1'"),
+        ("mixed_residual", "stream = 'rare' AND seq > 200"),
+    ] {
+        let plain = query_pairs(
+            &mut db,
+            &format!(
+                "SELECT id, score FROM text_search('docs_plain', 'deploy failed', top_k => 8) WHERE {where_clause}"
+            ),
+            &[],
+        );
+        let filtered_sql = format!(
+            "SELECT id, score FROM text_search('docs_filtered', 'deploy failed', top_k => 8) WHERE {where_clause}"
+        );
+        let filtered = query_pairs(&mut db, &filtered_sql, &[]);
+        assert!(!filtered.is_empty(), "{label} should match rows");
+        assert_bit_exact(&filtered, &plain, label);
+        let ev = scan_evidence(&mut db, &filtered_sql, &[]);
+        if label != "mixed_residual" {
+            assert_eq!(number(&ev, "rounds"), 1, "{label}: {ev:?}");
+        }
+    }
+
+    // 4. Unsatisfiable `= NULL` / `IN (NULL)` returns 0 rows without decoding blocks,
+    // while invalid column names still fail semantic binding.
+    for unsatisfiable in ["stream = NULL", "stream IN (NULL)"] {
+        let sql = format!(
+            "SELECT id, score FROM text_search('docs_filtered', 'deploy', top_k => 5) WHERE {unsatisfiable}"
+        );
+        assert!(query_pairs(&mut db, &sql, &[]).is_empty());
+        let ev = scan_evidence(&mut db, &sql, &[]);
+        assert_eq!(number(&ev, "rounds"), 0, "{unsatisfiable}: {ev:?}");
+        assert_eq!(number(&ev, "blocks_decoded"), 0, "{unsatisfiable}: {ev:?}");
+    }
+    assert!(db
+        .query_sql(
+            "SELECT absent FROM text_search('docs_filtered', 'deploy', top_k => 5) WHERE stream = NULL"
+        )
+        .is_err());
+
+    // 5. Filter-only UPDATE (text unchanged), text NULL <-> non-NULL transitions, and DELETEs.
+    db.query_sql("UPDATE docs SET stream = 'migrated', tenant = 't_new' WHERE id IN (1, 2, 3)")
+        .unwrap();
+    db.query_sql("UPDATE docs SET body = NULL WHERE id = 20")
+        .unwrap();
+    db.query_sql("DELETE FROM docs WHERE id IN (40, 60)")
+        .unwrap();
+    for where_clause in [
+        "stream = 'migrated'",
+        "stream = 'migrated' AND tenant = 't_new'",
+        "stream = 'rare'",
+        "stream = 'common'",
+    ] {
+        let plain = query_pairs(
+            &mut db,
+            &format!(
+                "SELECT id, score FROM text_search('docs_plain', 'deploy failed', top_k => 15) WHERE {where_clause}"
+            ),
+            &[],
+        );
+        let filtered = query_pairs(
+            &mut db,
+            &format!(
+                "SELECT id, score FROM text_search('docs_filtered', 'deploy failed', top_k => 15) WHERE {where_clause}"
+            ),
+            &[],
+        );
+        assert_bit_exact(&filtered, &plain, &format!("after dml: {where_clause}"));
+    }
+
+    // 6. Verify pg_indexes DDL, WAL replay reopen, and checkpoint + reopen.
+    let check_pg_indexes = |db: &mut Database| {
+        let defs = db
+            .query_sql(
+                "SELECT indexname, indexdef FROM pg_indexes WHERE tablename = 'docs' ORDER BY indexname",
+            )
+            .unwrap();
+        let filtered_def = defs
+            .rows
+            .iter()
+            .find(|r| r["indexname"] == Value::String("docs_filtered".into()))
+            .expect("docs_filtered in pg_indexes");
+        assert_eq!(
+            filtered_def["indexdef"],
+            Value::String(
+                "CREATE SEARCH INDEX \"docs_filtered\" ON public.\"docs\" (\"body\") INCLUDE (\"stream\", \"tenant\") WITH (analyzer = 'cjk_ngram')"
+                    .into()
+            )
+        );
+    };
+    check_pg_indexes(&mut db);
+    let expected_migrated = query_pairs(
+        &mut db,
+        "SELECT id, score FROM text_search('docs_filtered', 'deploy failed', top_k => 10) WHERE stream = 'migrated'",
+        &[],
+    );
+    drop(db);
+    // Reopen from WAL replay.
+    let mut reopened = Database::open(&path).unwrap();
+    check_pg_indexes(&mut reopened);
+    assert_bit_exact(
+        &query_pairs(
+            &mut reopened,
+            "SELECT id, score FROM text_search('docs_filtered', 'deploy failed', top_k => 10) WHERE stream = 'migrated'",
+            &[],
+        ),
+        &expected_migrated,
+        "after WAL reopen",
+    );
+    // Checkpoint and reopen again.
+    reopened.checkpoint().unwrap();
+    drop(reopened);
+    let mut checkpointed = Database::open(&path).unwrap();
+    check_pg_indexes(&mut checkpointed);
+    assert_bit_exact(
+        &query_pairs(
+            &mut checkpointed,
+            "SELECT id, score FROM text_search('docs_filtered', 'deploy failed', top_k => 10) WHERE stream = 'migrated'",
+            &[],
+        ),
+        &expected_migrated,
+        "after checkpoint reopen",
+    );
+
+    // 7. Deleting every row leaves the filtered index completely empty.
+    checkpointed
+        .query_sql("DELETE FROM docs WHERE id >= 0")
+        .unwrap();
+    assert_eq!(
+        checkpointed
+            .runtime
+            .get()
+            .unwrap()
+            .store
+            .relational_state()
+            .row_count("docs_filtered"),
+        0
+    );
+    drop(checkpointed);
+    std::fs::remove_dir_all(&path).unwrap();
+}
+
+#[test]
+fn search_index_include_filter_keys_respect_blocking_memory_budget() {
+    let path = unique_test_dir("search_index_filter_budget");
+    let mut db = Database::open(&path).unwrap();
+    db.query_sql(
+        "CREATE TABLE docs (
+            id BIGINT PRIMARY KEY,
+            tenant TEXT NOT NULL,
+            body TEXT NOT NULL
+        )",
+    )
+    .unwrap();
+    db.query_sql("CREATE SEARCH INDEX docs_filtered ON docs (body) INCLUDE (tenant)")
+        .unwrap();
+
+    let large = "x".repeat(16 * 1024);
+    let missing_a = "m".repeat(12 * 1024);
+    let missing_b = "n".repeat(12 * 1024);
+    let repeated_where = (0..12)
+        .map(|_| "tenant = $1")
+        .collect::<Vec<_>>()
+        .join(" AND ");
+    let repeated_sql = format!(
+        "SELECT id, score FROM text_search('docs_filtered', 'deploy', top_k => 5) WHERE {repeated_where}"
+    );
+    let missing_in_sql = "SELECT id, score FROM text_search('docs_filtered', 'deploy', top_k => 5) WHERE tenant IN ($1, $2)";
+
+    // Under a small blocking budget on an empty corpus, planning must not allocate
+    // filter keys ahead of query memory admission, and both SELECT and EXPLAIN ANALYZE
+    // must deterministically enforce the blocking budget.
+    let saved_blocking = db.config.execution_memory.blocking_operator_bytes;
+    db.config.execution_memory.blocking_operator_bytes =
+        std::num::NonZeroUsize::new(8 * 1024).unwrap();
+    for sql in [
+        repeated_sql.as_str(),
+        &format!("EXPLAIN ANALYZE {repeated_sql}"),
+    ] {
+        let error = db
+            .query_sql_with_params(sql, &[Value::String(large.clone())])
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("blocking_state") && error.contains("8192-byte budget"),
+            "empty corpus repeated large param must enforce blocking budget ({sql}): {error}"
+        );
+    }
+
+    // Populate documents (including one matching a moderately large tenant value).
+    db.config.execution_memory.blocking_operator_bytes = saved_blocking;
+    let medium = "k".repeat(12 * 1024);
+    db.query_sql_with_params(
+        "INSERT INTO docs (id, tenant, body) VALUES (1, $1, 'deploy service'), (2, 'other', 'deploy service')",
+        &[Value::String(medium.clone())],
+    )
+    .unwrap();
+
+    // Populated corpus with a tight blocking budget (8 KiB < encoded filter key):
+    // both repeated large parameters and missing IN values must fail admission
+    // before encoding/dictionary lookup, including under EXPLAIN ANALYZE.
+    db.config.execution_memory.blocking_operator_bytes =
+        std::num::NonZeroUsize::new(8 * 1024).unwrap();
+    for (label, sql, params) in [
+        (
+            "repeated_param_select",
+            repeated_sql.clone(),
+            vec![Value::String(large.clone())],
+        ),
+        (
+            "repeated_param_explain_analyze",
+            format!("EXPLAIN ANALYZE {repeated_sql}"),
+            vec![Value::String(large)],
+        ),
+        (
+            "missing_in_select",
+            missing_in_sql.to_owned(),
+            vec![
+                Value::String(missing_a.clone()),
+                Value::String(missing_b.clone()),
+            ],
+        ),
+        (
+            "missing_in_explain_analyze",
+            format!("EXPLAIN ANALYZE {missing_in_sql}"),
+            vec![Value::String(missing_a), Value::String(missing_b)],
+        ),
+    ] {
+        let error = db
+            .query_sql_with_params(&sql, &params)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("Bm25IndexScan")
+                && error.contains("blocking_state")
+                && error.contains("8192-byte budget"),
+            "{label} must fail Bm25IndexScan blocking_state admission: {error}"
+        );
+    }
+
+    // With a budget that admits the single retained key + scan overhead (while
+    // borrowing the missing IN key so misses retain zero key bytes), the query succeeds.
+    db.config.execution_memory.blocking_operator_bytes =
+        std::num::NonZeroUsize::new(128 * 1024).unwrap();
+    let rows = db
+        .query_sql_with_params(
+            missing_in_sql,
+            &[Value::String(medium), Value::String("m".repeat(12 * 1024))],
+        )
+        .unwrap()
+        .rows;
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0]["id"], Value::Int(1));
+
+    drop(db);
+    std::fs::remove_dir_all(&path).unwrap();
+}
+
+#[test]
+fn search_index_include_filter_high_cardinality_in_list_uses_ordered_union_and_accounts_work() {
+    let path = unique_test_dir("search_index_filter_high_card_in");
+    let mut db = Database::open(&path).unwrap();
+    db.query_sql(
+        "CREATE TABLE docs (
+            id BIGINT PRIMARY KEY,
+            tenant TEXT NOT NULL,
+            body TEXT NOT NULL
+        )",
+    )
+    .unwrap();
+    db.query_sql("CREATE SEARCH INDEX docs_plain ON docs (body)")
+        .unwrap();
+    db.query_sql("CREATE SEARCH INDEX docs_filtered ON docs (body) INCLUDE (tenant)")
+        .unwrap();
+
+    // N distinct included values all matching `'deploy'`. An IN list covering
+    // N - 1 values avoids the all-documents shortcut while exercising a wide
+    // FilterDisjunction::Union across every document.
+    const N: usize = 256;
+    let mut values = Vec::with_capacity(N);
+    for id in 0..N {
+        let extra = "pad ".repeat(id % 7);
+        values.push(format!("({id}, 't{id}', 'deploy {extra} item{id}')"));
+    }
+    for chunk in values.chunks(64) {
+        db.query_sql(&format!(
+            "INSERT INTO docs (id, tenant, body) VALUES {}",
+            chunk.join(", ")
+        ))
+        .unwrap();
+    }
+
+    let in_list = (0..(N - 1))
+        .map(|id| format!("'t{id}'"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let plain_sql = format!(
+        "SELECT id, score FROM text_search('docs_plain', 'deploy', top_k => {N}) WHERE tenant IN ({in_list})"
+    );
+    let filtered_sql = format!(
+        "SELECT id, score FROM text_search('docs_filtered', 'deploy', top_k => {N}) WHERE tenant IN ({in_list})"
+    );
+
+    let query_pairs = |db: &mut Database, sql: &str| -> Vec<(i64, f64)> {
+        db.query_sql(sql)
+            .unwrap()
+            .rows
+            .iter()
+            .map(|row| {
+                let (Value::Int(id), Value::Float(score)) = (&row["id"], &row["score"]) else {
+                    panic!("unexpected row {row:?}");
+                };
+                (*id, *score)
+            })
+            .collect()
+    };
+    let plain = query_pairs(&mut db, &plain_sql);
+    let filtered = query_pairs(&mut db, &filtered_sql);
+    assert_eq!(filtered.len(), N - 1);
+    assert_bit_exact(&filtered, &plain, "high-cardinality IN(N-1)");
+
+    // With an ordered min-heap union, each branch is probed once on init and
+    // once when advancing/exhausting (O(N) probes vs O(N^2) = 65,025).
+    let ev = scan_evidence(&mut db, &filtered_sql, &[]);
+    let probes = number(&ev, "filter_probes");
+    assert!(
+        probes <= (3 * N) as u64,
+        "ordered union probes must stay linear in N (got {probes}, N={N}): {ev:?}"
+    );
+    assert_eq!(number(&ev, "rounds"), 1, "{ev:?}");
+
+    // Tightening candidate work admission must deterministically refuse the
+    // high-cardinality IN scan through work accounting.
+    let saved_work = db.config.max_read_intermediate_rows;
+    db.config.max_read_intermediate_rows = Some(200);
+    let error = db.query_sql(&filtered_sql).unwrap_err().to_string();
+    assert!(
+        error.contains("candidate work admission") || error.contains("read budget"),
+        "tight candidate work budget must refuse wide IN disjunction: {error}"
+    );
+    db.config.max_read_intermediate_rows = saved_work;
+
+    drop(db);
+    std::fs::remove_dir_all(&path).unwrap();
+}
+
+#[test]
+fn search_index_include_filter_mixed_numeric_equality_stays_residual_and_matches_plain() {
+    let path = unique_test_dir("search_index_filter_mixed_numeric");
+    let mut db = Database::open(&path).unwrap();
+    db.query_sql(
+        "CREATE TABLE docs (
+            id BIGINT PRIMARY KEY,
+            tenant BIGINT NOT NULL,
+            body TEXT NOT NULL
+        )",
+    )
+    .unwrap();
+    db.query_sql("CREATE SEARCH INDEX docs_plain ON docs (body)")
+        .unwrap();
+    db.query_sql("CREATE SEARCH INDEX docs_filtered ON docs (body) INCLUDE (tenant)")
+        .unwrap();
+
+    db.query_sql(
+        "INSERT INTO docs (id, tenant, body) VALUES
+            (1, 1, 'deploy service alpha'),
+            (2, 7, 'deploy service beta beta'),
+            (3, 7, 'deploy service gamma'),
+            (4, 8, 'deploy service delta')",
+    )
+    .unwrap();
+
+    let query_pairs = |db: &mut Database, sql: &str, params: &[Value]| -> Vec<(i64, f64)> {
+        db.query_sql_with_params(sql, params)
+            .unwrap()
+            .rows
+            .iter()
+            .map(|row| {
+                let (Value::Int(id), Value::Float(score)) = (&row["id"], &row["score"]) else {
+                    panic!("unexpected row {row:?}");
+                };
+                (*id, *score)
+            })
+            .collect()
+    };
+
+    // Mixed BIGINT = DOUBLE PRECISION equality, reversed equality, and mixed IN list
+    // (including a fractional float that must not match) must stay residual and match
+    // the plain index bit-for-bit on IDs and scores.
+    for (label, where_clause, params, expected_len) in [
+        ("eq_float_whole", "tenant = $1", vec![Value::Float(7.0)], 2),
+        (
+            "eq_float_fractional",
+            "tenant = $1",
+            vec![Value::Float(7.5)],
+            0,
+        ),
+        (
+            "rev_eq_float_whole",
+            "$1 = tenant",
+            vec![Value::Float(7.0)],
+            2,
+        ),
+        (
+            "rev_eq_float_fractional",
+            "$1 = tenant",
+            vec![Value::Float(7.5)],
+            0,
+        ),
+        (
+            "mixed_in_list",
+            "tenant IN (1, $1, $2)",
+            vec![Value::Float(7.0), Value::Float(7.5)],
+            3,
+        ),
+    ] {
+        let plain_sql = format!(
+            "SELECT id, score FROM text_search('docs_plain', 'deploy', top_k => 10) WHERE {where_clause}"
+        );
+        let filtered_sql = format!(
+            "SELECT id, score FROM text_search('docs_filtered', 'deploy', top_k => 10) WHERE {where_clause}"
+        );
+        let plain = query_pairs(&mut db, &plain_sql, &params);
+        let filtered = query_pairs(&mut db, &filtered_sql, &params);
+        assert_eq!(filtered.len(), expected_len, "{label}");
+        assert_bit_exact(&filtered, &plain, label);
+
+        // Confirm the mixed-type predicate remained residual (not pushed into the index).
+        let ev = scan_evidence(&mut db, &filtered_sql, &params);
+        assert!(
+            !ev.contains_key("pushed_filters"),
+            "{label} should stay residual instead of pushing unsafe float key: {ev:?}"
+        );
+    }
+
+    // Exact BIGINT equality still pushes down cleanly.
+    let exact_sql =
+        "SELECT id, score FROM text_search('docs_filtered', 'deploy', top_k => 10) WHERE tenant = $1";
+    let exact_plain = query_pairs(
+        &mut db,
+        "SELECT id, score FROM text_search('docs_plain', 'deploy', top_k => 10) WHERE tenant = $1",
+        &[Value::Int(7)],
+    );
+    let exact_filtered = query_pairs(&mut db, exact_sql, &[Value::Int(7)]);
+    assert_eq!(exact_filtered.len(), 2);
+    assert_bit_exact(&exact_filtered, &exact_plain, "exact BIGINT = $1");
+    let exact_ev = scan_evidence(&mut db, exact_sql, &[Value::Int(7)]);
+    assert_eq!(number(&exact_ev, "pushed_filters"), 1, "{exact_ev:?}");
+
+    drop(db);
+    std::fs::remove_dir_all(&path).unwrap();
+}
+
+#[test]
+fn search_index_include_filter_authoritative_out_of_core_maintains_and_reopens() {
+    use hawdb_storage::config::{RelationalIndexMode, StorageResidencyMode};
+    let path = unique_test_dir("search_index_filter_authoritative_ooc");
+    let authoritative_config = |read_only: bool| DatabaseConfig {
+        relational_index_mode: RelationalIndexMode::Authoritative,
+        storage_residency_mode: StorageResidencyMode::OutOfCore,
+        read_only,
+        recovery_mode: if read_only {
+            crate::RecoveryMode::Strict
+        } else {
+            DatabaseConfig::default().recovery_mode
+        },
+        ..DatabaseConfig::default()
+    };
+    {
+        let mut db = Database::open(&path).unwrap();
+        db.query_sql(
+            "CREATE TABLE docs (
+                id BIGINT PRIMARY KEY,
+                space_id TEXT NOT NULL,
+                status TEXT,
+                body TEXT NOT NULL
+            )",
+        )
+        .unwrap();
+        db.query_sql("CREATE SEARCH INDEX docs_plain ON docs (body)")
+            .unwrap();
+        db.query_sql("CREATE SEARCH INDEX docs_filtered ON docs (body) INCLUDE (space_id, status)")
+            .unwrap();
+        db.query_sql(
+            "INSERT INTO docs (id, space_id, status, body) VALUES
+                (1, 's1', 'active', 'deploy service alpha'),
+                (2, 's2', NULL, 'deploy service beta')",
+        )
+        .unwrap();
+        db.checkpoint().unwrap();
+    }
+
+    let assert_parity = |db: &mut Database, label: &str| {
+        for (where_clause, expected_pushed) in [
+            ("space_id = 's1'", 1u64),
+            ("space_id = 's1' AND status = 'active'", 2u64),
+            ("space_id IN ('s1', 's3') AND status IS NULL", 2u64),
+        ] {
+            let plain_sql = format!(
+                "SELECT id, score FROM text_search('docs_plain', 'deploy', top_k => 50) WHERE {where_clause}"
+            );
+            let filtered_sql = format!(
+                "SELECT id, score FROM text_search('docs_filtered', 'deploy', top_k => 50) WHERE {where_clause}"
+            );
+            let query_pairs = |db: &mut Database, sql: &str| -> Vec<(i64, f64)> {
+                db.query_sql(sql)
+                    .unwrap()
+                    .rows
+                    .iter()
+                    .map(|row| {
+                        let (Value::Int(id), Value::Float(score)) = (&row["id"], &row["score"])
+                        else {
+                            panic!("unexpected row {row:?}");
+                        };
+                        (*id, *score)
+                    })
+                    .collect()
+            };
+            let plain = query_pairs(db, &plain_sql);
+            let filtered = query_pairs(db, &filtered_sql);
+            assert_bit_exact(&filtered, &plain, &format!("{label} ({where_clause})"));
+            let ev = scan_evidence(db, &filtered_sql, &[]);
+            assert_eq!(number(&ev, "pushed_filters"), expected_pushed, "{ev:?}");
+        }
+    };
+
+    {
+        let mut db = Database::open_with_config(&path, authoritative_config(false)).unwrap();
+        assert!(
+            db.runtime
+                .get()
+                .unwrap()
+                .store
+                .relational_state()
+                .canonical_row_metadata_only(),
+            "authoritative INCLUDE search index must stay out-of-core metadata-only"
+        );
+        // Bulk insert > 300 rows so both term and filter posting tails flush
+        // into sealed blocks under sparse hydration.
+        for chunk_start in (10..330i64).step_by(64) {
+            let chunk_end = (chunk_start + 64).min(330);
+            let values = (chunk_start..chunk_end)
+                .map(|id| {
+                    let space = if id % 3 == 0 { "s1" } else { "s2" };
+                    let status = if id % 5 == 0 {
+                        "NULL"
+                    } else if id % 2 == 0 {
+                        "'active'"
+                    } else {
+                        "'archived'"
+                    };
+                    format!("({id}, '{space}', {status}, 'deploy batch doc{id}')")
+                })
+                .collect::<Vec<_>>()
+                .join(", ");
+            db.query_sql(&format!(
+                "INSERT INTO docs (id, space_id, status, body) VALUES {values}"
+            ))
+            .unwrap();
+        }
+        assert_parity(&mut db, "after bulk insert");
+        // Filter-only UPDATE (text unchanged), text+filter UPDATE, and DELETE
+        // on rows whose postings live in sealed filter blocks.
+        db.query_sql("UPDATE docs SET space_id = 's3', status = NULL WHERE id = 12")
+            .unwrap();
+        db.query_sql(
+            "UPDATE docs SET space_id = 's1', status = 'active', body = 'deploy deploy updated' WHERE id = 15",
+        )
+        .unwrap();
+        db.query_sql("DELETE FROM docs WHERE id IN (10, 18, 24)")
+            .unwrap();
+        assert_parity(&mut db, "after filter-only update, full update, and delete");
+        db.checkpoint().unwrap();
+        // Additional uncheckpointed WAL writes (including filter-only UPDATE)
+        // to exercise exact WAL replay-access recovery under Authoritative + OutOfCore.
+        db.query_sql("UPDATE docs SET status = 'active' WHERE id = 20")
+            .unwrap();
+        db.query_sql("DELETE FROM docs WHERE id = 12").unwrap();
+        assert_parity(&mut db, "after post-checkpoint WAL mutations");
+    }
+
+    // Reopen read-write (replays WAL tail under Authoritative + OutOfCore) and verify parity.
+    {
+        let mut db = Database::open_with_config(&path, authoritative_config(false)).unwrap();
+        assert_parity(&mut db, "after WAL reopen");
+        db.checkpoint().unwrap();
+    }
+    // Reopen strict read-only after checkpoint.
+    {
+        let mut db = Database::open_with_config(&path, authoritative_config(true)).unwrap();
+        assert_parity(&mut db, "after strict read-only reopen");
+    }
+
+    drop(std::fs::remove_dir_all(&path));
+}
+
+#[test]
+fn search_index_include_filter_write_path_admits_zero_heavy_bytea_before_allocating() {
+    use hawdb_storage::relational::{
+        search_index_filter_key_encoded_len, RelationalMutationLimits, RelationalOverflowConfig,
+        RelationalValueRef,
+    };
+
+    let mut db = Database::new();
+    db.query_sql(
+        "CREATE TABLE docs (
+            id BIGINT PRIMARY KEY,
+            tag TEXT NOT NULL,
+            blob BYTEA NOT NULL,
+            body TEXT NOT NULL
+        )",
+    )
+    .unwrap();
+    db.query_sql("CREATE SEARCH INDEX docs_filtered ON docs (body) INCLUDE (tag, blob)")
+        .unwrap();
+
+    let seed_blob = vec![1u8; 32];
+    db.query_sql_with_params(
+        "INSERT INTO docs (id, tag, blob, body) VALUES (1, 'seed', $1, 'deploy baseline')",
+        &[Value::Binary(seed_blob)],
+    )
+    .unwrap();
+
+    // A zero-filled N-byte BYTEA expands to 2N + 12 encoded bytes in the
+    // ordered filter key. Pick a maintenance payload budget large enough to
+    // read the source row and admit the first INCLUDE column, but smaller than
+    // adding the 2N + 12 encoded key for the second column.
+    let tag = "a".repeat(8 * 1024);
+    let zero_heavy = vec![0u8; 64 * 1024];
+    let encoded_blob_len =
+        search_index_filter_key_encoded_len(RelationalValueRef::Bytea(&zero_heavy));
+    assert_eq!(encoded_blob_len, 2 * zero_heavy.len() + 12);
+
+    let state = db.runtime.get().unwrap().store.relational_state().clone();
+    let before_docs_rows = state.row_count("docs");
+    let before_index_rows = state.row_count("docs_filtered");
+
+    let insert = crate::relational_sql::compile_relational_statement_sql(
+        "INSERT INTO docs (id, tag, blob, body) VALUES (2, $1, $2, 'deploy zero')",
+        &[
+            Value::String(tag.clone()),
+            Value::Binary(zero_heavy.clone()),
+        ],
+        &state,
+    )
+    .unwrap();
+
+    let tight_limits = RelationalMutationLimits {
+        max_rows: std::num::NonZeroUsize::new(64).unwrap(),
+        max_payload_bytes: std::num::NonZeroUsize::new(128 * 1024).unwrap(),
+    };
+    let error = state
+        .stage_transaction(
+            insert.clone(),
+            tight_limits,
+            RelationalOverflowConfig::default(),
+        )
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains("payload budget"),
+        "zero-heavy BYTEA INCLUDE write must refuse under tight maintenance payload budget: {error}"
+    );
+
+    // Source table and search index state remain completely unchanged.
+    assert_eq!(state.row_count("docs"), before_docs_rows);
+    assert_eq!(state.row_count("docs_filtered"), before_index_rows);
+    assert!(db
+        .query_sql("SELECT id FROM docs WHERE id = 2")
+        .unwrap()
+        .rows
+        .is_empty());
+    let before_search = db
+        .query_sql("SELECT id FROM text_search('docs_filtered', 'deploy', top_k => 10)")
+        .unwrap()
+        .rows;
+    assert_eq!(before_search.len(), 1);
+    assert_eq!(before_search[0]["id"], Value::Int(1));
+
+    // Retrying with sufficient payload headroom stages cleanly, and committing
+    // makes the zero-heavy BYTEA filter value queryable via pushed-down search.
+    let generous_limits = RelationalMutationLimits {
+        max_rows: std::num::NonZeroUsize::new(64).unwrap(),
+        max_payload_bytes: std::num::NonZeroUsize::new(1024 * 1024).unwrap(),
+    };
+    let staged = state
+        .stage_transaction(insert, generous_limits, RelationalOverflowConfig::default())
+        .expect("retry with sufficient headroom must succeed");
+    assert_eq!(staged.row_count("docs"), before_docs_rows + 1);
+    assert!(staged.row_count("docs_filtered") > before_index_rows);
+
+    db.query_sql_with_params(
+        "INSERT INTO docs (id, tag, blob, body) VALUES (2, $1, $2, 'deploy zero')",
+        &[Value::String(tag), Value::Binary(zero_heavy.clone())],
+    )
+    .unwrap();
+    let sql = "SELECT id FROM text_search('docs_filtered', 'deploy', top_k => 10) WHERE blob = $1";
+    let matched = db
+        .query_sql_with_params(sql, &[Value::Binary(zero_heavy.clone())])
+        .unwrap()
+        .rows;
+    assert_eq!(matched.len(), 1);
+    assert_eq!(matched[0]["id"], Value::Int(2));
+    let ev = scan_evidence(&mut db, sql, &[Value::Binary(zero_heavy)]);
+    assert_eq!(number(&ev, "pushed_filters"), 1, "{ev:?}");
+}
+
+#[test]
+fn search_index_include_filter_chunked_resumable_backfill_persists_and_matches_plain() {
+    use crate::SearchIndexBackfillOptions;
+
+    let path = unique_test_dir("search_index_filter_chunked_backfill");
+    {
+        let mut db = Database::open(&path).unwrap();
+        db.query_sql(
+            "CREATE TABLE docs (
+                id BIGINT PRIMARY KEY,
+                tenant TEXT NOT NULL,
+                status TEXT,
+                body TEXT NOT NULL
+            )",
+        )
+        .unwrap();
+        let values = (1..=20i64)
+            .map(|id| {
+                let tenant = if id % 2 == 0 { "t1" } else { "t2" };
+                let status = if id % 5 == 0 {
+                    "NULL"
+                } else if id % 3 == 0 {
+                    "'archived'"
+                } else {
+                    "'active'"
+                };
+                format!("({id}, '{tenant}', {status}, 'deploy service doc{id}')")
+            })
+            .collect::<Vec<_>>()
+            .join(", ");
+        db.query_sql(&format!(
+            "INSERT INTO docs (id, tenant, status, body) VALUES {values}"
+        ))
+        .unwrap();
+        db.query_sql("CREATE SEARCH INDEX docs_plain ON docs (body)")
+            .unwrap();
+
+        let created = db
+            .create_search_index_deferred(
+                "CREATE SEARCH INDEX docs_filtered ON docs (body) INCLUDE (tenant, status)",
+            )
+            .unwrap();
+        assert_eq!(created, "docs_filtered");
+        assert!(db.search_index_backfill_pending("docs_filtered").unwrap());
+        let err = db
+            .query_sql("SELECT id FROM text_search('docs_filtered', 'deploy', top_k => 5)")
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("backfill is still in progress"), "{err}");
+
+        let step1 = db
+            .backfill_search_index_chunk(
+                "docs_filtered",
+                SearchIndexBackfillOptions {
+                    chunk_rows: 5,
+                    chunk_work_units: 1000,
+                },
+            )
+            .unwrap();
+        assert_eq!(step1.rows_backfilled, 5);
+        assert!(!step1.completed);
+        assert!(db.search_index_backfill_pending("docs_filtered").unwrap());
+
+        // Live writes mid-backfill: filter-only UPDATE & DELETE behind cursor,
+        // UPDATE & INSERT ahead of cursor.
+        db.query_sql("UPDATE docs SET tenant = 't1', status = 'active' WHERE id = 1")
+            .unwrap();
+        db.query_sql("DELETE FROM docs WHERE id = 3").unwrap();
+        db.query_sql(
+            "UPDATE docs SET tenant = 't1', status = 'active', body = 'deploy deploy boosted' WHERE id = 15",
+        )
+        .unwrap();
+        db.query_sql(
+            "INSERT INTO docs (id, tenant, status, body) VALUES (25, 't1', NULL, 'deploy late')",
+        )
+        .unwrap();
+
+        // Checkpoint mid-backfill (persists layout tag 6).
+        db.checkpoint().unwrap();
+    }
+
+    // Reopen mid-backfill: layout tag 6 preserves INCLUDE columns and pending state.
+    {
+        let mut db = Database::open(&path).unwrap();
+        assert!(db.search_index_backfill_pending("docs_filtered").unwrap());
+        assert!(db
+            .query_sql("SELECT id FROM text_search('docs_filtered', 'deploy', top_k => 5)")
+            .is_err());
+
+        loop {
+            let step = db
+                .backfill_search_index_chunk(
+                    "docs_filtered",
+                    SearchIndexBackfillOptions {
+                        chunk_rows: 6,
+                        chunk_work_units: 1000,
+                    },
+                )
+                .unwrap();
+            if step.completed {
+                break;
+            }
+        }
+        assert!(!db.search_index_backfill_pending("docs_filtered").unwrap());
+        // Checkpoint completed index (flips layout tag 6 -> 4).
+        db.checkpoint().unwrap();
+    }
+
+    // Reopen after completion and verify bit-exact parity + pushed-down filters.
+    {
+        let mut db = Database::open(&path).unwrap();
+        assert!(!db.search_index_backfill_pending("docs_filtered").unwrap());
+        for (where_clause, expected_pushed) in [
+            ("tenant = 't1' AND status = 'active'", 2u64),
+            ("tenant = 't1' AND status IS NULL", 2u64),
+            ("tenant = 't2'", 1u64),
+        ] {
+            let plain_sql = format!(
+                "SELECT id, score FROM text_search('docs_plain', 'deploy', top_k => 50) WHERE {where_clause}"
+            );
+            let filtered_sql = format!(
+                "SELECT id, score FROM text_search('docs_filtered', 'deploy', top_k => 50) WHERE {where_clause}"
+            );
+            let query_pairs = |db: &mut Database, sql: &str| -> Vec<(i64, f64)> {
+                db.query_sql(sql)
+                    .unwrap()
+                    .rows
+                    .iter()
+                    .map(|row| {
+                        let (Value::Int(id), Value::Float(score)) = (&row["id"], &row["score"])
+                        else {
+                            panic!("unexpected row {row:?}");
+                        };
+                        (*id, *score)
+                    })
+                    .collect()
+            };
+            let plain = query_pairs(&mut db, &plain_sql);
+            let filtered = query_pairs(&mut db, &filtered_sql);
+            assert!(!filtered.is_empty(), "{where_clause}");
+            assert_bit_exact(&filtered, &plain, where_clause);
+            let ev = scan_evidence(&mut db, &filtered_sql, &[]);
+            assert_eq!(number(&ev, "pushed_filters"), expected_pushed, "{ev:?}");
+        }
+    }
+
+    std::fs::remove_dir_all(&path).unwrap();
+}

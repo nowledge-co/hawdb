@@ -1050,6 +1050,13 @@ impl Fold<'_> {
                 }
             }
         }
+        let filter_columns = match self.tree.child(node, "HawNames") {
+            Some(names) => self.names(
+                names,
+                "CREATE SEARCH INDEX INCLUDE columns must be unqualified identifiers",
+            )?,
+            None => Vec::new(),
+        };
         let name = self.child(self.child(node, "HawSearchIndexName"), "Name");
         Ok(SqlStatement::CreateSearchIndex(
             CreateSearchIndexStatement {
@@ -1057,6 +1064,7 @@ impl Fold<'_> {
                 table: self.table(self.child(self.child(node, "HawSearchIndexTable"), "Name"))?,
                 column: self
                     .ident(self.child(self.child(node, "HawSearchIndexColumn"), "Identifier")),
+                filter_columns,
                 analyzer,
                 if_not_exists: self.has(node, "HawIfNotExists"),
             },

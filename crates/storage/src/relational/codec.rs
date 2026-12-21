@@ -2414,9 +2414,31 @@ impl<I: DecodeInput> Decoder<I> {
                     )
                 })?;
             let layout = self.u8()?;
-            let backfill_pending = match layout {
-                super::materialized_view::SEARCH_INDEX_LAYOUT_TAG => false,
-                super::materialized_view::SEARCH_INDEX_PENDING_BACKFILL_LAYOUT_TAG => true,
+            let (filter_columns, backfill_pending) = match layout {
+                super::materialized_view::SEARCH_INDEX_LAYOUT_TAG => (Vec::new(), false),
+                super::materialized_view::SEARCH_INDEX_FILTERED_LAYOUT_TAG => {
+                    let columns = self.string_list()?;
+                    if columns.is_empty() {
+                        return Err(RelationalError::Corruption(
+                            "filtered search index definition must declare at least one filter column"
+                                .into(),
+                        ));
+                    }
+                    (columns, false)
+                }
+                super::materialized_view::SEARCH_INDEX_PENDING_BACKFILL_LAYOUT_TAG => {
+                    (Vec::new(), true)
+                }
+                super::materialized_view::SEARCH_INDEX_FILTERED_PENDING_BACKFILL_LAYOUT_TAG => {
+                    let columns = self.string_list()?;
+                    if columns.is_empty() {
+                        return Err(RelationalError::Corruption(
+                            "filtered search index definition must declare at least one filter column"
+                                .into(),
+                        ));
+                    }
+                    (columns, true)
+                }
                 _ => {
                     return Err(RelationalError::UnsupportedFormat(
                         hawdb_core::StorageFormatError::UnsupportedFeature {
@@ -2440,6 +2462,7 @@ impl<I: DecodeInput> Decoder<I> {
                 search: Some(super::materialized_view::SearchIndexSpec {
                     column,
                     analyzer,
+                    filter_columns,
                     backfill_pending,
                 }),
             }))

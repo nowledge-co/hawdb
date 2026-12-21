@@ -20,22 +20,28 @@ use super::*;
 mod search_index;
 pub(crate) use search_index::{
     decode_search_document_ordinal, search_index_bounds_key, search_index_bounds_upper_key,
-    search_index_document_key, search_index_sealed_block_key, SEARCH_INDEX_LAYOUT_TAG,
+    search_index_document_key, search_index_filter_bounds_key,
+    search_index_filter_bounds_upper_key, search_index_filter_sealed_block_key,
+    search_index_sealed_block_key, SEARCH_INDEX_FILTERED_LAYOUT_TAG,
+    SEARCH_INDEX_FILTERED_PENDING_BACKFILL_LAYOUT_TAG, SEARCH_INDEX_LAYOUT_TAG,
     SEARCH_INDEX_PENDING_BACKFILL_LAYOUT_TAG,
 };
 pub use search_index::{
-    decode_search_sealed_block, decode_search_sealed_block_header, search_index_backfill_key,
-    search_index_block_bounds_range, search_index_block_fence, search_index_dictionary_key,
-    search_index_length_block_key, search_index_length_block_range,
-    search_index_length_block_start, search_index_sealed_block_after_range,
-    search_index_sealed_block_range, search_index_sealed_block_window, search_index_statistics_key,
-    SearchBlockBounds, SearchDocumentEntry, SearchIndexAnalyzer, SearchIndexBackfillCursor,
-    SearchIndexSpec, SearchIndexStatistics, SearchLengthBlock, SearchPosting,
-    SearchPostingBlockHeader, SearchTermDictionary, SEARCH_INDEX_BLOCK_POSTINGS,
-    SEARCH_INDEX_COLUMN_COUNT, SEARCH_INDEX_DATA_COLUMN, SEARCH_INDEX_KIND_COLUMN,
-    SEARCH_INDEX_LENGTH_BLOCK_DOCUMENTS, SEARCH_INDEX_MAX_BLOCK_POSTINGS,
-    SEARCH_INDEX_MAX_TOKEN_BYTES, SEARCH_INDEX_NAME_COLUMN, SEARCH_INDEX_SLOT_COLUMN,
-    SEARCH_INDEX_TAIL_POSTINGS,
+    decode_search_sealed_block, decode_search_sealed_block_header, encode_search_index_filter_key,
+    encode_search_index_filter_key_into, is_supported_search_filter_type,
+    search_index_backfill_key, search_index_block_bounds_range, search_index_block_fence,
+    search_index_dictionary_key, search_index_filter_block_bounds_range,
+    search_index_filter_dictionary_key, search_index_filter_key_encoded_len,
+    search_index_filter_sealed_block_window, search_index_length_block_key,
+    search_index_length_block_range, search_index_length_block_start,
+    search_index_sealed_block_after_range, search_index_sealed_block_range,
+    search_index_sealed_block_window, search_index_statistics_key, SearchBlockBounds,
+    SearchDocumentEntry, SearchIndexAnalyzer, SearchIndexBackfillCursor, SearchIndexSpec,
+    SearchIndexStatistics, SearchLengthBlock, SearchPosting, SearchPostingBlockHeader,
+    SearchTermDictionary, SEARCH_INDEX_BLOCK_POSTINGS, SEARCH_INDEX_COLUMN_COUNT,
+    SEARCH_INDEX_DATA_COLUMN, SEARCH_INDEX_KIND_COLUMN, SEARCH_INDEX_LENGTH_BLOCK_DOCUMENTS,
+    SEARCH_INDEX_MAX_BLOCK_POSTINGS, SEARCH_INDEX_MAX_FILTER_COLUMNS, SEARCH_INDEX_MAX_TOKEN_BYTES,
+    SEARCH_INDEX_NAME_COLUMN, SEARCH_INDEX_SLOT_COLUMN, SEARCH_INDEX_TAIL_POSTINGS,
 };
 
 const INTERNAL_PREFIX: &str = "__hawdb_mv_";
@@ -268,6 +274,7 @@ pub(super) fn clone_definition(
                 Ok::<_, RelationalError>(SearchIndexSpec {
                     column: name(&spec.column)?,
                     analyzer: spec.analyzer,
+                    filter_columns: clone_schema_strings(&spec.filter_columns, context)?,
                     backfill_pending: spec.backfill_pending,
                 })
             })
@@ -459,6 +466,9 @@ pub(crate) struct SparseSearchIndexExistingDocument {
     pub terms: BTreeSet<String>,
     pub added_terms: BTreeSet<String>,
     pub removed_terms: BTreeSet<String>,
+    pub filters: BTreeSet<Vec<u8>>,
+    pub added_filters: BTreeSet<Vec<u8>>,
+    pub removed_filters: BTreeSet<Vec<u8>>,
 }
 
 pub(crate) struct SparseSearchIndexHydrationTarget {
@@ -466,6 +476,7 @@ pub(crate) struct SparseSearchIndexHydrationTarget {
     pub backfill_pending: bool,
     pub new_document_count: u64,
     pub added_per_term: BTreeMap<String, usize>,
+    pub added_per_filter: BTreeMap<Vec<u8>, usize>,
     pub existing_documents: Vec<SparseSearchIndexExistingDocument>,
 }
 

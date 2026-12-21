@@ -416,6 +416,7 @@ fn search_indexes(store: &GraphStore) -> BTreeMap<String, Vec<SearchIndex>> {
                 name: schema.name.clone(),
                 column: spec.column.clone(),
                 analyzer: spec.analyzer.name().to_string(),
+                filter_columns: spec.filter_columns.clone(),
             });
     }
     for table in indexes.values_mut() {

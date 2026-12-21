@@ -27,9 +27,11 @@ pub use transaction::RelationalTransactionRowView;
 use crate::relational::{
     decode_search_document_ordinal, search_index_backfill_key, search_index_block_fence,
     search_index_bounds_key, search_index_bounds_upper_key, search_index_dictionary_key,
-    search_index_document_key, search_index_length_block_key, search_index_sealed_block_key,
-    search_index_statistics_key, RelationalConstraintIndex, RelationalError,
-    RelationalHydrationBudget, RelationalIndexChangeCaptureLimits,
+    search_index_document_key, search_index_filter_bounds_key,
+    search_index_filter_bounds_upper_key, search_index_filter_dictionary_key,
+    search_index_filter_sealed_block_key, search_index_length_block_key,
+    search_index_sealed_block_key, search_index_statistics_key, RelationalConstraintIndex,
+    RelationalError, RelationalHydrationBudget, RelationalIndexChangeCaptureLimits,
     RelationalMonotonicAppendHydration, RelationalProjectedRow, RelationalReplayAccess,
     RelationalRow, RelationalRowChangeCaptureLimits, RelationalRowPageDemandReadError,
     RelationalRowPageProjectedRange, RelationalRowPageReadViewIdentity,
@@ -414,23 +416,22 @@ impl<'a> RelationalSparseLiveHydrator<'a> {
     fn scan_search_index_block_fences(
         &mut self,
         index_table: &str,
-        term: &str,
+        lower: &crate::relational::RelationalKey,
+        upper: &crate::relational::RelationalKey,
     ) -> Result<Vec<u64>, RelationalError> {
         self.range_reads = self.range_reads.checked_add(1).ok_or_else(|| {
             RelationalError::Admission(
                 "sparse relational live range-read counter overflow".to_string(),
             )
         })?;
-        let lower = search_index_bounds_key(term, 0);
-        let upper = search_index_bounds_upper_key(term);
         let limits = self.remaining_limits()?;
         let mut fences = Vec::new();
         let mut callback_error = None;
         let read_result = self.reader.visit_projected_range_unhydrated(
             RelationalRowPageProjectedRange {
                 table: index_table,
-                lower: Bound::Included(&lower),
-                upper: Bound::Excluded(&upper),
+                lower: Bound::Included(lower),
+                upper: Bound::Excluded(upper),
                 requested_fields: &[2],
             },
             limits,
@@ -457,6 +458,106 @@ impl<'a> RelationalSparseLiveHydrator<'a> {
             )));
         }
         Ok(fences)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn hydrate_search_posting_space<K: Ord>(
+        &mut self,
+        index_table: &str,
+        all_keys: BTreeSet<K>,
+        added_per_key: &BTreeMap<K, usize>,
+        existing_ordinals_by_key: &BTreeMap<K, Vec<u64>>,
+        added_ordinals_by_key: &BTreeMap<K, Vec<u64>>,
+        removed_keys: &BTreeSet<K>,
+        dictionary_key: impl Fn(&K) -> crate::relational::RelationalKey,
+        sealed_block_key: impl Fn(&K, u64) -> crate::relational::RelationalKey,
+        bounds_key: impl Fn(&K, u64) -> crate::relational::RelationalKey,
+        bounds_upper_key: impl Fn(&K) -> crate::relational::RelationalKey,
+    ) -> Result<(), RelationalError> {
+        for key in all_keys {
+            let dict_key = dictionary_key(&key);
+            self.hydrate_point(&RelationalReplayAccess {
+                table: index_table.to_string(),
+                primary_key: dict_key.clone(),
+            })?;
+            let Some(dict_bytes) = self.search_index_row_bytes(index_table, &dict_key)? else {
+                continue;
+            };
+            let dictionary = SearchTermDictionary::decode(&dict_bytes)?;
+            if dictionary.sealed_blocks == 0 {
+                continue;
+            }
+            let mut sealed_ordinals = existing_ordinals_by_key
+                .get(&key)
+                .map(|ordinals| {
+                    ordinals
+                        .iter()
+                        .copied()
+                        .filter(|&ordinal| ordinal < dictionary.tail_start)
+                        .collect::<Vec<_>>()
+                })
+                .unwrap_or_default();
+            sealed_ordinals.sort_unstable();
+            sealed_ordinals.dedup();
+            let added_tail = added_per_key
+                .get(&key)
+                .copied()
+                .unwrap_or(0)
+                .saturating_add(
+                    added_ordinals_by_key
+                        .get(&key)
+                        .map(|ordinals| {
+                            ordinals
+                                .iter()
+                                .filter(|&&ordinal| ordinal >= dictionary.tail_start)
+                                .count()
+                        })
+                        .unwrap_or(0),
+                );
+            let tail_may_flush =
+                dictionary.tail.len().saturating_add(added_tail) >= SEARCH_INDEX_TAIL_POSTINGS;
+            let may_delete_fence_zero =
+                dictionary.sealed_blocks == 1 && removed_keys.contains(&key);
+            if sealed_ordinals.is_empty() && !tail_may_flush && !may_delete_fence_zero {
+                continue;
+            }
+            let mut fences_to_hydrate = BTreeSet::<u64>::new();
+            if may_delete_fence_zero {
+                fences_to_hydrate.insert(0);
+            }
+            if !sealed_ordinals.is_empty() || tail_may_flush {
+                let lower = bounds_key(&key, 0);
+                let upper = bounds_upper_key(&key);
+                let fences = self.scan_search_index_block_fences(index_table, &lower, &upper)?;
+                if tail_may_flush && let Some(&last_fence) = fences.last() {
+                    fences_to_hydrate.insert(last_fence);
+                }
+                for ordinal in sealed_ordinals {
+                    if fences.is_empty() {
+                        break;
+                    }
+                    let idx = fences
+                        .partition_point(|&fence| fence <= ordinal)
+                        .saturating_sub(1);
+                    fences_to_hydrate.insert(fences[idx]);
+                    if let Some(prev) = idx.checked_sub(1).and_then(|i| fences.get(i)).copied() {
+                        fences_to_hydrate.insert(prev);
+                    }
+                    if let Some(next) = fences.get(idx + 1).copied() {
+                        fences_to_hydrate.insert(next);
+                    }
+                }
+            }
+            for fence in fences_to_hydrate {
+                for row_key in [sealed_block_key(&key, fence), bounds_key(&key, fence)] {
+                    self.hydrate_point(&RelationalReplayAccess {
+                        table: index_table.to_string(),
+                        primary_key: row_key,
+                    })?;
+                }
+            }
+        }
+        Ok(())
     }
 
     fn hydrate_search_indexes(
@@ -508,6 +609,11 @@ impl<'a> RelationalSparseLiveHydrator<'a> {
             let mut existing_ordinals_by_term = BTreeMap::<String, Vec<u64>>::new();
             let mut added_ordinals_by_term = BTreeMap::<String, Vec<u64>>::new();
             let mut removed_terms = BTreeSet::<String>::new();
+            let mut all_filters: BTreeSet<Vec<u8>> =
+                target.added_per_filter.keys().cloned().collect();
+            let mut existing_ordinals_by_filter = BTreeMap::<Vec<u8>, Vec<u64>>::new();
+            let mut added_ordinals_by_filter = BTreeMap::<Vec<u8>, Vec<u64>>::new();
+            let mut removed_filters = BTreeSet::<Vec<u8>>::new();
             for existing in &target.existing_documents {
                 let doc_key = search_index_document_key(&existing.document_key);
                 self.hydrate_point(&RelationalReplayAccess {
@@ -536,6 +642,22 @@ impl<'a> RelationalSparseLiveHydrator<'a> {
                 for term in &existing.removed_terms {
                     removed_terms.insert(term.clone());
                 }
+                for filter_key in &existing.filters {
+                    all_filters.insert(filter_key.clone());
+                    existing_ordinals_by_filter
+                        .entry(filter_key.clone())
+                        .or_default()
+                        .push(ordinal);
+                }
+                for filter_key in &existing.added_filters {
+                    added_ordinals_by_filter
+                        .entry(filter_key.clone())
+                        .or_default()
+                        .push(ordinal);
+                }
+                for filter_key in &existing.removed_filters {
+                    removed_filters.insert(filter_key.clone());
+                }
             }
 
             for block in length_blocks {
@@ -548,92 +670,30 @@ impl<'a> RelationalSparseLiveHydrator<'a> {
                 })?;
             }
 
-            for term in all_terms {
-                let dict_key = search_index_dictionary_key(&term);
-                self.hydrate_point(&RelationalReplayAccess {
-                    table: index_table.clone(),
-                    primary_key: dict_key.clone(),
-                })?;
-                let Some(dict_bytes) = self.search_index_row_bytes(index_table, &dict_key)? else {
-                    continue;
-                };
-                let dictionary = SearchTermDictionary::decode(&dict_bytes)?;
-                if dictionary.sealed_blocks == 0 {
-                    continue;
-                }
-                let mut sealed_ordinals = existing_ordinals_by_term
-                    .get(&term)
-                    .map(|ordinals| {
-                        ordinals
-                            .iter()
-                            .copied()
-                            .filter(|&ordinal| ordinal < dictionary.tail_start)
-                            .collect::<Vec<_>>()
-                    })
-                    .unwrap_or_default();
-                sealed_ordinals.sort_unstable();
-                sealed_ordinals.dedup();
-                let added_tail = target
-                    .added_per_term
-                    .get(&term)
-                    .copied()
-                    .unwrap_or(0)
-                    .saturating_add(
-                        added_ordinals_by_term
-                            .get(&term)
-                            .map(|ordinals| {
-                                ordinals
-                                    .iter()
-                                    .filter(|&&ordinal| ordinal >= dictionary.tail_start)
-                                    .count()
-                            })
-                            .unwrap_or(0),
-                    );
-                let tail_may_flush =
-                    dictionary.tail.len().saturating_add(added_tail) >= SEARCH_INDEX_TAIL_POSTINGS;
-                let may_delete_fence_zero =
-                    dictionary.sealed_blocks == 1 && removed_terms.contains(&term);
-                if sealed_ordinals.is_empty() && !tail_may_flush && !may_delete_fence_zero {
-                    continue;
-                }
-                let mut fences_to_hydrate = BTreeSet::<u64>::new();
-                if may_delete_fence_zero {
-                    fences_to_hydrate.insert(0);
-                }
-                if !sealed_ordinals.is_empty() || tail_may_flush {
-                    let fences = self.scan_search_index_block_fences(index_table, &term)?;
-                    if tail_may_flush && let Some(&last_fence) = fences.last() {
-                        fences_to_hydrate.insert(last_fence);
-                    }
-                    for ordinal in sealed_ordinals {
-                        if fences.is_empty() {
-                            break;
-                        }
-                        let idx = fences
-                            .partition_point(|&fence| fence <= ordinal)
-                            .saturating_sub(1);
-                        fences_to_hydrate.insert(fences[idx]);
-                        if let Some(prev) = idx.checked_sub(1).and_then(|i| fences.get(i)).copied()
-                        {
-                            fences_to_hydrate.insert(prev);
-                        }
-                        if let Some(next) = fences.get(idx + 1).copied() {
-                            fences_to_hydrate.insert(next);
-                        }
-                    }
-                }
-                for fence in fences_to_hydrate {
-                    for key in [
-                        search_index_sealed_block_key(&term, fence),
-                        search_index_bounds_key(&term, fence),
-                    ] {
-                        self.hydrate_point(&RelationalReplayAccess {
-                            table: index_table.clone(),
-                            primary_key: key,
-                        })?;
-                    }
-                }
-            }
+            self.hydrate_search_posting_space(
+                index_table,
+                all_terms,
+                &target.added_per_term,
+                &existing_ordinals_by_term,
+                &added_ordinals_by_term,
+                &removed_terms,
+                |term| search_index_dictionary_key(term),
+                |term, fence| search_index_sealed_block_key(term, fence),
+                |term, fence| search_index_bounds_key(term, fence),
+                |term| search_index_bounds_upper_key(term),
+            )?;
+            self.hydrate_search_posting_space(
+                index_table,
+                all_filters,
+                &target.added_per_filter,
+                &existing_ordinals_by_filter,
+                &added_ordinals_by_filter,
+                &removed_filters,
+                |filter_key| search_index_filter_dictionary_key(filter_key),
+                |filter_key, fence| search_index_filter_sealed_block_key(filter_key, fence),
+                |filter_key, fence| search_index_filter_bounds_key(filter_key, fence),
+                |filter_key| search_index_filter_bounds_upper_key(filter_key),
+            )?;
         }
         Ok(())
     }

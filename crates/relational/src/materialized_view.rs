@@ -210,6 +210,7 @@ pub(super) fn create_search_index(
         search: Some(SearchIndexSpec {
             column: create.column.clone(),
             analyzer,
+            filter_columns: create.filter_columns.clone(),
             backfill_pending: false,
         }),
     };

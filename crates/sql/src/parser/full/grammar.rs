@@ -537,6 +537,7 @@ pub(super) fn build() -> Result<Grammar, String> {
                 k("ON"),
                 r("HawSearchIndexTable"),
                 group(r("HawSearchIndexColumn")),
+                o(s(vec![k("INCLUDE"), r("HawNames")])),
                 o(r("HawStorage")),
             ]),
         ),
