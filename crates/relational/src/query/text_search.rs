@@ -188,6 +188,68 @@ fn match_filter_column<'a>(
     Some((filter_index, schema_column))
 }
 
+/// Converts a borrowed SQL [`Value`] into a borrowed [`RelationalValueRef`]
+/// ONLY when it maps **exactly** to the indexed column's stored `scalar_type`
+/// (same ordered-key tag and value domain, without cloning `String`/`Binary`).
+///
+/// Cross-type comparisons such as `BIGINT = DOUBLE PRECISION` or fractional
+/// `DECIMAL` against `BIGINT` return `None` so the predicate stays residual
+/// and runs through normal row-level SQL comparison semantics.
+fn exact_filter_value_ref<'a>(
+    value: &'a Value,
+    scalar_type: RelationalScalarType,
+) -> Option<RelationalValueRef<'a>> {
+    match (scalar_type, value) {
+        (_, Value::Null) => Some(RelationalValueRef::Null),
+        (RelationalScalarType::Boolean, Value::Bool(value)) => {
+            Some(RelationalValueRef::Boolean(*value))
+        }
+        (RelationalScalarType::BigInt, Value::Int(value)) => {
+            Some(RelationalValueRef::BigInt(*value))
+        }
+        (RelationalScalarType::BigInt, Value::Decimal(value)) => {
+            value.to_i64().ok().map(RelationalValueRef::BigInt)
+        }
+        (RelationalScalarType::Decimal(_), Value::Decimal(value)) => {
+            Some(RelationalValueRef::Decimal(*value))
+        }
+        (RelationalScalarType::Decimal(_), Value::Int(value)) => {
+            Some(RelationalValueRef::Decimal((*value).into()))
+        }
+        (RelationalScalarType::Text, Value::String(value)) => {
+            Some(RelationalValueRef::Text(value.as_str()))
+        }
+        (RelationalScalarType::Bytea, Value::Binary(value)) => {
+            Some(RelationalValueRef::Bytea(value.as_slice()))
+        }
+        (RelationalScalarType::Uuid, Value::Uuid(value)) => Some(RelationalValueRef::Uuid(*value)),
+        (RelationalScalarType::Uuid, Value::String(text)) => hawdb_core::Uuid::parse_str(text)
+            .ok()
+            .map(RelationalValueRef::Uuid),
+        (RelationalScalarType::Timestamp(_), Value::LocalDateTime(value)) => {
+            hawdb_core::sql_timestamp::from_naive(*value)
+                .ok()
+                .map(|micros| RelationalValueRef::Timestamp(micros.into()))
+        }
+        (RelationalScalarType::Timestamp(_), Value::String(text)) => {
+            hawdb_core::sql_timestamp::parse_timestamp(text)
+                .ok()
+                .map(|micros| RelationalValueRef::Timestamp(micros.into()))
+        }
+        (RelationalScalarType::TimestampTz(_), Value::DateTime(value)) => {
+            hawdb_core::sql_timestamp::from_datetime(*value)
+                .ok()
+                .map(|micros| RelationalValueRef::TimestampTz(micros.into()))
+        }
+        (RelationalScalarType::TimestampTz(_), Value::String(text)) => {
+            hawdb_core::sql_timestamp::parse_timestamptz(text)
+                .ok()
+                .map(|micros| RelationalValueRef::TimestampTz(micros.into()))
+        }
+        _ => None,
+    }
+}
+
 enum ConjunctPushdown<'a> {
     Pushed(PushedFilterSpec<'a>),
     Unsatisfiable,
@@ -224,12 +286,7 @@ fn try_push_conjunct<'a>(
             if matches!(bound.as_value(), Value::Null) {
                 return ConjunctPushdown::Unsatisfiable;
             }
-            if crate::query_value::value_to_relational_ref_as(
-                bound.as_value(),
-                matched.1.scalar_type,
-            )
-            .is_err()
-            {
+            if exact_filter_value_ref(bound.as_value(), matched.1.scalar_type).is_none() {
                 return ConjunctPushdown::Residual;
             }
             ConjunctPushdown::Pushed(PushedFilterSpec {
@@ -274,12 +331,7 @@ fn try_push_conjunct<'a>(
                     // SQL `x IN (..., NULL)` never matches via the NULL element.
                     continue;
                 }
-                if crate::query_value::value_to_relational_ref_as(
-                    bound.as_value(),
-                    column.scalar_type,
-                )
-                .is_err()
-                {
+                if exact_filter_value_ref(bound.as_value(), column.scalar_type).is_none() {
                     return ConjunctPushdown::Residual;
                 }
                 operands.push(PushedFilterValue::Sql(sql_value));
@@ -661,10 +713,15 @@ pub(super) fn execute_text_search_select<R: RelationalQueryStoreReader>(
                             PushedFilterValue::Null => RelationalValueRef::Null,
                             PushedFilterValue::Sql(sql_value) => {
                                 borrowed = peek_sql_value(sql_value, parameters)?;
-                                crate::query_value::value_to_relational_ref_as(
+                                exact_filter_value_ref(
                                     borrowed.as_value(),
                                     spec.column.scalar_type,
-                                )?
+                                )
+                                .ok_or_else(|| {
+                                    HawDBError::Execution(
+                                        "pushed search filter operand no longer matches indexed column type".into(),
+                                    )
+                                })?
                             }
                         };
                         let encoded_len = search_index_filter_key_encoded_len(rel_ref);

@@ -1113,3 +1113,110 @@ fn search_index_include_filter_high_cardinality_in_list_uses_ordered_union_and_a
     drop(db);
     std::fs::remove_dir_all(&path).unwrap();
 }
+
+#[test]
+fn search_index_include_filter_mixed_numeric_equality_stays_residual_and_matches_plain() {
+    let path = unique_test_dir("search_index_filter_mixed_numeric");
+    let mut db = Database::open(&path).unwrap();
+    db.query_sql(
+        "CREATE TABLE docs (
+            id BIGINT PRIMARY KEY,
+            tenant BIGINT NOT NULL,
+            body TEXT NOT NULL
+        )",
+    )
+    .unwrap();
+    db.query_sql("CREATE SEARCH INDEX docs_plain ON docs (body)")
+        .unwrap();
+    db.query_sql("CREATE SEARCH INDEX docs_filtered ON docs (body) INCLUDE (tenant)")
+        .unwrap();
+
+    db.query_sql(
+        "INSERT INTO docs (id, tenant, body) VALUES
+            (1, 1, 'deploy service alpha'),
+            (2, 7, 'deploy service beta beta'),
+            (3, 7, 'deploy service gamma'),
+            (4, 8, 'deploy service delta')",
+    )
+    .unwrap();
+
+    let query_pairs = |db: &mut Database, sql: &str, params: &[Value]| -> Vec<(i64, f64)> {
+        db.query_sql_with_params(sql, params)
+            .unwrap()
+            .rows
+            .iter()
+            .map(|row| {
+                let (Value::Int(id), Value::Float(score)) = (&row["id"], &row["score"]) else {
+                    panic!("unexpected row {row:?}");
+                };
+                (*id, *score)
+            })
+            .collect()
+    };
+
+    // Mixed BIGINT = DOUBLE PRECISION equality, reversed equality, and mixed IN list
+    // (including a fractional float that must not match) must stay residual and match
+    // the plain index bit-for-bit on IDs and scores.
+    for (label, where_clause, params, expected_len) in [
+        ("eq_float_whole", "tenant = $1", vec![Value::Float(7.0)], 2),
+        (
+            "eq_float_fractional",
+            "tenant = $1",
+            vec![Value::Float(7.5)],
+            0,
+        ),
+        (
+            "rev_eq_float_whole",
+            "$1 = tenant",
+            vec![Value::Float(7.0)],
+            2,
+        ),
+        (
+            "rev_eq_float_fractional",
+            "$1 = tenant",
+            vec![Value::Float(7.5)],
+            0,
+        ),
+        (
+            "mixed_in_list",
+            "tenant IN (1, $1, $2)",
+            vec![Value::Float(7.0), Value::Float(7.5)],
+            3,
+        ),
+    ] {
+        let plain_sql = format!(
+            "SELECT id, score FROM text_search('docs_plain', 'deploy', top_k => 10) WHERE {where_clause}"
+        );
+        let filtered_sql = format!(
+            "SELECT id, score FROM text_search('docs_filtered', 'deploy', top_k => 10) WHERE {where_clause}"
+        );
+        let plain = query_pairs(&mut db, &plain_sql, &params);
+        let filtered = query_pairs(&mut db, &filtered_sql, &params);
+        assert_eq!(filtered.len(), expected_len, "{label}");
+        assert_bit_exact(&filtered, &plain, label);
+
+        // Confirm the mixed-type predicate remained residual (not pushed into the index).
+        let ev = scan_evidence(&mut db, &filtered_sql, &params);
+        assert!(
+            !ev.contains_key("pushed_filters"),
+            "{label} should stay residual instead of pushing unsafe float key: {ev:?}"
+        );
+    }
+
+    // Exact BIGINT equality still pushes down cleanly.
+    let exact_sql =
+        "SELECT id, score FROM text_search('docs_filtered', 'deploy', top_k => 10) WHERE tenant = $1";
+    let exact_plain = query_pairs(
+        &mut db,
+        "SELECT id, score FROM text_search('docs_plain', 'deploy', top_k => 10) WHERE tenant = $1",
+        &[Value::Int(7)],
+    );
+    let exact_filtered = query_pairs(&mut db, exact_sql, &[Value::Int(7)]);
+    assert_eq!(exact_filtered.len(), 2);
+    assert_bit_exact(&exact_filtered, &exact_plain, "exact BIGINT = $1");
+    let exact_ev = scan_evidence(&mut db, exact_sql, &[Value::Int(7)]);
+    assert_eq!(number(&exact_ev, "pushed_filters"), 1, "{exact_ev:?}");
+
+    drop(db);
+    std::fs::remove_dir_all(&path).unwrap();
+}
