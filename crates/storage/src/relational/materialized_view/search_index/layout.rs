@@ -51,6 +51,7 @@ pub(super) const KIND_TERM: i64 = 3;
 pub(super) const KIND_BOUNDS: i64 = 4;
 pub(super) const KIND_FILTER: i64 = 5;
 pub(super) const KIND_FILTER_BOUNDS: i64 = 6;
+pub(super) const KIND_BACKFILL: i64 = 7;
 /// The dictionary row sorts after every sealed block of its term.
 pub(super) const DICTIONARY_SLOT: i64 = i64::MAX;
 /// Sealed blocks are filled to this many postings.
@@ -641,8 +642,58 @@ pub(super) fn slot_value(ordinal: u64) -> i64 {
     i64::try_from(ordinal).expect("bounded search index ordinal")
 }
 
+/// Resumable backfill cursor stored at `(KIND_BACKFILL = 7, [], 0)` while a
+/// chunked search index build is in progress. Removed once backfill completes
+/// so the finished index is byte-identical to an atomically built index.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SearchIndexBackfillCursor {
+    /// Highest source primary key already backfilled, or `None` before the
+    /// first chunk runs.
+    pub last_key: Option<RelationalKey>,
+}
+
+impl SearchIndexBackfillCursor {
+    pub fn encode(&self) -> Result<Vec<u8>, RelationalError> {
+        let mut out = Vec::new();
+        match &self.last_key {
+            None => out.push(0),
+            Some(key) => {
+                let encoded = encode_relational_primary_key(key)?;
+                out.push(1);
+                put_varint(&mut out, encoded.len() as u64);
+                out.extend_from_slice(&encoded);
+            }
+        }
+        Ok(out)
+    }
+
+    pub fn decode(data: &[u8]) -> Result<Self, RelationalError> {
+        let mut reader = Reader::new(data, "backfill cursor");
+        match reader.varint()? {
+            0 => {
+                reader.finish()?;
+                Ok(Self { last_key: None })
+            }
+            1 => {
+                let len = reader.varint()?;
+                let bytes = reader.bytes(len)?;
+                reader.finish()?;
+                let key = decode_relational_primary_key(bytes)?;
+                Ok(Self {
+                    last_key: Some(key),
+                })
+            }
+            _ => Err(corrupt("backfill cursor")),
+        }
+    }
+}
+
 pub fn search_index_statistics_key() -> RelationalKey {
     key(KIND_STATISTICS, Vec::new(), 0)
+}
+
+pub fn search_index_backfill_key() -> RelationalKey {
+    key(KIND_BACKFILL, Vec::new(), 0)
 }
 
 pub(crate) fn document_key(document: &[u8]) -> RelationalKey {

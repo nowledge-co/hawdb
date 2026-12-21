@@ -1114,6 +1114,27 @@ fn measure_compaction_with_lock_holding_writers() {
     );
 }
 
+pub(super) fn pin_search_task_budget(
+    handle: &EmbeddedStoreHandle,
+    cpus: usize,
+) -> hawdb_qos::RuntimeGovernor {
+    let governor = handle
+        .read_store()
+        .unwrap()
+        .graph
+        .runtime_governor()
+        .clone();
+    governor.pin_resources();
+    let mut resources = governor.snapshot().resources;
+    resources.cpu = crate::RuntimeResourceBudget::from_limits(
+        std::num::NonZeroUsize::new(cpus).unwrap(),
+        None,
+        None,
+    );
+    governor.update_resources(resources);
+    governor
+}
+
 #[test]
 #[cfg(feature = "background-maintenance")]
 fn issue_2379_compaction_must_not_cause_reader_unavailable_window_during_concurrent_writes() {
@@ -1141,6 +1162,11 @@ fn issue_2379_compaction_must_not_cause_reader_unavailable_window_during_concurr
     .with_incremental_search_maintenance(IncrementalSearchMaintenanceOptions::default())
     .with_externally_owned_search_kinds([SearchProjectionKind::Memory]);
     let (handle, _) = EmbeddedStoreHandle::open_with_options(options).unwrap();
+
+    // Reproduce the shared-host budget on a four-core Actions runner.
+    // Compaction must leave post-write sync usable with one background task.
+    let governor = pin_search_task_budget(&handle, 4);
+    assert_eq!(governor.snapshot().limits.background_task_limit.get(), 1);
 
     // Seed graph epoch and 10 delta segments (~60 docs each) so compaction
     // runs real staging, building, PerPublish sync, and generation cleanup.
@@ -1244,7 +1270,8 @@ fn issue_2379_compaction_must_not_cause_reader_unavailable_window_during_concurr
                 Err(HawDBError::ProjectionBusy) => {
                     sync_busy_w.fetch_add(1, Ordering::Relaxed);
                 }
-                Err(HawDBError::RuntimeAdmissionRefused(_)) => {
+                Err(HawDBError::RuntimeAdmissionRefused(refusal)) => {
+                    eprintln!("epoch advance refused: {refusal:?}");
                     sync_refused_w.fetch_add(1, Ordering::Relaxed);
                 }
                 Err(other) => panic!("unexpected epoch advance error: {other:?}"),

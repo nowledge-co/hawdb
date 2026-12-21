@@ -16,8 +16,8 @@ use hawdb_executor::bm25::{
     Bm25Term,
 };
 use hawdb_storage::relational::{
-    decode_search_sealed_block, search_index_block_bounds_range, search_index_block_fence,
-    search_index_dictionary_key, search_index_filter_block_bounds_range,
+    decode_search_sealed_block, search_index_backfill_key, search_index_block_bounds_range,
+    search_index_block_fence, search_index_dictionary_key, search_index_filter_block_bounds_range,
     search_index_filter_dictionary_key, search_index_filter_sealed_block_window,
     search_index_length_block_range, search_index_length_block_start,
     search_index_sealed_block_window, search_index_statistics_key, SearchBlockBounds,
@@ -139,6 +139,14 @@ impl ScanContext<'_> {
 
     pub(super) fn checkpoint(&self) -> Result<()> {
         hawdb_executor::pipeline::runtime_checkpoint(self.task)
+    }
+
+    pub(super) fn is_backfilling(&self) -> Result<bool> {
+        self.charge(1)?;
+        Ok(self
+            .runtime
+            .read_point(self.index, &search_index_backfill_key())?
+            .is_some())
     }
 
     pub(super) fn statistics(&self) -> Result<Option<SearchIndexStatistics>> {

@@ -1507,6 +1507,26 @@ impl Encoder {
                 self.u8(1);
                 self.table_schema(schema)?;
             }
+            RelationalWrite::CreateSearchIndexDeferred(schema) => {
+                self.u8(10);
+                self.table_schema(schema)?;
+            }
+            RelationalWrite::BackfillSearchIndexChunk {
+                table,
+                max_rows,
+                max_work_units,
+            } => {
+                self.u8(11);
+                self.string(table)?;
+                self.u64(u64::try_from(*max_rows).map_err(|_| {
+                    RelationalError::Corruption("search index backfill max_rows overflow".into())
+                })?);
+                self.u64(u64::try_from(*max_work_units).map_err(|_| {
+                    RelationalError::Corruption(
+                        "search index backfill max_work_units overflow".into(),
+                    )
+                })?);
+            }
             RelationalWrite::AddColumn { table, column } => {
                 self.u8(8);
                 self.string(table)?;
@@ -2394,25 +2414,40 @@ impl<I: DecodeInput> Decoder<I> {
                     )
                 })?;
             let layout = self.u8()?;
-            let filter_columns = if layout == super::materialized_view::SEARCH_INDEX_LAYOUT_TAG {
-                Vec::new()
-            } else if layout == super::materialized_view::SEARCH_INDEX_FILTERED_LAYOUT_TAG {
-                let columns = self.string_list()?;
-                if columns.is_empty() {
-                    return Err(RelationalError::Corruption(
-                        "filtered search index definition must declare at least one filter column"
-                            .into(),
+            let (filter_columns, backfill_pending) = match layout {
+                super::materialized_view::SEARCH_INDEX_LAYOUT_TAG => (Vec::new(), false),
+                super::materialized_view::SEARCH_INDEX_FILTERED_LAYOUT_TAG => {
+                    let columns = self.string_list()?;
+                    if columns.is_empty() {
+                        return Err(RelationalError::Corruption(
+                            "filtered search index definition must declare at least one filter column"
+                                .into(),
+                        ));
+                    }
+                    (columns, false)
+                }
+                super::materialized_view::SEARCH_INDEX_PENDING_BACKFILL_LAYOUT_TAG => {
+                    (Vec::new(), true)
+                }
+                super::materialized_view::SEARCH_INDEX_FILTERED_PENDING_BACKFILL_LAYOUT_TAG => {
+                    let columns = self.string_list()?;
+                    if columns.is_empty() {
+                        return Err(RelationalError::Corruption(
+                            "filtered search index definition must declare at least one filter column"
+                                .into(),
+                        ));
+                    }
+                    (columns, true)
+                }
+                _ => {
+                    return Err(RelationalError::UnsupportedFormat(
+                        hawdb_core::StorageFormatError::UnsupportedFeature {
+                            format: hawdb_core::RELATIONAL_SCHEMA_FORMAT,
+                            feature: "search index layout",
+                            tag: u64::from(layout),
+                        },
                     ));
                 }
-                columns
-            } else {
-                return Err(RelationalError::UnsupportedFormat(
-                    hawdb_core::StorageFormatError::UnsupportedFeature {
-                        format: hawdb_core::RELATIONAL_SCHEMA_FORMAT,
-                        feature: "search index layout",
-                        tag: u64::from(layout),
-                    },
-                ));
             };
             if let Some(context) = self.input.checkpoint_allocation_context() {
                 context
@@ -2428,6 +2463,7 @@ impl<I: DecodeInput> Decoder<I> {
                     column,
                     analyzer,
                     filter_columns,
+                    backfill_pending,
                 }),
             }))
         } else if derived_relation > 1 {
@@ -2579,6 +2615,30 @@ impl<I: DecodeInput> Decoder<I> {
             9 => Ok(RelationalWrite::DropMaterializedView {
                 table: self.string()?,
             }),
+            10 => Ok(RelationalWrite::CreateSearchIndexDeferred(
+                self.table_schema()?,
+            )),
+            11 => {
+                let table = self.string()?;
+                let max_rows = usize::try_from(self.u64()?).map_err(|_| {
+                    RelationalError::Corruption("invalid search index backfill max_rows".into())
+                })?;
+                let max_work_units = usize::try_from(self.u64()?).map_err(|_| {
+                    RelationalError::Corruption(
+                        "invalid search index backfill max_work_units".into(),
+                    )
+                })?;
+                if max_rows == 0 || max_work_units == 0 {
+                    return Err(RelationalError::Corruption(
+                        "search index backfill limits must be positive".into(),
+                    ));
+                }
+                Ok(RelationalWrite::BackfillSearchIndexChunk {
+                    table,
+                    max_rows,
+                    max_work_units,
+                })
+            }
             1 => Ok(RelationalWrite::CreateTable(self.table_schema()?)),
             2 => Ok(RelationalWrite::CreateIndex {
                 table: self.string()?,

@@ -25,20 +25,20 @@ pub use metrics::RelationalMonotonicAppendMetrics;
 pub use transaction::RelationalTransactionRowView;
 
 use crate::relational::{
-    decode_search_document_ordinal, search_index_block_fence, search_index_bounds_key,
-    search_index_bounds_upper_key, search_index_dictionary_key, search_index_document_key,
-    search_index_filter_bounds_key, search_index_filter_bounds_upper_key,
-    search_index_filter_dictionary_key, search_index_filter_sealed_block_key,
-    search_index_length_block_key, search_index_sealed_block_key, search_index_statistics_key,
-    RelationalConstraintIndex, RelationalError, RelationalHydrationBudget,
-    RelationalIndexChangeCaptureLimits, RelationalMonotonicAppendHydration, RelationalProjectedRow,
-    RelationalReplayAccess, RelationalRow, RelationalRowChangeCaptureLimits,
-    RelationalRowPageDemandReadError, RelationalRowPageProjectedRange,
-    RelationalRowPageReadViewIdentity, RelationalRowPageSnapshotPointReport,
-    RelationalRowPageSnapshotRangeReport, RelationalRowPageSnapshotReadError,
-    RelationalRowPageSnapshotReadLimits, RelationalRowPageSnapshotReader,
-    RelationalRowPageSnapshotRowSource, RelationalSparseIndexProbe,
-    RelationalSparseLivePreparationStage, RelationalSparseRecoveryRow,
+    decode_search_document_ordinal, search_index_backfill_key, search_index_block_fence,
+    search_index_bounds_key, search_index_bounds_upper_key, search_index_dictionary_key,
+    search_index_document_key, search_index_filter_bounds_key,
+    search_index_filter_bounds_upper_key, search_index_filter_dictionary_key,
+    search_index_filter_sealed_block_key, search_index_length_block_key,
+    search_index_sealed_block_key, search_index_statistics_key, RelationalConstraintIndex,
+    RelationalError, RelationalHydrationBudget, RelationalIndexChangeCaptureLimits,
+    RelationalMonotonicAppendHydration, RelationalProjectedRow, RelationalReplayAccess,
+    RelationalRow, RelationalRowChangeCaptureLimits, RelationalRowPageDemandReadError,
+    RelationalRowPageProjectedRange, RelationalRowPageReadViewIdentity,
+    RelationalRowPageSnapshotPointReport, RelationalRowPageSnapshotRangeReport,
+    RelationalRowPageSnapshotReadError, RelationalRowPageSnapshotReadLimits,
+    RelationalRowPageSnapshotReader, RelationalRowPageSnapshotRowSource,
+    RelationalSparseIndexProbe, RelationalSparseLivePreparationStage, RelationalSparseRecoveryRow,
     RelationalSparseWorkspaceBuilder, RelationalState, RelationalTransaction, RelationalValue,
     SearchIndexStatistics, SearchTermDictionary, RELATIONAL_PRIMARY_INDEX_NAME,
     SEARCH_INDEX_LENGTH_BLOCK_DOCUMENTS, SEARCH_INDEX_TAIL_POSTINGS,
@@ -580,6 +580,12 @@ impl<'a> RelationalSparseLiveHydrator<'a> {
         )?;
         for target in targets {
             let index_table = &target.index_table;
+            if target.backfill_pending {
+                self.hydrate_point(&RelationalReplayAccess {
+                    table: index_table.clone(),
+                    primary_key: search_index_backfill_key(),
+                })?;
+            }
             let stats_key = search_index_statistics_key();
             self.hydrate_point(&RelationalReplayAccess {
                 table: index_table.clone(),

@@ -94,7 +94,7 @@ jobs:
           cargo test --locked --manifest-path tests/zstd-consumer/Cargo.toml --no-default-features
           cargo clippy --locked --manifest-path tests/zstd-consumer/Cargo.toml --all-targets --all-features -- -D warnings
       - name: Qualify workspace codecs with Zstd 1.6
-        # Ordinary locked Prow/native lanes retain Zstd 1.5.7 coverage.
+        # Ordinary locked Linux CI/native lanes retain Zstd 1.5.7 coverage.
         run: |
           cargo update -p zstd --precise 0.14.5
           cargo update -p zstd-safe --precise 8.4.0

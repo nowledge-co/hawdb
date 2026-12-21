@@ -471,6 +471,12 @@ fn plan<'a>(
     ) else {
         return Err(semantic(format!("{} is not a search index", bound.index)));
     };
+    if spec.backfill_pending {
+        return Err(HawDBError::Execution(format!(
+            "search index {} backfill is still in progress",
+            bound.index
+        )));
+    }
     let source = state.table_schema(&definition.source).ok_or_else(|| {
         HawDBError::StorageIntegrity("search index source table is absent".into())
     })?;
@@ -676,6 +682,12 @@ pub(super) fn execute_text_search_select<R: RelationalQueryStoreReader>(
             ..SearchIndexScanEvidence::default()
         }),
     };
+    if context.is_backfilling()? {
+        return Err(HawDBError::Execution(format!(
+            "search index {} backfill is still in progress",
+            plan.index
+        )));
+    }
     // Query terms are admitted before each allocation, like every other
     // piece of scan state below.
     let query_terms = plan

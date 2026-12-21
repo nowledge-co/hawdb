@@ -8,7 +8,7 @@ A `hawdb_unit_<partition>_tests` target that is not part of the
 `hawdb_unit_fast_tests` suite (and so not of `//:hawdb_unit_tests`) runs only
 if a CI job lists it explicitly. Require such a target to appear in
 docs/TEST_INDEX.md on a line that names the CI context that runs it
-(`ci/skein-...` or a `Prow ...` row), so no target is left without an owner (hawdb#2372).
+(`Linux / <lane>`), so no target is left without an owner (hawdb#2372).
 """
 import pathlib
 import re
@@ -46,12 +46,13 @@ for partition in partitions:
     if target in in_suite:
         continue
     if not any(
-        f"//:{target}" in line and "ci/skein-" in line for line in index.splitlines()
+        f"//:{target}" in line and re.search(r"`Linux / [a-z0-9-]+`", line)
+        for line in index.splitlines()
     ):
         missing.append(target)
 if missing:
     sys.exit(
         "root unit targets outside hawdb_unit_fast_tests need a TEST_INDEX line "
-        "naming the ci/skein-* context that runs them: " + ", ".join(missing)
+        "naming the Linux / <lane> context that runs them: " + ", ".join(missing)
     )
 print(f"{len(partitions)} root unit partition targets are owned")

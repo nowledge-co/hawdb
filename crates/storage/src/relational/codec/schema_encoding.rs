@@ -282,10 +282,15 @@ fn materialized_view(
         sink.raw(&[2])?;
         bytes(sink, view.source.as_bytes())?;
         bytes(sink, spec.column.as_bytes())?;
-        let layout_tag = if spec.filter_columns.is_empty() {
-            super::super::materialized_view::SEARCH_INDEX_LAYOUT_TAG
-        } else {
-            super::super::materialized_view::SEARCH_INDEX_FILTERED_LAYOUT_TAG
+        let layout_tag = match (spec.filter_columns.is_empty(), spec.backfill_pending) {
+            (true, false) => super::super::materialized_view::SEARCH_INDEX_LAYOUT_TAG,
+            (false, false) => super::super::materialized_view::SEARCH_INDEX_FILTERED_LAYOUT_TAG,
+            (true, true) => {
+                super::super::materialized_view::SEARCH_INDEX_PENDING_BACKFILL_LAYOUT_TAG
+            }
+            (false, true) => {
+                super::super::materialized_view::SEARCH_INDEX_FILTERED_PENDING_BACKFILL_LAYOUT_TAG
+            }
         };
         sink.raw(&[spec.analyzer.tag(), layout_tag])?;
         if !spec.filter_columns.is_empty() {

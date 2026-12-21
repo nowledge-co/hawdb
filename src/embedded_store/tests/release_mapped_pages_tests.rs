@@ -96,12 +96,49 @@ fn mapped_file_rss_under(root: &std::path::Path) -> (Vec<String>, u64) {
 
 #[test]
 fn concurrent_queries_with_release_mapped_pages_match_disabled_baseline() {
+    use hawdb_qos::{
+        IoConcurrencyBudget, RuntimeGovernor, RuntimeGovernorConfig, RuntimeMemorySnapshot,
+        RuntimeResourceBudget, RuntimeResourceSnapshot,
+    };
+    use std::num::NonZeroUsize;
+
+    const WORKERS: usize = 4;
     const DOCS: usize = 600;
     const DIM: usize = 64;
     let root = unique_embedded_store_test_dir("release_mapped_pages_concurrent");
     seed_out_of_core_vector_store(&root, DOCS, DIM);
 
     let queries: Vec<Vec<f32>> = (0..6).map(|q| unit_vector(10_000 + q, DIM)).collect();
+
+    // Each out-of-core query needs one foreground I/O slot. Give both
+    // variants the same capacity so all workers can enter without waiting
+    // even when the host disk reports a shallower queue.
+    let open = |options| {
+        // Each vector admission reserves about 536 MiB plus store overhead.
+        let governor = RuntimeGovernor::new(
+            RuntimeGovernorConfig {
+                memory_budget_bytes: Some(4 << 30),
+                result_budget_bytes: 256 << 20,
+                ..RuntimeGovernorConfig::shared_host()
+            },
+            RuntimeResourceSnapshot::from_parts(
+                RuntimeResourceBudget::from_limits(NonZeroUsize::new(WORKERS).unwrap(), None, None),
+                // Shared-host admission can use a quarter of available memory.
+                RuntimeMemorySnapshot::from_limits(
+                    Some(24 << 30),
+                    Some(16 << 30),
+                    None,
+                    None,
+                    None,
+                ),
+            ),
+            IoConcurrencyBudget::new(WORKERS, 1),
+        );
+        assert_eq!(governor.snapshot().limits.memory_budget_bytes, 4 << 30);
+        EmbeddedStoreHandle::open_with_options_and_runtime_governor(options, governor)
+            .unwrap()
+            .0
+    };
 
     // Baseline with release_mapped_pages_after_search = false (default).
     let baseline_options = EmbeddedStoreOpenOptions::with_search_projection(
@@ -111,7 +148,7 @@ fn concurrent_queries_with_release_mapped_pages_match_disabled_baseline() {
     )
     .with_incremental_search_maintenance(IncrementalSearchMaintenanceOptions::default());
     assert!(!baseline_options.release_mapped_pages_after_search);
-    let (baseline_handle, _) = EmbeddedStoreHandle::open_with_options(baseline_options).unwrap();
+    let baseline_handle = open(baseline_options);
 
     let baseline_results: Vec<Vec<(String, u64)>> = queries
         .iter()
@@ -141,10 +178,10 @@ fn concurrent_queries_with_release_mapped_pages_match_disabled_baseline() {
     )
     .with_incremental_search_maintenance(IncrementalSearchMaintenanceOptions::default())
     .with_release_mapped_pages_after_search(true);
-    let (enabled_handle, _) = EmbeddedStoreHandle::open_with_options(enabled_options).unwrap();
+    let enabled_handle = open(enabled_options);
 
     std::thread::scope(|scope| {
-        for worker in 0..4 {
+        for worker in 0..WORKERS {
             let handle = &enabled_handle;
             let queries = &queries;
             let baseline_results = &baseline_results;

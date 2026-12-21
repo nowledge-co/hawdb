@@ -152,6 +152,8 @@ pub use analytics::{
 pub use api::unstable;
 pub use api::AutomaticCheckpointStall;
 pub use api::CheckpointOversizedRecord;
+pub use api::SearchIndexBackfillOptions;
+pub use api::SearchIndexBackfillProgress;
 pub use api::SearchProjectionEpochAdvanceVerification;
 pub use api::CHECKPOINT_WORKING_MEMORY_FLOOR_BYTES;
 pub use api::{
