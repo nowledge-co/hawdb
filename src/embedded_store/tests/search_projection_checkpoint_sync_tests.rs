@@ -13,7 +13,9 @@
     allow(dead_code, unused_imports)
 )]
 
-use super::search_compaction_2098_tests::{delta, files, BOOTSTRAP_DOCUMENTS};
+use super::search_compaction_2098_tests::{
+    delta, files, pin_search_task_budget, BOOTSTRAP_DOCUMENTS,
+};
 use super::*;
 use crate::embedded_store::OutOfCoreSearchProjection;
 use crate::search::projection_recovery::{
@@ -848,25 +850,19 @@ fn a_generation_lost_to_a_power_loss_is_issued_again_after_the_fallback() {
 
 /// Takes every Background I/O slot, as another Background task does on a device
 /// whose Background depth is one (a FUSE mount, some cloud disks).
-fn hold_background_io(handle: &EmbeddedStoreHandle) -> Vec<hawdb_qos::RuntimePermit> {
-    let governor = handle
-        .read_store()
+fn hold_background_io(handle: &EmbeddedStoreHandle) -> hawdb_qos::RuntimePermit {
+    // Leave a task slot for the checkpoint so only I/O is saturated.
+    let governor = pin_search_task_budget(handle, 8);
+    let limits = governor.snapshot().limits;
+    assert!(limits.background_task_limit.get() > 1);
+    governor
+        .try_admit(
+            hawdb_qos::RuntimeWorkRequest::background_maintenance(0)
+                .with_blocking(false)
+                .with_cpu_slots(0)
+                .with_io_slots(limits.background_io_depth.get()),
+        )
         .unwrap()
-        .graph
-        .runtime_governor()
-        .clone();
-    let mut held = Vec::new();
-    while let Ok(permit) = governor.try_admit(
-        hawdb_qos::RuntimeWorkRequest::background_maintenance(0)
-            .with_blocking(false)
-            .with_cpu_slots(0)
-            .with_io_slots(1),
-    ) {
-        held.push(permit);
-        assert!(held.len() < 1024, "background I/O never filled");
-    }
-    assert!(!held.is_empty());
-    held
 }
 
 /// Another Background task holds every Background I/O slot for as long as it
@@ -986,6 +982,36 @@ fn pin_critical(
         crate::RuntimeMemoryPressure::Critical
     );
     (governor, normal)
+}
+
+#[test]
+#[cfg(feature = "background-maintenance")]
+fn metadata_epoch_advance_respects_pressure_with_the_only_background_slot_held() {
+    use hawdb_qos::{RuntimeWorkPriority, RuntimeWorkRequest};
+
+    let (_root, handle) = fresh_store(
+        "epoch_advance_one_slot",
+        SearchProjectionDurability::AtCheckpoint,
+        None,
+    );
+    let governor = pin_search_task_budget(&handle, 4);
+    let held = governor
+        .try_admit(RuntimeWorkRequest::background_maintenance(0))
+        .unwrap();
+    let permit = handle.admit_metadata_epoch_advance().unwrap();
+    assert_eq!(permit.request().priority, RuntimeWorkPriority::Foreground);
+    assert_eq!(permit.request().memory_bytes, 64 << 10);
+    drop(permit);
+
+    let (_, normal) = pin_critical(&handle);
+    assert!(matches!(
+        handle.admit_metadata_epoch_advance(),
+        Err(HawDBError::RuntimeAdmissionRefused(refusal)) if refusal.code == "memory_pressure"
+    ));
+    governor.update_resources(normal);
+    drop(held);
+    let permit = handle.admit_metadata_epoch_advance().unwrap();
+    assert_eq!(permit.request().priority, RuntimeWorkPriority::Background);
 }
 
 fn expect_refusal(result: crate::Result<crate::SearchProjectionCheckpoint>, code: &str) {

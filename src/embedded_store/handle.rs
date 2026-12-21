@@ -3218,19 +3218,41 @@ impl EmbeddedStoreHandle {
             let store = self.read_store()?;
             store.graph.runtime_governor().clone()
         };
-        admit_runtime(
-            &governor,
-            RuntimeWorkRequest::new(
-                RuntimeWorkPriority::Background,
-                RuntimeWorkKind::Maintenance,
-            )
-            .with_cpu_slots(0)
-            .with_memory_bytes(64 << 10)
-            .with_io_slots(0)
-            .with_blocking(false)
-            .with_label("embedded_metadata_epoch_advance"),
-            &RuntimeTaskContext::default(),
+        let mut request = RuntimeWorkRequest::new(
+            RuntimeWorkPriority::Background,
+            RuntimeWorkKind::Maintenance,
         )
+        .with_cpu_slots(0)
+        .with_memory_bytes(64 << 10)
+        .with_io_slots(0)
+        .with_blocking(false)
+        .with_label("embedded_metadata_epoch_advance");
+        let task = RuntimeTaskContext::default();
+        match admit_runtime(&governor, request, &task) {
+            Err(HawDBError::RuntimeAdmissionRefused(refusal))
+                if refusal.code
+                    == crate::RuntimeAdmissionCode::BackgroundTaskSaturated.as_str() => {}
+            result => return result,
+        }
+
+        // A compaction can own the only background task even when this
+        // post-write sync needs no I/O slot. Try the foreground pool once,
+        // retaining the memory charge and background pressure guard.
+        request.priority = RuntimeWorkPriority::Foreground;
+        let check_pressure = || {
+            if governor.snapshot().resources.memory.pressure
+                == crate::RuntimeMemoryPressure::Critical
+            {
+                return Err(HawDBError::RuntimeAdmissionRefused(
+                    crate::RuntimeAdmissionRefusal::new("memory_pressure", 1, 0, true),
+                ));
+            }
+            Ok(())
+        };
+        check_pressure()?;
+        let permit = admit_runtime(&governor, request, &task)?;
+        check_pressure()?;
+        Ok(permit)
     }
 
     pub(super) fn admit_typed_maintenance_context(

@@ -182,6 +182,10 @@ fn maintained_adjacency_debt_matches_walk_through_commits_checkpoint_reopen_and_
     ] {
         let path = unique_test_dir("adjacency_debt_matches_walk");
         let mut db = Database::open_with_config(&path, config(mode)).unwrap();
+        // Adopting an automatic checkpoint can clear out-of-core adjacency
+        // debt between the two rollback samples. Only the explicit checkpoint
+        // below should consolidate it, and the following WAL tail must survive.
+        let suspension = db.runtime.suspend_automatic_checkpoint().unwrap();
         db.query("CREATE INDEX ON :H(id)").unwrap();
         assert_eq!(verified_debt(&db, "empty"), 0);
         load_relationships(&mut db, 500);
@@ -247,6 +251,7 @@ fn maintained_adjacency_debt_matches_walk_through_commits_checkpoint_reopen_and_
         let before_reopen = verified_debt(&db, "uncheckpointed tail");
         assert!(before_reopen > 0, "{mode:?}");
         drop(db);
+        drop(suspension);
         let mut db = Database::open_with_config(&path, config(mode)).unwrap();
         verified_debt(&db, "reopen with WAL replay");
         hub_with_debt(&mut db, 5);
