@@ -449,3 +449,68 @@ fn search_index_definitions_round_trip_and_refuse_unknown_analyzers_and_layouts(
         verify_checkpoint(&checkpoint, &expected);
     }
 }
+
+#[test]
+fn search_index_deferred_and_chunked_backfill_wal_writes_round_trip() {
+    use crate::relational::{SearchIndexAnalyzer, SearchIndexBackfillCursor, SearchIndexSpec};
+    let column = |name: &str, scalar_type| RelationalColumnSchema {
+        name: name.into(),
+        scalar_type,
+        nullable: true,
+        default: None,
+    };
+    let base = RelationalTableSchema {
+        name: "events".into(),
+        columns: vec![
+            RelationalColumnSchema {
+                nullable: false,
+                ..column("id", RelationalScalarType::BigInt)
+            },
+            column("body", RelationalScalarType::Text),
+        ],
+        primary_key: vec!["id".into()],
+        unique_constraints: vec![],
+        foreign_keys: vec![],
+        indexes: vec![],
+        materialized_view: None,
+    };
+    let index = MaterializedViewDefinition {
+        source: "events".into(),
+        columns: vec![],
+        group_by: vec![],
+        filter: None,
+        search: Some(SearchIndexSpec {
+            column: "body".into(),
+            analyzer: SearchIndexAnalyzer::CjkNgram,
+        }),
+    }
+    .table_schema("events_body".into(), &base)
+    .unwrap();
+    let transaction = RelationalTransaction {
+        writes: vec![
+            RelationalWrite::CreateTable(base),
+            RelationalWrite::CreateSearchIndexDeferred(index),
+            RelationalWrite::BackfillSearchIndexChunk {
+                table: "events_body".into(),
+                max_rows: 250,
+                max_work_units: 25_000,
+            },
+        ],
+    };
+    let wal = encode_relational_wal_batch(1, &transaction).unwrap();
+    assert_eq!(
+        decode_relational_wal_batch(&wal, RelationalDecodeLimits::wal())
+            .unwrap()
+            .transaction,
+        transaction
+    );
+    for cursor in [
+        SearchIndexBackfillCursor { last_key: None },
+        SearchIndexBackfillCursor {
+            last_key: Some(RelationalKey(vec![RelationalValue::BigInt(42)])),
+        },
+    ] {
+        let encoded = cursor.encode().unwrap();
+        assert_eq!(SearchIndexBackfillCursor::decode(&encoded).unwrap(), cursor);
+    }
+}

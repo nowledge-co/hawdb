@@ -41,13 +41,14 @@ pub(crate) use index_shadow::{
     IndexReadAdmission, IndexReadCharge, IndexReadObserver, IndexReadPreflightError,
 };
 pub use materialized_view::{
-    decode_search_sealed_block, decode_search_sealed_block_header, search_index_block_bounds_range,
-    search_index_block_fence, search_index_dictionary_key, search_index_length_block_key,
-    search_index_length_block_range, search_index_length_block_start,
-    search_index_sealed_block_after_range, search_index_sealed_block_range,
-    search_index_sealed_block_window, search_index_statistics_key, MaterializedViewColumn,
-    MaterializedViewDefinition, MaterializedViewExpression, SearchBlockBounds, SearchDocumentEntry,
-    SearchIndexAnalyzer, SearchIndexSpec, SearchIndexStatistics, SearchLengthBlock, SearchPosting,
+    decode_search_sealed_block, decode_search_sealed_block_header, search_index_backfill_key,
+    search_index_block_bounds_range, search_index_block_fence, search_index_dictionary_key,
+    search_index_length_block_key, search_index_length_block_range,
+    search_index_length_block_start, search_index_sealed_block_after_range,
+    search_index_sealed_block_range, search_index_sealed_block_window, search_index_statistics_key,
+    MaterializedViewColumn, MaterializedViewDefinition, MaterializedViewExpression,
+    SearchBlockBounds, SearchDocumentEntry, SearchIndexAnalyzer, SearchIndexBackfillCursor,
+    SearchIndexSpec, SearchIndexStatistics, SearchLengthBlock, SearchPosting,
     SearchPostingBlockHeader, SearchTermDictionary, SEARCH_INDEX_BLOCK_POSTINGS,
     SEARCH_INDEX_COLUMN_COUNT, SEARCH_INDEX_DATA_COLUMN, SEARCH_INDEX_KIND_COLUMN,
     SEARCH_INDEX_LENGTH_BLOCK_DOCUMENTS, SEARCH_INDEX_MAX_BLOCK_POSTINGS,
@@ -4324,8 +4325,12 @@ impl RelationalState {
                 | RelationalWrite::UpdateWhere { table, .. }
                 | RelationalWrite::AddColumn { table, .. }
                 | RelationalWrite::DropMaterializedView { table }
+                | RelationalWrite::BackfillSearchIndexChunk { table, .. }
                 | RelationalWrite::CreateIndex { table, .. } => (table.as_str(), false),
-                RelationalWrite::CreateTable(schema) => (schema.name.as_str(), false),
+                RelationalWrite::CreateTable(schema)
+                | RelationalWrite::CreateSearchIndexDeferred(schema) => {
+                    (schema.name.as_str(), false)
+                }
             };
             append_only_tables
                 .entry(table)
@@ -4439,6 +4444,8 @@ impl RelationalState {
                     }
                 }
                 RelationalWrite::CreateTable(_)
+                | RelationalWrite::CreateSearchIndexDeferred(_)
+                | RelationalWrite::BackfillSearchIndexChunk { .. }
                 | RelationalWrite::DropMaterializedView { .. }
                 | RelationalWrite::AddColumn { .. }
                 | RelationalWrite::CreateIndex { .. } => {
@@ -6263,6 +6270,12 @@ pub enum RelationalConflictAction {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RelationalWrite {
     CreateTable(RelationalTableSchema),
+    CreateSearchIndexDeferred(RelationalTableSchema),
+    BackfillSearchIndexChunk {
+        table: String,
+        max_rows: usize,
+        max_work_units: usize,
+    },
     DropMaterializedView {
         table: String,
     },
@@ -6324,6 +6337,7 @@ impl RelationalTransaction {
             matches!(
                 write,
                 RelationalWrite::CreateTable(_)
+                    | RelationalWrite::CreateSearchIndexDeferred(_)
                     | RelationalWrite::DropMaterializedView { .. }
                     | RelationalWrite::AddColumn { .. }
                     | RelationalWrite::CreateIndex { .. }
@@ -6343,6 +6357,8 @@ impl RelationalTransaction {
                 RelationalWrite::Upsert { rows, .. } => rows.len(),
                 RelationalWrite::DeleteByPrimaryKey { keys, .. } => keys.len(),
                 RelationalWrite::CreateTable(_)
+                | RelationalWrite::CreateSearchIndexDeferred(_)
+                | RelationalWrite::BackfillSearchIndexChunk { .. }
                 | RelationalWrite::AddColumn { .. }
                 | RelationalWrite::CreateIndex { .. }
                 | RelationalWrite::DeleteWhere { .. }
@@ -6370,6 +6386,8 @@ impl RelationalTransaction {
                     .map(RelationalValue::estimated_payload_bytes)
                     .sum(),
                 RelationalWrite::CreateTable(_)
+                | RelationalWrite::CreateSearchIndexDeferred(_)
+                | RelationalWrite::BackfillSearchIndexChunk { .. }
                 | RelationalWrite::AddColumn { .. }
                 | RelationalWrite::CreateIndex { .. }
                 | RelationalWrite::DeleteWhere { .. }
@@ -7183,6 +7201,8 @@ fn apply_transaction_inner(
         .map(|limits| RelationalReplayAccessTracker::new(limits, checkpoint_allocations));
     let mut full_index_rebuild = BTreeSet::new();
     let mut created_views = BTreeSet::new();
+    let mut deferred_search_indexes = BTreeSet::new();
+    let mut backfill_chunks = Vec::<(String, usize, usize)>::new();
     let mut projection_rebuild_tables = BTreeSet::new();
     let mut mutation_outcomes = Vec::new();
     let mut outcome_hydration = RelationalHydrationBudget {
@@ -7266,6 +7286,97 @@ fn apply_transaction_inner(
                         next.bump_schema_epoch();
                     }
                 }
+            }
+            RelationalWrite::CreateSearchIndexDeferred(schema) => {
+                if schema.search_index().is_none() {
+                    return Err(RelationalError::Schema(format!(
+                        "{} is not a search index",
+                        schema.name
+                    )));
+                }
+                validate_table_schema(&schema)?;
+                materialized_view::validate_definition(&next, &schema)?;
+                if next.schemas.contains_key(&schema.name) {
+                    return Err(RelationalError::Schema(format!(
+                        "table {} already exists",
+                        schema.name
+                    )));
+                }
+                insert_table_name_with_allocations(
+                    &mut touched,
+                    &schema.name,
+                    checkpoint_allocations,
+                )?;
+                insert_table_name_with_allocations(
+                    &mut full_index_rebuild,
+                    &schema.name,
+                    checkpoint_allocations,
+                )?;
+                insert_table_name_with_allocations(
+                    &mut deferred_search_indexes,
+                    &schema.name,
+                    checkpoint_allocations,
+                )?;
+                match checkpoint_allocations {
+                    Some(context) => {
+                        let owned_schema =
+                            RelationalSchemaData::checkpoint_copy(&schema, &context.work)?;
+                        let segment = RelationalTableSegment::checkpoint_empty(&context.work)?;
+                        let map_context = crate::background::CheckpointDecodeContext {
+                            work: context.work.clone(),
+                            memory: Default::default(),
+                        };
+                        map_context
+                            .reserve(crate::cow::checkpoint_tree_node_bytes::<
+                                String,
+                                Arc<RelationalSchemaData>,
+                            >())
+                            .map_err(RelationalError::from_admission)?;
+                        map_context
+                            .reserve(crate::cow::checkpoint_tree_node_bytes::<
+                                String,
+                                Arc<RelationalTableSegment>,
+                            >())
+                            .map_err(RelationalError::from_admission)?;
+                        let schema_name =
+                            clone_string_with_allocations(&schema.name, Some(&map_context))?;
+                        let segment_name =
+                            clone_string_with_allocations(&schema.name, Some(&map_context))?;
+                        let mut memory = map_context.memory.into_inner();
+                        next._metadata_memory
+                            .append_retained(&mut memory, &context.work)
+                            .map_err(RelationalError::from_work)?;
+                        let unit = context.start_unit().map_err(RelationalError::from_work)?;
+                        next.segments.insert(segment_name, segment);
+                        next.schemas.insert(schema_name, owned_schema);
+                        next.bump_schema_epoch();
+                        unit.finish();
+                    }
+                    None => {
+                        next.segments.insert(
+                            schema.name.clone(),
+                            Arc::new(RelationalTableSegment::default()),
+                        );
+                        next.schemas
+                            .insert(schema.name.clone(), Arc::new(schema.into()));
+                        next.bump_schema_epoch();
+                    }
+                }
+            }
+            RelationalWrite::BackfillSearchIndexChunk {
+                table,
+                max_rows,
+                max_work_units,
+            } => {
+                if !next
+                    .table_schema(&table)
+                    .is_some_and(|schema| schema.search_index().is_some())
+                {
+                    return Err(RelationalError::Schema(format!(
+                        "unknown search index {table}"
+                    )));
+                }
+                backfill_chunks.push((table, max_rows, max_work_units));
             }
             RelationalWrite::DropMaterializedView { table } => {
                 if !next
@@ -7778,6 +7889,20 @@ fn apply_transaction_inner(
             queue_allocations: deletion_context.as_ref(),
         },
     )?;
+    for table in &deferred_search_indexes {
+        materialized_view::init_deferred_search_index(
+            state,
+            &mut next,
+            table,
+            &mut changed_keys,
+            &mut touched,
+            materialized_view::MaintenanceOptions {
+                limits,
+                overflow_config,
+                allocations: checkpoint_allocations,
+            },
+        )?;
+    }
     materialized_view::maintain(
         state,
         &mut next,
@@ -7790,6 +7915,32 @@ fn apply_transaction_inner(
             allocations: checkpoint_allocations,
         },
     )?;
+    for (table, max_rows, max_work_units) in backfill_chunks {
+        let affected_rows = materialized_view::backfill_search_index_chunk(
+            state,
+            &mut next,
+            materialized_view::BackfillChunkRequest {
+                table: &table,
+                max_rows,
+                max_work_units,
+            },
+            &mut changed_keys,
+            &mut touched,
+            materialized_view::MaintenanceOptions {
+                limits,
+                overflow_config,
+                allocations: checkpoint_allocations,
+            },
+        )?;
+        if capture_mutation_outcomes {
+            mutation_outcomes.push(RelationalMutationOutcome {
+                table,
+                affected_rows,
+                conflict_rows: 0,
+                rows: Vec::new(),
+            });
+        }
+    }
     overflow::prune_unreachable_segments_after_changes(
         state,
         &mut next,

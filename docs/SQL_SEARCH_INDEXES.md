@@ -258,9 +258,19 @@ bytes plus an estimated map entry) before it is allocated, repeated tokens
 allocate nothing, and long analyses reach a cancellation checkpoint every 4,096
 tokens, so a large ideographic value is refused part-way through analysis
 instead of first expanding into millions of token strings. A transaction that
-exceeds the budget is rejected before WAL append with its source rows; load in
-smaller transactions, or create the index on a smaller corpus first, when a
-backfill is refused.
+exceeds the budget is rejected before WAL append with its source rows.
+
+**Chunked / resumable backfill for large existing tables.** When creating a
+search index on an existing table whose backfill would exceed the single-transaction
+budget, hosts can use `Database::create_search_index_chunked` (or drive individual
+chunks with `create_search_index_deferred` + `backfill_search_index_chunk` +
+`search_index_backfill_pending`). Deferred creation stores a durable backfill
+cursor row (`KIND_BACKFILL = 7`) inside the search index relation in O(1). Each
+chunk commits a bounded, deterministic range of source keys and advances the
+cursor; live writes behind the cursor are maintained synchronously while writes
+ahead of the cursor are deferred until the cursor reaches them. `text_search`
+refuses queries until the final chunk removes the cursor row, after which the
+index is byte-identical to an atomically backfilled index.
 
 The same residency requirement applies as for materialized views: index rows
 are resident relational rows, and `RelationalIndexMode::Authoritative` refuses a

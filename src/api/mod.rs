@@ -97,9 +97,14 @@ mod graph_adapter;
 mod graph_fold;
 mod logical_dump_access;
 mod read;
+mod search_index;
 pub use graph_fold::{
     GraphReadFoldAdmittedOutput, GraphReadFoldLimits, GraphReadFoldMemoryLease,
     GraphReadFoldOutput, GraphReadFoldRequest, GraphReadFoldState,
+};
+pub use search_index::{
+    SearchIndexBackfillOptions, SearchIndexBackfillProgress,
+    DEFAULT_SEARCH_INDEX_BACKFILL_CHUNK_ROWS, DEFAULT_SEARCH_INDEX_BACKFILL_CHUNK_WORK_UNITS,
 };
 
 mod artifact_jobs;

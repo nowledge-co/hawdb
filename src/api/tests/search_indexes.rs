@@ -1160,4 +1160,217 @@ fn search_index_compacts_a_populated_block_into_an_empty_first_block() {
     assert_matches_oracle(&mut db, "foo");
 }
 
+#[test]
+fn search_index_chunked_backfill_handles_oversized_corpus_beyond_single_tx_budget() {
+    let mut db = Database::new();
+    db.query_sql(SCHEMA).unwrap();
+    // 2,600 documents x 100 distinct terms exceed the single-transaction
+    // 250,000-row work budget for atomic CREATE SEARCH INDEX.
+    let mut tx = db.begin_transaction().unwrap();
+    for id in 0..2_600i64 {
+        let text = (0..100)
+            .map(|term| format!("t{id}x{term}"))
+            .collect::<Vec<_>>()
+            .join(" ");
+        tx.query_sql_with_params(
+            "INSERT INTO events (id, stream, seq, text) VALUES ($1, 's', $1, $2)",
+            &[Value::Int(id), Value::String(text)],
+        )
+        .unwrap();
+    }
+    tx.commit().unwrap();
+    // Single-transaction CREATE SEARCH INDEX is still atomically refused.
+    assert!(db
+        .query_sql(INDEX)
+        .unwrap_err()
+        .to_string()
+        .contains("budget"));
+
+    // Chunked backfill completes cleanly across bounded transactions.
+    let progress = db
+        .create_search_index_chunked(
+            INDEX,
+            crate::SearchIndexBackfillOptions {
+                chunk_rows: 500,
+                chunk_work_units: 40_000,
+            },
+        )
+        .unwrap();
+    assert_eq!(progress.index, "events_text");
+    assert_eq!(progress.rows_backfilled, 2_600);
+    assert!(progress.chunks_committed > 5, "{progress:?}");
+    assert!(progress.completed);
+    assert!(!db.search_index_backfill_pending("events_text").unwrap());
+    assert_eq!(ids(&search(&mut db, "t0x0", 5)), [0]);
+    assert_eq!(ids(&search(&mut db, "t1337x55", 5)), [1337]);
+    assert_eq!(ids(&search(&mut db, "t2599x99", 5)), [2599]);
+}
+
+#[test]
+fn search_index_deferred_backfill_handles_live_writes_crash_resume_and_drop() {
+    let path = unique_test_dir("search_index_deferred_backfill");
+    {
+        let mut db = Database::open(&path).unwrap();
+        db.query_sql(SCHEMA).unwrap();
+        for id in 1..=60i64 {
+            let text = if id % 15 == 0 {
+                None
+            } else {
+                Some(format!(
+                    "deploy chunkdoc{id} {} 数据库",
+                    if id % 2 == 0 { "even" } else { "odd" }
+                ))
+            };
+            insert(&mut db, id, "s0", text.as_deref());
+        }
+        // Deferred creation succeeds in O(1) and marks backfill pending.
+        let name = db
+            .create_search_index_deferred(
+                "CREATE SEARCH INDEX IF NOT EXISTS events_text ON events (text) WITH (analyzer = 'cjk_ngram')",
+            )
+            .unwrap();
+        assert_eq!(name, "events_text");
+        assert!(db.search_index_backfill_pending("events_text").unwrap());
+        // IF NOT EXISTS is idempotent while backfill is pending.
+        db.create_search_index_deferred(
+            "CREATE SEARCH INDEX IF NOT EXISTS events_text ON events (text)",
+        )
+        .unwrap();
+        // Querying while backfill is incomplete is refused, never partial.
+        let err = db
+            .query_sql("SELECT id FROM text_search('events_text', 'deploy', top_k => 5)")
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("backfill is still in progress"), "{err}");
+
+        // Advance one chunk of 20 rows (ids 1..=20).
+        let step1 = db
+            .backfill_search_index_chunk(
+                "events_text",
+                crate::SearchIndexBackfillOptions {
+                    chunk_rows: 20,
+                    chunk_work_units: 10_000,
+                },
+            )
+            .unwrap();
+        assert_eq!(step1.rows_backfilled, 20);
+        assert!(!step1.completed);
+        assert!(db.search_index_backfill_pending("events_text").unwrap());
+
+        // Interleave live writes BOTH behind the cursor (<= 20) and ahead (> 20):
+        // - Behind cursor: INSERT gap id 0, UPDATE id 5, DELETE id 10, UPDATE id 20 (exact cursor key)
+        // - Ahead of cursor: INSERT id 100, UPDATE id 45, DELETE id 50
+        insert(&mut db, 0, "s0", Some("deploy behind_insert 数据库"));
+        db.query_sql("UPDATE events SET text = 'deploy behind_update' WHERE id = 5")
+            .unwrap();
+        db.query_sql("DELETE FROM events WHERE id = 10").unwrap();
+        db.query_sql("UPDATE events SET text = 'deploy cursor_edge' WHERE id = 20")
+            .unwrap();
+        insert(&mut db, 100, "s0", Some("deploy ahead_insert 数据库"));
+        db.query_sql("UPDATE events SET text = 'deploy ahead_update' WHERE id = 45")
+            .unwrap();
+        db.query_sql("DELETE FROM events WHERE id = 50").unwrap();
+    }
+    // Reopen mid-backfill from WAL replay, advance another chunk, then checkpoint & reopen.
+    {
+        let mut reopened = Database::open(&path).unwrap();
+        assert!(reopened
+            .search_index_backfill_pending("events_text")
+            .unwrap());
+        assert!(reopened
+            .query_sql("SELECT id FROM text_search('events_text', 'deploy', top_k => 5)")
+            .is_err());
+        let step2 = reopened
+            .backfill_search_index_chunk(
+                "events_text",
+                crate::SearchIndexBackfillOptions {
+                    chunk_rows: 20,
+                    chunk_work_units: 10_000,
+                },
+            )
+            .unwrap();
+        assert_eq!(step2.rows_backfilled, 20);
+        assert!(!step2.completed);
+        reopened.checkpoint().unwrap();
+    }
+    // Reopen after checkpoint mid-backfill and finish remaining chunks.
+    {
+        let mut resumed = Database::open(&path).unwrap();
+        assert!(resumed
+            .search_index_backfill_pending("events_text")
+            .unwrap());
+        while resumed
+            .search_index_backfill_pending("events_text")
+            .unwrap()
+        {
+            resumed
+                .backfill_search_index_chunk(
+                    "events_text",
+                    crate::SearchIndexBackfillOptions {
+                        chunk_rows: 15,
+                        chunk_work_units: 10_000,
+                    },
+                )
+                .unwrap();
+        }
+        assert!(!resumed
+            .search_index_backfill_pending("events_text")
+            .unwrap());
+        // Calling backfill_search_index_chunk on a completed index is a clean no-op.
+        let noop = resumed
+            .backfill_search_index_chunk("events_text", Default::default())
+            .unwrap();
+        assert!(noop.completed);
+        assert_eq!(noop.rows_backfilled, 0);
+        assert_eq!(noop.chunks_committed, 0);
+
+        // Every query must match the brute-force oracle bit-for-bit.
+        for query in [
+            "deploy",
+            "even",
+            "odd",
+            "数据库",
+            "behind_insert",
+            "behind_update",
+            "cursor_edge",
+            "ahead_insert",
+            "ahead_update",
+            "chunkdoc10",
+            "chunkdoc50",
+        ] {
+            assert_matches_oracle(&mut resumed, query);
+        }
+
+        // DROP SEARCH INDEX works cleanly while another deferred backfill is in progress.
+        resumed
+            .create_search_index_deferred("CREATE SEARCH INDEX events_drop_mid ON events (text)")
+            .unwrap();
+        assert!(resumed
+            .search_index_backfill_pending("events_drop_mid")
+            .unwrap());
+        resumed
+            .query_sql("DROP SEARCH INDEX events_drop_mid")
+            .unwrap();
+        assert!(resumed
+            .search_index_backfill_pending("events_drop_mid")
+            .is_err());
+
+        // Deleting every row leaves the finished index relation empty.
+        resumed
+            .query_sql("DELETE FROM events WHERE id >= 0")
+            .unwrap();
+        assert_eq!(
+            resumed
+                .runtime
+                .get()
+                .unwrap()
+                .store
+                .relational_state()
+                .row_count("events_text"),
+            0
+        );
+    }
+    std::fs::remove_dir_all(&path).unwrap();
+}
+
 mod scan;

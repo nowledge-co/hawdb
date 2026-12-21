@@ -339,6 +339,12 @@ pub(super) fn execute_text_search_select<R: RelationalQueryStoreReader>(
             ..SearchIndexScanEvidence::default()
         }),
     };
+    if context.is_backfilling()? {
+        return Err(HawDBError::Execution(format!(
+            "search index {} backfill is still in progress",
+            plan.index
+        )));
+    }
     // Query terms are admitted before each allocation, like every other
     // piece of scan state below.
     let query_terms = plan

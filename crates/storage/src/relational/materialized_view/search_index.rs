@@ -18,15 +18,15 @@ use layout::{
     sealed_block_range, MIN_BLOCK_POSTINGS,
 };
 pub use layout::{
-    decode_search_sealed_block, decode_search_sealed_block_header, search_index_block_bounds_range,
-    search_index_block_fence, search_index_dictionary_key, search_index_length_block_key,
-    search_index_length_block_range, search_index_length_block_start,
-    search_index_sealed_block_after_range, search_index_sealed_block_range,
-    search_index_sealed_block_window, search_index_statistics_key, SearchBlockBounds,
-    SearchDocumentEntry, SearchIndexStatistics, SearchLengthBlock, SearchPosting,
-    SearchPostingBlockHeader, SearchTermDictionary, SEARCH_INDEX_BLOCK_POSTINGS,
-    SEARCH_INDEX_LENGTH_BLOCK_DOCUMENTS, SEARCH_INDEX_MAX_BLOCK_POSTINGS,
-    SEARCH_INDEX_TAIL_POSTINGS,
+    decode_search_sealed_block, decode_search_sealed_block_header, search_index_backfill_key,
+    search_index_block_bounds_range, search_index_block_fence, search_index_dictionary_key,
+    search_index_length_block_key, search_index_length_block_range,
+    search_index_length_block_start, search_index_sealed_block_after_range,
+    search_index_sealed_block_range, search_index_sealed_block_window, search_index_statistics_key,
+    SearchBlockBounds, SearchDocumentEntry, SearchIndexBackfillCursor, SearchIndexStatistics,
+    SearchLengthBlock, SearchPosting, SearchPostingBlockHeader, SearchTermDictionary,
+    SEARCH_INDEX_BLOCK_POSTINGS, SEARCH_INDEX_LENGTH_BLOCK_DOCUMENTS,
+    SEARCH_INDEX_MAX_BLOCK_POSTINGS, SEARCH_INDEX_TAIL_POSTINGS,
 };
 
 /// Every row of a search index relation is `(kind, name, slot) -> data`; see
@@ -597,6 +597,130 @@ fn encode_ordinal(ordinal: u64) -> Vec<u8> {
     data
 }
 
+pub(super) fn init_deferred_backfill(
+    maintenance: SearchMaintenance<'_, '_>,
+) -> Result<(), RelationalError> {
+    let mut index = IndexRows {
+        next: maintenance.next,
+        schema: maintenance.schema,
+        view_keys: maintenance.view_keys,
+        overflow_config: maintenance.overflow_config,
+        budget: maintenance.budget,
+    };
+    let encoded = SearchIndexBackfillCursor::default().encode()?;
+    index.write(search_index_backfill_key(), Some(encoded))
+}
+
+pub(super) fn backfill_chunk(
+    maintenance: SearchMaintenance<'_, '_>,
+    max_rows: usize,
+    max_work_units: usize,
+) -> Result<usize, RelationalError> {
+    if max_rows == 0 || max_work_units == 0 {
+        return Err(RelationalError::Schema(
+            "search index backfill chunk limits must be positive".into(),
+        ));
+    }
+    let backfill_key = search_index_backfill_key();
+    let cursor = {
+        let mut index = IndexRows {
+            next: maintenance.next,
+            schema: maintenance.schema,
+            view_keys: maintenance.view_keys,
+            overflow_config: maintenance.overflow_config,
+            budget: maintenance.budget,
+        };
+        match index.read(&backfill_key)? {
+            None => return Ok(0),
+            Some(bytes) => SearchIndexBackfillCursor::decode(&bytes)?,
+        }
+    };
+    let source_name = maintenance.source.name.clone();
+    // Collect the next deterministic chunk of source keys strictly after
+    // `cursor.last_key`. Work units are computed strictly from the analyzed
+    // document terms so live execution and WAL replay stop at the exact same
+    // key boundary regardless of recovery-vs-live mutation limits.
+    let candidate_keys: Vec<RelationalKey> = {
+        let rows = &maintenance
+            .next
+            .segments
+            .get(&source_name)
+            .ok_or_else(|| corruption("source table is absent"))?
+            .rows;
+        let range = match &cursor.last_key {
+            Some(last) => rows.range(Some(RelationalPrimaryKeyRange {
+                lower: std::ops::Bound::Excluded(last.clone()),
+                upper: std::ops::Bound::Unbounded,
+            })),
+            None => rows.range(None),
+        };
+        range
+            .take(max_rows.saturating_add(1))
+            .map(|(key, _)| key.clone())
+            .collect()
+    };
+    let mut chunk_keys = BTreeSet::new();
+    let mut last_visited: Option<RelationalKey> = None;
+    let mut chunk_work = 0usize;
+    let mut more_remaining = false;
+    for key in candidate_keys {
+        if chunk_keys.len() >= max_rows {
+            more_remaining = true;
+            break;
+        }
+        let row = maintenance
+            .budget
+            .read(maintenance.next, &source_name, &key)?;
+        let (terms, _) = analyzed_document(
+            maintenance.spec,
+            maintenance.source,
+            row.as_ref(),
+            maintenance.budget,
+        )?;
+        let doc_work = 3usize.saturating_add(terms.len().saturating_mul(2));
+        if !chunk_keys.is_empty() && chunk_work.saturating_add(doc_work) > max_work_units {
+            more_remaining = true;
+            break;
+        }
+        chunk_work = chunk_work.saturating_add(doc_work);
+        last_visited = Some(key.clone());
+        chunk_keys.insert(key);
+    }
+    let rows_backfilled = chunk_keys.len();
+    if !chunk_keys.is_empty() {
+        maintain(
+            SearchMaintenance {
+                previous: maintenance.previous,
+                next: maintenance.next,
+                schema: maintenance.schema,
+                source: maintenance.source,
+                spec: maintenance.spec,
+                rebuild: true,
+                view_keys: maintenance.view_keys,
+                overflow_config: maintenance.overflow_config,
+                budget: maintenance.budget,
+            },
+            &chunk_keys,
+        )?;
+    }
+    let mut index = IndexRows {
+        next: maintenance.next,
+        schema: maintenance.schema,
+        view_keys: maintenance.view_keys,
+        overflow_config: maintenance.overflow_config,
+        budget: maintenance.budget,
+    };
+    if more_remaining {
+        let next_cursor = SearchIndexBackfillCursor {
+            last_key: last_visited.or(cursor.last_key),
+        };
+        index.write(backfill_key, Some(next_cursor.encode()?))?;
+    } else {
+        index.write(backfill_key, None)?;
+    }
+    Ok(rows_backfilled)
+}
+
 pub(super) fn maintain(
     maintenance: SearchMaintenance<'_, '_>,
     keys: &BTreeSet<RelationalKey>,
@@ -619,6 +743,17 @@ pub(super) fn maintain(
         overflow_config,
         budget,
     };
+    // During an active chunked backfill, live mutations only maintain keys
+    // already behind the backfill cursor; keys ahead of the cursor will be
+    // indexed with their latest committed value when backfill reaches them.
+    let backfill_cursor = if rebuild {
+        None
+    } else {
+        index
+            .read(&search_index_backfill_key())?
+            .map(|data| SearchIndexBackfillCursor::decode(&data))
+            .transpose()?
+    };
     let statistics_key = search_index_statistics_key();
     let stored = index
         .read(&statistics_key)?
@@ -630,6 +765,11 @@ pub(super) fn maintain(
     let mut terms = BTreeMap::<String, BTreeMap<u64, PostingChange>>::new();
     let mut lengths = BTreeMap::<u64, Option<SearchDocumentEntry>>::new();
     for key in keys {
+        if let Some(cursor) = &backfill_cursor
+            && !cursor.last_key.as_ref().is_some_and(|last| key <= last)
+        {
+            continue;
+        }
         let old = if rebuild {
             None
         } else {

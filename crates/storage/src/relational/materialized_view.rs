@@ -20,15 +20,16 @@ use super::*;
 mod search_index;
 pub(crate) use search_index::SEARCH_INDEX_LAYOUT_TAG;
 pub use search_index::{
-    decode_search_sealed_block, decode_search_sealed_block_header, search_index_block_bounds_range,
-    search_index_block_fence, search_index_dictionary_key, search_index_length_block_key,
-    search_index_length_block_range, search_index_length_block_start,
-    search_index_sealed_block_after_range, search_index_sealed_block_range,
-    search_index_sealed_block_window, search_index_statistics_key, SearchBlockBounds,
-    SearchDocumentEntry, SearchIndexAnalyzer, SearchIndexSpec, SearchIndexStatistics,
-    SearchLengthBlock, SearchPosting, SearchPostingBlockHeader, SearchTermDictionary,
-    SEARCH_INDEX_BLOCK_POSTINGS, SEARCH_INDEX_COLUMN_COUNT, SEARCH_INDEX_DATA_COLUMN,
-    SEARCH_INDEX_KIND_COLUMN, SEARCH_INDEX_LENGTH_BLOCK_DOCUMENTS, SEARCH_INDEX_MAX_BLOCK_POSTINGS,
+    decode_search_sealed_block, decode_search_sealed_block_header, search_index_backfill_key,
+    search_index_block_bounds_range, search_index_block_fence, search_index_dictionary_key,
+    search_index_length_block_key, search_index_length_block_range,
+    search_index_length_block_start, search_index_sealed_block_after_range,
+    search_index_sealed_block_range, search_index_sealed_block_window, search_index_statistics_key,
+    SearchBlockBounds, SearchDocumentEntry, SearchIndexAnalyzer, SearchIndexBackfillCursor,
+    SearchIndexSpec, SearchIndexStatistics, SearchLengthBlock, SearchPosting,
+    SearchPostingBlockHeader, SearchTermDictionary, SEARCH_INDEX_BLOCK_POSTINGS,
+    SEARCH_INDEX_COLUMN_COUNT, SEARCH_INDEX_DATA_COLUMN, SEARCH_INDEX_KIND_COLUMN,
+    SEARCH_INDEX_LENGTH_BLOCK_DOCUMENTS, SEARCH_INDEX_MAX_BLOCK_POSTINGS,
     SEARCH_INDEX_MAX_TOKEN_BYTES, SEARCH_INDEX_NAME_COLUMN, SEARCH_INDEX_SLOT_COLUMN,
     SEARCH_INDEX_TAIL_POSTINGS,
 };
@@ -391,9 +392,10 @@ pub(super) fn reject_write(
     write: &RelationalWrite,
 ) -> Result<(), RelationalError> {
     let table = match write {
-        RelationalWrite::CreateTable(_) | RelationalWrite::DropMaterializedView { .. } => {
-            return Ok(())
-        }
+        RelationalWrite::CreateTable(_)
+        | RelationalWrite::CreateSearchIndexDeferred(_)
+        | RelationalWrite::BackfillSearchIndexChunk { .. }
+        | RelationalWrite::DropMaterializedView { .. } => return Ok(()),
         RelationalWrite::CreateIndex { table, index } => {
             if let Some(schema) = state.table_schema(table)
                 && schema.materialized_view.is_some()
@@ -540,6 +542,118 @@ impl<'a> MaintenanceBudget<'a> {
             None => Ok(value.clone()),
         }
     }
+}
+
+pub(super) fn init_deferred_search_index(
+    previous: &RelationalState,
+    next: &mut RelationalState,
+    table: &str,
+    changed_keys: &mut BTreeMap<String, BTreeSet<RelationalKey>>,
+    touched: &mut BTreeSet<String>,
+    options: MaintenanceOptions<'_>,
+) -> Result<(), RelationalError> {
+    let MaintenanceOptions {
+        limits,
+        overflow_config,
+        allocations,
+    } = options;
+    let schema = Arc::clone(
+        next.schemas
+            .get(table)
+            .ok_or_else(|| RelationalError::Schema(format!("unknown search index {table}")))?,
+    );
+    let (Some(definition), Some(spec)) =
+        (schema.materialized_view.as_deref(), schema.search_index())
+    else {
+        return Err(RelationalError::Schema(format!(
+            "{table} is not a search index"
+        )));
+    };
+    let source =
+        Arc::clone(next.schemas.get(&definition.source).ok_or_else(|| {
+            RelationalError::Schema(format!("unknown table {}", definition.source))
+        })?);
+    let mut budget = MaintenanceBudget::new(limits, allocations);
+    let view_keys = changed_table_keys_with_allocations(changed_keys, &schema.name, allocations)?;
+    search_index::init_deferred_backfill(search_index::SearchMaintenance {
+        previous,
+        next,
+        schema: &schema,
+        source: &source,
+        spec,
+        rebuild: true,
+        view_keys,
+        overflow_config,
+        budget: &mut budget,
+    })?;
+    insert_table_name_with_allocations(touched, &schema.name, allocations)?;
+    Ok(())
+}
+
+pub(super) struct BackfillChunkRequest<'a> {
+    pub table: &'a str,
+    pub max_rows: usize,
+    pub max_work_units: usize,
+}
+
+pub(super) fn backfill_search_index_chunk(
+    previous: &RelationalState,
+    next: &mut RelationalState,
+    request: BackfillChunkRequest<'_>,
+    changed_keys: &mut BTreeMap<String, BTreeSet<RelationalKey>>,
+    touched: &mut BTreeSet<String>,
+    options: MaintenanceOptions<'_>,
+) -> Result<usize, RelationalError> {
+    let BackfillChunkRequest {
+        table,
+        max_rows,
+        max_work_units,
+    } = request;
+    let MaintenanceOptions {
+        limits,
+        overflow_config,
+        allocations,
+    } = options;
+    let schema = Arc::clone(
+        next.schemas
+            .get(table)
+            .ok_or_else(|| RelationalError::Schema(format!("unknown search index {table}")))?,
+    );
+    let (Some(definition), Some(spec)) =
+        (schema.materialized_view.as_deref(), schema.search_index())
+    else {
+        return Err(RelationalError::Schema(format!(
+            "{table} is not a search index"
+        )));
+    };
+    let source =
+        Arc::clone(next.schemas.get(&definition.source).ok_or_else(|| {
+            RelationalError::Schema(format!("unknown table {}", definition.source))
+        })?);
+    let mut budget = MaintenanceBudget::new(limits, allocations);
+    let view_keys = changed_table_keys_with_allocations(changed_keys, &schema.name, allocations)?;
+    let rows_backfilled = search_index::backfill_chunk(
+        search_index::SearchMaintenance {
+            previous,
+            next,
+            schema: &schema,
+            source: &source,
+            spec,
+            rebuild: true,
+            view_keys,
+            overflow_config,
+            budget: &mut budget,
+        },
+        max_rows,
+        max_work_units,
+    )?;
+    if !changed_keys
+        .get(&schema.name)
+        .is_none_or(BTreeSet::is_empty)
+    {
+        insert_table_name_with_allocations(touched, &schema.name, allocations)?;
+    }
+    Ok(rows_backfilled)
 }
 
 pub(super) fn maintain(
