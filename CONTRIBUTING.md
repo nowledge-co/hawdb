@@ -359,7 +359,9 @@ approval does not mean all suggested improvements were implemented.
 
 First-time external contributions may require maintainer approval in GitHub Actions. Do not weaken CI trust controls to start checks.
 Source review, CI authorization, approval, required checks, and merge are
-separate states. Follow the [Linux CI workflow](docs/test-index/linux-ci.md) and GitHub rulesets.
+separate states. GitHub Actions runs [Linux CI](docs/test-index/linux-ci.md).
+Tide still requires `approved` and the `HawDB Linux CI` summary. Use `/approve`
+or `/lgtm` for approval and `/hold` to block merging. Drafts stay out of Tide.
 An approval does not waive required checks or establish that the PR has merged.
 Recheck the current head after updates and resolve review threads only once the
 change or agreed disposition actually addresses them.

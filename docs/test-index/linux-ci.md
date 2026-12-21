@@ -43,18 +43,22 @@ artifacts include the checked-out SHA, command transcript and applicable Bazel
 events, profile, test logs or workload reports. Check the SHA before replaying.
 The check wrapper rejects incomplete Rust test output even on a zero exit.
 
-## Cutover and rollback
+The crates partition includes `//crates/optimizer:hawdb_optimizer_tests`.
+Its facade test checks public cost re-exports, default and alternate scoring,
+cardinality and scalar round-trip. Replay with
+`cargo test --locked -p hawdb-optimizer --lib`. An empty Rust test target
+fails the same required-selection check as other crates.
 
-1. Land the workflow under the existing gate. Verify the required summary on
-   a fresh PR, the separate platform checks, main and the manual replays.
-2. While the old checks are still available, require HawDB Linux CI from
-   GitHub Actions in the main ruleset. Preserve review, hold and applicable
-   platform requirements when replacing the previous merge controller.
-   Inspect open PRs for holds and refresh missing checks before switching.
-3. Replace the tide requirement only after the new checks have reported.
-   Keep deletion and non-fast-forward protections. Use GitHub reviews and
-   merge controls. Then roll out the test-infra retirement and confirm that
-   no duplicate jobs launch. Retain old evidence.
-4. To roll back, restore the previous infrastructure and verify its status
-   on a fresh head before restoring the previous required context and
-   removing the replacement. Never leave main without a working gate.
+## Tide handoff and rollback
+
+1. Land this workflow under the existing Tide gate. Verify the PR summary,
+   platform checks and main run. Refresh open PRs missing the summary.
+2. Keep the GitHub `tide` requirement, approval, hold and work-in-progress
+   handling. Deploy [test-infra #743](https://github.com/nowledge-co/test-infra/pull/743)
+   only after `HawDB Linux CI` reports on PR heads. Tide requires this
+   context and remains the merge controller. Manual runs cannot supply it.
+3. Check that a missing or failed summary blocks Tide, an approved green PR
+   enters the merge pool and no duplicate native jobs launch. The former
+   native Bazel batch jobs are retired. Keep historical evidence.
+4. To roll back, restore the previous infrastructure and verify native status
+   delivery before removing the replacement workflow. Keep Tide required.
