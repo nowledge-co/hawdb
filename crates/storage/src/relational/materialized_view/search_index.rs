@@ -14,12 +14,15 @@ use super::*;
 
 mod layout;
 use layout::{
-    bounds_key, decode_document_ordinal, document_key, put_varint, sealed_block_key,
-    sealed_block_range, MIN_BLOCK_POSTINGS,
+    decode_document_ordinal, document_key, posting_bounds_key, posting_dictionary_key,
+    posting_sealed_block_key, posting_sealed_block_range, put_varint, KIND_BOUNDS, KIND_FILTER,
+    KIND_FILTER_BOUNDS, KIND_TERM, MIN_BLOCK_POSTINGS,
 };
 pub use layout::{
-    decode_search_sealed_block, decode_search_sealed_block_header, search_index_block_bounds_range,
-    search_index_block_fence, search_index_dictionary_key, search_index_length_block_key,
+    decode_search_sealed_block, decode_search_sealed_block_header, encode_search_index_filter_key,
+    search_index_block_bounds_range, search_index_block_fence, search_index_dictionary_key,
+    search_index_filter_block_bounds_range, search_index_filter_dictionary_key,
+    search_index_filter_sealed_block_window, search_index_length_block_key,
     search_index_length_block_range, search_index_length_block_start,
     search_index_sealed_block_after_range, search_index_sealed_block_range,
     search_index_sealed_block_window, search_index_statistics_key, SearchBlockBounds,
@@ -37,9 +40,15 @@ pub const SEARCH_INDEX_SLOT_COLUMN: &str = "__hawdb_search_slot";
 pub const SEARCH_INDEX_DATA_COLUMN: &str = "__hawdb_search_data";
 /// Number of physical columns in a search index relation.
 pub const SEARCH_INDEX_COLUMN_COUNT: usize = 4;
-/// The physical layout recorded with every search index definition. Readers
-/// refuse any other layout as an unsupported format.
+/// The physical layout recorded with every search index definition without
+/// filter columns. Readers refuse any unknown layout as an unsupported format.
 pub(crate) const SEARCH_INDEX_LAYOUT_TAG: u8 = 3;
+/// The physical layout recorded when a search index declares `INCLUDE` filter
+/// columns (appending the filter column name list in schema encoding and
+/// maintaining `KIND_FILTER` / `KIND_FILTER_BOUNDS` ordinal postings).
+pub(crate) const SEARCH_INDEX_FILTERED_LAYOUT_TAG: u8 = 4;
+/// Maximum number of `INCLUDE` filter columns on one search index.
+pub const SEARCH_INDEX_MAX_FILTER_COLUMNS: usize = 8;
 /// Tokens longer than this many bytes are not indexed (encoded blobs, hashes).
 pub const SEARCH_INDEX_MAX_TOKEN_BYTES: usize = 128;
 
@@ -182,6 +191,25 @@ impl SearchIndexAnalyzer {
 pub struct SearchIndexSpec {
     pub column: String,
     pub analyzer: SearchIndexAnalyzer,
+    /// Optional source columns indexed for in-index equality / `IN` / `IS NULL`
+    /// pre-filtering during `Bm25IndexScan` (`CREATE SEARCH INDEX ... INCLUDE (...)`).
+    pub filter_columns: Vec<String>,
+}
+
+/// Whether `scalar_type` supports deterministic exact-equality pre-filtering in
+/// a search index `INCLUDE` list.
+pub fn is_supported_search_filter_type(scalar_type: RelationalScalarType) -> bool {
+    matches!(
+        scalar_type,
+        RelationalScalarType::Boolean
+            | RelationalScalarType::BigInt
+            | RelationalScalarType::Decimal(_)
+            | RelationalScalarType::Text
+            | RelationalScalarType::Bytea
+            | RelationalScalarType::Uuid
+            | RelationalScalarType::Timestamp(_)
+            | RelationalScalarType::TimestampTz(_)
+    )
 }
 
 fn fold(ch: char) -> char {
@@ -331,6 +359,31 @@ pub(super) fn table_schema(
             "search index column {} must be TEXT",
             spec.column
         )));
+    }
+    if spec.filter_columns.len() > SEARCH_INDEX_MAX_FILTER_COLUMNS {
+        return Err(RelationalError::Schema(format!(
+            "search index supports at most {SEARCH_INDEX_MAX_FILTER_COLUMNS} INCLUDE filter columns"
+        )));
+    }
+    let mut seen_filters = BTreeSet::new();
+    for filter_column in &spec.filter_columns {
+        if filter_column == &spec.column {
+            return Err(RelationalError::Schema(format!(
+                "search index INCLUDE column {filter_column} cannot repeat the indexed text column"
+            )));
+        }
+        if !seen_filters.insert(filter_column.as_str()) {
+            return Err(RelationalError::Schema(format!(
+                "duplicate search index INCLUDE column {filter_column}"
+            )));
+        }
+        let col = source_column(source, filter_column)?;
+        if !is_supported_search_filter_type(col.scalar_type) {
+            return Err(RelationalError::Schema(format!(
+                "search index INCLUDE column {filter_column} has unsupported filter type {:?}",
+                col.scalar_type
+            )));
+        }
     }
     let internal = |name: &str, scalar_type| RelationalColumnSchema {
         name: name.into(),
@@ -533,18 +586,66 @@ fn apply_changes(
     Ok(())
 }
 
+/// Identifies one posting list's key namespace inside the search index relation:
+/// either a text term (`KIND_TERM` / `KIND_BOUNDS`) or an `INCLUDE` filter
+/// `(column_index, value)` pair (`KIND_FILTER` / `KIND_FILTER_BOUNDS`).
+#[derive(Clone, Copy)]
+struct PostingSpace<'a> {
+    data_kind: i64,
+    bounds_kind: i64,
+    name: &'a [u8],
+}
+
+impl<'a> PostingSpace<'a> {
+    fn term(term: &'a str) -> Self {
+        Self {
+            data_kind: KIND_TERM,
+            bounds_kind: KIND_BOUNDS,
+            name: term.as_bytes(),
+        }
+    }
+
+    fn filter(filter_key: &'a [u8]) -> Self {
+        Self {
+            data_kind: KIND_FILTER,
+            bounds_kind: KIND_FILTER_BOUNDS,
+            name: filter_key,
+        }
+    }
+
+    fn dictionary_key(self) -> RelationalKey {
+        posting_dictionary_key(self.data_kind, self.name)
+    }
+
+    fn sealed_block_key(self, fence: u64) -> RelationalKey {
+        posting_sealed_block_key(self.data_kind, self.name, fence)
+    }
+
+    fn bounds_key(self, fence: u64) -> RelationalKey {
+        posting_bounds_key(self.bounds_kind, self.name, fence)
+    }
+
+    fn sealed_block_range(
+        self,
+        lower: (u64, bool),
+        upper: Option<(u64, bool)>,
+    ) -> Result<RelationalPrimaryKeyRange, RelationalError> {
+        posting_sealed_block_range(self.data_kind, self.name, lower, upper)
+    }
+}
+
 /// A sealed block's postings with its bounds row, checked against each other.
 fn read_block(
     index: &mut IndexRows<'_, '_>,
-    term: &str,
+    space: PostingSpace<'_>,
     fence: u64,
 ) -> Result<(Vec<SearchPosting>, SearchBlockBounds), RelationalError> {
     let data = index
-        .read(&sealed_block_key(term, fence))?
+        .read(&space.sealed_block_key(fence))?
         .ok_or_else(|| corruption("sealed block is missing"))?;
     let mut postings = Vec::new();
     decode_search_sealed_block(fence, &data, &mut postings)?;
-    let bounds = read_bounds(index, term, fence)?;
+    let bounds = read_bounds(index, space, fence)?;
     if !bounds.describes(fence, &postings) {
         return Err(corruption("block bounds disagree with their block"));
     }
@@ -553,11 +654,11 @@ fn read_block(
 
 fn read_bounds(
     index: &mut IndexRows<'_, '_>,
-    term: &str,
+    space: PostingSpace<'_>,
     fence: u64,
 ) -> Result<SearchBlockBounds, RelationalError> {
     let data = index
-        .read(&bounds_key(term, fence))?
+        .read(&space.bounds_key(fence))?
         .ok_or_else(|| corruption("block bounds are missing"))?;
     SearchBlockBounds::decode(fence, &data)
 }
@@ -566,7 +667,7 @@ fn read_bounds(
 /// and maximum frequency of `postings`, and `min_length` as the length bound.
 fn write_block(
     index: &mut IndexRows<'_, '_>,
-    term: &str,
+    space: PostingSpace<'_>,
     fence: u64,
     postings: &[SearchPosting],
     min_length: u64,
@@ -576,25 +677,44 @@ fn write_block(
     }
     let bounds = SearchBlockBounds::of(fence, postings, min_length);
     index.write(
-        sealed_block_key(term, fence),
+        space.sealed_block_key(fence),
         Some(layout::encode_sealed_block(fence, postings)),
     )?;
-    index.write(bounds_key(term, fence), Some(bounds.encode(fence)))
+    index.write(space.bounds_key(fence), Some(bounds.encode(fence)))
 }
 
 fn delete_block(
     index: &mut IndexRows<'_, '_>,
-    term: &str,
+    space: PostingSpace<'_>,
     fence: u64,
 ) -> Result<(), RelationalError> {
-    index.write(sealed_block_key(term, fence), None)?;
-    index.write(bounds_key(term, fence), None)
+    index.write(space.sealed_block_key(fence), None)?;
+    index.write(space.bounds_key(fence), None)
 }
 
 fn encode_ordinal(ordinal: u64) -> Vec<u8> {
     let mut data = Vec::with_capacity(4);
     put_varint(&mut data, ordinal);
     data
+}
+
+fn document_filter_keys(
+    spec: &SearchIndexSpec,
+    source: &RelationalTableSchema,
+    row: Option<&RelationalRow>,
+    budget: &mut MaintenanceBudget<'_>,
+) -> Result<Vec<Vec<u8>>, RelationalError> {
+    let (Some(row), false) = (row, spec.filter_columns.is_empty()) else {
+        return Ok(Vec::new());
+    };
+    let mut keys = Vec::with_capacity(spec.filter_columns.len());
+    for (column_index, column_name) in spec.filter_columns.iter().enumerate() {
+        let encoded =
+            encode_search_index_filter_key(column_index, value(source, row, column_name))?;
+        budget.charge(0, encoded.len())?;
+        keys.push(encoded);
+    }
+    Ok(keys)
 }
 
 pub(super) fn maintain(
@@ -628,6 +748,7 @@ pub(super) fn maintain(
     // Changes are gathered for the whole commit first so that each term's
     // dictionary row and each touched block is rewritten once per commit.
     let mut terms = BTreeMap::<String, BTreeMap<u64, PostingChange>>::new();
+    let mut filters = BTreeMap::<Vec<u8>, BTreeMap<u64, PostingChange>>::new();
     let mut lengths = BTreeMap::<u64, Option<SearchDocumentEntry>>::new();
     for key in keys {
         let old = if rebuild {
@@ -639,7 +760,17 @@ pub(super) fn maintain(
         let new = index.budget.read(index.next, &source.name, key)?;
         let (old_terms, old_length) = analyzed_document(spec, source, old.as_ref(), index.budget)?;
         let (new_terms, new_length) = analyzed_document(spec, source, new.as_ref(), index.budget)?;
-        if old_terms == new_terms {
+        let old_filters = if old_terms.is_empty() {
+            Vec::new()
+        } else {
+            document_filter_keys(spec, source, old.as_ref(), index.budget)?
+        };
+        let new_filters = if new_terms.is_empty() {
+            Vec::new()
+        } else {
+            document_filter_keys(spec, source, new.as_ref(), index.budget)?
+        };
+        if old_terms == new_terms && old_filters == new_filters {
             continue;
         }
         let document = encode_relational_primary_key(key)?;
@@ -666,47 +797,98 @@ pub(super) fn maintain(
             }
             ordinal
         };
-        statistics.tokens = statistics
-            .tokens
-            .checked_add(new_length)
-            .and_then(|tokens| tokens.checked_sub(old_length))
-            .ok_or_else(|| corruption("token count is out of range"))?;
-        if new_terms.is_empty() {
-            lengths.insert(ordinal, None);
-        } else if old_terms.is_empty() || old_length != new_length {
-            lengths.insert(
-                ordinal,
-                Some(SearchDocumentEntry {
-                    length: new_length,
-                    key: document,
-                }),
-            );
-        }
-        for term in old_terms.keys() {
-            if !new_terms.contains_key(term) {
+        if old_terms != new_terms {
+            statistics.tokens = statistics
+                .tokens
+                .checked_add(new_length)
+                .and_then(|tokens| tokens.checked_sub(old_length))
+                .ok_or_else(|| corruption("token count is out of range"))?;
+            if new_terms.is_empty() {
+                lengths.insert(ordinal, None);
+            } else if old_terms.is_empty() || old_length != new_length {
+                lengths.insert(
+                    ordinal,
+                    Some(SearchDocumentEntry {
+                        length: new_length,
+                        key: document,
+                    }),
+                );
+            }
+            for term in old_terms.keys() {
+                if !new_terms.contains_key(term) {
+                    index.budget.charge(0, term.len().saturating_add(16))?;
+                    terms
+                        .entry(term.clone())
+                        .or_default()
+                        .insert(ordinal, PostingChange::Remove);
+                }
+            }
+            // A shorter document can score higher for a term whose posting did
+            // not change, so its owning block's length bound is lowered too.
+            let shorter = !old_terms.is_empty() && new_length < old_length;
+            for (term, frequency) in new_terms {
+                let change = if old_terms.get(&term) != Some(&frequency) {
+                    PostingChange::Set {
+                        frequency,
+                        length: new_length,
+                    }
+                } else if shorter {
+                    PostingChange::Shorter { length: new_length }
+                } else {
+                    continue;
+                };
                 index.budget.charge(0, term.len().saturating_add(16))?;
-                terms
-                    .entry(term.clone())
-                    .or_default()
-                    .insert(ordinal, PostingChange::Remove);
+                terms.entry(term).or_default().insert(ordinal, change);
             }
         }
-        // A shorter document can score higher for a term whose posting did
-        // not change, so its owning block's length bound is lowered too.
-        let shorter = !old_terms.is_empty() && new_length < old_length;
-        for (term, frequency) in new_terms {
-            let change = if old_terms.get(&term) != Some(&frequency) {
-                PostingChange::Set {
-                    frequency,
-                    length: new_length,
+        if old_filters != new_filters {
+            match (old_filters.is_empty(), new_filters.is_empty()) {
+                (true, false) => {
+                    for filter_key in new_filters {
+                        index
+                            .budget
+                            .charge(0, filter_key.len().saturating_add(16))?;
+                        filters.entry(filter_key).or_default().insert(
+                            ordinal,
+                            PostingChange::Set {
+                                frequency: 1,
+                                length: 1,
+                            },
+                        );
+                    }
                 }
-            } else if shorter {
-                PostingChange::Shorter { length: new_length }
-            } else {
-                continue;
-            };
-            index.budget.charge(0, term.len().saturating_add(16))?;
-            terms.entry(term).or_default().insert(ordinal, change);
+                (false, true) => {
+                    for filter_key in old_filters {
+                        index
+                            .budget
+                            .charge(0, filter_key.len().saturating_add(16))?;
+                        filters
+                            .entry(filter_key)
+                            .or_default()
+                            .insert(ordinal, PostingChange::Remove);
+                    }
+                }
+                (false, false) => {
+                    for (old_key, new_key) in old_filters.into_iter().zip(new_filters) {
+                        if old_key != new_key {
+                            index.budget.charge(0, old_key.len().saturating_add(16))?;
+                            filters
+                                .entry(old_key)
+                                .or_default()
+                                .insert(ordinal, PostingChange::Remove);
+                            index.budget.charge(0, new_key.len().saturating_add(16))?;
+                            filters.entry(new_key).or_default().insert(
+                                ordinal,
+                                PostingChange::Set {
+                                    frequency: 1,
+                                    length: 1,
+                                },
+                            );
+                        }
+                    }
+                }
+                (true, true) => {}
+            }
         }
     }
     let mut block_changes = BTreeMap::<u64, Vec<(u64, Option<SearchDocumentEntry>)>>::new();
@@ -730,11 +912,15 @@ pub(super) fn maintain(
     }
     for (term, changes) in terms {
         let changes = changes.into_iter().collect::<Vec<_>>();
-        maintain_term(&mut index, &term, &changes)?;
+        maintain_posting_list(&mut index, PostingSpace::term(&term), &changes)?;
+    }
+    for (filter_key, changes) in filters {
+        let changes = changes.into_iter().collect::<Vec<_>>();
+        maintain_posting_list(&mut index, PostingSpace::filter(&filter_key), &changes)?;
     }
     if stored != Some(statistics) {
-        // An empty corpus leaves an empty relation: every document, lengths
-        // and term row has been removed with its last document.
+        // An empty corpus leaves an empty relation: every document, lengths,
+        // term and filter row has been removed with its last document.
         let data = (statistics.documents > 0).then(|| statistics.encode());
         if data.is_some() || stored.is_some() {
             index.write(statistics_key, data)?;
@@ -743,19 +929,19 @@ pub(super) fn maintain(
     Ok(())
 }
 
-/// Applies one commit's ordinal-sorted changes to one term. Appends touch
-/// only the dictionary row (flushing a full tail into sealed blocks); changes to
-/// older documents rewrite the sealed blocks that own them, and a document
-/// that only became shorter rewrites just its blocks' bounds rows. Every
-/// rewritten block holds at most `SEARCH_INDEX_MAX_BLOCK_POSTINGS` postings, so the work is
-/// bounded by the number of changes rather than by the term's document
-/// frequency.
-fn maintain_term(
+/// Applies one commit's ordinal-sorted changes to one posting list (text term or
+/// filter value). Appends touch only the dictionary row (flushing a full tail
+/// into sealed blocks); changes to older documents rewrite the sealed blocks
+/// that own them, and a document that only became shorter rewrites just its
+/// blocks' bounds rows. Every rewritten block holds at most
+/// `SEARCH_INDEX_MAX_BLOCK_POSTINGS` postings, so the work is bounded by the
+/// number of changes rather than by the posting list's document frequency.
+fn maintain_posting_list(
     index: &mut IndexRows<'_, '_>,
-    term: &str,
+    space: PostingSpace<'_>,
     changes: &[(u64, PostingChange)],
 ) -> Result<(), RelationalError> {
-    let dictionary_key = search_index_dictionary_key(term);
+    let dictionary_key = space.dictionary_key();
     let stored = index.read(&dictionary_key)?;
     let mut dictionary = stored
         .as_deref()
@@ -774,11 +960,11 @@ fn maintain_term(
             _ => {
                 let fence = index
                     .fence(
-                        sealed_block_range(term, (0, true), Some((ordinal, true)))?,
+                        space.sealed_block_range((0, true), Some((ordinal, true)))?,
                         true,
                     )?
                     .ok_or_else(|| corruption("posting has no owning block"))?;
-                let upper = index.fence(sealed_block_range(term, (fence, false), None)?, false)?;
+                let upper = index.fence(space.sealed_block_range((fence, false), None)?, false)?;
                 owner = Some((fence, upper));
                 fence
             }
@@ -792,7 +978,7 @@ fn maintain_term(
             .all(|(_, change)| matches!(change, PostingChange::Shorter { .. }))
         {
             // Postings are unchanged: only the length bound can tighten.
-            let mut bounds = read_bounds(index, term, fence)?;
+            let mut bounds = read_bounds(index, space, fence)?;
             let mut min_length = bounds.min_length;
             for (_, change) in &changes {
                 if let PostingChange::Shorter { length } = change {
@@ -804,11 +990,11 @@ fn maintain_term(
             }
             if min_length != bounds.min_length {
                 bounds.min_length = min_length;
-                index.write(bounds_key(term, fence), Some(bounds.encode(fence)))?;
+                index.write(space.bounds_key(fence), Some(bounds.encode(fence)))?;
             }
             continue;
         }
-        let (mut postings, bounds) = read_block(index, term, fence)?;
+        let (mut postings, bounds) = read_block(index, space, fence)?;
         let mut min_length = bounds.min_length;
         apply_changes(
             &mut postings,
@@ -822,20 +1008,20 @@ fn maintain_term(
             // whole block's (conservative) length bound.
             let rest = postings.split_off(SEARCH_INDEX_BLOCK_POSTINGS);
             for chunk in rest.chunks(SEARCH_INDEX_BLOCK_POSTINGS) {
-                write_block(index, term, chunk[0].ordinal, chunk, min_length)?;
+                write_block(index, space, chunk[0].ordinal, chunk, min_length)?;
                 dictionary.sealed_blocks += 1;
             }
         }
         if postings.is_empty() && fence != 0 {
             // The predecessor's range absorbs this one. The first block keeps
             // fence 0 even when empty so that every older ordinal has an owner.
-            delete_block(index, term, fence)?;
+            delete_block(index, space, fence)?;
             dictionary.sealed_blocks = dictionary
                 .sealed_blocks
                 .checked_sub(1)
                 .ok_or_else(|| corruption("sealed block count is negative"))?;
         } else {
-            write_block(index, term, fence, &postings, min_length)?;
+            write_block(index, space, fence, &postings, min_length)?;
             touched.push(fence);
         }
     }
@@ -855,16 +1041,16 @@ fn maintain_term(
         let tail_min_length = dictionary.tail_min_length;
         if dictionary.sealed_blocks > 0 {
             let fence = index
-                .fence(sealed_block_range(term, (0, true), None)?, true)?
+                .fence(space.sealed_block_range((0, true), None)?, true)?
                 .ok_or_else(|| corruption("sealed block is missing"))?;
-            let (mut postings, bounds) = read_block(index, term, fence)?;
+            let (mut postings, bounds) = read_block(index, space, fence)?;
             let room = SEARCH_INDEX_BLOCK_POSTINGS.saturating_sub(postings.len());
             if room > 0 {
                 postings.extend(tail.drain(..room.min(tail.len())));
                 dictionary.tail_start = postings[postings.len() - 1].ordinal + 1;
                 let mut min_length = bounds.min_length;
                 lower(&mut min_length, tail_min_length);
-                write_block(index, term, fence, &postings, min_length)?;
+                write_block(index, space, fence, &postings, min_length)?;
             }
         }
         while tail.len() >= SEARCH_INDEX_TAIL_POSTINGS {
@@ -872,7 +1058,7 @@ fn maintain_term(
                 .drain(..SEARCH_INDEX_BLOCK_POSTINGS.min(tail.len()))
                 .collect::<Vec<_>>();
             let fence = dictionary.tail_start;
-            write_block(index, term, fence, &chunk, tail_min_length)?;
+            write_block(index, space, fence, &chunk, tail_min_length)?;
             dictionary.sealed_blocks += 1;
             dictionary.tail_start = chunk[chunk.len() - 1].ordinal + 1;
         }
@@ -886,10 +1072,10 @@ fn maintain_term(
     // Delete-heavy churn therefore cannot leave a run of nearly empty blocks,
     // and each changed block costs at most one extra block rewrite.
     for fence in touched {
-        if index.read(&sealed_block_key(term, fence))?.is_none() {
+        if index.read(&space.sealed_block_key(fence))?.is_none() {
             continue;
         }
-        let (mut postings, bounds) = read_block(index, term, fence)?;
+        let (mut postings, bounds) = read_block(index, space, fence)?;
         if postings.len() >= MIN_BLOCK_POSTINGS {
             continue;
         }
@@ -897,16 +1083,16 @@ fn maintain_term(
             None
         } else {
             index.fence(
-                sealed_block_range(term, (0, true), Some((fence, false)))?,
+                space.sealed_block_range((0, true), Some((fence, false)))?,
                 true,
             )?
         };
-        let successor = index.fence(sealed_block_range(term, (fence, false), None)?, false)?;
+        let successor = index.fence(space.sealed_block_range((fence, false), None)?, false)?;
         for (neighbor, absorb) in [(predecessor, false), (successor, true)] {
             let Some(neighbor) = neighbor else {
                 continue;
             };
-            let (mut neighbor_postings, neighbor_bounds) = read_block(index, term, neighbor)?;
+            let (mut neighbor_postings, neighbor_bounds) = read_block(index, space, neighbor)?;
             if postings.len() + neighbor_postings.len() > SEARCH_INDEX_BLOCK_POSTINGS {
                 continue;
             }
@@ -919,8 +1105,8 @@ fn maintain_term(
                 neighbor_postings.extend(postings);
                 (neighbor_postings, neighbor, fence)
             };
-            delete_block(index, term, removed)?;
-            write_block(index, term, kept_fence, &kept, min_length)?;
+            delete_block(index, space, removed)?;
+            write_block(index, space, kept_fence, &kept, min_length)?;
             dictionary.sealed_blocks = dictionary
                 .sealed_blocks
                 .checked_sub(1)
@@ -932,7 +1118,7 @@ fn maintain_term(
         // Only the retained empty first block can remain.
         match dictionary.sealed_blocks {
             0 => {}
-            1 => delete_block(index, term, 0)?,
+            1 => delete_block(index, space, 0)?,
             _ => return Err(corruption("empty term retains sealed blocks")),
         }
         if stored.is_some() {

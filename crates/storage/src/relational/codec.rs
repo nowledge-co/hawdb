@@ -2393,7 +2393,18 @@ impl<I: DecodeInput> Decoder<I> {
                     )
                 })?;
             let layout = self.u8()?;
-            if layout != super::materialized_view::SEARCH_INDEX_LAYOUT_TAG {
+            let filter_columns = if layout == super::materialized_view::SEARCH_INDEX_LAYOUT_TAG {
+                Vec::new()
+            } else if layout == super::materialized_view::SEARCH_INDEX_FILTERED_LAYOUT_TAG {
+                let columns = self.string_list()?;
+                if columns.is_empty() {
+                    return Err(RelationalError::Corruption(
+                        "filtered search index definition must declare at least one filter column"
+                            .into(),
+                    ));
+                }
+                columns
+            } else {
                 return Err(RelationalError::UnsupportedFormat(
                     hawdb_core::StorageFormatError::UnsupportedFeature {
                         format: hawdb_core::RELATIONAL_SCHEMA_FORMAT,
@@ -2401,7 +2412,7 @@ impl<I: DecodeInput> Decoder<I> {
                         tag: u64::from(layout),
                     },
                 ));
-            }
+            };
             if let Some(context) = self.input.checkpoint_allocation_context() {
                 context
                     .reserve(std::mem::size_of::<MaterializedViewDefinition>())
@@ -2412,7 +2423,11 @@ impl<I: DecodeInput> Decoder<I> {
                 group_by: Vec::new(),
                 columns: Vec::new(),
                 filter: None,
-                search: Some(super::materialized_view::SearchIndexSpec { column, analyzer }),
+                search: Some(super::materialized_view::SearchIndexSpec {
+                    column,
+                    analyzer,
+                    filter_columns,
+                }),
             }))
         } else if derived_relation > 1 {
             return Err(RelationalError::UnsupportedFormat(

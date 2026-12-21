@@ -49,6 +49,8 @@ pub(super) const KIND_DOCUMENT: i64 = 1;
 pub(super) const KIND_LENGTHS: i64 = 2;
 pub(super) const KIND_TERM: i64 = 3;
 pub(super) const KIND_BOUNDS: i64 = 4;
+pub(super) const KIND_FILTER: i64 = 5;
+pub(super) const KIND_FILTER_BOUNDS: i64 = 6;
 /// The dictionary row sorts after every sealed block of its term.
 pub(super) const DICTIONARY_SLOT: i64 = i64::MAX;
 /// Sealed blocks are filled to this many postings.
@@ -684,16 +686,87 @@ pub fn search_index_length_block_start(slot: &RelationalValue) -> Result<u64, Re
     }
 }
 
+/// Canonical byte key for one `(filter_column_index, value)` pair in `KIND_FILTER` /
+/// `KIND_FILTER_BOUNDS` rows. Reuses `encode_relational_primary_key` so every
+/// supported scalar type (including `Null`) has an unambiguous, canonical key.
+pub fn encode_search_index_filter_key(
+    column_index: usize,
+    value: &RelationalValue,
+) -> Result<Vec<u8>, RelationalError> {
+    let column_index = i64::try_from(column_index).map_err(|_| corrupt("filter column index"))?;
+    encode_relational_primary_key(&RelationalKey(vec![
+        RelationalValue::BigInt(column_index),
+        value.clone(),
+    ]))
+}
+
+pub(super) fn posting_dictionary_key(kind: i64, name: &[u8]) -> RelationalKey {
+    key(kind, name.to_vec(), DICTIONARY_SLOT)
+}
+
+pub(super) fn posting_sealed_block_key(kind: i64, name: &[u8], fence: u64) -> RelationalKey {
+    key(kind, name.to_vec(), slot_value(fence))
+}
+
+pub(super) fn posting_bounds_key(bounds_kind: i64, name: &[u8], fence: u64) -> RelationalKey {
+    key(bounds_kind, name.to_vec(), slot_value(fence))
+}
+
+pub(super) fn posting_sealed_block_range(
+    kind: i64,
+    name: &[u8],
+    lower: (u64, bool),
+    upper: Option<(u64, bool)>,
+) -> Result<RelationalPrimaryKeyRange, RelationalError> {
+    let lower_value = RelationalValue::BigInt(slot_value(lower.0));
+    let upper_value =
+        upper.map(|(fence, inclusive)| (RelationalValue::BigInt(slot_value(fence)), inclusive));
+    let dictionary = RelationalValue::BigInt(DICTIONARY_SLOT);
+    RelationalPrimaryKeyRange::from_prefix_bounds(
+        RelationalKey(vec![
+            RelationalValue::BigInt(kind),
+            RelationalValue::Bytea(name.to_vec()),
+        ]),
+        Some((&lower_value, lower.1)),
+        Some(
+            upper_value
+                .as_ref()
+                .map_or((&dictionary, false), |(value, inclusive)| {
+                    (value, *inclusive)
+                }),
+        ),
+    )
+}
+
+pub fn search_index_filter_dictionary_key(filter_key: &[u8]) -> RelationalKey {
+    posting_dictionary_key(KIND_FILTER, filter_key)
+}
+
+pub fn search_index_filter_block_bounds_range(
+    filter_key: &[u8],
+) -> Result<RelationalPrimaryKeyRange, RelationalError> {
+    let lower = RelationalValue::BigInt(0);
+    let upper = RelationalValue::BigInt(DICTIONARY_SLOT);
+    RelationalPrimaryKeyRange::from_prefix_bounds(
+        RelationalKey(vec![
+            RelationalValue::BigInt(KIND_FILTER_BOUNDS),
+            RelationalValue::Bytea(filter_key.to_vec()),
+        ]),
+        Some((&lower, true)),
+        Some((&upper, false)),
+    )
+}
+
+pub fn search_index_filter_sealed_block_window(
+    filter_key: &[u8],
+    first: u64,
+    last: u64,
+) -> Result<RelationalPrimaryKeyRange, RelationalError> {
+    posting_sealed_block_range(KIND_FILTER, filter_key, (first, true), Some((last, true)))
+}
+
 pub fn search_index_dictionary_key(term: &str) -> RelationalKey {
-    key(KIND_TERM, term.as_bytes().to_vec(), DICTIONARY_SLOT)
-}
-
-pub(super) fn sealed_block_key(term: &str, fence: u64) -> RelationalKey {
-    key(KIND_TERM, term.as_bytes().to_vec(), slot_value(fence))
-}
-
-pub(super) fn bounds_key(term: &str, fence: u64) -> RelationalKey {
-    key(KIND_BOUNDS, term.as_bytes().to_vec(), slot_value(fence))
+    posting_dictionary_key(KIND_TERM, term.as_bytes())
 }
 
 /// Every block bounds row of `term`, in fence order.

@@ -187,6 +187,13 @@ pub trait Bm25Documents {
     fn admit(&mut self, bytes: usize) -> Result<()>;
     /// Returns bytes of an evicted heap entry.
     fn release(&mut self, bytes: usize);
+    /// Returns the smallest allowed document ordinal `>= ordinal`, or `None`
+    /// when no remaining document can satisfy an in-index filter.
+    /// Default allows every ordinal (zero overhead for unfiltered scans).
+    #[inline]
+    fn next_allowed_ordinal(&mut self, ordinal: u64) -> Result<Option<u64>> {
+        Ok(Some(ordinal))
+    }
 }
 
 /// One ranked document.
@@ -246,6 +253,8 @@ pub struct Bm25KernelStats {
     /// Candidate documents whose block bounds fell below the floor, so the
     /// cursors jumped past the blocks without decoding them.
     pub block_skips: u64,
+    /// Pivots skipped ahead by an in-index pre-filter before block decoding.
+    pub filter_skips: u64,
     /// Hits that entered the k-sized heap (including later evictions).
     pub heap_insertions: u64,
     /// The scan ended because no remaining document could reach the floor.
@@ -348,6 +357,25 @@ pub fn block_max_wand<C: Bm25PostingCursor, D: Bm25Documents>(
                 pivot_and_group
             }
         };
+        match documents.next_allowed_ordinal(pivot)? {
+            None => {
+                stats.terminated_early = true;
+                break;
+            }
+            Some(allowed) if allowed > pivot => {
+                unprunable = None;
+                for &(pos, term_idx) in &order {
+                    if pos < allowed {
+                        terms[term_idx].cursor.skip_to(allowed)?;
+                    } else {
+                        break;
+                    }
+                }
+                stats.filter_skips = stats.filter_skips.saturating_add(1);
+                continue;
+            }
+            Some(_) => {}
+        }
         if let Some(floor) = floor {
             group_mask.set_from_order(&order[..group_len]);
             // Fast path: if the active pivot group, block window and floor are

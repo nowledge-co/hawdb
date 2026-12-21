@@ -746,3 +746,150 @@ fn wide_query_frequent_heap_updates_match_oracle_bit_for_bit() {
         );
     }
 }
+
+struct FilteredDocuments<'a> {
+    inner: Documents<'a>,
+    allowed: &'a [u64],
+    pos: usize,
+}
+
+impl Bm25Documents for FilteredDocuments<'_> {
+    fn length(&mut self, ordinal: u64) -> Result<u64> {
+        self.inner.length(ordinal)
+    }
+
+    fn key(&mut self, ordinal: u64) -> Result<&[u8]> {
+        self.inner.key(ordinal)
+    }
+
+    fn checkpoint(&mut self) -> Result<()> {
+        self.inner.checkpoint()
+    }
+
+    fn admit(&mut self, bytes: usize) -> Result<()> {
+        self.inner.admit(bytes)
+    }
+
+    fn release(&mut self, bytes: usize) {
+        self.inner.release(bytes)
+    }
+
+    fn next_allowed_ordinal(&mut self, ordinal: u64) -> Result<Option<u64>> {
+        let rel = self.allowed[self.pos..].partition_point(|&allowed| allowed < ordinal);
+        self.pos += rel;
+        Ok(self.allowed.get(self.pos).copied())
+    }
+}
+
+#[test]
+fn block_max_wand_pre_filter_matches_oracle_bit_for_bit_and_skips_unmatched_pivots() {
+    let documents = 1024usize;
+    let mut postings = vec![Vec::new(); 4];
+    for ordinal in 0..documents as u64 {
+        let tf = 1 + (ordinal % 5);
+        for (term_idx, list) in postings.iter_mut().enumerate() {
+            if (ordinal as usize + term_idx).is_multiple_of(term_idx + 1) {
+                list.push((ordinal, tf));
+            }
+        }
+    }
+    let lengths: Vec<u64> = (0..documents as u64).map(|o| 8 + (o % 32)).collect();
+    let keys: Vec<Vec<u8>> = (0..documents as u64)
+        .map(|o| o.to_be_bytes().to_vec())
+        .collect();
+    let corpus = Corpus {
+        lengths: lengths.clone(),
+        keys: keys.clone(),
+        postings,
+    };
+    let average = corpus.lengths.iter().copied().sum::<u64>() as f64 / corpus.lengths.len() as f64;
+    let query = [0usize, 1, 2, 3];
+    // Sparse allowed set (~2% selectivity) plus an empty allowed set.
+    let sparse_allowed: Vec<u64> = (0..documents as u64).filter(|o| o % 53 == 7).collect();
+    for allowed in [sparse_allowed.as_slice(), &[]] {
+        let decoded = std::cell::Cell::new(0u64);
+        let decoded_postings = std::cell::Cell::new(0u64);
+        let block_at_calls = std::cell::Cell::new(0u64);
+        let max_threshold = std::cell::Cell::new(f64::NEG_INFINITY);
+        let blocks: Vec<Vec<Block>> = query
+            .iter()
+            .map(|&term| {
+                corpus.postings[term]
+                    .chunks(32)
+                    .map(|chunk| {
+                        let min_length = chunk
+                            .iter()
+                            .map(|&(ordinal, _)| corpus.lengths[ordinal as usize])
+                            .min()
+                            .unwrap();
+                        let max_frequency = chunk.iter().map(|&(_, tf)| tf).max().unwrap();
+                        Block {
+                            postings: chunk.to_vec(),
+                            bounds: Bm25Block {
+                                last: chunk.last().unwrap().0,
+                                max_frequency,
+                                min_length,
+                            },
+                        }
+                    })
+                    .collect()
+            })
+            .collect();
+        let mut terms: Vec<Bm25Term<Cursor<'_>>> = query
+            .iter()
+            .enumerate()
+            .map(|(i, &term)| {
+                let term_idf = idf(documents as u64, corpus.postings[term].len() as u64);
+                let max_bound = blocks[i].iter().fold(0.0f64, |acc, block| {
+                    acc.max(term_upper_bound(
+                        term_idf,
+                        block.bounds.max_frequency,
+                        block.bounds.min_length,
+                        average,
+                    ))
+                });
+                Bm25Term {
+                    cursor: Cursor::new(
+                        &blocks[i],
+                        &decoded,
+                        &decoded_postings,
+                        &block_at_calls,
+                        &max_threshold,
+                    ),
+                    idf: term_idf,
+                    max_bound,
+                }
+            })
+            .collect();
+        let mut docs = FilteredDocuments {
+            inner: Documents {
+                lengths: &lengths,
+                keys: &keys,
+                admitted: 0,
+            },
+            allowed,
+            pos: 0,
+        };
+        let top = block_max_wand(&mut terms, average, 5, &mut docs).unwrap();
+        let mut expected: Vec<Bm25Hit> = corpus
+            .oracle(&query, documents)
+            .into_iter()
+            .filter(|hit| allowed.binary_search(&hit.ordinal).is_ok())
+            .collect();
+        expected.truncate(5);
+        assert_bit_exact(&top.hits, &expected);
+        if allowed.is_empty() {
+            assert_eq!(top.stats.documents_scored, 0);
+            assert_eq!(decoded.get(), 0);
+            assert!(top.stats.terminated_early);
+        } else {
+            assert!(top.stats.filter_skips > 0);
+            assert!(
+                top.stats.documents_scored <= allowed.len() as u64,
+                "scored {} > allowed {}",
+                top.stats.documents_scored,
+                allowed.len()
+            );
+        }
+    }
+}

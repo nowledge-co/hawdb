@@ -33,8 +33,11 @@ DROP SEARCH INDEX events_text;
 
 ## Statements
 
-- `CREATE SEARCH INDEX [IF NOT EXISTS] name ON table (column) [WITH (analyzer = '...')]`.
-  The column must be `TEXT`. `analyzer` is optional and defaults to
+- `CREATE SEARCH INDEX [IF NOT EXISTS] name ON table (column) [INCLUDE (filter_col1, ...)] [WITH (analyzer = '...')]`.
+  The indexed column must be `TEXT`. Up to 8 optional `INCLUDE` filter columns
+  (`BOOLEAN`, `BIGINT`, `DECIMAL`, `TEXT`, `BYTEA`, `UUID`, `TIMESTAMP`,
+  `TIMESTAMPTZ`) may be named for exact in-index pre-filtering on `=`, `IN`,
+  and `IS NULL` predicates. `analyzer` is optional and defaults to
   `cjk_ngram`, the only analyzer in this release. Creation backfills existing
   rows in the same transaction. The index name shares the relation namespace,
   as PostgreSQL index names do. `IF NOT EXISTS` accepts an existing search
@@ -131,21 +134,29 @@ floor, so read-ahead does not undo the skipping. Reads are windows (4 to 64
 consecutive competitive blocks; 128 lengths rows) because every range read has a fixed cost that
 dominates small reads on a snapshot with a large uncheckpointed overlay.
 
-**Filters: bounded iterative over-fetch.** A `WHERE` clause cannot be decided
-from the index (the index holds no source columns), so it is applied to
-hydrated candidates in rank order. The first round ranks `4k` documents
-(`k` without a `WHERE`); when
-candidates fail `WHERE` and more are needed, the next round ranks a prefix
-four times as long (rank order is total, so each round extends the previous
-one exactly; the scan checks it) and hydration continues where it stopped.
-A prefix that would reach the queried terms' total postings ranks the whole
-match set instead. Rounds stop as soon as enough rows are accepted, or the
-match set is exhausted. The total ranking work is at most about 4/3 of the
-last round's, and nothing ranks more than the hydration needs, rounded up
-by the growth factor. A filter that
-rejects every candidate still hydrates every match; pushing filters into the
-index would need filter columns stored in it, which this release does not
-do.
+**Filters: in-index pre-filtering and bounded iterative over-fetch.** When the
+index declares `INCLUDE (col1, ...)` filter columns, top-level `WHERE`
+conjuncts of the form `col = literal/$param`, `col IN (literals/$params)`, and
+`col IS NULL` on those columns are pushed directly into `Bm25IndexScan`:
+
+- Filter dictionaries are checked first: an empty value (or unsatisfiable
+  `col = NULL` / `col IN (NULL)`) short-circuits before reading any term
+  posting blocks or hydrating any source rows.
+- Matching filter posting lists advance via monotonic leapfrog inside
+  Block-Max WAND (`Bm25Documents::next_allowed_ordinal`), skipping non-matching
+  pivots before block decoding and scoring while preserving exact BM25 top-k
+  scores.
+- When every `WHERE` conjunct is pushed into the index, no post-filter
+  `SelectionExec` or 4x over-fetch is needed (1 round with `k = needed`).
+
+Any remaining (non-pushed) `WHERE` predicates are applied to hydrated
+candidates in rank order using bounded iterative over-fetch: the first round
+ranks `4k` documents (`k` without a residual `WHERE`); when candidates fail
+`WHERE` and more are needed, the next round ranks a prefix four times as long
+(rank order is total, so each round extends the previous one exactly; the scan
+checks it) and hydration continues where it stopped. A prefix that would reach
+the upper bound on matching candidates ranks the whole match set instead.
+Rounds stop as soon as enough rows are accepted, or the match set is exhausted.
 
 **Observability.** `EXPLAIN ANALYZE` reports, on the `Bm25IndexScan` row:
 `rounds`, `final_k`, `ranked_rows`, `matched_terms` (terms present / query
@@ -270,7 +281,10 @@ are supported.
 
 ## Physical layout
 
-Layout tag `2`. Every row of the hidden relation has the primary key
+Layout tag `3` (without `INCLUDE` filter columns, backward-compatible with
+existing databases) and layout tag `4` (when `INCLUDE (...)` filter columns are
+declared, appending the filter column name list to the schema encoding). Every
+row of the hidden relation has the primary key
 `(kind BIGINT, name BYTEA, slot BIGINT)` and one `data BYTEA` payload of
 unsigned LEB128 varints (canonical spelling only; decoders refuse overlong,
 truncated or trailing bytes):
@@ -283,6 +297,9 @@ truncated or trailing bytes):
 | 3 term dictionary | term (UTF-8) | `i64::MAX` | document frequency, sealed block count, tail start, tail minimum length, tail postings |
 | 3 sealed block | term (UTF-8) | fence | posting count, first/last ordinal, maximum term frequency, postings, CRC32C |
 | 4 block bounds | term (UTF-8) | fence | last ordinal - fence, posting count, maximum frequency, minimum length, CRC32C |
+| 5 filter dictionary | encoded `(filter_col_idx, value)` | `i64::MAX` | document frequency, sealed block count, tail start, tail minimum length, tail postings |
+| 5 filter sealed block | encoded `(filter_col_idx, value)` | fence | posting count, first/last ordinal, maximum frequency (1), postings, CRC32C |
+| 6 filter block bounds | encoded `(filter_col_idx, value)` | fence | last ordinal - fence, posting count, maximum frequency (1), minimum length (1), CRC32C |
 
 - **Ordinals.** A document entering the corpus gets the next dense integer
   ordinal, in source-key order within a commit; ordinals are never reused,

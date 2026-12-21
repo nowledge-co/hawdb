@@ -17,7 +17,9 @@ use hawdb_executor::bm25::{
 };
 use hawdb_storage::relational::{
     decode_search_sealed_block, search_index_block_bounds_range, search_index_block_fence,
-    search_index_dictionary_key, search_index_length_block_range, search_index_length_block_start,
+    search_index_dictionary_key, search_index_filter_block_bounds_range,
+    search_index_filter_dictionary_key, search_index_filter_sealed_block_window,
+    search_index_length_block_range, search_index_length_block_start,
     search_index_sealed_block_window, search_index_statistics_key, SearchBlockBounds,
     SearchDocumentEntry, SearchIndexStatistics, SearchLengthBlock, SearchPosting,
     SearchTermDictionary, SEARCH_INDEX_LENGTH_BLOCK_DOCUMENTS,
@@ -82,6 +84,14 @@ pub struct SearchIndexScanEvidence {
     pub blocks_skipped: u64,
     /// Pivots whose block bounds fell below the top-k floor.
     pub block_skips: u64,
+    /// Number of WHERE conjuncts pushed into `INCLUDE` filter postings.
+    pub pushed_filters: usize,
+    /// Pivots skipped by in-index filter pre-filtering before block scoring.
+    pub filter_skips: u64,
+    /// Sealed filter posting blocks read from storage.
+    pub filter_blocks_read: u64,
+    /// Sealed filter posting blocks decoded.
+    pub filter_blocks_decoded: u64,
     pub documents_scored: u64,
     pub lengths_rows_read: u64,
     /// Candidates hydrated from the source table and checked against WHERE.
@@ -270,6 +280,352 @@ impl TermPostings {
 
     pub(super) fn sealed_blocks(&self) -> u64 {
         self.sealed_blocks
+    }
+}
+
+/// One `INCLUDE` filter value's dictionary entry and skip entries, read once
+/// per query. Reuses the same block/bounds layout as [`TermPostings`].
+pub(super) struct FilterPostings {
+    filter_key: Vec<u8>,
+    document_frequency: u64,
+    tail: Vec<SearchPosting>,
+    blocks: Vec<TermBlock>,
+}
+
+impl FilterPostings {
+    /// Loads the dictionary row and sealed block bounds for `filter_key`, or
+    /// returns `Ok(None)` when no indexed document has that value.
+    pub(super) fn load(
+        context: &ScanContext<'_>,
+        filter_key: Vec<u8>,
+        statistics: &SearchIndexStatistics,
+    ) -> Result<Option<Self>> {
+        context.checkpoint()?;
+        context.charge(1)?;
+        let Some(row) = context.runtime.read_point(
+            context.index,
+            &search_index_filter_dictionary_key(&filter_key),
+        )?
+        else {
+            return Ok(None);
+        };
+        let encoded = data(&row)?;
+        context.admit(encoded.len().saturating_mul(8))?;
+        let dictionary = SearchTermDictionary::decode(encoded).map_err(integrity)?;
+        if dictionary.document_frequency == 0
+            || dictionary.document_frequency > statistics.documents
+        {
+            return Err(corrupt(
+                "filter dictionary disagrees with corpus statistics",
+            ));
+        }
+        let blocks = usize::try_from(dictionary.sealed_blocks)
+            .unwrap_or(usize::MAX)
+            .saturating_add(1);
+        context.admit(blocks.saturating_mul(std::mem::size_of::<TermBlock>()))?;
+        let mut entries = Vec::with_capacity(blocks);
+        let mut postings = 0u64;
+        if dictionary.sealed_blocks > 0 {
+            context.runtime.visit_primary_key_range(
+                context.index,
+                &search_index_filter_block_bounds_range(&filter_key).map_err(integrity)?,
+                |row| {
+                    context.charge(1)?;
+                    let fence = search_index_block_fence(row.value(2)?).map_err(integrity)?;
+                    let bounds =
+                        SearchBlockBounds::decode(fence, data(&row)?).map_err(integrity)?;
+                    if entries.len() as u64 >= dictionary.sealed_blocks
+                        || entries.last().is_some_and(|previous: &TermBlock| {
+                            previous.bounds.last >= fence || previous.fence >= fence
+                        })
+                        || bounds.last >= dictionary.tail_start
+                        || (entries.is_empty() && fence != 0)
+                    {
+                        return Err(corrupt("filter block bounds are out of order"));
+                    }
+                    postings = postings.saturating_add(bounds.count);
+                    entries.push(TermBlock {
+                        fence,
+                        bounds,
+                        tail: false,
+                    });
+                    Ok(true)
+                },
+            )?;
+            if entries.len() as u64 != dictionary.sealed_blocks {
+                return Err(corrupt(
+                    "filter block bounds disagree with their dictionary",
+                ));
+            }
+        }
+        if let Some(last) = dictionary.tail.last() {
+            entries.push(TermBlock {
+                fence: dictionary.tail_start,
+                bounds: SearchBlockBounds {
+                    last: last.ordinal,
+                    count: dictionary.tail.len() as u64,
+                    max_frequency: 1,
+                    min_length: dictionary.tail_min_length,
+                },
+                tail: true,
+            });
+            postings = postings.saturating_add(dictionary.tail.len() as u64);
+        }
+        if postings != dictionary.document_frequency {
+            return Err(corrupt(
+                "filter postings disagree with their document frequency",
+            ));
+        }
+        Ok(Some(Self {
+            filter_key,
+            document_frequency: dictionary.document_frequency,
+            tail: dictionary.tail,
+            blocks: entries,
+        }))
+    }
+
+    pub(super) fn document_frequency(&self) -> u64 {
+        self.document_frequency
+    }
+}
+
+/// Monotonic forward cursor over one [`FilterPostings`] ordinal list.
+struct FilterCursor<'a> {
+    context: &'a ScanContext<'a>,
+    postings: &'a FilterPostings,
+    hint: usize,
+    exhausted: bool,
+    current: Option<u64>,
+    loaded: Option<usize>,
+    decoded: Vec<SearchPosting>,
+    decoded_bytes: usize,
+    offset: usize,
+    ahead: VecDeque<(usize, Vec<u8>)>,
+    ahead_bytes: usize,
+    window: usize,
+}
+
+impl<'a> FilterCursor<'a> {
+    fn new(context: &'a ScanContext<'a>, postings: &'a FilterPostings) -> Self {
+        Self {
+            context,
+            postings,
+            hint: 0,
+            exhausted: false,
+            current: None,
+            loaded: None,
+            decoded: Vec::new(),
+            decoded_bytes: 0,
+            offset: 0,
+            ahead: VecDeque::new(),
+            ahead_bytes: 0,
+            window: 1,
+        }
+    }
+
+    fn block_index(&mut self, target: u64) -> Option<usize> {
+        let blocks = &self.postings.blocks;
+        while self.hint < blocks.len()
+            && (blocks[self.hint].bounds.count == 0 || blocks[self.hint].bounds.last < target)
+        {
+            self.hint += 1;
+        }
+        (self.hint < blocks.len()).then_some(self.hint)
+    }
+
+    fn payload(&mut self, index: usize) -> Result<Vec<u8>> {
+        while self.ahead.front().is_some_and(|(ahead, _)| *ahead < index) {
+            let (_, skipped) = self.ahead.pop_front().expect("front exists");
+            self.ahead_bytes -= skipped.len();
+            self.context.release(skipped.len());
+        }
+        if let Some((ahead, _)) = self.ahead.front()
+            && *ahead == index
+        {
+            let (_, payload) = self.ahead.pop_front().expect("front exists");
+            self.ahead_bytes -= payload.len();
+            return Ok(payload);
+        }
+        for (_, stale) in self.ahead.drain(..) {
+            self.context.release(stale.len());
+        }
+        self.ahead_bytes = 0;
+        self.window = if self.loaded.is_some_and(|loaded| loaded + 1 == index) {
+            (self.window * 2).min(MAX_BLOCK_READAHEAD)
+        } else {
+            MIN_BLOCK_READAHEAD
+        };
+        let blocks = &self.postings.blocks;
+        let last = index
+            + blocks[index + 1..]
+                .iter()
+                .take(self.window.saturating_sub(1))
+                .take_while(|block| !block.tail && block.bounds.count > 0)
+                .count();
+        let mut found = None;
+        let mut expected = index;
+        let context = self.context;
+        let mut ahead = Vec::new();
+        context.runtime.visit_primary_key_range(
+            context.index,
+            &search_index_filter_sealed_block_window(
+                &self.postings.filter_key,
+                blocks[index].fence,
+                blocks[last].fence,
+            )
+            .map_err(integrity)?,
+            |row| {
+                let fence = search_index_block_fence(row.value(2)?).map_err(integrity)?;
+                if expected > last || blocks[expected].fence != fence {
+                    return Err(corrupt("filter sealed blocks disagree with their bounds"));
+                }
+                context.charge(blocks[expected].bounds.count.max(1))?;
+                let payload = data(&row)?;
+                context.admit(payload.len())?;
+                let mut evidence = context.evidence.borrow_mut();
+                evidence.filter_blocks_read = evidence.filter_blocks_read.saturating_add(1);
+                if expected == index {
+                    found = Some(payload.to_vec());
+                } else {
+                    ahead.push((expected, payload.to_vec()));
+                }
+                expected += 1;
+                Ok(true)
+            },
+        )?;
+        if expected != last + 1 {
+            return Err(corrupt("filter sealed block is missing"));
+        }
+        for (block, payload) in ahead {
+            self.ahead_bytes += payload.len();
+            self.ahead.push_back((block, payload));
+        }
+        found.ok_or_else(|| corrupt("filter sealed block is missing"))
+    }
+
+    fn load(&mut self, index: usize) -> Result<()> {
+        if self.loaded == Some(index) {
+            return Ok(());
+        }
+        self.context.checkpoint()?;
+        let block = self.postings.blocks[index];
+        let count = usize::try_from(block.bounds.count).unwrap_or(usize::MAX);
+        let bytes = count.saturating_mul(std::mem::size_of::<SearchPosting>());
+        self.context.admit(bytes)?;
+        self.context.release(self.decoded_bytes);
+        self.decoded_bytes = bytes;
+        self.decoded.clear();
+        self.offset = 0;
+        if block.tail {
+            self.decoded.extend_from_slice(&self.postings.tail);
+        } else {
+            let payload = self.payload(index)?;
+            let decoded = decode_search_sealed_block(block.fence, &payload, &mut self.decoded);
+            self.context.release(payload.len());
+            decoded.map_err(integrity)?;
+            if !block.bounds.describes(block.fence, &self.decoded) {
+                return Err(corrupt("filter block disagrees with its bounds"));
+            }
+            let mut evidence = self.context.evidence.borrow_mut();
+            evidence.filter_blocks_decoded = evidence.filter_blocks_decoded.saturating_add(1);
+        }
+        self.loaded = Some(index);
+        Ok(())
+    }
+
+    /// Smallest ordinal `>= target` in this filter posting list, or `None`.
+    fn next_at_or_after(&mut self, target: u64) -> Result<Option<u64>> {
+        if self.exhausted {
+            return Ok(None);
+        }
+        if let Some(current) = self.current
+            && current >= target
+        {
+            return Ok(Some(current));
+        }
+        let Some(index) = self.block_index(target) else {
+            self.exhausted = true;
+            self.current = None;
+            return Ok(None);
+        };
+        self.load(index)?;
+        let rel = self.decoded[self.offset..].partition_point(|posting| posting.ordinal < target);
+        self.offset += rel;
+        let posting = self
+            .decoded
+            .get(self.offset)
+            .ok_or_else(|| corrupt("filter block bounds overstate its last posting"))?;
+        self.current = Some(posting.ordinal);
+        Ok(self.current)
+    }
+}
+
+impl Drop for FilterCursor<'_> {
+    fn drop(&mut self) {
+        self.context
+            .release(self.decoded_bytes.saturating_add(self.ahead_bytes));
+    }
+}
+
+/// Disjunction over one or more values of one filter column (`=` or `IN`).
+struct FilterDisjunction<'a> {
+    cursors: Vec<FilterCursor<'a>>,
+}
+
+impl<'a> FilterDisjunction<'a> {
+    fn next_at_or_after(&mut self, target: u64) -> Result<Option<u64>> {
+        let mut best: Option<u64> = None;
+        for cursor in &mut self.cursors {
+            if let Some(ord) = cursor.next_at_or_after(target)? {
+                if ord == target {
+                    return Ok(Some(target));
+                }
+                best = Some(best.map_or(ord, |current| current.min(ord)));
+            }
+        }
+        Ok(best)
+    }
+}
+
+/// Conjunction of pushed filter clauses evaluated via monotonic leapfrog.
+struct IndexFilter<'a> {
+    clauses: Vec<FilterDisjunction<'a>>,
+}
+
+impl<'a> IndexFilter<'a> {
+    fn new(context: &'a ScanContext<'a>, filter_clauses: &'a [Vec<FilterPostings>]) -> Self {
+        let clauses = filter_clauses
+            .iter()
+            .map(|disjunction| FilterDisjunction {
+                cursors: disjunction
+                    .iter()
+                    .map(|postings| FilterCursor::new(context, postings))
+                    .collect(),
+            })
+            .collect();
+        Self { clauses }
+    }
+
+    fn next_allowed_ordinal(&mut self, mut target: u64) -> Result<Option<u64>> {
+        if self.clauses.is_empty() {
+            return Ok(Some(target));
+        }
+        loop {
+            let mut matched = true;
+            for clause in &mut self.clauses {
+                let Some(next) = clause.next_at_or_after(target)? else {
+                    return Ok(None);
+                };
+                if next > target {
+                    target = next;
+                    matched = false;
+                    break;
+                }
+            }
+            if matched {
+                return Ok(Some(target));
+            }
+        }
     }
 }
 
@@ -521,22 +877,30 @@ impl Bm25PostingCursor for IndexCursor<'_> {
     }
 }
 
-/// Document lengths and keys, read in forward windows of lengths rows.
+/// Document lengths and keys, read in forward windows of lengths rows,
+/// optionally paired with an in-index [`IndexFilter`] for WAND pre-filtering.
 pub(super) struct IndexDocuments<'a> {
     context: &'a ScanContext<'a>,
     rows: Vec<(u64, SearchLengthBlock, usize)>,
     rows_bytes: usize,
+    filter: Option<IndexFilter<'a>>,
 }
 
 impl<'a> IndexDocuments<'a> {
-    pub(super) fn new(context: &'a ScanContext<'a>) -> Result<Self> {
+    pub(super) fn new(
+        context: &'a ScanContext<'a>,
+        filter_clauses: &'a [Vec<FilterPostings>],
+    ) -> Result<Self> {
         let capacity = LENGTHS_WINDOW as usize;
         let rows_bytes = capacity * std::mem::size_of::<(u64, SearchLengthBlock, usize)>();
         context.admit(rows_bytes)?;
+        let filter =
+            (!filter_clauses.is_empty()).then(|| IndexFilter::new(context, filter_clauses));
         Ok(Self {
             context,
             rows: Vec::with_capacity(capacity),
             rows_bytes,
+            filter,
         })
     }
 
@@ -627,6 +991,13 @@ impl Bm25Documents for IndexDocuments<'_> {
     fn release(&mut self, bytes: usize) {
         self.context.release(bytes);
     }
+
+    fn next_allowed_ordinal(&mut self, ordinal: u64) -> Result<Option<u64>> {
+        match &mut self.filter {
+            Some(filter) => filter.next_allowed_ordinal(ordinal),
+            None => Ok(Some(ordinal)),
+        }
+    }
 }
 
 /// Exact top-`k` of the loaded terms through the shared Block-Max WAND
@@ -634,6 +1005,7 @@ impl Bm25Documents for IndexDocuments<'_> {
 pub(super) fn rank_top_k(
     context: &ScanContext<'_>,
     terms: &[TermPostings],
+    filter_clauses: &[Vec<FilterPostings>],
     average_length: f64,
     k: usize,
 ) -> Result<Vec<Bm25Hit>> {
@@ -645,7 +1017,7 @@ pub(super) fn rank_top_k(
             max_bound: postings.max_bound,
         })
         .collect::<Vec<_>>();
-    let mut documents = IndexDocuments::new(context)?;
+    let mut documents = IndexDocuments::new(context, filter_clauses)?;
     let top = block_max_wand(&mut cursors, average_length, k, &mut documents)?;
     let mut evidence = context.evidence.borrow_mut();
     evidence.rounds += 1;
@@ -656,6 +1028,7 @@ pub(super) fn rank_top_k(
         .documents_scored
         .saturating_add(top.stats.documents_scored);
     evidence.block_skips = evidence.block_skips.saturating_add(top.stats.block_skips);
+    evidence.filter_skips = evidence.filter_skips.saturating_add(top.stats.filter_skips);
     evidence.terminated_early |= top.stats.terminated_early;
     evidence.blocks_skipped = (evidence.blocks_total.saturating_mul(evidence.rounds as u64))
         .saturating_sub(evidence.blocks_read);

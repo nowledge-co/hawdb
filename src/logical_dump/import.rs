@@ -283,6 +283,21 @@ fn validate_search_indexes(schema: &Schema, tables: &BTreeSet<&str>) -> Result<(
                     index.name, table.name, index.column
                 )));
             }
+            let mut seen_filters = BTreeSet::new();
+            for filter_column in &index.filter_columns {
+                if filter_column == &index.column
+                    || !seen_filters.insert(filter_column.as_str())
+                    || !table
+                        .columns
+                        .iter()
+                        .any(|column| &column.name == filter_column)
+                {
+                    return Err(malformed(format!(
+                        "search index {} names invalid or duplicate INCLUDE column {}.{}",
+                        index.name, table.name, filter_column
+                    )));
+                }
+            }
         }
     }
     Ok(())
@@ -1061,11 +1076,23 @@ impl Target {
     fn create_search_indexes(&mut self, tables: &[Table]) -> Result<()> {
         for table in application_tables(tables) {
             for index in &table.search_indexes {
+                let include_clause = if index.filter_columns.is_empty() {
+                    String::new()
+                } else {
+                    let columns = index
+                        .filter_columns
+                        .iter()
+                        .map(|column| quote_identifier(column))
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    format!(" INCLUDE ({columns})")
+                };
                 let sql = format!(
-                    "CREATE SEARCH INDEX {} ON {} ({}) WITH (analyzer = {})",
+                    "CREATE SEARCH INDEX {} ON {} ({}){} WITH (analyzer = {})",
                     quote_identifier(&index.name),
                     quote_identifier(&table.name),
                     quote_identifier(&index.column),
+                    include_clause,
                     sql_string(&index.analyzer)
                 );
                 self.sql(&sql, &[])?;

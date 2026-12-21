@@ -627,3 +627,285 @@ fn search_index_source_writers_take_row_footprints_and_readers_the_source_domain
         .unwrap();
     reader.commit().unwrap();
 }
+
+#[test]
+fn search_index_include_filter_columns_pre_filter_wand_and_persist() {
+    let path = unique_test_dir("search_index_include_filter");
+    let mut db = Database::open(&path).unwrap();
+    db.query_sql(
+        "CREATE TABLE docs (
+            id BIGINT PRIMARY KEY,
+            stream TEXT NOT NULL,
+            tenant TEXT,
+            seq BIGINT NOT NULL,
+            score_extra DOUBLE PRECISION,
+            body TEXT
+        )",
+    )
+    .unwrap();
+    // DDL validation guards for INCLUDE filter columns.
+    for (sql, expected) in [
+        (
+            "CREATE SEARCH INDEX bad ON docs (body) INCLUDE (body)",
+            "cannot repeat the indexed text column",
+        ),
+        (
+            "CREATE SEARCH INDEX bad ON docs (body) INCLUDE (stream, stream)",
+            "duplicate search index INCLUDE column",
+        ),
+        (
+            "CREATE SEARCH INDEX bad ON docs (body) INCLUDE (missing_col)",
+            "missing_col",
+        ),
+        (
+            "CREATE SEARCH INDEX bad ON docs (body) INCLUDE (score_extra)",
+            "unsupported filter type",
+        ),
+    ] {
+        let error = db.query_sql(sql).unwrap_err().to_string();
+        assert!(error.contains(expected), "{sql}: {error}");
+    }
+    // Create both an unfiltered index (Layout 3 oracle) and a filtered index (Layout 4).
+    db.query_sql("CREATE SEARCH INDEX docs_plain ON docs (body) WITH (analyzer = 'cjk_ngram')")
+        .unwrap();
+    db.query_sql(
+        "CREATE SEARCH INDEX docs_filtered ON docs (body) INCLUDE (stream, tenant) WITH (analyzer = 'cjk_ngram')",
+    )
+    .unwrap();
+
+    // Populate > 512 rows so both term and filter posting lists flush multiple sealed blocks.
+    let mut values = Vec::new();
+    for id in 0..600i64 {
+        let stream = match id % 20 {
+            0 => "rare",
+            1..=10 => "common",
+            _ => "other",
+        };
+        let tenant = match id % 7 {
+            0 => "NULL".to_owned(),
+            1 | 2 => "'t1'".to_owned(),
+            _ => "'t2'".to_owned(),
+        };
+        let body = if id % 29 == 0 {
+            "NULL".to_owned()
+        } else {
+            let extra = "filler ".repeat((id % 9) as usize);
+            format!("'deploy failed {extra} doc{id}'")
+        };
+        values.push(format!("({id}, '{stream}', {tenant}, {id}, 1.5, {body})"));
+    }
+    for chunk in values.chunks(100) {
+        db.query_sql(&format!(
+            "INSERT INTO docs (id, stream, tenant, seq, score_extra, body) VALUES {}",
+            chunk.join(", ")
+        ))
+        .unwrap();
+    }
+
+    let query_pairs = |db: &mut Database, sql: &str, params: &[Value]| -> Vec<(i64, f64)> {
+        db.query_sql_with_params(sql, params)
+            .unwrap()
+            .rows
+            .iter()
+            .map(|row| {
+                let (Value::Int(id), Value::Float(score)) = (&row["id"], &row["score"]) else {
+                    panic!("unexpected row {row:?}");
+                };
+                (*id, *score)
+            })
+            .collect()
+    };
+
+    // 1. Reject-all filter (`stream = 's3'`): 0 rounds, 0 term blocks read, 0 hydrated rows.
+    let empty_sql =
+        "SELECT id, score FROM text_search('docs_filtered', 'deploy failed', top_k => 10) WHERE stream = 's3'";
+    assert!(query_pairs(&mut db, empty_sql, &[]).is_empty());
+    let empty_ev = scan_evidence(&mut db, empty_sql, &[]);
+    assert_eq!(number(&empty_ev, "rounds"), 0, "{empty_ev:?}");
+    assert_eq!(number(&empty_ev, "blocks_read"), 0, "{empty_ev:?}");
+    assert_eq!(number(&empty_ev, "blocks_decoded"), 0, "{empty_ev:?}");
+    assert_eq!(number(&empty_ev, "documents_scored"), 0, "{empty_ev:?}");
+
+    // 2. Selective single-column equality (`stream = 'rare'`): bit-exact vs plain index,
+    // 1 round, no 4x over-fetch, no SelectionExec in EXPLAIN, filter_skips > 0.
+    let plain_rare = query_pairs(
+        &mut db,
+        "SELECT id, score FROM text_search('docs_plain', 'deploy failed', top_k => 5) WHERE stream = 'rare'",
+        &[],
+    );
+    let filtered_rare_sql =
+        "SELECT id, score FROM text_search('docs_filtered', 'deploy failed', top_k => 5) WHERE stream = $1";
+    let filtered_rare = query_pairs(&mut db, filtered_rare_sql, &[Value::String("rare".into())]);
+    assert_eq!(filtered_rare.len(), 5);
+    assert_bit_exact(&filtered_rare, &plain_rare, "stream = 'rare'");
+    // Reversed equality (`'rare' = stream`) also pushes down identically.
+    let reversed_rare = query_pairs(
+        &mut db,
+        "SELECT id, score FROM text_search('docs_filtered', 'deploy failed', top_k => 5) WHERE 'rare' = stream",
+        &[],
+    );
+    assert_bit_exact(&reversed_rare, &plain_rare, "'rare' = stream");
+    let rare_explain = db
+        .query_sql_with_params(
+            &format!("EXPLAIN {filtered_rare_sql}"),
+            &[Value::String("rare".into())],
+        )
+        .unwrap();
+    assert!(
+        rare_explain
+            .rows
+            .iter()
+            .all(|row| !matches!(&row["id"], Value::String(id) if id.contains("SelectionExec"))),
+        "fully pushed filter should not emit post-filter SelectionExec: {:?}",
+        rare_explain.rows
+    );
+    let rare_ev = scan_evidence(&mut db, filtered_rare_sql, &[Value::String("rare".into())]);
+    assert_eq!(number(&rare_ev, "rounds"), 1, "{rare_ev:?}");
+    assert_eq!(number(&rare_ev, "final_k"), 5, "{rare_ev:?}");
+    assert_eq!(number(&rare_ev, "pushed_filters"), 1, "{rare_ev:?}");
+    assert!(number(&rare_ev, "filter_skips") > 0, "{rare_ev:?}");
+
+    // 3. Disjunction (`IN`) with missing value & NULL, `IS NULL`, and compound `AND`.
+    for (label, where_clause) in [
+        ("in_list", "stream IN ('rare', 'other', 'missing', NULL)"),
+        ("is_null", "tenant IS NULL"),
+        ("compound_and", "stream = 'rare' AND tenant = 't1'"),
+        ("mixed_residual", "stream = 'rare' AND seq > 200"),
+    ] {
+        let plain = query_pairs(
+            &mut db,
+            &format!(
+                "SELECT id, score FROM text_search('docs_plain', 'deploy failed', top_k => 8) WHERE {where_clause}"
+            ),
+            &[],
+        );
+        let filtered_sql = format!(
+            "SELECT id, score FROM text_search('docs_filtered', 'deploy failed', top_k => 8) WHERE {where_clause}"
+        );
+        let filtered = query_pairs(&mut db, &filtered_sql, &[]);
+        assert!(!filtered.is_empty(), "{label} should match rows");
+        assert_bit_exact(&filtered, &plain, label);
+        let ev = scan_evidence(&mut db, &filtered_sql, &[]);
+        if label != "mixed_residual" {
+            assert_eq!(number(&ev, "rounds"), 1, "{label}: {ev:?}");
+        }
+    }
+
+    // 4. Unsatisfiable `= NULL` / `IN (NULL)` returns 0 rows without decoding blocks,
+    // while invalid column names still fail semantic binding.
+    for unsatisfiable in ["stream = NULL", "stream IN (NULL)"] {
+        let sql = format!(
+            "SELECT id, score FROM text_search('docs_filtered', 'deploy', top_k => 5) WHERE {unsatisfiable}"
+        );
+        assert!(query_pairs(&mut db, &sql, &[]).is_empty());
+        let ev = scan_evidence(&mut db, &sql, &[]);
+        assert_eq!(number(&ev, "rounds"), 0, "{unsatisfiable}: {ev:?}");
+        assert_eq!(number(&ev, "blocks_decoded"), 0, "{unsatisfiable}: {ev:?}");
+    }
+    assert!(db
+        .query_sql(
+            "SELECT absent FROM text_search('docs_filtered', 'deploy', top_k => 5) WHERE stream = NULL"
+        )
+        .is_err());
+
+    // 5. Filter-only UPDATE (text unchanged), text NULL <-> non-NULL transitions, and DELETEs.
+    db.query_sql("UPDATE docs SET stream = 'migrated', tenant = 't_new' WHERE id IN (1, 2, 3)")
+        .unwrap();
+    db.query_sql("UPDATE docs SET body = NULL WHERE id = 20")
+        .unwrap();
+    db.query_sql("DELETE FROM docs WHERE id IN (40, 60)")
+        .unwrap();
+    for where_clause in [
+        "stream = 'migrated'",
+        "stream = 'migrated' AND tenant = 't_new'",
+        "stream = 'rare'",
+        "stream = 'common'",
+    ] {
+        let plain = query_pairs(
+            &mut db,
+            &format!(
+                "SELECT id, score FROM text_search('docs_plain', 'deploy failed', top_k => 15) WHERE {where_clause}"
+            ),
+            &[],
+        );
+        let filtered = query_pairs(
+            &mut db,
+            &format!(
+                "SELECT id, score FROM text_search('docs_filtered', 'deploy failed', top_k => 15) WHERE {where_clause}"
+            ),
+            &[],
+        );
+        assert_bit_exact(&filtered, &plain, &format!("after dml: {where_clause}"));
+    }
+
+    // 6. Verify pg_indexes DDL, WAL replay reopen, and checkpoint + reopen.
+    let check_pg_indexes = |db: &mut Database| {
+        let defs = db
+            .query_sql(
+                "SELECT indexname, indexdef FROM pg_indexes WHERE tablename = 'docs' ORDER BY indexname",
+            )
+            .unwrap();
+        let filtered_def = defs
+            .rows
+            .iter()
+            .find(|r| r["indexname"] == Value::String("docs_filtered".into()))
+            .expect("docs_filtered in pg_indexes");
+        assert_eq!(
+            filtered_def["indexdef"],
+            Value::String(
+                "CREATE SEARCH INDEX \"docs_filtered\" ON public.\"docs\" (\"body\") INCLUDE (\"stream\", \"tenant\") WITH (analyzer = 'cjk_ngram')"
+                    .into()
+            )
+        );
+    };
+    check_pg_indexes(&mut db);
+    let expected_migrated = query_pairs(
+        &mut db,
+        "SELECT id, score FROM text_search('docs_filtered', 'deploy failed', top_k => 10) WHERE stream = 'migrated'",
+        &[],
+    );
+    drop(db);
+    // Reopen from WAL replay.
+    let mut reopened = Database::open(&path).unwrap();
+    check_pg_indexes(&mut reopened);
+    assert_bit_exact(
+        &query_pairs(
+            &mut reopened,
+            "SELECT id, score FROM text_search('docs_filtered', 'deploy failed', top_k => 10) WHERE stream = 'migrated'",
+            &[],
+        ),
+        &expected_migrated,
+        "after WAL reopen",
+    );
+    // Checkpoint and reopen again.
+    reopened.checkpoint().unwrap();
+    drop(reopened);
+    let mut checkpointed = Database::open(&path).unwrap();
+    check_pg_indexes(&mut checkpointed);
+    assert_bit_exact(
+        &query_pairs(
+            &mut checkpointed,
+            "SELECT id, score FROM text_search('docs_filtered', 'deploy failed', top_k => 10) WHERE stream = 'migrated'",
+            &[],
+        ),
+        &expected_migrated,
+        "after checkpoint reopen",
+    );
+
+    // 7. Deleting every row leaves the filtered index completely empty.
+    checkpointed
+        .query_sql("DELETE FROM docs WHERE id >= 0")
+        .unwrap();
+    assert_eq!(
+        checkpointed
+            .runtime
+            .get()
+            .unwrap()
+            .store
+            .relational_state()
+            .row_count("docs_filtered"),
+        0
+    );
+    drop(checkpointed);
+    std::fs::remove_dir_all(&path).unwrap();
+}

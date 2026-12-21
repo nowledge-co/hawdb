@@ -374,6 +374,7 @@ fn search_index_definitions_round_trip_and_refuse_unknown_analyzers_and_layouts(
         search: Some(SearchIndexSpec {
             column: "search_body_column".into(),
             analyzer: SearchIndexAnalyzer::CjkNgram,
+            filter_columns: vec![],
         }),
     }
     .table_schema("events_text".into(), &base)
@@ -448,4 +449,100 @@ fn search_index_definitions_round_trip_and_refuse_unknown_analyzers_and_layouts(
         mutate(&mut checkpoint);
         verify_checkpoint(&checkpoint, &expected);
     }
+}
+
+#[test]
+fn search_index_filtered_layout_4_round_trips_and_refuses_unknown_or_empty_filter_list() {
+    use crate::relational::{SearchIndexAnalyzer, SearchIndexSpec};
+    let column = |name: &str, scalar_type| RelationalColumnSchema {
+        name: name.into(),
+        scalar_type,
+        nullable: true,
+        default: None,
+    };
+    let base = RelationalTableSchema {
+        name: "events".into(),
+        columns: vec![
+            RelationalColumnSchema {
+                nullable: false,
+                ..column("id", RelationalScalarType::BigInt)
+            },
+            column("stream", RelationalScalarType::Text),
+            column("search_body_column", RelationalScalarType::Text),
+        ],
+        primary_key: vec!["id".into()],
+        unique_constraints: vec![],
+        foreign_keys: vec![],
+        indexes: vec![],
+        materialized_view: None,
+    };
+    let index = MaterializedViewDefinition {
+        source: "events".into(),
+        columns: vec![],
+        group_by: vec![],
+        filter: None,
+        search: Some(SearchIndexSpec {
+            column: "search_body_column".into(),
+            analyzer: SearchIndexAnalyzer::CjkNgram,
+            filter_columns: vec!["stream".into()],
+        }),
+    }
+    .table_schema("events_filtered".into(), &base)
+    .unwrap();
+    let transaction = RelationalTransaction {
+        writes: vec![
+            RelationalWrite::CreateTable(base),
+            RelationalWrite::CreateTable(index.clone()),
+            RelationalWrite::Insert {
+                table: "events".into(),
+                rows: vec![RelationalRow::new(vec![
+                    RelationalValue::BigInt(1),
+                    RelationalValue::Text("s0".into()),
+                    RelationalValue::Text("数据库 search".into()),
+                ])],
+                mode: RelationalInsertMode::Error,
+            },
+        ],
+    };
+    let state = RelationalState::default()
+        .stage_transaction(transaction.clone(), Default::default(), Default::default())
+        .unwrap();
+    // 6 term dictionary rows + 1 filter dictionary row (stream='s0') + document + lengths + stats.
+    assert_eq!(state.row_count("events_filtered"), 10);
+    let wal = encode_relational_wal_batch(1, &transaction).unwrap();
+    assert_eq!(
+        decode_relational_wal_batch(&wal, RelationalDecodeLimits::wal())
+            .unwrap()
+            .transaction,
+        transaction
+    );
+    let checkpoint = encode_relational_checkpoint(1, &state).unwrap();
+    let decoded = decode_relational_checkpoint(&checkpoint, RelationalDecodeLimits::checkpoint())
+        .unwrap()
+        .state;
+    assert_eq!(decoded.table_schema("events_filtered"), Some(&index));
+    assert_eq!(
+        decoded.rows("events_filtered").collect::<Vec<_>>(),
+        state.rows("events_filtered").collect::<Vec<_>>()
+    );
+    // Verify layout tag is 4 and unknown tag 255 is refused.
+    let expected = StorageFormatError::UnsupportedFeature {
+        format: "relational schema",
+        feature: "search index layout",
+        tag: 255,
+    };
+    let mut mutated = checkpoint.clone();
+    let name = b"search_body_column";
+    let offset = mutated
+        .windows(name.len())
+        .rposition(|bytes| bytes == name)
+        .unwrap()
+        + name.len()
+        + 1;
+    assert_eq!(mutated[offset], 4);
+    mutated[offset] = 255;
+    let digest = integrity_digest(&mutated[HEADER_BYTES..]);
+    mutated[28..32].copy_from_slice(&digest.crc32c.get().to_le_bytes());
+    mutated[32..64].copy_from_slice(digest.sha256.as_bytes());
+    verify_checkpoint(&mutated, &expected);
 }

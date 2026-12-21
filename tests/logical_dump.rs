@@ -1592,6 +1592,71 @@ fn search_index_round_trip_rebuilds_the_same_ranking() {
     assert_eq!(dump_content(&again), dump_content(&dump));
 }
 
+#[test]
+fn search_index_include_filter_columns_round_trip_through_logical_dump() {
+    let temp = TempDir::new("search_index_include_dump");
+    let source_path = temp.path().join("source");
+    let mut source = HawDBEmbedded::open(&source_path).unwrap();
+    sql(
+        &mut source,
+        "CREATE TABLE docs (id BIGINT PRIMARY KEY, stream TEXT NOT NULL, body TEXT)",
+    );
+    sql(
+        &mut source,
+        "CREATE SEARCH INDEX docs_body_filtered ON docs (body) INCLUDE (stream) WITH (analyzer = 'cjk_ngram')",
+    );
+    for id in 0..20i64 {
+        let stream = if id % 3 == 0 { "s0" } else { "s1" };
+        sql_params(
+            &mut source,
+            "INSERT INTO docs (id, stream, body) VALUES ($1, $2, $3)",
+            vec![
+                Value::Int(id),
+                Value::String(stream.into()),
+                Value::String(format!("deploy database search doc{id}")),
+            ],
+        );
+    }
+    let dump = temp.path().join("dump");
+    source
+        .export_logical_dump_with_options(&dump, &small_pages())
+        .unwrap();
+    let schema: serde_json::Value =
+        serde_json::from_slice(&fs::read(dump.join("schema.json")).unwrap()).unwrap();
+    let docs = schema["tables"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|table| table["name"] == "docs")
+        .unwrap();
+    assert_eq!(
+        docs["search_indexes"],
+        serde_json::json!([
+            {
+                "name": "docs_body_filtered",
+                "column": "body",
+                "analyzer": "cjk_ngram",
+                "filter_columns": ["stream"]
+            }
+        ])
+    );
+    let imported_path = temp.path().join("imported");
+    Database::import_logical_dump_with_options(&dump, &imported_path, &small_pages()).unwrap();
+    let mut imported = HawDBEmbedded::open(&imported_path).unwrap();
+    assert_eq!(
+        rows(
+            &mut imported,
+            "SELECT indexname, indexdef FROM pg_indexes WHERE tablename = 'docs' ORDER BY indexname"
+        ),
+        rows(
+            &mut source,
+            "SELECT indexname, indexdef FROM pg_indexes WHERE tablename = 'docs' ORDER BY indexname"
+        )
+    );
+    let query = "SELECT id, score FROM text_search('docs_body_filtered', 'deploy database', top_k => 10) WHERE stream = 's0' ORDER BY score DESC, id";
+    assert_eq!(rows(&mut imported, query), rows(&mut source, query));
+}
+
 /// A dump written by format 1, checked in. Every later release must import it
 /// unchanged; this is the forward-compatibility contract of
 /// docs/LOGICAL_DUMP.md.
