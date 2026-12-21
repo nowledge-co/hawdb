@@ -1,7 +1,7 @@
 # Vector index Cypher EXPLAIN metric reporting
 
 Owner: `api::vector_index::build::tests::vector_index_cypher_explain_uses_the_pinned_metric`, `api::vector_index::build::tests::vector_index_cypher_external_explain_uses_the_pinned_metric`
-Lane: Existing root `hawdb` general unit test lane (`//:hawdb_unit_fast_tests`, `ci/skein-bazel-test-root`); default and all-feature native library tests.
+Lane: Existing root `hawdb` general unit test lane (`//:hawdb_unit_fast_tests`, `Linux / root`); default and all-feature native library tests.
 Replay: `cargo test --locked -p hawdb --lib vector_index_cypher_explain -- --test-threads=1`
 
 Covers bound and unbound Cypher `EXPLAIN` metric reporting for `VectorIndexScan`

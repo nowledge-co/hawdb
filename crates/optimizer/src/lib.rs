@@ -126,3 +126,23 @@ pub use hawdb_cascades::qualification::{
 pub use hawdb_cascades::qualification::{
     verify_optimizer_rule_assertions, OptimizerRuleAssertion, OptimizerRuleAssertionError,
 };
+
+#[cfg(test)]
+mod tests {
+    use super::{PlanCost, PlanCostBreakdown, PlanCostWeights, DEFAULT_PLAN_COST_WEIGHTS};
+
+    #[test]
+    fn facade_preserves_cardinality_and_raw_work_when_rescoring() {
+        let work = PlanCostBreakdown::new(0, 3, 5, 7, 11);
+        let alternate = work.score_with_weights(PlanCostWeights::new(1, 4, 2, 1));
+        assert_eq!(alternate.estimated_rows, 1);
+        assert_eq!(alternate.cost, 48);
+
+        let baseline = PlanCost {
+            estimated_rows: 1,
+            cost: 31,
+        };
+        assert_eq!(work.score_with_weights(DEFAULT_PLAN_COST_WEIGHTS), baseline);
+        assert_eq!(PlanCostBreakdown::from_scalar(baseline).cost, baseline.cost);
+    }
+}
