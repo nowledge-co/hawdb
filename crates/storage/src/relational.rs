@@ -40,6 +40,10 @@ pub use index_range::{RelationalIndexBound, RelationalIndexBounds};
 pub(crate) use index_shadow::{
     IndexReadAdmission, IndexReadCharge, IndexReadObserver, IndexReadPreflightError,
 };
+pub(crate) use materialized_view::{
+    decode_search_document_ordinal, search_index_bounds_key, search_index_bounds_upper_key,
+    search_index_document_key, search_index_sealed_block_key, SparseSearchIndexHydrationTarget,
+};
 pub use materialized_view::{
     decode_search_sealed_block, decode_search_sealed_block_header, search_index_block_bounds_range,
     search_index_block_fence, search_index_dictionary_key, search_index_length_block_key,
@@ -1194,6 +1198,10 @@ impl RelationalSparseWorkspaceBuilder {
 
     pub fn contains(&self, access: &RelationalReplayAccess) -> bool {
         self.rows.contains_key(access)
+    }
+
+    pub(crate) fn get(&self, access: &RelationalReplayAccess) -> Option<&RelationalRow> {
+        self.rows.get(access).and_then(Option::as_ref)
     }
 
     pub fn len(&self) -> usize {
@@ -3139,7 +3147,7 @@ impl RelationalState {
         let mut row_counts = BTreeMap::new();
         let mut total_rows = 0usize;
         for table in &manifest.tables {
-            if table.schema.materialized_view.is_some() {
+            if table.schema.materialized_view.is_some() && table.schema.search_index().is_none() {
                 return Err(RelationalError::Admission("materialized views require resident relational rows; authoritative out-of-core storage is unsupported".into()));
             }
             if table.last_row_id < 0
@@ -3394,6 +3402,7 @@ impl RelationalState {
             replay_access,
             primary_key_changes,
             mutation_outcomes,
+            ..
         } = apply_transaction_inner(
             self,
             transaction,
@@ -4474,6 +4483,64 @@ impl RelationalState {
         })
     }
 
+    pub(crate) fn has_search_indexes(&self) -> bool {
+        self.schemas
+            .values()
+            .any(|schema| schema.search_index().is_some())
+    }
+
+    pub(crate) fn collect_sparse_search_index_hydration_targets(
+        &self,
+        stage: RelationalSparseLivePreparationStage,
+    ) -> Result<Vec<SparseSearchIndexHydrationTarget>, RelationalError> {
+        if !self.has_search_indexes() {
+            return Ok(Vec::new());
+        }
+        let RelationalSparseLivePreparationStage {
+            transaction,
+            hydrated_workspace,
+            mutation_limits,
+            overflow_config,
+            row_capture_limits,
+            ..
+        } = stage;
+        self.require_sparse_workspace_source("sparse search index live hydration")?;
+        let (workspace, _) = self.sparse_workspace(
+            hydrated_workspace,
+            row_capture_limits,
+            "sparse search index live hydration",
+        )?;
+        admit_transaction(&transaction, mutation_limits)?;
+        if transaction.changes_index_schema() {
+            return Err(RelationalError::Admission(
+                "authoritative relational live preparation rejects schema-changing transactions"
+                    .to_string(),
+            ));
+        }
+        let TransactionApplyResult {
+            search_index_hydration_targets,
+            ..
+        } = apply_transaction_inner(
+            &workspace,
+            transaction,
+            mutation_limits,
+            overflow_config,
+            TransactionApplyOptions {
+                index_capture_limits: None,
+                row_capture_limits: None,
+                replay_access_limits: None,
+                primary_key_capture_limits: None,
+                constraint_index: None,
+                index_mode: TransactionIndexMode::AuthoritativeBaseDryRun,
+                capture_mutation_outcomes: false,
+                capture_mutation_rows: false,
+                checkpoint_allocations: None,
+                checkpoint_access: None,
+            },
+        )?;
+        Ok(search_index_hydration_targets)
+    }
+
     /// Replays one schema-stable transaction without constraint publication to
     /// discover its exact WAL access set and the persistent postings required
     /// by the final authoritative validation pass.
@@ -5062,6 +5129,12 @@ impl RelationalState {
         let mut probes = BTreeSet::new();
         for change in index_capture.changes()? {
             let schema = self.sparse_plan_table_schema(&change.table)?;
+            // Search index relations are engine-derived with no secondary
+            // indexes, unique constraints, or foreign keys; their primary keys
+            // are already hydrated directly from canonical row pages.
+            if schema.search_index().is_some() {
+                continue;
+            }
             let definition = schema
                 .required_index_definitions()
                 .into_iter()
@@ -6185,7 +6258,9 @@ fn transaction_uses_primary_key_predicate_lookup(
 ) -> bool {
     match index_mode {
         TransactionIndexMode::Materialized => true,
-        TransactionIndexMode::Authoritative => false,
+        TransactionIndexMode::Authoritative | TransactionIndexMode::AuthoritativeBaseDryRun => {
+            false
+        }
         TransactionIndexMode::AuthoritativeRecovery => checkpoint_access.is_some_and(|access| {
             // Legacy scans read every original key, including keys deleted earlier
             // in the transaction, which are retained by changed-key capture. An
@@ -6652,6 +6727,7 @@ enum TransactionIndexMode {
     Materialized,
     Authoritative,
     AuthoritativeRecovery,
+    AuthoritativeBaseDryRun,
 }
 
 #[derive(Clone, Copy)]
@@ -6729,6 +6805,7 @@ struct TransactionApplyResult {
     replay_access: Option<RelationalReplayAccessSet>,
     primary_key_changes: Option<RelationalPrimaryKeyChangeCapture>,
     mutation_outcomes: Vec<RelationalMutationOutcome>,
+    search_index_hydration_targets: Vec<SparseSearchIndexHydrationTarget>,
 }
 
 struct CascadeDelete {
@@ -7125,11 +7202,18 @@ fn apply_transaction_inner(
         Some(context) => state.clone_metadata_with_work_context(&context.work)?,
         None => state.clone(),
     };
+    let has_non_search_mv = |schema: &RelationalTableSchema| {
+        schema.materialized_view.is_some() && schema.search_index().is_none()
+    };
     if index_mode != TransactionIndexMode::Materialized
-        && (state.table_schemas().any(|schema| schema.materialized_view.is_some())
-            || transaction.writes.iter().any(|write| matches!(write, RelationalWrite::CreateTable(schema) if schema.materialized_view.is_some())))
+        && (state.table_schemas().any(has_non_search_mv)
+            || transaction.writes.iter().any(|write| {
+                matches!(write, RelationalWrite::CreateTable(schema) if has_non_search_mv(schema))
+            }))
     {
-        return Err(RelationalError::Admission("materialized views do not support authoritative relational indexes".into()));
+        return Err(RelationalError::Admission(
+            "materialized views do not support authoritative relational indexes".into(),
+        ));
     }
     match index_mode {
         TransactionIndexMode::Materialized => {
@@ -7140,14 +7224,14 @@ fn apply_transaction_inner(
                 ));
             }
         }
-        TransactionIndexMode::Authoritative | TransactionIndexMode::AuthoritativeRecovery => {
-            match checkpoint_allocations {
-                Some(context) => {
-                    next.omit_materialized_index_postings_with_work_context(&context.work)?
-                }
-                None => next.omit_materialized_index_postings(),
+        TransactionIndexMode::Authoritative
+        | TransactionIndexMode::AuthoritativeRecovery
+        | TransactionIndexMode::AuthoritativeBaseDryRun => match checkpoint_allocations {
+            Some(context) => {
+                next.omit_materialized_index_postings_with_work_context(&context.work)?
             }
-        }
+            None => next.omit_materialized_index_postings(),
+        },
     }
     if let (Some(context), Some(access)) = (checkpoint_allocations, checkpoint_access) {
         for entry in access.entries() {
@@ -7778,18 +7862,30 @@ fn apply_transaction_inner(
             queue_allocations: deletion_context.as_ref(),
         },
     )?;
-    materialized_view::maintain(
-        state,
-        &mut next,
-        &mut changed_keys,
-        &mut touched,
-        &created_views,
-        materialized_view::MaintenanceOptions {
-            limits,
-            overflow_config,
-            allocations: checkpoint_allocations,
-        },
-    )?;
+    let search_index_hydration_targets =
+        if index_mode == TransactionIndexMode::AuthoritativeBaseDryRun {
+            materialized_view::collect_search_index_hydration_targets(
+                state,
+                &next,
+                &changed_keys,
+                limits,
+            )?
+        } else {
+            materialized_view::maintain(
+                state,
+                &mut next,
+                &mut changed_keys,
+                &mut touched,
+                &created_views,
+                materialized_view::MaintenanceOptions {
+                    limits,
+                    overflow_config,
+                    allocations: checkpoint_allocations,
+                    replay_access_tracker: replay_access_tracker.as_mut(),
+                },
+            )?;
+            Vec::new()
+        };
     overflow::prune_unreachable_segments_after_changes(
         state,
         &mut next,
@@ -7898,7 +7994,11 @@ fn apply_transaction_inner(
                 constraint_index,
             )?;
         }
-        (TransactionIndexMode::AuthoritativeRecovery, None) => {}
+        (
+            TransactionIndexMode::AuthoritativeRecovery
+            | TransactionIndexMode::AuthoritativeBaseDryRun,
+            None,
+        ) => {}
         _ => {
             return Err(RelationalError::Corruption(
                 "relational transaction index mode does not match its constraint source"
@@ -7913,6 +8013,7 @@ fn apply_transaction_inner(
         replay_access,
         primary_key_changes,
         mutation_outcomes,
+        search_index_hydration_targets,
     })
 }
 

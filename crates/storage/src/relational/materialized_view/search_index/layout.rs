@@ -617,7 +617,7 @@ impl SearchLengthBlock {
     }
 }
 
-pub(super) fn decode_document_ordinal(data: &[u8]) -> Result<u64, RelationalError> {
+pub(crate) fn decode_document_ordinal(data: &[u8]) -> Result<u64, RelationalError> {
     let mut reader = Reader::new(data, "document row");
     let ordinal = reader.varint()?;
     reader.finish()?;
@@ -643,7 +643,7 @@ pub fn search_index_statistics_key() -> RelationalKey {
     key(KIND_STATISTICS, Vec::new(), 0)
 }
 
-pub(super) fn document_key(document: &[u8]) -> RelationalKey {
+pub(crate) fn document_key(document: &[u8]) -> RelationalKey {
     key(KIND_DOCUMENT, document.to_vec(), 0)
 }
 
@@ -688,12 +688,16 @@ pub fn search_index_dictionary_key(term: &str) -> RelationalKey {
     key(KIND_TERM, term.as_bytes().to_vec(), DICTIONARY_SLOT)
 }
 
-pub(super) fn sealed_block_key(term: &str, fence: u64) -> RelationalKey {
+pub(crate) fn sealed_block_key(term: &str, fence: u64) -> RelationalKey {
     key(KIND_TERM, term.as_bytes().to_vec(), slot_value(fence))
 }
 
-pub(super) fn bounds_key(term: &str, fence: u64) -> RelationalKey {
+pub(crate) fn bounds_key(term: &str, fence: u64) -> RelationalKey {
     key(KIND_BOUNDS, term.as_bytes().to_vec(), slot_value(fence))
+}
+
+pub(crate) fn bounds_upper_key(term: &str) -> RelationalKey {
+    key(KIND_BOUNDS, term.as_bytes().to_vec(), DICTIONARY_SLOT)
 }
 
 /// Every block bounds row of `term`, in fence order.

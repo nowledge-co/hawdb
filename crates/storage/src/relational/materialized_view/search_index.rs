@@ -13,6 +13,11 @@
 use super::*;
 
 mod layout;
+pub(crate) use layout::{
+    bounds_key as search_index_bounds_key, bounds_upper_key as search_index_bounds_upper_key,
+    decode_document_ordinal as decode_search_document_ordinal,
+    document_key as search_index_document_key, sealed_block_key as search_index_sealed_block_key,
+};
 use layout::{
     bounds_key, decode_document_ordinal, document_key, put_varint, sealed_block_key,
     sealed_block_range, MIN_BLOCK_POSTINGS,
@@ -446,15 +451,21 @@ impl IndexRows<'_, '_> {
         last: bool,
     ) -> Result<Option<u64>, RelationalError> {
         self.budget.charge(1, 0)?;
-        let rows = &self
-            .next
-            .segments
-            .get(&self.schema.name)
-            .ok_or_else(|| corruption("relation is absent"))?
-            .rows;
-        let mut keys = rows.range(Some(range)).map(|(key, _)| key);
-        let key = if last { keys.next_back() } else { keys.next() };
-        key.map(|key| search_index_block_fence(&key.0[2]))
+        let key = {
+            let rows = &self
+                .next
+                .segments
+                .get(&self.schema.name)
+                .ok_or_else(|| corruption("relation is absent"))?
+                .rows;
+            let mut keys = rows.range(Some(range)).map(|(key, _)| key);
+            if last { keys.next_back() } else { keys.next() }.cloned()
+        };
+        if let Some(key) = &key {
+            self.budget.record_replay_access(&self.schema.name, key)?;
+        }
+        key.as_ref()
+            .map(|key| search_index_block_fence(&key.0[2]))
             .transpose()
     }
 }
@@ -589,6 +600,68 @@ fn delete_block(
 ) -> Result<(), RelationalError> {
     index.write(sealed_block_key(term, fence), None)?;
     index.write(bounds_key(term, fence), None)
+}
+
+pub(super) fn collect_hydration_target(
+    previous: &RelationalState,
+    next: &RelationalState,
+    schema: &RelationalTableSchema,
+    source: &RelationalTableSchema,
+    spec: &SearchIndexSpec,
+    keys: &BTreeSet<RelationalKey>,
+    budget: &mut MaintenanceBudget<'_>,
+) -> Result<Option<SparseSearchIndexHydrationTarget>, RelationalError> {
+    let mut new_document_count = 0u64;
+    let mut added_per_term = BTreeMap::<String, usize>::new();
+    let mut existing_documents = Vec::new();
+    for key in keys {
+        let old = budget.read(previous, &source.name, key)?;
+        let new = budget.read(next, &source.name, key)?;
+        let (old_terms, _) = analyzed_document(spec, source, old.as_ref(), budget)?;
+        let (new_terms, _) = analyzed_document(spec, source, new.as_ref(), budget)?;
+        if old_terms == new_terms {
+            continue;
+        }
+        let document_key = encode_relational_primary_key(key)?;
+        budget.charge(0, document_key.len())?;
+        if old_terms.is_empty() {
+            new_document_count = new_document_count.saturating_add(1);
+            for term in new_terms.into_keys() {
+                *added_per_term.entry(term).or_default() += 1;
+            }
+        } else {
+            let mut terms = BTreeSet::new();
+            let mut added_terms = BTreeSet::new();
+            let mut removed_terms = BTreeSet::new();
+            for term in old_terms.keys() {
+                terms.insert(term.clone());
+                if !new_terms.contains_key(term) {
+                    removed_terms.insert(term.clone());
+                }
+            }
+            for term in new_terms.keys() {
+                terms.insert(term.clone());
+                if !old_terms.contains_key(term) {
+                    added_terms.insert(term.clone());
+                }
+            }
+            existing_documents.push(SparseSearchIndexExistingDocument {
+                document_key,
+                terms,
+                added_terms,
+                removed_terms,
+            });
+        }
+    }
+    if new_document_count == 0 && existing_documents.is_empty() {
+        return Ok(None);
+    }
+    Ok(Some(SparseSearchIndexHydrationTarget {
+        index_table: schema.name.clone(),
+        new_document_count,
+        added_per_term,
+        existing_documents,
+    }))
 }
 
 fn encode_ordinal(ordinal: u64) -> Vec<u8> {
