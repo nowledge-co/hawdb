@@ -56,3 +56,8 @@ The initial load checks creation of both endpoint indexes. The delta reuses them
 p50 of 400 snapshots at 10k, 50k and 200k relationships, checkpointed and with
 a 2,000-relationship delta, and requires 200k within 4x of 10k. No new lane,
 profile or timeout.
+
+The rollback comparison suspends automatic checkpointing through the first
+close. An out-of-core checkpoint adopted between samples can legitimately
+clear the debt. The test still exercises bounded consolidation, an explicit
+checkpoint, WAL recovery, full consolidation and branch selection.
