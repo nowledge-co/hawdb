@@ -259,6 +259,14 @@ impl CopiedLinkStaging {
         matches!(self.state, CopiedLinkStagingState::Removed)
     }
 
+    #[cfg(all(test, target_os = "linux"))]
+    fn clone_held_file_for_test(&self) -> io::Result<Option<std::fs::File>> {
+        match &self.state {
+            CopiedLinkStagingState::Active { identity, .. } => identity.file.try_clone().map(Some),
+            CopiedLinkStagingState::Removed => Ok(None),
+        }
+    }
+
     /// Retry removal using the captured parent retained inside this custody.
     pub fn retire(&mut self) -> io::Result<()> {
         let parent = match &mut self.state {
