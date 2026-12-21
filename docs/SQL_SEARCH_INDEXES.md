@@ -262,11 +262,14 @@ exceeds the budget is rejected before WAL append with its source rows; load in
 smaller transactions, or create the index on a smaller corpus first, when a
 backfill is refused.
 
-The same residency requirement applies as for materialized views: index rows
-are resident relational rows, and `RelationalIndexMode::Authoritative` refuses a
-database containing a search index. Shadow, demand-paged and the default
-materialized index modes, and `OutOfCore` residency with materialized postings,
-are supported.
+Search indexes are supported across every relational index and residency mode:
+materialized, shadow, demand-paged, and `RelationalIndexMode::Authoritative`
+(both resident and `OutOfCore` canonical row-page storage). Under
+`Authoritative` + `OutOfCore`, live writes hydrate only the touched search
+index rows (`statistics`, `document`, `lengths`, `dictionary`, and owning
+sealed blocks/bounds) and record exact replay-access sets so WAL recovery
+re-derives identical postings without materializing the corpus. Ordinary
+materialized views still require resident relational rows.
 
 ## Physical layout
 

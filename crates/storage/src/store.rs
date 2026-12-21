@@ -2111,7 +2111,7 @@ impl GraphStore {
         if self
             .relational_state
             .table_schemas()
-            .any(|schema| schema.materialized_view.is_some())
+            .any(|schema| schema.materialized_view.is_some() && schema.search_index().is_none())
         {
             return Err(HawDBError::from_storage_error(
                 hawdb_storage::relational::RelationalError::Admission(
