@@ -182,6 +182,77 @@ pub fn value_to_relational_as(
     }
 }
 
+/// Converts a borrowed SQL [`Value`] into a borrowed [`RelationalValueRef`]
+/// coerced to `scalar_type` for equality comparison without cloning `String`
+/// or `Binary` payloads.
+pub fn value_to_relational_ref_as<'a>(
+    value: &'a Value,
+    scalar_type: RelationalScalarType,
+) -> Result<RelationalValueRef<'a>> {
+    let base = match value {
+        Value::Null => RelationalValueRef::Null,
+        Value::Bool(value) => RelationalValueRef::Boolean(*value),
+        Value::Int(value) => RelationalValueRef::BigInt(*value),
+        Value::Decimal(value) => RelationalValueRef::Decimal(*value),
+        Value::Float(value) => RelationalValueRef::DoublePrecision(*value),
+        Value::String(value) => RelationalValueRef::Text(value.as_str()),
+        Value::Binary(value) => RelationalValueRef::Bytea(value.as_slice()),
+        Value::Uuid(value) => RelationalValueRef::Uuid(*value),
+        Value::LocalDateTime(value) => hawdb_core::sql_timestamp::from_naive(*value)
+            .map(|micros| RelationalValueRef::Timestamp(micros.into()))?,
+        Value::DateTime(value) => hawdb_core::sql_timestamp::from_datetime(*value)
+            .map(|micros| RelationalValueRef::TimestampTz(micros.into()))?,
+        Value::Vector(_) => {
+            return Err(HawDBError::Semantic(
+                "vector values are not scalar filter operands".to_string(),
+            ));
+        }
+        Value::Date(_) | Value::LocalTime(_) | Value::Duration(_) => {
+            return Err(HawDBError::Semantic(
+                "relational SQL supports local datetimes (TIMESTAMP) and zoned datetimes (TIMESTAMPTZ); DATE, TIME and DURATION values are not supported".to_string(),
+            ));
+        }
+        Value::List(_) | Value::Map(_) => {
+            return Err(HawDBError::Semantic(
+                "relational SQL values must be scalar".to_string(),
+            ));
+        }
+    };
+    match (scalar_type, base) {
+        (RelationalScalarType::Decimal(_), RelationalValueRef::Decimal(value)) => {
+            Ok(RelationalValueRef::Decimal(value))
+        }
+        (RelationalScalarType::Decimal(_), RelationalValueRef::BigInt(value)) => {
+            Ok(RelationalValueRef::Decimal(value.into()))
+        }
+        (RelationalScalarType::BigInt, RelationalValueRef::Decimal(value)) => Ok(value
+            .to_i64()
+            .map(RelationalValueRef::BigInt)
+            .unwrap_or(RelationalValueRef::Decimal(value))),
+        (RelationalScalarType::Decimal(_), RelationalValueRef::DoublePrecision(_))
+        | (RelationalScalarType::DoublePrecision, RelationalValueRef::Decimal(_)) => Err(
+            HawDBError::Semantic("Decimal and DOUBLE PRECISION comparison requires CAST".into()),
+        ),
+        (RelationalScalarType::Timestamp(_), RelationalValueRef::Text(text)) => {
+            hawdb_core::sql_timestamp::parse_timestamp(text)
+                .map(|micros| RelationalValueRef::Timestamp(micros.into()))
+        }
+        (RelationalScalarType::TimestampTz(_), RelationalValueRef::Text(text)) => {
+            hawdb_core::sql_timestamp::parse_timestamptz(text)
+                .map(|micros| RelationalValueRef::TimestampTz(micros.into()))
+        }
+        (RelationalScalarType::Uuid, RelationalValueRef::Text(text)) => {
+            hawdb_core::Uuid::parse_str(text)
+                .map(RelationalValueRef::Uuid)
+                .map_err(|_| HawDBError::Semantic(format!("invalid UUID value {text:?}")))
+        }
+        (RelationalScalarType::Uuid, RelationalValueRef::Uuid(value)) => {
+            Ok(RelationalValueRef::Uuid(value))
+        }
+        (_, value) => Ok(value),
+    }
+}
+
 pub fn relational_to_value(value: &RelationalValue) -> Result<Value> {
     match value {
         RelationalValue::Null => Ok(Value::Null),

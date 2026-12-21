@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use super::{RelationalKey, RelationalValue};
+use super::{RelationalKey, RelationalValue, RelationalValueRef};
 use std::fmt;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -124,6 +124,17 @@ pub(super) fn encode_ordered_relational_value(
     value: &RelationalValue,
 ) -> Result<(), OrderedRelationalKeyError> {
     encode::value(encoded, value)
+}
+
+pub(super) fn encode_ordered_relational_value_ref(
+    encoded: &mut Vec<u8>,
+    value: RelationalValueRef<'_>,
+) -> Result<(), OrderedRelationalKeyError> {
+    encode::value_ref(encoded, value)
+}
+
+pub(super) fn ordered_relational_value_ref_encoded_len(value: RelationalValueRef<'_>) -> usize {
+    encode::encoded_value_ref_len(value)
 }
 
 pub(super) fn validate_ordered_relational_key(

@@ -909,3 +909,207 @@ fn search_index_include_filter_columns_pre_filter_wand_and_persist() {
     drop(checkpointed);
     std::fs::remove_dir_all(&path).unwrap();
 }
+
+#[test]
+fn search_index_include_filter_keys_respect_blocking_memory_budget() {
+    let path = unique_test_dir("search_index_filter_budget");
+    let mut db = Database::open(&path).unwrap();
+    db.query_sql(
+        "CREATE TABLE docs (
+            id BIGINT PRIMARY KEY,
+            tenant TEXT NOT NULL,
+            body TEXT NOT NULL
+        )",
+    )
+    .unwrap();
+    db.query_sql("CREATE SEARCH INDEX docs_filtered ON docs (body) INCLUDE (tenant)")
+        .unwrap();
+
+    let large = "x".repeat(16 * 1024);
+    let missing_a = "m".repeat(12 * 1024);
+    let missing_b = "n".repeat(12 * 1024);
+    let repeated_where = (0..12)
+        .map(|_| "tenant = $1")
+        .collect::<Vec<_>>()
+        .join(" AND ");
+    let repeated_sql = format!(
+        "SELECT id, score FROM text_search('docs_filtered', 'deploy', top_k => 5) WHERE {repeated_where}"
+    );
+    let missing_in_sql = "SELECT id, score FROM text_search('docs_filtered', 'deploy', top_k => 5) WHERE tenant IN ($1, $2)";
+
+    // Under a small blocking budget on an empty corpus, planning must not allocate
+    // filter keys ahead of query memory admission, and both SELECT and EXPLAIN ANALYZE
+    // must deterministically enforce the blocking budget.
+    let saved_blocking = db.config.execution_memory.blocking_operator_bytes;
+    db.config.execution_memory.blocking_operator_bytes =
+        std::num::NonZeroUsize::new(8 * 1024).unwrap();
+    for sql in [
+        repeated_sql.as_str(),
+        &format!("EXPLAIN ANALYZE {repeated_sql}"),
+    ] {
+        let error = db
+            .query_sql_with_params(sql, &[Value::String(large.clone())])
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("blocking_state") && error.contains("8192-byte budget"),
+            "empty corpus repeated large param must enforce blocking budget ({sql}): {error}"
+        );
+    }
+
+    // Populate documents (including one matching a moderately large tenant value).
+    db.config.execution_memory.blocking_operator_bytes = saved_blocking;
+    let medium = "k".repeat(12 * 1024);
+    db.query_sql_with_params(
+        "INSERT INTO docs (id, tenant, body) VALUES (1, $1, 'deploy service'), (2, 'other', 'deploy service')",
+        &[Value::String(medium.clone())],
+    )
+    .unwrap();
+
+    // Populated corpus with a tight blocking budget (8 KiB < encoded filter key):
+    // both repeated large parameters and missing IN values must fail admission
+    // before encoding/dictionary lookup, including under EXPLAIN ANALYZE.
+    db.config.execution_memory.blocking_operator_bytes =
+        std::num::NonZeroUsize::new(8 * 1024).unwrap();
+    for (label, sql, params) in [
+        (
+            "repeated_param_select",
+            repeated_sql.clone(),
+            vec![Value::String(large.clone())],
+        ),
+        (
+            "repeated_param_explain_analyze",
+            format!("EXPLAIN ANALYZE {repeated_sql}"),
+            vec![Value::String(large)],
+        ),
+        (
+            "missing_in_select",
+            missing_in_sql.to_owned(),
+            vec![
+                Value::String(missing_a.clone()),
+                Value::String(missing_b.clone()),
+            ],
+        ),
+        (
+            "missing_in_explain_analyze",
+            format!("EXPLAIN ANALYZE {missing_in_sql}"),
+            vec![Value::String(missing_a), Value::String(missing_b)],
+        ),
+    ] {
+        let error = db
+            .query_sql_with_params(&sql, &params)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("Bm25IndexScan")
+                && error.contains("blocking_state")
+                && error.contains("8192-byte budget"),
+            "{label} must fail Bm25IndexScan blocking_state admission: {error}"
+        );
+    }
+
+    // With a budget that admits the single retained key + scan overhead (while
+    // borrowing the missing IN key so misses retain zero key bytes), the query succeeds.
+    db.config.execution_memory.blocking_operator_bytes =
+        std::num::NonZeroUsize::new(128 * 1024).unwrap();
+    let rows = db
+        .query_sql_with_params(
+            missing_in_sql,
+            &[Value::String(medium), Value::String("m".repeat(12 * 1024))],
+        )
+        .unwrap()
+        .rows;
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0]["id"], Value::Int(1));
+
+    drop(db);
+    std::fs::remove_dir_all(&path).unwrap();
+}
+
+#[test]
+fn search_index_include_filter_high_cardinality_in_list_uses_ordered_union_and_accounts_work() {
+    let path = unique_test_dir("search_index_filter_high_card_in");
+    let mut db = Database::open(&path).unwrap();
+    db.query_sql(
+        "CREATE TABLE docs (
+            id BIGINT PRIMARY KEY,
+            tenant TEXT NOT NULL,
+            body TEXT NOT NULL
+        )",
+    )
+    .unwrap();
+    db.query_sql("CREATE SEARCH INDEX docs_plain ON docs (body)")
+        .unwrap();
+    db.query_sql("CREATE SEARCH INDEX docs_filtered ON docs (body) INCLUDE (tenant)")
+        .unwrap();
+
+    // N distinct included values all matching `'deploy'`. An IN list covering
+    // N - 1 values avoids the all-documents shortcut while exercising a wide
+    // FilterDisjunction::Union across every document.
+    const N: usize = 256;
+    let mut values = Vec::with_capacity(N);
+    for id in 0..N {
+        let extra = "pad ".repeat(id % 7);
+        values.push(format!("({id}, 't{id}', 'deploy {extra} item{id}')"));
+    }
+    for chunk in values.chunks(64) {
+        db.query_sql(&format!(
+            "INSERT INTO docs (id, tenant, body) VALUES {}",
+            chunk.join(", ")
+        ))
+        .unwrap();
+    }
+
+    let in_list = (0..(N - 1))
+        .map(|id| format!("'t{id}'"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let plain_sql = format!(
+        "SELECT id, score FROM text_search('docs_plain', 'deploy', top_k => {N}) WHERE tenant IN ({in_list})"
+    );
+    let filtered_sql = format!(
+        "SELECT id, score FROM text_search('docs_filtered', 'deploy', top_k => {N}) WHERE tenant IN ({in_list})"
+    );
+
+    let query_pairs = |db: &mut Database, sql: &str| -> Vec<(i64, f64)> {
+        db.query_sql(sql)
+            .unwrap()
+            .rows
+            .iter()
+            .map(|row| {
+                let (Value::Int(id), Value::Float(score)) = (&row["id"], &row["score"]) else {
+                    panic!("unexpected row {row:?}");
+                };
+                (*id, *score)
+            })
+            .collect()
+    };
+    let plain = query_pairs(&mut db, &plain_sql);
+    let filtered = query_pairs(&mut db, &filtered_sql);
+    assert_eq!(filtered.len(), N - 1);
+    assert_bit_exact(&filtered, &plain, "high-cardinality IN(N-1)");
+
+    // With an ordered min-heap union, each branch is probed once on init and
+    // once when advancing/exhausting (O(N) probes vs O(N^2) = 65,025).
+    let ev = scan_evidence(&mut db, &filtered_sql, &[]);
+    let probes = number(&ev, "filter_probes");
+    assert!(
+        probes <= (3 * N) as u64,
+        "ordered union probes must stay linear in N (got {probes}, N={N}): {ev:?}"
+    );
+    assert_eq!(number(&ev, "rounds"), 1, "{ev:?}");
+
+    // Tightening candidate work admission must deterministically refuse the
+    // high-cardinality IN scan through work accounting.
+    let saved_work = db.config.max_read_intermediate_rows;
+    db.config.max_read_intermediate_rows = Some(200);
+    let error = db.query_sql(&filtered_sql).unwrap_err().to_string();
+    assert!(
+        error.contains("candidate work admission") || error.contains("read budget"),
+        "tight candidate work budget must refuse wide IN disjunction: {error}"
+    );
+    db.config.max_read_intermediate_rows = saved_work;
+
+    drop(db);
+    std::fs::remove_dir_all(&path).unwrap();
+}

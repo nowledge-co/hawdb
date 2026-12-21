@@ -42,9 +42,10 @@ pub(crate) use index_shadow::{
 };
 pub use materialized_view::{
     decode_search_sealed_block, decode_search_sealed_block_header, encode_search_index_filter_key,
-    is_supported_search_filter_type, search_index_block_bounds_range, search_index_block_fence,
-    search_index_dictionary_key, search_index_filter_block_bounds_range,
-    search_index_filter_dictionary_key, search_index_filter_sealed_block_window,
+    encode_search_index_filter_key_into, is_supported_search_filter_type,
+    search_index_block_bounds_range, search_index_block_fence, search_index_dictionary_key,
+    search_index_filter_block_bounds_range, search_index_filter_dictionary_key,
+    search_index_filter_key_encoded_len, search_index_filter_sealed_block_window,
     search_index_length_block_key, search_index_length_block_range,
     search_index_length_block_start, search_index_sealed_block_after_range,
     search_index_sealed_block_range, search_index_sealed_block_window, search_index_statistics_key,

@@ -687,17 +687,44 @@ pub fn search_index_length_block_start(slot: &RelationalValue) -> Result<u64, Re
 }
 
 /// Canonical byte key for one `(filter_column_index, value)` pair in `KIND_FILTER` /
-/// `KIND_FILTER_BOUNDS` rows. Reuses `encode_relational_primary_key` so every
+/// Exact encoded byte length of [`encode_search_index_filter_key_into`] for
+/// `value` without allocating.
+pub fn search_index_filter_key_encoded_len(value: RelationalValueRef<'_>) -> usize {
+    // 9 bytes for BigInt(column_index) plus the exact ordered value encoding.
+    9usize.saturating_add(
+        crate::relational::ordered_key::ordered_relational_value_ref_encoded_len(value),
+    )
+}
+
+/// Encodes `(column_index, value)` into `out` as the canonical filter key used
+/// in `KIND_FILTER` and `KIND_FILTER_BOUNDS` rows without cloning `value`.
+pub fn encode_search_index_filter_key_into(
+    column_index: usize,
+    value: RelationalValueRef<'_>,
+    out: &mut Vec<u8>,
+) -> Result<(), RelationalError> {
+    let column_index = i64::try_from(column_index).map_err(|_| corrupt("filter column index"))?;
+    out.clear();
+    crate::relational::ordered_key::encode_ordered_relational_value_ref(
+        out,
+        RelationalValueRef::BigInt(column_index),
+    )
+    .map_err(|error| RelationalError::Corruption(error.to_string()))?;
+    crate::relational::ordered_key::encode_ordered_relational_value_ref(out, value)
+        .map_err(|error| RelationalError::Corruption(error.to_string()))?;
+    Ok(())
+}
+
+/// Encodes `(column_index, value)` into the canonical `BYTEA` key used in
+/// `KIND_FILTER` and `KIND_FILTER_BOUNDS` rows. Reuses `encode_relational_primary_key` so every
 /// supported scalar type (including `Null`) has an unambiguous, canonical key.
 pub fn encode_search_index_filter_key(
     column_index: usize,
     value: &RelationalValue,
 ) -> Result<Vec<u8>, RelationalError> {
-    let column_index = i64::try_from(column_index).map_err(|_| corrupt("filter column index"))?;
-    encode_relational_primary_key(&RelationalKey(vec![
-        RelationalValue::BigInt(column_index),
-        value.clone(),
-    ]))
+    let mut out = Vec::with_capacity(search_index_filter_key_encoded_len(value.as_ref()));
+    encode_search_index_filter_key_into(column_index, value.as_ref(), &mut out)?;
+    Ok(out)
 }
 
 pub(super) fn posting_dictionary_key(kind: i64, name: &[u8]) -> RelationalKey {

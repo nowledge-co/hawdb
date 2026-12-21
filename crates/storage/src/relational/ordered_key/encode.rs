@@ -14,7 +14,10 @@
 
 //! One ordered-key grammar for ordinary, counting and admitted output sinks.
 
-use super::{CheckpointKeyEncodeError, OrderedRelationalKeyError, RelationalKey, RelationalValue};
+use super::{
+    CheckpointKeyEncodeError, OrderedRelationalKeyError, RelationalKey, RelationalValue,
+    RelationalValueRef,
+};
 use crate::background::{CheckpointBytes, CheckpointWorkContext, CheckpointWorkError};
 
 pub(super) trait Output {
@@ -97,17 +100,24 @@ fn nonempty(key: &RelationalKey) -> Result<(), OrderedRelationalKeyError> {
 }
 
 pub(super) fn value<S: Output>(output: &mut S, value: &RelationalValue) -> Result<(), S::Error> {
+    value_ref(output, value.as_ref())
+}
+
+pub(super) fn value_ref<S: Output>(
+    output: &mut S,
+    value: RelationalValueRef<'_>,
+) -> Result<(), S::Error> {
     match value {
-        RelationalValue::Text(value) => escaped(output, 4, value.as_bytes()),
-        RelationalValue::Bytea(value) => escaped(output, 5, value),
+        RelationalValueRef::Text(value) => escaped(output, 4, value.as_bytes()),
+        RelationalValueRef::Bytea(value) => escaped(output, 5, value),
         value => output.unit(|output| match value {
-            RelationalValue::Null => output.raw(&[0]),
-            RelationalValue::Boolean(value) => output.raw(&[1, u8::from(*value)]),
-            RelationalValue::BigInt(value) => {
+            RelationalValueRef::Null => output.raw(&[0]),
+            RelationalValueRef::Boolean(value) => output.raw(&[1, u8::from(value)]),
+            RelationalValueRef::BigInt(value) => {
                 output.raw(&[2])?;
-                output.raw(&((*value as u64) ^ (1_u64 << 63)).to_be_bytes())
+                output.raw(&((value as u64) ^ (1_u64 << 63)).to_be_bytes())
             }
-            RelationalValue::DoublePrecision(value) => {
+            RelationalValueRef::DoublePrecision(value) => {
                 let bits = value.to_bits();
                 let ordered = if bits >> 63 == 0 {
                     bits ^ (1_u64 << 63)
@@ -117,15 +127,15 @@ pub(super) fn value<S: Output>(output: &mut S, value: &RelationalValue) -> Resul
                 output.raw(&[3])?;
                 output.raw(&ordered.to_be_bytes())
             }
-            RelationalValue::Decimal(value) => {
+            RelationalValueRef::Decimal(value) => {
                 output.raw(&[9])?;
                 output.raw(&value.to_ordered_bytes())
             }
-            RelationalValue::Uuid(value) => {
+            RelationalValueRef::Uuid(value) => {
                 output.raw(&[6])?;
                 output.raw(value.as_bytes())
             }
-            RelationalValue::Timestamp(value) => {
+            RelationalValueRef::Timestamp(value) => {
                 output.raw(&[10])?;
                 let (narrow, excess) = hawdb_core::sql_timestamp::split_micros(value.get())
                     .map_err(|error| OrderedRelationalKeyError::Corrupt(error.to_string()))?;
@@ -135,7 +145,7 @@ pub(super) fn value<S: Output>(output: &mut S, value: &RelationalValue) -> Resul
                 }
                 Ok(())
             }
-            RelationalValue::TimestampTz(value) => {
+            RelationalValueRef::TimestampTz(value) => {
                 output.raw(&[11])?;
                 let (narrow, excess) = hawdb_core::sql_timestamp::split_micros(value.get())
                     .map_err(|error| OrderedRelationalKeyError::Corrupt(error.to_string()))?;
@@ -145,13 +155,41 @@ pub(super) fn value<S: Output>(output: &mut S, value: &RelationalValue) -> Resul
                 }
                 Ok(())
             }
-            RelationalValue::Vector(_) => Err(OrderedRelationalKeyError::UnsupportedVector.into()),
-            RelationalValue::Overflow(_) => {
+            RelationalValueRef::Vector(_) => {
+                Err(OrderedRelationalKeyError::UnsupportedVector.into())
+            }
+            RelationalValueRef::Overflow(_) => {
                 Err(OrderedRelationalKeyError::UnsupportedOverflow.into())
             }
-            RelationalValue::Text(_) | RelationalValue::Bytea(_) => unreachable!("handled above"),
+            RelationalValueRef::Text(_) | RelationalValueRef::Bytea(_) => {
+                unreachable!("handled above")
+            }
         }),
     }
+}
+
+pub(super) fn encoded_value_ref_len(value: RelationalValueRef<'_>) -> usize {
+    match value {
+        RelationalValueRef::Null => 1,
+        RelationalValueRef::Boolean(_) => 2,
+        RelationalValueRef::BigInt(_) | RelationalValueRef::DoublePrecision(_) => 9,
+        RelationalValueRef::Decimal(value) => 1 + value.to_ordered_bytes().len(),
+        RelationalValueRef::Uuid(_) => 17,
+        RelationalValueRef::Timestamp(value) | RelationalValueRef::TimestampTz(value) => {
+            match hawdb_core::sql_timestamp::split_micros(value.get()) {
+                Ok((_, Some(_))) => 17,
+                _ => 9,
+            }
+        }
+        RelationalValueRef::Text(value) => escaped_len(value.as_bytes()),
+        RelationalValueRef::Bytea(value) => escaped_len(value),
+        RelationalValueRef::Vector(_) | RelationalValueRef::Overflow(_) => 0,
+    }
+}
+
+fn escaped_len(bytes: &[u8]) -> usize {
+    let zeros = bytes.iter().filter(|&&byte| byte == 0).count();
+    bytes.len().saturating_add(zeros).saturating_add(3)
 }
 
 fn escaped<S: Output>(output: &mut S, tag: u8, bytes: &[u8]) -> Result<(), S::Error> {

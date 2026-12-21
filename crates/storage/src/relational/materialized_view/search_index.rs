@@ -20,8 +20,9 @@ use layout::{
 };
 pub use layout::{
     decode_search_sealed_block, decode_search_sealed_block_header, encode_search_index_filter_key,
-    search_index_block_bounds_range, search_index_block_fence, search_index_dictionary_key,
-    search_index_filter_block_bounds_range, search_index_filter_dictionary_key,
+    encode_search_index_filter_key_into, search_index_block_bounds_range, search_index_block_fence,
+    search_index_dictionary_key, search_index_filter_block_bounds_range,
+    search_index_filter_dictionary_key, search_index_filter_key_encoded_len,
     search_index_filter_sealed_block_window, search_index_length_block_key,
     search_index_length_block_range, search_index_length_block_start,
     search_index_sealed_block_after_range, search_index_sealed_block_range,

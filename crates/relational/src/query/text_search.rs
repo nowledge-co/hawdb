@@ -27,11 +27,14 @@ use super::*;
 use hawdb_executor::bm25::Bm25Hit;
 use hawdb_sql::{ExprKind, SqlComparisonOp, SqlOrderDirection, SqlTextSearch};
 use hawdb_storage::relational::{
-    encode_search_index_filter_key, RelationalColumnSchema, SearchIndexAnalyzer, SearchIndexSpec,
+    encode_search_index_filter_key_into, search_index_filter_key_encoded_len,
+    RelationalColumnSchema, RelationalValueRef, SearchIndexAnalyzer, SearchIndexSpec,
     SEARCH_INDEX_COLUMN_COUNT,
 };
 pub use scan::SearchIndexScanEvidence;
 use scan::{rank_top_k, FilterPostings, ScanContext, TermPostings};
+use std::collections::HashMap;
+use std::hash::{DefaultHasher, Hash, Hasher};
 
 pub const TEXT_SEARCH_SCORE_COLUMN: &str = "score";
 /// Upper bound on `top_k`; larger result sets should page with OFFSET.
@@ -85,18 +88,61 @@ fn bind_call<'a>(call: &'a SqlTextSearch, parameters: &'a [Value]) -> Result<Bou
     })
 }
 
+/// Unmaterialized filter operand referenced during planning; values are
+/// bound and encoded only after the query memory ledger is established.
+#[derive(Clone, Copy)]
+enum PushedFilterValue<'a> {
+    Null,
+    Sql(&'a SqlValue),
+}
+
+enum BorrowedSqlValue<'a> {
+    Borrowed(&'a Value),
+    Owned(Value),
+}
+
+impl BorrowedSqlValue<'_> {
+    fn as_value(&self) -> &Value {
+        match self {
+            Self::Borrowed(value) => value,
+            Self::Owned(value) => value,
+        }
+    }
+}
+
+fn peek_sql_value<'a>(
+    value: &'a SqlValue,
+    parameters: &'a [Value],
+) -> Result<BorrowedSqlValue<'a>> {
+    match value {
+        SqlValue::Literal(literal) => Ok(BorrowedSqlValue::Borrowed(literal)),
+        SqlValue::Parameter(position) => position
+            .checked_sub(1)
+            .and_then(|index| parameters.get(index))
+            .map(BorrowedSqlValue::Borrowed)
+            .ok_or_else(|| semantic(format!("missing SQL parameter ${position}"))),
+        SqlValue::Expression(_) => {
+            crate::query_value::bind_sql_value(value, parameters).map(BorrowedSqlValue::Owned)
+        }
+    }
+}
+
 /// One WHERE conjunct pushed into an `INCLUDE` filter column of the search
 /// index (`col = v`, `col IS NULL`, or `col IN (v1, v2, ...)`).
-struct PushedFilterClause {
-    column: String,
-    keys: Vec<Vec<u8>>,
+///
+/// Retains only AST references until execution so planning allocates zero
+/// filter key bytes before the query memory ledger exists.
+struct PushedFilterSpec<'a> {
+    filter_index: usize,
+    column: &'a RelationalColumnSchema,
+    values: Vec<PushedFilterValue<'a>>,
 }
 
 /// Partition of a `text_search` statement's WHERE clause into index-pushed
 /// filter clauses and residual post-filter predicates.
 struct PushedFilterPlan<'a> {
-    pushed_clauses: Vec<PushedFilterClause>,
-    pushed_columns: Vec<String>,
+    pushed_specs: Vec<PushedFilterSpec<'a>>,
+    pushed_columns: Vec<&'a str>,
     unsatisfiable: bool,
     residual_predicates: Vec<&'a SqlExpression>,
 }
@@ -142,19 +188,19 @@ fn match_filter_column<'a>(
     Some((filter_index, schema_column))
 }
 
-enum ConjunctPushdown {
-    Pushed(PushedFilterClause),
+enum ConjunctPushdown<'a> {
+    Pushed(PushedFilterSpec<'a>),
     Unsatisfiable,
     Residual,
 }
 
-fn try_push_conjunct(
-    conjunct: &SqlExpression,
-    parameters: &[Value],
-    spec: &SearchIndexSpec,
-    source: &RelationalTableSchema,
+fn try_push_conjunct<'a>(
+    conjunct: &'a SqlExpression,
+    parameters: &'a [Value],
+    spec: &'a SearchIndexSpec,
+    source: &'a RelationalTableSchema,
     qualifier: &str,
-) -> ConjunctPushdown {
+) -> ConjunctPushdown<'a> {
     match &conjunct.kind {
         ExprKind::Compare {
             left,
@@ -172,23 +218,24 @@ fn try_push_conjunct(
             let ExprKind::Value(sql_value) = &value_expr.kind else {
                 return ConjunctPushdown::Residual;
             };
-            let Ok(bound) = crate::query_value::bind_sql_value(sql_value, parameters) else {
+            let Ok(bound) = peek_sql_value(sql_value, parameters) else {
                 return ConjunctPushdown::Residual;
             };
-            if matches!(bound, Value::Null) {
+            if matches!(bound.as_value(), Value::Null) {
                 return ConjunctPushdown::Unsatisfiable;
             }
-            let Ok(relational) =
-                crate::query_value::value_to_relational_as(bound, matched.1.scalar_type)
-            else {
+            if crate::query_value::value_to_relational_ref_as(
+                bound.as_value(),
+                matched.1.scalar_type,
+            )
+            .is_err()
+            {
                 return ConjunctPushdown::Residual;
-            };
-            let Ok(encoded) = encode_search_index_filter_key(matched.0, &relational) else {
-                return ConjunctPushdown::Residual;
-            };
-            ConjunctPushdown::Pushed(PushedFilterClause {
-                column: matched.1.name.clone(),
-                keys: vec![encoded],
+            }
+            ConjunctPushdown::Pushed(PushedFilterSpec {
+                filter_index: matched.0,
+                column: matched.1,
+                values: vec![PushedFilterValue::Sql(sql_value)],
             })
         }
         ExprKind::IsNull {
@@ -200,13 +247,10 @@ fn try_push_conjunct(
             else {
                 return ConjunctPushdown::Residual;
             };
-            let Ok(encoded) = encode_search_index_filter_key(filter_index, &RelationalValue::Null)
-            else {
-                return ConjunctPushdown::Residual;
-            };
-            ConjunctPushdown::Pushed(PushedFilterClause {
-                column: column.name.clone(),
-                keys: vec![encoded],
+            ConjunctPushdown::Pushed(PushedFilterSpec {
+                filter_index,
+                column,
+                values: vec![PushedFilterValue::Null],
             })
         }
         ExprKind::InList {
@@ -218,34 +262,35 @@ fn try_push_conjunct(
             else {
                 return ConjunctPushdown::Residual;
             };
-            let mut keys = BTreeSet::new();
+            let mut operands = Vec::with_capacity(values.len());
             for item in values {
                 let ExprKind::Value(sql_value) = &item.kind else {
                     return ConjunctPushdown::Residual;
                 };
-                let Ok(bound) = crate::query_value::bind_sql_value(sql_value, parameters) else {
+                let Ok(bound) = peek_sql_value(sql_value, parameters) else {
                     return ConjunctPushdown::Residual;
                 };
-                if matches!(bound, Value::Null) {
+                if matches!(bound.as_value(), Value::Null) {
                     // SQL `x IN (..., NULL)` never matches via the NULL element.
                     continue;
                 }
-                let Ok(relational) =
-                    crate::query_value::value_to_relational_as(bound, column.scalar_type)
-                else {
+                if crate::query_value::value_to_relational_ref_as(
+                    bound.as_value(),
+                    column.scalar_type,
+                )
+                .is_err()
+                {
                     return ConjunctPushdown::Residual;
-                };
-                let Ok(encoded) = encode_search_index_filter_key(filter_index, &relational) else {
-                    return ConjunctPushdown::Residual;
-                };
-                keys.insert(encoded);
+                }
+                operands.push(PushedFilterValue::Sql(sql_value));
             }
-            if keys.is_empty() {
+            if operands.is_empty() {
                 return ConjunctPushdown::Unsatisfiable;
             }
-            ConjunctPushdown::Pushed(PushedFilterClause {
-                column: column.name.clone(),
-                keys: keys.into_iter().collect(),
+            ConjunctPushdown::Pushed(PushedFilterSpec {
+                filter_index,
+                column,
+                values: operands,
             })
         }
         _ => ConjunctPushdown::Residual,
@@ -254,13 +299,13 @@ fn try_push_conjunct(
 
 fn extract_pushed_filters<'a>(
     select: &'a SelectStatement,
-    parameters: &[Value],
-    spec: &SearchIndexSpec,
-    source: &RelationalTableSchema,
+    parameters: &'a [Value],
+    spec: &'a SearchIndexSpec,
+    source: &'a RelationalTableSchema,
 ) -> PushedFilterPlan<'a> {
     let Some(selection) = select.selection.as_ref() else {
         return PushedFilterPlan {
-            pushed_clauses: Vec::new(),
+            pushed_specs: Vec::new(),
             pushed_columns: Vec::new(),
             unsatisfiable: false,
             residual_predicates: Vec::new(),
@@ -271,23 +316,24 @@ fn extract_pushed_filters<'a>(
     flatten_conjuncts(selection, &mut conjuncts);
     if spec.filter_columns.is_empty() {
         return PushedFilterPlan {
-            pushed_clauses: Vec::new(),
+            pushed_specs: Vec::new(),
             pushed_columns: Vec::new(),
             unsatisfiable: false,
             residual_predicates: conjuncts,
         };
     }
-    let mut pushed_clauses = Vec::new();
+    let mut pushed_specs = Vec::new();
     let mut pushed_columns = Vec::new();
     let mut unsatisfiable = false;
     let mut residual_predicates = Vec::new();
     for conjunct in conjuncts {
         match try_push_conjunct(conjunct, parameters, spec, source, qualifier) {
             ConjunctPushdown::Pushed(clause) => {
-                if !pushed_columns.contains(&clause.column) {
-                    pushed_columns.push(clause.column.clone());
+                let col_name = clause.column.name.as_str();
+                if !pushed_columns.contains(&col_name) {
+                    pushed_columns.push(col_name);
                 }
-                pushed_clauses.push(clause);
+                pushed_specs.push(clause);
             }
             ConjunctPushdown::Unsatisfiable => {
                 unsatisfiable = true;
@@ -298,11 +344,17 @@ fn extract_pushed_filters<'a>(
         }
     }
     PushedFilterPlan {
-        pushed_clauses,
+        pushed_specs,
         pushed_columns,
         unsatisfiable,
         residual_predicates,
     }
+}
+
+fn hash_bytes(bytes: &[u8]) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    bytes.hash(&mut hasher);
+    hasher.finish()
 }
 
 /// The physical `Bm25IndexScan` of one `text_search` call.
@@ -467,7 +519,7 @@ impl RankedRounds<'_> {
             .memory
             .borrow_mut()
             .shrink(std::mem::replace(&mut self.hits_bytes, retained));
-        self.exhausted = hits.len() < k;
+        self.exhausted = hits.len() < k || k >= self.matches_bound;
         self.hits = hits;
         self.k = k;
         Ok(())
@@ -567,7 +619,7 @@ pub(super) fn execute_text_search_select<R: RelationalQueryStoreReader>(
             table: plan.table.to_owned(),
             needed: plan.needed,
             limit_pushdown: plan.limit_pushdown,
-            pushed_filters: plan.filters.pushed_clauses.len()
+            pushed_filters: plan.filters.pushed_specs.len()
                 + usize::from(plan.filters.unsatisfiable),
             ..SearchIndexScanEvidence::default()
         }),
@@ -578,7 +630,7 @@ pub(super) fn execute_text_search_select<R: RelationalQueryStoreReader>(
         .analyzer
         .admitted_query_terms(plan.query, |bytes| context.admit(bytes))?;
     let mut terms = Vec::new();
-    let mut filter_clauses = Vec::new();
+    let mut filter_clauses: Vec<Vec<FilterPostings>> = Vec::new();
     let mut filter_empty = plan.filters.unsatisfiable;
     let mut average_length = 1.0;
     if !filter_empty
@@ -589,28 +641,119 @@ pub(super) fn execute_text_search_select<R: RelationalQueryStoreReader>(
         average_length = statistics.tokens as f64 / statistics.documents as f64;
         // Load pushed filter dictionaries first so an empty filter clause
         // short-circuits before reading any term dictionary or block bounds.
-        for clause in &plan.filters.pushed_clauses {
-            context.admit(
-                clause
-                    .keys
-                    .len()
-                    .saturating_mul(std::mem::size_of::<FilterPostings>()),
-            )?;
-            let mut loaded = Vec::with_capacity(clause.keys.len());
-            for key in &clause.keys {
-                if let Some(postings) = FilterPostings::load(&context, key.clone(), &statistics)? {
-                    loaded.push(postings);
+        // Filter keys are encoded on demand into one admitted reusable buffer
+        // and borrowed during lookup so misses retain zero key bytes.
+        let mut key_buf: Vec<u8> = Vec::new();
+        let mut key_buf_admitted: usize = 0;
+        let mut single_clause_hashes: HashMap<u64, Vec<usize>> = HashMap::new();
+        let mut single_clause_map_admitted: usize = 0;
+        let filter_load_result: Result<()> = (|| {
+            for spec in &plan.filters.pushed_specs {
+                let mut loaded: Vec<FilterPostings> = Vec::new();
+                let mut seen_in_clause: HashMap<u64, Vec<usize>> = HashMap::new();
+                let mut seen_in_clause_admitted: usize = 0;
+                let mut duplicate_single_clause = false;
+                let clause_result: Result<()> = (|| {
+                    for operand in &spec.values {
+                        context.checkpoint()?;
+                        let borrowed;
+                        let rel_ref = match operand {
+                            PushedFilterValue::Null => RelationalValueRef::Null,
+                            PushedFilterValue::Sql(sql_value) => {
+                                borrowed = peek_sql_value(sql_value, parameters)?;
+                                crate::query_value::value_to_relational_ref_as(
+                                    borrowed.as_value(),
+                                    spec.column.scalar_type,
+                                )?
+                            }
+                        };
+                        let encoded_len = search_index_filter_key_encoded_len(rel_ref);
+                        if encoded_len > key_buf_admitted {
+                            let delta = encoded_len - key_buf_admitted;
+                            context.admit(delta)?;
+                            key_buf.reserve(encoded_len.saturating_sub(key_buf.capacity()));
+                            key_buf_admitted = encoded_len;
+                        }
+                        encode_search_index_filter_key_into(
+                            spec.filter_index,
+                            rel_ref,
+                            &mut key_buf,
+                        )
+                        .map_err(|error| HawDBError::StorageIntegrity(error.to_string()))?;
+                        let key_hash = hash_bytes(&key_buf);
+                        if spec.values.len() == 1
+                            && single_clause_hashes.get(&key_hash).is_some_and(|indices| {
+                                indices.iter().any(|&clause_idx| {
+                                    filter_clauses[clause_idx]
+                                        .first()
+                                        .is_some_and(|p| p.filter_key() == key_buf.as_slice())
+                                })
+                            })
+                        {
+                            // Identical single-value conjunct already loaded; avoid
+                            // retaining duplicate FilterPostings and key bytes.
+                            duplicate_single_clause = true;
+                            break;
+                        }
+                        if seen_in_clause.get(&key_hash).is_some_and(|indices| {
+                            indices
+                                .iter()
+                                .any(|&idx| loaded[idx].filter_key() == key_buf.as_slice())
+                        }) {
+                            continue;
+                        }
+                        if let Some(postings) =
+                            FilterPostings::load(&context, &key_buf, &statistics)?
+                        {
+                            let entry_bytes = 32usize;
+                            context.admit(entry_bytes)?;
+                            seen_in_clause_admitted =
+                                seen_in_clause_admitted.saturating_add(entry_bytes);
+                            let idx = loaded.len();
+                            loaded.push(postings);
+                            seen_in_clause.entry(key_hash).or_default().push(idx);
+                        }
+                    }
+                    Ok(())
+                })();
+                context.release(seen_in_clause_admitted);
+                drop(seen_in_clause);
+                clause_result?;
+                if duplicate_single_clause {
+                    continue;
+                }
+                if loaded.is_empty() {
+                    filter_empty = true;
+                    break;
+                }
+                let clause_df: u64 = loaded.iter().map(FilterPostings::document_frequency).sum();
+                if clause_df < statistics.documents {
+                    let clause_idx = filter_clauses.len();
+                    if loaded.len() == 1 {
+                        let key_hash = hash_bytes(loaded[0].filter_key());
+                        let entry_bytes = 32usize;
+                        context.admit(entry_bytes)?;
+                        single_clause_map_admitted =
+                            single_clause_map_admitted.saturating_add(entry_bytes);
+                        single_clause_hashes
+                            .entry(key_hash)
+                            .or_default()
+                            .push(clause_idx);
+                    }
+                    filter_clauses.push(loaded);
+                } else {
+                    for postings in loaded {
+                        postings.release_memory(&context);
+                    }
                 }
             }
-            if loaded.is_empty() {
-                filter_empty = true;
-                break;
-            }
-            let clause_df: u64 = loaded.iter().map(FilterPostings::document_frequency).sum();
-            if clause_df < statistics.documents {
-                filter_clauses.push(loaded);
-            }
-        }
+            Ok(())
+        })();
+        context.release(single_clause_map_admitted);
+        drop(single_clause_hashes);
+        context.release(key_buf_admitted);
+        drop(key_buf);
+        filter_load_result?;
         // Order conjunction clauses from most selective to least selective so
         // leapfrog skips the largest gaps first.
         filter_clauses.sort_by_key(|clause| {
@@ -942,9 +1085,10 @@ pub(super) fn explain_text_search_select<R: RelationalQueryStoreReader>(
         execution_info: evidence.as_ref().map(|evidence| {
             let filter_exec = if evidence.pushed_filters > 0 {
                 format!(
-                    ", pushed_filters={}, filter_skips={}, filter_blocks_read={}, filter_blocks_decoded={}",
+                    ", pushed_filters={}, filter_skips={}, filter_probes={}, filter_blocks_read={}, filter_blocks_decoded={}",
                     evidence.pushed_filters,
                     evidence.filter_skips,
+                    evidence.filter_probes,
                     evidence.filter_blocks_read,
                     evidence.filter_blocks_decoded
                 )
