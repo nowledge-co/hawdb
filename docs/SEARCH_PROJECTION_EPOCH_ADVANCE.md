@@ -22,6 +22,11 @@ projection.
 let report = handle.advance_search_projection_source_epoch(graph_epoch)?;
 ```
 
+The handle first requests a background task with a 64 KiB memory reservation.
+If the background task pool is full (for example, compaction holds the only
+slot), it tries foreground admission once with the same reservation. Critical
+memory pressure still refuses the advance. Other refusals are propagated.
+
 The same operation is available below the facade as
 `EmbeddedStore::advance_search_projection_source_epoch`,
 `SearchIndex::advance_source_graph_commit_epoch` (resident) and
