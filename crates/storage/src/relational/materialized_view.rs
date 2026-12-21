@@ -18,7 +18,6 @@
 use super::*;
 
 mod search_index;
-pub(crate) use search_index::SEARCH_INDEX_LAYOUT_TAG;
 pub use search_index::{
     decode_search_sealed_block, decode_search_sealed_block_header, search_index_backfill_key,
     search_index_block_bounds_range, search_index_block_fence, search_index_dictionary_key,
@@ -33,6 +32,7 @@ pub use search_index::{
     SEARCH_INDEX_MAX_TOKEN_BYTES, SEARCH_INDEX_NAME_COLUMN, SEARCH_INDEX_SLOT_COLUMN,
     SEARCH_INDEX_TAIL_POSTINGS,
 };
+pub(crate) use search_index::{SEARCH_INDEX_LAYOUT_TAG, SEARCH_INDEX_PENDING_BACKFILL_LAYOUT_TAG};
 
 const INTERNAL_PREFIX: &str = "__hawdb_mv_";
 const KEY_COLUMN: &str = "__hawdb_mv_key";
@@ -264,6 +264,7 @@ pub(super) fn clone_definition(
                 Ok::<_, RelationalError>(SearchIndexSpec {
                     column: name(&spec.column)?,
                     analyzer: spec.analyzer,
+                    backfill_pending: spec.backfill_pending,
                 })
             })
             .transpose()?,
@@ -603,7 +604,7 @@ pub(super) fn backfill_search_index_chunk(
     changed_keys: &mut BTreeMap<String, BTreeSet<RelationalKey>>,
     touched: &mut BTreeSet<String>,
     options: MaintenanceOptions<'_>,
-) -> Result<usize, RelationalError> {
+) -> Result<(usize, bool), RelationalError> {
     let BackfillChunkRequest {
         table,
         max_rows,
@@ -632,7 +633,7 @@ pub(super) fn backfill_search_index_chunk(
         })?);
     let mut budget = MaintenanceBudget::new(limits, allocations);
     let view_keys = changed_table_keys_with_allocations(changed_keys, &schema.name, allocations)?;
-    let rows_backfilled = search_index::backfill_chunk(
+    let (rows_backfilled, completed) = search_index::backfill_chunk(
         search_index::SearchMaintenance {
             previous,
             next,
@@ -647,13 +648,48 @@ pub(super) fn backfill_search_index_chunk(
         max_rows,
         max_work_units,
     )?;
-    if !changed_keys
+    if completed {
+        let mut completed_schema = schema.schema.clone();
+        if let Some(view) = completed_schema.materialized_view.as_deref_mut()
+            && let Some(spec) = view.search.as_mut()
+        {
+            spec.backfill_pending = false;
+        }
+        match allocations {
+            Some(context) => {
+                let owned_schema =
+                    RelationalSchemaData::checkpoint_copy(&completed_schema, &context.work)?;
+                let map_context = crate::background::CheckpointDecodeContext {
+                    work: context.work.clone(),
+                    memory: Default::default(),
+                };
+                let schema_name =
+                    clone_string_with_allocations(&completed_schema.name, Some(&map_context))?;
+                let mut memory = map_context.memory.into_inner();
+                next._metadata_memory
+                    .append_retained(&mut memory, &context.work)
+                    .map_err(RelationalError::from_work)?;
+                let unit = context.start_unit().map_err(RelationalError::from_work)?;
+                next.schemas.insert(schema_name, owned_schema);
+                next.bump_schema_epoch();
+                unit.finish();
+            }
+            None => {
+                next.schemas.insert(
+                    completed_schema.name.clone(),
+                    Arc::new(completed_schema.into()),
+                );
+                next.bump_schema_epoch();
+            }
+        }
+        insert_table_name_with_allocations(touched, &schema.name, allocations)?;
+    } else if !changed_keys
         .get(&schema.name)
         .is_none_or(BTreeSet::is_empty)
     {
         insert_table_name_with_allocations(touched, &schema.name, allocations)?;
     }
-    Ok(rows_backfilled)
+    Ok((rows_backfilled, completed))
 }
 
 pub(super) fn maintain(

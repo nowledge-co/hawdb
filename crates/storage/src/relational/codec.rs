@@ -2413,15 +2413,19 @@ impl<I: DecodeInput> Decoder<I> {
                     )
                 })?;
             let layout = self.u8()?;
-            if layout != super::materialized_view::SEARCH_INDEX_LAYOUT_TAG {
-                return Err(RelationalError::UnsupportedFormat(
-                    hawdb_core::StorageFormatError::UnsupportedFeature {
-                        format: hawdb_core::RELATIONAL_SCHEMA_FORMAT,
-                        feature: "search index layout",
-                        tag: u64::from(layout),
-                    },
-                ));
-            }
+            let backfill_pending = match layout {
+                super::materialized_view::SEARCH_INDEX_LAYOUT_TAG => false,
+                super::materialized_view::SEARCH_INDEX_PENDING_BACKFILL_LAYOUT_TAG => true,
+                _ => {
+                    return Err(RelationalError::UnsupportedFormat(
+                        hawdb_core::StorageFormatError::UnsupportedFeature {
+                            format: hawdb_core::RELATIONAL_SCHEMA_FORMAT,
+                            feature: "search index layout",
+                            tag: u64::from(layout),
+                        },
+                    ));
+                }
+            };
             if let Some(context) = self.input.checkpoint_allocation_context() {
                 context
                     .reserve(std::mem::size_of::<MaterializedViewDefinition>())
@@ -2432,7 +2436,11 @@ impl<I: DecodeInput> Decoder<I> {
                 group_by: Vec::new(),
                 columns: Vec::new(),
                 filter: None,
-                search: Some(super::materialized_view::SearchIndexSpec { column, analyzer }),
+                search: Some(super::materialized_view::SearchIndexSpec {
+                    column,
+                    analyzer,
+                    backfill_pending,
+                }),
             }))
         } else if derived_relation > 1 {
             return Err(RelationalError::UnsupportedFormat(

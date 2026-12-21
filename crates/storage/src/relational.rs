@@ -7216,6 +7216,15 @@ fn apply_transaction_inner(
         materialized_view::reject_write(&next, &write)?;
         match write {
             RelationalWrite::CreateTable(schema) => {
+                if schema
+                    .search_index()
+                    .is_some_and(|spec| spec.backfill_pending)
+                {
+                    return Err(RelationalError::Schema(format!(
+                        "search index {} cannot set backfill_pending outside deferred creation",
+                        schema.name
+                    )));
+                }
                 validate_table_schema(&schema)?;
                 materialized_view::validate_definition(&next, &schema)?;
                 if next.schemas.contains_key(&schema.name) {
@@ -7287,12 +7296,17 @@ fn apply_transaction_inner(
                     }
                 }
             }
-            RelationalWrite::CreateSearchIndexDeferred(schema) => {
+            RelationalWrite::CreateSearchIndexDeferred(mut schema) => {
                 if schema.search_index().is_none() {
                     return Err(RelationalError::Schema(format!(
                         "{} is not a search index",
                         schema.name
                     )));
+                }
+                if let Some(view) = schema.materialized_view.as_deref_mut()
+                    && let Some(spec) = view.search.as_mut()
+                {
+                    spec.backfill_pending = true;
                 }
                 validate_table_schema(&schema)?;
                 materialized_view::validate_definition(&next, &schema)?;
@@ -7368,6 +7382,11 @@ fn apply_transaction_inner(
                 max_rows,
                 max_work_units,
             } => {
+                if max_rows == 0 || max_work_units == 0 {
+                    return Err(RelationalError::Schema(
+                        "search index backfill chunk limits must be positive".into(),
+                    ));
+                }
                 if !next
                     .table_schema(&table)
                     .is_some_and(|schema| schema.search_index().is_some())
@@ -7916,7 +7935,7 @@ fn apply_transaction_inner(
         },
     )?;
     for (table, max_rows, max_work_units) in backfill_chunks {
-        let affected_rows = materialized_view::backfill_search_index_chunk(
+        let (affected_rows, completed) = materialized_view::backfill_search_index_chunk(
             state,
             &mut next,
             materialized_view::BackfillChunkRequest {
@@ -7932,6 +7951,16 @@ fn apply_transaction_inner(
                 allocations: checkpoint_allocations,
             },
         )?;
+        if completed {
+            // Completing backfill transitions the search index schema from the
+            // pending layout tag (5) back to the ordinary layout tag (3), so
+            // canonical row-page checkpoints must rewrite this table's schema.
+            insert_table_name_with_allocations(
+                &mut full_index_rebuild,
+                &table,
+                checkpoint_allocations,
+            )?;
+        }
         if capture_mutation_outcomes {
             mutation_outcomes.push(RelationalMutationOutcome {
                 table,

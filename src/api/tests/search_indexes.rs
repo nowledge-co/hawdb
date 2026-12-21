@@ -1373,4 +1373,217 @@ fn search_index_deferred_backfill_handles_live_writes_crash_resume_and_drop() {
     std::fs::remove_dir_all(&path).unwrap();
 }
 
+#[test]
+fn search_index_chunked_backfill_validates_zero_limits_and_refuses_oversized_first_row() {
+    let mut db = Database::new();
+    db.query_sql(SCHEMA).unwrap();
+    for id in 1..=10i64 {
+        insert(&mut db, id, "s0", Some(&format!("deploy alpha{id}")));
+    }
+
+    // Zero limits must be rejected BEFORE committing deferred DDL.
+    for bad in [
+        crate::SearchIndexBackfillOptions {
+            chunk_rows: 0,
+            chunk_work_units: 100,
+        },
+        crate::SearchIndexBackfillOptions {
+            chunk_rows: 10,
+            chunk_work_units: 0,
+        },
+    ] {
+        let error = db
+            .create_search_index_chunked(INDEX, bad)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("must be positive"), "{bad:?}: {error}");
+        assert!(
+            db.runtime
+                .get()
+                .unwrap()
+                .store
+                .relational_state()
+                .table_schema("events_text")
+                .is_none(),
+            "zero-limit refusal must not commit deferred DDL for {bad:?}"
+        );
+    }
+
+    // Seed deferred index, then attempt a chunk whose work budget (1) cannot fit
+    // even the first document (2 terms => 3 + 2 * 2 = 7 work units).
+    db.create_search_index_deferred(INDEX).unwrap();
+    assert!(db.search_index_backfill_pending("events_text").unwrap());
+    let oversized_err = db
+        .backfill_search_index_chunk(
+            "events_text",
+            crate::SearchIndexBackfillOptions {
+                chunk_rows: 10,
+                chunk_work_units: 1,
+            },
+        )
+        .unwrap_err()
+        .to_string();
+    assert!(
+        oversized_err.contains("chunk_work_units"),
+        "oversized first row must be refused: {oversized_err}"
+    );
+    // Cursor must not have advanced and no partial postings may exist.
+    assert!(db.search_index_backfill_pending("events_text").unwrap());
+    assert_eq!(
+        db.runtime
+            .get()
+            .unwrap()
+            .store
+            .relational_state()
+            .row_count("events_text"),
+        1,
+        "only the initial backfill cursor row should remain after refusal"
+    );
+
+    // Retrying with a larger budget that still caps below max_rows succeeds in
+    // bounded chunks (14 work units fits 2 documents of cost 7 each, even with
+    // chunk_rows = 10_000) and reaches bit-exact parity.
+    let mut chunks = 0usize;
+    let mut total_rows = 0usize;
+    while db.search_index_backfill_pending("events_text").unwrap() {
+        let step = db
+            .backfill_search_index_chunk(
+                "events_text",
+                crate::SearchIndexBackfillOptions {
+                    chunk_rows: 10_000,
+                    chunk_work_units: 14,
+                },
+            )
+            .unwrap();
+        assert!(step.rows_backfilled <= 2, "{step:?}");
+        chunks += step.chunks_committed;
+        total_rows += step.rows_backfilled;
+    }
+    assert_eq!(total_rows, 10);
+    assert!(
+        chunks >= 5,
+        "expected multiple work-bounded chunks: {chunks}"
+    );
+    assert_matches_oracle(&mut db, "deploy");
+    assert_matches_oracle(&mut db, "alpha1");
+    assert_matches_oracle(&mut db, "alpha10");
+}
+
+#[test]
+fn search_index_pending_checkpoint_retires_wal_gates_older_readers_and_resumes_to_parity() {
+    use hawdb_storage::relational::encode_relational_checkpoint;
+    let path = unique_test_dir("search_index_pending_checkpoint_gate");
+    {
+        let mut db = Database::open(&path).unwrap();
+        db.query_sql(SCHEMA).unwrap();
+        for id in 1..=30i64 {
+            insert(
+                &mut db,
+                id,
+                "s0",
+                Some(&format!("deploy checkpoint_doc{id} 数据库")),
+            );
+        }
+        db.create_search_index_deferred(INDEX).unwrap();
+        let step1 = db
+            .backfill_search_index_chunk(
+                "events_text",
+                crate::SearchIndexBackfillOptions {
+                    chunk_rows: 10,
+                    chunk_work_units: 10_000,
+                },
+            )
+            .unwrap();
+        assert_eq!(step1.rows_backfilled, 10);
+        assert!(!step1.completed);
+        // Checkpoint retires backfill WAL while the index is still pending.
+        db.checkpoint().unwrap();
+
+        // The persisted checkpoint schema must carry pending layout tag 5 (never
+        // ordinary layout tag 3) so older readers refuse the incomplete index
+        // even with no outstanding backfill WAL.
+        let runtime = db.runtime.get().unwrap();
+        let state = runtime.store.relational_state();
+        assert!(
+            state
+                .table_schema("events_text")
+                .unwrap()
+                .search_index()
+                .unwrap()
+                .backfill_pending
+        );
+        let encoded = encode_relational_checkpoint(1, state).unwrap();
+        let col = b"text";
+        let layout_offset = encoded
+            .windows(col.len())
+            .rposition(|bytes| bytes == col)
+            .unwrap()
+            + col.len()
+            + 1;
+        assert_eq!(encoded[layout_offset], 5);
+    }
+
+    // Reopen from checkpoint (no backfill WAL), confirm query refusal, resume
+    // to completion, and checkpoint the completed layout (tag 3).
+    {
+        let mut reopened = Database::open(&path).unwrap();
+        assert!(reopened
+            .search_index_backfill_pending("events_text")
+            .unwrap());
+        let err = reopened
+            .query_sql("SELECT id FROM text_search('events_text', 'deploy', top_k => 10)")
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("backfill is still in progress"), "{err}");
+
+        while reopened
+            .search_index_backfill_pending("events_text")
+            .unwrap()
+        {
+            reopened
+                .backfill_search_index_chunk(
+                    "events_text",
+                    crate::SearchIndexBackfillOptions {
+                        chunk_rows: 12,
+                        chunk_work_units: 10_000,
+                    },
+                )
+                .unwrap();
+        }
+        reopened.checkpoint().unwrap();
+        let runtime = reopened.runtime.get().unwrap();
+        let state = runtime.store.relational_state();
+        assert!(
+            !state
+                .table_schema("events_text")
+                .unwrap()
+                .search_index()
+                .unwrap()
+                .backfill_pending
+        );
+        let encoded = encode_relational_checkpoint(2, state).unwrap();
+        let col = b"text";
+        let layout_offset = encoded
+            .windows(col.len())
+            .rposition(|bytes| bytes == col)
+            .unwrap()
+            + col.len()
+            + 1;
+        assert_eq!(encoded[layout_offset], 3);
+    }
+
+    // Final reopen from completed checkpoint verifies full-result parity.
+    {
+        let mut final_db = Database::open(&path).unwrap();
+        assert!(!final_db
+            .search_index_backfill_pending("events_text")
+            .unwrap());
+        assert_matches_oracle(&mut final_db, "deploy");
+        assert_matches_oracle(&mut final_db, "数据库");
+        assert_matches_oracle(&mut final_db, "checkpoint_doc1");
+        assert_matches_oracle(&mut final_db, "checkpoint_doc30");
+    }
+    std::fs::remove_dir_all(&path).unwrap();
+}
+
 mod scan;

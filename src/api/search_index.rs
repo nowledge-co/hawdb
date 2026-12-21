@@ -87,7 +87,12 @@ impl Database {
         let mut writes = Vec::with_capacity(compiled.writes.len());
         for write in compiled.writes {
             match write {
-                RelationalWrite::CreateTable(schema) if schema.search_index().is_some() => {
+                RelationalWrite::CreateTable(mut schema) if schema.search_index().is_some() => {
+                    if let Some(view) = schema.materialized_view.as_deref_mut()
+                        && let Some(spec) = view.search.as_mut()
+                    {
+                        spec.backfill_pending = true;
+                    }
                     writes.push(RelationalWrite::CreateSearchIndexDeferred(schema));
                 }
                 other => writes.push(other),
@@ -121,10 +126,13 @@ impl Database {
                 "unknown search index {index}"
             )));
         };
-        if schema.search_index().is_none() {
+        let Some(spec) = schema.search_index() else {
             return Err(HawDBError::Semantic(format!(
                 "{index} is not a search index"
             )));
+        };
+        if spec.backfill_pending {
+            return Ok(true);
         }
         let backfill_key = search_index_backfill_key();
         if !state.canonical_row_metadata_only() {
@@ -215,6 +223,11 @@ impl Database {
         sql: &str,
         options: SearchIndexBackfillOptions,
     ) -> Result<SearchIndexBackfillProgress> {
+        if options.chunk_rows == 0 || options.chunk_work_units == 0 {
+            return Err(HawDBError::Semantic(
+                "search index backfill chunk_rows and chunk_work_units must be positive".into(),
+            ));
+        }
         let index = self.create_search_index_deferred(sql)?;
         let mut total_rows = 0usize;
         let mut chunks_committed = 0usize;

@@ -145,6 +145,12 @@ fn plan<'a>(
     ) else {
         return Err(semantic(format!("{} is not a search index", bound.index)));
     };
+    if spec.backfill_pending {
+        return Err(HawDBError::Execution(format!(
+            "search index {} backfill is still in progress",
+            bound.index
+        )));
+    }
     let source = state.table_schema(&definition.source).ok_or_else(|| {
         HawDBError::StorageIntegrity("search index source table is absent".into())
     })?;

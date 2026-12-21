@@ -265,12 +265,17 @@ search index on an existing table whose backfill would exceed the single-transac
 budget, hosts can use `Database::create_search_index_chunked` (or drive individual
 chunks with `create_search_index_deferred` + `backfill_search_index_chunk` +
 `search_index_backfill_pending`). Deferred creation stores a durable backfill
-cursor row (`KIND_BACKFILL = 7`) inside the search index relation in O(1). Each
-chunk commits a bounded, deterministic range of source keys and advances the
-cursor; live writes behind the cursor are maintained synchronously while writes
-ahead of the cursor are deferred until the cursor reaches them. `text_search`
-refuses queries until the final chunk removes the cursor row, after which the
-index is byte-identical to an atomically backfilled index.
+cursor row (`KIND_BACKFILL = 7`) inside the search index relation in O(1) and
+records a pending layout tag (`SEARCH_INDEX_PENDING_BACKFILL_LAYOUT_TAG = 5`) on
+the index schema so older readers refuse an incomplete checkpoint even after the
+backfill WAL is retired. Each chunk streams source keys under bounded `chunk_rows`
+and `chunk_work_units` limits (refusing zero limits upfront and refusing an
+oversized first document without advancing the cursor); live writes behind the
+cursor are maintained synchronously while writes ahead of the cursor are deferred
+until the cursor reaches them. `text_search` refuses queries until the final
+chunk atomically removes the cursor row and flips the schema layout back to
+ordinary layout tag `3`, after which the index is byte-identical to an atomically
+backfilled index.
 
 The same residency requirement applies as for materialized views: index rows
 are resident relational rows, and `RelationalIndexMode::Authoritative` refuses a

@@ -37,9 +37,15 @@ pub const SEARCH_INDEX_SLOT_COLUMN: &str = "__hawdb_search_slot";
 pub const SEARCH_INDEX_DATA_COLUMN: &str = "__hawdb_search_data";
 /// Number of physical columns in a search index relation.
 pub const SEARCH_INDEX_COLUMN_COUNT: usize = 4;
-/// The physical layout recorded with every search index definition. Readers
-/// refuse any other layout as an unsupported format.
+/// The physical layout recorded with every complete search index definition.
+/// Readers refuse any unknown layout as an unsupported format.
 pub(crate) const SEARCH_INDEX_LAYOUT_TAG: u8 = 3;
+/// Physical layout recorded while a deferred chunked backfill has not yet
+/// reached completion. Older readers that do not understand the `KIND_BACKFILL`
+/// cursor refuse this layout rather than serving partial postings after a
+/// checkpoint retires the backfill WAL. Flipped atomically back to
+/// [`SEARCH_INDEX_LAYOUT_TAG`] when the final backfill chunk completes.
+pub(crate) const SEARCH_INDEX_PENDING_BACKFILL_LAYOUT_TAG: u8 = 5;
 /// Tokens longer than this many bytes are not indexed (encoded blobs, hashes).
 pub const SEARCH_INDEX_MAX_TOKEN_BYTES: usize = 128;
 
@@ -182,6 +188,8 @@ impl SearchIndexAnalyzer {
 pub struct SearchIndexSpec {
     pub column: String,
     pub analyzer: SearchIndexAnalyzer,
+    /// `true` while a deferred chunked backfill has not yet completed.
+    pub backfill_pending: bool,
 }
 
 fn fold(ch: char) -> char {
@@ -615,7 +623,7 @@ pub(super) fn backfill_chunk(
     maintenance: SearchMaintenance<'_, '_>,
     max_rows: usize,
     max_work_units: usize,
-) -> Result<usize, RelationalError> {
+) -> Result<(usize, bool), RelationalError> {
     if max_rows == 0 || max_work_units == 0 {
         return Err(RelationalError::Schema(
             "search index backfill chunk limits must be positive".into(),
@@ -630,17 +638,31 @@ pub(super) fn backfill_chunk(
             overflow_config: maintenance.overflow_config,
             budget: maintenance.budget,
         };
-        match index.read(&backfill_key)? {
-            None => return Ok(0),
-            Some(bytes) => SearchIndexBackfillCursor::decode(&bytes)?,
+        let stored = index.read(&backfill_key)?;
+        match (maintenance.spec.backfill_pending, stored) {
+            (false, None) => return Ok((0, false)),
+            (false, Some(_)) => {
+                return Err(corruption(
+                    "completed search index still carries a backfill cursor",
+                ));
+            }
+            (true, None) => {
+                return Err(corruption(
+                    "pending search index is missing its backfill cursor",
+                ));
+            }
+            (true, Some(bytes)) => SearchIndexBackfillCursor::decode(&bytes)?,
         }
     };
     let source_name = maintenance.source.name.clone();
-    // Collect the next deterministic chunk of source keys strictly after
-    // `cursor.last_key`. Work units are computed strictly from the analyzed
-    // document terms so live execution and WAL replay stop at the exact same
-    // key boundary regardless of recovery-vs-live mutation limits.
-    let candidate_keys: Vec<RelationalKey> = {
+    // Stream source keys strictly after `cursor.last_key` directly under
+    // `max_rows`, `max_work_units`, and mutation memory budgets so we neither
+    // pre-clone `max_rows + 1` keys ahead of `max_work_units` nor silently
+    // bypass `max_work_units` on an oversized first document.
+    let mut chunk_keys = BTreeSet::new();
+    let mut chunk_work = 0usize;
+    let mut more_remaining = false;
+    {
         let rows = &maintenance
             .next
             .segments
@@ -654,38 +676,41 @@ pub(super) fn backfill_chunk(
             })),
             None => rows.range(None),
         };
-        range
-            .take(max_rows.saturating_add(1))
-            .map(|(key, _)| key.clone())
-            .collect()
-    };
-    let mut chunk_keys = BTreeSet::new();
-    let mut last_visited: Option<RelationalKey> = None;
-    let mut chunk_work = 0usize;
-    let mut more_remaining = false;
-    for key in candidate_keys {
-        if chunk_keys.len() >= max_rows {
-            more_remaining = true;
-            break;
+        for (key, _) in range {
+            if chunk_keys.len() >= max_rows {
+                more_remaining = true;
+                break;
+            }
+            let row = maintenance
+                .budget
+                .read(maintenance.next, &source_name, key)?;
+            let (terms, _) = analyzed_document(
+                maintenance.spec,
+                maintenance.source,
+                row.as_ref(),
+                maintenance.budget,
+            )?;
+            let doc_work = 3usize.saturating_add(terms.len().saturating_mul(2));
+            if chunk_work.saturating_add(doc_work) > max_work_units {
+                if chunk_keys.is_empty() {
+                    return Err(RelationalError::Admission(format!(
+                        "search index backfill document requires {doc_work} work units, exceeding chunk_work_units {max_work_units}"
+                    )));
+                }
+                more_remaining = true;
+                break;
+            }
+            let key_bytes = key
+                .0
+                .iter()
+                .map(RelationalValue::estimated_payload_bytes)
+                .fold(std::mem::size_of::<RelationalKey>(), usize::saturating_add);
+            maintenance.budget.charge(0, key_bytes)?;
+            chunk_work = chunk_work.saturating_add(doc_work);
+            chunk_keys.insert(key.clone());
         }
-        let row = maintenance
-            .budget
-            .read(maintenance.next, &source_name, &key)?;
-        let (terms, _) = analyzed_document(
-            maintenance.spec,
-            maintenance.source,
-            row.as_ref(),
-            maintenance.budget,
-        )?;
-        let doc_work = 3usize.saturating_add(terms.len().saturating_mul(2));
-        if !chunk_keys.is_empty() && chunk_work.saturating_add(doc_work) > max_work_units {
-            more_remaining = true;
-            break;
-        }
-        chunk_work = chunk_work.saturating_add(doc_work);
-        last_visited = Some(key.clone());
-        chunk_keys.insert(key);
     }
+    let last_visited = chunk_keys.last().cloned();
     let rows_backfilled = chunk_keys.len();
     if !chunk_keys.is_empty() {
         maintain(
@@ -715,10 +740,11 @@ pub(super) fn backfill_chunk(
             last_key: last_visited.or(cursor.last_key),
         };
         index.write(backfill_key, Some(next_cursor.encode()?))?;
+        Ok((rows_backfilled, false))
     } else {
         index.write(backfill_key, None)?;
+        Ok((rows_backfilled, true))
     }
-    Ok(rows_backfilled)
 }
 
 pub(super) fn maintain(
