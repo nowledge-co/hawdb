@@ -274,10 +274,19 @@ oversized first document without advancing the cursor); live writes behind the
 cursor are maintained synchronously while writes ahead of the cursor are deferred
 until the cursor reaches them. `text_search` refuses queries until the final
 chunk atomically removes the cursor row and flips the schema layout back to
-ordinary layout tag `3`, after which the index is byte-identical to an atomically
-backfilled index.
+ordinary layout tag `3`. Before opening the database with an older reader,
+finish the backfill and checkpoint to retire WAL records with tags 10 and 11.
 
-Search indexes are supported across every relational index and residency mode:
+**Creating and resuming an index.** All three mutation APIs require a writable
+handle. A read-only handle can inspect `search_index_backfill_pending`.
+Sparse `Authoritative` + `OutOfCore` staging rejects schema changes, including
+deferred creation and chunk advancement. It can still maintain live writes
+while the cursor is pending. To build or resume, checkpoint the writable
+sparse handle and close it. Reopen in materialized mode, create the deferred
+index if absent, and call `backfill_search_index_chunk` until `completed`.
+Checkpoint and close before switching back to sparse mode.
+
+Completed indexes support queries across every relational index and residency mode:
 materialized, shadow, demand-paged, and `RelationalIndexMode::Authoritative`
 (both resident and `OutOfCore` canonical row-page storage). Under
 `Authoritative` + `OutOfCore`, live writes hydrate only the touched search
@@ -288,7 +297,7 @@ materialized views still require resident relational rows.
 
 ## Physical layout
 
-Layout tag `2`. Every row of the hidden relation has the primary key
+Layout tag `3` for completed indexes and `5` during backfill. Every row of the hidden relation has the primary key
 `(kind BIGINT, name BYTEA, slot BIGINT)` and one `data BYTEA` payload of
 unsigned LEB128 varints (canonical spelling only; decoders refuse overlong,
 truncated or trailing bytes):

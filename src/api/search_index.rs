@@ -67,8 +67,12 @@ impl Database {
     /// [`Self::backfill_search_index_chunk`] can populate the index in bounded
     /// resumable chunks.
     ///
+    /// Requires a writable database. Sparse authoritative row-page staging
+    /// cannot apply this DDL. Create and advance the index in materialized mode.
+    ///
     /// Returns the created (or existing, under `IF NOT EXISTS`) index name.
     pub fn create_search_index_deferred(&mut self, sql: &str) -> Result<String> {
+        self.ensure_writable()?;
         let prepared = prepare_postgres_sql(sql)?;
         let SqlStatement::CreateSearchIndex(create) = &prepared.statement else {
             return Err(HawDBError::Semantic(
@@ -163,7 +167,8 @@ impl Database {
 
     /// Advances an in-progress deferred search index backfill by one bounded,
     /// durable chunk. Safe to call repeatedly across restarts, checkpoints, and
-    /// concurrent source writes.
+    /// concurrent source writes. Use a writable, materialized handle to resume
+    /// from a sparse authoritative checkpoint.
     pub fn backfill_search_index_chunk(
         &mut self,
         index: &str,
@@ -174,6 +179,7 @@ impl Database {
                 "search index backfill chunk_rows and chunk_work_units must be positive".into(),
             ));
         }
+        self.ensure_writable()?;
         if !self.search_index_backfill_pending(index)? {
             return Ok(SearchIndexBackfillProgress {
                 index: index.to_owned(),
@@ -217,7 +223,8 @@ impl Database {
     }
 
     /// Creates a SQL search index and backfills all existing rows across bounded
-    /// resumable chunks until completion.
+    /// resumable chunks until completion. The same write and residency
+    /// requirements as [`Self::create_search_index_deferred`] apply.
     pub fn create_search_index_chunked(
         &mut self,
         sql: &str,

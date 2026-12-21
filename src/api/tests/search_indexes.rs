@@ -1762,6 +1762,76 @@ fn search_index_pending_checkpoint_retires_wal_gates_older_readers_and_resumes_t
 }
 
 #[test]
+fn search_index_chunked_backfill_read_only_refuses_writes_without_advancing() {
+    let path = unique_test_dir("search_backfill_read_only");
+    let options = crate::SearchIndexBackfillOptions {
+        chunk_rows: 1,
+        ..Default::default()
+    };
+    let key = hawdb_storage::relational::search_index_backfill_key();
+    let mut db = Database::open(&path).unwrap();
+    db.query_sql(SCHEMA).unwrap();
+    for id in 1..=3 {
+        insert(&mut db, id, "s", Some("deploy"));
+    }
+    db.create_search_index_deferred(INDEX).unwrap();
+    db.backfill_search_index_chunk("events_text", options)
+        .unwrap();
+    db.checkpoint().unwrap();
+    let epoch = db.commit_epoch().unwrap();
+    let cursor = row_data(&db, &key).unwrap();
+    drop(db);
+
+    let mut db = Database::open_with_config(
+        &path,
+        DatabaseConfig {
+            read_only: true,
+            recovery_mode: crate::RecoveryMode::Strict,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(db.search_index_backfill_pending("events_text").unwrap());
+    for err in [
+        db.create_search_index_deferred(&INDEX.replace("events_text", "deferred_idx"))
+            .unwrap_err(),
+        db.create_search_index_chunked(&INDEX.replace("events_text", "chunked_idx"), options)
+            .unwrap_err(),
+        db.backfill_search_index_chunk("events_text", options)
+            .unwrap_err(),
+    ] {
+        assert!(
+            matches!(&err, crate::HawDBError::Execution(message) if message.contains("read-only")),
+            "{err:?}"
+        );
+    }
+    assert_eq!(db.commit_epoch().unwrap(), epoch);
+    drop(db);
+
+    let mut db = Database::open(&path).unwrap();
+    assert_eq!(db.commit_epoch().unwrap(), epoch);
+    for name in ["deferred_idx", "chunked_idx"] {
+        assert!(db
+            .runtime
+            .get()
+            .unwrap()
+            .store
+            .relational_state()
+            .table_schema(name)
+            .is_none());
+    }
+    assert_eq!(row_data(&db, &key).unwrap(), cursor);
+    let resumed = db
+        .backfill_search_index_chunk("events_text", Default::default())
+        .unwrap();
+    assert_eq!(resumed.rows_backfilled, 2);
+    assert!(resumed.completed);
+    assert_matches_oracle(&mut db, "deploy");
+    drop(db);
+    std::fs::remove_dir_all(path).unwrap();
+}
+
+#[test]
 fn search_index_chunked_backfill_authoritative_out_of_core_maintains_live_writes_and_completes() {
     use hawdb_storage::config::{RelationalIndexMode, StorageResidencyMode};
     let path = unique_test_dir("search_index_chunked_backfill_authoritative_ooc");
@@ -1776,6 +1846,8 @@ fn search_index_chunked_backfill_authoritative_out_of_core_maintains_live_writes
         },
         ..DatabaseConfig::default()
     };
+    let cursor_key = hawdb_storage::relational::search_index_backfill_key();
+    let cursor;
     {
         let mut db = Database::open(&path).unwrap();
         db.query_sql(SCHEMA).unwrap();
@@ -1799,6 +1871,7 @@ fn search_index_chunked_backfill_authoritative_out_of_core_maintains_live_writes
             .unwrap();
         assert_eq!(step1.rows_backfilled, 15);
         assert!(!step1.completed);
+        cursor = row_data(&db, &cursor_key).unwrap();
         // Checkpoint so the database opens in sparse out-of-core metadata-only state
         // while `backfill_pending` is still true.
         db.checkpoint().unwrap();
@@ -1813,6 +1886,14 @@ fn search_index_chunked_backfill_authoritative_out_of_core_maintains_live_writes
                 .relational_state()
                 .canonical_row_metadata_only(),
             "pending authoritative search index database must stay out-of-core metadata-only"
+        );
+        let epoch = db.commit_epoch().unwrap();
+        let error = db
+            .create_search_index_deferred(&INDEX.replace("events_text", "sparse_idx"))
+            .unwrap_err();
+        assert!(
+            error.to_string().contains("schema-changing transactions"),
+            "{error:?}"
         );
         // Schema-changing backfill chunks are cleanly rejected (never panic) on
         // sparse metadata-only staging.
@@ -1830,6 +1911,8 @@ fn search_index_chunked_backfill_authoritative_out_of_core_maintains_live_writes
             err.contains("schema-changing transactions"),
             "unexpected error for backfill chunk in sparse metadata-only mode: {err}"
         );
+        assert_eq!(db.commit_epoch().unwrap(), epoch);
+        assert!(db.search_index_backfill_pending("events_text").unwrap());
         // Live writes under Authoritative + OutOfCore while backfill is pending:
         // - id = 5 (behind cursor): text changed -> maintained immediately
         // - id = 6 (behind cursor): non-text column changed -> must still hydrate cursor cleanly
@@ -1855,6 +1938,15 @@ fn search_index_chunked_backfill_authoritative_out_of_core_maintains_live_writes
     {
         // Finish remaining chunks in materialized mode and checkpoint to layout tag 3.
         let mut db = Database::open(&path).unwrap();
+        assert_eq!(row_data(&db, &cursor_key).unwrap(), cursor);
+        assert!(db
+            .runtime
+            .get()
+            .unwrap()
+            .store
+            .relational_state()
+            .table_schema("sparse_idx")
+            .is_none());
         while db.search_index_backfill_pending("events_text").unwrap() {
             db.backfill_search_index_chunk(
                 "events_text",
