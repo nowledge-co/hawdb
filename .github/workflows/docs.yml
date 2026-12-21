@@ -59,7 +59,7 @@ jobs:
     outputs:
       doc_changed: ${{ steps.scope.outputs.doc_changed }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Check whether doc/ changed
         id: scope
@@ -150,7 +150,7 @@ jobs:
       contents: read
       pull-requests: write
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Check Cloudflare credentials are configured
         id: creds
@@ -248,7 +248,7 @@ jobs:
     runs-on: ubuntu-latest
     environment: production
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Check Cloudflare credentials are configured
         id: creds
