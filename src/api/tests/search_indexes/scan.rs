@@ -1363,3 +1363,114 @@ fn search_index_include_filter_authoritative_out_of_core_maintains_and_reopens()
 
     drop(std::fs::remove_dir_all(&path));
 }
+
+#[test]
+fn search_index_include_filter_write_path_admits_zero_heavy_bytea_before_allocating() {
+    use hawdb_storage::relational::{
+        search_index_filter_key_encoded_len, RelationalMutationLimits, RelationalOverflowConfig,
+        RelationalValueRef,
+    };
+
+    let mut db = Database::new();
+    db.query_sql(
+        "CREATE TABLE docs (
+            id BIGINT PRIMARY KEY,
+            tag TEXT NOT NULL,
+            blob BYTEA NOT NULL,
+            body TEXT NOT NULL
+        )",
+    )
+    .unwrap();
+    db.query_sql("CREATE SEARCH INDEX docs_filtered ON docs (body) INCLUDE (tag, blob)")
+        .unwrap();
+
+    let seed_blob = vec![1u8; 32];
+    db.query_sql_with_params(
+        "INSERT INTO docs (id, tag, blob, body) VALUES (1, 'seed', $1, 'deploy baseline')",
+        &[Value::Binary(seed_blob)],
+    )
+    .unwrap();
+
+    // A zero-filled N-byte BYTEA expands to 2N + 12 encoded bytes in the
+    // ordered filter key. Pick a maintenance payload budget large enough to
+    // read the source row and admit the first INCLUDE column, but smaller than
+    // adding the 2N + 12 encoded key for the second column.
+    let tag = "a".repeat(8 * 1024);
+    let zero_heavy = vec![0u8; 64 * 1024];
+    let encoded_blob_len =
+        search_index_filter_key_encoded_len(RelationalValueRef::Bytea(&zero_heavy));
+    assert_eq!(encoded_blob_len, 2 * zero_heavy.len() + 12);
+
+    let state = db.runtime.get().unwrap().store.relational_state().clone();
+    let before_docs_rows = state.row_count("docs");
+    let before_index_rows = state.row_count("docs_filtered");
+
+    let insert = crate::relational_sql::compile_relational_statement_sql(
+        "INSERT INTO docs (id, tag, blob, body) VALUES (2, $1, $2, 'deploy zero')",
+        &[
+            Value::String(tag.clone()),
+            Value::Binary(zero_heavy.clone()),
+        ],
+        &state,
+    )
+    .unwrap();
+
+    let tight_limits = RelationalMutationLimits {
+        max_rows: std::num::NonZeroUsize::new(64).unwrap(),
+        max_payload_bytes: std::num::NonZeroUsize::new(128 * 1024).unwrap(),
+    };
+    let error = state
+        .stage_transaction(
+            insert.clone(),
+            tight_limits,
+            RelationalOverflowConfig::default(),
+        )
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains("payload budget"),
+        "zero-heavy BYTEA INCLUDE write must refuse under tight maintenance payload budget: {error}"
+    );
+
+    // Source table and search index state remain completely unchanged.
+    assert_eq!(state.row_count("docs"), before_docs_rows);
+    assert_eq!(state.row_count("docs_filtered"), before_index_rows);
+    assert!(db
+        .query_sql("SELECT id FROM docs WHERE id = 2")
+        .unwrap()
+        .rows
+        .is_empty());
+    let before_search = db
+        .query_sql("SELECT id FROM text_search('docs_filtered', 'deploy', top_k => 10)")
+        .unwrap()
+        .rows;
+    assert_eq!(before_search.len(), 1);
+    assert_eq!(before_search[0]["id"], Value::Int(1));
+
+    // Retrying with sufficient payload headroom stages cleanly, and committing
+    // makes the zero-heavy BYTEA filter value queryable via pushed-down search.
+    let generous_limits = RelationalMutationLimits {
+        max_rows: std::num::NonZeroUsize::new(64).unwrap(),
+        max_payload_bytes: std::num::NonZeroUsize::new(1024 * 1024).unwrap(),
+    };
+    let staged = state
+        .stage_transaction(insert, generous_limits, RelationalOverflowConfig::default())
+        .expect("retry with sufficient headroom must succeed");
+    assert_eq!(staged.row_count("docs"), before_docs_rows + 1);
+    assert!(staged.row_count("docs_filtered") > before_index_rows);
+
+    db.query_sql_with_params(
+        "INSERT INTO docs (id, tag, blob, body) VALUES (2, $1, $2, 'deploy zero')",
+        &[Value::String(tag), Value::Binary(zero_heavy.clone())],
+    )
+    .unwrap();
+    let sql = "SELECT id FROM text_search('docs_filtered', 'deploy', top_k => 10) WHERE blob = $1";
+    let matched = db
+        .query_sql_with_params(sql, &[Value::Binary(zero_heavy.clone())])
+        .unwrap()
+        .rows;
+    assert_eq!(matched.len(), 1);
+    assert_eq!(matched[0]["id"], Value::Int(2));
+    let ev = scan_evidence(&mut db, sql, &[Value::Binary(zero_heavy)]);
+    assert_eq!(number(&ev, "pushed_filters"), 1, "{ev:?}");
+}

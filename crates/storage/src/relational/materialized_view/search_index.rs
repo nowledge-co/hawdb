@@ -773,6 +773,7 @@ pub(super) fn collect_hydration_target(
                 match (old_filters.is_empty(), new_filters.is_empty()) {
                     (false, true) => {
                         for filter_key in old_filters {
+                            budget.charge(0, filter_key.len())?;
                             filters.insert(filter_key.clone());
                             removed_filters.insert(filter_key);
                         }
@@ -780,8 +781,10 @@ pub(super) fn collect_hydration_target(
                     (false, false) => {
                         for (old_key, new_key) in old_filters.into_iter().zip(new_filters) {
                             if old_key != new_key {
+                                budget.charge(0, old_key.len())?;
                                 filters.insert(old_key.clone());
                                 removed_filters.insert(old_key);
+                                budget.charge(0, new_key.len())?;
                                 filters.insert(new_key.clone());
                                 added_filters.insert(new_key);
                             }
@@ -828,11 +831,17 @@ fn document_filter_keys(
     let (Some(row), false) = (row, spec.filter_columns.is_empty()) else {
         return Ok(Vec::new());
     };
-    let mut keys = Vec::with_capacity(spec.filter_columns.len());
+    let mut keys = Vec::new();
     for (column_index, column_name) in spec.filter_columns.iter().enumerate() {
-        let encoded =
-            encode_search_index_filter_key(column_index, value(source, row, column_name))?;
-        budget.charge(0, encoded.len())?;
+        let filter_value = value(source, row, column_name).as_ref();
+        let encoded_len = search_index_filter_key_encoded_len(filter_value);
+        budget.charge(0, encoded_len)?;
+        if keys.is_empty() {
+            keys.reserve_exact(spec.filter_columns.len());
+        }
+        let mut encoded = Vec::with_capacity(encoded_len);
+        encode_search_index_filter_key_into(column_index, filter_value, &mut encoded)?;
+        debug_assert_eq!(encoded.len(), encoded_len);
         keys.push(encoded);
     }
     Ok(keys)
@@ -1378,5 +1387,98 @@ mod tests {
             SearchIndexAnalyzer::from_tag(analyzer.tag()),
             Some(analyzer)
         );
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn document_filter_keys_admits_zero_heavy_bytea_before_allocating() {
+        let source = RelationalTableSchema {
+            name: "docs".into(),
+            columns: vec![
+                RelationalColumnSchema {
+                    name: "id".into(),
+                    scalar_type: RelationalScalarType::BigInt,
+                    nullable: false,
+                    default: None,
+                },
+                RelationalColumnSchema {
+                    name: "tag".into(),
+                    scalar_type: RelationalScalarType::Text,
+                    nullable: false,
+                    default: None,
+                },
+                RelationalColumnSchema {
+                    name: "blob".into(),
+                    scalar_type: RelationalScalarType::Bytea,
+                    nullable: false,
+                    default: None,
+                },
+                RelationalColumnSchema {
+                    name: "body".into(),
+                    scalar_type: RelationalScalarType::Text,
+                    nullable: false,
+                    default: None,
+                },
+            ],
+            primary_key: vec!["id".into()],
+            unique_constraints: Vec::new(),
+            foreign_keys: Vec::new(),
+            indexes: Vec::new(),
+            materialized_view: None,
+        };
+        let spec = SearchIndexSpec {
+            column: "body".into(),
+            analyzer: SearchIndexAnalyzer::CjkNgram,
+            filter_columns: vec!["tag".into(), "blob".into()],
+        };
+        let zero_heavy = vec![0u8; 256 * 1024];
+        let tag = "t".repeat(4 * 1024);
+        let row = RelationalRow::new(vec![
+            RelationalValue::BigInt(1),
+            RelationalValue::Text(tag.clone()),
+            RelationalValue::Bytea(zero_heavy.clone()),
+            RelationalValue::Text("deploy".into()),
+        ]);
+
+        let tag_encoded_len =
+            search_index_filter_key_encoded_len(RelationalValueRef::Text(tag.as_str()));
+        let blob_encoded_len =
+            search_index_filter_key_encoded_len(RelationalValueRef::Bytea(&zero_heavy));
+        assert_eq!(blob_encoded_len, 2 * zero_heavy.len() + 12);
+
+        // Leave room for the first INCLUDE column plus a small margin, well below
+        // the 2N + 12 encoded length of the zero-heavy BYTEA column.
+        let tight_limits = RelationalMutationLimits {
+            max_rows: std::num::NonZeroUsize::new(16).unwrap(),
+            max_payload_bytes: std::num::NonZeroUsize::new(tag_encoded_len + 1024).unwrap(),
+        };
+        let mut tight_budget = MaintenanceBudget::new(tight_limits, None, None);
+        let observation = crate::test_allocator::AllocationObservation::start_all();
+        let error = document_filter_keys(&spec, &source, Some(&row), &mut tight_budget)
+            .expect_err("zero-heavy BYTEA must exceed the tight maintenance budget");
+        let allocated = observation.finish_bytes();
+        assert!(
+            matches!(error, RelationalError::Admission(_)),
+            "expected Admission error, got {error:?}"
+        );
+        // Column 0 (~4 KiB) was admitted and encoded; column 1 (~512 KiB) must
+        // be refused before allocating its encoded buffer.
+        assert!(
+            allocated < 64 * 1024,
+            "document_filter_keys allocated {allocated} bytes before refusing a {blob_encoded_len}-byte key"
+        );
+
+        // With sufficient headroom, both INCLUDE filter keys encode cleanly.
+        let generous_limits = RelationalMutationLimits {
+            max_rows: std::num::NonZeroUsize::new(16).unwrap(),
+            max_payload_bytes: std::num::NonZeroUsize::new(tag_encoded_len + blob_encoded_len)
+                .unwrap(),
+        };
+        let mut generous_budget = MaintenanceBudget::new(generous_limits, None, None);
+        let keys = document_filter_keys(&spec, &source, Some(&row), &mut generous_budget)
+            .expect("sufficient budget must encode both INCLUDE keys");
+        assert_eq!(keys.len(), 2);
+        assert_eq!(keys[0].len(), tag_encoded_len);
+        assert_eq!(keys[1].len(), blob_encoded_len);
     }
 }

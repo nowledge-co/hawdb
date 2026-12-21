@@ -686,7 +686,6 @@ pub fn search_index_length_block_start(slot: &RelationalValue) -> Result<u64, Re
     }
 }
 
-/// Canonical byte key for one `(filter_column_index, value)` pair in `KIND_FILTER` /
 /// Exact encoded byte length of [`encode_search_index_filter_key_into`] for
 /// `value` without allocating.
 pub fn search_index_filter_key_encoded_len(value: RelationalValueRef<'_>) -> usize {
