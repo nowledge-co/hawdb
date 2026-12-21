@@ -2592,7 +2592,7 @@ impl CanonicalSegmentReader {
     ) -> Result<(CanonicalReadReport, CanonicalScanControl), CanonicalSegmentError> {
         self.ensure_healthy()?;
         let mut report = self.empty_read_report();
-        let result = self.scan_descriptor_kind(CanonicalSegmentKind::Nodes, |descriptor| {
+        let result = self.scan_descriptor_kind(CanonicalSegmentKind::Nodes, &mut |descriptor| {
             report.segments_considered = report.segments_considered.saturating_add(1);
             let read = self.read_segment_with_report(descriptor)?;
             update_report_for_segment(&mut report, &read);
@@ -2670,7 +2670,7 @@ impl CanonicalSegmentReader {
     ) -> Result<(CanonicalReadReport, CanonicalScanControl), CanonicalSegmentError> {
         self.ensure_healthy()?;
         let mut report = self.empty_read_report();
-        let result = self.scan_descriptor_kind(CanonicalSegmentKind::Nodes, |descriptor| {
+        let result = self.scan_descriptor_kind(CanonicalSegmentKind::Nodes, &mut |descriptor| {
             report.segments_considered = report.segments_considered.saturating_add(1);
             if bloom_key.is_some_and(|key| !descriptor.node_property_bloom.might_contain(key)) {
                 report.segments_pruned = report.segments_pruned.saturating_add(1);
@@ -2833,21 +2833,22 @@ impl CanonicalSegmentReader {
     ) -> Result<(CanonicalReadReport, CanonicalScanControl), CanonicalSegmentError> {
         self.ensure_healthy()?;
         let mut report = self.empty_read_report();
-        let result = self.scan_descriptor_kind(CanonicalSegmentKind::Relationships, |descriptor| {
-            report.segments_considered = report.segments_considered.saturating_add(1);
-            let read = self.read_segment_with_report(descriptor)?;
-            update_report_for_segment(&mut report, &read);
-            decode_segment_records_control(
-                &read.payload,
-                self.manifest.generation,
-                descriptor,
-                |id, payload| {
-                    let control = consumer(RelId(id), payload)?;
-                    report.records_decoded = report.records_decoded.saturating_add(1);
-                    Ok(control)
-                },
-            )
-        });
+        let result =
+            self.scan_descriptor_kind(CanonicalSegmentKind::Relationships, &mut |descriptor| {
+                report.segments_considered = report.segments_considered.saturating_add(1);
+                let read = self.read_segment_with_report(descriptor)?;
+                update_report_for_segment(&mut report, &read);
+                decode_segment_records_control(
+                    &read.payload,
+                    self.manifest.generation,
+                    descriptor,
+                    |id, payload| {
+                        let control = consumer(RelId(id), payload)?;
+                        report.records_decoded = report.records_decoded.saturating_add(1);
+                        Ok(control)
+                    },
+                )
+            });
         let result = result.map(|(descriptor_report, control)| {
             report.record_descriptor_read(descriptor_report);
             (report, control)
@@ -2865,49 +2866,50 @@ impl CanonicalSegmentReader {
     ) -> Result<(CanonicalReadReport, CanonicalScanControl), CanonicalSegmentError> {
         self.ensure_healthy()?;
         let mut report = self.empty_read_report();
-        let result = self.scan_descriptor_kind(CanonicalSegmentKind::Relationships, |descriptor| {
-            report.segments_considered = report.segments_considered.saturating_add(1);
-            let might_contain = match direction {
-                CanonicalEndpointDirection::Source => &descriptor.source_endpoint_bloom,
-                CanonicalEndpointDirection::Target => &descriptor.target_endpoint_bloom,
-            }
-            .might_contain(node_id.0);
-            if !might_contain {
-                report.segments_pruned = report.segments_pruned.saturating_add(1);
-                return Ok(CanonicalScanControl::Continue);
-            }
-            let read = self.read_segment_with_report(descriptor)?;
-            update_report_for_segment(&mut report, &read);
-            let mut control = CanonicalScanControl::Continue;
-            decode_segment_records(
-                &read.payload,
-                self.manifest.generation,
-                descriptor,
-                |id, payload| {
-                    if control == CanonicalScanControl::Stop {
-                        return Ok(());
-                    }
-                    let relationship = decode_relationship_with_property_spills(
-                        id,
-                        payload,
-                        self.record_property_spills(),
-                        self.record_property_keys(),
-                    )?;
-                    report.records_decoded = report.records_decoded.saturating_add(1);
-                    let endpoint_matches = match direction {
-                        CanonicalEndpointDirection::Source => relationship.source == node_id,
-                        CanonicalEndpointDirection::Target => relationship.target == node_id,
-                    };
-                    if endpoint_matches
-                        && rel_type.is_none_or(|rel_type| relationship.rel_type == rel_type)
-                    {
-                        control = consumer(relationship)?;
-                    }
-                    Ok(())
-                },
-            )?;
-            Ok(control)
-        });
+        let result =
+            self.scan_descriptor_kind(CanonicalSegmentKind::Relationships, &mut |descriptor| {
+                report.segments_considered = report.segments_considered.saturating_add(1);
+                let might_contain = match direction {
+                    CanonicalEndpointDirection::Source => &descriptor.source_endpoint_bloom,
+                    CanonicalEndpointDirection::Target => &descriptor.target_endpoint_bloom,
+                }
+                .might_contain(node_id.0);
+                if !might_contain {
+                    report.segments_pruned = report.segments_pruned.saturating_add(1);
+                    return Ok(CanonicalScanControl::Continue);
+                }
+                let read = self.read_segment_with_report(descriptor)?;
+                update_report_for_segment(&mut report, &read);
+                let mut control = CanonicalScanControl::Continue;
+                decode_segment_records(
+                    &read.payload,
+                    self.manifest.generation,
+                    descriptor,
+                    |id, payload| {
+                        if control == CanonicalScanControl::Stop {
+                            return Ok(());
+                        }
+                        let relationship = decode_relationship_with_property_spills(
+                            id,
+                            payload,
+                            self.record_property_spills(),
+                            self.record_property_keys(),
+                        )?;
+                        report.records_decoded = report.records_decoded.saturating_add(1);
+                        let endpoint_matches = match direction {
+                            CanonicalEndpointDirection::Source => relationship.source == node_id,
+                            CanonicalEndpointDirection::Target => relationship.target == node_id,
+                        };
+                        if endpoint_matches
+                            && rel_type.is_none_or(|rel_type| relationship.rel_type == rel_type)
+                        {
+                            control = consumer(relationship)?;
+                        }
+                        Ok(())
+                    },
+                )?;
+                Ok(control)
+            });
         let result = result.map(|(descriptor_report, control)| {
             report.record_descriptor_read(descriptor_report);
             (report, control)
@@ -2926,7 +2928,7 @@ impl CanonicalSegmentReader {
         self.ensure_healthy()?;
         let bloom_key = node_property_bloom_key(label_id, property, value)?;
         let mut report = self.empty_read_report();
-        let result = self.scan_descriptor_kind(CanonicalSegmentKind::Nodes, |descriptor| {
+        let result = self.scan_descriptor_kind(CanonicalSegmentKind::Nodes, &mut |descriptor| {
             report.segments_considered = report.segments_considered.saturating_add(1);
             if !descriptor.node_property_bloom.might_contain(bloom_key) {
                 report.segments_pruned = report.segments_pruned.saturating_add(1);
@@ -2963,10 +2965,11 @@ impl CanonicalSegmentReader {
         result
     }
 
+    // Share descriptor decoding, validation and batching across all scan consumers.
     fn scan_descriptor_kind(
         &self,
         kind: CanonicalSegmentKind,
-        mut consumer: impl FnMut(
+        consumer: &mut dyn FnMut(
             &CanonicalSegmentDescriptor,
         ) -> Result<CanonicalScanControl, CanonicalSegmentError>,
     ) -> Result<(GraphDescriptorTreeReadReport, CanonicalScanControl), CanonicalSegmentError> {
@@ -6072,7 +6075,7 @@ mod tests {
     ) -> Vec<CanonicalSegmentDescriptor> {
         let mut descriptors = Vec::new();
         let (_, control) = reader
-            .scan_descriptor_kind(kind, |descriptor| {
+            .scan_descriptor_kind(kind, &mut |descriptor| {
                 descriptors.push(descriptor.clone());
                 Ok(CanonicalScanControl::Continue)
             })

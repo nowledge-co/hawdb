@@ -3256,11 +3256,7 @@ impl PersistentPropertyProjectionReader {
         mut value_matches: impl FnMut(&Value) -> bool,
         mut block_matches: impl FnMut(&PersistentPropertyProjectionBlockDescriptor) -> BlockMatch,
         (consumer, control): (
-            &mut impl FnMut(
-                &Value,
-                NodeId,
-            )
-                -> Result<CanonicalScanControl, PersistentPropertyProjectionError>,
+            &mut ProjectionConsumer<'_>,
             &mut impl FnMut() -> Result<(), PersistentPropertyProjectionError>,
         ),
     ) -> Result<
@@ -3461,11 +3457,7 @@ impl PersistentPropertyProjectionReader {
         block: &PersistentPropertyProjectionBlockDescriptor,
         report: &mut PersistentPropertyProjectionReadReport,
         value_matches: &mut impl FnMut(&Value) -> bool,
-        consumer: &mut impl FnMut(
-            &Value,
-            NodeId,
-        )
-            -> Result<CanonicalScanControl, PersistentPropertyProjectionError>,
+        consumer: &mut ProjectionConsumer<'_>,
         checkpoint: &mut impl FnMut() -> Result<(), PersistentPropertyProjectionError>,
     ) -> Result<CanonicalScanControl, PersistentPropertyProjectionError> {
         checkpoint()?;
@@ -4011,6 +4003,10 @@ fn composite_range_key_matches(
     }
     range_bounds_match(&values[equality_values.len()], lower, upper)
 }
+
+// Specialize the value predicate, but share the scan loop across result consumers.
+type ProjectionConsumer<'a> = dyn FnMut(&Value, NodeId) -> Result<CanonicalScanControl, PersistentPropertyProjectionError>
+    + 'a;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum BlockMatch {
