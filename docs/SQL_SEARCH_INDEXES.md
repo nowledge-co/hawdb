@@ -277,11 +277,14 @@ chunk atomically removes the cursor row and flips the schema layout back to
 ordinary layout tag `3`, after which the index is byte-identical to an atomically
 backfilled index.
 
-The same residency requirement applies as for materialized views: index rows
-are resident relational rows, and `RelationalIndexMode::Authoritative` refuses a
-database containing a search index. Shadow, demand-paged and the default
-materialized index modes, and `OutOfCore` residency with materialized postings,
-are supported.
+Search indexes are supported across every relational index and residency mode:
+materialized, shadow, demand-paged, and `RelationalIndexMode::Authoritative`
+(both resident and `OutOfCore` canonical row-page storage). Under
+`Authoritative` + `OutOfCore`, live writes hydrate only the touched search
+index rows (`statistics`, `document`, `lengths`, `dictionary`, and owning
+sealed blocks/bounds) and record exact replay-access sets so WAL recovery
+re-derives identical postings without materializing the corpus. Ordinary
+materialized views still require resident relational rows.
 
 ## Physical layout
 

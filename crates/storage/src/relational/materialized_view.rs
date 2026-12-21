@@ -18,6 +18,11 @@
 use super::*;
 
 mod search_index;
+pub(crate) use search_index::{
+    decode_search_document_ordinal, search_index_bounds_key, search_index_bounds_upper_key,
+    search_index_document_key, search_index_sealed_block_key, SEARCH_INDEX_LAYOUT_TAG,
+    SEARCH_INDEX_PENDING_BACKFILL_LAYOUT_TAG,
+};
 pub use search_index::{
     decode_search_sealed_block, decode_search_sealed_block_header, search_index_backfill_key,
     search_index_block_bounds_range, search_index_block_fence, search_index_dictionary_key,
@@ -32,7 +37,6 @@ pub use search_index::{
     SEARCH_INDEX_MAX_TOKEN_BYTES, SEARCH_INDEX_NAME_COLUMN, SEARCH_INDEX_SLOT_COLUMN,
     SEARCH_INDEX_TAIL_POSTINGS,
 };
-pub(crate) use search_index::{SEARCH_INDEX_LAYOUT_TAG, SEARCH_INDEX_PENDING_BACKFILL_LAYOUT_TAG};
 
 const INTERNAL_PREFIX: &str = "__hawdb_mv_";
 const KEY_COLUMN: &str = "__hawdb_mv_key";
@@ -450,10 +454,26 @@ fn extrema_index<'a>(
         .ok_or_else(|| RelationalError::Schema("materialized MIN/MAX requires a non-unique source index starting with the GROUP BY columns".into()))
 }
 
+pub(crate) struct SparseSearchIndexExistingDocument {
+    pub document_key: Vec<u8>,
+    pub terms: BTreeSet<String>,
+    pub added_terms: BTreeSet<String>,
+    pub removed_terms: BTreeSet<String>,
+}
+
+pub(crate) struct SparseSearchIndexHydrationTarget {
+    pub index_table: String,
+    pub backfill_pending: bool,
+    pub new_document_count: u64,
+    pub added_per_term: BTreeMap<String, usize>,
+    pub existing_documents: Vec<SparseSearchIndexExistingDocument>,
+}
+
 pub(super) struct MaintenanceOptions<'a> {
     pub limits: RelationalMutationLimits,
     pub overflow_config: RelationalOverflowConfig,
     pub allocations: Option<&'a crate::background::CheckpointDecodeContext>,
+    pub replay_access_tracker: Option<&'a mut RelationalReplayAccessTracker>,
 }
 
 struct MaintenanceBudget<'a> {
@@ -462,12 +482,14 @@ struct MaintenanceBudget<'a> {
     rows: usize,
     bytes: usize,
     hydration: RelationalHydrationBudget,
+    replay_access_tracker: Option<&'a mut RelationalReplayAccessTracker>,
 }
 
 impl<'a> MaintenanceBudget<'a> {
     fn new(
         limits: RelationalMutationLimits,
         allocations: Option<&'a crate::background::CheckpointDecodeContext>,
+        replay_access_tracker: Option<&'a mut RelationalReplayAccessTracker>,
     ) -> Self {
         Self {
             allocations,
@@ -481,7 +503,19 @@ impl<'a> MaintenanceBudget<'a> {
                 max_memory_bytes: limits.max_payload_bytes.get(),
                 ..RelationalHydrationBudget::default()
             },
+            replay_access_tracker,
         }
+    }
+
+    pub(super) fn record_replay_access(
+        &mut self,
+        table: &str,
+        key: &RelationalKey,
+    ) -> Result<(), RelationalError> {
+        if let Some(tracker) = self.replay_access_tracker.as_deref_mut() {
+            tracker.record(table, key)?;
+        }
+        Ok(())
     }
 
     fn ensure_rows(&self, additional: usize) -> Result<(), RelationalError> {
@@ -522,6 +556,7 @@ impl<'a> MaintenanceBudget<'a> {
         key: &RelationalKey,
     ) -> Result<Option<RelationalRow>, RelationalError> {
         self.ensure_rows(1)?;
+        self.record_replay_access(table, key)?;
         let row = state.hydrate_row_with_context(
             table,
             key,
@@ -557,6 +592,7 @@ pub(super) fn init_deferred_search_index(
         limits,
         overflow_config,
         allocations,
+        replay_access_tracker,
     } = options;
     let schema = Arc::clone(
         next.schemas
@@ -574,7 +610,7 @@ pub(super) fn init_deferred_search_index(
         Arc::clone(next.schemas.get(&definition.source).ok_or_else(|| {
             RelationalError::Schema(format!("unknown table {}", definition.source))
         })?);
-    let mut budget = MaintenanceBudget::new(limits, allocations);
+    let mut budget = MaintenanceBudget::new(limits, allocations, replay_access_tracker);
     let view_keys = changed_table_keys_with_allocations(changed_keys, &schema.name, allocations)?;
     search_index::init_deferred_backfill(search_index::SearchMaintenance {
         previous,
@@ -614,6 +650,7 @@ pub(super) fn backfill_search_index_chunk(
         limits,
         overflow_config,
         allocations,
+        replay_access_tracker,
     } = options;
     let schema = Arc::clone(
         next.schemas
@@ -631,7 +668,7 @@ pub(super) fn backfill_search_index_chunk(
         Arc::clone(next.schemas.get(&definition.source).ok_or_else(|| {
             RelationalError::Schema(format!("unknown table {}", definition.source))
         })?);
-    let mut budget = MaintenanceBudget::new(limits, allocations);
+    let mut budget = MaintenanceBudget::new(limits, allocations, replay_access_tracker);
     let view_keys = changed_table_keys_with_allocations(changed_keys, &schema.name, allocations)?;
     let (rows_backfilled, completed) = search_index::backfill_chunk(
         search_index::SearchMaintenance {
@@ -692,6 +729,42 @@ pub(super) fn backfill_search_index_chunk(
     Ok((rows_backfilled, completed))
 }
 
+pub(super) fn collect_search_index_hydration_targets(
+    previous: &RelationalState,
+    next: &RelationalState,
+    changed_keys: &BTreeMap<String, BTreeSet<RelationalKey>>,
+    limits: RelationalMutationLimits,
+) -> Result<Vec<SparseSearchIndexHydrationTarget>, RelationalError> {
+    let mut budget = MaintenanceBudget::new(limits, None, None);
+    let mut targets = Vec::new();
+    for schema in next.schemas.values() {
+        let (Some(definition), Some(spec)) =
+            (schema.materialized_view.as_deref(), schema.search_index())
+        else {
+            continue;
+        };
+        let Some(keys) = changed_keys.get(&definition.source) else {
+            continue;
+        };
+        let source = next
+            .schemas
+            .get(&definition.source)
+            .ok_or_else(|| RelationalError::Corruption("search index source is absent".into()))?;
+        if let Some(target) = search_index::collect_hydration_target(
+            previous,
+            next,
+            schema,
+            source,
+            spec,
+            keys,
+            &mut budget,
+        )? {
+            targets.push(target);
+        }
+    }
+    Ok(targets)
+}
+
 pub(super) fn maintain(
     previous: &RelationalState,
     next: &mut RelationalState,
@@ -704,6 +777,7 @@ pub(super) fn maintain(
         limits,
         overflow_config,
         allocations,
+        replay_access_tracker,
     } = options;
     let schemas = collect_results_with_allocations(
         next.schemas
@@ -716,7 +790,7 @@ pub(super) fn maintain(
             .count(),
         allocations,
     )?;
-    let mut budget = MaintenanceBudget::new(limits, allocations);
+    let mut budget = MaintenanceBudget::new(limits, allocations, replay_access_tracker);
     for schema in schemas {
         let definition = schema.materialized_view.as_ref().expect("view schema");
         validate_definition(next, &schema)?;
@@ -1178,7 +1252,7 @@ mod tests {
     use super::*;
 
     fn budget() -> MaintenanceBudget<'static> {
-        MaintenanceBudget::new(RelationalMutationLimits::default(), None)
+        MaintenanceBudget::new(RelationalMutationLimits::default(), None, None)
     }
 
     #[test]
@@ -1187,7 +1261,7 @@ mod tests {
             max_rows: std::num::NonZeroUsize::new(3).unwrap(),
             max_payload_bytes: std::num::NonZeroUsize::new(4096).unwrap(),
         };
-        let budget = MaintenanceBudget::new(limits, None);
+        let budget = MaintenanceBudget::new(limits, None, None);
         assert_eq!(budget.hydration.max_rows, limits.max_rows.get());
         assert_eq!(
             budget.hydration.max_compressed_bytes,
