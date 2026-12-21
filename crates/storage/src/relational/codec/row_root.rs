@@ -554,6 +554,7 @@ pub fn decode_relational_checkpoint_from_row_root(
     for schema in state.table_schemas() {
         super::super::materialized_view::validate_definition(&state, schema)?;
         if schema.materialized_view.is_some()
+            && schema.search_index().is_none()
             && index_load == RelationalCheckpointIndexLoad::OmitMaterializedPostings
         {
             return Err(RelationalError::Admission(

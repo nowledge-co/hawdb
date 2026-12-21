@@ -1010,11 +1010,22 @@ mod android_copy_child_tests {
     }
 
     fn has_open_fd_for_identity(expected: crate::native_file_identity::NativeIdentity) -> bool {
+        has_open_fd_for_identity_excluding(expected, None)
+    }
+
+    fn has_open_fd_for_identity_excluding(
+        expected: crate::native_file_identity::NativeIdentity,
+        excluded: Option<&std::fs::File>,
+    ) -> bool {
+        let excluded_fd = excluded.map(AsRawFd::as_raw_fd);
         let entries = std::fs::read_dir("/proc/self/fd").expect("read /proc/self/fd");
         for entry in entries.flatten() {
             let Ok(fd) = entry.file_name().to_string_lossy().parse::<libc::c_int>() else {
                 continue;
             };
+            if excluded_fd == Some(fd) {
+                continue;
+            }
             let mut stat = std::mem::MaybeUninit::<libc::stat>::uninit();
             // SAFETY: `fd` is a numeric descriptor from `/proc/self/fd` and
             // `stat` is writable; concurrent closes in sibling tests return -1.
@@ -1184,14 +1195,26 @@ mod android_copy_child_tests {
             assert!(staged_path.is_file());
             assert!(has_open_fd_for_identity(staged_identity));
 
+            // Pin the staging inode with a test-owned descriptor across unlink +
+            // custody release so concurrent tests in the same process cannot recycle
+            // `(dev, ino)` before `/proc/self/fd` is inspected.
+            let inode_pin = staging
+                .clone_held_file_for_test()
+                .unwrap()
+                .expect("active staging must hold descriptor");
+            assert_eq!(
+                crate::native_file_identity::of_file(&inode_pin).unwrap(),
+                staged_identity
+            );
             // Retrying with the original retained custody removes only our staging file
             // and releases the held descriptor immediately on success.
             staging.retire().unwrap();
             assert!(staging.is_removed());
             assert!(
-                !has_open_fd_for_identity(staged_identity),
+                !has_open_fd_for_identity_excluding(staged_identity, Some(&inode_pin)),
                 "staging descriptor must be released after successful retire ({label})"
             );
+            drop(inode_pin);
             assert!(!staged_path.exists());
             assert!(!target_dir_path.join("seg.bin").exists());
             assert_eq!(
@@ -1270,11 +1293,20 @@ mod android_copy_child_tests {
                 std::fs::read(&staged_path).unwrap(),
                 b"different-inode-file"
             );
+            let inode_pin = staging
+                .clone_held_file_for_test()
+                .unwrap()
+                .expect("active staging must hold descriptor");
+            assert_eq!(
+                crate::native_file_identity::of_file(&inode_pin).unwrap(),
+                original_identity
+            );
             drop(staging);
             assert!(
-                !has_open_fd_for_identity(original_identity),
+                !has_open_fd_for_identity_excluding(original_identity, Some(&inode_pin)),
                 "{label}: dropping staging custody must release held descriptor"
             );
+            drop(inode_pin);
         }
     }
 
@@ -1439,12 +1471,21 @@ mod android_copy_child_tests {
             );
             assert!(has_open_fd_for_identity(staged_identity));
 
+            let inode_pin = staging
+                .clone_held_file_for_test()
+                .unwrap()
+                .expect("active staging must hold descriptor");
+            assert_eq!(
+                crate::native_file_identity::of_file(&inode_pin).unwrap(),
+                staged_identity
+            );
             staging.retire().unwrap();
             assert!(staging.is_removed());
             assert!(
-                !has_open_fd_for_identity(staged_identity),
+                !has_open_fd_for_identity_excluding(staged_identity, Some(&inode_pin)),
                 "{label}: staging descriptor must be released after successful retire"
             );
+            drop(inode_pin);
             assert!(!staged_path.exists());
             assert!(!target_dir_path.join("seg.bin").exists());
             assert_eq!(std::fs::read(&lookalike_path).unwrap(), b"keep lookalike");

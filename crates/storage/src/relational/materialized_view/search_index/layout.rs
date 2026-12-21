@@ -619,7 +619,7 @@ impl SearchLengthBlock {
     }
 }
 
-pub(super) fn decode_document_ordinal(data: &[u8]) -> Result<u64, RelationalError> {
+pub(crate) fn decode_document_ordinal(data: &[u8]) -> Result<u64, RelationalError> {
     let mut reader = Reader::new(data, "document row");
     let ordinal = reader.varint()?;
     reader.finish()?;
@@ -645,7 +645,7 @@ pub fn search_index_statistics_key() -> RelationalKey {
     key(KIND_STATISTICS, Vec::new(), 0)
 }
 
-pub(super) fn document_key(document: &[u8]) -> RelationalKey {
+pub(crate) fn document_key(document: &[u8]) -> RelationalKey {
     key(KIND_DOCUMENT, document.to_vec(), 0)
 }
 
@@ -769,6 +769,18 @@ pub fn search_index_filter_dictionary_key(filter_key: &[u8]) -> RelationalKey {
     posting_dictionary_key(KIND_FILTER, filter_key)
 }
 
+pub(crate) fn filter_sealed_block_key(filter_key: &[u8], fence: u64) -> RelationalKey {
+    posting_sealed_block_key(KIND_FILTER, filter_key, fence)
+}
+
+pub(crate) fn filter_bounds_key(filter_key: &[u8], fence: u64) -> RelationalKey {
+    posting_bounds_key(KIND_FILTER_BOUNDS, filter_key, fence)
+}
+
+pub(crate) fn filter_bounds_upper_key(filter_key: &[u8]) -> RelationalKey {
+    key(KIND_FILTER_BOUNDS, filter_key.to_vec(), DICTIONARY_SLOT)
+}
+
 pub fn search_index_filter_block_bounds_range(
     filter_key: &[u8],
 ) -> Result<RelationalPrimaryKeyRange, RelationalError> {
@@ -794,6 +806,18 @@ pub fn search_index_filter_sealed_block_window(
 
 pub fn search_index_dictionary_key(term: &str) -> RelationalKey {
     posting_dictionary_key(KIND_TERM, term.as_bytes())
+}
+
+pub(crate) fn sealed_block_key(term: &str, fence: u64) -> RelationalKey {
+    posting_sealed_block_key(KIND_TERM, term.as_bytes(), fence)
+}
+
+pub(crate) fn bounds_key(term: &str, fence: u64) -> RelationalKey {
+    posting_bounds_key(KIND_BOUNDS, term.as_bytes(), fence)
+}
+
+pub(crate) fn bounds_upper_key(term: &str) -> RelationalKey {
+    key(KIND_BOUNDS, term.as_bytes().to_vec(), DICTIONARY_SLOT)
 }
 
 /// Every block bounds row of `term`, in fence order.

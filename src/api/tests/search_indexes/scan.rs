@@ -1220,3 +1220,146 @@ fn search_index_include_filter_mixed_numeric_equality_stays_residual_and_matches
     drop(db);
     std::fs::remove_dir_all(&path).unwrap();
 }
+
+#[test]
+fn search_index_include_filter_authoritative_out_of_core_maintains_and_reopens() {
+    use hawdb_storage::config::{RelationalIndexMode, StorageResidencyMode};
+    let path = unique_test_dir("search_index_filter_authoritative_ooc");
+    let authoritative_config = |read_only: bool| DatabaseConfig {
+        relational_index_mode: RelationalIndexMode::Authoritative,
+        storage_residency_mode: StorageResidencyMode::OutOfCore,
+        read_only,
+        recovery_mode: if read_only {
+            crate::RecoveryMode::Strict
+        } else {
+            DatabaseConfig::default().recovery_mode
+        },
+        ..DatabaseConfig::default()
+    };
+    {
+        let mut db = Database::open(&path).unwrap();
+        db.query_sql(
+            "CREATE TABLE docs (
+                id BIGINT PRIMARY KEY,
+                space_id TEXT NOT NULL,
+                status TEXT,
+                body TEXT NOT NULL
+            )",
+        )
+        .unwrap();
+        db.query_sql("CREATE SEARCH INDEX docs_plain ON docs (body)")
+            .unwrap();
+        db.query_sql("CREATE SEARCH INDEX docs_filtered ON docs (body) INCLUDE (space_id, status)")
+            .unwrap();
+        db.query_sql(
+            "INSERT INTO docs (id, space_id, status, body) VALUES
+                (1, 's1', 'active', 'deploy service alpha'),
+                (2, 's2', NULL, 'deploy service beta')",
+        )
+        .unwrap();
+        db.checkpoint().unwrap();
+    }
+
+    let assert_parity = |db: &mut Database, label: &str| {
+        for (where_clause, expected_pushed) in [
+            ("space_id = 's1'", 1u64),
+            ("space_id = 's1' AND status = 'active'", 2u64),
+            ("space_id IN ('s1', 's3') AND status IS NULL", 2u64),
+        ] {
+            let plain_sql = format!(
+                "SELECT id, score FROM text_search('docs_plain', 'deploy', top_k => 50) WHERE {where_clause}"
+            );
+            let filtered_sql = format!(
+                "SELECT id, score FROM text_search('docs_filtered', 'deploy', top_k => 50) WHERE {where_clause}"
+            );
+            let query_pairs = |db: &mut Database, sql: &str| -> Vec<(i64, f64)> {
+                db.query_sql(sql)
+                    .unwrap()
+                    .rows
+                    .iter()
+                    .map(|row| {
+                        let (Value::Int(id), Value::Float(score)) = (&row["id"], &row["score"])
+                        else {
+                            panic!("unexpected row {row:?}");
+                        };
+                        (*id, *score)
+                    })
+                    .collect()
+            };
+            let plain = query_pairs(db, &plain_sql);
+            let filtered = query_pairs(db, &filtered_sql);
+            assert_bit_exact(&filtered, &plain, &format!("{label} ({where_clause})"));
+            let ev = scan_evidence(db, &filtered_sql, &[]);
+            assert_eq!(number(&ev, "pushed_filters"), expected_pushed, "{ev:?}");
+        }
+    };
+
+    {
+        let mut db = Database::open_with_config(&path, authoritative_config(false)).unwrap();
+        assert!(
+            db.runtime
+                .get()
+                .unwrap()
+                .store
+                .relational_state()
+                .canonical_row_metadata_only(),
+            "authoritative INCLUDE search index must stay out-of-core metadata-only"
+        );
+        // Bulk insert > 300 rows so both term and filter posting tails flush
+        // into sealed blocks under sparse hydration.
+        for chunk_start in (10..330i64).step_by(64) {
+            let chunk_end = (chunk_start + 64).min(330);
+            let values = (chunk_start..chunk_end)
+                .map(|id| {
+                    let space = if id % 3 == 0 { "s1" } else { "s2" };
+                    let status = if id % 5 == 0 {
+                        "NULL"
+                    } else if id % 2 == 0 {
+                        "'active'"
+                    } else {
+                        "'archived'"
+                    };
+                    format!("({id}, '{space}', {status}, 'deploy batch doc{id}')")
+                })
+                .collect::<Vec<_>>()
+                .join(", ");
+            db.query_sql(&format!(
+                "INSERT INTO docs (id, space_id, status, body) VALUES {values}"
+            ))
+            .unwrap();
+        }
+        assert_parity(&mut db, "after bulk insert");
+        // Filter-only UPDATE (text unchanged), text+filter UPDATE, and DELETE
+        // on rows whose postings live in sealed filter blocks.
+        db.query_sql("UPDATE docs SET space_id = 's3', status = NULL WHERE id = 12")
+            .unwrap();
+        db.query_sql(
+            "UPDATE docs SET space_id = 's1', status = 'active', body = 'deploy deploy updated' WHERE id = 15",
+        )
+        .unwrap();
+        db.query_sql("DELETE FROM docs WHERE id IN (10, 18, 24)")
+            .unwrap();
+        assert_parity(&mut db, "after filter-only update, full update, and delete");
+        db.checkpoint().unwrap();
+        // Additional uncheckpointed WAL writes (including filter-only UPDATE)
+        // to exercise exact WAL replay-access recovery under Authoritative + OutOfCore.
+        db.query_sql("UPDATE docs SET status = 'active' WHERE id = 20")
+            .unwrap();
+        db.query_sql("DELETE FROM docs WHERE id = 12").unwrap();
+        assert_parity(&mut db, "after post-checkpoint WAL mutations");
+    }
+
+    // Reopen read-write (replays WAL tail under Authoritative + OutOfCore) and verify parity.
+    {
+        let mut db = Database::open_with_config(&path, authoritative_config(false)).unwrap();
+        assert_parity(&mut db, "after WAL reopen");
+        db.checkpoint().unwrap();
+    }
+    // Reopen strict read-only after checkpoint.
+    {
+        let mut db = Database::open_with_config(&path, authoritative_config(true)).unwrap();
+        assert_parity(&mut db, "after strict read-only reopen");
+    }
+
+    drop(std::fs::remove_dir_all(&path));
+}

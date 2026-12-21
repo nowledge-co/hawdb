@@ -639,9 +639,8 @@ fn search_index_persistent_index_and_residency_modes_reopen_consistently() {
         drop(db);
         std::fs::remove_dir_all(path).unwrap();
     }
-    // Authoritative relational indexes require out-of-core rows, which the
-    // synchronous derived-relation kernel does not maintain: refuse, never
-    // serve stale postings.
+    // RelationalIndexMode::Authoritative + OutOfCore supports search indexes
+    // natively via sparse hydration and exact WAL replay-access recovery.
     let path = unique_test_dir("search_index_authoritative");
     {
         let mut db = Database::open(&path).unwrap();
@@ -649,17 +648,193 @@ fn search_index_persistent_index_and_residency_modes_reopen_consistently() {
         db.query_sql(INDEX).unwrap();
         db.checkpoint().unwrap();
     }
-    let error = Database::open_with_config(
-        &path,
-        DatabaseConfig {
-            relational_index_mode: RelationalIndexMode::Authoritative,
-            ..DatabaseConfig::default()
+    let authoritative_config = |read_only: bool| DatabaseConfig {
+        relational_index_mode: RelationalIndexMode::Authoritative,
+        storage_residency_mode: StorageResidencyMode::OutOfCore,
+        read_only,
+        recovery_mode: if read_only {
+            crate::RecoveryMode::Strict
+        } else {
+            DatabaseConfig::default().recovery_mode
         },
-    )
-    .and_then(|mut db| db.query_sql("SELECT id FROM events"))
-    .unwrap_err();
-    assert!(error.to_string().contains("materialized views"), "{error}");
-    std::fs::remove_dir_all(path).unwrap();
+        ..DatabaseConfig::default()
+    };
+    {
+        let mut db = Database::open_with_config(&path, authoritative_config(false)).unwrap();
+        assert!(
+            db.runtime
+                .get()
+                .unwrap()
+                .store
+                .relational_state()
+                .canonical_row_metadata_only(),
+            "authoritative search index database must stay out-of-core metadata-only"
+        );
+        for query in QUERIES {
+            assert_matches_oracle(&mut db, query);
+        }
+        // Bulk insert > 300 rows so term posting tails flush into multiple sealed blocks.
+        let filler = "common ".repeat(4);
+        for chunk_start in (100..420i64).step_by(50) {
+            let chunk_end = (chunk_start + 50).min(420);
+            let values = (chunk_start..chunk_end)
+                .map(|id| format!("({id}, 's{}', {id}, 'deploy {filler} authdoc{id}')", id % 3))
+                .collect::<Vec<_>>()
+                .join(", ");
+            db.query_sql(&format!(
+                "INSERT INTO events (id, stream, seq, text) VALUES {values}"
+            ))
+            .unwrap();
+        }
+        db.checkpoint().unwrap();
+        assert!(db
+            .runtime
+            .get()
+            .unwrap()
+            .store
+            .relational_state()
+            .canonical_row_metadata_only());
+        // Live writes on checkpointed out-of-core sealed blocks: UPDATE (shortening),
+        // UPSERT, DELETE (triggering compaction), and explicit multi-statement tx.
+        db.query_sql("UPDATE events SET text = 'deploy short' WHERE id = 105")
+            .unwrap();
+        db.query_sql(
+            "INSERT INTO events (id, stream, seq, text) VALUES (106, 's1', 106, 'upsert replaced') \
+             ON CONFLICT (id) DO UPDATE SET text = EXCLUDED.text",
+        )
+        .unwrap();
+        for chunk_start in (200..320i64).step_by(25) {
+            let chunk_end = (chunk_start + 25).min(320);
+            db.query_sql(&format!(
+                "DELETE FROM events WHERE id >= {chunk_start} AND id < {chunk_end}"
+            ))
+            .unwrap();
+        }
+        {
+            let mut tx = db.begin_transaction().unwrap();
+            tx.query_sql(
+                "INSERT INTO events (id, stream, seq, text) VALUES (900, 's0', 900, 'tx staged auth')",
+            )
+            .unwrap();
+            let staged = tx
+                .query_sql("SELECT id FROM text_search('events_text', 'tx staged', top_k => 5)")
+                .unwrap();
+            assert_eq!(staged.rows.len(), 1);
+            tx.commit().unwrap();
+        }
+        for query in
+            QUERIES
+                .iter()
+                .chain(&["deploy", "deploy short", "upsert replaced", "tx staged"])
+        {
+            assert_matches_oracle(&mut db, query);
+        }
+    }
+    // Reopen from uncheckpointed Authoritative WAL tail (sparse replay recovery).
+    {
+        let mut recovered = Database::open_with_config(&path, authoritative_config(false)).unwrap();
+        assert!(recovered
+            .runtime
+            .get()
+            .unwrap()
+            .store
+            .relational_state()
+            .canonical_row_metadata_only());
+        for query in
+            QUERIES
+                .iter()
+                .chain(&["deploy", "deploy short", "upsert replaced", "tx staged"])
+        {
+            assert_matches_oracle(&mut recovered, query);
+        }
+        // Supported DDL path under OutOfCore + Authoritative: SchemaMigrationRegistry
+        // creating and dropping a search index.
+        let v1 = crate::SchemaMigrationRegistry::new(
+            "test.search_index_auth",
+            [crate::SchemaMigration::new(
+                1,
+                "add_second_search_index",
+                ["CREATE SEARCH INDEX events_text_v2 ON events (text)"],
+            )],
+        );
+        recovered.apply_schema_migration_registry(&v1).unwrap();
+        assert_eq!(
+            recovered
+                .query_sql("SELECT id FROM text_search('events_text_v2', 'tx staged', top_k => 5)")
+                .unwrap()
+                .rows
+                .len(),
+            1
+        );
+        let v2 = crate::SchemaMigrationRegistry::new(
+            "test.search_index_auth",
+            [
+                crate::SchemaMigration::new(
+                    1,
+                    "add_second_search_index",
+                    ["CREATE SEARCH INDEX events_text_v2 ON events (text)"],
+                ),
+                crate::SchemaMigration::new(
+                    2,
+                    "drop_second_search_index",
+                    ["DROP SEARCH INDEX events_text_v2"],
+                ),
+            ],
+        );
+        recovered.apply_schema_migration_registry(&v2).unwrap();
+        recovered.checkpoint().unwrap();
+    }
+    // Read-only Authoritative + OutOfCore open serves the checkpointed search index.
+    {
+        let mut ro = Database::open_with_config(&path, authoritative_config(true)).unwrap();
+        for query in
+            QUERIES
+                .iter()
+                .chain(&["deploy", "deploy short", "upsert replaced", "tx staged"])
+        {
+            assert_matches_oracle(&mut ro, query);
+        }
+    }
+    // Deleting all rows empties the search index under Authoritative + OutOfCore.
+    {
+        let mut db = Database::open_with_config(&path, authoritative_config(false)).unwrap();
+        for chunk_start in (0..925i64).step_by(25) {
+            let chunk_end = chunk_start + 25;
+            db.query_sql(&format!(
+                "DELETE FROM events WHERE id >= {chunk_start} AND id < {chunk_end}"
+            ))
+            .unwrap();
+        }
+        assert!(search(&mut db, "deploy", 10).is_empty());
+        assert_eq!(
+            db.runtime
+                .get()
+                .unwrap()
+                .store
+                .relational_state()
+                .row_count("events_text"),
+            0
+        );
+    }
+    std::fs::remove_dir_all(&path).unwrap();
+
+    // Non-search materialized views remain refused under Authoritative mode.
+    let mv_path = unique_test_dir("search_index_authoritative_mv_guard");
+    {
+        let mut db = Database::open(&mv_path).unwrap();
+        corpus(&mut db);
+        db.query_sql("CREATE MATERIALIZED VIEW events_mv AS SELECT id, stream FROM events")
+            .unwrap();
+        db.checkpoint().unwrap();
+    }
+    let mv_error = Database::open_with_config(&mv_path, authoritative_config(false))
+        .and_then(|mut db| db.query_sql("SELECT id FROM events"))
+        .unwrap_err();
+    assert!(
+        mv_error.to_string().contains("materialized views"),
+        "{mv_error}"
+    );
+    std::fs::remove_dir_all(&mv_path).unwrap();
 }
 
 #[test]

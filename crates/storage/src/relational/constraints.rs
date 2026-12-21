@@ -232,6 +232,11 @@ pub(super) fn validate_authoritative_constraints(
                 "authoritative index change references unknown table {table}"
             ))
         })?;
+        // Search index relations are engine-derived with no unique constraints
+        // or foreign keys; primary-key uniqueness is upheld by construction.
+        if schema.search_index().is_some() {
+            continue;
+        }
         let definitions = schema.required_index_definitions();
         for (index, keys) in indexes {
             let definition = definitions
