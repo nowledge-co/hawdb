@@ -1,7 +1,7 @@
 # BM25 Block-Max WAND unprunable window cache and floating-point upper bounds (#2278)
 
 Owner: `bm25::tests::block_max_wand_reuses_unprunable_window_and_per_term_block_bounds`; `bm25::tests::block_max_wand_rechecks_window_when_floor_rises_or_group_shrinks`; `bm25::tests::term_upper_bound_and_accumulated_bounds_stay_strict_under_extreme_floats`; `bm25::tests::wide_query_frequent_heap_updates_match_oracle_bit_for_bit`
-Lane: `//crates/executor:hawdb_executor_tests` (in `ci/skein-bazel-test-crates`)
+Lane: `//crates/executor:hawdb_executor_tests` (in `Linux / crates`)
 Replay: `cargo test --locked -p hawdb-executor --lib bm25::tests::`; `cargo test --locked -p hawdb-executor --lib bm25::tests::block_max_wand_generated_campaign -- --ignored`; `bazel test //crates/executor:hawdb_executor_tests`
 
 Protects the zero-allocation per-term block bound cache, the unprunable pivot

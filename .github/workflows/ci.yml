@@ -33,7 +33,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # Linux coverage is authoritative in the Prow Bazel build and crate-test jobs.
+        # Linux coverage is authoritative in the Linux CI Bazel build and crate-test jobs.
         os: ${{ fromJSON(github.event_name == 'workflow_dispatch' && '["macos-latest","windows-latest"]' || '["windows-latest"]') }}
     steps:
       - name: Checkout
@@ -471,7 +471,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # Linux crash evidence is owned by Prow.
+        # Linux crash evidence is owned by Linux CI.
         os: ${{ fromJSON(github.event_name == 'workflow_dispatch' && '["macos-latest","windows-latest"]' || '["windows-latest"]') }}
     steps:
       - name: Checkout

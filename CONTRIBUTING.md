@@ -266,8 +266,8 @@ of storing its console output under `docs/benchmarks/`.
 
 ### TLA+ model changes
 
-CI checks the TLA+ models (`docs/tla/`) only after merge, in the `ci/skein-tla`
-postsubmit; there is no pre-merge model-checking job. A PR that adds or changes
+CI checks the TLA+ models (`docs/tla/`) only after merge, in the `Linux / tla`
+job on main. A PR that adds or changes
 a `.tla` or `.cfg` file under `docs/tla/` must therefore carry its own TLC
 result for **every check target affected by the change**, not only the changed
 model's own check:
@@ -357,11 +357,10 @@ Record that decision and its scope in the review, and track material follow-up
 work in an issue. A suggestion is not automatically a merge blocker, and an
 approval does not mean all suggested improvements were implemented.
 
-First-time external contributions may wait for a trusted maintainer's
-`/ok-to-test` authorization. Do not weaken CI trust controls to start checks.
+First-time external contributions may require maintainer approval in GitHub Actions. Do not weaken CI trust controls to start checks.
 Source review, CI authorization, approval, required checks, and merge are
-separate states. Follow the repository's current Prow/Tide checks and labels;
-an approval does not waive required checks or establish that the PR has merged.
+separate states. Follow the [Linux CI workflow](docs/test-index/linux-ci.md) and GitHub rulesets.
+An approval does not waive required checks or establish that the PR has merged.
 Recheck the current head after updates and resolve review threads only once the
 change or agreed disposition actually addresses them.
 
