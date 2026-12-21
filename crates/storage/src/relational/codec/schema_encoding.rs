@@ -282,10 +282,12 @@ fn materialized_view(
         sink.raw(&[2])?;
         bytes(sink, view.source.as_bytes())?;
         bytes(sink, spec.column.as_bytes())?;
-        return sink.raw(&[
-            spec.analyzer.tag(),
-            super::super::materialized_view::SEARCH_INDEX_LAYOUT_TAG,
-        ]);
+        let layout_tag = if spec.backfill_pending {
+            super::super::materialized_view::SEARCH_INDEX_PENDING_BACKFILL_LAYOUT_TAG
+        } else {
+            super::super::materialized_view::SEARCH_INDEX_LAYOUT_TAG
+        };
+        return sink.raw(&[spec.analyzer.tag(), layout_tag]);
     }
     sink.raw(&[u8::from(definition.is_some())])?;
     if let Some(view) = definition {

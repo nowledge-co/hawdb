@@ -1507,6 +1507,26 @@ impl Encoder {
                 self.u8(1);
                 self.table_schema(schema)?;
             }
+            RelationalWrite::CreateSearchIndexDeferred(schema) => {
+                self.u8(10);
+                self.table_schema(schema)?;
+            }
+            RelationalWrite::BackfillSearchIndexChunk {
+                table,
+                max_rows,
+                max_work_units,
+            } => {
+                self.u8(11);
+                self.string(table)?;
+                self.u64(u64::try_from(*max_rows).map_err(|_| {
+                    RelationalError::Corruption("search index backfill max_rows overflow".into())
+                })?);
+                self.u64(u64::try_from(*max_work_units).map_err(|_| {
+                    RelationalError::Corruption(
+                        "search index backfill max_work_units overflow".into(),
+                    )
+                })?);
+            }
             RelationalWrite::AddColumn { table, column } => {
                 self.u8(8);
                 self.string(table)?;
@@ -2394,15 +2414,19 @@ impl<I: DecodeInput> Decoder<I> {
                     )
                 })?;
             let layout = self.u8()?;
-            if layout != super::materialized_view::SEARCH_INDEX_LAYOUT_TAG {
-                return Err(RelationalError::UnsupportedFormat(
-                    hawdb_core::StorageFormatError::UnsupportedFeature {
-                        format: hawdb_core::RELATIONAL_SCHEMA_FORMAT,
-                        feature: "search index layout",
-                        tag: u64::from(layout),
-                    },
-                ));
-            }
+            let backfill_pending = match layout {
+                super::materialized_view::SEARCH_INDEX_LAYOUT_TAG => false,
+                super::materialized_view::SEARCH_INDEX_PENDING_BACKFILL_LAYOUT_TAG => true,
+                _ => {
+                    return Err(RelationalError::UnsupportedFormat(
+                        hawdb_core::StorageFormatError::UnsupportedFeature {
+                            format: hawdb_core::RELATIONAL_SCHEMA_FORMAT,
+                            feature: "search index layout",
+                            tag: u64::from(layout),
+                        },
+                    ));
+                }
+            };
             if let Some(context) = self.input.checkpoint_allocation_context() {
                 context
                     .reserve(std::mem::size_of::<MaterializedViewDefinition>())
@@ -2413,7 +2437,11 @@ impl<I: DecodeInput> Decoder<I> {
                 group_by: Vec::new(),
                 columns: Vec::new(),
                 filter: None,
-                search: Some(super::materialized_view::SearchIndexSpec { column, analyzer }),
+                search: Some(super::materialized_view::SearchIndexSpec {
+                    column,
+                    analyzer,
+                    backfill_pending,
+                }),
             }))
         } else if derived_relation > 1 {
             return Err(RelationalError::UnsupportedFormat(
@@ -2564,6 +2592,30 @@ impl<I: DecodeInput> Decoder<I> {
             9 => Ok(RelationalWrite::DropMaterializedView {
                 table: self.string()?,
             }),
+            10 => Ok(RelationalWrite::CreateSearchIndexDeferred(
+                self.table_schema()?,
+            )),
+            11 => {
+                let table = self.string()?;
+                let max_rows = usize::try_from(self.u64()?).map_err(|_| {
+                    RelationalError::Corruption("invalid search index backfill max_rows".into())
+                })?;
+                let max_work_units = usize::try_from(self.u64()?).map_err(|_| {
+                    RelationalError::Corruption(
+                        "invalid search index backfill max_work_units".into(),
+                    )
+                })?;
+                if max_rows == 0 || max_work_units == 0 {
+                    return Err(RelationalError::Corruption(
+                        "search index backfill limits must be positive".into(),
+                    ));
+                }
+                Ok(RelationalWrite::BackfillSearchIndexChunk {
+                    table,
+                    max_rows,
+                    max_work_units,
+                })
+            }
             1 => Ok(RelationalWrite::CreateTable(self.table_schema()?)),
             2 => Ok(RelationalWrite::CreateIndex {
                 table: self.string()?,

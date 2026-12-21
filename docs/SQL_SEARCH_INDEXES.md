@@ -258,11 +258,35 @@ bytes plus an estimated map entry) before it is allocated, repeated tokens
 allocate nothing, and long analyses reach a cancellation checkpoint every 4,096
 tokens, so a large ideographic value is refused part-way through analysis
 instead of first expanding into millions of token strings. A transaction that
-exceeds the budget is rejected before WAL append with its source rows; load in
-smaller transactions, or create the index on a smaller corpus first, when a
-backfill is refused.
+exceeds the budget is rejected before WAL append with its source rows.
 
-Search indexes are supported across every relational index and residency mode:
+**Chunked / resumable backfill for large existing tables.** When creating a
+search index on an existing table whose backfill would exceed the single-transaction
+budget, hosts can use `Database::create_search_index_chunked` (or drive individual
+chunks with `create_search_index_deferred` + `backfill_search_index_chunk` +
+`search_index_backfill_pending`). Deferred creation stores a durable backfill
+cursor row (`KIND_BACKFILL = 7`) inside the search index relation in O(1) and
+records a pending layout tag (`SEARCH_INDEX_PENDING_BACKFILL_LAYOUT_TAG = 5`) on
+the index schema so older readers refuse an incomplete checkpoint even after the
+backfill WAL is retired. Each chunk streams source keys under bounded `chunk_rows`
+and `chunk_work_units` limits (refusing zero limits upfront and refusing an
+oversized first document without advancing the cursor); live writes behind the
+cursor are maintained synchronously while writes ahead of the cursor are deferred
+until the cursor reaches them. `text_search` refuses queries until the final
+chunk atomically removes the cursor row and flips the schema layout back to
+ordinary layout tag `3`. Before opening the database with an older reader,
+finish the backfill and checkpoint to retire WAL records with tags 10 and 11.
+
+**Creating and resuming an index.** All three mutation APIs require a writable
+handle. A read-only handle can inspect `search_index_backfill_pending`.
+Sparse `Authoritative` + `OutOfCore` staging rejects schema changes, including
+deferred creation and chunk advancement. It can still maintain live writes
+while the cursor is pending. To build or resume, checkpoint the writable
+sparse handle and close it. Reopen in materialized mode, create the deferred
+index if absent, and call `backfill_search_index_chunk` until `completed`.
+Checkpoint and close before switching back to sparse mode.
+
+Completed indexes support queries across every relational index and residency mode:
 materialized, shadow, demand-paged, and `RelationalIndexMode::Authoritative`
 (both resident and `OutOfCore` canonical row-page storage). Under
 `Authoritative` + `OutOfCore`, live writes hydrate only the touched search
@@ -273,7 +297,7 @@ materialized views still require resident relational rows.
 
 ## Physical layout
 
-Layout tag `2`. Every row of the hidden relation has the primary key
+Layout tag `3` for completed indexes and `5` during backfill. Every row of the hidden relation has the primary key
 `(kind BIGINT, name BYTEA, slot BIGINT)` and one `data BYTEA` payload of
 unsigned LEB128 varints (canonical spelling only; decoders refuse overlong,
 truncated or trailing bytes):

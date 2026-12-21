@@ -3698,6 +3698,8 @@ fn collect_relational_version_writes(
             | RelationalWrite::DeleteWhere { table, .. }
             | RelationalWrite::UpdateWhere { table, .. } => table,
             RelationalWrite::CreateTable(_)
+            | RelationalWrite::CreateSearchIndexDeferred(_)
+            | RelationalWrite::BackfillSearchIndexChunk { .. }
             | RelationalWrite::DropMaterializedView { .. }
             | RelationalWrite::AddColumn { .. }
             | RelationalWrite::CreateIndex { .. }

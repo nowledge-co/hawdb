@@ -23,15 +23,15 @@ use layout::{
     sealed_block_range, MIN_BLOCK_POSTINGS,
 };
 pub use layout::{
-    decode_search_sealed_block, decode_search_sealed_block_header, search_index_block_bounds_range,
-    search_index_block_fence, search_index_dictionary_key, search_index_length_block_key,
-    search_index_length_block_range, search_index_length_block_start,
-    search_index_sealed_block_after_range, search_index_sealed_block_range,
-    search_index_sealed_block_window, search_index_statistics_key, SearchBlockBounds,
-    SearchDocumentEntry, SearchIndexStatistics, SearchLengthBlock, SearchPosting,
-    SearchPostingBlockHeader, SearchTermDictionary, SEARCH_INDEX_BLOCK_POSTINGS,
-    SEARCH_INDEX_LENGTH_BLOCK_DOCUMENTS, SEARCH_INDEX_MAX_BLOCK_POSTINGS,
-    SEARCH_INDEX_TAIL_POSTINGS,
+    decode_search_sealed_block, decode_search_sealed_block_header, search_index_backfill_key,
+    search_index_block_bounds_range, search_index_block_fence, search_index_dictionary_key,
+    search_index_length_block_key, search_index_length_block_range,
+    search_index_length_block_start, search_index_sealed_block_after_range,
+    search_index_sealed_block_range, search_index_sealed_block_window, search_index_statistics_key,
+    SearchBlockBounds, SearchDocumentEntry, SearchIndexBackfillCursor, SearchIndexStatistics,
+    SearchLengthBlock, SearchPosting, SearchPostingBlockHeader, SearchTermDictionary,
+    SEARCH_INDEX_BLOCK_POSTINGS, SEARCH_INDEX_LENGTH_BLOCK_DOCUMENTS,
+    SEARCH_INDEX_MAX_BLOCK_POSTINGS, SEARCH_INDEX_TAIL_POSTINGS,
 };
 
 /// Every row of a search index relation is `(kind, name, slot) -> data`; see
@@ -42,9 +42,15 @@ pub const SEARCH_INDEX_SLOT_COLUMN: &str = "__hawdb_search_slot";
 pub const SEARCH_INDEX_DATA_COLUMN: &str = "__hawdb_search_data";
 /// Number of physical columns in a search index relation.
 pub const SEARCH_INDEX_COLUMN_COUNT: usize = 4;
-/// The physical layout recorded with every search index definition. Readers
-/// refuse any other layout as an unsupported format.
+/// The physical layout recorded with every complete search index definition.
+/// Readers refuse any unknown layout as an unsupported format.
 pub(crate) const SEARCH_INDEX_LAYOUT_TAG: u8 = 3;
+/// Physical layout recorded while a deferred chunked backfill has not yet
+/// reached completion. Older readers that do not understand the `KIND_BACKFILL`
+/// cursor refuse this layout rather than serving partial postings after a
+/// checkpoint retires the backfill WAL. Flipped atomically back to
+/// [`SEARCH_INDEX_LAYOUT_TAG`] when the final backfill chunk completes.
+pub(crate) const SEARCH_INDEX_PENDING_BACKFILL_LAYOUT_TAG: u8 = 5;
 /// Tokens longer than this many bytes are not indexed (encoded blobs, hashes).
 pub const SEARCH_INDEX_MAX_TOKEN_BYTES: usize = 128;
 
@@ -187,6 +193,8 @@ impl SearchIndexAnalyzer {
 pub struct SearchIndexSpec {
     pub column: String,
     pub analyzer: SearchIndexAnalyzer,
+    /// `true` while a deferred chunked backfill has not yet completed.
+    pub backfill_pending: bool,
 }
 
 fn fold(ch: char) -> char {
@@ -653,11 +661,12 @@ pub(super) fn collect_hydration_target(
             });
         }
     }
-    if new_document_count == 0 && existing_documents.is_empty() {
+    if new_document_count == 0 && existing_documents.is_empty() && !spec.backfill_pending {
         return Ok(None);
     }
     Ok(Some(SparseSearchIndexHydrationTarget {
         index_table: schema.name.clone(),
+        backfill_pending: spec.backfill_pending,
         new_document_count,
         added_per_term,
         existing_documents,
@@ -668,6 +677,148 @@ fn encode_ordinal(ordinal: u64) -> Vec<u8> {
     let mut data = Vec::with_capacity(4);
     put_varint(&mut data, ordinal);
     data
+}
+
+pub(super) fn init_deferred_backfill(
+    maintenance: SearchMaintenance<'_, '_>,
+) -> Result<(), RelationalError> {
+    let mut index = IndexRows {
+        next: maintenance.next,
+        schema: maintenance.schema,
+        view_keys: maintenance.view_keys,
+        overflow_config: maintenance.overflow_config,
+        budget: maintenance.budget,
+    };
+    let encoded = SearchIndexBackfillCursor::default().encode()?;
+    index.write(search_index_backfill_key(), Some(encoded))
+}
+
+pub(super) fn backfill_chunk(
+    maintenance: SearchMaintenance<'_, '_>,
+    max_rows: usize,
+    max_work_units: usize,
+) -> Result<(usize, bool), RelationalError> {
+    if max_rows == 0 || max_work_units == 0 {
+        return Err(RelationalError::Schema(
+            "search index backfill chunk limits must be positive".into(),
+        ));
+    }
+    let backfill_key = search_index_backfill_key();
+    let cursor = {
+        let mut index = IndexRows {
+            next: maintenance.next,
+            schema: maintenance.schema,
+            view_keys: maintenance.view_keys,
+            overflow_config: maintenance.overflow_config,
+            budget: maintenance.budget,
+        };
+        let stored = index.read(&backfill_key)?;
+        match (maintenance.spec.backfill_pending, stored) {
+            (false, None) => return Ok((0, false)),
+            (false, Some(_)) => {
+                return Err(corruption(
+                    "completed search index still carries a backfill cursor",
+                ));
+            }
+            (true, None) => {
+                return Err(corruption(
+                    "pending search index is missing its backfill cursor",
+                ));
+            }
+            (true, Some(bytes)) => SearchIndexBackfillCursor::decode(&bytes)?,
+        }
+    };
+    let source_name = maintenance.source.name.clone();
+    // Stream source keys strictly after `cursor.last_key` directly under
+    // `max_rows`, `max_work_units`, and mutation memory budgets so we neither
+    // pre-clone `max_rows + 1` keys ahead of `max_work_units` nor silently
+    // bypass `max_work_units` on an oversized first document.
+    let mut chunk_keys = BTreeSet::new();
+    let mut chunk_work = 0usize;
+    let mut more_remaining = false;
+    {
+        let rows = &maintenance
+            .next
+            .segments
+            .get(&source_name)
+            .ok_or_else(|| corruption("source table is absent"))?
+            .rows;
+        let range = match &cursor.last_key {
+            Some(last) => rows.range(Some(RelationalPrimaryKeyRange {
+                lower: std::ops::Bound::Excluded(last.clone()),
+                upper: std::ops::Bound::Unbounded,
+            })),
+            None => rows.range(None),
+        };
+        for (key, _) in range {
+            if chunk_keys.len() >= max_rows {
+                more_remaining = true;
+                break;
+            }
+            let row = maintenance
+                .budget
+                .read(maintenance.next, &source_name, key)?;
+            let (terms, _) = analyzed_document(
+                maintenance.spec,
+                maintenance.source,
+                row.as_ref(),
+                maintenance.budget,
+            )?;
+            let doc_work = 3usize.saturating_add(terms.len().saturating_mul(2));
+            if chunk_work.saturating_add(doc_work) > max_work_units {
+                if chunk_keys.is_empty() {
+                    return Err(RelationalError::Admission(format!(
+                        "search index backfill document requires {doc_work} work units, exceeding chunk_work_units {max_work_units}"
+                    )));
+                }
+                more_remaining = true;
+                break;
+            }
+            let key_bytes = key
+                .0
+                .iter()
+                .map(RelationalValue::estimated_payload_bytes)
+                .fold(std::mem::size_of::<RelationalKey>(), usize::saturating_add);
+            maintenance.budget.charge(0, key_bytes)?;
+            chunk_work = chunk_work.saturating_add(doc_work);
+            chunk_keys.insert(key.clone());
+        }
+    }
+    let last_visited = chunk_keys.last().cloned();
+    let rows_backfilled = chunk_keys.len();
+    if !chunk_keys.is_empty() {
+        maintain(
+            SearchMaintenance {
+                previous: maintenance.previous,
+                next: maintenance.next,
+                schema: maintenance.schema,
+                source: maintenance.source,
+                spec: maintenance.spec,
+                rebuild: true,
+                view_keys: maintenance.view_keys,
+                overflow_config: maintenance.overflow_config,
+                budget: maintenance.budget,
+            },
+            &chunk_keys,
+        )?;
+    }
+    let mut index = IndexRows {
+        next: maintenance.next,
+        schema: maintenance.schema,
+        view_keys: maintenance.view_keys,
+        overflow_config: maintenance.overflow_config,
+        budget: maintenance.budget,
+    };
+    if more_remaining {
+        let next_cursor = SearchIndexBackfillCursor {
+            last_key: last_visited.or(cursor.last_key),
+        };
+        index.write(backfill_key, Some(next_cursor.encode()?))?;
+        Ok((rows_backfilled, false))
+    } else {
+        index.write(backfill_key, None)?;
+        Ok((rows_backfilled, true))
+    }
 }
 
 pub(super) fn maintain(
@@ -692,6 +843,17 @@ pub(super) fn maintain(
         overflow_config,
         budget,
     };
+    // During an active chunked backfill, live mutations only maintain keys
+    // already behind the backfill cursor; keys ahead of the cursor will be
+    // indexed with their latest committed value when backfill reaches them.
+    let backfill_cursor = if rebuild || !spec.backfill_pending {
+        None
+    } else {
+        let data = index
+            .read(&search_index_backfill_key())?
+            .ok_or_else(|| corruption("pending search index is missing its backfill cursor"))?;
+        Some(SearchIndexBackfillCursor::decode(&data)?)
+    };
     let statistics_key = search_index_statistics_key();
     let stored = index
         .read(&statistics_key)?
@@ -703,6 +865,11 @@ pub(super) fn maintain(
     let mut terms = BTreeMap::<String, BTreeMap<u64, PostingChange>>::new();
     let mut lengths = BTreeMap::<u64, Option<SearchDocumentEntry>>::new();
     for key in keys {
+        if let Some(cursor) = &backfill_cursor
+            && !cursor.last_key.as_ref().is_some_and(|last| key <= last)
+        {
+            continue;
+        }
         let old = if rebuild {
             None
         } else {

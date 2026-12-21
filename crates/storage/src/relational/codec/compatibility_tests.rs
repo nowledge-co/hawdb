@@ -374,6 +374,7 @@ fn search_index_definitions_round_trip_and_refuse_unknown_analyzers_and_layouts(
         search: Some(SearchIndexSpec {
             column: "search_body_column".into(),
             analyzer: SearchIndexAnalyzer::CjkNgram,
+            backfill_pending: false,
         }),
     }
     .table_schema("events_text".into(), &base)
@@ -448,4 +449,200 @@ fn search_index_definitions_round_trip_and_refuse_unknown_analyzers_and_layouts(
         mutate(&mut checkpoint);
         verify_checkpoint(&checkpoint, &expected);
     }
+}
+
+#[test]
+fn search_index_deferred_and_chunked_backfill_wal_writes_round_trip() {
+    use crate::relational::{SearchIndexAnalyzer, SearchIndexBackfillCursor, SearchIndexSpec};
+    let column = |name: &str, scalar_type| RelationalColumnSchema {
+        name: name.into(),
+        scalar_type,
+        nullable: true,
+        default: None,
+    };
+    let base = RelationalTableSchema {
+        name: "events".into(),
+        columns: vec![
+            RelationalColumnSchema {
+                nullable: false,
+                ..column("id", RelationalScalarType::BigInt)
+            },
+            column("body", RelationalScalarType::Text),
+        ],
+        primary_key: vec!["id".into()],
+        unique_constraints: vec![],
+        foreign_keys: vec![],
+        indexes: vec![],
+        materialized_view: None,
+    };
+    let index = MaterializedViewDefinition {
+        source: "events".into(),
+        columns: vec![],
+        group_by: vec![],
+        filter: None,
+        search: Some(SearchIndexSpec {
+            column: "body".into(),
+            analyzer: SearchIndexAnalyzer::CjkNgram,
+            backfill_pending: true,
+        }),
+    }
+    .table_schema("events_body".into(), &base)
+    .unwrap();
+    let transaction = RelationalTransaction {
+        writes: vec![
+            RelationalWrite::CreateTable(base),
+            RelationalWrite::CreateSearchIndexDeferred(index),
+            RelationalWrite::BackfillSearchIndexChunk {
+                table: "events_body".into(),
+                max_rows: 250,
+                max_work_units: 25_000,
+            },
+        ],
+    };
+    let wal = encode_relational_wal_batch(1, &transaction).unwrap();
+    assert_eq!(
+        decode_relational_wal_batch(&wal, RelationalDecodeLimits::wal())
+            .unwrap()
+            .transaction,
+        transaction
+    );
+    for cursor in [
+        SearchIndexBackfillCursor { last_key: None },
+        SearchIndexBackfillCursor {
+            last_key: Some(RelationalKey(vec![RelationalValue::BigInt(42)])),
+        },
+    ] {
+        let encoded = cursor.encode().unwrap();
+        assert_eq!(SearchIndexBackfillCursor::decode(&encoded).unwrap(), cursor);
+    }
+}
+
+#[test]
+fn search_index_pending_backfill_checkpoint_uses_pending_layout_until_completion() {
+    use crate::relational::{SearchIndexAnalyzer, SearchIndexSpec};
+    let column = |name: &str, scalar_type| RelationalColumnSchema {
+        name: name.into(),
+        scalar_type,
+        nullable: true,
+        default: None,
+    };
+    let base = RelationalTableSchema {
+        name: "events".into(),
+        columns: vec![
+            RelationalColumnSchema {
+                nullable: false,
+                ..column("id", RelationalScalarType::BigInt)
+            },
+            column("search_body_column", RelationalScalarType::Text),
+        ],
+        primary_key: vec!["id".into()],
+        unique_constraints: vec![],
+        foreign_keys: vec![],
+        indexes: vec![],
+        materialized_view: None,
+    };
+    let pending_index = MaterializedViewDefinition {
+        source: "events".into(),
+        columns: vec![],
+        group_by: vec![],
+        filter: None,
+        search: Some(SearchIndexSpec {
+            column: "search_body_column".into(),
+            analyzer: SearchIndexAnalyzer::CjkNgram,
+            backfill_pending: true,
+        }),
+    }
+    .table_schema("events_body".into(), &base)
+    .unwrap();
+    // Create table + 2 rows + deferred index + 1-row chunk -> still pending.
+    let state = RelationalState::default()
+        .stage_transaction(
+            RelationalTransaction {
+                writes: vec![
+                    RelationalWrite::CreateTable(base),
+                    RelationalWrite::Insert {
+                        table: "events".into(),
+                        rows: vec![
+                            RelationalRow::new(vec![
+                                RelationalValue::BigInt(1),
+                                RelationalValue::Text("alpha beta".into()),
+                            ]),
+                            RelationalRow::new(vec![
+                                RelationalValue::BigInt(2),
+                                RelationalValue::Text("gamma delta".into()),
+                            ]),
+                        ],
+                        mode: RelationalInsertMode::Error,
+                    },
+                    RelationalWrite::CreateSearchIndexDeferred(pending_index),
+                    RelationalWrite::BackfillSearchIndexChunk {
+                        table: "events_body".into(),
+                        max_rows: 1,
+                        max_work_units: 100,
+                    },
+                ],
+            },
+            Default::default(),
+            Default::default(),
+        )
+        .unwrap();
+    let pending_checkpoint = encode_relational_checkpoint(1, &state).unwrap();
+    let name = b"search_body_column";
+    let layout_offset = pending_checkpoint
+        .windows(name.len())
+        .rposition(|bytes| bytes == name)
+        .unwrap()
+        + name.len()
+        + 1;
+    // Pending checkpoint emits layout tag 5 (refused by previous readers that only
+    // recognize layout tag 3, even after backfill WAL is retired).
+    assert_eq!(pending_checkpoint[layout_offset], 5);
+    let reopened =
+        decode_relational_checkpoint(&pending_checkpoint, RelationalDecodeLimits::checkpoint())
+            .unwrap()
+            .state;
+    assert!(
+        reopened
+            .table_schema("events_body")
+            .unwrap()
+            .search_index()
+            .unwrap()
+            .backfill_pending
+    );
+
+    // Completing the remaining chunk atomically clears the cursor and flips the
+    // persisted checkpoint layout back to ordinary layout tag 3.
+    let completed = reopened
+        .stage_transaction(
+            RelationalTransaction {
+                writes: vec![RelationalWrite::BackfillSearchIndexChunk {
+                    table: "events_body".into(),
+                    max_rows: 10,
+                    max_work_units: 100,
+                }],
+            },
+            Default::default(),
+            Default::default(),
+        )
+        .unwrap();
+    let completed_checkpoint = encode_relational_checkpoint(2, &completed).unwrap();
+    let completed_offset = completed_checkpoint
+        .windows(name.len())
+        .rposition(|bytes| bytes == name)
+        .unwrap()
+        + name.len()
+        + 1;
+    assert_eq!(completed_checkpoint[completed_offset], 3);
+    let reopened_complete =
+        decode_relational_checkpoint(&completed_checkpoint, RelationalDecodeLimits::checkpoint())
+            .unwrap()
+            .state;
+    assert!(
+        !reopened_complete
+            .table_schema("events_body")
+            .unwrap()
+            .search_index()
+            .unwrap()
+            .backfill_pending
+    );
 }
