@@ -174,6 +174,12 @@ impl<R> GraphProjection<R> {
                 ),
             );
         let candidate_count = output.hits.len();
+        {
+            static DONTNEED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+            if *DONTNEED.get_or_init(|| std::env::var_os("HAWDB_DISKANN_DONTNEED").is_some()) {
+                self.graph.release_pages();
+            }
+        }
         Ok(ProjectionSearchOutput {
             hits: output
                 .hits

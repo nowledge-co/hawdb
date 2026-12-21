@@ -115,9 +115,80 @@ pub struct DiskAnnArtifactMetadata {
     pub entry_point: Option<u32>,
 }
 
+/// Bounded record cache for the positional-read backing. Each shard evicts
+/// in FIFO order once it holds `per_shard` records.
+#[derive(Debug)]
+struct RecordCache {
+    shards: Vec<std::sync::Mutex<CacheShard>>,
+    per_shard: usize,
+}
+
+#[derive(Debug, Default)]
+struct CacheShard {
+    map: std::collections::HashMap<(u64, u32), std::sync::Arc<[u8]>>,
+    order: std::collections::VecDeque<(u64, u32)>,
+}
+
+/// One process-wide cache shared by every artifact (prototype; the product
+/// version would be owned and budgeted by the runtime governor).
+static SHARED_CACHE: std::sync::OnceLock<RecordCache> = std::sync::OnceLock::new();
+static NEXT_ARTIFACT_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+const CACHE_SHARDS: usize = 16;
+
+impl RecordCache {
+    fn new(capacity_records: usize) -> Self {
+        Self {
+            shards: (0..CACHE_SHARDS).map(|_| Default::default()).collect(),
+            per_shard: (capacity_records / CACHE_SHARDS).max(1),
+        }
+    }
+    fn shard(&self, key: (u64, u32)) -> &std::sync::Mutex<CacheShard> {
+        let h = (key.0.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ u64::from(key.1)).wrapping_mul(0x9E37_79B1);
+        &self.shards[(h >> 7) as usize % CACHE_SHARDS]
+    }
+}
+
+#[derive(Debug)]
+enum Backing {
+    Mapped(Mmap),
+    #[cfg(feature = "storage-io")]
+    Pread {
+        file: File,
+        len: usize,
+        id: u64,
+        cache: &'static RecordCache,
+    },
+}
+
+impl Backing {
+    fn len(&self) -> usize {
+        match self {
+            Backing::Mapped(mmap) => mmap.len(),
+            #[cfg(feature = "storage-io")]
+            Backing::Pread { len, .. } => *len,
+        }
+    }
+}
+
+enum Rec<'a> {
+    Mapped(&'a [u8]),
+    Owned(std::sync::Arc<[u8]>),
+}
+
+impl std::ops::Deref for Rec<'_> {
+    type Target = [u8];
+    fn deref(&self) -> &[u8] {
+        match self {
+            Rec::Mapped(bytes) => bytes,
+            Rec::Owned(bytes) => bytes,
+        }
+    }
+}
+
 #[derive(Debug)]
 pub struct FileDiskAnn<R> {
-    contents: Mmap,
+    contents: Backing,
     metadata: DiskAnnArtifactMetadata,
     #[cfg(feature = "storage-io")]
     artifact_checksum: u32,
@@ -249,14 +320,28 @@ impl FileDiskAnn<()> {
         #[cfg(feature = "storage-io")]
         artifact_checksum.update(&footer);
         admission.checkpoint()?;
-        // SAFETY: the caller supplies an immutable source-held handle. Its
-        // complete length/layout, checksum, and every record invariant were
-        // validated during the single streaming pass above before mapping.
         #[cfg(feature = "storage-io")]
-        let contents = unsafe { input.map_read_only()? };
+        let pread_cache_bytes: Option<usize> = std::env::var("HAWDB_DISKANN_PREAD_BYTES")
+            .ok()
+            .and_then(|value| value.parse().ok());
+        #[cfg(feature = "storage-io")]
+        let contents = if let Some(cache_bytes) = pread_cache_bytes {
+            let stride = metadata.record_bytes()?;
+            Backing::Pread {
+                file: input,
+                len: length,
+                id: NEXT_ARTIFACT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+                cache: SHARED_CACHE.get_or_init(|| RecordCache::new(cache_bytes / stride.max(1))),
+            }
+        } else {
+            // SAFETY: the caller supplies an immutable source-held handle. Its
+            // complete length/layout, checksum, and every record invariant were
+            // validated during the single streaming pass above before mapping.
+            Backing::Mapped(unsafe { input.map_read_only()? })
+        };
         // SAFETY: same immutable-handle contract as the storage-backed mapping.
         #[cfg(not(feature = "storage-io"))]
-        let contents = unsafe { Mmap::map(&input)? };
+        let contents = Backing::Mapped(unsafe { Mmap::map(&input)? });
         Ok(FileDiskAnn {
             contents,
             metadata,
@@ -268,6 +353,18 @@ impl FileDiskAnn<()> {
 }
 
 impl<R> FileDiskAnn<R> {
+    /// Drops this mapping's resident pages from the process page tables
+    /// (`MADV_DONTNEED` on a read-only shared file mapping: the page cache
+    /// keeps them, the next access is a minor fault). Prototype.
+    pub fn release_pages(&self) {
+        #[cfg(unix)]
+        if let Backing::Mapped(map) = &self.contents {
+            // SAFETY: the mapping is read-only and file-backed; DONTNEED only
+            // unmaps its pages from this process.
+            let _ = unsafe { map.unchecked_advise(memmap2::UncheckedAdvice::DontNeed) };
+        }
+    }
+
     pub fn metadata(&self) -> &DiskAnnArtifactMetadata {
         &self.metadata
     }
@@ -349,12 +446,23 @@ impl<R> FileDiskAnn<R> {
         let mut checksum = Hasher::new();
         output.write_all(&header)?;
         checksum.update(&header);
-        for chunk in
-            self.contents[HEADER_BYTES..self.contents.len() - FOOTER_BYTES].chunks(VERIFY_BYTES)
-        {
+        let body_end = self.contents.len() - FOOTER_BYTES;
+        let mut offset = HEADER_BYTES;
+        let mut staged = vec![0u8; VERIFY_BYTES];
+        while offset < body_end {
             checkpoint(task)?;
+            let count = (body_end - offset).min(VERIFY_BYTES);
+            let chunk: &[u8] = match &self.contents {
+                Backing::Mapped(mmap) => &mmap[offset..offset + count],
+                #[cfg(feature = "storage-io")]
+                Backing::Pread { file, .. } => {
+                    file.read_exact_at(&mut staged[..count], offset as u64)?;
+                    &staged[..count]
+                }
+            };
             output.write_all(chunk)?;
             checksum.update(chunk);
+            offset += count;
         }
         checkpoint(task)?;
         output.write_all(&checksum.finalize().to_le_bytes())?;
@@ -362,30 +470,41 @@ impl<R> FileDiskAnn<R> {
         Ok(metadata)
     }
 
-    fn record(&self, ordinal: u32) -> Result<&[u8]> {
+    fn record(&self, ordinal: u32) -> Result<Rec<'_>> {
         if ordinal as usize >= self.metadata.node_count {
             return Err(corrupt("DiskANN ordinal is outside its pinned graph"));
         }
         let stride = self.metadata.record_bytes()?;
         let start = HEADER_BYTES + ordinal as usize * stride;
-        self.contents
-            .get(start..start + stride)
-            .ok_or_else(|| corrupt("DiskANN record exceeds its artifact"))
+        match &self.contents {
+            Backing::Mapped(mmap) => mmap
+                .get(start..start + stride)
+                .map(Rec::Mapped)
+                .ok_or_else(|| corrupt("DiskANN record exceeds its artifact")),
+            #[cfg(feature = "storage-io")]
+            Backing::Pread { file, cache, id, .. } => {
+                let key = (*id, ordinal);
+                let shard = cache.shard(key);
+                if let Some(hit) = shard.lock().unwrap().map.get(&key) {
+                    return Ok(Rec::Owned(std::sync::Arc::clone(hit)));
+                }
+                let mut buffer = vec![0u8; stride];
+                file.read_exact_at(&mut buffer, start as u64)?;
+                let record: std::sync::Arc<[u8]> = buffer.into();
+                let mut guard = shard.lock().unwrap();
+                if guard.map.insert(key, std::sync::Arc::clone(&record)).is_none() {
+                    guard.order.push_back(key);
+                    while guard.order.len() > cache.per_shard {
+                        if let Some(old) = guard.order.pop_front() {
+                            guard.map.remove(&old);
+                        }
+                    }
+                }
+                Ok(Rec::Owned(record))
+            }
+        }
     }
 
-    fn vector(
-        &self,
-        ordinal: u32,
-        task: Option<&RuntimeTaskContext>,
-    ) -> Result<hawdb_core::VectorRef<'_>> {
-        let record = self.record(ordinal)?;
-        hawdb_core::VectorRef::from_encoded_with_work(
-            &record[20..RECORD_PREFIX_BYTES + self.dimension() * 4],
-            || checkpoint(task),
-            |_| Ok(()),
-            |_| corrupt("DiskANN record contains an invalid vector"),
-        )
-    }
 }
 
 enum StreamingRecordPhase {
@@ -686,20 +805,22 @@ impl<R> DiskAnnRead for FileDiskAnn<R> {
         true
     }
     fn id(&self, ordinal: u32) -> Result<u64> {
-        read_u64(self.record(ordinal)?, 0)
+        read_u64(&self.record(ordinal)?, 0)
     }
     fn neighbors(&self, ordinal: u32) -> Result<impl Iterator<Item = u32>> {
         let record = self.record(ordinal)?;
-        let count = read_u32(record, 16)? as usize;
+        let count = read_u32(&record, 16)? as usize;
         let start = RECORD_PREFIX_BYTES + self.dimension() * 4;
         let bytes = record
             .get(start..start + count * 4)
             .ok_or_else(|| corrupt("DiskANN neighbor range exceeds record"))?;
-        Ok(bytes
+        let neighbors: Vec<u32> = bytes
             .as_chunks::<4>()
             .0
             .iter()
-            .map(|chunk| u32::from_le_bytes(*chunk)))
+            .map(|chunk| u32::from_le_bytes(*chunk))
+            .collect();
+        Ok(neighbors.into_iter())
     }
     fn distance(
         &self,
@@ -708,7 +829,13 @@ impl<R> DiskAnnRead for FileDiskAnn<R> {
         task: Option<&RuntimeTaskContext>,
     ) -> Result<f64> {
         checkpoint(task)?;
-        let vector = self.vector(ordinal, task)?;
+        let record = self.record(ordinal)?;
+        let vector = hawdb_core::VectorRef::from_encoded_with_work(
+            &record[20..RECORD_PREFIX_BYTES + self.dimension() * 4],
+            || checkpoint(task),
+            |_| Ok(()),
+            |_| corrupt("DiskANN record contains an invalid vector"),
+        )?;
         with_distance_work(task, |checkpoint| {
             self.metric()
                 .distance_slice_to_vector_with_work(query, vector, checkpoint)
@@ -737,10 +864,18 @@ impl<R> DiskAnnRead for FileDiskAnn<R> {
     ) -> Result<[f64; 4]> {
         checkpoint(task)?;
         let end = RECORD_PREFIX_BYTES + self.dimension() * 4;
-        let mut encoded: [&[u8]; 4] = [&[]; 4];
-        for (encoded, ordinal) in encoded.iter_mut().zip(ordinals) {
-            *encoded = &self.record(ordinal)?[20..end];
-        }
+        let records = [
+            self.record(ordinals[0])?,
+            self.record(ordinals[1])?,
+            self.record(ordinals[2])?,
+            self.record(ordinals[3])?,
+        ];
+        let encoded: [&[u8]; 4] = [
+            &records[0][20..end],
+            &records[1][20..end],
+            &records[2][20..end],
+            &records[3][20..end],
+        ];
         with_distance_work(task, |checkpoint| {
             query.distances_to_encoded_with_work(self.metric(), encoded, checkpoint)
         })

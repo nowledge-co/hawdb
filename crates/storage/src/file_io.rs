@@ -270,6 +270,14 @@ impl File {
         }
     }
 
+    /// Positional read that does not move the handle's cursor. Prototype
+    /// for bounded-RSS artifact access (see issue #2003 / task 26).
+    #[cfg(unix)]
+    pub fn read_exact_at(&self, buffer: &mut [u8], offset: u64) -> io::Result<()> {
+        use std::os::unix::fs::FileExt;
+        self.with_native(|file| file.read_exact_at(buffer, offset))
+    }
+
     /// Map an immutable artifact through its admitted native handle.
     /// The mapping retains the OS mapping, not the file descriptor permit.
     ///
