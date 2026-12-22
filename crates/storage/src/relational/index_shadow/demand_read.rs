@@ -741,7 +741,7 @@ impl<'a> ReadContext<'a> {
         height: u32,
         expected_upper_bound: Option<&[u8]>,
         prefix: &[u8],
-        visit: &mut impl FnMut(&super::RelationalKey, &super::RelationalKey) -> bool,
+        visit: &mut dyn FnMut(&super::RelationalKey, &super::RelationalKey) -> bool,
     ) -> Result<VisitOutcome, RelationalIndexShadowError> {
         let page = self.read_page(page_id)?;
         if let Some(expected) = expected_upper_bound {
@@ -833,7 +833,7 @@ impl<'a> ReadContext<'a> {
         expected_upper_bound: Option<&[u8]>,
         bounds: &super::super::EncodedRelationalIndexRange,
         direction: RelationalIndexScanDirection,
-        visit: &mut impl FnMut(&super::RelationalKey, &super::RelationalKey) -> bool,
+        visit: &mut dyn FnMut(&super::RelationalKey, &super::RelationalKey) -> bool,
     ) -> Result<VisitOutcome, RelationalIndexShadowError> {
         let page = self.read_page(page_id)?;
         if let Some(expected) = expected_upper_bound {
