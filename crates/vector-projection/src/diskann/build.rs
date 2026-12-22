@@ -178,6 +178,120 @@ struct IncrementalVectors {
     /// Maps each graph slot to its vector source: `< base.len()` reads
     /// zero-copy from `base`, otherwise `inserted[slot - base.len()]`.
     source_ordinals: Vec<u32>,
+    /// Monotonic per-instance id keying the thread-local decoded-f16 cache so
+    /// unrelated merges never alias after allocator reuse.
+    cache_id: u64,
+}
+
+const F16_DECODE_CACHE_MAX_BYTES: usize = 4 * 1024 * 1024;
+static NEXT_INCREMENTAL_CACHE_ID: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(1);
+
+struct F16DecodeCache {
+    cache_id: u64,
+    dim: usize,
+    mask: usize,
+    tags: Vec<u32>,
+    data: Vec<f32>,
+}
+
+impl F16DecodeCache {
+    const fn empty() -> Self {
+        Self {
+            cache_id: 0,
+            dim: 0,
+            mask: 0,
+            tags: Vec::new(),
+            data: Vec::new(),
+        }
+    }
+
+    fn reset(&mut self, cache_id: u64, base_len: usize, dim: usize) {
+        let vec_bytes = dim.saturating_mul(std::mem::size_of::<f32>());
+        let max_slots = F16_DECODE_CACHE_MAX_BYTES
+            .checked_div(vec_bytes)
+            .unwrap_or(0);
+        let desired = base_len.min(max_slots);
+        let slots = if desired == 0 {
+            0
+        } else {
+            let pow = desired.next_power_of_two();
+            if pow > max_slots {
+                pow / 2
+            } else {
+                pow
+            }
+        };
+        self.cache_id = cache_id;
+        self.dim = dim;
+        self.mask = slots.saturating_sub(1);
+        self.tags.clear();
+        self.tags.resize(slots, u32::MAX);
+        self.data.clear();
+        self.data.resize(slots.saturating_mul(dim), 0.0);
+    }
+
+    fn clear_if_matches(&mut self, cache_id: u64) {
+        if self.cache_id == cache_id {
+            self.cache_id = 0;
+            self.dim = 0;
+            self.mask = 0;
+            self.tags = Vec::new();
+            self.data = Vec::new();
+        }
+    }
+
+    fn fetch_into(
+        &mut self,
+        inc: &IncrementalVectors,
+        source: u32,
+        byte_scratch: &mut Vec<u8>,
+        out: &mut Vec<f32>,
+        task: Option<&RuntimeTaskContext>,
+    ) -> Result<()> {
+        let dim = inc.base.metadata().dimension;
+        if self.cache_id != inc.cache_id || self.dim != dim {
+            self.reset(inc.cache_id, inc.base.len(), dim);
+        }
+        if self.tags.is_empty() {
+            return inc.base.read_embedding_by_ordinal_with_scratch(
+                source,
+                byte_scratch,
+                out,
+                task,
+            );
+        }
+        let slot = (source as usize) & self.mask;
+        let start = slot * dim;
+        if self.tags[slot] == source {
+            out.clear();
+            out.extend_from_slice(&self.data[start..start + dim]);
+            return Ok(());
+        }
+        inc.base
+            .read_embedding_by_ordinal_with_scratch(source, byte_scratch, out, task)?;
+        if out.len() == dim {
+            self.data[start..start + dim].copy_from_slice(out);
+            self.tags[slot] = source;
+        }
+        Ok(())
+    }
+}
+
+std::thread_local! {
+    static F16_DECODE_CACHE: std::cell::RefCell<F16DecodeCache> =
+        const { std::cell::RefCell::new(F16DecodeCache::empty()) };
+}
+
+impl Drop for IncrementalVectors {
+    fn drop(&mut self) {
+        let id = self.cache_id;
+        let _ = F16_DECODE_CACHE.try_with(|cell| {
+            if let Ok(mut cache) = cell.try_borrow_mut() {
+                cache.clear_if_matches(id);
+            }
+        });
+    }
 }
 
 #[derive(Debug)]
@@ -554,6 +668,58 @@ impl DiskAnnIndex {
         self.config
     }
 
+    pub(super) fn with_vector<T>(
+        &self,
+        ordinal: u32,
+        task: Option<&RuntimeTaskContext>,
+        f: impl FnOnce(&[f32]) -> Result<T>,
+    ) -> Result<T> {
+        match &self.vectors {
+            Vectors::Incremental(inc)
+                if inc.base.metadata().scalar_type == DiskAnnScalarType::Float16 =>
+            {
+                let &source = inc
+                    .source_ordinals
+                    .get(ordinal as usize)
+                    .ok_or_else(|| corrupt("DiskANN ordinal is outside its pinned graph"))?;
+                let base_len = inc.base.len();
+                if (source as usize) < base_len {
+                    std::thread_local! {
+                        static F16_SCRATCH_A: std::cell::RefCell<(Vec<u8>, Vec<f32>)> =
+                            const { std::cell::RefCell::new((Vec::new(), Vec::new())) };
+                        static F16_SCRATCH_B: std::cell::RefCell<(Vec<u8>, Vec<f32>)> =
+                            const { std::cell::RefCell::new((Vec::new(), Vec::new())) };
+                    }
+                    // Allow nested `with_vector` calls (e.g. `construction_distance`
+                    // comparing two base f16 ordinals) without RefCell panics.
+                    let run = |cell: &std::cell::RefCell<(Vec<u8>, Vec<f32>)>| {
+                        let mut scratch = cell.borrow_mut();
+                        let (byte_scratch, vec_scratch) = &mut *scratch;
+                        F16_DECODE_CACHE.with(|cache_cell| {
+                            let mut cache = cache_cell.borrow_mut();
+                            cache.fetch_into(inc, source, byte_scratch, vec_scratch, task)
+                        })?;
+                        f(vec_scratch.as_slice())
+                    };
+                    F16_SCRATCH_A.with(|a| {
+                        if a.try_borrow_mut().is_ok() {
+                            run(a)
+                        } else {
+                            F16_SCRATCH_B.with(run)
+                        }
+                    })
+                } else {
+                    let vector = inc
+                        .inserted
+                        .get(source as usize - base_len)
+                        .ok_or_else(|| corrupt("DiskANN ordinal is outside its pinned graph"))?;
+                    f(vector)
+                }
+            }
+            _ => f(self.vector(ordinal)?),
+        }
+    }
+
     pub(super) fn vector(&self, ordinal: u32) -> Result<&[f32]> {
         self.vectors
             .get(ordinal as usize)
@@ -706,7 +872,7 @@ impl DiskAnnIndex {
         right: u32,
         task: Option<&RuntimeTaskContext>,
     ) -> Result<f64> {
-        let raw = self.distance(self.vector(left)?, right, task)?;
+        let raw = self.with_vector(left, task, |vector| self.distance(vector, right, task))?;
         let squared = match self.metric {
             VectorDistance::Euclidean => raw * raw,
             // Squared Euclidean distance after unit normalization.
@@ -792,7 +958,9 @@ impl DiskAnnIndex {
                 if sample as usize == ordinal {
                     continue;
                 }
-                let raw = self.distance(self.vector(ordinal as u32)?, sample, task)?;
+                let raw = self.with_vector(ordinal as u32, task, |vector| {
+                    self.distance(vector, sample, task)
+                })?;
                 let radius = match self.metric {
                     VectorDistance::Euclidean => raw,
                     VectorDistance::Cosine => (2.0 * raw).sqrt(),
@@ -862,8 +1030,9 @@ impl DiskAnnRead for DiskAnnIndex {
         ordinal: u32,
         task: Option<&RuntimeTaskContext>,
     ) -> Result<f64> {
-        let vector = self.vector(ordinal)?;
-        distance(self.metric, query, vector, task)
+        self.with_vector(ordinal, task, |vector| {
+            distance(self.metric, query, vector, task)
+        })
     }
     fn distance_prepared(
         &self,
@@ -871,9 +1040,10 @@ impl DiskAnnRead for DiskAnnIndex {
         ordinal: u32,
         task: Option<&RuntimeTaskContext>,
     ) -> Result<f64> {
-        let vector = self.vector(ordinal)?;
-        with_distance_work(task, |checkpoint| {
-            query.distance_slices_with_work(self.metric, vector, checkpoint)
+        self.with_vector(ordinal, task, |vector| {
+            with_distance_work(task, |checkpoint| {
+                query.distance_slices_with_work(self.metric, vector, checkpoint)
+            })
         })
     }
 }
