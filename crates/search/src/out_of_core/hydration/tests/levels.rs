@@ -121,7 +121,15 @@ fn hit_hydration_levels() {
             "{mode:?} {text:?} {exact}"
         );
         assert_eq!(documents.result.total_hits, scores_only.result.total_hits);
-        assert_eq!(documents.result.retrievers, scores_only.result.retrievers);
+        let mut doc_retrievers = documents.result.retrievers.clone();
+        let mut score_retrievers = scores_only.result.retrievers.clone();
+        for (doc_r, score_r) in doc_retrievers.iter_mut().zip(&mut score_retrievers) {
+            // Shared posting block cache turns repeat lexical reads into 0-byte hits.
+            assert!(score_r.posting_bytes_read <= doc_r.posting_bytes_read);
+            doc_r.posting_bytes_read = 0;
+            score_r.posting_bytes_read = 0;
+        }
+        assert_eq!(doc_retrievers, score_retrievers);
         assert_eq!(scores_only.metrics.hydrated_documents, 0);
         assert_eq!(scores_only.metrics.hydrated_bytes, 0);
         assert_eq!(scores_only.metrics.hydration_segment_bytes_read, 0);
