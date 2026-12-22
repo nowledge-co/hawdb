@@ -38,6 +38,7 @@ mod shared_allocation;
 pub mod sql_timestamp;
 pub mod string_function;
 pub mod temporal;
+pub mod text_analysis;
 pub mod time;
 pub mod uuidv7;
 pub mod value;

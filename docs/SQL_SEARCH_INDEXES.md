@@ -38,7 +38,7 @@ DROP SEARCH INDEX events_text;
   (`BOOLEAN`, `BIGINT`, `DECIMAL`, `TEXT`, `BYTEA`, `UUID`, `TIMESTAMP`,
   `TIMESTAMPTZ`) may be named for exact in-index pre-filtering on `=`, `IN`,
   and `IS NULL` predicates. `analyzer` is optional and defaults to
-  `cjk_ngram`, the only analyzer in this release. Creation backfills existing
+  `cjk_ngram`; `unicode_fold` is also supported as an opt-in analyzer. Creation backfills existing
   rows in the same transaction. The index name shares the relation namespace,
   as PostgreSQL index names do. `IF NOT EXISTS` accepts an existing search
   index of that name without comparing its definition.
@@ -204,6 +204,32 @@ its final output is small.
 - Words longer than 128 bytes (hashes, encoded blobs) are not indexed.
 - The analyzer is part of the persistent definition. Its output never
   changes; a different analysis would be a new analyzer name.
+
+## Analyzer `unicode_fold`
+
+`unicode_fold` (tag `2`, opt-in via `WITH (analyzer = 'unicode_fold')`) keeps
+the same CJK unigram/bigram indexing, 128-byte cap, full-width ASCII folding,
+and streaming admission/checkpoint behavior as `cjk_ngram`, and adds
+deterministic Unicode normalization and diacritic/ligature folding via
+`hawdb_core::text_analysis`:
+
+- Combining diacritical and Arabic/Hebrew vocalization marks continue
+  non-ideographic words instead of splitting them (so NFD input such as
+  `verla\u{0308}ngern` stays one word and matches `verlängern` and
+  `verlangern`). Orphan marks do not start words or bridge ideographic runs.
+- Each word emits one folded token (no index or document-length inflation):
+  Latin and Greek diacritics strip combining marks (`ä` -> `a`, `é` -> `e`,
+  `ñ` -> `n`, `ά` -> `α`, final `ς` -> `σ`), common non-decomposing Latin
+  letters and typographic ligatures fold (`ß`/`ẞ` -> `ss`, `ø` -> `o`,
+  `ł` -> `l`, `đ`/`ð` -> `d`, `æ` -> `ae`, `œ` -> `oe`, `þ` -> `th`,
+  `ı` -> `i`, `ħ` -> `h`, `ŧ` -> `t`, `ŋ` -> `n`, `ĳ` -> `ij`,
+  `ﬁ`/`ﬂ`/`ﬀ`/`ﬃ`/`ﬄ`/`ﬅ`/`ﬆ`), Cyrillic `ё` folds to `е` (other
+  precomposed Cyrillic and Arabic forms are not decomposed, so NFC/NFD parity
+  applies to Latin and Greek only), and Arabic/Hebrew vowel marks are stripped.
+- Han, Hiragana (including `が`/`ぱ`), Katakana, and Hangul runs are never
+  decomposed or altered.
+- `cjk_ngram` remains the default when `WITH (analyzer = ...)` is omitted and
+  its output is frozen.
 
 ## Catalog and maintenance
 
@@ -560,8 +586,8 @@ What the numbers say:
 
 The relational schema encoding tags the derived-relation definition: `0` none,
 `1` materialized view (unchanged layout), `2` search index (source table,
-column, analyzer tag, physical layout tag; `cjk_ngram` is analyzer `1`, the
-layout above is layout `3`). The engine-wide `PERSISTENT_FORMAT_VERSION`
+column, analyzer tag, physical layout tag; `cjk_ngram` is analyzer `1`,
+`unicode_fold` is analyzer `2`, and the layout above is layout `3`). The engine-wide `PERSISTENT_FORMAT_VERSION`
 advances from `1` to `2` because layout `3` refuses search indexes created with
 layouts `1` or `2`. Databases without those older search indexes remain
 readable. Individual codec versions and their strict unsupported-format

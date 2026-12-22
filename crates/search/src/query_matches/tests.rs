@@ -28,6 +28,7 @@ fn one_pass_matches_equal_reference_analysis() {
     let lexicons = [
         SearchAnalyzerLexicon::default(),
         SearchAnalyzerLexicon::empty(),
+        SearchAnalyzerLexicon::empty().with_unicode_folding(true),
         SearchAnalyzerLexicon::nowledge_memory(),
         SearchAnalyzerLexicon::default()
             .with_alias_rule(["graph stream"], ["pipeline"])
@@ -50,7 +51,7 @@ fn one_pass_matches_equal_reference_analysis() {
         ),
         document(
             "Ünïcödé Straße",
-            "straße STRASSE café_au_lait ñandú 42abc abc42",
+            "straße STRASSE café_au_lait ñandú verla\u{0308}ngern 42abc abc42",
         ),
         document("No body match", ""),
         document("ab", "a b ab a_b aB Ab ab ab ab"),
@@ -67,6 +68,7 @@ fn one_pass_matches_equal_reference_analysis() {
         "memory team source",
         "pipeline web protocol server",
         "straße café ñandú 42abc abc 42",
+        "verlangern strasse cafe nandu",
         "ab a b",
         "ext graphstream 7 unindexed",
         "",

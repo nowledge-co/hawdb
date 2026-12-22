@@ -84,6 +84,12 @@ pub(super) fn prepare(
     if active.generation != expected {
         return Err(generation_changed(expected, active.generation));
     }
+    if active.lexical_analyzer_mode != prepared.manifest.lexical_analyzer_mode {
+        return Err(HawDBError::Semantic(format!(
+            "search generation update lexical analyzer mode {:?} disagrees with active generation {:?}",
+            prepared.manifest.lexical_analyzer_mode, active.lexical_analyzer_mode
+        )));
+    }
     let manifest = &mut prepared.manifest;
     let old_segments = active.segments.len();
     let count = checked_add(old_segments, manifest.segments.len())?.max(active.segments.capacity());

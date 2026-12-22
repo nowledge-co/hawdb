@@ -82,6 +82,10 @@ pub enum SearchIndexAnalyzer {
     /// ASCII; Han, Kana and Hangul runs indexed as character unigrams and
     /// overlapping bigrams.
     CjkNgram,
+    /// Universal Unicode diacritic and ligature folding with NFD combining-mark
+    /// word continuation, full-width ASCII folding, and Han/Kana/Hangul
+    /// unigrams and overlapping bigrams.
+    UnicodeFold,
 }
 
 impl SearchIndexAnalyzer {
@@ -90,22 +94,33 @@ impl SearchIndexAnalyzer {
     pub fn name(self) -> &'static str {
         match self {
             Self::CjkNgram => "cjk_ngram",
+            Self::UnicodeFold => "unicode_fold",
         }
     }
 
     pub fn parse(name: &str) -> Option<Self> {
-        name.eq_ignore_ascii_case("cjk_ngram")
-            .then_some(Self::CjkNgram)
+        if name.eq_ignore_ascii_case("cjk_ngram") {
+            Some(Self::CjkNgram)
+        } else if name.eq_ignore_ascii_case("unicode_fold") {
+            Some(Self::UnicodeFold)
+        } else {
+            None
+        }
     }
 
     pub(crate) fn tag(self) -> u8 {
         match self {
             Self::CjkNgram => 1,
+            Self::UnicodeFold => 2,
         }
     }
 
     pub(crate) fn from_tag(tag: u8) -> Option<Self> {
-        (tag == 1).then_some(Self::CjkNgram)
+        match tag {
+            1 => Some(Self::CjkNgram),
+            2 => Some(Self::UnicodeFold),
+            _ => None,
+        }
     }
 
     /// Index-side tokens in document order, with repetition. The count is
@@ -129,7 +144,7 @@ impl SearchIndexAnalyzer {
         mut visit: impl FnMut(&str) -> Result<(), E>,
     ) -> Result<(), E> {
         let mut buffer = [0u8; 8];
-        analyze(text, |piece| match piece {
+        analyze(self, text, |piece| match piece {
             Piece::Word(word) => visit(word),
             Piece::Ideograph { previous, ch } => {
                 if let Some(previous) = previous {
@@ -195,7 +210,7 @@ impl SearchIndexAnalyzer {
             }
             Ok(())
         };
-        analyze(text, |piece| match piece {
+        analyze(self, text, |piece| match piece {
             Piece::Word(word) => insert(word),
             Piece::Ideograph {
                 previous: Some(previous),
@@ -236,31 +251,9 @@ pub fn is_supported_search_filter_type(scalar_type: RelationalScalarType) -> boo
     )
 }
 
-fn fold(ch: char) -> char {
-    // Full-width ASCII forms (U+FF01..=U+FF5E) and the ideographic space.
-    match ch as u32 {
-        0xFF01..=0xFF5E => char::from_u32(ch as u32 - 0xFEE0).unwrap_or(ch),
-        0x3000 => ' ',
-        _ => ch,
-    }
-}
-
-pub(crate) fn is_ideographic(ch: char) -> bool {
-    matches!(
-        ch as u32,
-        0x1100..=0x11FF // Hangul Jamo
-            | 0x2E80..=0x2FDF // CJK radicals, Kangxi radicals
-            | 0x3040..=0x309F // Hiragana
-            | 0x30A0..=0x30FF // Katakana
-            | 0x3130..=0x318F // Hangul compatibility Jamo
-            | 0x31F0..=0x31FF // Katakana phonetic extensions
-            | 0x3400..=0x4DBF // CJK extension A
-            | 0x4E00..=0x9FFF // CJK unified ideographs
-            | 0xAC00..=0xD7AF // Hangul syllables
-            | 0xF900..=0xFAFF // CJK compatibility ideographs
-            | 0x20000..=0x323AF // CJK extensions B..H
-    )
-}
+use hawdb_core::text_analysis::{
+    fold_char_into, fold_fullwidth, is_ideographic, is_word_combining_mark,
+};
 
 /// One analysis event. Words borrow a scratch buffer bounded by
 /// [`SEARCH_INDEX_MAX_TOKEN_BYTES`]; ideographic runs are streamed one
@@ -329,14 +322,19 @@ impl Scanner {
     }
 }
 
-fn analyze<E>(text: &str, mut emit: impl FnMut(Piece<'_>) -> Result<(), E>) -> Result<(), E> {
+fn analyze<E>(
+    analyzer: SearchIndexAnalyzer,
+    text: &str,
+    mut emit: impl FnMut(Piece<'_>) -> Result<(), E>,
+) -> Result<(), E> {
+    let fold_unicode = matches!(analyzer, SearchIndexAnalyzer::UnicodeFold);
     let mut scanner = Scanner {
         word: String::new(),
         oversized: false,
         previous: None,
         run: 0,
     };
-    for ch in text.chars().map(fold) {
+    for ch in text.chars().map(fold_fullwidth) {
         if is_ideographic(ch) {
             scanner.flush_word(&mut emit)?;
             emit(Piece::Ideograph {
@@ -345,10 +343,21 @@ fn analyze<E>(text: &str, mut emit: impl FnMut(Piece<'_>) -> Result<(), E>) -> R
             })?;
             scanner.previous = Some(ch);
             scanner.run = scanner.run.saturating_add(1);
+        } else if fold_unicode && is_word_combining_mark(ch) {
+            // Combining marks continue an active non-ideographic word (and
+            // fold to empty); an orphan mark after whitespace or an ideograph
+            // neither starts a word nor bridges two ideographic runs.
+            if scanner.word.is_empty() && !scanner.oversized {
+                scanner.flush_run(&mut emit)?;
+            }
         } else if ch.is_alphanumeric() {
             scanner.flush_run(&mut emit)?;
             if !scanner.oversized {
-                scanner.word.extend(ch.to_lowercase());
+                if fold_unicode {
+                    fold_char_into(ch, &mut |folded| scanner.word.push(folded));
+                } else {
+                    scanner.word.extend(ch.to_lowercase());
+                }
                 if scanner.word.len() > SEARCH_INDEX_MAX_TOKEN_BYTES {
                     scanner.oversized = true;
                     scanner.word.clear();
@@ -1662,5 +1671,142 @@ mod tests {
         assert_eq!(keys.len(), 2);
         assert_eq!(keys[0].len(), tag_encoded_len);
         assert_eq!(keys[1].len(), blob_encoded_len);
+    }
+
+    #[test]
+    fn cjk_ngram_remains_frozen_without_folding_or_nfd_joining() {
+        let analyzer = SearchIndexAnalyzer::CjkNgram;
+        assert_eq!(analyzer.index_tokens("verlängern"), ["verlängern"]);
+        assert_eq!(analyzer.index_tokens("Straße"), ["straße"]);
+        assert_eq!(
+            analyzer.index_tokens("verla\u{0308}ngern"),
+            ["verla", "ngern"]
+        );
+        assert_eq!(SearchIndexAnalyzer::DEFAULT, SearchIndexAnalyzer::CjkNgram);
+    }
+
+    #[test]
+    fn unicode_fold_normalizes_multilingual_text_and_preserves_cjk() {
+        let analyzer = SearchIndexAnalyzer::parse("UNICODE_FOLD")
+            .expect("unicode_fold analyzer must be supported");
+        assert_eq!(analyzer.name(), "unicode_fold");
+        assert_eq!(analyzer.tag(), 2);
+        assert_eq!(SearchIndexAnalyzer::from_tag(2), Some(analyzer));
+        for (input, expected) in [
+            ("verlängern", vec!["verlangern"]),
+            ("verla\u{0308}ngern", vec!["verlangern"]),
+            ("verlangern", vec!["verlangern"]),
+            (
+                "Straße STRAẞE strasse",
+                vec!["strasse", "strasse", "strasse"],
+            ),
+            (
+                "café cafe\u{0301} cœur garçon naïve",
+                vec!["cafe", "cafe", "coeur", "garcon", "naive"],
+            ),
+            (
+                "Łódź København þorn ǽ ǿ Český",
+                vec!["lodz", "kobenhavn", "thorn", "ae", "o", "cesky"],
+            ),
+            ("İstanbul Işık", vec!["istanbul", "isik"]),
+            ("ΟΔΟΣ οδός οδος", vec!["οδοσ", "οδοσ", "οδοσ"]),
+            ("Ёлка ёлка елка", vec!["елка", "елка", "елка"]),
+            ("שָׁלוֹם كِتَاب", vec!["שלום", "كتاب"]),
+            ("ﬁle oﬄine ＡＢＣ v2", vec!["file", "offline", "abc", "v2"]),
+            (
+                "数据库 がっこう 한국어",
+                vec![
+                    "数", "数据", "据", "据库", "库", "が", "がっ", "っ", "っこ", "こ", "こう",
+                    "う", "한", "한국", "국", "국어", "어",
+                ],
+            ),
+            // Orphan combining marks (including Other_Alphabetic marks) do not
+            // start tokens, attach to underscores, or bridge ideographs.
+            ("\u{0308} foo \u{0301}bar", vec!["foo", "bar"]),
+            ("\u{05B0}", vec![]),
+            ("_\u{064B}", vec![]),
+            ("数\u{0308}据", vec!["数", "据"]),
+            ("数\u{0345}据", vec!["数", "据"]),
+            // Hebrew Pd/Po punctuation splits words rather than continuing them.
+            ("בית\u{05BE}ספר", vec!["בית", "ספר"]),
+            ("בית\u{05C0}ספר", vec!["בית", "ספר"]),
+            ("בית\u{05C3}ספר", vec!["בית", "ספר"]),
+            ("בית\u{05C6}ספר", vec!["בית", "ספר"]),
+            // Japanese Kana voiced marks stay inside the ideographic range intact.
+            ("が ぱ ガ パ", vec!["が", "ぱ", "ガ", "パ"]),
+            ("か\u{3099}", vec!["か", "か\u{3099}", "\u{3099}"]),
+        ] {
+            assert_eq!(analyzer.index_tokens(input), expected, "input={input:?}");
+        }
+        assert_eq!(
+            analyzer.query_terms("verlängern verla\u{0308}ngern Straße"),
+            ["strasse", "verlangern"]
+        );
+        assert_eq!(analyzer.query_terms("数\u{0308}据"), ["据", "数"]);
+        assert_eq!(analyzer.query_terms("数据库"), ["据库", "数据"]);
+        let long = "ä".repeat(SEARCH_INDEX_MAX_TOKEN_BYTES + 1);
+        assert_eq!(analyzer.index_tokens(&format!("a {long} b")), ["a", "b"]);
+        // A word whose UTF-8 byte count shrinks after folding to fit within the
+        // 128-byte cap (128 * 'ä' = 256 raw bytes -> 128 ASCII bytes) is kept;
+        // 129 * 'ä' -> 129 ASCII bytes is dropped.
+        let exact = "ä".repeat(SEARCH_INDEX_MAX_TOKEN_BYTES);
+        assert_eq!(
+            analyzer.index_tokens(&exact),
+            vec!["a".repeat(SEARCH_INDEX_MAX_TOKEN_BYTES)]
+        );
+    }
+
+    #[test]
+    fn unicode_fold_streams_document_terms_and_refuses_oversized_cjk() {
+        let analyzer = SearchIndexAnalyzer::parse("unicode_fold")
+            .expect("unicode_fold analyzer must be supported");
+        let long = "ä".repeat(SEARCH_INDEX_MAX_TOKEN_BYTES + 1);
+        for text in [
+            "verlängern verla\u{0308}ngern Straße café 数据库 がっこう".to_owned(),
+            format!("{long} 数 a{long}b ＡＢＣ v2 数据"),
+            distinct_cjk(5_000),
+        ] {
+            let tokens = analyzer.index_tokens(&text);
+            let mut expected = BTreeMap::<String, u64>::new();
+            for token in &tokens {
+                *expected.entry(token.clone()).or_default() += 1;
+            }
+            let mut admitted = 0usize;
+            let (terms, length) = analyzer
+                .document_terms::<()>(&text, |bytes| {
+                    admitted += bytes;
+                    Ok(())
+                })
+                .unwrap();
+            assert_eq!((terms, length), (expected.clone(), tokens.len() as u64));
+            assert_eq!(
+                admitted,
+                expected
+                    .keys()
+                    .map(|term| search_index_term_entry_bytes(term))
+                    .sum::<usize>()
+            );
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let text = distinct_cjk(1_000_000);
+            let limit = 64 * 1024;
+            let mut admitted = 0usize;
+            let mut checks = 0usize;
+            let observation = crate::test_allocator::AllocationObservation::start_all();
+            let result = analyzer.document_terms(&text, |bytes| {
+                checks += 1;
+                if admitted + bytes > limit {
+                    return Err(admitted);
+                }
+                admitted += bytes;
+                Ok(())
+            });
+            let allocated = observation.finish_bytes();
+            assert!(result.is_err(), "the oversized document must be refused");
+            assert!(admitted <= limit);
+            assert!(checks < 2 * limit / search_index_term_entry_bytes("数据"));
+            assert!(allocated < 4 * limit, "allocated={allocated}");
+        }
     }
 }

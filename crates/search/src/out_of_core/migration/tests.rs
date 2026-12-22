@@ -4153,3 +4153,616 @@ fn rabitq_4bit_only_queries_delta_compaction_partitioned_and_recall() {
         .unwrap();
     assert!(hybrid_hits.result.hits.iter().any(|h| h.id == docs[0].id));
 }
+
+#[test]
+fn lexical_analyzer_mode_v3_with_mutation_run_migration_and_guards() {
+    use crate::{SearchAnalyzerLexicon, SearchLexicalAnalyzerMode};
+
+    let dir = TempDir::new("v3-to-v4-analyzer");
+    let docs = vec![
+        SearchDocument {
+            id: "doc:0".into(),
+            title: "Vertrag verlängern".into(),
+            content: "Berliner Straße".into(),
+            embedding: None,
+            metadata: BTreeMap::from([("kind".into(), "memory".into())]),
+        },
+        SearchDocument {
+            id: "doc:1".into(),
+            title: "Frist verla\u{0308}ngern".into(),
+            content: "Hauptstrasse".into(),
+            embedding: None,
+            metadata: BTreeMap::from([("kind".into(), "memory".into())]),
+        },
+        SearchDocument {
+            id: "doc:2".into(),
+            title: "Zurückziehen".into(),
+            content: "Retracted v3 document".into(),
+            embedding: None,
+            metadata: BTreeMap::from([("kind".into(), "memory".into())]),
+        },
+    ];
+    build_projection(
+        &dir.0,
+        &docs,
+        SearchOutOfCoreStorageFormat::Compatible,
+        None,
+    );
+    // Add an active mutation run retracting doc:2 and inserting doc:3 under v3.
+    {
+        let base = SearchOutOfCoreReader::open(&dir.0).unwrap();
+        let mut mutator = SearchOutOfCoreGenerationWriter::prepare_streamed_delta(
+            &base,
+            SearchOutOfCoreGenerationBuildOptions::default(),
+        )
+        .unwrap();
+        mutator.delete("doc:2").unwrap();
+        upsert_document(
+            &mut mutator,
+            SearchDocument {
+                id: "doc:3".into(),
+                title: "Café öffnen".into(),
+                content: "Added in v3 mutation run".into(),
+                embedding: None,
+                metadata: BTreeMap::from([("kind".into(), "memory".into())]),
+            },
+        )
+        .unwrap();
+        mutator.finish().unwrap();
+    }
+
+    // 1. Default reader (Legacy v3) reopens the published segment and mutation run cleanly.
+    let v3_reader = SearchOutOfCoreReader::open(&dir.0).unwrap();
+    assert_eq!(
+        v3_reader.lexical_analyzer_mode(),
+        SearchLexicalAnalyzerMode::Legacy
+    );
+    assert!(!v3_reader.manifest.mutation_runs.is_empty());
+    assert_eq!(v3_reader.document_count(), 3);
+    drop(v3_reader);
+
+    let v3_entries = root_entry_names(&dir.0);
+    let v3_selector = std::fs::read(dir.0.join(OUT_OF_CORE_MANIFEST_FILE)).unwrap();
+
+    // 2. Opening a v3 directory with UnicodeFold without migration fails closed
+    //    with HawDBError::Semantic and leaves disk untouched.
+    let v4_lexicon = SearchAnalyzerLexicon::default().with_unicode_folding(true);
+    let mismatch = SearchOutOfCoreReader::open_with_config_and_analyzer(
+        &dir.0,
+        SearchOutOfCoreConfig::default(),
+        v4_lexicon.clone(),
+    )
+    .unwrap_err();
+    assert!(matches!(mismatch, HawDBError::Semantic(_)), "{mismatch:?}");
+    assert_eq!(root_entry_names(&dir.0), v3_entries);
+    assert_eq!(
+        std::fs::read(dir.0.join(OUT_OF_CORE_MANIFEST_FILE)).unwrap(),
+        v3_selector
+    );
+
+    // 2b. Passing a UnicodeFold lexicon with `lexical_analyzer_mode: None`
+    //     against a v3 directory fails closed instead of silently staying on Legacy.
+    {
+        let graph_dir = paired_graph_dir(&dir.0);
+        let graph_lease =
+            hawdb_storage::ownership::DatabaseDirectoryLease::acquire(&graph_dir).unwrap();
+        let ownership =
+            StartupMigrationOwnership::from_database_lease(&std::sync::Arc::new(graph_lease))
+                .unwrap();
+        let implicit_opts = SearchStorageMigrationOptions::new(
+            SearchOutOfCoreStorageFormat::CompactDeduplicated,
+            true,
+        );
+        let implicit_err = match preflight_startup_storage_migration(
+            &dir.0,
+            SearchOutOfCoreConfig::default(),
+            v4_lexicon.clone(),
+            crate::SearchLexicalSourcePolicy::default(),
+            &implicit_opts,
+            ownership,
+        ) {
+            Ok(_) => panic!("expected Semantic error for implicit UnicodeFold mismatch"),
+            Err(err) => err,
+        };
+        assert!(
+            matches!(implicit_err, HawDBError::Semantic(_)),
+            "{implicit_err:?}"
+        );
+        assert_eq!(root_entry_names(&dir.0), v3_entries);
+        assert_eq!(
+            std::fs::read(dir.0.join(OUT_OF_CORE_MANIFEST_FILE)).unwrap(),
+            v3_selector
+        );
+    }
+
+    // 3. Unauthorized v3 -> v4 migration fails closed and preserves v3 + mutation run.
+    let unauth_opts =
+        SearchStorageMigrationOptions::new(SearchOutOfCoreStorageFormat::Compatible, false)
+            .with_unicode_folding(true);
+    let unauth_err = open_migrated(&dir.0, &unauth_opts).unwrap_err();
+    assert!(
+        unauth_err.to_string().contains("authorize_one_way_upgrade"),
+        "{unauth_err:?}"
+    );
+    assert_eq!(root_entry_names(&dir.0), v3_entries);
+    assert_eq!(
+        std::fs::read(dir.0.join(OUT_OF_CORE_MANIFEST_FILE)).unwrap(),
+        v3_selector
+    );
+
+    // 4. Failure before atomic publish preserves the v3 generation + mutation run.
+    let auth_opts =
+        SearchStorageMigrationOptions::new(SearchOutOfCoreStorageFormat::Compatible, true)
+            .with_unicode_folding(true);
+    inject_fail_before_publish(true);
+    let fail_err = open_migrated(&dir.0, &auth_opts).unwrap_err();
+    assert!(
+        fail_err.to_string().contains("injected migration"),
+        "{fail_err:?}"
+    );
+    assert_eq!(
+        std::fs::read(dir.0.join(OUT_OF_CORE_MANIFEST_FILE)).unwrap(),
+        v3_selector
+    );
+    let still_v3 = SearchOutOfCoreReader::open(&dir.0).unwrap();
+    assert_eq!(
+        still_v3.lexical_analyzer_mode(),
+        SearchLexicalAnalyzerMode::Legacy
+    );
+    assert!(!still_v3.manifest.mutation_runs.is_empty());
+    drop(still_v3);
+
+    // 5. Authorized v3 -> v4 retry succeeds, bumps selector to v9, and keeps retractions.
+    let (v4_reader, report) = open_migrated(&dir.0, &auth_opts).unwrap();
+    assert!(report.migrated);
+    assert_eq!(
+        report.new_min_reader_version,
+        manifest_version::UNICODE_FOLD_ANALYZER_VERSION
+    );
+    assert_eq!(
+        v4_reader.lexical_analyzer_mode(),
+        SearchLexicalAnalyzerMode::UnicodeFold
+    );
+    assert!(v4_reader.manifest.mutation_runs.is_empty());
+    assert_eq!(v4_reader.document_count(), 3);
+    assert_eq!(
+        source_storage_format(&v4_reader.manifest),
+        SearchOutOfCoreStorageFormat::Compatible
+    );
+    assert_eq!(
+        source_vector_quantization(&v4_reader.manifest),
+        SearchVectorQuantizationMode::Float32
+    );
+    // Simulated v8 reader refuses the v9 selector with UnsupportedStorageFormat.
+    let v4_selector = std::fs::read(dir.0.join(OUT_OF_CORE_MANIFEST_FILE)).unwrap();
+    let older_err = SearchOutOfCoreManifestBody::decode_for_reader_version(
+        &v4_selector,
+        None,
+        manifest_version::QUANTIZED_RABITQ_4BIT_ONLY_VERSION,
+    )
+    .unwrap_err();
+    assert_eq!(
+        older_err,
+        HawDBError::UnsupportedStorageFormat(StorageFormatError::UnsupportedVersion {
+            format: hawdb_core::SEARCH_PROJECTION_MANIFEST_FORMAT,
+            found: manifest_version::UNICODE_FOLD_ANALYZER_VERSION,
+            supported: manifest_version::QUANTIZED_RABITQ_4BIT_ONLY_VERSION,
+        })
+    );
+    #[cfg(feature = "full-text-search")]
+    {
+        for (query, expected_ids) in [
+            ("verlangern", vec!["doc:0", "doc:1"]),
+            ("strasse", vec!["doc:0"]),
+            ("cafe", vec!["doc:3"]),
+            ("zuruckziehen", vec![]),
+        ] {
+            let hits = v4_reader
+                .search_hits(
+                    query,
+                    None,
+                    SearchMode::Text,
+                    query_options(10, BTreeMap::new()),
+                    SearchOutOfCoreExecutionContext::default(),
+                    SearchHitHydration::Metadata,
+                )
+                .unwrap();
+            let mut ids: Vec<&str> = hits.result.hits.iter().map(|h| h.id.as_str()).collect();
+            ids.sort();
+            assert_eq!(ids, expected_ids, "query={query:?}");
+        }
+    }
+    drop(v4_reader);
+
+    // 6. Opening a v4 directory with default Legacy reader fails closed.
+    let legacy_err = SearchOutOfCoreReader::open(&dir.0).unwrap_err();
+    assert!(
+        matches!(legacy_err, HawDBError::Semantic(_)),
+        "{legacy_err:?}"
+    );
+
+    // 7. Repeat migration is an idempotent no-op, and `lexical_analyzer_mode: None`
+    //    preserves UnicodeFold without misclassifying Compatible/Float32.
+    let (noop_reader, noop_report) = open_migrated(&dir.0, &auth_opts).unwrap();
+    assert!(!noop_report.migrated);
+    assert_eq!(
+        noop_reader.lexical_analyzer_mode(),
+        SearchLexicalAnalyzerMode::UnicodeFold
+    );
+    drop(noop_reader);
+
+    let preserve_opts =
+        SearchStorageMigrationOptions::new(SearchOutOfCoreStorageFormat::Compatible, true);
+    let (preserved_reader, preserved_report) = open_migrated(&dir.0, &preserve_opts).unwrap();
+    assert!(!preserved_report.migrated);
+    assert_eq!(
+        preserved_reader.lexical_analyzer_mode(),
+        SearchLexicalAnalyzerMode::UnicodeFold
+    );
+    drop(preserved_reader);
+
+    // 8. Downgrade v4 -> v3 is refused before mutating disk.
+    let downgrade_opts =
+        SearchStorageMigrationOptions::new(SearchOutOfCoreStorageFormat::Compatible, true)
+            .with_lexical_analyzer_mode(SearchLexicalAnalyzerMode::Legacy);
+    let downgrade_err = open_migrated(&dir.0, &downgrade_opts).unwrap_err();
+    assert!(
+        matches!(downgrade_err, HawDBError::Semantic(_)),
+        "{downgrade_err:?}"
+    );
+    assert_eq!(
+        std::fs::read(dir.0.join(OUT_OF_CORE_MANIFEST_FILE)).unwrap(),
+        v4_selector
+    );
+
+    let v4_entries = root_entry_names(&dir.0);
+
+    // 9. A v9 UnicodeFold selector must not mask an unauthorized Compatible ->
+    //    CompactDeduplicated storage upgrade when authorize_one_way_upgrade=false.
+    let unauth_compact_opts = SearchStorageMigrationOptions::new(
+        SearchOutOfCoreStorageFormat::CompactDeduplicated,
+        false,
+    );
+    let unauth_compact_err = open_migrated(&dir.0, &unauth_compact_opts).unwrap_err();
+    assert!(
+        matches!(unauth_compact_err, HawDBError::Execution(_))
+            && unauth_compact_err
+                .to_string()
+                .contains("authorize_one_way_upgrade"),
+        "{unauth_compact_err:?}"
+    );
+    assert_eq!(root_entry_names(&dir.0), v4_entries);
+    assert_eq!(
+        std::fs::read(dir.0.join(OUT_OF_CORE_MANIFEST_FILE)).unwrap(),
+        v4_selector
+    );
+    let still_compatible = SearchOutOfCoreReader::open_with_config_and_analyzer(
+        &dir.0,
+        SearchOutOfCoreConfig::default(),
+        v4_lexicon.clone(),
+    )
+    .unwrap();
+    assert_eq!(
+        source_storage_format(&still_compatible.manifest),
+        SearchOutOfCoreStorageFormat::Compatible
+    );
+    assert_eq!(
+        source_vector_quantization(&still_compatible.manifest),
+        SearchVectorQuantizationMode::Float32
+    );
+    assert_eq!(
+        still_compatible.lexical_analyzer_mode(),
+        SearchLexicalAnalyzerMode::UnicodeFold
+    );
+    assert_eq!(still_compatible.document_count(), 3);
+    let hydrated_compatible = still_compatible
+        .hydrate_documents(&["doc:0".into(), "doc:1".into(), "doc:3".into()])
+        .unwrap()
+        .documents;
+    assert_eq!(
+        hydrated_compatible
+            .iter()
+            .map(|doc| doc.id.as_str())
+            .collect::<Vec<_>>(),
+        vec!["doc:0", "doc:1", "doc:3"]
+    );
+    drop(still_compatible);
+
+    // 10. Same-profile compaction on v9 Compatible + Float32 + UnicodeFold
+    //     succeeds without authorize_one_way_upgrade=true.
+    {
+        let base = SearchOutOfCoreReader::open_with_config_and_analyzer(
+            &dir.0,
+            SearchOutOfCoreConfig::default(),
+            v4_lexicon.clone(),
+        )
+        .unwrap();
+        let build_opts = SearchOutOfCoreGenerationBuildOptions {
+            analyzer_lexicon: v4_lexicon.clone(),
+            ..Default::default()
+        };
+        let mut mutator =
+            SearchOutOfCoreGenerationWriter::prepare_streamed_delta(&base, build_opts).unwrap();
+        mutator.delete("doc:3").unwrap();
+        upsert_document(
+            &mut mutator,
+            SearchDocument {
+                id: "doc:4".into(),
+                title: "Änderung".into(),
+                content: "Große Prüfung".into(),
+                embedding: None,
+                metadata: BTreeMap::from([("kind".into(), "memory".into())]),
+            },
+        )
+        .unwrap();
+        mutator.finish().unwrap();
+    }
+    let with_doc4 = SearchOutOfCoreReader::open_with_config_and_analyzer(
+        &dir.0,
+        SearchOutOfCoreConfig::default(),
+        v4_lexicon.clone(),
+    )
+    .unwrap();
+    assert!(!with_doc4.manifest.mutation_runs.is_empty());
+    assert_eq!(with_doc4.document_count(), 3);
+    drop(with_doc4);
+
+    let compact_same_compatible =
+        SearchStorageMigrationOptions::new(SearchOutOfCoreStorageFormat::Compatible, false);
+    let (compacted_compatible, compacted_compatible_report) =
+        open_migrated(&dir.0, &compact_same_compatible).unwrap();
+    assert!(compacted_compatible_report.migrated);
+    assert_eq!(
+        compacted_compatible_report.new_min_reader_version,
+        manifest_version::UNICODE_FOLD_ANALYZER_VERSION
+    );
+    assert!(compacted_compatible.manifest.mutation_runs.is_empty());
+    assert_eq!(
+        source_storage_format(&compacted_compatible.manifest),
+        SearchOutOfCoreStorageFormat::Compatible
+    );
+    assert_eq!(
+        source_vector_quantization(&compacted_compatible.manifest),
+        SearchVectorQuantizationMode::Float32
+    );
+    assert_eq!(
+        compacted_compatible.lexical_analyzer_mode(),
+        SearchLexicalAnalyzerMode::UnicodeFold
+    );
+    assert_eq!(compacted_compatible.document_count(), 3);
+    #[cfg(feature = "full-text-search")]
+    {
+        for (query, expected_ids) in [
+            ("anderung", vec!["doc:4"]),
+            ("grosse", vec!["doc:4"]),
+            ("cafe", vec![]),
+        ] {
+            let hits = compacted_compatible
+                .search_hits(
+                    query,
+                    None,
+                    SearchMode::Text,
+                    query_options(10, BTreeMap::new()),
+                    SearchOutOfCoreExecutionContext::default(),
+                    SearchHitHydration::Metadata,
+                )
+                .unwrap();
+            let ids: Vec<&str> = hits.result.hits.iter().map(|h| h.id.as_str()).collect();
+            assert_eq!(ids, expected_ids, "query={query:?}");
+        }
+    }
+    drop(compacted_compatible);
+
+    // 11. Authorized Compatible -> CompactDeduplicated upgrade on v9 succeeds
+    //     and preserves UnicodeFold, selector v9, and all documents.
+    let auth_compact_opts =
+        SearchStorageMigrationOptions::new(SearchOutOfCoreStorageFormat::CompactDeduplicated, true);
+    let (compact_v9, compact_v9_report) = open_migrated(&dir.0, &auth_compact_opts).unwrap();
+    assert!(compact_v9_report.migrated);
+    assert_eq!(
+        compact_v9_report.new_min_reader_version,
+        manifest_version::UNICODE_FOLD_ANALYZER_VERSION
+    );
+    assert_eq!(
+        source_storage_format(&compact_v9.manifest),
+        SearchOutOfCoreStorageFormat::CompactDeduplicated
+    );
+    assert_eq!(
+        source_vector_quantization(&compact_v9.manifest),
+        SearchVectorQuantizationMode::Float32
+    );
+    assert_eq!(
+        compact_v9.lexical_analyzer_mode(),
+        SearchLexicalAnalyzerMode::UnicodeFold
+    );
+    assert_eq!(compact_v9.document_count(), 3);
+    let hydrated_compact = compact_v9
+        .hydrate_documents(&["doc:0".into(), "doc:1".into(), "doc:4".into()])
+        .unwrap()
+        .documents;
+    assert_eq!(
+        hydrated_compact
+            .iter()
+            .map(|doc| doc.id.as_str())
+            .collect::<Vec<_>>(),
+        vec!["doc:0", "doc:1", "doc:4"]
+    );
+    #[cfg(feature = "full-text-search")]
+    {
+        for (query, expected_ids) in [
+            ("verlangern", vec!["doc:0", "doc:1"]),
+            ("anderung", vec!["doc:4"]),
+        ] {
+            let hits = compact_v9
+                .search_hits(
+                    query,
+                    None,
+                    SearchMode::Text,
+                    query_options(10, BTreeMap::new()),
+                    SearchOutOfCoreExecutionContext::default(),
+                    SearchHitHydration::Metadata,
+                )
+                .unwrap();
+            let mut ids: Vec<&str> = hits.result.hits.iter().map(|h| h.id.as_str()).collect();
+            ids.sort();
+            assert_eq!(ids, expected_ids, "query={query:?}");
+        }
+    }
+    drop(compact_v9);
+
+    // 12. Same-profile compaction on compact v9 succeeds without
+    //     authorize_one_way_upgrade=true.
+    {
+        let base = SearchOutOfCoreReader::open_with_config_and_analyzer(
+            &dir.0,
+            SearchOutOfCoreConfig::default(),
+            v4_lexicon.clone(),
+        )
+        .unwrap();
+        let build_opts = SearchOutOfCoreGenerationBuildOptions {
+            analyzer_lexicon: v4_lexicon.clone(),
+            ..Default::default()
+        };
+        let mut mutator =
+            SearchOutOfCoreGenerationWriter::prepare_streamed_delta(&base, build_opts).unwrap();
+        mutator.delete("doc:4").unwrap();
+        upsert_document(
+            &mut mutator,
+            SearchDocument {
+                id: "doc:5".into(),
+                title: "Übersicht".into(),
+                content: "Kompakt Prüfung".into(),
+                embedding: None,
+                metadata: BTreeMap::from([("kind".into(), "memory".into())]),
+            },
+        )
+        .unwrap();
+        mutator.finish().unwrap();
+    }
+    let with_doc5 = SearchOutOfCoreReader::open_with_config_and_analyzer(
+        &dir.0,
+        SearchOutOfCoreConfig::default(),
+        v4_lexicon.clone(),
+    )
+    .unwrap();
+    assert!(!with_doc5.manifest.mutation_runs.is_empty());
+    assert_eq!(with_doc5.document_count(), 3);
+    drop(with_doc5);
+    let compact_same_opts = SearchStorageMigrationOptions::new(
+        SearchOutOfCoreStorageFormat::CompactDeduplicated,
+        false,
+    );
+    let (compacted_v9, compacted_v9_report) = open_migrated(&dir.0, &compact_same_opts).unwrap();
+    assert!(compacted_v9_report.migrated);
+    assert!(compacted_v9.manifest.mutation_runs.is_empty());
+    assert_eq!(
+        compacted_v9.manifest.min_reader_version,
+        manifest_version::UNICODE_FOLD_ANALYZER_VERSION
+    );
+    assert_eq!(
+        source_storage_format(&compacted_v9.manifest),
+        SearchOutOfCoreStorageFormat::CompactDeduplicated
+    );
+    assert_eq!(
+        source_vector_quantization(&compacted_v9.manifest),
+        SearchVectorQuantizationMode::Float32
+    );
+    assert_eq!(
+        compacted_v9.lexical_analyzer_mode(),
+        SearchLexicalAnalyzerMode::UnicodeFold
+    );
+    assert_eq!(compacted_v9.document_count(), 3);
+    drop(compacted_v9);
+
+    let compact_v9_entries = root_entry_names(&dir.0);
+    let compact_v9_selector = std::fs::read(dir.0.join(OUT_OF_CORE_MANIFEST_FILE)).unwrap();
+
+    // 13. A v9 compact selector must not mask an unauthorized Float32 ->
+    //     Float16DiskAnnRaBitQ quantization upgrade.
+    let unauth_quant_opts = SearchStorageMigrationOptions::new(
+        SearchOutOfCoreStorageFormat::CompactDeduplicated,
+        false,
+    )
+    .with_vector_quantization(SearchVectorQuantizationMode::Float16DiskAnnRaBitQ);
+    let unauth_quant_err = open_migrated(&dir.0, &unauth_quant_opts).unwrap_err();
+    assert!(
+        matches!(unauth_quant_err, HawDBError::Execution(_))
+            && unauth_quant_err
+                .to_string()
+                .contains("authorize_one_way_upgrade"),
+        "{unauth_quant_err:?}"
+    );
+    assert_eq!(root_entry_names(&dir.0), compact_v9_entries);
+    assert_eq!(
+        std::fs::read(dir.0.join(OUT_OF_CORE_MANIFEST_FILE)).unwrap(),
+        compact_v9_selector
+    );
+    let still_float32 = SearchOutOfCoreReader::open_with_config_and_analyzer(
+        &dir.0,
+        SearchOutOfCoreConfig::default(),
+        v4_lexicon.clone(),
+    )
+    .unwrap();
+    assert_eq!(
+        source_vector_quantization(&still_float32.manifest),
+        SearchVectorQuantizationMode::Float32
+    );
+    assert_eq!(still_float32.document_count(), 3);
+    drop(still_float32);
+
+    let auth_quant_opts =
+        SearchStorageMigrationOptions::new(SearchOutOfCoreStorageFormat::CompactDeduplicated, true)
+            .with_vector_quantization(SearchVectorQuantizationMode::Float16DiskAnnRaBitQ);
+    let (quant_v9, quant_v9_report) = open_migrated(&dir.0, &auth_quant_opts).unwrap();
+    assert!(quant_v9_report.migrated);
+    assert_eq!(
+        quant_v9_report.new_min_reader_version,
+        manifest_version::UNICODE_FOLD_ANALYZER_VERSION
+    );
+    assert_eq!(
+        source_storage_format(&quant_v9.manifest),
+        SearchOutOfCoreStorageFormat::CompactDeduplicated
+    );
+    assert_eq!(
+        source_vector_quantization(&quant_v9.manifest),
+        SearchVectorQuantizationMode::Float16DiskAnnRaBitQ
+    );
+    assert_eq!(
+        quant_v9.lexical_analyzer_mode(),
+        SearchLexicalAnalyzerMode::UnicodeFold
+    );
+    assert_eq!(quant_v9.document_count(), 3);
+    let hydrated_quant = quant_v9
+        .hydrate_documents(&["doc:0".into(), "doc:1".into(), "doc:5".into()])
+        .unwrap()
+        .documents;
+    assert_eq!(
+        hydrated_quant
+            .iter()
+            .map(|doc| doc.id.as_str())
+            .collect::<Vec<_>>(),
+        vec!["doc:0", "doc:1", "doc:5"]
+    );
+    #[cfg(feature = "full-text-search")]
+    {
+        for (query, expected_ids) in [
+            ("verlangern", vec!["doc:0", "doc:1"]),
+            ("ubersicht", vec!["doc:5"]),
+            ("anderung", vec![]),
+        ] {
+            let hits = quant_v9
+                .search_hits(
+                    query,
+                    None,
+                    SearchMode::Text,
+                    query_options(10, BTreeMap::new()),
+                    SearchOutOfCoreExecutionContext::default(),
+                    SearchHitHydration::Metadata,
+                )
+                .unwrap();
+            let mut ids: Vec<&str> = hits.result.hits.iter().map(|h| h.id.as_str()).collect();
+            ids.sort();
+            assert_eq!(ids, expected_ids, "query={query:?}");
+        }
+    }
+}

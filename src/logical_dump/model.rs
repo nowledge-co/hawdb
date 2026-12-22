@@ -205,7 +205,7 @@ pub(super) struct SearchIndex {
     /// The indexed TEXT column.
     pub column: String,
     /// The analyzer name as `CREATE SEARCH INDEX ... WITH (analyzer = ...)`
-    /// spells it, e.g. `cjk_ngram`.
+    /// spells it, e.g. `cjk_ngram` or `unicode_fold`.
     pub analyzer: String,
     /// Optional `INCLUDE (...)` filter columns for in-index pre-filtering.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]

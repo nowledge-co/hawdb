@@ -2223,3 +2223,212 @@ fn startup_quantized_ryow_overlay_batch_publish_flush_and_reopen() {
         assert_visible(&reopened);
     }
 }
+
+#[test]
+fn startup_v3_to_v4_unicode_fold_migration_and_side_by_side_rebuild() {
+    use crate::{SearchAnalyzerLexicon, SearchLexicalAnalyzerMode};
+
+    let fixture = StartupFixture::new("startup_v3_to_v4_fold");
+    let docs = vec![
+        SearchDocument {
+            id: "memory:0001".into(),
+            title: "Vertrag verlängern".into(),
+            content: "Berliner Straße".into(),
+            embedding: None,
+            metadata: BTreeMap::from([
+                ("kind".into(), "memory".into()),
+                ("external_id".into(), "0001".into()),
+            ]),
+        },
+        SearchDocument {
+            id: "memory:0002".into(),
+            title: "Frist verla\u{0308}ngern".into(),
+            content: "Hauptstrasse".into(),
+            embedding: None,
+            metadata: BTreeMap::from([
+                ("kind".into(), "memory".into()),
+                ("external_id".into(), "0002".into()),
+            ]),
+        },
+        SearchDocument {
+            id: "memory:0003".into(),
+            title: "Zurückziehen".into(),
+            content: "deleted in v3 mutation run".into(),
+            embedding: None,
+            metadata: BTreeMap::from([
+                ("kind".into(), "memory".into()),
+                ("external_id".into(), "0003".into()),
+            ]),
+        },
+    ];
+    seed_bound_fixture(&fixture, &docs);
+    // Publish a v3 mutation run retracting memory:0003 and adding memory:0004.
+    {
+        let mut cfg = DatabaseConfig::default();
+        cfg.runtime_capabilities.background_maintenance = false;
+        let v3_open = incremental_options(
+            &fixture,
+            IncrementalSearchMaintenanceOptions::default(),
+            Some(cfg),
+        );
+        let (handle, _) = EmbeddedStoreHandle::open_with_options(v3_open).unwrap();
+        handle
+            .apply_search_projection_delta_and_checkpoint(SearchProjectionDelta {
+                upserts: vec![SearchProjectionRow {
+                    kind: SearchProjectionKind::Memory,
+                    external_id: "0004".into(),
+                    title: "Café öffnen".into(),
+                    body: "added in v3 mutation".into(),
+                    source_id: None,
+                    embedding: None,
+                    metadata: BTreeMap::from([
+                        ("kind".into(), "memory".into()),
+                        ("external_id".into(), "0004".into()),
+                    ]),
+                }],
+                deletes: vec!["memory:0003".into()],
+                max_operations: None,
+                source_graph_commit_epoch: None,
+            })
+            .unwrap();
+        drop(handle);
+    }
+
+    let v3_selector = std::fs::read(fixture.search.join(SELECTOR_FILE)).unwrap();
+
+    // Side-by-side rebuild into a new v4 directory leaves the original v3 directory intact.
+    let rebuild_target = fixture.root.join("search_v4_rebuild");
+    {
+        let mut cfg = DatabaseConfig::default();
+        cfg.runtime_capabilities.background_maintenance = false;
+        let (handle, _) = EmbeddedStoreHandle::open_with_options(incremental_options(
+            &fixture,
+            IncrementalSearchMaintenanceOptions::default(),
+            Some(cfg),
+        ))
+        .unwrap();
+        let mut rebuild_opts = crate::SearchProjectionRebuildOptions::default();
+        rebuild_opts.maintenance.build_options.analyzer_lexicon =
+            SearchAnalyzerLexicon::default().with_unicode_folding(true);
+        handle
+            .rebuild_out_of_core_search_projection(
+                &rebuild_target,
+                rebuild_opts,
+                &mut crate::GraphOnlySearchProjectionRebuild,
+                hawdb_core::RuntimeTaskContext::default(),
+            )
+            .unwrap();
+        drop(handle);
+    }
+    let rebuilt_reader = SearchOutOfCoreReader::open_with_config_and_analyzer(
+        &rebuild_target,
+        Default::default(),
+        SearchAnalyzerLexicon::default().with_unicode_folding(true),
+    )
+    .unwrap();
+    assert_eq!(
+        rebuilt_reader.lexical_analyzer_mode(),
+        SearchLexicalAnalyzerMode::UnicodeFold
+    );
+    drop(rebuilt_reader);
+    assert_eq!(
+        std::fs::read(fixture.search.join(SELECTOR_FILE)).unwrap(),
+        v3_selector
+    );
+
+    // Unauthorized v3 -> v4 startup migration fails closed and preserves v3.
+    let unauth_mig = SearchStorageMigrationOptions::new(
+        SearchOutOfCoreStorageFormat::CompactDeduplicated,
+        false,
+    )
+    .with_unicode_folding(true);
+    assert!(EmbeddedStoreHandle::open_with_options(
+        incremental_options(
+            &fixture,
+            IncrementalSearchMaintenanceOptions::default(),
+            None
+        )
+        .with_search_storage_format_migration(unauth_mig),
+    )
+    .is_err());
+    assert_eq!(
+        std::fs::read(fixture.search.join(SELECTOR_FILE)).unwrap(),
+        v3_selector
+    );
+
+    // Authorized v3 -> v4 startup migration succeeds, supports subsequent v4 writes,
+    // and is an idempotent no-op on restart.
+    let mut v4_maintenance = IncrementalSearchMaintenanceOptions::default();
+    v4_maintenance.build_options.analyzer_lexicon =
+        SearchAnalyzerLexicon::default().with_unicode_folding(true);
+    let auth_mig =
+        SearchStorageMigrationOptions::new(SearchOutOfCoreStorageFormat::CompactDeduplicated, true)
+            .with_unicode_folding(true);
+    let (handle, _) = EmbeddedStoreHandle::open_with_options(
+        incremental_options(
+            &fixture,
+            IncrementalSearchMaintenanceOptions::default(),
+            None,
+        )
+        .with_search_storage_format_migration(auth_mig.clone()),
+    )
+    .unwrap();
+    handle
+        .apply_search_projection_delta_and_checkpoint(SearchProjectionDelta {
+            upserts: vec![SearchProjectionRow {
+                kind: SearchProjectionKind::Memory,
+                external_id: "0005".into(),
+                title: "Größe prüfen".into(),
+                body: "post-migration v4 write".into(),
+                source_id: None,
+                embedding: None,
+                metadata: BTreeMap::from([
+                    ("kind".into(), "memory".into()),
+                    ("external_id".into(), "0005".into()),
+                ]),
+            }],
+            deletes: Vec::new(),
+            max_operations: None,
+            source_graph_commit_epoch: None,
+        })
+        .unwrap();
+    #[cfg(feature = "full-text-search")]
+    for (query, expected_id) in [
+        ("verlangern", "memory:0001"),
+        ("strasse", "memory:0001"),
+        ("cafe", "memory:0004"),
+        ("grosse", "memory:0005"),
+    ] {
+        let hits = handle
+            .search_candidates(&crate::SearchCandidateRequest::text(query, 10))
+            .unwrap()
+            .into_bounded();
+        assert!(
+            hits.result.hits.iter().any(|hit| hit.id == expected_id),
+            "query={query:?} hits={:?}",
+            hits.result.hits
+        );
+        assert!(!hits.result.hits.iter().any(|hit| hit.id == "memory:0003"));
+    }
+    drop(handle);
+
+    // Conflicting non-default maintenance lexicon vs migration target is rejected.
+    let bad_mig =
+        SearchStorageMigrationOptions::new(SearchOutOfCoreStorageFormat::CompactDeduplicated, true)
+            .with_lexical_analyzer_mode(SearchLexicalAnalyzerMode::Legacy);
+    assert!(matches!(
+        EmbeddedStoreHandle::open_with_options(
+            incremental_options(&fixture, v4_maintenance.clone(), None)
+                .with_search_storage_format_migration(bad_mig),
+        ),
+        Err(crate::HawDBError::Semantic(_))
+    ));
+
+    // Restart with matching v4 maintenance options + migration option succeeds idempotently.
+    let (reopened, _) = EmbeddedStoreHandle::open_with_options(
+        incremental_options(&fixture, v4_maintenance, None)
+            .with_search_storage_format_migration(auth_mig),
+    )
+    .unwrap();
+    drop(reopened);
+}

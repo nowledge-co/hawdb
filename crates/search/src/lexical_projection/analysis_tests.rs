@@ -18,6 +18,40 @@ use crate::{
     push_analyzed_token, push_cjk_ngram_tokens, push_unique_token, TokenSequence,
 };
 
+/// Frozen independent word splitter for reference oracles (does not share
+/// production `visit_raw_words`).
+fn reference_raw_words(text: &str, unicode_folding: bool) -> Vec<&str> {
+    let mut words = Vec::new();
+    let mut start = None::<usize>;
+    let mut allow_mark = false;
+    for (index, ch) in text.char_indices() {
+        if ch == '_' {
+            start.get_or_insert(index);
+            allow_mark = false;
+        } else if unicode_folding && hawdb_core::text_analysis::is_word_combining_mark(ch) {
+            if allow_mark {
+                continue;
+            }
+            allow_mark = false;
+            if let Some(word_start) = start.take() {
+                words.push(&text[word_start..index]);
+            }
+        } else if ch.is_alphanumeric() {
+            start.get_or_insert(index);
+            allow_mark = unicode_folding && !hawdb_core::text_analysis::is_ideographic(ch);
+        } else {
+            allow_mark = false;
+            if let Some(word_start) = start.take() {
+                words.push(&text[word_start..index]);
+            }
+        }
+    }
+    if let Some(word_start) = start {
+        words.push(&text[word_start..]);
+    }
+    words
+}
+
 mod ownership;
 
 // Freeze both traversal and identifier decomposition. Only the unchanged CJK
@@ -25,7 +59,7 @@ mod ownership;
 fn reference_tokens(text: &str, analyzer: &SearchAnalyzerLexicon) -> Vec<String> {
     let mut tokens = TokenSequence::default();
     let mut previous_part = None::<String>;
-    for raw in text.split(|ch: char| !ch.is_alphanumeric() && ch != '_') {
+    for raw in reference_raw_words(text, analyzer.unicode_folding()) {
         let parts = identifier_parts(raw);
         if let (Some(previous), Some(first)) = (previous_part.as_ref(), parts.first()) {
             push_analyzed_token(&mut tokens, format!("{previous}_{first}"), analyzer);
@@ -44,7 +78,16 @@ fn reference_identifier_tokens(raw: &str, analyzer: &SearchAnalyzerLexicon) -> V
         return Vec::new();
     }
     let mut tokens = TokenSequence::default();
-    push_unique_token(&mut tokens, raw.to_lowercase(), analyzer);
+    let raw_lower = raw.to_lowercase();
+    push_unique_token(&mut tokens, raw_lower.clone(), analyzer);
+    if analyzer.unicode_folding()
+        && !hawdb_core::text_analysis::folded_lowercased_is_identity(&raw_lower)
+    {
+        let raw_folded = hawdb_core::text_analysis::fold_lowercased_word(&raw_lower);
+        if !raw_folded.is_empty() {
+            push_unique_token(&mut tokens, raw_folded, analyzer);
+        }
+    }
     for token in chinese_search_tokens(raw) {
         push_analyzed_token(&mut tokens, token, analyzer);
     }
@@ -65,10 +108,7 @@ fn reference_events(
 ) -> Vec<(String, TokenOccurrence)> {
     let mut events = Vec::new();
     let mut previous = None::<String>;
-    for raw in text.split(|ch: char| !ch.is_alphanumeric() && ch != '_') {
-        if raw.is_empty() {
-            continue;
-        }
+    for raw in reference_raw_words(text, analyzer.unicode_folding()) {
         let parts = identifier_parts(raw);
         if let (Some(previous), Some(first)) = (previous.as_ref(), parts.first()) {
             let mut phrase = TokenSequence::default();
@@ -98,6 +138,7 @@ fn identifier_stream_preserves_every_fallible_event_prefix() {
         for text in [
             "Graph __ Graph_graph HTTPServer42Running WAL",
             "\u{39f}\u{3a3} \u{39f}\u{3a3}Beta \u{130}Index__V2 CAF\u{c9}",
+            "verla\u{0308}ngern Stra\u{df}e cafe\u{0301}_au_lait \u{130}stanbul",
             "\u{77e5}\u{8b58}Graph\u{691c}\u{7d22} \u{ac00}\u{b098}\u{b2e4}\u{b77c}\u{b9c8} \u{3042}\u{3044}\u{3046}\u{3048}\u{304a}",
         ] {
             let expected = reference_events(text, &analyzer);
@@ -134,6 +175,7 @@ fn collected_tokens_preserve_phrase_and_identifier_dedup_scopes() {
             "graph_graph graph graph_graph",
             "raw evidence RawEvidence raw evidence",
             "Graph __ Graph_graph Graph",
+            "verla\u{0308}ngern verlängern Stra\u{df}e cafe\u{0301}",
             "thread memory lifecycle thread",
         ] {
             let expected = reference_tokens(text, &analyzer);
@@ -267,11 +309,13 @@ fn document(title: &str, content: &str) -> SearchDocument {
     }
 }
 
-fn analyzers() -> [SearchAnalyzerLexicon; 3] {
+fn analyzers() -> [SearchAnalyzerLexicon; 4] {
     [
         SearchAnalyzerLexicon::empty(),
         SearchAnalyzerLexicon::default(),
+        SearchAnalyzerLexicon::empty().with_unicode_folding(true),
         SearchAnalyzerLexicon::default()
+            .with_unicode_folding(true)
             .with_normalized_alias_rule(["raw evidence", "RawEvidence"], ["episodic provenance"])
             .with_normalized_alias_rule(["graph graph"], ["graph", "graph pair"])
             .with_stopwords(["thread", "memory lifecycle"]),

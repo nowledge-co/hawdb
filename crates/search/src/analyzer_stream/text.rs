@@ -21,6 +21,71 @@ use crate::HawDBError;
 use std::borrow::Borrow;
 use std::hash::{Hash, Hasher};
 
+#[derive(Clone, Copy)]
+pub(super) enum FoldSource<'a> {
+    Raw(&'a str),
+    Lower(&'a str),
+    Folded(&'a str),
+}
+
+impl FoldSource<'_> {
+    pub(super) fn push_into(self, out: &mut String) {
+        match self {
+            Self::Raw(text) => {
+                for ch in text.chars() {
+                    for lower in ch.to_lowercase() {
+                        hawdb_core::text_analysis::fold_lowercased_char_into(lower, &mut |f| {
+                            out.push(f)
+                        });
+                    }
+                }
+            }
+            Self::Lower(text) => {
+                hawdb_core::text_analysis::fold_lowercased_word_into(text, out);
+            }
+            Self::Folded(text) => out.push_str(text),
+        }
+    }
+
+    pub(super) fn folded_len_up_to(
+        self,
+        limit: u64,
+        control: Control<'_>,
+    ) -> Result<Option<usize>> {
+        let text = match self {
+            Self::Raw(text) | Self::Lower(text) | Self::Folded(text) => text,
+        };
+        if matches!(self, Self::Folded(_)) || text.is_ascii() {
+            return Ok((text.len() as u64 <= limit).then_some(text.len()));
+        }
+        let mut bytes = 0u64;
+        let is_raw = matches!(self, Self::Raw(_));
+        for (index, ch) in text.chars().enumerate() {
+            if index.is_multiple_of(1024) {
+                control.check()?;
+            }
+            if is_raw {
+                for lower in ch.to_lowercase() {
+                    hawdb_core::text_analysis::fold_lowercased_char_into(lower, &mut |folded| {
+                        bytes = bytes.saturating_add(folded.len_utf8() as u64);
+                    });
+                    if bytes > limit {
+                        return Ok(None);
+                    }
+                }
+            } else {
+                hawdb_core::text_analysis::fold_lowercased_char_into(ch, &mut |folded| {
+                    bytes = bytes.saturating_add(folded.len_utf8() as u64);
+                });
+                if bytes > limit {
+                    return Ok(None);
+                }
+            }
+        }
+        Ok(usize::try_from(bytes).ok())
+    }
+}
+
 #[derive(Clone)]
 pub(super) enum Text<'a> {
     Borrowed(&'a str),
@@ -81,6 +146,60 @@ impl<'a> Text<'a> {
                 text.push_str(left);
                 text.push_str(middle);
                 text.push_str(right);
+                text
+            })
+            .map(Self::Owned)
+    }
+
+    pub(super) fn fold_diacritics(&self, control: Control<'_>) -> Result<Option<Self>> {
+        let text = self.as_str();
+        if hawdb_core::text_analysis::folded_lowercased_is_identity(text) {
+            return Ok(None);
+        }
+        let capacity = growing_bytes(
+            checked_mul(
+                text.len(),
+                hawdb_core::text_analysis::MAX_FOLD_LOWERCASED_BYTES_PER_INPUT_BYTE,
+            )?,
+            1,
+        )
+        .ok_or_else(|| HawDBError::Execution("search fold capacity overflow".into()))?;
+        let folded = control.build(capacity, || {
+            hawdb_core::text_analysis::fold_lowercased_word(text)
+        })?;
+        if folded.as_str().is_empty() {
+            Ok(None)
+        } else {
+            Ok(Some(Self::Owned(folded)))
+        }
+    }
+
+    pub(super) fn fold_from_raw(
+        raw: &str,
+        exact_folded_bytes: usize,
+        control: Control<'_>,
+    ) -> Result<Self> {
+        control
+            .build(exact_folded_bytes, || {
+                let mut text = String::with_capacity(exact_folded_bytes);
+                FoldSource::Raw(raw).push_into(&mut text);
+                text
+            })
+            .map(Self::Owned)
+    }
+
+    pub(super) fn join_folded(
+        left: FoldSource<'_>,
+        right: FoldSource<'_>,
+        exact_folded_bytes: usize,
+        control: Control<'_>,
+    ) -> Result<Self> {
+        control
+            .build(exact_folded_bytes, || {
+                let mut text = String::with_capacity(exact_folded_bytes);
+                left.push_into(&mut text);
+                text.push('_');
+                right.push_into(&mut text);
                 text
             })
             .map(Self::Owned)

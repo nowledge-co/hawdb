@@ -450,6 +450,83 @@ fn search_index_definitions_round_trip_and_refuse_unknown_analyzers_and_layouts(
         mutate(&mut checkpoint);
         verify_checkpoint(&checkpoint, &expected);
     }
+    // Tag 2 (unicode_fold) also round-trips cleanly through WAL and checkpoint.
+    let folded_index = MaterializedViewDefinition {
+        source: "events".into(),
+        columns: vec![],
+        group_by: vec![],
+        filter: None,
+        search: Some(SearchIndexSpec {
+            column: "search_body_column".into(),
+            analyzer: SearchIndexAnalyzer::UnicodeFold,
+            filter_columns: vec![],
+            backfill_pending: false,
+        }),
+    }
+    .table_schema("events_fold".into(), &base_for_fold())
+    .unwrap();
+    let folded_tx = RelationalTransaction {
+        writes: vec![
+            RelationalWrite::CreateTable(base_for_fold()),
+            RelationalWrite::CreateTable(folded_index.clone()),
+            RelationalWrite::Insert {
+                table: "events".into(),
+                rows: vec![RelationalRow::new(vec![
+                    RelationalValue::BigInt(1),
+                    RelationalValue::Text("verla\u{0308}ngern Straße".into()),
+                ])],
+                mode: RelationalInsertMode::Error,
+            },
+        ],
+    };
+    let folded_state = RelationalState::default()
+        .stage_transaction(folded_tx.clone(), Default::default(), Default::default())
+        .unwrap();
+    let folded_wal = encode_relational_wal_batch(1, &folded_tx).unwrap();
+    assert_eq!(
+        decode_relational_wal_batch(&folded_wal, RelationalDecodeLimits::wal())
+            .unwrap()
+            .transaction,
+        folded_tx
+    );
+    let folded_checkpoint = encode_relational_checkpoint(1, &folded_state).unwrap();
+    let folded_decoded =
+        decode_relational_checkpoint(&folded_checkpoint, RelationalDecodeLimits::checkpoint())
+            .unwrap()
+            .state;
+    assert_eq!(
+        folded_decoded.table_schema("events_fold"),
+        Some(&folded_index)
+    );
+    assert_eq!(
+        folded_decoded.rows("events_fold").collect::<Vec<_>>(),
+        folded_state.rows("events_fold").collect::<Vec<_>>()
+    );
+}
+
+fn base_for_fold() -> RelationalTableSchema {
+    RelationalTableSchema {
+        name: "events".into(),
+        columns: vec![
+            RelationalColumnSchema {
+                name: "id".into(),
+                scalar_type: RelationalScalarType::BigInt,
+                nullable: false,
+                default: None,
+            },
+            RelationalColumnSchema {
+                name: "search_body_column".into(),
+                scalar_type: RelationalScalarType::Text,
+                nullable: true,
+                default: None,
+            },
+        ],
+        primary_key: vec!["id".into()],
+        unique_constraints: vec![],
+        foreign_keys: vec![],
+        indexes: vec![],
+        materialized_view: None,
+    }
 }
 
 #[test]

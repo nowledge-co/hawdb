@@ -12,7 +12,6 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use super::cjk_tokenizer::ANALYZER_FORMAT_VERSION;
 use super::{document_token_fields, SearchAnalyzerLexicon, SearchDocument, TokenOccurrence};
 #[cfg(test)]
 use super::{BM25_B, BM25_K1};
@@ -138,7 +137,7 @@ pub(super) fn admitted_manifest_generation(
 
 pub(super) fn analyzer_digest(analyzer: &SearchAnalyzerLexicon) -> u64 {
     let mut digest = Digest::new();
-    digest.update(ANALYZER_FORMAT_VERSION);
+    digest.update(analyzer.format_version_bytes());
     for rule in &analyzer.alias_rules {
         for input in &rule.inputs {
             digest.update(input.as_bytes());
@@ -171,7 +170,7 @@ pub(super) fn analyzer_digest_with_context(
         Ok(())
     };
     checkpoint(task)?;
-    update(ANALYZER_FORMAT_VERSION)?;
+    update(analyzer.format_version_bytes())?;
     for rule in &analyzer.alias_rules {
         checkpoint(task)?;
         for input in &rule.inputs {

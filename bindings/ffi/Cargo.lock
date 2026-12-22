@@ -478,6 +478,7 @@ dependencies = [
  "num-traits",
  "regex",
  "time",
+ "unicode-normalization",
  "uuid",
  "web-time",
 ]

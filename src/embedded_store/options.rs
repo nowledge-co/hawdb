@@ -646,6 +646,21 @@ impl EmbeddedStoreOpenOptions {
                 )));
             }
         }
+        if let Some(migration) = &self.search_storage_format_migration
+            && let Some(target_analyzer) = migration.lexical_analyzer_mode
+            && let SearchProjectionOpenMode::IncrementalMaintenance(maintenance) =
+                &self.search_projection_open_mode
+        {
+            let configured = maintenance
+                .build_options
+                .analyzer_lexicon
+                .lexical_analyzer_mode();
+            if !configured.is_default() && configured != target_analyzer {
+                return Err(HawDBError::Semantic(format!(
+                    "IncrementalSearchMaintenanceOptions.build_options.analyzer_lexicon mode ({configured:?}) disagrees with search_storage_format_migration.lexical_analyzer_mode ({target_analyzer:?})"
+                )));
+            }
+        }
         let mut schema_owners = BTreeSet::new();
         for registry in &self.system_schema_registries {
             if !schema_owners.insert(registry.owner()) {

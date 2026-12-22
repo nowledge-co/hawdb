@@ -315,6 +315,13 @@ impl Options {
                 .max(floor_version);
             self.min_reader_version_floor = Some(floor);
         }
+        if let Some(floor_version) = reader.lexical_analyzer_mode().min_reader_version() {
+            let floor = self
+                .min_reader_version_floor
+                .unwrap_or(0)
+                .max(floor_version);
+            self.min_reader_version_floor = Some(floor);
+        }
         Ok(())
     }
 

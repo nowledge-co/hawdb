@@ -1959,6 +1959,117 @@ fn tokenizer_normalizes_common_english_suffixes() {
 
 #[test]
 #[cfg(feature = "full-text-search")]
+fn text_search_folds_diacritics_and_nfd_marks() {
+    let mut legacy = SearchIndex::in_memory();
+    legacy
+        .upsert(SearchDocument {
+            id: "nfc".to_string(),
+            title: "Vertrag verlängern".to_string(),
+            content: "Berliner Straße".to_string(),
+            embedding: None,
+            metadata: BTreeMap::new(),
+        })
+        .unwrap();
+    assert!(legacy
+        .search("verlangern", None, SearchMode::Text, 10)
+        .unwrap()
+        .is_empty());
+
+    let mut index = SearchIndex::in_memory()
+        .with_analyzer_lexicon(SearchAnalyzerLexicon::default().with_unicode_folding(true));
+    index
+        .upsert(SearchDocument {
+            id: "nfc".to_string(),
+            title: "Vertrag verlängern".to_string(),
+            content: "Berliner Straße".to_string(),
+            embedding: None,
+            metadata: BTreeMap::new(),
+        })
+        .unwrap();
+    index
+        .upsert(SearchDocument {
+            id: "nfd".to_string(),
+            title: "Frist verla\u{0308}ngern".to_string(),
+            content: "Hauptstrasse".to_string(),
+            embedding: None,
+            metadata: BTreeMap::new(),
+        })
+        .unwrap();
+    index
+        .upsert(SearchDocument {
+            id: "plain".to_string(),
+            title: "Vertrag verlangern".to_string(),
+            content: "Nebenstrasse".to_string(),
+            embedding: None,
+            metadata: BTreeMap::new(),
+        })
+        .unwrap();
+
+    let folded_hits = index
+        .search("verlangern", None, SearchMode::Text, 10)
+        .unwrap();
+    let mut folded_ids = folded_hits
+        .iter()
+        .map(|hit| hit.id.as_str())
+        .collect::<Vec<_>>();
+    folded_ids.sort();
+    assert_eq!(folded_ids, vec!["nfc", "nfd", "plain"]);
+
+    let strasse_hits = index.search("strasse", None, SearchMode::Text, 10).unwrap();
+    assert!(
+        strasse_hits.iter().any(|hit| hit.id == "nfc"),
+        "{strasse_hits:?}"
+    );
+
+    let exact_hits = index
+        .search("verlängern", None, SearchMode::Text, 10)
+        .unwrap();
+    let nfc_score = exact_hits
+        .iter()
+        .find(|hit| hit.id == "nfc")
+        .unwrap()
+        .text_score;
+    let plain_score = exact_hits
+        .iter()
+        .find(|hit| hit.id == "plain")
+        .unwrap()
+        .text_score;
+    assert!(
+        nfc_score > plain_score,
+        "exact match ({nfc_score}) should rank above folded-only ({plain_score})"
+    );
+}
+
+#[test]
+#[cfg(feature = "full-text-search")]
+fn skip_policy_keeps_folded_term_within_max_term_bytes() {
+    let policy = SearchLexicalTermPolicy::new(std::num::NonZeroU64::new(8).unwrap())
+        .unwrap()
+        .with_oversized_term_policy(SearchLexicalOversizedTermPolicy::Skip);
+    let mut index = SearchIndex::in_memory()
+        .with_analyzer_lexicon(SearchAnalyzerLexicon::empty().with_unicode_folding(true))
+        .with_lexical_term_policy(policy)
+        .unwrap();
+    index
+        .upsert(SearchDocument {
+            id: "folded-in-budget".to_string(),
+            title: "éééééééé".to_string(),
+            content: String::new(),
+            embedding: None,
+            metadata: BTreeMap::new(),
+        })
+        .unwrap();
+    let hits = index
+        .search("eeeeeeee", None, SearchMode::Text, 10)
+        .unwrap();
+    assert_eq!(
+        hits.iter().map(|hit| hit.id.as_str()).collect::<Vec<_>>(),
+        vec!["folded-in-budget"]
+    );
+}
+
+#[test]
+#[cfg(feature = "full-text-search")]
 fn tokenizer_expands_knowledge_retrieval_aliases() {
     let mut index = SearchIndex::in_memory();
     index

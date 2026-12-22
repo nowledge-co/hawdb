@@ -17,6 +17,49 @@ use jieba_rs::Jieba;
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 use std::sync::{Mutex, OnceLock};
 
+use serde::{Deserialize, Serialize};
+
+/// Lexical analysis profile persisted in out-of-core search projection selectors.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SearchLexicalAnalyzerMode {
+    /// Default v3 analyzer (preserves existing out-of-core projections byte-for-byte).
+    #[default]
+    Legacy,
+    /// Opt-in v4 analyzer with universal Unicode diacritic/ligature folding and
+    /// NFD combining-mark word continuation.
+    UnicodeFold,
+}
+
+impl SearchLexicalAnalyzerMode {
+    pub fn is_default(&self) -> bool {
+        *self == Self::Legacy
+    }
+
+    pub fn rank(self) -> u8 {
+        match self {
+            Self::Legacy => 0,
+            Self::UnicodeFold => 1,
+        }
+    }
+
+    pub(crate) fn min_reader_version(self) -> Option<u16> {
+        match self {
+            Self::Legacy => None,
+            Self::UnicodeFold => {
+                Some(crate::out_of_core::manifest_version::UNICODE_FOLD_ANALYZER_VERSION)
+            }
+        }
+    }
+
+    pub(crate) fn format_version_bytes(self) -> &'static [u8] {
+        match self {
+            Self::Legacy => ANALYZER_FORMAT_VERSION,
+            Self::UnicodeFold => UNICODE_FOLD_ANALYZER_FORMAT_VERSION,
+        }
+    }
+}
+
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 pub(super) const ANALYZER_FORMAT_VERSION: &[u8] =
     b"hawdb-search-analyzer-v3-jieba-0.11.0-search-han-ngrams";
@@ -24,6 +67,14 @@ pub(super) const ANALYZER_FORMAT_VERSION: &[u8] =
 #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
 pub(super) const ANALYZER_FORMAT_VERSION: &[u8] =
     b"hawdb-search-analyzer-v3-no-jieba-search-han-ngrams";
+
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+pub(super) const UNICODE_FOLD_ANALYZER_FORMAT_VERSION: &[u8] =
+    b"hawdb-search-analyzer-v4-jieba-0.11.0-search-han-ngrams-unicode-fold";
+
+#[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+pub(super) const UNICODE_FOLD_ANALYZER_FORMAT_VERSION: &[u8] =
+    b"hawdb-search-analyzer-v4-no-jieba-search-han-ngrams-unicode-fold";
 
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 static CHINESE_TOKENIZER: OnceLock<Jieba> = OnceLock::new();
@@ -190,6 +241,10 @@ mod tests {
         assert_eq!(
             ANALYZER_FORMAT_VERSION,
             &b"hawdb-search-analyzer-v3-no-jieba-search-han-ngrams"[..]
+        );
+        assert_eq!(
+            UNICODE_FOLD_ANALYZER_FORMAT_VERSION,
+            &b"hawdb-search-analyzer-v4-no-jieba-search-han-ngrams-unicode-fold"[..]
         );
         let mut tokens = crate::TokenSequence::default();
         crate::push_cjk_ngram_tokens(
