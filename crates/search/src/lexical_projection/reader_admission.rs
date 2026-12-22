@@ -92,6 +92,9 @@ pub(crate) struct OpenContext<'a, 'execution> {
     // Explicit per-artifact work boundary. A complete root constructor must
     // additionally account for cumulative physical work across its closure.
     pub(crate) max_artifact_read_bytes: u64,
+    /// When true, validate only file length + 24-byte header at open time; block
+    /// checksums and FST dictionary checksums are verified on demand reads.
+    pub(crate) lazy_verify: bool,
 }
 
 impl LexicalProjectionReader {
@@ -110,6 +113,7 @@ impl LexicalProjectionReader {
             config,
             admission,
             max_artifact_read_bytes,
+            lazy_verify,
         } = context;
         if admission.is_synchronous() && captured_file.is_none() {
             return Err(HawDBError::Execution(
@@ -210,6 +214,30 @@ impl LexicalProjectionReader {
                     }
                     verified
                 }
+            }
+            None if lazy_verify => {
+                let mut file = admission.open_bound_length(
+                    &path,
+                    manifest.artifact_len,
+                    max_artifact_read_bytes,
+                )?;
+                file.seek(SeekFrom::Start(0))?;
+                admission.with_read_scope(
+                    &file,
+                    manifest.artifact_len,
+                    max_artifact_read_bytes,
+                    |reader| {
+                        reader.read_exact(&mut header).map_err(|error| {
+                            HawDBError::or_stop(&error, || {
+                                HawDBError::Storage(format!(
+                                    "lexical projection artifact header read failed: {error}"
+                                ))
+                            })
+                        })
+                    },
+                )?;
+                prefix = header.len();
+                file
             }
             None => admission.visit_bound(
                 &path,

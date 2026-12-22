@@ -745,3 +745,110 @@ fn hdann003_unmapped_f16_vectors_pread_coarse_rabitq_and_view_work() {
     drop(opened);
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+#[test]
+fn lazy_open_hdann003_defers_verification_and_fails_closed_on_first_read() {
+    let dir = std::env::temp_dir().join(format!(
+        "hawdb_hdann003_lazy_test_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let dim = 64usize;
+    let count = 128usize;
+    let entries: Vec<(u64, Vec<f32>)> = (0..count as u64)
+        .map(|id| {
+            let mut v = vec![0.0f32; dim];
+            for (d, val) in v.iter_mut().enumerate() {
+                *val = ((id * 29 + d as u64 * 13) as f32 * 0.17).sin();
+            }
+            (id, v)
+        })
+        .collect();
+    let rabitq_stage = dir.join("rabitq.stage");
+    let rabitq_cfg = crate::ProjectionBuildConfig::new(dim, crate::ProjectionIdentity::new(1))
+        .with_bit_width(crate::RaBitQBitWidth::Four)
+        .with_segment_rows(64);
+    let mut rabitq_writer =
+        crate::ProjectionWriter::create_staged(&rabitq_stage, rabitq_cfg).unwrap();
+    for (id, vec) in &entries {
+        rabitq_writer.push(*id, vec).unwrap();
+    }
+    let (rabitq_path, _) = rabitq_writer.finish_staged().unwrap();
+    let mut rabitq_file = std::fs::File::open(&rabitq_path).unwrap();
+    let rabitq_len = rabitq_file.metadata().unwrap().len();
+
+    let graph = DiskAnnIndex::build(
+        dim,
+        VectorDistance::Cosine,
+        entries,
+        DiskAnnBuildConfig::default(),
+        None,
+    )
+    .unwrap();
+    let ann_path = dir.join("graph.hdann003");
+    {
+        let mut out = std::fs::File::create(&ann_path).unwrap();
+        graph
+            .write_f16_artifact_with_rabitq(
+                &mut out,
+                identity(),
+                &mut rabitq_file,
+                rabitq_len,
+                None,
+            )
+            .unwrap();
+        out.sync_all().unwrap();
+    }
+
+    let original = std::fs::read(&ann_path).unwrap();
+    let open_lazy = |p: &PathBuf| {
+        #[cfg(feature = "storage-io")]
+        let file = hawdb_storage::file_io::File::open(p).unwrap();
+        #[cfg(not(feature = "storage-io"))]
+        let file = std::fs::File::open(p).unwrap();
+        FileDiskAnn::open_lazy_file(file, identity())
+    };
+    let clean = open_lazy(&ann_path).unwrap();
+    let rabitq_off = clean.metadata().rabitq_section_offset().unwrap();
+    let vec_off = clean.metadata().vector_section_offset().unwrap();
+    drop(clean);
+
+    // 1. Corrupt byte 0 of embedded RaBitQ segment 0: lazy open succeeds,
+    // first read of embedded segment 0 fails closed with checksum mismatch.
+    let mut bad_rq = original.clone();
+    bad_rq[rabitq_off] ^= 0xff;
+    let bad_rq_path = dir.join("bad_rq.hdann003");
+    std::fs::write(&bad_rq_path, &bad_rq).unwrap();
+    let lazy_rq = open_lazy(&bad_rq_path).expect("lazy open skips full scan");
+    let embedded = lazy_rq.coarse_rabitq().unwrap().unwrap();
+    let rq_err = embedded.read_raw_quantized_by_ordinal(0).unwrap_err();
+    assert!(
+        rq_err.to_string().contains("checksum mismatch"),
+        "unexpected embedded RaBitQ error: {rq_err}"
+    );
+    drop(lazy_rq);
+
+    // 2. Corrupt f16 coordinate 0 of ordinal 0 to NaN (0x7e00): lazy open
+    // succeeds, first read of ordinal 0 fails closed as non-finite.
+    let mut bad_vec = original;
+    bad_vec[vec_off..vec_off + 2].copy_from_slice(&0x7e00u16.to_le_bytes());
+    let bad_vec_path = dir.join("bad_vec.hdann003");
+    std::fs::write(&bad_vec_path, &bad_vec).unwrap();
+    let lazy_vec = open_lazy(&bad_vec_path).expect("lazy open skips f16 tail");
+    let mut scratch = Vec::new();
+    let mut out = Vec::new();
+    let vec_err = lazy_vec
+        .base_source()
+        .read_embedding_by_ordinal_with_scratch(0, &mut scratch, &mut out, None)
+        .unwrap_err();
+    assert!(
+        vec_err.to_string().contains("non-finite"),
+        "unexpected f16 error: {vec_err}"
+    );
+    drop(lazy_vec);
+    std::fs::remove_dir_all(&dir).unwrap();
+}

@@ -35,7 +35,8 @@ use std::fs::exists as target_exists;
 use std::fs::{self, File, OpenOptions};
 use std::io::{BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::Arc;
 
 mod admission;
 mod stream_verify;
@@ -336,6 +337,9 @@ struct ProjectionContents<Memory> {
     #[cfg(feature = "storage-io")]
     artifact_checksum: Option<u64>,
     mmap: Mmap,
+    /// Per-segment lazy CRC32 verification state when opened without a full
+    /// open-time payload pass. `None` means the entire file was verified at open.
+    verified_segments: Option<Arc<[AtomicBool]>>,
     // Payloads and their shared allocation die before either capacity owner.
     _path_memory: Memory,
     _metadata_memory: Memory,
@@ -359,6 +363,13 @@ impl FileProjection {
     /// callers retain the source authority and immutable lifetime separately.
     pub fn open_file(input: File, identity_path: &Path) -> Result<Self> {
         Self::open_admitted_file(input, identity_path, &admission::Unaccounted)
+    }
+
+    /// Open a file lazily: verifies the footer, manifest CRC32, and layout at
+    /// open time, then verifies each segment's CRC32 on its first demand read.
+    /// Call [`Self::verify`] for full-file verification (e.g., scrub/cleanup).
+    pub fn open_lazy_file(input: File, identity_path: &Path) -> Result<Self> {
+        Self::open_lazy_admitted_file(input, identity_path, &admission::Unaccounted)
     }
 
     #[cfg(feature = "storage-io")]
@@ -393,7 +404,16 @@ impl FileProjection {
         identity_path: &Path,
         admission: &A,
     ) -> Result<FileProjection<A::Retained>> {
-        Self::open_admitted_file_impl(input, identity_path, admission, false)
+        Self::open_admitted_file_impl(input, identity_path, admission, false, true)
+    }
+
+    #[doc(hidden)]
+    pub fn open_lazy_admitted_file<A: ProjectionReadAdmission>(
+        input: File,
+        identity_path: &Path,
+        admission: &A,
+    ) -> Result<FileProjection<A::Retained>> {
+        Self::open_admitted_file_impl(input, identity_path, admission, false, false)
     }
 
     #[cfg(feature = "storage-io")]
@@ -403,7 +423,7 @@ impl FileProjection {
         identity_path: &Path,
         admission: &A,
     ) -> Result<FileProjection<A::Retained>> {
-        Self::open_admitted_file_impl(input, identity_path, admission, true)
+        Self::open_admitted_file_impl(input, identity_path, admission, true, true)
     }
 
     fn open_admitted_file_impl<A: ProjectionReadAdmission>(
@@ -412,6 +432,7 @@ impl FileProjection {
         admission: &A,
         #[cfg(feature = "storage-io")] capture_reference: bool,
         #[cfg(not(feature = "storage-io"))] _capture_reference: bool,
+        verify_full: bool,
     ) -> Result<FileProjection<A::Retained>> {
         admission.checkpoint()?;
         let fixed = admission::add(
@@ -487,10 +508,11 @@ impl FileProjection {
             ));
         }
 
-        // Validate the held file before mapping it. Opening a reader must not
-        // fault the complete payload into its mapping just to establish integrity.
+        // Validate the held file before mapping it when full verification is
+        // requested. In lazy mode, footer+manifest were validated above and each
+        // segment CRC32 is verified on its first demand read.
         #[cfg(feature = "storage-io")]
-        let mut reference = if capture_reference {
+        let mut reference = if verify_full && capture_reference {
             Some(
                 ObjectReferenceWriter::new(ObjectKind::CheckpointArtifact, 1, file_bytes)
                     .map_err(|error| ProjectionError::CorruptArtifact(error.to_string()))?,
@@ -499,26 +521,28 @@ impl FileProjection {
             None
         };
         #[cfg(feature = "storage-io")]
-        let mut artifact_checksum = capture_reference.then(Crc32cHasher::new);
-        #[cfg(feature = "storage-io")]
-        if let (Some(reference), Some(artifact_checksum)) =
-            (reference.as_mut(), artifact_checksum.as_mut())
-        {
-            stream_verify::verify_admitted_observing(
-                &mut file,
-                &manifest,
-                admission,
-                &mut |bytes| {
-                    reference.write_all(bytes)?;
-                    artifact_checksum.update(bytes);
-                    Ok(())
-                },
-            )?;
-        } else {
+        let mut artifact_checksum = (verify_full && capture_reference).then(Crc32cHasher::new);
+        if verify_full {
+            #[cfg(feature = "storage-io")]
+            if let (Some(reference), Some(artifact_checksum)) =
+                (reference.as_mut(), artifact_checksum.as_mut())
+            {
+                stream_verify::verify_admitted_observing(
+                    &mut file,
+                    &manifest,
+                    admission,
+                    &mut |bytes| {
+                        reference.write_all(bytes)?;
+                        artifact_checksum.update(bytes);
+                        Ok(())
+                    },
+                )?;
+            } else {
+                stream_verify::verify_admitted(&mut file, &manifest, admission)?;
+            }
+            #[cfg(not(feature = "storage-io"))]
             stream_verify::verify_admitted(&mut file, &manifest, admission)?;
         }
-        #[cfg(not(feature = "storage-io"))]
-        stream_verify::verify_admitted(&mut file, &manifest, admission)?;
         #[cfg(feature = "storage-io")]
         let object_reference = reference
             .map(|mut reference| {
@@ -535,6 +559,16 @@ impl FileProjection {
             checksum.update(&footer);
             checksum.finish()
         });
+        let verified_segments = if verify_full {
+            None
+        } else {
+            Some(
+                (0..manifest.segments.len())
+                    .map(|_| AtomicBool::new(false))
+                    .collect::<Vec<_>>()
+                    .into(),
+            )
+        };
 
         #[cfg(test)]
         if let Some(callback) = BEFORE_PROJECTION_MAP.with(|slot| slot.replace(None)) {
@@ -565,6 +599,7 @@ impl FileProjection {
                 #[cfg(feature = "storage-io")]
                 artifact_checksum,
                 mmap,
+                verified_segments,
                 _path_memory: path_memory,
                 _metadata_memory: metadata_memory,
             }),
@@ -642,24 +677,41 @@ impl<Memory> FileProjection<Memory> {
     /// and avoid checksum work on the query hot path. Scrub and deep-verification
     /// callers can use this method to detect payload mutation after open.
     pub fn verify(&self) -> Result<()> {
-        verify_projection_payload(&self.contents.mmap, &self.contents.manifest)
+        verify_projection_payload(&self.contents.mmap, &self.contents.manifest)?;
+        if let Some(flags) = self.contents.verified_segments.as_deref() {
+            for flag in flags {
+                flag.store(true, Ordering::Release);
+            }
+        }
+        Ok(())
     }
 
     /// Zero-copy view of a segment's payload backed by the projection's mmap.
     ///
-    /// Unlike the previous per-call `File::open` + `seek` + `read_exact`, this
-    /// borrows directly from the mapping opened and fully validated once in
-    /// `open()`: no syscall, checksum pass, or heap allocation/copy per search.
+    /// When opened eagerly, borrows directly with no checksum pass. When opened
+    /// lazily, verifies this segment's CRC32 once on first read and caches it.
     pub(crate) fn read_segment(&self, index: usize) -> Result<SegmentBuffer<'_>> {
         let descriptor = self.contents.manifest.segments.get(index).ok_or_else(|| {
             ProjectionError::CorruptArtifact(format!("missing segment descriptor {index}"))
         })?;
-        segment_buffer(&self.contents.mmap, descriptor)
+        segment_buffer_checked(
+            &self.contents.mmap,
+            descriptor,
+            self.contents
+                .verified_segments
+                .as_deref()
+                .and_then(|flags| flags.get(index)),
+        )
     }
 
     /// Reads the pre-quantized RaBitQ record for `id` (`None` if absent).
     pub fn read_raw_quantized_by_id(&self, id: u64) -> Result<Option<RawQuantizedVector<'_>>> {
-        read_raw_quantized_by_id(&self.contents.mmap, &self.contents.manifest, id)
+        read_raw_quantized_by_id_checked(
+            &self.contents.mmap,
+            &self.contents.manifest,
+            id,
+            self.contents.verified_segments.as_deref(),
+        )
     }
 }
 
@@ -679,10 +731,22 @@ pub struct RawQuantizedVector<'a> {
 pub struct EmbeddedRaBitQ<'a> {
     bytes: &'a [u8],
     manifest: ProjectionManifest,
+    verified_segments: Option<&'a [AtomicBool]>,
 }
 
 impl<'a> EmbeddedRaBitQ<'a> {
     pub fn parse_and_verify(bytes: &'a [u8]) -> Result<Self> {
+        let parsed = Self::parse_header_only(bytes, None)?;
+        verify_projection_payload(bytes, &parsed.manifest)?;
+        Ok(parsed)
+    }
+
+    /// Parse and validate only the footer, manifest CRC32, and layout offset.
+    /// Segment payloads are CRC32-verified on first read via `verified_segments`.
+    pub(crate) fn parse_header_only(
+        bytes: &'a [u8],
+        verified_segments: Option<&'a [AtomicBool]>,
+    ) -> Result<Self> {
         let footer_len = FOOTER_BYTES as usize;
         if bytes.len() < footer_len {
             return Err(ProjectionError::CorruptArtifact(
@@ -727,23 +791,38 @@ impl<'a> EmbeddedRaBitQ<'a> {
                 "embedded RaBitQ manifest offset mismatch".to_string(),
             ));
         }
-        verify_projection_payload(bytes, &manifest)?;
-        Ok(Self { bytes, manifest })
+        Ok(Self {
+            bytes,
+            manifest,
+            verified_segments,
+        })
     }
 
     pub fn manifest(&self) -> &ProjectionManifest {
         &self.manifest
     }
 
-    pub(crate) fn from_verified_parts(bytes: &'a [u8], manifest: ProjectionManifest) -> Self {
-        Self { bytes, manifest }
+    pub(crate) fn from_verified_parts(
+        bytes: &'a [u8],
+        manifest: ProjectionManifest,
+        verified_segments: Option<&'a [AtomicBool]>,
+    ) -> Self {
+        Self {
+            bytes,
+            manifest,
+            verified_segments,
+        }
     }
 
     pub(crate) fn read_segment(&self, index: usize) -> Result<SegmentBuffer<'a>> {
         let descriptor = self.manifest.segments.get(index).ok_or_else(|| {
             ProjectionError::CorruptArtifact(format!("missing segment descriptor {index}"))
         })?;
-        segment_buffer(self.bytes, descriptor)
+        segment_buffer_checked(
+            self.bytes,
+            descriptor,
+            self.verified_segments.and_then(|flags| flags.get(index)),
+        )
     }
 
     pub fn read_raw_quantized_by_ordinal(&self, ordinal: usize) -> Result<RawQuantizedVector<'a>> {
@@ -751,9 +830,13 @@ impl<'a> EmbeddedRaBitQ<'a> {
         let bytes_per_vector =
             crate::model::encoded_vector_bytes(self.manifest.dimension, bit_width);
         let mut remaining = ordinal;
-        for descriptor in &self.manifest.segments {
+        for (index, descriptor) in self.manifest.segments.iter().enumerate() {
             if remaining < descriptor.row_count {
-                let buf = segment_buffer(self.bytes, descriptor)?;
+                let buf = segment_buffer_checked(
+                    self.bytes,
+                    descriptor,
+                    self.verified_segments.and_then(|flags| flags.get(index)),
+                )?;
                 let parts = buf.parts(self.manifest.dimension, bit_width, descriptor.row_count)?;
                 let start = remaining * bytes_per_vector;
                 return Ok(RawQuantizedVector {
@@ -773,14 +856,15 @@ impl<'a> EmbeddedRaBitQ<'a> {
     }
 
     pub fn read_raw_quantized_by_id(&self, id: u64) -> Result<Option<RawQuantizedVector<'a>>> {
-        read_raw_quantized_by_id(self.bytes, &self.manifest, id)
+        read_raw_quantized_by_id_checked(self.bytes, &self.manifest, id, self.verified_segments)
     }
 }
 
-pub(crate) fn read_raw_quantized_by_id<'a>(
+fn read_raw_quantized_by_id_checked<'a>(
     payload: &'a [u8],
     manifest: &ProjectionManifest,
     id: u64,
+    verified_segments: Option<&[AtomicBool]>,
 ) -> Result<Option<RawQuantizedVector<'a>>> {
     if manifest.segments.is_empty() {
         return Ok(None);
@@ -793,7 +877,11 @@ pub(crate) fn read_raw_quantized_by_id<'a>(
     while low < high {
         let mid = low + (high - low) / 2;
         let descriptor = &manifest.segments[mid];
-        let buf = segment_buffer(payload, descriptor)?;
+        let buf = segment_buffer_checked(
+            payload,
+            descriptor,
+            verified_segments.and_then(|flags| flags.get(mid)),
+        )?;
         let parts = buf.parts(manifest.dimension, bit_width, descriptor.row_count)?;
         let first = parts.id(0);
         let last = parts.id(descriptor.row_count - 1);
@@ -1063,6 +1151,21 @@ fn segment_buffer<'a>(
         ))
     })?;
     Ok(SegmentBuffer { bytes })
+}
+
+fn segment_buffer_checked<'a>(
+    payload: &'a [u8],
+    descriptor: &SegmentDescriptor,
+    verified_flag: Option<&AtomicBool>,
+) -> Result<SegmentBuffer<'a>> {
+    if let Some(flag) = verified_flag
+        && !flag.load(Ordering::Acquire)
+    {
+        let buffer = verified_segment_buffer(payload, descriptor)?;
+        flag.store(true, Ordering::Release);
+        return Ok(buffer);
+    }
+    segment_buffer(payload, descriptor)
 }
 
 fn verified_segment_buffer<'a>(
@@ -1505,6 +1608,49 @@ mod tests {
         let first = first.parts(9, RaBitQBitWidth::One, 2).unwrap();
         assert_eq!([first.id(0), first.id(1)], [10, 20]);
         FileProjection::open(&artifact).unwrap();
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn lazy_open_defers_segment_crc_until_first_read_and_fails_closed() {
+        let root = unique_test_dir("lazy-segment-crc");
+        fs::create_dir_all(&root).unwrap();
+        let artifact = root.join("search_rabitq.lazy.hawdb");
+        let mut config = ProjectionBuildConfig::new(8, ProjectionIdentity::new(1));
+        config.segment_rows = 1;
+        let mut writer = ProjectionWriter::create(&artifact, config).unwrap();
+        writer.push(10, &[1.0; 8]).unwrap();
+        writer.push(20, &[-1.0; 8]).unwrap();
+        let strict_ok = writer.finish().unwrap();
+        assert_eq!(strict_ok.manifest().segments.len(), 2);
+        let seg1_offset = strict_ok.manifest().segments[1].payload_offset;
+        drop(strict_ok);
+
+        // Corrupt a byte in segment 1 while leaving segment 0 and the footer/manifest intact.
+        let mut file = OpenOptions::new().write(true).open(&artifact).unwrap();
+        file.seek(SeekFrom::Start(seg1_offset)).unwrap();
+        file.write_all(&[0xff]).unwrap();
+        file.sync_all().unwrap();
+        drop(file);
+
+        // Strict open still rejects at open time.
+        assert!(matches!(
+            FileProjection::open(&artifact),
+            Err(ProjectionError::CorruptArtifact(_))
+        ));
+
+        // Lazy open succeeds, untouched segment 0 reads cleanly, and reading
+        // corrupt segment 1 (or calling verify()) fails closed.
+        let lazy = FileProjection::open_lazy_file(File::open(&artifact).unwrap(), &artifact)
+            .expect("lazy open should validate footer and manifest only");
+        assert!(lazy.read_segment(0).is_ok());
+        let err = lazy.read_segment(1).unwrap_err();
+        assert!(
+            err.to_string().contains("segment 1 checksum mismatch"),
+            "unexpected error: {err}"
+        );
+        assert!(lazy.verify().is_err());
+        drop(lazy);
         fs::remove_dir_all(root).unwrap();
     }
 

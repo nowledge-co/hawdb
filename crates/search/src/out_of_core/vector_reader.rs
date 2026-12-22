@@ -476,6 +476,7 @@ pub(super) fn verify_for_cleanup(
         admission,
         max_artifact_read_bytes,
         captured_file,
+        false,
     )?;
     if opened.is_some()
         && file_verified
@@ -492,6 +493,7 @@ pub(super) fn verify_for_cleanup(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn open(
     root: &Path,
     active: &SearchOutOfCoreManifestBody,
@@ -500,6 +502,7 @@ pub(super) fn open(
     admission: Option<&ReadAdmission<'_>>,
     max_artifact_read_bytes: u64,
     captured_file: Option<hawdb_storage::file_io::File>,
+    lazy_verify: bool,
 ) -> Result<Option<Projection>> {
     if manifest.diskann_source_digest.is_some() {
         return diskann::open(
@@ -509,12 +512,20 @@ pub(super) fn open(
             admission,
             max_artifact_read_bytes,
             captured_file,
+            lazy_verify,
         )
         .map(Some);
     }
     let Some(admission) = admission else {
-        return open_rabitq_projection(root, active, manifest, max_working_bytes, captured_file)
-            .map(|value| value.map(Projection::Ordinary));
+        return open_rabitq_projection(
+            root,
+            active,
+            manifest,
+            max_working_bytes,
+            captured_file,
+            lazy_verify,
+        )
+        .map(|value| value.map(Projection::Ordinary));
     };
     if admission.is_synchronous()
         && manifest.rabitq_artifact_file.is_some()
@@ -543,6 +554,7 @@ pub(super) fn open(
         .rabitq_artifact_checksum
         .expect("validated vector checksum");
     let path = OwnedPath::join(root, Path::new(name), admission.memory, admission.task)?;
+    let captured_file_was_none = captured_file.is_none();
     let file = match captured_file {
         Some(file) => validate_captured_vector_file(
             file,
@@ -552,6 +564,9 @@ pub(super) fn open(
             admission,
             max_artifact_read_bytes,
         )?,
+        None if lazy_verify => {
+            admission.open_bound_length(&path, length, max_artifact_read_bytes)?
+        }
         None => {
             admission.visit_bound(&path, length, checksum, max_artifact_read_bytes, |_| Ok(()))?
         }
@@ -560,8 +575,12 @@ pub(super) fn open(
     // metadata()/read()/map(). Keep its admitted native lease until mapping and
     // metadata construction finish; the projection retains the map, not the FD.
     let file = admission.pin_bound_file(file, length, max_artifact_read_bytes)?;
-    let projection = FileProjection::open_admitted_file(file, &path, admission)
-        .map_err(vector_projection_error)?;
+    let projection = if lazy_verify && captured_file_was_none {
+        FileProjection::open_lazy_admitted_file(file, &path, admission)
+    } else {
+        FileProjection::open_admitted_file(file, &path, admission)
+    }
+    .map_err(vector_projection_error)?;
     active
         .vector_scoring
         .validate(active.vector_index_binding.is_some())?;

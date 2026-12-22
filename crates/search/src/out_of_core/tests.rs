@@ -3485,3 +3485,63 @@ fn corrupt_first_byte(path: &Path) {
     file.write_all(b"X").unwrap();
     file.sync_all().unwrap();
 }
+
+#[cfg(feature = "full-text-search")]
+#[test]
+fn lazy_out_of_core_open_defers_lexical_block_checksum_until_query() {
+    let path = test_dir("lazy-lexical-block-fail-closed");
+    let mut index = SearchIndex::open(&path).unwrap();
+    index.upsert(document(0, "team")).unwrap();
+    index.checkpoint().unwrap();
+
+    // Locate the published lexical artifact and corrupt its last byte (inside a
+    // block/payload, keeping the 24-byte header intact).
+    let reader = SearchOutOfCoreReader::open(&path).unwrap();
+    let seg = reader
+        .manifest
+        .segments
+        .first()
+        .expect("manifest has a segment");
+    let lexical_manifest_bytes = fs::read(path.join(&seg.lexical_manifest_file)).unwrap();
+    let lexical_artifact = path.join(crate::lexical_projection::artifact_file(
+        seg.objects.lexical_generation,
+    ));
+    let source_epoch = seg.source_graph_commit_epoch;
+    let documents_digest = seg.documents_digest;
+    drop(reader);
+
+    let mut bytes = fs::read(&lexical_artifact).unwrap();
+    assert!(bytes.len() > 64);
+    let last = bytes.len() - 1;
+    bytes[last] ^= 0xff;
+    fs::write(&lexical_artifact, &bytes).unwrap();
+
+    // Strict open rejects the corrupted lexical artifact immediately.
+    let strict_err = crate::lexical_projection::LexicalProjectionReader::load_manifest_bytes(
+        &path,
+        &lexical_manifest_bytes,
+        source_epoch,
+        crate::lexical_projection::analyzer_digest(&SearchAnalyzerLexicon::default()),
+        documents_digest,
+        crate::lexical_projection::LexicalProjectionConfig::default(),
+    )
+    .unwrap_err();
+    assert!(
+        strict_err.to_string().contains("checksum mismatch"),
+        "unexpected strict error: {strict_err}"
+    );
+
+    // Lazy OutOfCore open succeeds (header+length only), and the first query
+    // touching the corrupted lexical block fails closed with a checksum error.
+    let lazy_reader =
+        SearchOutOfCoreReader::open(&path).expect("lazy OutOfCore open skips full lexical digest");
+    let query_err = lazy_reader
+        .search_with_options("graph", None, SearchMode::Text, options(1, None))
+        .unwrap_err();
+    assert!(
+        query_err.to_string().contains("checksum"),
+        "unexpected query error: {query_err}"
+    );
+    drop(lazy_reader);
+    fs::remove_dir_all(path).unwrap();
+}
