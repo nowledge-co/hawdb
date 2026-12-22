@@ -849,6 +849,7 @@ pub(in crate::out_of_core) fn open_segment_vector_projection(
         }),
         _ => None,
     };
+    let lazy_verify = !verify_vector_only && capture.is_none() && cleanup_source.is_none();
     if verify_vector_only {
         vector_reader::verify_for_cleanup(
             root,
@@ -869,6 +870,7 @@ pub(in crate::out_of_core) fn open_segment_vector_projection(
             admission,
             max_artifact_read_bytes,
             captured_vector_file,
+            lazy_verify,
         )
     }
 }
@@ -2364,6 +2366,7 @@ impl SearchOutOfCoreSegmentReader {
             max_query_analyzed_terms: config.max_lexical_query_analyzed_terms,
             ..LexicalProjectionConfig::default()
         };
+        let lazy_open_verify = !verify_vector_only && capture.is_none() && cleanup_source.is_none();
         let lexical_projection = match admission {
             Some(context) => LexicalProjectionReader::load_admitted_manifest_bytes(
                 crate::lexical_projection::ReaderOpenContext {
@@ -2416,6 +2419,7 @@ impl SearchOutOfCoreSegmentReader {
                     config: lexical_config,
                     admission: context,
                     max_artifact_read_bytes,
+                    lazy_verify: lazy_open_verify,
                 },
                 &lexical_manifest_bytes,
             )?,
@@ -2442,7 +2446,7 @@ impl SearchOutOfCoreSegmentReader {
                 })
                 .transpose()?
             }
-            None => LexicalProjectionReader::load_manifest_bytes_with_pool(
+            None => LexicalProjectionReader::load_manifest_bytes_with_pool_mode(
                 root,
                 &lexical_manifest_bytes,
                 manifest.source_graph_commit_epoch,
@@ -2462,6 +2466,7 @@ impl SearchOutOfCoreSegmentReader {
                         }),
                     )
                 }),
+                lazy_open_verify,
             )?
             .map(|reader| {
                 Arc::into_inner(reader).ok_or_else(|| {
@@ -2556,7 +2561,7 @@ impl SearchOutOfCoreSegmentReader {
                     manifest.objects.rabitq.expect("validated vector reference"),
                 )?);
             }
-        } else {
+        } else if !lazy_open_verify {
             verify_rabitq_artifact(root, manifest)?;
         }
 
@@ -5604,8 +5609,9 @@ fn open_rabitq_projection(
     manifest: &SearchOutOfCoreSegmentManifest,
     max_working_bytes: usize,
     captured_file: Option<File>,
+    lazy_verify: bool,
 ) -> Result<Option<hawdb_vector_projection::FileProjection>> {
-    if captured_file.is_none() {
+    if captured_file.is_none() && !lazy_verify {
         verify_rabitq_artifact(root, manifest)?;
     }
     let Some(file_name) = manifest.rabitq_artifact_file.as_deref() else {
@@ -5630,6 +5636,26 @@ fn open_rabitq_projection(
                 ));
             }
             hawdb_vector_projection::FileProjection::open_file(file, &root.join(file_name))
+        }
+        None if lazy_verify => {
+            let path = root.join(file_name);
+            let file = File::open(&path)?;
+            if Some(file.metadata()?.len()) != manifest.rabitq_artifact_len {
+                return Err(HawDBError::Storage(
+                    "search out-of-core RaBitQ artifact length does not match its manifest"
+                        .to_string(),
+                ));
+            }
+            hawdb_vector_projection::FileProjection::open_lazy_file(file, &path).map_err(|error| {
+                match error {
+                    hawdb_vector_projection::ProjectionError::CorruptArtifact(_) => {
+                        hawdb_vector_projection::ProjectionError::CorruptArtifact(format!(
+                            "search out-of-core RaBitQ artifact does not match its manifest: {error}"
+                        ))
+                    }
+                    other => other,
+                }
+            })
         }
         None => hawdb_vector_projection::FileProjection::open(root.join(file_name)),
     }

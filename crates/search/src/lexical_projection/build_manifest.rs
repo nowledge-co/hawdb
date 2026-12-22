@@ -247,6 +247,7 @@ pub(super) fn finish(
             build: Some((memory, task)),
             build_memory: Some(output_memory),
             captured_object: None,
+            lazy_verify: false,
         },
     )?
     .ok_or_else(|| HawDBError::Storage("built lexical projection identity mismatch".into()))?;

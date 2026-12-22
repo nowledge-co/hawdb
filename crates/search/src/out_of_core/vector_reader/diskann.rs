@@ -346,6 +346,7 @@ impl<R> GraphProjection<R> {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn open(
     root: &Path,
     active: &SearchOutOfCoreManifestBody,
@@ -353,6 +354,7 @@ pub(super) fn open(
     admission: Option<&ReadAdmission<'_>>,
     max_read_bytes: u64,
     captured_file: Option<File>,
+    lazy_verify: bool,
 ) -> Result<Projection> {
     let expected = DiskAnnArtifactIdentity {
         binding_digest: super::embedding_identity_digest(
@@ -402,6 +404,7 @@ pub(super) fn open(
             ));
         }
         let path = OwnedPath::join(root, Path::new(name), admission.memory, admission.task)?;
+        let captured_none = captured_file.is_none();
         let file = match captured_file {
             Some(file) => super::validate_captured_vector_file(
                 file,
@@ -411,11 +414,16 @@ pub(super) fn open(
                 admission,
                 max_read_bytes,
             )?,
+            None if lazy_verify => admission.open_bound_length(&path, length, max_read_bytes)?,
             None => admission.visit_bound(&path, length, checksum, max_read_bytes, |_| Ok(()))?,
         };
         let file = admission.pin_bound_file(file, length, max_read_bytes)?;
-        let graph = FileDiskAnn::open_admitted_file(file, expected, admission)
-            .map_err(vector_projection_error)?;
+        let graph = if lazy_verify && captured_none {
+            FileDiskAnn::open_lazy_admitted_file(file, expected, admission)
+        } else {
+            FileDiskAnn::open_admitted_file(file, expected, admission)
+        }
+        .map_err(vector_projection_error)?;
         validate(active, manifest, &graph, Some(admission))?;
         Projection::AdmittedDiskAnn(Box::new(GraphProjection {
             graph,
@@ -426,16 +434,20 @@ pub(super) fn open(
             _memory: identity_memory,
         }))
     } else {
-        if captured_file.is_none() {
-            super::super::verify_rabitq_artifact(root, manifest)?;
+        let graph = match captured_file {
+            Some(file) => FileDiskAnn::open_file(file, expected),
+            None if lazy_verify => {
+                let file = File::open(root.join(name))?;
+                if file.metadata()?.len() != length {
+                    return Err(invalid("graph artifact length differs from its manifest"));
+                }
+                FileDiskAnn::open_lazy_file(file, expected)
+            }
+            None => {
+                super::super::verify_rabitq_artifact(root, manifest)?;
+                FileDiskAnn::open_file(File::open(root.join(name))?, expected)
+            }
         }
-        let graph = FileDiskAnn::open_file(
-            match captured_file {
-                Some(file) => file,
-                None => File::open(root.join(name))?,
-            },
-            expected,
-        )
         .map_err(vector_projection_error)?;
         validate(active, manifest, &graph, None)?;
         Projection::DiskAnn(Box::new(GraphProjection {

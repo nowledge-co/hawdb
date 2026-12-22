@@ -1562,10 +1562,17 @@ impl GraphStore {
             // A read-only admission never touches the disposable runtime
             // directory: it reads the sealed manifest in memory and treats the
             // empty WAL anchor as virtual (#2029).
+            let lazy_out_of_core_mount = request.replay_config.residency_mode
+                == crate::config::StorageResidencyMode::OutOfCore
+                && !derived_repair;
             let durable = if read_only && !derived_repair {
-                let manifest =
-                    read_only_branch_runtime_manifest(&objects, &root, &artifact_directory)
-                        .map_err(BranchAdmissionError::Recovery)?;
+                let manifest = read_only_branch_runtime_manifest(
+                    &objects,
+                    &root,
+                    &artifact_directory,
+                    lazy_out_of_core_mount,
+                )
+                .map_err(BranchAdmissionError::Recovery)?;
                 super::durable::DurableStore::open_branch_runtime_read_only(
                     &runtime_directory,
                     &artifact_directory,
@@ -1585,6 +1592,7 @@ impl GraphStore {
                     &runtime_directory,
                     &artifact_directory,
                     derived_repair,
+                    lazy_out_of_core_mount,
                 )
                 .map_err(BranchAdmissionError::Recovery)?;
                 super::durable::DurableStore::open_branch_runtime(
@@ -3099,6 +3107,7 @@ fn read_only_branch_runtime_manifest(
     objects: &ImmutableObjectStore,
     root: &SealedRoot,
     artifact_directory: &Path,
+    lazy_out_of_core_mount: bool,
 ) -> Result<DurableManifest> {
     root.validate().map_err(HawDBError::from_storage_error)?;
     let bytes = objects
@@ -3120,6 +3129,7 @@ fn read_only_branch_runtime_manifest(
         &root.checkpoint_bindings,
         None,
         false,
+        lazy_out_of_core_mount,
     )?;
     Ok(manifest)
 }
@@ -3130,6 +3140,7 @@ fn mount_branch_runtime(
     runtime_directory: &Path,
     artifact_directory: &Path,
     derived_repair: bool,
+    lazy_out_of_core_mount: bool,
 ) -> Result<()> {
     root.validate().map_err(HawDBError::from_storage_error)?;
     if runtime_directory.exists() {
@@ -3158,6 +3169,7 @@ fn mount_branch_runtime(
         artifact_directory,
         &root.checkpoint_bindings,
         derived_repair.then_some(manifest),
+        lazy_out_of_core_mount,
     )?;
     // The manifest names the checkpoint's original WAL generation. A seal
     // can omit that empty generation and begin at a newer private generation.
@@ -3174,11 +3186,22 @@ fn mount_branch_runtime(
     Ok(())
 }
 
+fn is_page_checksummed_checkpoint_artifact(relative_path: &str) -> bool {
+    let name = Path::new(relative_path)
+        .file_name()
+        .and_then(|value| value.to_str())
+        .unwrap_or(relative_path);
+    (name.starts_with("relational-row-pages-") && name.ends_with(".pages.hawdb"))
+        || (name.starts_with("relational-index-shadow-") && name.ends_with(".pages.hawdb"))
+        || (name.starts_with("relational-overflow-") && name.ends_with(".extents.hawdb"))
+}
+
 fn mount_checkpoint_bindings(
     objects: &ImmutableObjectStore,
     destination: &Path,
     bindings: &[CheckpointArtifactBinding],
     derived_repair_generation: Option<DurableManifest>,
+    lazy_out_of_core_mount: bool,
 ) -> Result<()> {
     mount_checkpoint_bindings_with_directories(
         objects,
@@ -3186,6 +3209,7 @@ fn mount_checkpoint_bindings(
         bindings,
         derived_repair_generation,
         true,
+        lazy_out_of_core_mount,
     )
 }
 
@@ -3197,6 +3221,7 @@ fn mount_checkpoint_bindings_with_directories(
     bindings: &[CheckpointArtifactBinding],
     derived_repair_generation: Option<DurableManifest>,
     writable: bool,
+    lazy_out_of_core_mount: bool,
 ) -> Result<()> {
     let project = crate::file_descriptors::ProjectFileDescriptors::registered(destination)?;
     let context = crate::file_descriptors::context_for_path(destination)?;
@@ -3209,14 +3234,25 @@ fn mount_checkpoint_bindings_with_directories(
             reference: binding.reference,
             object_path: objects.object_path(binding.reference),
         };
-        let mounted = if writable {
-            project
+        let lazy_verify = lazy_out_of_core_mount
+            && is_page_checksummed_checkpoint_artifact(&binding.relative_path);
+        let mounted = match (writable, lazy_verify) {
+            (true, true) => project
                 .immutable_handles
-                .mount(&path, file_binding, &context)
-        } else {
-            project
+                .mount_lazy(&path, file_binding, &context),
+            (true, false) => project
                 .immutable_handles
-                .mount_read_only(&path, file_binding, &context)
+                .mount(&path, file_binding, &context),
+            (false, true) => {
+                project
+                    .immutable_handles
+                    .mount_lazy_read_only(&path, file_binding, &context)
+            }
+            (false, false) => {
+                project
+                    .immutable_handles
+                    .mount_read_only(&path, file_binding, &context)
+            }
         };
         if let Err(error) = mounted {
             let rebuildable = derived_repair_generation.is_some_and(|manifest| {

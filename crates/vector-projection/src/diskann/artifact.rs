@@ -172,6 +172,9 @@ pub struct DiskAnnBaseSource {
     contents: std::sync::Arc<Mmap>,
     file: Option<std::sync::Arc<File>>,
     rabitq_manifest: Option<crate::ProjectionManifest>,
+    /// Per-segment lazy CRC32 verification flags for embedded `SKRQBF01`.
+    /// `None` means the complete artifact was verified eagerly at open time.
+    rabitq_verified_segments: Option<std::sync::Arc<[std::sync::atomic::AtomicBool]>>,
     artifact_bytes: u64,
     metadata: DiskAnnArtifactMetadata,
 }
@@ -202,6 +205,7 @@ impl DiskAnnBaseSource {
         Ok(Some(crate::EmbeddedRaBitQ::from_verified_parts(
             slice,
             manifest.clone(),
+            self.rabitq_verified_segments.as_deref(),
         )))
     }
 
@@ -267,7 +271,13 @@ impl DiskAnnBaseSource {
                 out.clear();
                 out.reserve(dimension);
                 for chunk in bytes.as_chunks::<4>().0 {
-                    out.push(f32::from_le_bytes(*chunk));
+                    let value = f32::from_le_bytes(*chunk);
+                    if self.rabitq_verified_segments.is_some() && !value.is_finite() {
+                        return Err(corrupt(
+                            "DiskANN f32 vector contains a non-finite coordinate",
+                        ));
+                    }
+                    out.push(value);
                 }
                 Ok(())
             }
@@ -283,6 +293,13 @@ impl DiskAnnBaseSource {
                     .ok_or_else(|| corrupt("DiskANN f16 vector offset overflow"))?;
                 read_exact_at_file(file, byte_scratch, row_offset)?;
                 crate::f16::decode_f16_bytes(byte_scratch, out);
+                if self.rabitq_verified_segments.is_some()
+                    && out.iter().any(|value| !value.is_finite())
+                {
+                    return Err(corrupt(
+                        "DiskANN f16 vector contains a non-finite coordinate",
+                    ));
+                }
                 Ok(())
             }
         }
@@ -484,12 +501,41 @@ impl FileDiskAnn<()> {
     pub fn open_file(input: File, expected: DiskAnnArtifactIdentity) -> Result<Self> {
         Self::open_admitted_file(input, expected, &crate::artifact::Unaccounted)
     }
+
+    /// Open a DiskANN artifact lazily: validates header, identity, length,
+    /// footer magic, and (for `HDANN003`) embedded RaBitQ manifest CRC32 without
+    /// scanning the full file or raw vector section. Embedded RaBitQ segments
+    /// are CRC32-verified on first read, and graph/vector reads validate bounds
+    /// and finiteness. Use [`Self::open_file`] / [`Self::open_admitted_file`]
+    /// for full verification (e.g., scrub/cleanup).
+    pub fn open_lazy_file(input: File, expected: DiskAnnArtifactIdentity) -> Result<Self> {
+        Self::open_lazy_admitted_file(input, expected, &crate::artifact::Unaccounted)
+    }
+
     /// The supplied file must have an admitted native handle and immutable
     /// lifetime. Metadata/verification work is charged before allocation/map.
     pub fn open_admitted_file<A: ProjectionReadAdmission>(
+        input: File,
+        expected: DiskAnnArtifactIdentity,
+        admission: &A,
+    ) -> Result<FileDiskAnn<A::Retained>> {
+        Self::open_admitted_file_impl(input, expected, admission, true)
+    }
+
+    /// Admitted counterpart to [`Self::open_lazy_file`].
+    pub fn open_lazy_admitted_file<A: ProjectionReadAdmission>(
+        input: File,
+        expected: DiskAnnArtifactIdentity,
+        admission: &A,
+    ) -> Result<FileDiskAnn<A::Retained>> {
+        Self::open_admitted_file_impl(input, expected, admission, false)
+    }
+
+    fn open_admitted_file_impl<A: ProjectionReadAdmission>(
         mut input: File,
         expected: DiskAnnArtifactIdentity,
         admission: &A,
+        verify_full: bool,
     ) -> Result<FileDiskAnn<A::Retained>> {
         admission.checkpoint()?;
         let _io = admission.acquire_io()?;
@@ -532,63 +578,138 @@ impl FileDiskAnn<()> {
         }
         let memory = admission.reserve_retained(size_of::<FileDiskAnn<A::Retained>>())?;
         let header_len = metadata.header_bytes();
-        let mut remaining = length - header_len - FOOTER_BYTES;
-        let mut buffer = [0u8; VERIFY_BYTES];
-        let mut validator = StreamingArtifactValidator::new(&metadata)?;
-        while remaining != 0 {
-            admission.checkpoint()?;
-            let count = remaining.min(buffer.len());
-            input.read_exact(&mut buffer[..count])?;
-            checksum.update(&buffer[..count]);
-            #[cfg(feature = "storage-io")]
-            artifact_checksum.update(&buffer[..count]);
-            validator.feed(&buffer[..count], admission)?;
-            remaining -= count;
-        }
-        let mut footer = [0u8; FOOTER_BYTES];
-        input.read_exact(&mut footer)?;
         let expected_magic = match metadata.scalar_type {
             DiskAnnScalarType::Float32 => MAGIC,
             DiskAnnScalarType::Float16 => MAGIC_V3,
         };
-        if &footer[4..] != expected_magic || read_u32(&footer, 0)? != checksum.finalize() {
-            return Err(corrupt("DiskANN artifact checksum or footer mismatch"));
+        if verify_full {
+            let mut remaining = length - header_len - FOOTER_BYTES;
+            let mut buffer = [0u8; VERIFY_BYTES];
+            let mut validator = StreamingArtifactValidator::new(&metadata)?;
+            while remaining != 0 {
+                admission.checkpoint()?;
+                let count = remaining.min(buffer.len());
+                input.read_exact(&mut buffer[..count])?;
+                checksum.update(&buffer[..count]);
+                #[cfg(feature = "storage-io")]
+                artifact_checksum.update(&buffer[..count]);
+                validator.feed(&buffer[..count], admission)?;
+                remaining -= count;
+            }
+            let mut footer = [0u8; FOOTER_BYTES];
+            input.read_exact(&mut footer)?;
+            if &footer[4..] != expected_magic || read_u32(&footer, 0)? != checksum.finalize() {
+                return Err(corrupt("DiskANN artifact checksum or footer mismatch"));
+            }
+            validator.finish()?;
+            #[cfg(feature = "storage-io")]
+            artifact_checksum.update(&footer);
+        } else {
+            input.seek(SeekFrom::End(-(FOOTER_BYTES as i64)))?;
+            let mut footer = [0u8; FOOTER_BYTES];
+            input.read_exact(&mut footer)?;
+            if &footer[4..] != expected_magic {
+                return Err(corrupt("DiskANN artifact footer magic mismatch"));
+            }
         }
-        validator.finish()?;
-        #[cfg(feature = "storage-io")]
-        artifact_checksum.update(&footer);
         admission.checkpoint()?;
 
         match metadata.scalar_type {
             DiskAnnScalarType::Float32 => {
                 // SAFETY: the caller supplies an immutable source-held handle. Its
-                // complete length/layout, checksum, and every record invariant were
-                // validated during the single streaming pass above before mapping.
+                // length, layout, header, and footer magic were validated above;
+                // when `verify_full` is true the complete checksum and every record
+                // invariant were also validated before mapping.
                 #[cfg(feature = "storage-io")]
                 let contents = unsafe { input.map_read_only()? };
                 // SAFETY: same immutable-handle contract as the storage-backed mapping.
                 #[cfg(not(feature = "storage-io"))]
                 let contents = unsafe { Mmap::map(&input)? };
+                if !verify_full {
+                    crate::advise_random_read_only(&contents);
+                }
+                let rabitq_verified_segments = if verify_full {
+                    None
+                } else {
+                    Some(std::sync::Arc::from(Vec::new()))
+                };
                 Ok(FileDiskAnn {
                     source: DiskAnnBaseSource {
                         contents: std::sync::Arc::new(contents),
                         file: None,
                         rabitq_manifest: None,
+                        rabitq_verified_segments,
                         artifact_bytes: length as u64,
                         metadata,
                     },
                     #[cfg(feature = "storage-io")]
-                    artifact_checksum: artifact_checksum.finish() as u32,
+                    artifact_checksum: if verify_full {
+                        artifact_checksum.finish() as u32
+                    } else {
+                        0
+                    },
                     _memory: memory,
                 })
             }
             DiskAnnScalarType::Float16 => {
                 let map_len = metadata.vector_section_offset()?;
-                let contents = map_prefix_read_only(&input, map_len)?;
                 let rabitq_start = metadata.rabitq_section_offset()?;
-                let embedded =
-                    crate::EmbeddedRaBitQ::parse_and_verify(&contents[rabitq_start..map_len])?;
-                let rabitq_manifest = embedded.manifest().clone();
+                let rabitq_manifest = if verify_full {
+                    let contents = map_prefix_read_only(&input, map_len)?;
+                    let embedded =
+                        crate::EmbeddedRaBitQ::parse_and_verify(&contents[rabitq_start..map_len])?;
+                    let manifest = embedded.manifest().clone();
+                    if manifest.document_count != metadata.node_count
+                        || manifest.dimension != metadata.dimension
+                        || manifest.bit_width != 4
+                        || matches!(
+                            (metadata.metric, manifest.metric),
+                            (VectorDistance::Cosine, crate::ProjectionMetric::SquaredL2)
+                                | (VectorDistance::Euclidean, crate::ProjectionMetric::Cosine)
+                        )
+                    {
+                        return Err(corrupt(
+                            "embedded RaBitQ manifest does not match DiskANN metadata",
+                        ));
+                    }
+                    let bit_width = crate::RaBitQBitWidth::Four;
+                    let graph_stride = metadata.graph_record_bytes()?;
+                    let mut ordinal = 0usize;
+                    for seg_idx in 0..manifest.segments.len() {
+                        admission.checkpoint()?;
+                        let seg_buf = embedded.read_segment(seg_idx)?;
+                        let row_count = manifest.segments[seg_idx].row_count;
+                        let parts = seg_buf.parts(metadata.dimension, bit_width, row_count)?;
+                        for row in 0..row_count {
+                            let graph_start = HEADER_BYTES_V3 + ordinal * graph_stride;
+                            let graph_id = read_u64(&contents[graph_start..], 0)?;
+                            if parts.id(row) != graph_id {
+                                return Err(corrupt(
+                                    "embedded RaBitQ document ID does not match DiskANN ordinal",
+                                ));
+                            }
+                            ordinal += 1;
+                        }
+                    }
+                    return Ok(FileDiskAnn {
+                        source: DiskAnnBaseSource {
+                            contents: std::sync::Arc::new(contents),
+                            file: Some(std::sync::Arc::new(input)),
+                            rabitq_manifest: Some(manifest),
+                            rabitq_verified_segments: None,
+                            artifact_bytes: length as u64,
+                            metadata,
+                        },
+                        #[cfg(feature = "storage-io")]
+                        artifact_checksum: artifact_checksum.finish() as u32,
+                        _memory: memory,
+                    });
+                } else {
+                    crate::EmbeddedRaBitQ::parse_manifest_at(
+                        map_len - rabitq_start,
+                        |offset, buf| read_exact_at_file(&input, buf, rabitq_start as u64 + offset),
+                    )?
+                };
                 if rabitq_manifest.document_count != metadata.node_count
                     || rabitq_manifest.dimension != metadata.dimension
                     || rabitq_manifest.bit_width != 4
@@ -602,35 +723,25 @@ impl FileDiskAnn<()> {
                         "embedded RaBitQ manifest does not match DiskANN metadata",
                     ));
                 }
-                let bit_width = crate::RaBitQBitWidth::Four;
-                let graph_stride = metadata.graph_record_bytes()?;
-                let mut ordinal = 0usize;
-                for seg_idx in 0..rabitq_manifest.segments.len() {
-                    admission.checkpoint()?;
-                    let seg_buf = embedded.read_segment(seg_idx)?;
-                    let row_count = rabitq_manifest.segments[seg_idx].row_count;
-                    let parts = seg_buf.parts(metadata.dimension, bit_width, row_count)?;
-                    for row in 0..row_count {
-                        let graph_start = HEADER_BYTES_V3 + ordinal * graph_stride;
-                        let graph_id = read_u64(&contents[graph_start..], 0)?;
-                        if parts.id(row) != graph_id {
-                            return Err(corrupt(
-                                "embedded RaBitQ document ID does not match DiskANN ordinal",
-                            ));
-                        }
-                        ordinal += 1;
-                    }
-                }
+                let contents = map_prefix_read_only(&input, map_len)?;
+                crate::advise_random_read_only(&contents);
+                let rabitq_verified_segments = Some(
+                    (0..rabitq_manifest.segments.len())
+                        .map(|_| std::sync::atomic::AtomicBool::new(false))
+                        .collect::<Vec<_>>()
+                        .into(),
+                );
                 Ok(FileDiskAnn {
                     source: DiskAnnBaseSource {
                         contents: std::sync::Arc::new(contents),
                         file: Some(std::sync::Arc::new(input)),
                         rabitq_manifest: Some(rabitq_manifest),
+                        rabitq_verified_segments,
                         artifact_bytes: length as u64,
                         metadata,
                     },
                     #[cfg(feature = "storage-io")]
-                    artifact_checksum: artifact_checksum.finish() as u32,
+                    artifact_checksum: 0,
                     _memory: memory,
                 })
             }

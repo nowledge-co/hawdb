@@ -1470,6 +1470,7 @@ struct ManifestLoadContext<'a> {
     build: Option<(&'a BuildMemory, &'a RuntimeTaskContext)>,
     build_memory: Option<QueryMemoryLease>,
     captured_object: Option<hawdb_storage::immutable_object::ObjectReference>,
+    lazy_verify: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -1633,6 +1634,7 @@ impl LexicalProjectionReader {
                 build: None,
                 build_memory: None,
                 captured_object: None,
+                lazy_verify: false,
             },
         )
     }
@@ -1700,6 +1702,32 @@ impl LexicalProjectionReader {
             Option<hawdb_storage::file_io::PooledEvictionPinFactory>,
         )>,
     ) -> Result<Option<Arc<Self>>> {
+        Self::load_manifest_bytes_with_pool_mode(
+            root,
+            bytes,
+            expected_source_epoch,
+            expected_analyzer_digest,
+            expected_documents_digest,
+            config,
+            fd_pool,
+            false,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn load_manifest_bytes_with_pool_mode(
+        root: &Path,
+        bytes: &[u8],
+        expected_source_epoch: Option<u64>,
+        expected_analyzer_digest: u64,
+        expected_documents_digest: u64,
+        config: LexicalProjectionConfig,
+        fd_pool: Option<(
+            &hawdb_storage::file_io::ReadOnlyFilePool,
+            Option<hawdb_storage::file_io::PooledEvictionPinFactory>,
+        )>,
+        lazy_verify: bool,
+    ) -> Result<Option<Arc<Self>>> {
         if bytes.len() as u64 > config.max_manifest_bytes.get() {
             return Err(HawDBError::Storage(
                 "lexical projection manifest exceeds its read budget".to_string(),
@@ -1729,6 +1757,7 @@ impl LexicalProjectionReader {
                 build: None,
                 build_memory: None,
                 captured_object: None,
+                lazy_verify,
             },
         )
     }
@@ -1768,6 +1797,7 @@ impl LexicalProjectionReader {
                 build: None,
                 build_memory: None,
                 captured_object,
+                lazy_verify: false,
             },
         )
     }
@@ -1783,6 +1813,7 @@ impl LexicalProjectionReader {
             build: context,
             build_memory,
             captured_object,
+            lazy_verify,
         } = load;
         // Bind after the lease so the decoded payload drops first on every early return.
         let manifest = decoded;
@@ -1814,11 +1845,12 @@ impl LexicalProjectionReader {
                 "lexical projection artifact length mismatch".to_string(),
             ));
         }
-        let skip_full_digest = captured_object.is_some_and(|reference| {
-            reader_admission::known_verified_lexical_checksum(reference)
-                == Some(manifest.artifact_checksum)
-                && hawdb_storage::immutable_object::verified_file_unchanged(reference, &file)
-        });
+        let skip_full_digest = lazy_verify
+            || captured_object.is_some_and(|reference| {
+                reader_admission::known_verified_lexical_checksum(reference)
+                    == Some(manifest.artifact_checksum)
+                    && hawdb_storage::immutable_object::verified_file_unchanged(reference, &file)
+            });
         if !skip_full_digest {
             let (length, digest) = match context {
                 Some((memory, task)) => build_manifest::file_digest(&file, memory, task)?,
