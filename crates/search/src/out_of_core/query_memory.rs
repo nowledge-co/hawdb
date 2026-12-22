@@ -365,7 +365,8 @@ impl SearchOutOfCoreReader {
             self.config.max_vector_search_working_bytes.get(),
             |context| context.memory.available_bytes(),
         );
-        let cache = PostingBlockCache::new(cache_budget);
+        let cache =
+            PostingBlockCache::new_with_shared(cache_budget, Some(self.posting_cache.clone()));
         let _reclaimer = context.map(|context| cache.register_with_account(context.memory));
         let statistics = self.query_statistics(terms, context, Some(&cache), overlay)?;
         let statistics = statistics.get();

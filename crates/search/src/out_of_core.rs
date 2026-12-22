@@ -450,6 +450,13 @@ static CANDIDATE_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 /// Default [`SearchOutOfCoreConfig::content_cache_bytes`]: about a thousand
 /// 16 KiB content blocks.
 pub(crate) const DEFAULT_CONTENT_CACHE_BYTES: u64 = 16 * 1024 * 1024;
+/// Hard ceiling for the generation-scoped cross-query lexical posting block
+/// cache (#2581), keeping 200M/300M cgroup budgets safe.
+pub(crate) const DEFAULT_SHARED_POSTING_CACHE_BYTES: usize = 8 * 1024 * 1024;
+
+pub(super) fn posting_cache_bytes(config: &SearchOutOfCoreConfig) -> usize {
+    (config.max_vector_search_working_bytes.get() / 8).min(DEFAULT_SHARED_POSTING_CACHE_BYTES)
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SearchOutOfCoreConfig {
@@ -680,6 +687,9 @@ pub struct SearchOutOfCoreReader {
     runtime_capabilities: RuntimeCapabilities,
     /// Verified content blocks and indexes, shared across refreshes (#1917).
     content_cache: content_blocks::ContentCache,
+    /// Verified lexical dictionary/posting blocks shared across queries on this
+    /// immutable reader generation (#2581). Replaced on refresh, freed on Drop.
+    posting_cache: crate::lexical_projection::SharedPostingBlockCache,
     /// Bounded LRU pool of open segment and mutation-run descriptors, shared
     /// across refreshes so total search FDs stay capped independently of
     /// segment count.
@@ -3118,6 +3128,9 @@ impl SearchOutOfCoreReader {
             self.manifest = closure.manifest;
             self.segments = closure.segments;
             self.visibility = closure.visibility;
+            self.posting_cache = crate::lexical_projection::SharedPostingBlockCache::new(
+                posting_cache_bytes(&self.config),
+            );
         }
         Ok(report)
     }
@@ -3141,6 +3154,9 @@ impl SearchOutOfCoreReader {
                 lexical_term_policy: reader.lexical_term_policy,
                 runtime_capabilities: reader.runtime_capabilities,
                 content_cache: reader.content_cache.clone(),
+                posting_cache: crate::lexical_projection::SharedPostingBlockCache::new(
+                    posting_cache_bytes(&reader.config),
+                ),
                 fd_pool: reader.fd_pool.clone(),
                 root_identity: reader.root_identity,
                 _serving_access: reader._serving_access.clone(),

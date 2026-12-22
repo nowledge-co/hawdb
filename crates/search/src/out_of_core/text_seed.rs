@@ -161,7 +161,10 @@ impl SearchOutOfCoreReader {
                 .lexical_projection
                 .query_term_policy(),
         )?;
-        let cache = PostingBlockCache::new(context.memory.available_bytes());
+        let cache = PostingBlockCache::new_with_shared(
+            context.memory.available_bytes(),
+            Some(self.posting_cache.clone()),
+        );
         let _reclaimer = cache.register_with_account(context.memory);
         let mut statistics = AccountedCorpusStatistics::aggregate_cached(
             self.segments

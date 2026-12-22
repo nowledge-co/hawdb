@@ -77,7 +77,7 @@ mod manifest_encoding;
 mod posting_cache;
 mod posting_merge;
 mod posting_ranges;
-pub(crate) use posting_cache::PostingBlockCache;
+pub(crate) use posting_cache::{PostingBlockCache, SharedPostingBlockCache};
 mod reader_admission;
 pub(super) use reader_admission::{Identity as ReaderIdentity, OpenContext as ReaderOpenContext};
 mod posting_codec;
