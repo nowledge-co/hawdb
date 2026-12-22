@@ -5,11 +5,13 @@ Lane: `//crates/storage:hawdb_storage_tests` (in `//:hawdb_presubmit_crate_tests
 Replay: `cargo test --locked -p hawdb-storage column_group`; `cargo test --locked -p hawdb-storage graph_columnar_shadow`; `bazel test //crates/storage:hawdb_storage_tests --test_filter=column_group`
 
 Protects cost-based column-group encoding selection (`Const`, `StringRaw`,
-`HexString`, `RunLength`, `Dictionary`, `DeltaBitPack`, `Plain`), bit-packing
-round-trips, zstd context reuse, `MAX_CHUNK_DECODED_BYTES` (`256 MiB`)
-decoded-amplification enforcement across all codecs, `ColumnGroupWriter::write_split`
-multi-group partitioning by decoded budget, and `GraphStore` columnar-shadow
-checkpoint/reopen equivalence and corruption rejection.
+`HexString`, `StringDiff`, `StringPrefix`, `FloatByteSplit`, `DeltaIntByteSplit`,
+`StringTableSplit`, `ByteTableSplit`, `RunLength`, `Dictionary`, `BitPackedInt`,
+`Plain`), bit-packing round-trips, zstd context reuse, `MAX_CHUNK_DECODED_BYTES`
+(`256 MiB`) decoded-amplification enforcement across all codecs,
+`ColumnGroupWriter::write_split` multi-group partitioning by decoded budget, and
+`GraphStore` columnar-shadow checkpoint/reopen equivalence and corruption
+rejection.
 
 The two full-limit (`> 256 MiB`) decoded-budget regressions
 (`column_group::encoding::tests::encode_chunk_auto_enforces_decoded_footprint_consistently_across_all_codecs`
