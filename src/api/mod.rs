@@ -228,8 +228,8 @@ pub use branch_lifecycle::{
     BranchLifecycleState, BranchReclamationLimits, BranchReclamationReport, BranchSelector,
 };
 pub use hawdb_core::graph_rag::{
-    MissingScoringFeature, ScoringCombination, ScoringProgram, ScoringProgramError,
-    ScoringProgramShape,
+    MissingScoringFeature, ScoringCombination, ScoringProgram, ScoringProgramBuildError,
+    ScoringProgramError, ScoringProgramShape, StabilityModulator, TermTransform, TimestampIntUnit,
 };
 pub(crate) use hawdb_executor::runtime_admission::runtime_planning_request;
 #[cfg(feature = "tokio-runtime")]

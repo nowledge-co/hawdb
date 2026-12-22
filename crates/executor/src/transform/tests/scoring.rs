@@ -871,3 +871,142 @@ fn scoring_variable_size_large_final_row_bounds_spare_slots_and_respects_downstr
     assert_eq!(emitted_batches, 1);
     assert_eq!(stop_ledger.snapshot().used_bytes, 0);
 }
+
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+#[test]
+fn scoring_program_datetime_transform_and_stability_match_resident_and_spilled_top_n() {
+    use crate::observer::ExecutionObserver;
+    use crate::BlockingOperatorMemoryReport;
+    use hawdb_core::graph_rag::{
+        DecayTerm, MissingScoringFeature, ScoringCombination, ScoringProgram, StabilityModulator,
+        TermTransform,
+    };
+    use hawdb_core::temporal::parse_datetime;
+    use hawdb_plan_cypher::SCORING_RERANK_SCORE_COLUMN;
+    use std::cell::RefCell;
+    use std::num::NonZeroU64;
+
+    #[derive(Default)]
+    struct Reports(RefCell<Vec<BlockingOperatorMemoryReport>>);
+    impl ExecutionObserver for Reports {
+        fn record_blocking_memory_report(&self, report: BlockingOperatorMemoryReport) {
+            self.0.borrow_mut().push(report);
+        }
+    }
+    struct Directory(std::path::PathBuf);
+    impl Drop for Directory {
+        fn drop(&mut self) {
+            std::fs::remove_dir_all(&self.0).unwrap();
+        }
+    }
+
+    let base_dt = parse_datetime("2026-01-01T00:00:00Z").unwrap();
+    let ref_ms = (base_dt.unix_timestamp_nanos().div_euclid(1_000_000) + 20_000) as u64;
+    let originals: Vec<_> = (0..16)
+        .map(|ordinal| {
+            Binding::values(BTreeMap::from([
+                ("ordinal".into(), Value::Int(ordinal)),
+                ("score".into(), Value::Float(1.0 + (ordinal % 4) as f64)),
+                ("created".into(), Value::DateTime(base_dt)),
+                ("stability".into(), Value::Int(ordinal)),
+            ]))
+        })
+        .collect();
+    let program = ScoringProgram::new(
+        ScoringCombination::WeightedSum,
+        MissingScoringFeature::Reject,
+        ScoringSpec {
+            terms: vec![ScoringTerm {
+                weight: 1.0,
+                feature: ScoreFeature::SearchScore,
+            }],
+            decay: vec![DecayTerm {
+                feature: ScoreFeature::TimestampProperty("created".into()),
+                half_life: 10.0,
+                min_factor: 0.0,
+            }],
+        },
+    )
+    .unwrap()
+    .with_term_transform(0, TermTransform::Log1p)
+    .unwrap()
+    .with_decay_stability(
+        0,
+        StabilityModulator {
+            stability_property: "stability".into(),
+            transform: TermTransform::Log1p,
+            gain: 1.0,
+            min_scale: 0.5,
+            max_scale: 4.0,
+        },
+    )
+    .unwrap();
+    let catalog = Catalog::default();
+    let path = std::env::temp_dir().join(format!(
+        "hawdb-scoring-temporal-spill-{}",
+        std::process::id()
+    ));
+    std::fs::create_dir(&path).unwrap();
+    let directory = Directory(path);
+    let mut results = Vec::new();
+    for blocking_bytes in [65_536, 1024] {
+        let memory = ExecutionMemoryConfig {
+            blocking_operator_bytes: NonZeroUsize::new(blocking_bytes).unwrap(),
+            query_memory_bytes: NonZeroUsize::new(131_072).unwrap(),
+            batch_payload_bytes: NonZeroUsize::new(1024).unwrap(),
+            batch_rows: NonZeroUsize::new(4).unwrap(),
+            min_spill_free_bytes: NonZeroU64::MIN,
+            spill_directory: directory.0.clone(),
+            ..ExecutionMemoryConfig::default()
+        };
+        let ledger = QueryMemoryLedger::new(memory.query_memory_bytes);
+        let reports = Reports::default();
+        let context = BatchExecutionContext {
+            catalog: &catalog,
+            memory: &memory,
+            memory_ledger: &ledger,
+            task_context: None,
+            observer: &reports,
+            graph: None,
+        };
+        let mut source = Source::new(originals.clone(), 2);
+        let mut output = Vec::new();
+        stream_scoring_program_batches(
+            &PhysicalPlan::EmptyExec,
+            "score",
+            &program,
+            ref_ms,
+            8,
+            &mut source,
+            context,
+            ExecutionLimit::unlimited(),
+            &mut |batch| {
+                output.extend(batch);
+                Ok(BatchControl::Continue)
+            },
+        )
+        .unwrap();
+        assert_eq!(ledger.snapshot().used_bytes, 0);
+        assert_eq!(output.len(), 8);
+        let report = reports.0.borrow();
+        assert_eq!(report.len(), 1);
+        assert_eq!(report[0].operator, "ScoringProgramExec");
+        assert_eq!(
+            report[0].spill_run_count > 0,
+            blocking_bytes == 1024,
+            "both spill and resident paths must actually execute"
+        );
+        results.push(
+            output
+                .into_iter()
+                .map(|row| {
+                    let Value::Float(score) = row.values[SCORING_RERANK_SCORE_COLUMN] else {
+                        panic!("expected float score");
+                    };
+                    (row.values["ordinal"].clone(), score.to_bits())
+                })
+                .collect::<Vec<_>>(),
+        );
+    }
+    assert_eq!(results[0], results[1]);
+}
