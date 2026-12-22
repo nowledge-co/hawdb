@@ -57,7 +57,8 @@ HawDB currently tracks persistent format version **`11`**. HawDB's on-disk forma
 | `crates/search/src/out_of_core/manifest_version.rs` | `pub(super) const QUANTIZED_F16_DISKANN_RABITQ_VERSION: u16 = 7;` |
 | `crates/search/src/out_of_core/manifest_version.rs` | `pub(super) const QUANTIZED_RABITQ_4BIT_ONLY_VERSION: u16 = 8;` |
 | `crates/search/src/out_of_core/manifest_version.rs` | `pub(crate) const UNICODE_FOLD_ANALYZER_VERSION: u16 = 9;` |
-| `crates/search/src/out_of_core/manifest_version.rs` | `pub(super) const READER_VERSION: u16 = UNICODE_FOLD_ANALYZER_VERSION;` |
+| `crates/search/src/out_of_core/manifest_version.rs` | `pub(crate) const TYPED_METADATA_SYNOPSIS_VERSION: u16 = 10;` |
+| `crates/search/src/out_of_core/manifest_version.rs` | `pub(super) const READER_VERSION: u16 = TYPED_METADATA_SYNOPSIS_VERSION;` |
 | `crates/search/src/out_of_core/metadata_blocks.rs` | `pub(super) const MAGIC: &[u8; 8] = b"HDMBLK01";` |
 | `crates/search/src/out_of_core/metadata_blocks.rs` | `pub(super) const LAYOUT_VERSION: u16 = 1;` |
 | `crates/search/src/out_of_core/mutation_run.rs` | `pub(super) const MUTATION_RUN_FORMAT: &str = "HAWDB_SEARCH_MUTATION_RUN_V1";` |
@@ -72,6 +73,7 @@ HawDB currently tracks persistent format version **`11`**. HawDB's on-disk forma
 | `crates/search/src/out_of_core.rs` | `const POSTINGLESS_OUT_OF_CORE_LAYOUT_FORMAT: &str = "HAWDB_SEARCH_OUT_OF_CORE_LAYOUT_V2";` |
 | `crates/search/src/out_of_core.rs` | `const SUPERSEDED_OUT_OF_CORE_LAYOUT_FORMATS: &[&str] = &["HAWDB_SEARCH_OUT_OF_CORE_LAYOUT_V1"];` |
 | `crates/search/src/out_of_core.rs` | `pub(crate) const VALUE_SUMMARY_DESCRIPTOR_VERSION: u16 = 4;` |
+| `crates/search/src/out_of_core.rs` | `pub(crate) const TYPED_SYNOPSIS_DESCRIPTOR_VERSION: u16 = 5;` |
 
 ## `crates/storage`
 

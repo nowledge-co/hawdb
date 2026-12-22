@@ -7027,20 +7027,11 @@ fn filter_search_documents_with_segment_pruning_typed<'a>(
     descriptor: Option<&'a SearchSegmentDescriptor>,
     typed_report: &mut TypedSearchPredicateReport,
 ) -> FilteredSearchDocuments<'a> {
-    if typed_predicates.is_unsatisfiable() || predicates.is_unsatisfiable() {
-        return FilteredSearchDocuments {
-            documents: Vec::new(),
-            segment_count: 0,
-            pruned_segment_count: 0,
-            scanned_segment_count: 0,
-            segment_pruning_candidate_document_count: 0,
-            segment_pruned_document_count: 0,
-            segment_scanned_document_count: 0,
-            persisted_segment_descriptor_used: false,
-            field_summaries: Vec::new(),
-        };
-    }
-    if predicates.is_empty() && typed_predicates.is_empty() {
+    if !predicates.is_unsatisfiable()
+        && !typed_predicates.is_unsatisfiable()
+        && predicates.is_empty()
+        && typed_predicates.is_empty()
+    {
         return FilteredSearchDocuments {
             documents: documents.values().collect(),
             segment_count: 0,
@@ -7202,7 +7193,9 @@ fn filter_search_document_segment_typed<'a>(
         .field_pruning
         .observe_in_memory_segment(&summary, predicates);
     let legacy_match = summary.may_match_predicates(predicates);
-    let typed_match = if legacy_match && !typed_predicates.is_empty() {
+    let typed_match = if legacy_match && typed_predicates.is_unsatisfiable() {
+        false
+    } else if legacy_match && !typed_predicates.is_empty() {
         let (doc_count, synopses) = typed_predicates::build_in_memory_typed_synopses(
             segment_documents
                 .iter()
@@ -7222,7 +7215,7 @@ fn filter_search_document_segment_typed<'a>(
     if !legacy_match || !typed_match {
         pruning.pruned_segment_count += 1;
         pruning.segment_pruned_document_count += summary.document_count;
-        if legacy_match && !typed_match {
+        if legacy_match && !typed_match && !typed_predicates.is_unsatisfiable() {
             typed_report.typed_pruned_segment_count =
                 typed_report.typed_pruned_segment_count.saturating_add(1);
         }

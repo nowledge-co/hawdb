@@ -26,6 +26,7 @@ pub(super) struct CandidateFilter<'a> {
 }
 
 impl SearchOutOfCoreReader {
+    #[cfg(any(test, feature = "vector-search"))]
     pub(super) fn build_candidate_set<'a>(
         &self,
         filter: CandidateFilter<'_>,
