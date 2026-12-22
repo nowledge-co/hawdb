@@ -808,6 +808,11 @@ backed by a bounded storage diff iterator in `crates/storage`.
   `max_read_result_payload_bytes` (`HawDBError::ReadBudgetExceeded`),
   `QueryMemoryLedger`, and cancellation checkpoints. Missing base artifacts or
   physical corruption MUST return an error and MUST NOT emit a partial diff.
+- **Metadata-only contract:** `changed_fields` records modified property or
+  column names only (not old/new values). Consumers that need full values
+  hydrate `'created'` and `'updated'` entries from a pinned
+  `DatabaseReadTransaction` at `head_revision` (see the replay oracle in
+  Section 9).
 
 ---
 
@@ -826,7 +831,50 @@ pair focused CI regression tests with its corresponding differential oracle:
 | P0.2 | Typed search pushdown oracle | Segmented BM25 + Filtered DiskANN (full-beam and adaptive exact) match exhaustive canonical snapshot evaluation for `IntervalOverlaps` (`HalfOpen`/`Closed`, `Exclude`/`Unbounded`, malformed strings) and `BitemporalAsOf` across v1 and v2 segments |
 | P1.1 | Multi-hop temporal traversal oracle | `[r:T*lo..hi WHERE P(r)]` and `WHERE all(r IN relationships(p) WHERE P(r))` (pushdown enabled vs disabled via `CYPHER system.optimizer_search`) match a standalone reference DFS trail evaluator over cyclic, parallel multi-edge, zero-hop, and `NULL`-bounded graphs |
 | P1.3 | Edge changefeed & scope-recheck oracle | Incremental v2 edge deltas match full snapshot rebuilds across create/update/delete/tombstone/overflow barriers; dual-endpoint recheck drops hits whenever the edge OR either endpoint violates canonical scope |
-| P2.1 | Branch delta replay oracle | Applying `system.branch_changes` net deltas from `branch_head` onto a disposable copy of `parent @ source_revision` matches the canonical state digest of `branch_head` |
+| P2.1 | Branch delta replay oracle | Applying `system.branch_changes` net deltas hydrated from the same pinned `DatabaseReadTransaction` (`head_revision == tx.commit_epoch()`) onto a disposable copy of `parent @ source_revision` matches the reference canonical state digest and `changed_fields` set |
+
+### Branch delta replay oracle pinning and hydration contract (P2.1)
+
+To keep `system.branch_changes` metadata-only while making the acceptance test
+reproducible under concurrent writers:
+
+1. **Single pinned snapshot across diff, hydration, and digest:** Select the
+   target branch and open one `DatabaseReadTransaction` via
+   `begin_read_transaction()`, pinning `ReaderPin` and `commit_epoch()`. Inside
+   that same transaction, query `system.branch_changes` via `query_sql`, hydrate
+   every `'created'` and `'updated'` entry, and compute the reference canonical
+   state digest of the head snapshot. Assert `head_revision == tx.commit_epoch()`
+   on every returned row. When querying a non-active branch via
+   `WHERE branch_id = $1`, hydration MUST open a read transaction on that branch
+   and verify `tx.commit_epoch() == head_revision` (failing or retrying on
+   mismatch) rather than reading an unpinned head.
+2. **Full-state hydration per `domain_kind`:**
+   - `'node'` (`'created'` or `'updated'`): hydrate the full label set and
+     complete property map for `logical_key` from the pinned transaction and
+     replace them wholesale on the disposable base copy so removed properties
+     disappear.
+   - `'relationship'` (`'created'` or `'updated'`): hydrate the relationship
+     type, both canonical endpoint logical keys (`startNode(r)` and
+     `endNode(r)`), and the full property map from the pinned transaction.
+     Insert `'created'` edges between those hydrated endpoints. For `'updated'`,
+     replace the property map wholesale so removed properties disappear. If a
+     delete-then-recreate under the same logical key moved endpoints, re-create
+     the edge between the hydrated head endpoints (or emit `'deleted'` plus
+     `'created'` when endpoints differ, pinned explicitly in PR 6).
+   - `'relational_row'` (`'created'` or `'updated'`): hydrate the full column
+     tuple by primary key (`logical_key`) from the pinned transaction and upsert
+     the full row so cleared nullable columns become `NULL`.
+   - `'deleted'` (all domains): remove the entry by
+     `(domain_kind, schema_name, logical_key)` without hydrating from head.
+3. **Replay order and `changed_fields` verification:** Apply deltas to the
+   disposable copy of `parent @ source_revision` in referential order: node
+   creates and updates, relationship deletes, relationship creates and updates,
+   node deletes, and relational row upserts and deletes. Before overwriting an
+   `'updated'` entry on the base copy, compute the exact set of added, modified,
+   and removed property or column names between base state and hydrated head
+   state and assert it equals `changed_fields`. Finally, compare the canonical
+   state digest of the replayed copy against the reference digest from the same
+   pinned `DatabaseReadTransaction`.
 
 ### Formal TLA+ verification
 
