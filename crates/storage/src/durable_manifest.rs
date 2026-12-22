@@ -73,6 +73,8 @@ pub struct DurableManifest {
     pub property_spill_manifest_encoded_len: Option<u64>,
     pub property_spill_manifest_encoded_checksum: Option<u64>,
     pub property_spill_manifest_encoded_sha256: Option<Sha256Digest>,
+    pub property_projection_generation: Option<u64>,
+    pub property_projection_source_commit_epoch: Option<u64>,
     pub property_projection_manifest_encoded_len: Option<u64>,
     pub property_projection_manifest_encoded_checksum: Option<u64>,
     pub property_projection_manifest_encoded_sha256: Option<Sha256Digest>,
@@ -406,6 +408,8 @@ impl DurableManifest {
             property_spill_manifest_encoded_len: None,
             property_spill_manifest_encoded_checksum: None,
             property_spill_manifest_encoded_sha256: None,
+            property_projection_generation: None,
+            property_projection_source_commit_epoch: None,
             property_projection_manifest_encoded_len: None,
             property_projection_manifest_encoded_checksum: None,
             property_projection_manifest_encoded_sha256: None,
@@ -439,6 +443,20 @@ impl DurableManifest {
     pub fn graph_source_commit_epoch(self) -> u64 {
         self.graph_artifact_source_commit_epoch
             .unwrap_or(self.checkpoint_commit_epoch)
+    }
+
+    pub fn property_projection_generation(self) -> Option<u64> {
+        self.property_projection_generation.or_else(|| {
+            self.property_projection_manifest_encoded_len
+                .is_some()
+                .then(|| self.graph_generation())
+                .flatten()
+        })
+    }
+
+    pub fn property_projection_source_commit_epoch(self) -> u64 {
+        self.property_projection_source_commit_epoch
+            .unwrap_or_else(|| self.graph_source_commit_epoch())
     }
 
     pub fn wal_path(self, root: &Path) -> PathBuf {
@@ -533,8 +551,11 @@ impl DurableManifest {
             )?;
         }
         if self.property_projection_manifest_encoded_len.is_some() {
+            let projection_generation = self.property_projection_generation().unwrap_or(generation);
             add(
-                root.join(property_projection_manifest_generation_file(generation)),
+                root.join(property_projection_manifest_generation_file(
+                    projection_generation,
+                )),
                 crate::immutable_object::ObjectKind::CheckpointArtifact,
                 self.property_projection_manifest_encoded_len,
                 self.property_projection_manifest_encoded_sha256,
@@ -758,6 +779,36 @@ impl DurableManifest {
                 "manifest property projections require canonical segments".to_string(),
             ));
         }
+        if self.property_projection_generation.is_some()
+            != self.property_projection_source_commit_epoch.is_some()
+        {
+            return Err(HawDBError::Storage(
+                "manifest property projection generation/epoch binding is incomplete".into(),
+            ));
+        }
+        if let (Some(projection_generation), Some(projection_epoch)) = (
+            self.property_projection_generation,
+            self.property_projection_source_commit_epoch,
+        ) {
+            if self.property_projection_manifest_encoded_len.is_none() {
+                return Err(HawDBError::Storage(
+                    "manifest property projection generation/epoch requires projection metadata"
+                        .into(),
+                ));
+            }
+            let graph_generation = self.graph_generation().unwrap_or(self.checkpoint_epoch);
+            let graph_epoch = self.graph_source_commit_epoch();
+            if projection_generation == 0
+                || projection_generation < graph_generation
+                || projection_generation > self.checkpoint_epoch
+                || projection_epoch < graph_epoch
+                || projection_epoch > self.checkpoint_commit_epoch
+            {
+                return Err(HawDBError::Storage(
+                    "manifest property projection generation/epoch lies outside its canonical graph and checkpoint bounds".into(),
+                ));
+            }
+        }
         for (artifact, binding) in [
             (
                 "relational row-page",
@@ -879,6 +930,8 @@ impl DurableManifest {
                     || self.property_spill_manifest_encoded_len.is_some()
                     || self.property_spill_manifest_encoded_checksum.is_some()
                     || self.property_spill_manifest_encoded_sha256.is_some()
+                    || self.property_projection_generation.is_some()
+                    || self.property_projection_source_commit_epoch.is_some()
                     || self.property_projection_manifest_encoded_len.is_some()
                     || self.property_projection_manifest_encoded_checksum.is_some()
                     || self.property_projection_manifest_encoded_sha256.is_some()
@@ -1047,6 +1100,14 @@ impl DurableManifest {
                 ["property_spill_manifest_encoded_sha256", raw] => {
                     manifest.property_spill_manifest_encoded_sha256 =
                         parse_optional_sha256(raw, "property spill manifest encoded SHA-256")?;
+                }
+                ["property_projection_generation", raw] => {
+                    manifest.property_projection_generation =
+                        parse_optional_u64(raw, "property projection generation")?;
+                }
+                ["property_projection_source_commit_epoch", raw] => {
+                    manifest.property_projection_source_commit_epoch =
+                        parse_optional_u64(raw, "property projection source commit epoch")?;
                 }
                 ["property_projection_manifest_encoded_len", raw] => {
                     manifest.property_projection_manifest_encoded_len =
@@ -1289,6 +1350,25 @@ impl DurableManifest {
                     .into(),
             ));
         }
+        for field in [
+            "property_projection_generation",
+            "property_projection_source_commit_epoch",
+        ] {
+            if (manifest_revision >= 4) != seen_fields.contains(field) {
+                return Err(HawDBError::Storage(format!(
+                    "manifest revision {manifest_revision} has an invalid property projection field set: {field}"
+                )));
+            }
+        }
+        if manifest_revision >= 4
+            && manifest.property_projection_manifest_encoded_len.is_some()
+            && (manifest.property_projection_generation.is_none()
+                || manifest.property_projection_source_commit_epoch.is_none())
+        {
+            return Err(HawDBError::Storage(
+                "published v4 manifest requires an explicit property projection generation/epoch binding".into(),
+            ));
+        }
         manifest.relational_row_generation_artifacts = relational_row.finish_row()?;
         manifest.canonical_adjacency_generation_artifacts = canonical_adjacency.finish()?;
         if manifest_revision < 3
@@ -1442,6 +1522,17 @@ impl DurableManifest {
         body.push_str(&format!(
             "property_spill_manifest_encoded_sha256\t{}\n",
             encode_optional_sha256(self.property_spill_manifest_encoded_sha256)
+        ));
+        body.push_str(&format!(
+            "property_projection_generation\t{}\n",
+            encode_optional_u64(self.property_projection_generation())
+        ));
+        body.push_str(&format!(
+            "property_projection_source_commit_epoch\t{}\n",
+            encode_optional_u64(
+                self.property_projection_generation()
+                    .map(|_| self.property_projection_source_commit_epoch())
+            )
         ));
         body.push_str(&format!(
             "property_projection_manifest_encoded_len\t{}\n",
@@ -1683,11 +1774,11 @@ pub fn fail_next_manifest_sync_after_rename() {
 
 pub const STORAGE_VERSION: &str = "hawdb-storage-v1";
 /// Only the outer manifest advances; graph/checkpoint payload codecs remain v1.
-pub const MANIFEST_STORAGE_VERSION: &str = "hawdb-storage-v3";
+pub const MANIFEST_STORAGE_VERSION: &str = "hawdb-storage-v4";
 /// Oldest outer manifest revision readable by this binary.
 pub(crate) const MIN_SUPPORTED_MANIFEST_REVISION: u32 = 1;
 /// Outer manifest revision written by this binary (`MANIFEST_STORAGE_VERSION`).
-pub(crate) const CURRENT_MANIFEST_REVISION: u32 = 3;
+pub(crate) const CURRENT_MANIFEST_REVISION: u32 = 4;
 
 /// Validates a durable manifest's envelope (checksum, header, and `version`
 /// line) and returns its numeric `hawdb-storage-v<N>` revision without mutating
@@ -1774,6 +1865,9 @@ fn manifest_probe_integrity(error: HawDBError) -> HawDBError {
 
 fn validate_manifest_storage_version(version: &str) -> Result<u16> {
     if version == MANIFEST_STORAGE_VERSION {
+        return Ok(4);
+    }
+    if version == "hawdb-storage-v3" {
         return Ok(3);
     }
     if version == "hawdb-storage-v2" {
@@ -1789,7 +1883,7 @@ fn validate_manifest_storage_version(version: &str) -> Result<u16> {
             hawdb_core::StorageFormatError::UnsupportedVersion {
                 format,
                 found,
-                supported: 3,
+                supported: 4,
             },
         )),
         Err(error) => Err(error),

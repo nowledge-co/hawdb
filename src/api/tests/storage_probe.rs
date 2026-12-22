@@ -76,6 +76,11 @@ fn rewrite_manifest_text_revision(original: &str, target_revision: u32) -> Strin
                 || line.starts_with("graph_artifact_source_commit_epoch\t"))
         {
             continue;
+        } else if target_revision < 4
+            && (line.starts_with("property_projection_generation\t")
+                || line.starts_with("property_projection_source_commit_epoch\t"))
+        {
+            continue;
         } else {
             rewritten.push_str(line);
             rewritten.push('\n');
@@ -163,13 +168,13 @@ fn probe_succeeds_while_active_writer_holds_branch_lease_and_leaves_tree_byte_id
     assert_eq!(before, snapshot_tree(&dir));
 
     assert_eq!(probe.layout, StorageLayout::BranchProject);
-    assert_eq!(probe.manifest_revision, Some(3));
+    assert_eq!(probe.manifest_revision, Some(4));
     assert_eq!(probe.compatibility, StorageCompatibility::Current);
     assert_eq!(probe.branches.len(), 1);
     let main = probe.main_branch().unwrap();
     assert_eq!(main.name, "main");
     assert!(main.is_main);
-    assert_eq!(main.manifest_revision, 3);
+    assert_eq!(main.manifest_revision, 4);
     assert_eq!(main.compatibility, StorageCompatibility::Current);
 
     tx.commit().unwrap();
@@ -195,7 +200,7 @@ fn v1_directory_opened_without_checkpoint_stays_v1_and_upgrades_on_checkpoint_wi
     assert_eq!(probe.manifest_revision, Some(1));
     assert_eq!(
         probe.compatibility,
-        StorageCompatibility::WouldUpgrade { from: 1, to: 3 }
+        StorageCompatibility::WouldUpgrade { from: 1, to: 4 }
     );
     assert_eq!(before, snapshot_tree(&dir));
 
@@ -220,7 +225,7 @@ fn v1_directory_opened_without_checkpoint_stays_v1_and_upgrades_on_checkpoint_wi
         assert_eq!(probe.manifest_revision, Some(1));
         assert_eq!(
             probe.compatibility,
-            StorageCompatibility::WouldUpgrade { from: 1, to: 3 }
+            StorageCompatibility::WouldUpgrade { from: 1, to: 4 }
         );
     }
     assert_eq!(before, snapshot_tree(&dir));
@@ -234,14 +239,14 @@ fn v1_directory_opened_without_checkpoint_stays_v1_and_upgrades_on_checkpoint_wi
         assert_eq!(probe_while_open.manifest_revision, Some(1));
         assert_eq!(
             probe_while_open.compatibility,
-            StorageCompatibility::WouldUpgrade { from: 1, to: 3 }
+            StorageCompatibility::WouldUpgrade { from: 1, to: 4 }
         );
     }
     let probe_after_close = crate::probe_storage(&dir).unwrap();
     assert_eq!(probe_after_close.manifest_revision, Some(1));
     assert_eq!(
         probe_after_close.compatibility,
-        StorageCompatibility::WouldUpgrade { from: 1, to: 3 }
+        StorageCompatibility::WouldUpgrade { from: 1, to: 4 }
     );
 
     // Now run a checkpoint: main advances to v3 while the old v1 manifest object
@@ -286,9 +291,9 @@ fn v1_directory_opened_without_checkpoint_stays_v1_and_upgrades_on_checkpoint_wi
     let before = snapshot_tree(&dir);
     let probe = crate::probe_storage(&dir).unwrap();
     assert_eq!(probe.layout, StorageLayout::BranchProject);
-    assert_eq!(probe.manifest_revision, Some(3));
+    assert_eq!(probe.manifest_revision, Some(4));
     assert_eq!(probe.compatibility, StorageCompatibility::Current);
-    assert_eq!(probe.main_branch().unwrap().manifest_revision, 3);
+    assert_eq!(probe.main_branch().unwrap().manifest_revision, 4);
     assert_eq!(before, snapshot_tree(&dir));
 
     let _ = std::fs::remove_dir_all(&dir);
@@ -320,7 +325,7 @@ fn v2_upgraded_to_v3_with_old_v2_object_present_reports_v3_and_unreferenced_newe
     assert_eq!(probe_before_upgrade.manifest_revision, Some(2));
     assert_eq!(
         probe_before_upgrade.compatibility,
-        StorageCompatibility::WouldUpgrade { from: 2, to: 3 }
+        StorageCompatibility::WouldUpgrade { from: 2, to: 4 }
     );
 
     // Checkpoint upgrades main to v3; re-ensure v2 object stays present during probe.
@@ -336,14 +341,14 @@ fn v2_upgraded_to_v3_with_old_v2_object_present_reports_v3_and_unreferenced_newe
     );
     let before = snapshot_tree(&dir);
     let probe_after_upgrade = crate::probe_storage(&dir).unwrap();
-    assert_eq!(probe_after_upgrade.manifest_revision, Some(3));
+    assert_eq!(probe_after_upgrade.manifest_revision, Some(4));
     assert_eq!(
         probe_after_upgrade.compatibility,
         StorageCompatibility::Current
     );
     assert_eq!(
         probe_after_upgrade.main_branch().unwrap().manifest_revision,
-        3
+        4
     );
     assert_eq!(before, snapshot_tree(&dir));
 
@@ -382,7 +387,7 @@ fn probe_reports_multiple_branches_and_ignores_deleted_branch() {
     let before = snapshot_tree(&dir);
     let probe = crate::probe_storage(&dir).unwrap();
     assert_eq!(probe.layout, StorageLayout::BranchProject);
-    assert_eq!(probe.manifest_revision, Some(3));
+    assert_eq!(probe.manifest_revision, Some(4));
     assert_eq!(probe.compatibility, StorageCompatibility::Current);
     assert_eq!(probe.branches.len(), 2);
     assert!(probe.main_branch().is_some());
@@ -418,7 +423,7 @@ fn legacy_v1_directory_opened_read_only_stays_legacy_v1_and_byte_identical() {
     assert_eq!(probe.manifest_revision, Some(1));
     assert_eq!(
         probe.compatibility,
-        StorageCompatibility::WouldUpgrade { from: 1, to: 3 }
+        StorageCompatibility::WouldUpgrade { from: 1, to: 4 }
     );
     assert_eq!(before, snapshot_tree(&dir));
 
@@ -544,7 +549,7 @@ fn probe_under_concurrent_checkpoints_and_branch_lifecycle_never_reports_storage
             match crate::probe_storage(&probe_dir) {
                 Ok(probe) => {
                     assert_eq!(probe.layout, StorageLayout::BranchProject);
-                    assert_eq!(probe.manifest_revision, Some(3));
+                    assert_eq!(probe.manifest_revision, Some(4));
                     assert_eq!(probe.compatibility, StorageCompatibility::Current);
                     assert!(probe.main_branch().is_some());
                     ok_count += 1;

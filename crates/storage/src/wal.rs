@@ -713,11 +713,46 @@ pub enum WalOp {
 
 impl WalOp {
     /// Whether adjacency must be rebuilt after committing this operation.
-    /// Relationship properties count because adjacency entries may inline them.
+    /// Relationship properties count because adjacency entries may inline them;
+    /// node properties, index DDL, and constraint DDL do not.
     pub fn changes_adjacency(&self) -> bool {
         match self {
             Self::Batch(operations) => operations.iter().any(Self::changes_adjacency),
             Self::SetNodeProperty { .. } => false,
+            _ => self.changes_graph_data(),
+        }
+    }
+
+    /// Whether committing this operation changes canonical graph data,
+    /// property spill, or structural graph schema (excluding index-only and
+    /// constraint-only DDL). Note that creating an index or constraint on a
+    /// previously unknown label or relationship type still mutates the catalog,
+    /// which the catalog reuse check catches separately.
+    pub fn changes_graph_data(&self) -> bool {
+        match self {
+            Self::Batch(operations) => operations.iter().any(Self::changes_graph_data),
+            Self::CreateIndex { .. }
+            | Self::CreateCompositeIndex { .. }
+            | Self::CreateRangeIndex { .. }
+            | Self::CreateFullTextIndex { .. }
+            | Self::CreateUniqueConstraint { .. }
+            | Self::CreateNodePropertyExistsConstraint { .. }
+            | Self::CreateRelationshipUniqueConstraint { .. }
+            | Self::CreateRelationshipPropertyExistsConstraint { .. } => false,
+            _ => self.changes_graph(),
+        }
+    }
+
+    /// Whether committing this operation can change persistent property
+    /// projection contents (graph data, structural graph schema, or index DDL,
+    /// excluding constraint-only DDL).
+    pub fn changes_property_projection(&self) -> bool {
+        match self {
+            Self::Batch(operations) => operations.iter().any(Self::changes_property_projection),
+            Self::CreateUniqueConstraint { .. }
+            | Self::CreateNodePropertyExistsConstraint { .. }
+            | Self::CreateRelationshipUniqueConstraint { .. }
+            | Self::CreateRelationshipPropertyExistsConstraint { .. } => false,
             _ => self.changes_graph(),
         }
     }

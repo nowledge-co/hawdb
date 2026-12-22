@@ -308,6 +308,7 @@ impl DurableStore {
         if manifest.is_some_and(|manifest| {
             manifest.checkpoint_generation == Some(generation)
                 || manifest.graph_artifact_generation == Some(generation)
+                || manifest.property_projection_generation == Some(generation)
                 || manifest.wal_generation == generation
         }) {
             return Err(HawDBError::StorageIntegrity(format!(
@@ -401,6 +402,8 @@ impl DurableStore {
         let CheckpointManifestArtifacts {
             graph_generation,
             graph_source_commit_epoch,
+            property_projection_generation,
+            property_projection_source_commit_epoch,
             checkpoint,
             relational_checkpoint: _,
             canonical_manifest,
@@ -435,6 +438,8 @@ impl DurableStore {
                 property_spill_manifest.encoded_checksum,
             ),
             property_spill_manifest_encoded_sha256: Some(property_spill_manifest.encoded_sha256),
+            property_projection_generation: Some(property_projection_generation),
+            property_projection_source_commit_epoch: Some(property_projection_source_commit_epoch),
             property_projection_manifest_encoded_len: Some(
                 property_projection_manifest.encoded_len,
             ),
@@ -516,8 +521,14 @@ impl DurableStore {
         let generation = manifest.checkpoint_epoch;
         self.previous_graph_generation = Some(self.graph_generation());
         self.previous_adjacency_generation = Some(self.adjacency_generation());
+        self.previous_property_projection_generation = Some(self.property_projection_generation());
         self.graph_artifact_generation = manifest.graph_generation().unwrap_or(generation);
         self.graph_artifact_source_commit_epoch = manifest.graph_source_commit_epoch();
+        self.property_projection_generation = manifest.property_projection_generation();
+        self.property_projection_source_commit_epoch = manifest
+            .property_projection_manifest_encoded_len
+            .is_some()
+            .then(|| manifest.property_projection_source_commit_epoch());
         self.wal_append_file = None;
         self.wal_append_owner = None;
         self.checkpoint_path = manifest.checkpoint_path(&self.root_path);

@@ -748,6 +748,9 @@ impl GraphStore {
         // Consume the appended record's classification so it cannot outlive
         // this commit.
         let changes_graph = std::mem::take(&mut self.pending_commit_changes_graph);
+        let changes_graph_data = std::mem::take(&mut self.pending_commit_changes_graph_data);
+        let changes_property_projection =
+            std::mem::take(&mut self.pending_commit_changes_property_projection);
         let changes_adjacency = std::mem::take(&mut self.pending_commit_changes_adjacency);
         for op in ops {
             if matches!(op, WalOp::Relational { .. }) {
@@ -765,6 +768,12 @@ impl GraphStore {
         self.commit_epoch = next_commit_epoch;
         if changes_graph {
             self.graph_change_commit_epoch = next_commit_epoch;
+        }
+        if changes_graph_data {
+            self.graph_data_change_commit_epoch = next_commit_epoch;
+        }
+        if changes_property_projection {
+            self.property_projection_change_commit_epoch = next_commit_epoch;
         }
         if changes_adjacency {
             self.adjacency_change_commit_epoch = next_commit_epoch;
@@ -950,8 +959,12 @@ impl GraphStore {
         self.ensure_writes_allowed()?;
         // Only a successful append leaves a classification for its commit.
         self.pending_commit_changes_graph = false;
+        self.pending_commit_changes_graph_data = false;
+        self.pending_commit_changes_property_projection = false;
         self.pending_commit_changes_adjacency = false;
         let changes_graph = op.changes_graph();
+        let changes_graph_data = op.changes_graph_data();
+        let changes_property_projection = op.changes_property_projection();
         let changes_adjacency = op.changes_adjacency();
         let rebuild =
             search_projection_capture::projection_wal_requires_rebuild(std::slice::from_ref(op));
@@ -968,6 +981,8 @@ impl GraphStore {
         self.poison_on_storage_error(&result);
         result?;
         self.pending_commit_changes_graph = changes_graph;
+        self.pending_commit_changes_graph_data = changes_graph_data;
+        self.pending_commit_changes_property_projection = changes_property_projection;
         self.pending_commit_changes_adjacency = changes_adjacency;
         if rebuild {
             self.install_search_projection_change(
@@ -991,8 +1006,12 @@ impl GraphStore {
         self.ensure_writes_allowed()?;
         // Only a successful append leaves a classification for its commit.
         self.pending_commit_changes_graph = false;
+        self.pending_commit_changes_graph_data = false;
+        self.pending_commit_changes_property_projection = false;
         self.pending_commit_changes_adjacency = false;
         let changes_graph = ops.iter().any(WalOp::changes_graph);
+        let changes_graph_data = ops.iter().any(WalOp::changes_graph_data);
+        let changes_property_projection = ops.iter().any(WalOp::changes_property_projection);
         let changes_adjacency = prepared.as_ref().map_or_else(
             || ops.iter().any(WalOp::changes_adjacency),
             crate::wal::binary::PreparedWalBatch::changes_adjacency,
@@ -1015,6 +1034,8 @@ impl GraphStore {
         self.poison_on_storage_error(&result);
         result?;
         self.pending_commit_changes_graph = changes_graph;
+        self.pending_commit_changes_graph_data = changes_graph_data;
+        self.pending_commit_changes_property_projection = changes_property_projection;
         self.pending_commit_changes_adjacency = changes_adjacency;
         if rebuild {
             self.install_search_projection_change(

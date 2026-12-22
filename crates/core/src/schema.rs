@@ -485,18 +485,8 @@ pub struct Catalog {
 
 impl PartialEq for Catalog {
     fn eq(&self, other: &Self) -> bool {
-        self.labels_by_name == other.labels_by_name
-            && self.labels == other.labels
-            && self.rel_types_by_name == other.rel_types_by_name
-            && self.rel_types == other.rel_types
-            && self.tables_by_key == other.tables_by_key
-            && self.tables == other.tables
-            && self.properties_by_key == other.properties_by_key
-            && self.properties == other.properties
-            && self.property_indexes_by_key == other.property_indexes_by_key
-            && self.property_indexes == other.property_indexes
-            && self.composite_property_indexes_by_key == other.composite_property_indexes_by_key
-            && self.composite_property_indexes == other.composite_property_indexes
+        self.eq_excluding_indexes_and_constraints(other)
+            && self.indexes_eq(other)
             && self.constraints_by_key == other.constraints_by_key
             && self.constraints == other.constraints
     }
@@ -505,6 +495,35 @@ impl PartialEq for Catalog {
 impl Eq for Catalog {}
 
 impl Catalog {
+    /// Compares graph schema identity (labels, relationship types, tables, and
+    /// property descriptors) while ignoring secondary property indexes and
+    /// constraints. Canonical records, property spill, and adjacency depend
+    /// only on this portion of the catalog.
+    pub fn eq_excluding_indexes_and_constraints(&self, other: &Self) -> bool {
+        self.labels_by_name == other.labels_by_name
+            && self.labels == other.labels
+            && self.rel_types_by_name == other.rel_types_by_name
+            && self.rel_types == other.rel_types
+            && self.tables_by_key == other.tables_by_key
+            && self.tables == other.tables
+            && self.properties_by_key == other.properties_by_key
+            && self.properties == other.properties
+    }
+
+    /// Compares property index definitions (single-property and composite).
+    pub fn indexes_eq(&self, other: &Self) -> bool {
+        self.property_indexes_by_key == other.property_indexes_by_key
+            && self.property_indexes == other.property_indexes
+            && self.composite_property_indexes_by_key == other.composite_property_indexes_by_key
+            && self.composite_property_indexes == other.composite_property_indexes
+    }
+
+    /// Compares graph schema and index definitions while ignoring constraints.
+    /// Persistent property projections depend on indexes but not constraints.
+    pub fn eq_excluding_constraints(&self, other: &Self) -> bool {
+        self.eq_excluding_indexes_and_constraints(other) && self.indexes_eq(other)
+    }
+
     /// Monotonic process-local revision incremented on structural catalog
     /// mutations (labels, relationship types, tables, property descriptors,
     /// indexes, and constraints). Preserved across `Clone` and unchanged by

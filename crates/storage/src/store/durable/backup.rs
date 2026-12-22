@@ -224,16 +224,19 @@ impl DurableStore {
                 .map_err(HawDBError::from_storage_error)?;
         }
         if manifest.property_projection_manifest_encoded_len.is_some() {
+            let projection_generation = manifest
+                .property_projection_generation()
+                .unwrap_or(graph_generation);
             add(
                 &mut plan,
                 CheckpointArtifactFamily::PropertyProjection,
                 map_paths(vec![
-                    property_projection_artifact_generation_file(graph_generation),
+                    property_projection_artifact_generation_file(projection_generation),
                     hawdb_storage::property_projection::property_projection_descriptor_page_file(
-                        graph_generation,
+                        projection_generation,
                     ),
                     hawdb_storage::property_projection::property_projection_descriptor_root_file(
-                        graph_generation,
+                        projection_generation,
                     ),
                 ])?,
             )?;
@@ -578,26 +581,27 @@ impl DurableStore {
                 }
             }
             if self.property_projection_manifest_encoded_len.is_some() {
+                let projection_generation = self.property_projection_generation();
                 sources.insert(
-                    property_projection_artifact_generation_file(graph_generation),
+                    property_projection_artifact_generation_file(projection_generation),
                     self.root_path
                         .join(property_projection_artifact_generation_file(
-                            graph_generation,
+                            projection_generation,
                         )),
                 );
                 sources.insert(
-                    property_projection_manifest_generation_file(graph_generation),
+                    property_projection_manifest_generation_file(projection_generation),
                     self.root_path
                         .join(property_projection_manifest_generation_file(
-                            graph_generation,
+                            projection_generation,
                         )),
                 );
                 for name in [
                     hawdb_storage::property_projection::property_projection_descriptor_page_file(
-                        graph_generation,
+                        projection_generation,
                     ),
                     hawdb_storage::property_projection::property_projection_descriptor_root_file(
-                        graph_generation,
+                        projection_generation,
                     ),
                 ] {
                     sources.insert(name.clone(), self.root_path.join(name));

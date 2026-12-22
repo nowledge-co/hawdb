@@ -1787,7 +1787,7 @@ fn incompatible_storage_format_open_is_a_typed_refusal_naming_both_versions() {
     }
     let rewritten = logical_dump_support::rewrite_storage_version(
         &path,
-        "hawdb-storage-v3",
+        "hawdb-storage-v4",
         "hawdb-storage-v0",
     );
     assert_eq!(
@@ -1818,13 +1818,13 @@ fn incompatible_storage_format_open_is_a_typed_refusal_naming_both_versions() {
         HawDBError::UnsupportedStorageFormat(StorageFormatError::UnsupportedVersion {
             format: "storage manifest",
             found: 0,
-            supported: 3,
+            supported: 4,
         }),
         "{error}"
     );
-    assert!(error.to_string().contains("version 0") && error.to_string().contains("version 3"));
+    assert!(error.to_string().contains("version 0") && error.to_string().contains("version 4"));
     // The refusal changed nothing: restoring the version makes it readable.
-    logical_dump_support::rewrite_storage_version(&path, "hawdb-storage-v0", "hawdb-storage-v3");
+    logical_dump_support::rewrite_storage_version(&path, "hawdb-storage-v0", "hawdb-storage-v4");
     assert_eq!(open(&path).unwrap(), vec![vec![Value::Int(1)]]);
 }
 
