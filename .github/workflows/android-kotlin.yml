@@ -23,6 +23,10 @@ jobs:
     name: Android AAR and JVM contracts
     runs-on: ubuntu-24.04
     timeout-minutes: 120
+    # Hosted images export a different NDK, overriding both fixture and SDK defaults.
+    env:
+      ANDROID_NDK_ROOT: ""
+      ANDROID_NDK_HOME: ""
     outputs:
       sha: ${{ steps.source.outputs.sha }}
     steps:
