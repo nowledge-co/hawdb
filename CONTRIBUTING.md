@@ -93,8 +93,9 @@ observed impact rather than from the amount of code involved.
 
 ## Dependency update pull requests
 
-Dependabot checks Cargo, Python, Bazel and GitHub Actions dependencies weekly on
-Monday at 09:00 Asia/Shanghai. Minor and patch updates are grouped by ecosystem;
+Dependabot checks Cargo, Python, Bazel, GitHub Actions and the `/doc` npm
+dependencies weekly on Monday at 09:00 Asia/Shanghai. Minor and patch updates
+are grouped by ecosystem;
 major updates remain separate. Each update configuration allows at most five
 open version-update PRs. The independent Python and Cypher experiment Cargo
 workspaces have their own manifests; the root entry covers all workspace crates.
