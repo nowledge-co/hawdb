@@ -1213,6 +1213,7 @@ fn incremental_compaction_float16_hdann003_preserves_bm25_and_vector_recall() {
     let before_compact = SearchOutOfCoreReader::open(&root.0).unwrap();
     assert_eq!(before_compact.segments.len(), 2);
 
+    #[cfg(feature = "full-text-search")]
     let text_opts = SearchQueryOptions {
         limit: 50,
         offset: 0,
@@ -1221,6 +1222,7 @@ fn incremental_compaction_float16_hdann003_preserves_bm25_and_vector_recall() {
         metadata_filters: BTreeMap::new(),
         policy_epoch: None,
     };
+    #[cfg(feature = "full-text-search")]
     let bm25_before = before_compact
         .search_with_options(
             "graph index common",
@@ -1258,10 +1260,13 @@ fn incremental_compaction_float16_hdann003_preserves_bm25_and_vector_recall() {
     );
 
     // 1. Exact BM25 parity (ov@50 = 1.0000, nDCG@10 = 1.0000).
-    let bm25_after = after_compact
-        .search_with_options("graph index common", None, SearchMode::Text, text_opts)
-        .unwrap();
-    assert_eq!(ids(&bm25_after), ids(&bm25_before), "BM25 top-50 mismatch");
+    #[cfg(feature = "full-text-search")]
+    {
+        let bm25_after = after_compact
+            .search_with_options("graph index common", None, SearchMode::Text, text_opts)
+            .unwrap();
+        assert_eq!(ids(&bm25_after), ids(&bm25_before), "BM25 top-50 mismatch");
+    }
 
     // 2. Vector recall@10 matches exact search after HDANN003 incremental merge.
     let q = next_vec();
