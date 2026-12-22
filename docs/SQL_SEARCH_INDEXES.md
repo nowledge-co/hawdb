@@ -38,7 +38,9 @@ DROP SEARCH INDEX events_text;
   (`BOOLEAN`, `BIGINT`, `DECIMAL`, `TEXT`, `BYTEA`, `UUID`, `TIMESTAMP`,
   `TIMESTAMPTZ`) may be named for exact in-index pre-filtering on `=`, `IN`,
   and `IS NULL` predicates. `analyzer` is optional and defaults to
-  `cjk_ngram`; `unicode_fold` is also supported as an opt-in analyzer. Creation backfills existing
+  `cjk_ngram`; `unicode_fold` and the per-language Snowball analyzers
+  (`english`, `german`, `french`, `spanish`, `italian`, `portuguese`, `dutch`,
+  `swedish`) are also supported as opt-in analyzers. Creation backfills existing
   rows in the same transaction. The index name shares the relation namespace,
   as PostgreSQL index names do. `IF NOT EXISTS` accepts an existing search
   index of that name without comparing its definition.
@@ -230,6 +232,34 @@ deterministic Unicode normalization and diacritic/ligature folding via
   decomposed or altered.
 - `cjk_ngram` remains the default when `WITH (analyzer = ...)` is omitted and
   its output is frozen.
+
+## Language stemming analyzers
+
+Opt-in per-language Snowball analyzers add deterministic morphological stemming
+via `hawdb_core::text_analysis` while keeping Han/Kana/Hangul unigrams and
+bigrams, full-width ASCII folding, 128-byte post-stem cap (256-byte raw NFD
+accumulation cap), and pre-allocation admission/checkpoints:
+
+| Analyzer | Tag | Algorithm |
+| --- | --- | --- |
+| `english` | `3` | Snowball English (Porter2) |
+| `german` | `4` | Snowball German (includes `ß -> ss` and `ae`/`oe`/`ue` umlaut equivalence outside `qu`) |
+| `french` | `5` | Snowball French |
+| `spanish` | `6` | Snowball Spanish |
+| `italian` | `7` | Snowball Italian |
+| `portuguese` | `8` | Snowball Portuguese |
+| `dutch` | `9` | Snowball Dutch (Porter) |
+| `swedish` | `10` | Snowball Swedish |
+
+- Recognized combining marks stay attached to their active non-ideographic word
+  so Latin/Greek NFD runs (e.g. `verla\u{0308}ngern`) NFC-recompose before
+  Snowball runs, and typographic ligatures expand before stemming. Remaining
+  diacritics and ligatures fold via `fold_lowercased_char_into` afterward.
+- Language-specific orthographic rules (such as German `ae`/`oe`/`ue`) stay
+  isolated to that language's analyzer.
+- Per-language stopword lists are intentionally omitted; BM25 IDF discounts
+  common terms.
+- `cjk_ngram` (`1`, default) and `unicode_fold` (`2`) remain frozen.
 
 ## Catalog and maintenance
 
@@ -587,7 +617,8 @@ What the numbers say:
 The relational schema encoding tags the derived-relation definition: `0` none,
 `1` materialized view (unchanged layout), `2` search index (source table,
 column, analyzer tag, physical layout tag; `cjk_ngram` is analyzer `1`,
-`unicode_fold` is analyzer `2`, and the layout above is layout `3`). The engine-wide `PERSISTENT_FORMAT_VERSION`
+`unicode_fold` is analyzer `2`, `english`..`swedish` are analyzers `3`..`10`,
+and the layout above is layout `3`). The engine-wide `PERSISTENT_FORMAT_VERSION`
 advances from `1` to `2` because layout `3` refuses search indexes created with
 layouts `1` or `2`. Databases without those older search indexes remain
 readable. Individual codec versions and their strict unsupported-format

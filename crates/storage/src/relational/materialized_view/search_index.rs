@@ -86,15 +86,68 @@ pub enum SearchIndexAnalyzer {
     /// word continuation, full-width ASCII folding, and Han/Kana/Hangul
     /// unigrams and overlapping bigrams.
     UnicodeFold,
+    /// English Porter2 Snowball stemming with NFC/ligature preprocessing,
+    /// universal post-folding, and Han/Kana/Hangul unigrams/bigrams.
+    English,
+    /// German Snowball stemming (includes `ß -> ss` and `ae`/`oe`/`ue`
+    /// umlaut equivalence outside `qu`), NFC/ligature preprocessing, universal
+    /// post-folding, and Han/Kana/Hangul unigrams/bigrams.
+    German,
+    /// French Snowball stemming with NFC/ligature preprocessing, universal
+    /// post-folding, and Han/Kana/Hangul unigrams/bigrams.
+    French,
+    /// Spanish Snowball stemming with NFC/ligature preprocessing, universal
+    /// post-folding, and Han/Kana/Hangul unigrams/bigrams.
+    Spanish,
+    /// Italian Snowball stemming with NFC/ligature preprocessing, universal
+    /// post-folding, and Han/Kana/Hangul unigrams/bigrams.
+    Italian,
+    /// Portuguese Snowball stemming with NFC/ligature preprocessing, universal
+    /// post-folding, and Han/Kana/Hangul unigrams/bigrams.
+    Portuguese,
+    /// Dutch (Porter) Snowball stemming with NFC/ligature preprocessing,
+    /// universal post-folding, and Han/Kana/Hangul unigrams/bigrams.
+    Dutch,
+    /// Swedish Snowball stemming with NFC/ligature preprocessing, universal
+    /// post-folding, and Han/Kana/Hangul unigrams/bigrams.
+    Swedish,
 }
 
 impl SearchIndexAnalyzer {
     pub const DEFAULT: Self = Self::CjkNgram;
 
+    pub const fn from_language(language: SearchLanguage) -> Self {
+        match language {
+            SearchLanguage::English => Self::English,
+            SearchLanguage::German => Self::German,
+            SearchLanguage::French => Self::French,
+            SearchLanguage::Spanish => Self::Spanish,
+            SearchLanguage::Italian => Self::Italian,
+            SearchLanguage::Portuguese => Self::Portuguese,
+            SearchLanguage::Dutch => Self::Dutch,
+            SearchLanguage::Swedish => Self::Swedish,
+        }
+    }
+
+    pub const fn language(self) -> Option<SearchLanguage> {
+        match self {
+            Self::CjkNgram | Self::UnicodeFold => None,
+            Self::English => Some(SearchLanguage::English),
+            Self::German => Some(SearchLanguage::German),
+            Self::French => Some(SearchLanguage::French),
+            Self::Spanish => Some(SearchLanguage::Spanish),
+            Self::Italian => Some(SearchLanguage::Italian),
+            Self::Portuguese => Some(SearchLanguage::Portuguese),
+            Self::Dutch => Some(SearchLanguage::Dutch),
+            Self::Swedish => Some(SearchLanguage::Swedish),
+        }
+    }
+
     pub fn name(self) -> &'static str {
         match self {
             Self::CjkNgram => "cjk_ngram",
             Self::UnicodeFold => "unicode_fold",
+            _ => self.language().expect("language variant").as_str(),
         }
     }
 
@@ -104,7 +157,7 @@ impl SearchIndexAnalyzer {
         } else if name.eq_ignore_ascii_case("unicode_fold") {
             Some(Self::UnicodeFold)
         } else {
-            None
+            SearchLanguage::parse(name).map(Self::from_language)
         }
     }
 
@@ -112,6 +165,14 @@ impl SearchIndexAnalyzer {
         match self {
             Self::CjkNgram => 1,
             Self::UnicodeFold => 2,
+            Self::English => 3,
+            Self::German => 4,
+            Self::French => 5,
+            Self::Spanish => 6,
+            Self::Italian => 7,
+            Self::Portuguese => 8,
+            Self::Dutch => 9,
+            Self::Swedish => 10,
         }
     }
 
@@ -119,6 +180,14 @@ impl SearchIndexAnalyzer {
         match tag {
             1 => Some(Self::CjkNgram),
             2 => Some(Self::UnicodeFold),
+            3 => Some(Self::English),
+            4 => Some(Self::German),
+            5 => Some(Self::French),
+            6 => Some(Self::Spanish),
+            7 => Some(Self::Italian),
+            8 => Some(Self::Portuguese),
+            9 => Some(Self::Dutch),
+            10 => Some(Self::Swedish),
             _ => None,
         }
     }
@@ -253,11 +322,15 @@ pub fn is_supported_search_filter_type(scalar_type: RelationalScalarType) -> boo
 
 use hawdb_core::text_analysis::{
     fold_char_into, fold_fullwidth, is_ideographic, is_word_combining_mark,
+    stem_lowercased_word_into, SearchLanguage,
 };
 
-/// One analysis event. Words borrow a scratch buffer bounded by
-/// [`SEARCH_INDEX_MAX_TOKEN_BYTES`]; ideographic runs are streamed one
-/// character at a time, so nothing proportional to the text is buffered.
+/// One analysis event. For `cjk_ngram` and `unicode_fold`, words borrow a
+/// scratch buffer bounded by [`SEARCH_INDEX_MAX_TOKEN_BYTES`]; language
+/// stemming analyzers retain up to `SEARCH_INDEX_MAX_TOKEN_BYTES * 2` raw NFD
+/// bytes and emit only stemmed tokens within [`SEARCH_INDEX_MAX_TOKEN_BYTES`].
+/// Ideographic runs are streamed one character at a time, so nothing
+/// proportional to the text is buffered.
 enum Piece<'a> {
     Word(&'a str),
     /// An ideographic character and its predecessor in the same run.
@@ -293,6 +366,7 @@ pub const SEARCH_INDEX_ANALYSIS_CHECKPOINT_TOKENS: u64 = 4096;
 
 struct Scanner {
     word: String,
+    stemmed: String,
     /// The current word already exceeds the token bound; the rest of it is
     /// skipped instead of buffered.
     oversized: bool,
@@ -303,11 +377,20 @@ struct Scanner {
 impl Scanner {
     fn flush_word<E>(
         &mut self,
+        language: Option<SearchLanguage>,
         emit: &mut impl FnMut(Piece<'_>) -> Result<(), E>,
     ) -> Result<(), E> {
         let oversized = std::mem::take(&mut self.oversized);
         if !oversized && !self.word.is_empty() {
-            emit(Piece::Word(&self.word))?;
+            if let Some(language) = language {
+                self.stemmed.clear();
+                stem_lowercased_word_into(language, &self.word, &mut self.stemmed);
+                if !self.stemmed.is_empty() && self.stemmed.len() <= SEARCH_INDEX_MAX_TOKEN_BYTES {
+                    emit(Piece::Word(&self.stemmed))?;
+                }
+            } else {
+                emit(Piece::Word(&self.word))?;
+            }
         }
         self.word.clear();
         Ok(())
@@ -327,16 +410,23 @@ fn analyze<E>(
     text: &str,
     mut emit: impl FnMut(Piece<'_>) -> Result<(), E>,
 ) -> Result<(), E> {
-    let fold_unicode = matches!(analyzer, SearchIndexAnalyzer::UnicodeFold);
+    let language = analyzer.language();
+    let fold_unicode = matches!(analyzer, SearchIndexAnalyzer::UnicodeFold) || language.is_some();
+    let raw_word_cap = if language.is_some() {
+        SEARCH_INDEX_MAX_TOKEN_BYTES * 2
+    } else {
+        SEARCH_INDEX_MAX_TOKEN_BYTES
+    };
     let mut scanner = Scanner {
         word: String::new(),
+        stemmed: String::new(),
         oversized: false,
         previous: None,
         run: 0,
     };
     for ch in text.chars().map(fold_fullwidth) {
         if is_ideographic(ch) {
-            scanner.flush_word(&mut emit)?;
+            scanner.flush_word(language, &mut emit)?;
             emit(Piece::Ideograph {
                 previous: scanner.previous,
                 ch,
@@ -344,31 +434,41 @@ fn analyze<E>(
             scanner.previous = Some(ch);
             scanner.run = scanner.run.saturating_add(1);
         } else if fold_unicode && is_word_combining_mark(ch) {
-            // Combining marks continue an active non-ideographic word (and
-            // fold to empty); an orphan mark after whitespace or an ideograph
-            // neither starts a word nor bridges two ideographic runs.
+            // Combining marks continue an active non-ideographic word; an
+            // orphan mark after whitespace or an ideograph neither starts a
+            // word nor bridges two ideographic runs. Language analyzers retain
+            // the mark so Snowball sees NFC-recomposed characters before
+            // universal post-folding strips remaining diacritics.
             if scanner.word.is_empty() && !scanner.oversized {
                 scanner.flush_run(&mut emit)?;
+            } else if language.is_some() && !scanner.oversized {
+                scanner.word.push(ch);
+                if scanner.word.len() > raw_word_cap {
+                    scanner.oversized = true;
+                    scanner.word.clear();
+                }
             }
         } else if ch.is_alphanumeric() {
             scanner.flush_run(&mut emit)?;
             if !scanner.oversized {
-                if fold_unicode {
+                if language.is_some() {
+                    scanner.word.extend(ch.to_lowercase());
+                } else if fold_unicode {
                     fold_char_into(ch, &mut |folded| scanner.word.push(folded));
                 } else {
                     scanner.word.extend(ch.to_lowercase());
                 }
-                if scanner.word.len() > SEARCH_INDEX_MAX_TOKEN_BYTES {
+                if scanner.word.len() > raw_word_cap {
                     scanner.oversized = true;
                     scanner.word.clear();
                 }
             }
         } else {
-            scanner.flush_word(&mut emit)?;
+            scanner.flush_word(language, &mut emit)?;
             scanner.flush_run(&mut emit)?;
         }
     }
-    scanner.flush_word(&mut emit)?;
+    scanner.flush_word(language, &mut emit)?;
     scanner.flush_run(&mut emit)
 }
 
@@ -1808,5 +1908,90 @@ mod tests {
             assert!(checks < 2 * limit / search_index_term_entry_bytes("数据"));
             assert!(allocated < 4 * limit, "allocated={allocated}");
         }
+    }
+
+    #[test]
+    fn language_analyzers_stem_multilingual_text_and_preserve_nfd_and_cjk() {
+        let german =
+            SearchIndexAnalyzer::parse("GERMAN").expect("german analyzer must be supported");
+        assert_eq!(german.name(), "german");
+        assert_eq!(german.tag(), 4);
+        assert_eq!(SearchIndexAnalyzer::from_tag(4), Some(german));
+        assert_eq!(SearchIndexAnalyzer::from_tag(11), None);
+        assert_eq!(
+            german.index_tokens("Rechnung Rechnungen"),
+            ["rechnung", "rechnung"]
+        );
+        assert_eq!(
+            german.index_tokens("verlängern verla\u{0308}ngern verlangern verlaengern"),
+            ["verlang", "verlang", "verlang", "verlang"]
+        );
+        assert_eq!(
+            german.index_tokens("Straße STRAẞE Quelle"),
+            ["strass", "strass", "quell"]
+        );
+        assert_eq!(
+            german.index_tokens("数据库 がっこう 한국어"),
+            [
+                "数", "数据", "据", "据库", "库", "が", "がっ", "っ", "っこ", "こ", "こう", "う",
+                "한", "한국", "국", "국어", "어",
+            ]
+        );
+        assert_eq!(
+            german.index_tokens("\u{0308} foo \u{05B0} _\u{064B} 数\u{0308}据"),
+            ["foo", "数", "据"]
+        );
+
+        let english =
+            SearchIndexAnalyzer::parse("english").expect("english analyzer must be supported");
+        assert_eq!(english.tag(), 3);
+        assert_eq!(
+            english.index_tokens("invoice invoices ﬁles"),
+            ["invoic", "invoic", "file"]
+        );
+
+        for (tag, name, input, expected) in [
+            (5u8, "french", "facture factures", vec!["factur", "factur"]),
+            (6u8, "spanish", "factura facturas", vec!["factur", "factur"]),
+            (7u8, "italian", "fattura fatture", vec!["fattur", "fattur"]),
+            (
+                8u8,
+                "portuguese",
+                "informação informações",
+                vec!["inform", "inform"],
+            ),
+            (9u8, "dutch", "rekening rekeningen", vec!["reken", "reken"]),
+            (
+                10u8,
+                "swedish",
+                "räkningen räkning",
+                vec!["rakning", "rakning"],
+            ),
+        ] {
+            let analyzer = SearchIndexAnalyzer::parse(name).expect(name);
+            assert_eq!(analyzer.tag(), tag);
+            assert_eq!(SearchIndexAnalyzer::from_tag(tag), Some(analyzer));
+            assert_eq!(analyzer.index_tokens(input), expected, "analyzer={name}");
+        }
+
+        // Words whose stemmed output exceeds 128 bytes are dropped; NFD words
+        // whose raw UTF-8 exceeds 128 bytes (up to 256 raw bytes) but whose
+        // folded+stemmed form fits within 128 bytes are retained.
+        let long = "a".repeat(SEARCH_INDEX_MAX_TOKEN_BYTES + 1);
+        assert_eq!(german.index_tokens(&format!("a {long} b")), ["a", "b"]);
+        let nfd_exact = "a\u{0308}".repeat(80);
+        assert_eq!(german.index_tokens(&nfd_exact), vec!["a".repeat(80)]);
+        // Streamed admission checks match index_tokens.
+        let mut admitted = 0usize;
+        let (terms, length) = german
+            .document_terms::<()>("Rechnungen verla\u{0308}ngern 数据库", |bytes| {
+                admitted += bytes;
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(length, 7);
+        assert_eq!(terms.get("rechnung"), Some(&1));
+        assert_eq!(terms.get("verlang"), Some(&1));
+        assert!(admitted > 0);
     }
 }

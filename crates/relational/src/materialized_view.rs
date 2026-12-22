@@ -185,7 +185,7 @@ pub(super) fn create_search_index(
         None => SearchIndexAnalyzer::DEFAULT,
         Some(name) => SearchIndexAnalyzer::parse(name).ok_or_else(|| {
             HawDBError::Semantic(format!(
-                "unsupported search index analyzer {name}; supported: cjk_ngram, unicode_fold"
+                "unsupported search index analyzer {name}; supported: cjk_ngram, unicode_fold, english, german, french, spanish, italian, portuguese, dutch, swedish"
             ))
         })?,
     };

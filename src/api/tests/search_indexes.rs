@@ -2080,4 +2080,142 @@ fn search_index_unicode_fold_oracle_persistence_and_logical_dump() {
     std::fs::remove_dir_all(path).unwrap();
 }
 
+#[test]
+fn search_index_language_analyzers_stem_oracle_and_dump() {
+    let path = unique_test_dir("language-analyzers");
+    let expected_queries = [
+        "Rechnung",
+        "Rechnungen",
+        "verlangern",
+        "verlaengern",
+        "verlängern",
+        "verla\u{0308}ngern",
+        "strasse",
+        "Straße",
+        "Quelle",
+        "数据库",
+    ];
+    let expected_by_query;
+    {
+        let mut db = Database::open(&path).unwrap();
+        db.query_sql(SCHEMA).unwrap();
+        db.query_sql("CREATE SEARCH INDEX events_text ON events (text) WITH (analyzer = 'german')")
+            .unwrap();
+        db.query_sql("CREATE TABLE en_docs (id BIGINT PRIMARY KEY, body TEXT)")
+            .unwrap();
+        db.query_sql("CREATE SEARCH INDEX en_idx ON en_docs (body) WITH (analyzer = 'english')")
+            .unwrap();
+        db.query_sql("INSERT INTO en_docs (id, body) VALUES (1, 'Monthly invoices arrived')")
+            .unwrap();
+        let en_hits = db
+            .query_sql("SELECT id FROM text_search('en_idx', 'invoice', top_k => 5)")
+            .unwrap();
+        assert_eq!(en_hits.rows.len(), 1);
+        assert_eq!(en_hits.rows[0]["id"], Value::Int(1));
+
+        insert(&mut db, 1, "de", Some("Rechnungen für März"));
+        insert(&mut db, 2, "de", Some("Vertrag verlängern"));
+        insert(&mut db, 3, "de", Some("Frist verla\u{0308}ngern"));
+        insert(&mut db, 4, "de", Some("Berliner Straße 12"));
+        insert(&mut db, 5, "de", Some("Quelle und 数据库"));
+        for query in expected_queries {
+            let actual = search(&mut db, query, 50);
+            let mut expected =
+                ranked_oracle_with_analyzer(&mut db, SearchIndexAnalyzer::German, query, None);
+            expected.truncate(50);
+            assert_eq!(ids(&actual), ids(&expected), "query={query}");
+            for ((_, a), (_, e)) in actual.iter().zip(&expected) {
+                assert_eq!(a.to_bits(), e.to_bits(), "query={query}: {a} != {e}");
+            }
+        }
+        assert_eq!(ids(&search(&mut db, "Rechnung", 10)), [1]);
+        assert_eq!(ids(&search(&mut db, "verlaengern", 10)), [2, 3]);
+        assert_eq!(ids(&search(&mut db, "strasse", 10)), [4]);
+        assert_eq!(ids(&search(&mut db, "Quelle", 10)), [5]);
+        assert_eq!(ids(&search(&mut db, "数据库", 10)), [5]);
+        expected_by_query = expected_queries
+            .iter()
+            .map(|query| search(&mut db, query, 50))
+            .collect::<Vec<_>>();
+    }
+    for checkpoint in [false, true] {
+        let mut db = Database::open(&path).unwrap();
+        let actual = expected_queries
+            .iter()
+            .map(|query| search(&mut db, query, 50))
+            .collect::<Vec<_>>();
+        assert_eq!(actual, expected_by_query, "checkpoint={checkpoint}");
+        if !checkpoint {
+            db.checkpoint().unwrap();
+        }
+    }
+    let db = Database::open(&path).unwrap();
+    let (archive, _) = db.export_logical_dump_archive().unwrap();
+    drop(db);
+    let (mut imported, _) = Database::import_logical_dump_archive_with_config(
+        &archive,
+        crate::DatabaseConfig::default(),
+    )
+    .unwrap();
+    let imported_actual = expected_queries
+        .iter()
+        .map(|query| search(&mut imported, query, 50))
+        .collect::<Vec<_>>();
+    assert_eq!(imported_actual, expected_by_query);
+    let indexes = imported
+        .query_sql("SELECT indexdef FROM pg_indexes WHERE indexname = 'events_text'")
+        .unwrap();
+    assert_eq!(
+        indexes.rows[0]["indexdef"],
+        Value::String(
+            "CREATE SEARCH INDEX \"events_text\" ON public.\"events\" (\"text\") WITH (analyzer = 'german')"
+                .into()
+        )
+    );
+    let en_indexes = imported
+        .query_sql("SELECT indexdef FROM pg_indexes WHERE indexname = 'en_idx'")
+        .unwrap();
+    assert_eq!(
+        en_indexes.rows[0]["indexdef"],
+        Value::String(
+            "CREATE SEARCH INDEX \"en_idx\" ON public.\"en_docs\" (\"body\") WITH (analyzer = 'english')"
+                .into()
+        )
+    );
+    // Verify remaining 6 language analyzers are selectable via SQL DDL and match inflections.
+    for (lang, doc, query) in [
+        ("french", "factures mensuelles", "facture"),
+        ("spanish", "facturas mensuales", "factura"),
+        ("italian", "fatture mensili", "fattura"),
+        ("portuguese", "informações úteis", "informação"),
+        ("dutch", "maandelijkse rekeningen", "rekening"),
+        ("swedish", "nya räkningen", "räkning"),
+    ] {
+        let tbl = format!("t_{lang}");
+        let idx = format!("i_{lang}");
+        imported
+            .query_sql(&format!(
+                "CREATE TABLE {tbl} (id BIGINT PRIMARY KEY, body TEXT)"
+            ))
+            .unwrap();
+        imported
+            .query_sql(&format!(
+                "CREATE SEARCH INDEX {idx} ON {tbl} (body) WITH (analyzer = '{lang}')"
+            ))
+            .unwrap();
+        imported
+            .query_sql(&format!("INSERT INTO {tbl} (id, body) VALUES (1, '{doc}')"))
+            .unwrap();
+        let res = imported
+            .query_sql(&format!(
+                "SELECT id FROM text_search('{idx}', '{query}', top_k => 5)"
+            ))
+            .unwrap();
+        assert_eq!(res.rows.len(), 1, "lang={lang} doc={doc} query={query}");
+        assert_eq!(res.rows[0]["id"], Value::Int(1));
+    }
+    drop(imported);
+    std::fs::remove_dir_all(path).unwrap();
+}
+
 mod scan;
