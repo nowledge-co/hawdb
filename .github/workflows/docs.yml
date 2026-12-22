@@ -132,7 +132,7 @@ jobs:
           PY
 
       - name: Upload docs build artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: hawdb-docs-build
           path: doc/build
