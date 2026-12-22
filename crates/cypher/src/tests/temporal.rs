@@ -78,7 +78,8 @@ fn temporal_functions_parse_namespaces_case_insensitively() {
          duration.inDays(n.a, n.b) AS i, duration.inSeconds(n.a, n.b) AS j, \
          date.truncate('month', n.a) AS k, datetime.truncate('day', n.a) AS l, \
          localtime.truncate('hour', n.a) AS m, localdatetime.truncate('year', n.a) AS o, \
-         datetime.fromepoch(1, 2) AS p, datetime.fromepochmillis(3) AS q",
+         datetime.fromepoch(1, 2) AS p, datetime.fromepochmillis(3) AS q, \
+         DATE.BOUNDS('2024-Q3') AS r, datetime.bounds('2024-Q3', '+02:00') AS s",
     );
     let expected = [
         (TemporalFunction::Construct(TemporalKind::Date), 0),
@@ -97,6 +98,8 @@ fn temporal_functions_parse_namespaces_case_insensitively() {
         (TemporalFunction::Truncate(TemporalKind::LocalDateTime), 2),
         (TemporalFunction::DateTimeFromEpoch, 2),
         (TemporalFunction::DateTimeFromEpochMillis, 1),
+        (TemporalFunction::DateBounds, 1),
+        (TemporalFunction::DateTimeBounds, 2),
     ];
     assert_eq!(items.len(), expected.len());
     for (item, expected) in items.iter().zip(expected) {
@@ -294,6 +297,10 @@ fn temporal_syntax_errors_are_parse_errors() {
         "MATCH (n:N) RETURN duration.between(n.a) AS a",
         "MATCH (n:N) RETURN date({year: 1, year: 2}) AS a",
         "CREATE (:N {on: date.truncate('day')})",
+        "MATCH (n:N) RETURN date.bounds() AS a",
+        "MATCH (n:N) RETURN date.bounds('2024', '+02:00') AS a",
+        "MATCH (n:N) RETURN datetime.bounds() AS a",
+        "MATCH (n:N) RETURN datetime.bounds('2024', '+02:00', 'extra') AS a",
     ] {
         assert!(
             matches!(parse(query), Err(hawdb_core::HawDBError::Parse(_))),

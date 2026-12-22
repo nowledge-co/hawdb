@@ -107,6 +107,33 @@ fn write_time(time: Time, out: &mut Vec<u8>) {
     out.extend_from_slice(&time_nanos(time).to_le_bytes());
 }
 
+/// Canonical `(ce_days)` key used by per-tag `Date` segment zone maps.
+pub fn date_ce_days(date: Date) -> i32 {
+    date_days(date)
+}
+
+/// Canonical nanoseconds-of-day key used by per-tag `LocalTime` segment zone maps.
+pub fn local_time_nanos(time: Time) -> u64 {
+    time_nanos(time)
+}
+
+/// Canonical `(ce_days, nanos_of_day)` key used by per-tag `LocalDateTime` zone maps.
+pub fn local_datetime_key(value: PlainDateTime) -> (i32, u64) {
+    (date_days(value.date()), time_nanos(value.time()))
+}
+
+/// Canonical UTC `(ce_days, nanos_of_day)` key used by `DateTime` encoding and
+/// per-tag UTC zone maps. Offset is intentionally excluded; zone-map pruners
+/// must treat equal-UTC boundary blocks as potential matches.
+pub fn datetime_utc_key(value: OffsetDateTime) -> (i32, u64) {
+    // OffsetDateTime guarantees the local date's range. Its UTC date may be
+    // just outside that range at an extreme fixed offset.
+    let nanos = value.unix_timestamp_nanos();
+    let day = (nanos.div_euclid(super::NANOS_PER_DAY) + 719_163) as i32;
+    let sub = nanos.rem_euclid(super::NANOS_PER_DAY) as u64;
+    (day, sub)
+}
+
 /// Appends the payload of a temporal value and returns its kind, or returns
 /// `None` (writing nothing) for any other value.
 pub fn encode_payload(value: &Value, out: &mut Vec<u8>) -> Option<TemporalValueKind> {
@@ -118,12 +145,9 @@ pub fn encode_payload(value: &Value, out: &mut Vec<u8>) -> Option<TemporalValueK
             write_time(value.time(), out);
         }
         Value::DateTime(value) => {
-            // OffsetDateTime guarantees the local date's range. Its UTC date
-            // may be just outside that range at an extreme fixed offset.
-            let nanos = value.unix_timestamp_nanos();
-            let day = (nanos.div_euclid(super::NANOS_PER_DAY) + 719_163) as i32;
+            let (day, sub) = datetime_utc_key(*value);
             out.extend_from_slice(&day.to_le_bytes());
-            out.extend_from_slice(&(nanos.rem_euclid(super::NANOS_PER_DAY) as u64).to_le_bytes());
+            out.extend_from_slice(&sub.to_le_bytes());
             out.extend_from_slice(&value.offset().whole_seconds().to_le_bytes());
         }
         Value::Duration(duration) => {

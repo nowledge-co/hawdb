@@ -19,17 +19,21 @@ use super::types::*;
 use crate::temporal::{Date, OffsetDateTime, PlainDateTime, Time, UtcOffset, Weekday};
 
 use super::construct::DurationBuilder;
-use super::{Duration, TemporalError, TemporalResult};
+use super::{Duration, TemporalError, TemporalPrecision, TemporalResult, NANOS_PER_SECOND};
 
-fn invalid(kind: &str, input: &str) -> TemporalError {
+pub(super) fn invalid(kind: &str, input: &str) -> TemporalError {
     TemporalError::new(format!("invalid {kind} string: '{input}'"))
 }
 
-fn all_digits(input: &str) -> bool {
+pub(super) fn all_digits(input: &str) -> bool {
     !input.is_empty() && input.bytes().all(|byte| byte.is_ascii_digit())
 }
 
-fn number<T: std::str::FromStr>(input: &str, kind: &str, full: &str) -> TemporalResult<T> {
+pub(super) fn number<T: std::str::FromStr>(
+    input: &str,
+    kind: &str,
+    full: &str,
+) -> TemporalResult<T> {
     if !all_digits(input) {
         return Err(invalid(kind, full));
     }
@@ -40,6 +44,13 @@ fn number<T: std::str::FromStr>(input: &str, kind: &str, full: &str) -> Temporal
 /// `YYYYWww[D]`, `YYYY-DDD` and `YYYYDDD`. Years outside `0000..=9999`
 /// need an explicit sign.
 pub fn parse_date(input: &str) -> TemporalResult<Date> {
+    parse_date_with_precision(input, false).map(|(date, _)| date)
+}
+
+pub(super) fn parse_date_with_precision(
+    input: &str,
+    allow_quarter: bool,
+) -> TemporalResult<(Date, TemporalPrecision)> {
     let text = input.trim();
     let (negative, unsigned) = match text.as_bytes().first() {
         Some(b'+') => (false, &text[1..]),
@@ -62,24 +73,40 @@ pub fn parse_date(input: &str) -> TemporalResult<Date> {
     let (year_text, rest) = unsigned.split_at(year_len);
     let mut year: i32 = number(year_text, "date", input)?;
     if negative {
-        year = -year;
+        year = year.checked_neg().ok_or_else(|| invalid("date", input))?;
     }
-    let date = if rest.is_empty() {
-        date_from_ymd(year, 1, 1)
+    let (date, precision) = if rest.is_empty() {
+        (date_from_ymd(year, 1, 1), TemporalPrecision::Year)
     } else if let Some(rest) = rest.strip_prefix('-') {
-        parse_date_rest(year, rest, true, input)?
+        parse_date_rest(year, rest, true, allow_quarter, input)?
     } else {
-        parse_date_rest(year, rest, false, input)?
+        parse_date_rest(year, rest, false, allow_quarter, input)?
     };
-    date.ok_or_else(|| invalid("date", input))
+    date.map(|date| (date, precision))
+        .ok_or_else(|| invalid("date", input))
 }
 
 fn parse_date_rest(
     year: i32,
     rest: &str,
     extended: bool,
+    allow_quarter: bool,
     input: &str,
-) -> TemporalResult<Option<Date>> {
+) -> TemporalResult<(Option<Date>, TemporalPrecision)> {
+    if allow_quarter && let Some(quarter_text) = rest.strip_prefix(['Q', 'q']) {
+        if quarter_text.len() != 1 {
+            return Err(invalid("date", input));
+        }
+        let quarter: u32 = number(quarter_text, "date", input)?;
+        if !(1..=4).contains(&quarter) {
+            return Err(invalid("date", input));
+        }
+        let start_month = (quarter - 1) * 3 + 1;
+        return Ok((
+            date_from_ymd(year, start_month, 1),
+            TemporalPrecision::Quarter,
+        ));
+    }
     if let Some(week) = rest.strip_prefix(['W', 'w']) {
         let (week_text, day_text) = if extended {
             match week.split_once('-') {
@@ -95,32 +122,53 @@ fn parse_date_rest(
             return Err(invalid("date", input));
         }
         let week: u32 = number(week_text, "date", input)?;
-        let day: u32 = day_text
-            .map(|day| number(day, "date", input))
-            .transpose()?
-            .unwrap_or(1);
+        let Some(day_text) = day_text else {
+            return Ok((
+                date_from_iso_week(year, week, Weekday::Monday),
+                TemporalPrecision::Week,
+            ));
+        };
+        let day: u32 = number(day_text, "date", input)?;
         let weekday = weekday_from_number(day).ok_or_else(|| invalid("date", input))?;
-        return Ok(date_from_iso_week(year, week, weekday));
+        return Ok((
+            date_from_iso_week(year, week, weekday),
+            TemporalPrecision::Day,
+        ));
     }
     if extended {
         return match rest.split_once('-') {
-            Some((month, day)) if month.len() == 2 && day.len() == 2 => Ok(date_from_ymd(
-                year,
-                number(month, "date", input)?,
-                number(day, "date", input)?,
+            Some((month, day)) if month.len() == 2 && day.len() == 2 => Ok((
+                date_from_ymd(
+                    year,
+                    number(month, "date", input)?,
+                    number(day, "date", input)?,
+                ),
+                TemporalPrecision::Day,
             )),
-            None if rest.len() == 2 => Ok(date_from_ymd(year, number(rest, "date", input)?, 1)),
-            None if rest.len() == 3 => Ok(date_from_ordinal(year, number(rest, "date", input)?)),
+            None if rest.len() == 2 => Ok((
+                date_from_ymd(year, number(rest, "date", input)?, 1),
+                TemporalPrecision::Month,
+            )),
+            None if rest.len() == 3 => Ok((
+                date_from_ordinal(year, number(rest, "date", input)?),
+                TemporalPrecision::Day,
+            )),
             _ => Err(invalid("date", input)),
         };
     }
     match rest.len() {
-        4 => Ok(date_from_ymd(
-            year,
-            number(&rest[..2], "date", input)?,
-            number(&rest[2..], "date", input)?,
+        4 => Ok((
+            date_from_ymd(
+                year,
+                number(&rest[..2], "date", input)?,
+                number(&rest[2..], "date", input)?,
+            ),
+            TemporalPrecision::Day,
         )),
-        3 => Ok(date_from_ordinal(year, number(rest, "date", input)?)),
+        3 => Ok((
+            date_from_ordinal(year, number(rest, "date", input)?),
+            TemporalPrecision::Day,
+        )),
         _ => Err(invalid("date", input)),
     }
 }
@@ -145,48 +193,74 @@ pub fn parse_local_time(input: &str) -> TemporalResult<Time> {
 }
 
 fn parse_time_text(text: &str, input: &str) -> TemporalResult<Time> {
+    parse_time_with_precision(text, "time", input).map(|(time, _, _)| time)
+}
+
+pub(super) fn parse_time_with_precision(
+    text: &str,
+    kind: &str,
+    input: &str,
+) -> TemporalResult<(Time, TemporalPrecision, i128)> {
     let (clock, fraction) = match text.find(['.', ',']) {
         Some(index) => (&text[..index], Some(&text[index + 1..])),
         None => (text, None),
     };
     let fields: Vec<&str> = if clock.contains(':') {
         clock.split(':').collect()
-    } else if clock.len() % 2 == 0 && clock.len() <= 6 {
+    } else if !clock.is_empty() && clock.len() % 2 == 0 && clock.len() <= 6 {
         (0..clock.len())
             .step_by(2)
             .map(|index| &clock[index..index + 2])
             .collect()
     } else {
-        return Err(invalid("time", input));
+        return Err(invalid(kind, input));
     };
     if fields.is_empty() || fields.len() > 3 || fields.iter().any(|field| field.len() != 2) {
-        return Err(invalid("time", input));
+        return Err(invalid(kind, input));
     }
     if fraction.is_some() && fields.len() != 3 {
-        return Err(invalid("time", input));
+        return Err(invalid(kind, input));
     }
-    let hour: u32 = number(fields[0], "time", input)?;
+    let hour: u32 = number(fields[0], kind, input)?;
     let minute: u32 = fields
         .get(1)
-        .map(|field| number(field, "time", input))
+        .map(|field| number(field, kind, input))
         .transpose()?
         .unwrap_or(0);
     let second: u32 = fields
         .get(2)
-        .map(|field| number(field, "time", input))
-        .transpose()?
-        .unwrap_or(0);
-    let nanos = fraction
-        .map(|fraction| parse_fraction(fraction, input))
+        .map(|field| number(field, kind, input))
         .transpose()?
         .unwrap_or(0);
     if second > 59 {
-        return Err(invalid("time", input));
+        return Err(invalid(kind, input));
     }
-    time_from_hms_nano(hour, minute, second, nanos).ok_or_else(|| invalid("time", input))
+    let (nanos, precision, step_nanos) = match fraction {
+        Some(fraction) => {
+            if fraction.is_empty() || fraction.len() > 9 || !all_digits(fraction) {
+                return Err(invalid(kind, input));
+            }
+            let nanos = parse_fraction(fraction, input).map_err(|_| invalid(kind, input))?;
+            let step = 10_i128.pow(9 - fraction.len() as u32);
+            let precision = match fraction.len() {
+                1..=3 => TemporalPrecision::Millisecond,
+                4..=6 => TemporalPrecision::Microsecond,
+                _ => TemporalPrecision::Nanosecond,
+            };
+            (nanos, precision, step)
+        }
+        None => match fields.len() {
+            1 => (0, TemporalPrecision::Hour, 3_600 * NANOS_PER_SECOND),
+            2 => (0, TemporalPrecision::Minute, 60 * NANOS_PER_SECOND),
+            _ => (0, TemporalPrecision::Second, NANOS_PER_SECOND),
+        },
+    };
+    let time =
+        time_from_hms_nano(hour, minute, second, nanos).ok_or_else(|| invalid(kind, input))?;
+    Ok((time, precision, step_nanos))
 }
 
-fn parse_fraction(fraction: &str, input: &str) -> TemporalResult<u32> {
+pub(super) fn parse_fraction(fraction: &str, input: &str) -> TemporalResult<u32> {
     if fraction.is_empty() || fraction.len() > 9 || !all_digits(fraction) {
         return Err(invalid("time", input));
     }
@@ -197,7 +271,7 @@ fn parse_fraction(fraction: &str, input: &str) -> TemporalResult<u32> {
     Ok(nanos)
 }
 
-fn split_date_time<'a>(
+pub(super) fn split_date_time<'a>(
     text: &'a str,
     input: &str,
     kind: &str,
@@ -255,7 +329,7 @@ pub fn parse_datetime(input: &str) -> TemporalResult<OffsetDateTime> {
     super::construct::attach(date.with_time(time), offset).ok_or_else(|| invalid("datetime", input))
 }
 
-fn split_offset(time: &str) -> (&str, Option<&str>) {
+pub(super) fn split_offset(time: &str) -> (&str, Option<&str>) {
     match time.find(['Z', 'z', '+', '-']) {
         Some(index) => (&time[..index], Some(&time[index..])),
         None => (time, None),

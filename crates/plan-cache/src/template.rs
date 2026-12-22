@@ -568,6 +568,54 @@ fn folded_predicate_parameters(statement: &cypher::Statement) -> BTreeSet<String
             | cypher::ValueExpressionKind::CurrentTimestamp => {}
         }
     }
+    fn collect_temporal_scalar(scalar: &cypher::ScalarExpression, exact: &mut BTreeSet<String>) {
+        use cypher::ScalarExpressionKind as S;
+        match &scalar.kind {
+            S::TemporalFunction { arguments, .. } => {
+                for argument in arguments {
+                    collect_scalar_params(argument, exact);
+                }
+            }
+            S::PropertyAccess { expression, .. } => collect_temporal_scalar(expression, exact),
+            S::Binary { left, right, .. } => {
+                collect_temporal_scalar(left, exact);
+                collect_temporal_scalar(right, exact);
+            }
+            S::MapLiteral(entries) => {
+                for (_, value) in entries {
+                    collect_temporal_scalar(value, exact);
+                }
+            }
+            _ => {}
+        }
+    }
+    fn collect_scalar_params(scalar: &cypher::ScalarExpression, exact: &mut BTreeSet<String>) {
+        use cypher::ScalarExpressionKind as S;
+        match &scalar.kind {
+            S::Value(value) => collect_value(value, exact),
+            S::TemporalFunction { arguments, .. } => {
+                for argument in arguments {
+                    collect_scalar_params(argument, exact);
+                }
+            }
+            S::PropertyAccess { expression, .. } => collect_scalar_params(expression, exact),
+            S::Binary { left, right, .. } => {
+                collect_scalar_params(left, exact);
+                collect_scalar_params(right, exact);
+            }
+            S::MapLiteral(entries) => {
+                for (_, value) in entries {
+                    collect_scalar_params(value, exact);
+                }
+            }
+            S::List(items) => {
+                for item in items {
+                    collect_scalar_params(item, exact);
+                }
+            }
+            _ => {}
+        }
+    }
     fn collect_predicate(predicate: &cypher::PropertyPredicate, exact: &mut BTreeSet<String>) {
         use cypher::PropertyPredicate as P;
         match predicate {
@@ -584,6 +632,13 @@ fn folded_predicate_parameters(statement: &cypher::Statement) -> BTreeSet<String
             P::ExpressionRegexMatch { pattern, .. } | P::RegexMatch { pattern, .. } => {
                 collect_value(pattern, exact);
             }
+            P::ExpressionEq { expression, value }
+            | P::ExpressionCompare {
+                expression, value, ..
+            } => {
+                collect_temporal_scalar(expression, exact);
+                collect_temporal_scalar(value, exact);
+            }
             P::RelationshipExists { .. }
             | P::BoundRelationshipExists { .. }
             | P::IdEq { .. }
@@ -593,9 +648,7 @@ fn folded_predicate_parameters(statement: &cypher::Statement) -> BTreeSet<String
             | P::Eq { .. }
             | P::NotEq { .. }
             | P::Compare { .. }
-            | P::ExpressionEq { .. }
             | P::ExpressionNotEq { .. }
-            | P::ExpressionCompare { .. }
             | P::ExpressionContains { .. }
             | P::ExpressionIn { .. }
             | P::ListContains { .. }
