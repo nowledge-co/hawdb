@@ -638,3 +638,144 @@ fn partial_cache_residency_bounds_full_block_reads_as_frame_count_grows() {
         fs::remove_dir_all(root).unwrap();
     }
 }
+
+#[test]
+fn shared_posting_cache_reuses_blocks_resists_scans_and_evicts_cold() {
+    let root = projection_root("shared-posting-cache-lru");
+    let _ = fs::remove_dir_all(&root);
+    fs::create_dir_all(&root).unwrap();
+    let analyzer = SearchAnalyzerLexicon::default();
+    let documents: Vec<_> = (0..80usize)
+        .map(|doc_id| {
+            document(
+                &format!("doc-{doc_id:03}"),
+                "",
+                &format!("tok{doc_id:03} shared"),
+            )
+        })
+        .collect();
+    let config = LexicalProjectionConfig {
+        target_block_bytes: NonZeroU64::new(256).unwrap(),
+        max_block_bytes: NonZeroU64::new(512 * 1024).unwrap(),
+        ..Default::default()
+    };
+    let reader = LexicalProjectionWriter::new(config)
+        .write(&root, 1, None, 11, 13, documents.iter(), &analyzer)
+        .unwrap();
+    let posting_blocks: Vec<_> = reader
+        .manifest
+        .blocks
+        .iter()
+        .filter(|b| b.kind == BlockKind::Postings)
+        .collect();
+    assert!(
+        posting_blocks.len() >= 3,
+        "expected >= 3 posting blocks, got {}",
+        posting_blocks.len()
+    );
+    let b0 = posting_blocks[0];
+    let b1 = posting_blocks[1];
+    let b2 = posting_blocks[2];
+
+    let shared = SharedPostingBlockCache::new(16 * 1024 * 1024);
+
+    // Query 1 populates b0 and b1.
+    let q1 = PostingBlockCache::new_with_shared(16 * 1024 * 1024, Some(shared.clone()));
+    let mut buf1 = PostingReadBuffer::default();
+    let (_, bytes0, shared0) = buf1
+        .read_cached_with_sharing(&reader, b0, None, Some(&q1), None)
+        .unwrap();
+    assert!(
+        bytes0 > 0 && shared0,
+        "first read loads from disk and populates shared cache"
+    );
+    let mut buf1b = PostingReadBuffer::default();
+    let (_, bytes1, shared1) = buf1b
+        .read_cached_with_sharing(&reader, b1, None, Some(&q1), None)
+        .unwrap();
+    assert!(
+        bytes1 > 0 && shared1,
+        "first read loads from disk and populates shared cache"
+    );
+    drop(q1);
+
+    // Query 2 must hit both b0 and b1 from the shared cache with zero reads.
+    let q2 = PostingBlockCache::new_with_shared(16 * 1024 * 1024, Some(shared.clone()));
+    let mut buf2 = PostingReadBuffer::default();
+    let (_, hit0_bytes, hit0_shared) = buf2
+        .read_cached_with_sharing(&reader, b0, None, Some(&q2), None)
+        .unwrap();
+    assert_eq!(hit0_bytes, 0);
+    assert!(hit0_shared);
+    let mut buf2b = PostingReadBuffer::default();
+    let (_, hit1_bytes, hit1_shared) = buf2b
+        .read_cached_with_sharing(&reader, b1, None, Some(&q2), None)
+        .unwrap();
+    assert_eq!(hit1_bytes, 0);
+    assert!(hit1_shared);
+    let snap = shared.snapshot();
+    assert_eq!(snap.hits, 2);
+    assert_eq!(snap.misses, 2);
+    assert_eq!(snap.entry_count, 2);
+    assert!(snap.used_bytes > 0 && snap.used_bytes <= snap.limit_bytes);
+
+    // Now test strict byte cap + scan-resistant frequency-gated eviction:
+    // size cap to hold b0 + b1 but not b2.
+    let cap_two = snap.used_bytes;
+    let bounded = SharedPostingBlockCache::new(cap_two);
+    let q3 = PostingBlockCache::new_with_shared(16 * 1024 * 1024, Some(bounded.clone()));
+    let mut tmp = PostingReadBuffer::default();
+    tmp.read_cached_with_sharing(&reader, b0, None, Some(&q3), None)
+        .unwrap();
+    let mut tmp2 = PostingReadBuffer::default();
+    tmp2.read_cached_with_sharing(&reader, b1, None, Some(&q3), None)
+        .unwrap();
+    // Touch b0 so b1 is LRU with lower hit count.
+    let mut touch = PostingReadBuffer::default();
+    let (_, tb, ts) = touch
+        .read_cached_with_sharing(&reader, b0, None, Some(&q3), None)
+        .unwrap();
+    assert_eq!(tb, 0);
+    assert!(ts);
+    // First-time miss for b2 (scan noise) must NOT evict resident b0 or b1.
+    let mut scan_miss = PostingReadBuffer::default();
+    let (_, sm_bytes, sm_shared) = scan_miss
+        .read_cached_with_sharing(&reader, b2, None, Some(&q3), None)
+        .unwrap();
+    assert!(sm_bytes > 0);
+    assert!(
+        !sm_shared,
+        "one-hit scan miss should be rejected instead of thrashing resident blocks"
+    );
+    assert_eq!(bounded.snapshot().evictions, 0);
+
+    // Repeated misses for b2 promote it above b1 (hits=1) while keeping hotter b0.
+    for _ in 0..3 {
+        let mut hot = PostingReadBuffer::default();
+        hot.read_cached_with_sharing(&reader, b2, None, Some(&q3), None)
+            .unwrap();
+    }
+    let bsnap = bounded.snapshot();
+    assert!(bsnap.used_bytes <= bsnap.limit_bytes);
+    assert!(bsnap.evictions >= 1);
+
+    let mut verify = PostingReadBuffer::default();
+    let (_, b2_after_bytes, b2_after_shared) = verify
+        .read_cached_with_sharing(&reader, b2, None, Some(&q3), None)
+        .unwrap();
+    assert_eq!(b2_after_bytes, 0, "promoted hot b2 should now be cached");
+    assert!(b2_after_shared);
+
+    // Disabled (limit=0) cache never retains entries.
+    let disabled = SharedPostingBlockCache::new(0);
+    let q_off = PostingBlockCache::new_with_shared(16 * 1024 * 1024, Some(disabled.clone()));
+    let mut buf_off = PostingReadBuffer::default();
+    buf_off
+        .read_cached_with_sharing(&reader, b0, None, Some(&q_off), None)
+        .unwrap();
+    assert_eq!(disabled.snapshot().entry_count, 0);
+    assert_eq!(disabled.snapshot().used_bytes, 0);
+
+    drop(reader);
+    fs::remove_dir_all(root).unwrap();
+}

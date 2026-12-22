@@ -791,7 +791,15 @@ fn assert_candidate_parity(
         full.result.filtered_document_count
     );
     assert_eq!(candidates.result.candidate_set, full.result.candidate_set);
-    assert_eq!(candidates.result.retrievers, full.result.retrievers);
+    let mut candidate_retrievers = candidates.result.retrievers.clone();
+    let mut full_retrievers = full.result.retrievers.clone();
+    for (candidate_r, full_r) in candidate_retrievers.iter_mut().zip(&mut full_retrievers) {
+        // Shared posting block cache turns repeat lexical reads into 0-byte hits.
+        assert!(candidate_r.posting_bytes_read <= full_r.posting_bytes_read);
+        candidate_r.posting_bytes_read = 0;
+        full_r.posting_bytes_read = 0;
+    }
+    assert_eq!(candidate_retrievers, full_retrievers);
     assert_eq!(candidates.result.truncated, full.result.truncated);
     assert_eq!(
         candidates.result.truncation_reasons,

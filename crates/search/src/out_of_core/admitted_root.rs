@@ -484,6 +484,7 @@ pub(super) fn open(context: OpenContext<'_, '_>) -> Result<OpenedRoot> {
     )?;
     drop(capture);
     let content_cache_bytes = config.content_cache_bytes;
+    let posting_cache_limit = super::posting_cache_bytes(&config);
     Ok(OpenedRoot {
         stationary_immutable: stationary.is_some(),
         _native_custody: native_custody,
@@ -500,6 +501,9 @@ pub(super) fn open(context: OpenContext<'_, '_>) -> Result<OpenedRoot> {
             lexical_term_policy,
             runtime_capabilities: crate::compiled_runtime_capabilities(),
             content_cache: super::content_blocks::ContentCache::new(content_cache_bytes),
+            posting_cache: crate::lexical_projection::SharedPostingBlockCache::new(
+                posting_cache_limit,
+            ),
             fd_pool,
             root_identity,
             _serving_access: serving_access,
