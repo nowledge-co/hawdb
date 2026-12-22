@@ -465,13 +465,13 @@ fn probe_storage_reports_missing_live_writer_and_damage_without_writing() {
     let report = probe_storage(&db_path).unwrap();
     assert_eq!(before, snapshot_tree(&db_path));
     assert_eq!(report["layout"], "branch_project");
-    assert_eq!(report["manifest_revision"], 3);
+    assert_eq!(report["manifest_revision"], 4);
     assert_eq!(report["compatibility"], json!({ "status": "current" }));
     let branches = report["branches"].as_array().unwrap();
     assert_eq!(branches.len(), 1);
     assert_eq!(branches[0]["name"], "main");
     assert_eq!(branches[0]["is_main"], true);
-    assert_eq!(branches[0]["manifest_revision"], 3);
+    assert_eq!(branches[0]["manifest_revision"], 4);
     assert_eq!(branches[0]["compatibility"], json!({ "status": "current" }));
     unsafe { hawdb_close(db) };
 

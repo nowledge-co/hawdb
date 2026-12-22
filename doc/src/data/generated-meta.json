@@ -7,7 +7,7 @@
   "description": "An embedded Rust graph database for local data-plane workloads",
   "repository": "https://github.com/nowledge-co/hawdb",
   "homepage": "https://hawdb.ai",
-  "persistentFormatVersion": 10,
+  "persistentFormatVersion": 11,
   "defaultFeatures": [
     "background-maintenance",
     "full-text-search",

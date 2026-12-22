@@ -55,6 +55,8 @@ fn published() -> DurableManifest {
         property_spill_manifest_encoded_len: Some(401),
         property_spill_manifest_encoded_checksum: Some(402),
         property_spill_manifest_encoded_sha256: Some(digest(5)),
+        property_projection_generation: None,
+        property_projection_source_commit_epoch: None,
         property_projection_manifest_encoded_len: Some(501),
         property_projection_manifest_encoded_checksum: Some(502),
         property_projection_manifest_encoded_sha256: Some(digest(6)),
@@ -166,7 +168,13 @@ fn rejected(text: &str) -> String {
 // outer manifest. Payload fields must remain byte-for-byte identical.
 fn legacy_fields(text: &str) -> Vec<(String, String)> {
     let mut entries = fields(text);
-    entries.retain(|(key, _)| !key.starts_with("graph_artifact_"));
+    entries.retain(|(key, _)| {
+        !key.starts_with("graph_artifact_")
+            && !matches!(
+                key.as_str(),
+                "property_projection_generation" | "property_projection_source_commit_epoch"
+            )
+    });
     replace(&mut entries, "version", STORAGE_VERSION);
     entries
 }
@@ -224,6 +232,8 @@ fn versioned_graph_binding_round_trip_and_old_reader_refusal() {
     let mut carried = published();
     carried.graph_artifact_generation = Some(3);
     carried.graph_artifact_source_commit_epoch = Some(20);
+    carried.property_projection_generation = Some(3);
+    carried.property_projection_source_commit_epoch = Some(20);
     let adjacency = carried
         .canonical_adjacency_generation_artifacts
         .as_mut()
@@ -232,7 +242,7 @@ fn versioned_graph_binding_round_trip_and_old_reader_refusal() {
     adjacency.source_commit_epoch = 20;
     carried.validate().unwrap();
     let encoded = carried.encode();
-    assert_eq!(encoded.lines().nth(1), Some("version\thawdb-storage-v3"));
+    assert_eq!(encoded.lines().nth(1), Some("version\thawdb-storage-v4"));
     // The old v1 validator rejects this version before any v2-only field.
     assert!(matches!(
         validate_storage_version(MANIFEST_STORAGE_VERSION),
@@ -273,13 +283,13 @@ fn versioned_graph_binding_round_trip_and_old_reader_refusal() {
     replace(&mut legacy_with_new_fields, "version", STORAGE_VERSION);
     rejected(&frame(&legacy_with_new_fields));
     let mut future = fields(&encoded);
-    replace(&mut future, "version", "hawdb-storage-v4");
+    replace(&mut future, "version", "hawdb-storage-v5");
     assert!(matches!(
         DurableManifest::decode(&frame(&future)),
         Err(HawDBError::UnsupportedStorageFormat(
             hawdb_core::StorageFormatError::UnsupportedVersion {
-                found: 4,
-                supported: 3,
+                found: 5,
+                supported: 4,
                 ..
             }
         ))
@@ -464,7 +474,7 @@ fn compatibility_defaults_and_checksum_guards_remain_exact() {
         HawDBError::UnsupportedStorageFormat(hawdb_core::StorageFormatError::UnsupportedVersion {
             format: "storage manifest",
             found: 0,
-            supported: 3,
+            supported: 4,
         })
     );
     let mut malformed = fields(PUBLISHED);
@@ -634,10 +644,17 @@ fn independent_adjacency_origin_keeps_checkpoint_replay_boundary() {
         replace(&mut legacy, "version", version);
         rejected(&frame(&legacy));
     }
-    // An older uniform v2 bundle remains readable; it cannot express mixed origins.
-    let uniform = published()
-        .encode()
-        .replace(MANIFEST_STORAGE_VERSION, "hawdb-storage-v2");
+    // An older uniform v2 or v3 bundle remains readable when newer-revision fields are omitted.
+    let mut uniform_v3 = fields(&published().encode());
+    replace(&mut uniform_v3, "version", "hawdb-storage-v3");
+    uniform_v3.retain(|(key, _)| {
+        !matches!(
+            key.as_str(),
+            "property_projection_generation" | "property_projection_source_commit_epoch"
+        )
+    });
+    DurableManifest::decode(&frame(&uniform_v3)).unwrap();
+    let uniform = frame(&uniform_v3).replace("hawdb-storage-v3", "hawdb-storage-v2");
     let body = uniform.rsplit_once("checksum\t").unwrap().0;
     let uniform = format!("{body}checksum\t{}\n", checksum_bytes(body.as_bytes()));
     DurableManifest::decode(&uniform).unwrap();
@@ -699,4 +716,71 @@ fn rejects_incomplete_or_invalid_block_manifest_bindings() {
         Some((BLOCK_MANIFEST_HEADER_BYTES + BLOCK_MANIFEST_DIGEST_BYTES) as u64);
     zero_digest.checkpoint_block_manifest_encoded_sha256 = Some(digest(0));
     assert!(zero_digest.validate().is_err());
+}
+
+#[test]
+fn independent_property_projection_origin_round_trips_and_validates_bounds() {
+    let mut manifest = published();
+    manifest.graph_artifact_generation = Some(3);
+    manifest.graph_artifact_source_commit_epoch = Some(20);
+    let adjacency = manifest
+        .canonical_adjacency_generation_artifacts
+        .as_mut()
+        .unwrap();
+    adjacency.generation = 2;
+    adjacency.source_commit_epoch = 15;
+    manifest.property_projection_generation = Some(5);
+    manifest.property_projection_source_commit_epoch = Some(30);
+    manifest.validate().unwrap();
+    let encoded = manifest.encode();
+    let decoded = DurableManifest::decode(&encoded).unwrap();
+    assert_eq!(decoded.graph_generation(), Some(3));
+    assert_eq!(decoded.graph_source_commit_epoch(), 20);
+    assert_eq!(
+        decoded
+            .canonical_adjacency_generation_artifacts
+            .unwrap()
+            .generation,
+        2
+    );
+    assert_eq!(decoded.property_projection_generation(), Some(5));
+    assert_eq!(decoded.property_projection_source_commit_epoch(), 30);
+    assert_eq!(decoded.checkpoint_epoch, 7);
+    assert_eq!(decoded.checkpoint_commit_epoch, 42);
+
+    // Out-of-bounds, incomplete, or mismatched-version bindings must fail closed.
+    for (field, value) in [
+        ("property_projection_generation", "0"),
+        ("property_projection_generation", "2"),
+        ("property_projection_generation", "8"),
+        ("property_projection_source_commit_epoch", "19"),
+        ("property_projection_source_commit_epoch", "43"),
+        ("property_projection_generation", "none"),
+        ("property_projection_source_commit_epoch", "none"),
+    ] {
+        let mut invalid = fields(&encoded);
+        replace(&mut invalid, field, value);
+        rejected(&frame(&invalid));
+    }
+    for version in [STORAGE_VERSION, "hawdb-storage-v2", "hawdb-storage-v3"] {
+        let mut legacy = fields(&encoded);
+        replace(&mut legacy, "version", version);
+        rejected(&frame(&legacy));
+    }
+    // Intact v3 manifests without v4 fields remain readable and default to the graph bundle origin.
+    let mut v3 = fields(&published().encode());
+    replace(&mut v3, "version", "hawdb-storage-v3");
+    replace(&mut v3, "graph_artifact_generation", "3");
+    replace(&mut v3, "graph_artifact_source_commit_epoch", "20");
+    replace(&mut v3, "canonical_adjacency_generation", "2");
+    replace(&mut v3, "canonical_adjacency_source_commit_epoch", "15");
+    v3.retain(|(key, _)| {
+        !matches!(
+            key.as_str(),
+            "property_projection_generation" | "property_projection_source_commit_epoch"
+        )
+    });
+    let decoded_v3 = DurableManifest::decode(&frame(&v3)).unwrap();
+    assert_eq!(decoded_v3.property_projection_generation(), Some(3));
+    assert_eq!(decoded_v3.property_projection_source_commit_epoch(), 20);
 }

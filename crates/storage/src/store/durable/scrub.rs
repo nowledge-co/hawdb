@@ -585,7 +585,7 @@ impl DurableStore {
             manifest.property_projection_manifest_encoded_sha256,
         ) {
             let generation = manifest
-                .graph_generation()
+                .property_projection_generation()
                 .expect("validated property projection metadata has a checkpoint generation");
             let manifest_path = self
                 .root_path

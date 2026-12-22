@@ -25,20 +25,23 @@ pub use hawdb_storage_contracts::read_view::*;
 pub struct PublishedReadView {
     visible_commit_epoch: u64,
     checkpoint_commit_epoch: Option<u64>,
-    physical_generation: Option<ManifestGeneration>,
-    // Both origins exist exactly when the physical checkpoint exists. Store
-    // their values without repeating its presence bit in every reader pin.
+    // Present exactly when `checkpoint_commit_epoch` is `Some`. Packing the
+    // shared presence bit keeps the pin at 56 bytes on 64-bit targets.
+    physical_generation: u64,
     graph_generation: u64,
     adjacency_generation: u64,
+    property_projection_generation: u64,
 }
 
-/// Checkpoint, canonical graph and adjacency bases retained by live readers.
-/// Separate families avoid retaining unrelated files at an adjacency origin.
+/// Checkpoint, canonical graph, adjacency, and property-projection bases
+/// retained by live readers. Separate families avoid retaining unrelated files
+/// at an independently carried origin.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct PhysicalGenerationPins {
     checkpoints: std::collections::BTreeSet<u64>,
     graphs: std::collections::BTreeSet<u64>,
     adjacencies: std::collections::BTreeSet<u64>,
+    property_projections: std::collections::BTreeSet<u64>,
     branch_wals: std::collections::BTreeSet<u64>,
 }
 
@@ -52,6 +55,10 @@ impl PhysicalGenerationPins {
 
     pub(crate) fn adjacency_generations(&self) -> &std::collections::BTreeSet<u64> {
         &self.adjacencies
+    }
+
+    pub(crate) fn property_projection_generations(&self) -> &std::collections::BTreeSet<u64> {
+        &self.property_projections
     }
 
     pub(crate) fn retains_branch_wal(&self, generation: u64) -> bool {
@@ -71,11 +78,15 @@ impl PhysicalGenerationPins {
         let mut pins = Self::default();
         for view in views {
             pins.checkpoints
-                .extend(view.physical_generation.map(|generation| generation.0));
+                .extend(view.physical_generation().map(|generation| generation.0));
             pins.graphs
                 .extend(view.graph_generation().map(|generation| generation.0));
             pins.adjacencies
                 .extend(view.adjacency_generation().map(|generation| generation.0));
+            pins.property_projections.extend(
+                view.property_projection_generation()
+                    .map(|generation| generation.0),
+            );
         }
         pins
     }
@@ -97,45 +108,75 @@ impl PublishedReadView {
             checkpoint_commit_epoch.is_none_or(|epoch| epoch <= visible_commit_epoch),
             "checkpoint commit epoch must not exceed the visible commit epoch"
         );
+        let generation = physical_generation.map_or(0, |generation| generation.0);
         Self {
             visible_commit_epoch,
             checkpoint_commit_epoch,
-            physical_generation,
-            graph_generation: physical_generation.map_or(0, |generation| generation.0),
-            adjacency_generation: physical_generation.map_or(0, |generation| generation.0),
+            physical_generation: generation,
+            graph_generation: generation,
+            adjacency_generation: generation,
+            property_projection_generation: generation,
         }
     }
 
     #[doc(hidden)]
     pub fn with_graph_generation(mut self, generation: Option<ManifestGeneration>) -> Self {
-        debug_assert_eq!(self.physical_generation.is_some(), generation.is_some());
+        debug_assert_eq!(self.checkpoint_commit_epoch.is_some(), generation.is_some());
         self.graph_generation = generation.map_or(0, |generation| generation.0);
         self.adjacency_generation = self.graph_generation;
+        self.property_projection_generation = self.graph_generation;
         self
     }
 
     #[doc(hidden)]
     pub fn with_adjacency_generation(mut self, generation: Option<ManifestGeneration>) -> Self {
-        debug_assert_eq!(self.physical_generation.is_some(), generation.is_some());
+        debug_assert_eq!(self.checkpoint_commit_epoch.is_some(), generation.is_some());
         self.adjacency_generation = generation.map_or(0, |generation| generation.0);
+        self
+    }
+
+    #[doc(hidden)]
+    pub fn with_property_projection_generation(
+        mut self,
+        generation: Option<ManifestGeneration>,
+    ) -> Self {
+        debug_assert_eq!(self.checkpoint_commit_epoch.is_some(), generation.is_some());
+        self.property_projection_generation = generation.map_or(0, |generation| generation.0);
         self
     }
 
     /// Adjacency origin retained independently from the canonical graph bundle.
     pub const fn adjacency_generation(self) -> Option<ManifestGeneration> {
-        match self.physical_generation {
+        match self.checkpoint_commit_epoch {
             Some(_) => Some(ManifestGeneration(self.adjacency_generation)),
+            None => None,
+        }
+    }
+
+    /// Property projection origin retained independently from canonical data.
+    pub const fn property_projection_generation(self) -> Option<ManifestGeneration> {
+        match self.checkpoint_commit_epoch {
+            Some(_) => Some(ManifestGeneration(self.property_projection_generation)),
             None => None,
         }
     }
 
     /// All physical bases that must remain alive for this read.
     pub fn physical_generations(self) -> impl Iterator<Item = ManifestGeneration> {
+        let physical = self.physical_generation();
+        let graph = self.graph_generation();
+        let adjacency = self.adjacency_generation();
+        let projection = self.property_projection_generation();
         [
-            self.physical_generation,
-            self.graph_generation(),
-            self.adjacency_generation()
-                .filter(|generation| Some(*generation) != self.graph_generation()),
+            physical,
+            graph.filter(|generation| Some(*generation) != physical),
+            adjacency
+                .filter(|generation| Some(*generation) != physical && Some(*generation) != graph),
+            projection.filter(|generation| {
+                Some(*generation) != physical
+                    && Some(*generation) != graph
+                    && Some(*generation) != adjacency
+            }),
         ]
         .into_iter()
         .flatten()
@@ -150,13 +191,16 @@ impl PublishedReadView {
     }
 
     pub const fn physical_generation(self) -> Option<ManifestGeneration> {
-        self.physical_generation
+        match self.checkpoint_commit_epoch {
+            Some(_) => Some(ManifestGeneration(self.physical_generation)),
+            None => None,
+        }
     }
 
     /// Graph bundle retained by this view, which may precede the checkpoint
     /// generation when a checkpoint carries unchanged graph artifacts.
     pub const fn graph_generation(self) -> Option<ManifestGeneration> {
-        match self.physical_generation {
+        match self.checkpoint_commit_epoch {
             Some(_) => Some(ManifestGeneration(self.graph_generation)),
             None => None,
         }
@@ -187,9 +231,13 @@ impl std::fmt::Debug for PublishedReadView {
             .debug_struct("PublishedReadView")
             .field("visible_commit_epoch", &self.visible_commit_epoch)
             .field("checkpoint_commit_epoch", &self.checkpoint_commit_epoch)
-            .field("physical_generation", &self.physical_generation)
+            .field("physical_generation", &self.physical_generation())
             .field("graph_generation", &self.graph_generation())
             .field("adjacency_generation", &self.adjacency_generation())
+            .field(
+                "property_projection_generation",
+                &self.property_projection_generation(),
+            )
             .finish()
     }
 }
@@ -209,18 +257,19 @@ mod generation_identity_tests {
         assert_eq!(zero.adjacency_generation(), Some(ManifestGeneration(0)));
         let mixed = PublishedReadView::new(9, Some(8), Some(ManifestGeneration(7)))
             .with_graph_generation(Some(ManifestGeneration(5)))
-            .with_adjacency_generation(Some(ManifestGeneration(2)));
+            .with_adjacency_generation(Some(ManifestGeneration(2)))
+            .with_property_projection_generation(Some(ManifestGeneration(6)));
         assert_eq!(
             mixed
                 .physical_generations()
                 .map(|generation| generation.0)
                 .collect::<Vec<_>>(),
-            vec![7, 5, 2]
+            vec![7, 5, 2, 6]
         );
         assert_eq!(format!("{mixed:?}"), concat!(
             "PublishedReadView { visible_commit_epoch: 9, checkpoint_commit_epoch: Some(8), ",
             "physical_generation: Some(ManifestGeneration(7)), graph_generation: Some(ManifestGeneration(5)), ",
-            "adjacency_generation: Some(ManifestGeneration(2)) }",
+            "adjacency_generation: Some(ManifestGeneration(2)), property_projection_generation: Some(ManifestGeneration(6)) }",
         ));
         let pins = PhysicalGenerationPins::from_views([absent, zero, mixed]);
         assert_eq!(
@@ -240,6 +289,13 @@ mod generation_identity_tests {
                 .copied()
                 .collect::<Vec<_>>(),
             vec![0, 2]
+        );
+        assert_eq!(
+            pins.property_projection_generations()
+                .iter()
+                .copied()
+                .collect::<Vec<_>>(),
+            vec![0, 6]
         );
     }
 }

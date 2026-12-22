@@ -85,8 +85,11 @@ fn stable_identity_error(error: StableIdentityMappingError) -> HawDBError {
 pub(super) struct DurableStore {
     pub(super) previous_graph_generation: Option<u64>,
     pub(super) previous_adjacency_generation: Option<u64>,
+    pub(super) previous_property_projection_generation: Option<u64>,
     graph_artifact_generation: u64,
     pub(super) graph_artifact_source_commit_epoch: u64,
+    property_projection_generation: Option<u64>,
+    property_projection_source_commit_epoch: Option<u64>,
     pub(super) checkpoint_graph_catalog: Option<super::Catalog>,
     project_files: crate::file_descriptors::ProjectFileDescriptors,
     pub(super) _directory_lease: Arc<DatabaseDirectoryLease>,
@@ -428,6 +431,8 @@ pub(super) struct CanonicalAdjacencyCheckpointArtifacts {
 pub(super) struct CheckpointManifestArtifacts {
     pub(super) graph_generation: u64,
     pub(super) graph_source_commit_epoch: u64,
+    pub(super) property_projection_generation: u64,
+    pub(super) property_projection_source_commit_epoch: u64,
     pub(super) checkpoint: DurableArtifactMetadata,
     pub(super) relational_checkpoint: Option<DurableArtifactMetadata>,
     pub(super) canonical_manifest: DurableArtifactMetadata,
@@ -901,10 +906,16 @@ impl DurableStore {
             relational_checkpoint_encoded_sha256: None,
             previous_graph_generation: None,
             previous_adjacency_generation: None,
+            previous_property_projection_generation: None,
             graph_artifact_generation: manifest
                 .graph_generation()
                 .unwrap_or(manifest.checkpoint_epoch),
             graph_artifact_source_commit_epoch: manifest.graph_source_commit_epoch(),
+            property_projection_generation: manifest.property_projection_generation(),
+            property_projection_source_commit_epoch: manifest
+                .property_projection_manifest_encoded_len
+                .is_some()
+                .then(|| manifest.property_projection_source_commit_epoch()),
             checkpoint_graph_catalog: None,
             canonical_manifest_encoded_len: manifest.canonical_manifest_encoded_len,
             canonical_manifest_encoded_checksum: manifest.canonical_manifest_encoded_checksum,

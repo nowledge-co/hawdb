@@ -796,6 +796,8 @@ impl GraphStore {
         if let (Some(next_durable), Some(previous)) = (&mut next.durable, &self.durable) {
             next_durable.previous_graph_generation = Some(previous.graph_generation());
             next_durable.previous_adjacency_generation = Some(previous.adjacency_generation());
+            next_durable.previous_property_projection_generation =
+                Some(previous.property_projection_generation());
         }
         if let Some(durable) = &mut next.durable {
             durable.wal_uncheckpointed_since = if replayed == 0 {

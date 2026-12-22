@@ -889,3 +889,468 @@ fn zero_wal_reclamation_after_reopen_preserves_previous_carried_graph_and_adjace
     drop(reopened);
     fs::remove_dir_all(path).unwrap();
 }
+
+fn non_projection_graph_files(root: &Path) -> BTreeMap<String, Vec<u8>> {
+    graph_files(root)
+        .into_iter()
+        .filter(|name| {
+            crate::artifact_files::parse_property_projection_generation_file(name).is_none()
+        })
+        .map(|name| (name.clone(), fs::read(root.join(&name)).unwrap()))
+        .collect()
+}
+
+#[cfg(unix)]
+fn file_inodes(root: &Path, names: impl Iterator<Item = String>) -> BTreeMap<String, u64> {
+    use std::os::unix::fs::MetadataExt;
+    names
+        .map(|name| (name.clone(), fs::metadata(root.join(&name)).unwrap().ino()))
+        .collect()
+}
+
+#[test]
+fn index_only_ddl_wal_classification_preserves_graph_data_and_adjacency() {
+    for op in [
+        WalOp::CreateIndex {
+            label: "Note".into(),
+            property: "tag".into(),
+        },
+        WalOp::CreateCompositeIndex {
+            label: "Note".into(),
+            properties: vec!["tag".into(), "rank".into()],
+        },
+        WalOp::CreateRangeIndex {
+            label: "Note".into(),
+            property: "rank".into(),
+        },
+        WalOp::CreateFullTextIndex {
+            label: "Note".into(),
+            property: "body".into(),
+        },
+    ] {
+        assert!(op.changes_graph());
+        assert!(op.changes_property_projection());
+        assert!(!op.changes_graph_data());
+        assert!(!op.changes_adjacency());
+    }
+    for op in [
+        WalOp::CreateUniqueConstraint {
+            label: "Note".into(),
+            property: "tag".into(),
+        },
+        WalOp::CreateNodePropertyExistsConstraint {
+            label: "Note".into(),
+            property: "tag".into(),
+        },
+        WalOp::CreateRelationshipUniqueConstraint {
+            rel_type: "LINK".into(),
+            property: "weight".into(),
+        },
+        WalOp::CreateRelationshipPropertyExistsConstraint {
+            rel_type: "LINK".into(),
+            property: "weight".into(),
+        },
+    ] {
+        assert!(op.changes_graph());
+        assert!(!op.changes_property_projection());
+        assert!(!op.changes_graph_data());
+        assert!(!op.changes_adjacency());
+    }
+}
+
+#[test]
+fn index_only_ddl_reuses_canonical_spill_and_adjacency_across_reopen_backup_and_scrub() {
+    for mode in [
+        StorageResidencyMode::Materialized,
+        StorageResidencyMode::OutOfCore,
+    ] {
+        let path = std::env::temp_dir().join(format!(
+            "hawdb-index-ddl-reuse-{mode:?}-{}",
+            hawdb_core::generate_uuidv7().unwrap()
+        ));
+        let mut catalog = Catalog::default();
+        let mut store = GraphStore::open_with_durability_and_replay_config(
+            &path,
+            &mut catalog,
+            DurabilityPolicy::SyncOnEveryWrite,
+            WalReplayConfig {
+                residency_mode: mode,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        store
+            .create_property_index(&mut catalog, "Note", "id")
+            .unwrap();
+        let mut expected_ids = Vec::new();
+        let mut prev = None;
+        for i in 0..40i64 {
+            let node = store
+                .create_node(
+                    &mut catalog,
+                    "Note",
+                    BTreeMap::from([
+                        ("id".into(), Value::Int(i)),
+                        ("rank".into(), Value::Int(i * 10)),
+                    ]),
+                )
+                .unwrap();
+            if (100..=200).contains(&(i * 10)) {
+                expected_ids.push(node);
+            }
+            if let Some(prev_id) = prev {
+                store
+                    .create_relationship(
+                        &mut catalog,
+                        prev_id,
+                        node,
+                        "LINK",
+                        BTreeMap::from([("weight".into(), Value::Int(i))]),
+                    )
+                    .unwrap();
+            }
+            prev = Some(node);
+        }
+        store.checkpoint(&catalog).unwrap();
+        let gen1_manifest =
+            crate::durable_manifest::DurableManifest::load(&path.join("manifest.hawdb")).unwrap();
+        assert_eq!(gen1_manifest.graph_generation(), Some(1));
+        assert_eq!(gen1_manifest.property_projection_generation(), Some(1));
+        assert_eq!(
+            gen1_manifest
+                .canonical_adjacency_generation_artifacts
+                .unwrap()
+                .generation,
+            1
+        );
+        let baseline_data = non_projection_graph_files(&path);
+        assert!(!baseline_data.is_empty());
+        #[cfg(unix)]
+        let baseline_inodes = file_inodes(&path, baseline_data.keys().cloned());
+
+        // Add a range index on an existing label and checkpoint.
+        store
+            .create_range_property_index(&mut catalog, "Note", "rank")
+            .unwrap();
+        store.checkpoint(&catalog).unwrap();
+
+        let gen2_manifest =
+            crate::durable_manifest::DurableManifest::load(&path.join("manifest.hawdb")).unwrap();
+        assert_eq!(gen2_manifest.checkpoint_epoch, 2);
+        assert_eq!(gen2_manifest.graph_generation(), Some(1));
+        assert_eq!(
+            gen2_manifest
+                .canonical_adjacency_generation_artifacts
+                .unwrap()
+                .generation,
+            1
+        );
+        assert_eq!(gen2_manifest.property_projection_generation(), Some(2));
+        assert!(
+            gen2_manifest.property_projection_source_commit_epoch()
+                > gen2_manifest.graph_source_commit_epoch()
+        );
+        assert_eq!(non_projection_graph_files(&path), baseline_data);
+        #[cfg(unix)]
+        assert_eq!(
+            file_inodes(&path, baseline_data.keys().cloned()),
+            baseline_inodes
+        );
+        assert!(path
+            .join(property_projection_manifest_generation_file(2))
+            .exists());
+        assert!(path
+            .join(property_projection_artifact_generation_file(2))
+            .exists());
+
+        let label_id = catalog.label_id("Note").unwrap();
+        let proj = store.persistent_property_projection_manifest().unwrap();
+        assert!(proj.supports(label_id, "id", PersistentPropertyProjectionKind::Equality));
+        assert!(proj.supports(label_id, "rank", PersistentPropertyProjectionKind::Range));
+        let lower = (Value::Int(100), true);
+        let upper = (Value::Int(200), true);
+        let mut got_ids = Vec::new();
+        store
+            .visit_nodes_by_property_range_owned(
+                label_id,
+                "rank",
+                Some(&lower),
+                Some(&upper),
+                |node| {
+                    got_ids.push(node.id);
+                    GraphScanControl::Continue
+                },
+            )
+            .unwrap();
+        assert_eq!(got_ids, expected_ids);
+
+        store.scrub_storage().unwrap();
+        let backup = path.with_extension("backup");
+        let restored = path.with_extension("restored");
+        store.backup_to(&catalog, &backup).unwrap();
+        crate::store::backup::restore_storage_backup(&backup, &restored).unwrap();
+        let mut restored_catalog = Catalog::default();
+        let mut restored_store = GraphStore::open_with_durability_and_replay_config(
+            &restored,
+            &mut restored_catalog,
+            DurabilityPolicy::SyncOnEveryWrite,
+            WalReplayConfig {
+                residency_mode: mode,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(restored_store
+            .persistent_property_projection_manifest()
+            .unwrap()
+            .supports(
+                restored_catalog.label_id("Note").unwrap(),
+                "rank",
+                PersistentPropertyProjectionKind::Range
+            ));
+        let mut restored_ids = Vec::new();
+        restored_store
+            .visit_nodes_by_property_range_owned(
+                restored_catalog.label_id("Note").unwrap(),
+                "rank",
+                Some(&lower),
+                Some(&upper),
+                |node| {
+                    restored_ids.push(node.id);
+                    GraphScanControl::Continue
+                },
+            )
+            .unwrap();
+        assert_eq!(restored_ids, expected_ids);
+        restored_store.scrub_storage().unwrap();
+        drop(restored_store);
+
+        // Reopen preserves the independent projection binding and query results.
+        drop(store);
+        let mut reopened = GraphStore::open_with_durability_and_replay_config(
+            &path,
+            &mut catalog,
+            DurabilityPolicy::SyncOnEveryWrite,
+            WalReplayConfig {
+                residency_mode: mode,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(reopened
+            .persistent_property_projection_manifest()
+            .unwrap()
+            .supports(label_id, "rank", PersistentPropertyProjectionKind::Range));
+        let mut reopened_ids = Vec::new();
+        reopened
+            .visit_nodes_by_property_range_owned(
+                label_id,
+                "rank",
+                Some(&lower),
+                Some(&upper),
+                |node| {
+                    reopened_ids.push(node.id);
+                    GraphScanControl::Continue
+                },
+            )
+            .unwrap();
+        assert_eq!(reopened_ids, expected_ids);
+        reopened.scrub_storage().unwrap();
+
+        // A structural schema change (new label) must still force a full rewrite.
+        catalog.get_or_create_label("NewSchemaLabel");
+        reopened.checkpoint(&catalog).unwrap();
+        let gen3_manifest =
+            crate::durable_manifest::DurableManifest::load(&path.join("manifest.hawdb")).unwrap();
+        let full_rebuild_gen = gen3_manifest.checkpoint_epoch;
+        assert!(full_rebuild_gen > gen2_manifest.checkpoint_epoch);
+        assert_eq!(gen3_manifest.graph_generation(), Some(full_rebuild_gen));
+        assert_eq!(
+            gen3_manifest
+                .canonical_adjacency_generation_artifacts
+                .unwrap()
+                .generation,
+            full_rebuild_gen
+        );
+        assert_eq!(
+            gen3_manifest.property_projection_generation(),
+            Some(full_rebuild_gen)
+        );
+        reopened.scrub_storage().unwrap();
+
+        drop(reopened);
+        fs::remove_dir_all(path).unwrap();
+        fs::remove_dir_all(backup).unwrap();
+        fs::remove_dir_all(restored).unwrap();
+    }
+}
+
+#[test]
+fn constraint_only_ddl_reuses_entire_graph_bundle() {
+    let path = std::env::temp_dir().join(format!(
+        "hawdb-constraint-ddl-reuse-{}",
+        hawdb_core::generate_uuidv7().unwrap()
+    ));
+    let mut catalog = Catalog::default();
+    let mut store = GraphStore::open_with_durability_and_replay_config(
+        &path,
+        &mut catalog,
+        DurabilityPolicy::SyncOnEveryWrite,
+        WalReplayConfig {
+            residency_mode: StorageResidencyMode::OutOfCore,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    for i in 0..10i64 {
+        store
+            .create_node(
+                &mut catalog,
+                "Note",
+                BTreeMap::from([("id".into(), Value::Int(i))]),
+            )
+            .unwrap();
+    }
+    store.checkpoint(&catalog).unwrap();
+    let baseline = graph_files(&path);
+    #[cfg(unix)]
+    let baseline_inodes = file_inodes(&path, baseline.iter().cloned());
+
+    store
+        .create_unique_constraint(&mut catalog, "Note", "id")
+        .unwrap();
+    store
+        .create_node_property_exists_constraint(&mut catalog, "Note", "id")
+        .unwrap();
+    store.checkpoint(&catalog).unwrap();
+
+    let manifest =
+        crate::durable_manifest::DurableManifest::load(&path.join("manifest.hawdb")).unwrap();
+    assert_eq!(manifest.checkpoint_epoch, 2);
+    assert_eq!(manifest.graph_generation(), Some(1));
+    assert_eq!(
+        manifest
+            .canonical_adjacency_generation_artifacts
+            .unwrap()
+            .generation,
+        1
+    );
+    assert_eq!(manifest.property_projection_generation(), Some(1));
+    assert_eq!(graph_files(&path), baseline);
+    #[cfg(unix)]
+    assert_eq!(
+        file_inodes(&path, baseline.iter().cloned()),
+        baseline_inodes
+    );
+
+    // Duplicate value must still be rejected by the constraint.
+    assert!(store
+        .create_node(
+            &mut catalog,
+            "Note",
+            BTreeMap::from([("id".into(), Value::Int(0))]),
+        )
+        .is_err());
+    store.scrub_storage().unwrap();
+    drop(store);
+    fs::remove_dir_all(path).unwrap();
+}
+
+#[test]
+fn carried_property_projection_reader_pin_and_reopen_reclamation_preserve_only_needed_families() {
+    let (path, mut catalog, mut store, _, _, _) =
+        adjacency_fixture(StorageResidencyMode::OutOfCore);
+    // Gen 2: node property change -> graph=2, adj=1, proj=2.
+    store
+        .set_node_property(&mut catalog, "Note", None, "value", Value::Int(1))
+        .unwrap();
+    store.checkpoint(&catalog).unwrap();
+    // Gen 3: index-only DDL -> graph=2, adj=1, proj=3.
+    store
+        .create_range_property_index(&mut catalog, "Note", "value")
+        .unwrap();
+    store.checkpoint(&catalog).unwrap();
+    let view = store.published_read_view();
+    assert_eq!(view.graph_generation().unwrap().0, 2);
+    assert_eq!(view.adjacency_generation().unwrap().0, 1);
+    assert_eq!(view.property_projection_generation().unwrap().0, 3);
+    let pins = crate::read_view::PhysicalGenerationPins::from_views([view]);
+
+    // Gen 4 and 5: advance all families so projection 3 is no longer current or previous.
+    for weight in 1..=2 {
+        change_relationship_property(&mut store, &mut catalog, weight);
+        let prepared = store.prepare_checkpoint(&catalog).unwrap().unwrap();
+        store
+            .publish_prepared_checkpoint_with_reader_generations(
+                prepared,
+                Some(view.visible_commit_epoch()),
+                &pins,
+                None,
+            )
+            .unwrap();
+    }
+    assert!(path
+        .join(property_projection_artifact_generation_file(3))
+        .exists());
+    // Pinning projection 3 must not retain unrelated canonical records at 3.
+    assert!(!path.join(canonical_artifact_generation_file(3)).exists());
+
+    // Dropping the pin and checkpointing reclaims projection 3 once it is no longer previous.
+    let prepared = store.prepare_checkpoint(&catalog).unwrap().unwrap();
+    store
+        .publish_prepared_checkpoint_with_reader_generations(
+            prepared,
+            None,
+            &Default::default(),
+            None,
+        )
+        .unwrap();
+    assert!(!path
+        .join(property_projection_artifact_generation_file(3))
+        .exists());
+    drop(store);
+    fs::remove_dir_all(path).unwrap();
+}
+
+#[test]
+fn index_only_ddl_crash_before_manifest_publish_recovers_cleanly() {
+    let (path, mut catalog, mut store, _, _, _) =
+        adjacency_fixture(StorageResidencyMode::OutOfCore);
+    store
+        .create_range_property_index(&mut catalog, "Note", "value")
+        .unwrap();
+    crate::store::set_checkpoint_failpoint(Some(CheckpointPublishStage::WalPrepared));
+    let failed = store.checkpoint(&catalog);
+    crate::store::set_checkpoint_failpoint(None);
+    assert!(failed.is_err());
+    drop(store);
+
+    // Reopening replays the WAL entry for the new index over gen 1 cleanly.
+    let mut reopened_catalog = Catalog::default();
+    let mut reopened = GraphStore::open_with_durability_and_replay_config(
+        &path,
+        &mut reopened_catalog,
+        DurabilityPolicy::SyncOnEveryWrite,
+        WalReplayConfig {
+            residency_mode: StorageResidencyMode::OutOfCore,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let label_id = reopened_catalog.label_id("Note").unwrap();
+    assert!(reopened_catalog
+        .property_index_id_with_kind(label_id, "value", IndexKind::Range)
+        .is_some());
+    reopened.checkpoint(&reopened_catalog).unwrap();
+    let manifest =
+        crate::durable_manifest::DurableManifest::load(&path.join("manifest.hawdb")).unwrap();
+    assert_eq!(manifest.graph_generation(), Some(1));
+    assert_eq!(manifest.property_projection_generation(), Some(2));
+    assert!(reopened
+        .persistent_property_projection_manifest()
+        .unwrap()
+        .supports(label_id, "value", PersistentPropertyProjectionKind::Range));
+    reopened.scrub_storage().unwrap();
+    drop(reopened);
+    fs::remove_dir_all(path).unwrap();
+}

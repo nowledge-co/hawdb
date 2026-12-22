@@ -883,11 +883,14 @@ pub(in crate::store) fn load_published_property_projection(
     ) else {
         return Ok(None);
     };
-    let generation = durable_manifest.graph_generation().ok_or_else(|| {
-        HawDBError::Storage(
-            "property projection metadata requires a checkpoint generation".to_string(),
-        )
-    })?;
+    let generation = durable_manifest
+        .property_projection_generation()
+        .ok_or_else(|| {
+            HawDBError::Storage(
+                "property projection metadata requires a checkpoint generation".to_string(),
+            )
+        })?;
+    let expected_source_commit_epoch = durable_manifest.property_projection_source_commit_epoch();
     let manifest_path = root.join(property_projection_manifest_generation_file(generation));
     let encoded = read_bound_graph_manifest(
         &manifest_path,
@@ -908,7 +911,7 @@ pub(in crate::store) fn load_published_property_projection(
     let manifest = PersistentPropertyProjectionManifest::decode(text)
         .map_err(HawDBError::from_storage_error)?;
     if manifest.generation != ManifestGeneration(generation)
-        || manifest.source_commit_epoch != durable_manifest.graph_source_commit_epoch()
+        || manifest.source_commit_epoch != expected_source_commit_epoch
     {
         return Err(HawDBError::Storage(
             "property projection generation or source epoch does not match the durable checkpoint"

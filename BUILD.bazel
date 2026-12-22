@@ -1644,6 +1644,7 @@ rust_test(
     deps = [
         ":hawdb",
         "//crates/integrity:hawdb_integrity",
+        "//crates/storage:hawdb_storage",
         "@crate_index//:serde_json",
     ],
 )

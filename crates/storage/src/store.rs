@@ -1118,6 +1118,13 @@ pub struct GraphStore {
     /// Commit epoch of the newest commit that changed graph data or graph
     /// schema; relational-only and append-only commits leave it unchanged.
     graph_change_commit_epoch: u64,
+    /// Commit epoch of the newest commit that changed canonical graph data,
+    /// property spill, or structural graph schema (excluding index-only and
+    /// constraint-only DDL).
+    graph_data_change_commit_epoch: u64,
+    /// Commit epoch of the newest commit that can change persistent property
+    /// projection contents (excluding constraint-only DDL).
+    property_projection_change_commit_epoch: u64,
     // Latest committed operation that can invalidate inline relationship data
     // or adjacency topology; compared with checkpoint coverage, not build epoch.
     adjacency_change_commit_epoch: u64,
@@ -1125,6 +1132,8 @@ pub struct GraphStore {
     /// changes the graph. `finish_non_relational_commit` consumes it so live
     /// commits classify exactly like WAL replay.
     pending_commit_changes_graph: bool,
+    pending_commit_changes_graph_data: bool,
+    pending_commit_changes_property_projection: bool,
     pending_commit_changes_adjacency: bool,
     // A maintenance capture's monotonic floor for any post-snapshot debt.
     // Live writers normally have no capture clock; handoff restores that fact.
@@ -2520,8 +2529,12 @@ impl GraphStore {
             next_rel_id: 0,
             commit_epoch: 0,
             graph_change_commit_epoch: 0,
+            graph_data_change_commit_epoch: 0,
+            property_projection_change_commit_epoch: 0,
             adjacency_change_commit_epoch: 0,
             pending_commit_changes_graph: false,
+            pending_commit_changes_graph_data: false,
+            pending_commit_changes_property_projection: false,
             pending_commit_changes_adjacency: false,
             checkpoint_capture_started: None,
             version_index: hawdb_storage::version::VersionIndex::default(),
@@ -2816,6 +2829,9 @@ impl GraphStore {
         )
         .with_adjacency_generation(
             checkpoint.map(|durable| ManifestGeneration(durable.adjacency_generation())),
+        )
+        .with_property_projection_generation(
+            checkpoint.map(|durable| ManifestGeneration(durable.property_projection_generation())),
         )
     }
 
@@ -3225,8 +3241,13 @@ impl GraphStore {
             next_rel_id: self.next_rel_id,
             commit_epoch: self.commit_epoch,
             graph_change_commit_epoch: self.graph_change_commit_epoch,
+            graph_data_change_commit_epoch: self.graph_data_change_commit_epoch,
+            property_projection_change_commit_epoch: self.property_projection_change_commit_epoch,
             adjacency_change_commit_epoch: self.adjacency_change_commit_epoch,
             pending_commit_changes_graph: self.pending_commit_changes_graph,
+            pending_commit_changes_graph_data: self.pending_commit_changes_graph_data,
+            pending_commit_changes_property_projection: self
+                .pending_commit_changes_property_projection,
             pending_commit_changes_adjacency: self.pending_commit_changes_adjacency,
             checkpoint_capture_started: self.checkpoint_capture_started,
             version_index: self.version_index.clone(),
