@@ -5646,7 +5646,16 @@ fn open_rabitq_projection(
                         .to_string(),
                 ));
             }
-            hawdb_vector_projection::FileProjection::open_lazy_file(file, &path)
+            hawdb_vector_projection::FileProjection::open_lazy_file(file, &path).map_err(|error| {
+                match error {
+                    hawdb_vector_projection::ProjectionError::CorruptArtifact(_) => {
+                        hawdb_vector_projection::ProjectionError::CorruptArtifact(format!(
+                            "search out-of-core RaBitQ artifact does not match its manifest: {error}"
+                        ))
+                    }
+                    other => other,
+                }
+            })
         }
         None => hawdb_vector_projection::FileProjection::open(root.join(file_name)),
     }
