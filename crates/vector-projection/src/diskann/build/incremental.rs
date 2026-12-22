@@ -343,6 +343,8 @@ impl DiskAnnIndex {
                 base,
                 inserted,
                 source_ordinals,
+                cache_id: NEXT_INCREMENTAL_CACHE_ID
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             })),
             radii,
             order: Vec::with_capacity(peak_nodes),
