@@ -1,6 +1,6 @@
 {
   "name": "hawdb",
-  "version": "0.53.0",
+  "version": "0.54.0",
   "rustVersion": "1.97.1",
   "edition": "2024",
   "license": "Apache-2.0",
