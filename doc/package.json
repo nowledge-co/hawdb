@@ -33,7 +33,7 @@
     "@docusaurus/types": "^3.10.2",
     "@types/react": "^19.3.4",
     "typescript": "~5.8.3",
-    "wrangler": "^4.0.0"
+    "wrangler": "^4.176.0"
   },
   "engines": {
     "node": "^20.19.0 || >=22.12.0"
