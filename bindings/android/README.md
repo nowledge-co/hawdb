@@ -85,3 +85,29 @@ durability defaults to `Durability.SYNC_ON_EVERY_WRITE` (power-loss safe).
   allocate distinct inodes. On reopen, `mount_alias` cannot match alias inodes
   against object inodes and re-copies verified immutable aliases instead of
   weakening identity checks.
+
+## Maven Central release
+
+The Android coordinate is `ai.hawdb:hawdb-android:<version>`. Use it in an
+Android app with `mavenCentral()` only after confirming the version is published.
+The AAR includes the three Android native libraries. Desktop JVMs need their
+own native integration.
+
+Run **Android Kotlin** from `main`. Leave both inputs empty for ordinary
+verification. To preview a published stable GitHub release, supply its tag
+(e.g. `v0.54.0`) and leave **stage** unchecked. The job builds the tag, checks
+the AAR digest and native library set, generates the POM, Kotlin sources and
+JVM signature guide, then compiles a separate Android consumer against the
+local Maven repository. Inspect the artifact and its source manifest.
+
+For the first upload, restrict the GitHub `maven` environment to `main` and
+configure `SIGNING_KEY` (armored private key), `SIGNING_PASSWORD`,
+`MAVEN_CENTRAL_USERNAME` and `MAVEN_CENTRAL_PASSWORD` (Portal token pair).
+The release fingerprint is pinned in the workflow. Verify the public key is
+available before rotating it. Run the same tag with **stage** checked. The
+isolated signing job submits a user-managed deployment. Check the deployment
+ID in the run summary and [Central Portal](https://central.sonatype.com/publishing/deployments)
+before retrying a failed or interrupted upload. Validation alone does not
+publish the package. Review the staged files, publish from the Portal, and
+verify resolution from Maven Central in a fresh Android project. Published
+versions are immutable.

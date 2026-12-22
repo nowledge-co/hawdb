@@ -2,30 +2,63 @@ name: Android Kotlin
 
 on:
   workflow_dispatch:
+    inputs:
+      tag:
+        description: Published stable tag to package (empty runs ordinary Android checks)
+        type: string
+      stage:
+        description: Sign and upload for manual approval on Central (main only)
+        type: boolean
+        default: false
 
 permissions:
   contents: read
 
 concurrency:
-  group: android-kotlin-${{ github.ref }}
-  cancel-in-progress: true
+  group: android-kotlin-${{ inputs.tag || github.ref }}
+  cancel-in-progress: ${{ !inputs.tag }}
 
 jobs:
   android:
     name: Android AAR and JVM contracts
     runs-on: ubuntu-24.04
     timeout-minutes: 120
+    outputs:
+      sha: ${{ steps.source.outputs.sha }}
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+          fetch-depth: ${{ inputs.tag && '0' || '1' }}
+      - uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: "21"
+      - name: Test Maven packaging on the workflow revision
+        run: python3 bindings/android/test_maven_bundle.py
+      - name: Resolve published source and retain the workflow's packaging helper
+        id: source
+        env:
+          TAG: ${{ inputs.tag }}
+          STAGE: ${{ inputs.stage }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if [[ "$STAGE" == true ]]; then
+            [[ "$GITHUB_REF" == refs/heads/main && -n "$TAG" ]]
+          fi
+          if [[ -n "$TAG" ]]; then
+            [[ "$TAG" =~ ^v[0-9]+[.][0-9]+[.][0-9]+$ ]]
+            gh release view "$TAG" --json isDraft,isPrerelease | jq -e '(.isDraft or .isPrerelease) | not'
+            cp bindings/android/maven_bundle.py "$RUNNER_TEMP/"
+            git checkout --detach "refs/tags/$TAG"
+            git merge-base --is-ancestor HEAD origin/main
+          fi
+          echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
       - name: Install pinned Rust and Android targets
         uses: dtolnay/rust-toolchain@1.99.1
         with:
           targets: aarch64-linux-android,armv7-linux-androideabi,x86_64-linux-android
           components: clippy
-      - uses: actions/setup-java@v6
-        with:
-          distribution: temurin
-          java-version: "21"
       - uses: gradle/actions/setup-gradle@v6
         with:
           gradle-version: "8.14"
@@ -63,11 +96,98 @@ jobs:
           gradle -p bindings/android --no-daemon testDebugUnitTest --info
       - name: Build 3-ABI Android AAR
         run: python3 bindings/android/build-android.py --jobs 4
+      - name: Prepare unsigned Maven preview
+        if: inputs.tag != ''
+        env:
+          TAG: ${{ inputs.tag }}
+          SOURCE_SHA: ${{ steps.source.outputs.sha }}
+        run: |
+          python3 "$RUNNER_TEMP/maven_bundle.py" "$TAG" "$SOURCE_SHA"
+          # Resolve through the generated POM, with no fallback for our group.
+          consumer="$RUNNER_TEMP/consumer"
+          mkdir -p "$consumer/src/main/kotlin"
+          cp bindings/android/{gradle.properties,settings.gradle.kts} "$consumer/"
+          cat >> "$consumer/settings.gradle.kts" <<'EOF'
+
+          dependencyResolutionManagement.repositories {
+              exclusiveContent {
+                  forRepository { maven { url = uri(System.getenv("LOCAL_MAVEN")) } }
+                  filter { includeGroup("ai.hawdb") }
+              }
+          }
+          EOF
+          cat > "$consumer/build.gradle.kts" <<'EOF'
+          plugins {
+              id("com.android.library") version "8.7.2"
+              id("org.jetbrains.kotlin.android") version "2.0.21"
+          }
+          android {
+              namespace = "ai.hawdb.consumer"
+              compileSdk = 35
+              defaultConfig { minSdk = 26 }
+          }
+          dependencies {
+              implementation("ai.hawdb:hawdb-android:" + System.getenv("RELEASE_VERSION"))
+          }
+          EOF
+          echo '<manifest />' > "$consumer/src/main/AndroidManifest.xml"
+          echo 'fun query(db: ai.hawdb.Database) = db.querySql("SELECT 1")' > "$consumer/src/main/kotlin/Smoke.kt"
+          LOCAL_MAVEN="$PWD/target/android/package/maven" RELEASE_VERSION="${TAG#v}" \
+            gradle -p "$consumer" --no-daemon compileReleaseKotlin
       - name: Upload source-bound Android AAR and manifest
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
-          name: hawdb-android-${{ github.sha }}
+          name: hawdb-android-${{ steps.source.outputs.sha }}
           path: |
             target/android/package/hawdb-android.aar
             target/android/package/manifest.json
+            target/android/package/maven/
           if-no-files-found: error
+
+  stage:
+    needs: android
+    if: inputs.stage && inputs.tag != '' && github.ref == 'refs/heads/main'
+    environment: maven
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: hawdb-android-${{ needs.android.outputs.sha }}
+          path: incoming
+      - name: Sign with the HawDB release key
+        working-directory: incoming/maven
+        env:
+          TAG: ${{ inputs.tag }}
+          FINGERPRINT: BDE90129F0038DB51329A3F15453A4AF3D70750C
+          SIGNING_KEY: ${{ secrets.SIGNING_KEY }}
+          SIGNING_PASSWORD: ${{ secrets.SIGNING_PASSWORD }}
+        run: bash "$GITHUB_WORKSPACE/bindings/android/sign-maven.sh" "$TAG"
+      - name: Stage once and wait for Central validation
+        working-directory: incoming/maven
+        env:
+          CENTRAL_USER: ${{ secrets.MAVEN_CENTRAL_USERNAME }}
+          CENTRAL_PASSWORD: ${{ secrets.MAVEN_CENTRAL_PASSWORD }}
+        run: |
+          token=$(printf '%s:%s' "${CENTRAL_USER:?}" "${CENTRAL_PASSWORD:?}" | base64 -w0)
+          echo "::add-mask::$token"
+          api=https://central.sonatype.com/api/v1/publisher
+          request() {
+            curl -fsS --max-time 180 -H "Authorization: Bearer $token" -X POST "$@"
+          }
+          id=$(request -F 'bundle=@bundle.zip;type=application/octet-stream' "$api/upload?publishingType=USER_MANAGED")
+          [[ "$id" =~ ^[0-9a-fA-F-]{36}$ ]]
+          echo "Central deployment $id (manual publication required)" | tee -a "$GITHUB_STEP_SUMMARY"
+          for _ in {1..60}; do
+            result=$(request --retry 3 "$api/status?id=$id")
+            case "$(jq -r .deploymentState <<< "$result")" in
+              VALIDATED|PUBLISHED) exit 0 ;;
+              FAILED) jq .errors <<< "$result"; exit 1 ;;
+            esac
+            sleep 10
+          done
+          echo "Check deployment $id in Central before retrying" >&2
+          exit 1
