@@ -71,14 +71,12 @@ fn rewrite_manifest_text_revision(original: &str, target_revision: u32) -> Strin
     for line in body.lines() {
         if line.starts_with("version\t") {
             rewritten.push_str(&format!("version\thawdb-storage-v{target_revision}\n"));
-        } else if target_revision == 1
+        } else if (target_revision == 1
             && (line.starts_with("graph_artifact_generation\t")
-                || line.starts_with("graph_artifact_source_commit_epoch\t"))
-        {
-            continue;
-        } else if target_revision < 4
-            && (line.starts_with("property_projection_generation\t")
-                || line.starts_with("property_projection_source_commit_epoch\t"))
+                || line.starts_with("graph_artifact_source_commit_epoch\t")))
+            || (target_revision < 4
+                && (line.starts_with("property_projection_generation\t")
+                    || line.starts_with("property_projection_source_commit_epoch\t")))
         {
             continue;
         } else {
