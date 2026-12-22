@@ -112,3 +112,16 @@ pub(crate) fn release_read_only_mapped_pages(mmap: &memmap2::Mmap) {
     #[cfg(not(unix))]
     let _ = mmap;
 }
+
+/// Advises the OS to disable speculative sequential readahead on an immutable
+/// read-only [`memmap2::Mmap`] (`MADV_RANDOM` on Unix). Avoids multi-megabyte
+/// readahead faults on devices with large `read_ahead_kb` during lazy open and
+/// random graph traversal.
+pub(crate) fn advise_random_read_only(mmap: &memmap2::Mmap) {
+    #[cfg(unix)]
+    if !mmap.is_empty() {
+        let _ = mmap.advise(memmap2::Advice::Random);
+    }
+    #[cfg(not(unix))]
+    let _ = mmap;
+}

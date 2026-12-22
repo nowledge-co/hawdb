@@ -587,6 +587,9 @@ impl FileProjection {
             // not part of HawDB's supported artifact lifecycle.
             #[cfg(not(feature = "storage-io"))]
             let mapped = unsafe { Mmap::map(&file)? };
+            if !verify_full {
+                crate::advise_random_read_only(&mapped);
+            }
             mapped
         };
 
@@ -796,6 +799,60 @@ impl<'a> EmbeddedRaBitQ<'a> {
             manifest,
             verified_segments,
         })
+    }
+
+    /// Parse only the footer and manifest from a byte-range reader callback so
+    /// lazy `open()` never faults the mapped prefix into page cache.
+    pub(crate) fn parse_manifest_at(
+        len: usize,
+        mut read_at: impl FnMut(u64, &mut [u8]) -> Result<()>,
+    ) -> Result<ProjectionManifest> {
+        let footer_len = FOOTER_BYTES as usize;
+        if len < footer_len {
+            return Err(ProjectionError::CorruptArtifact(
+                "truncated embedded RaBitQ payload".to_string(),
+            ));
+        }
+        let mut footer = [0u8; FOOTER_BYTES as usize];
+        read_at((len - footer_len) as u64, &mut footer)?;
+        if &footer[12..] != FOOTER_MAGIC {
+            return Err(ProjectionError::CorruptArtifact(
+                "invalid embedded RaBitQ footer magic".to_string(),
+            ));
+        }
+        let manifest_len = usize::try_from(u64::from_le_bytes(
+            footer[..8].try_into().expect("manifest len bytes"),
+        ))
+        .map_err(|_| {
+            ProjectionError::CorruptArtifact(
+                "embedded RaBitQ manifest length exceeds address space".to_string(),
+            )
+        })?;
+        let manifest_checksum =
+            u32::from_le_bytes(footer[8..12].try_into().expect("checksum bytes"));
+        let manifest_offset = len
+            .checked_sub(footer_len)
+            .and_then(|end| end.checked_sub(manifest_len))
+            .ok_or_else(|| {
+                ProjectionError::CorruptArtifact(
+                    "embedded RaBitQ manifest exceeds payload".to_string(),
+                )
+            })?;
+        let mut encoded_manifest = vec![0u8; manifest_len];
+        read_at(manifest_offset as u64, &mut encoded_manifest)?;
+        if crc32fast::hash(&encoded_manifest) != manifest_checksum {
+            return Err(ProjectionError::CorruptArtifact(
+                "embedded RaBitQ manifest checksum mismatch".to_string(),
+            ));
+        }
+        let manifest: ProjectionManifest = serde_json::from_slice(&encoded_manifest)?;
+        manifest.validate()?;
+        if manifest.payload_bytes != manifest_offset as u64 {
+            return Err(ProjectionError::CorruptArtifact(
+                "embedded RaBitQ manifest offset mismatch".to_string(),
+            ));
+        }
+        Ok(manifest)
     }
 
     pub fn manifest(&self) -> &ProjectionManifest {
