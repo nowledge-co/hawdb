@@ -47,4 +47,10 @@
 /// neighbor lists and last-keyed descriptors, plus compact varint canonical
 /// records with persisted segment offset indexes. Earlier stores are refused
 /// with `HawDBError::UnsupportedStorageFormat`.
-pub const PERSISTENT_FORMAT_VERSION: u32 = 10;
+/// Version 11 (#2251): outer manifest v4 separates property-projection origin
+/// (`property_projection_generation` / `property_projection_source_commit_epoch`)
+/// from the canonical graph bundle so index-only DDL checkpoints reuse canonical,
+/// spill, and adjacency artifacts. Reads v1-v3 manifests; earlier binaries
+/// refuse v4 manifests with `HawDBError::UnsupportedStorageFormat` (code
+/// `"unsupported_storage_format"`, non-retryable).
+pub const PERSISTENT_FORMAT_VERSION: u32 = 11;

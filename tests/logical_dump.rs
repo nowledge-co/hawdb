@@ -1837,3 +1837,267 @@ fn persistent_format_version_is_exposed() {
     const { assert!(PERSISTENT_FORMAT_VERSION >= 1) };
     const { assert!(LOGICAL_DUMP_FORMAT_VERSION >= 1) };
 }
+
+fn read_active_branch_manifest_text(root: &Path) -> String {
+    let hawdb_storage::branch_project::ProjectManifest::Branch(selector) =
+        hawdb_storage::branch_project::inspect_project_manifest(root).unwrap()
+    else {
+        panic!("expected branch project at {}", root.display());
+    };
+    let head_path = root
+        .join("branches")
+        .join(selector.main_branch_id().as_uuid().to_string())
+        .join("branch.head");
+    let head = hawdb_storage::branch_head::read_branch_head(&head_path).unwrap();
+    let objects =
+        hawdb_storage::immutable_object::ImmutableObjectStore::open(root.join("branches/objects"))
+            .unwrap();
+    let sealed =
+        hawdb_storage::sealed_root::SealedRoot::decode(&objects.read(head.sealed_root).unwrap())
+            .unwrap();
+    String::from_utf8(objects.read(sealed.durable_manifest).unwrap()).unwrap()
+}
+
+fn rewrite_manifest_to_v3(original: &str) -> String {
+    let (body, _) = original
+        .rsplit_once("checksum\t")
+        .expect("manifest must have checksum footer");
+    let mut rewritten = String::new();
+    for line in body.lines() {
+        if line == "version\thawdb-storage-v4" {
+            rewritten.push_str("version\thawdb-storage-v3\n");
+        } else if line.starts_with("property_projection_generation\t")
+            || line.starts_with("property_projection_source_commit_epoch\t")
+        {
+            continue;
+        } else {
+            rewritten.push_str(line);
+            rewritten.push('\n');
+        }
+    }
+    let checksum = hawdb_integrity::checksum_u64(rewritten.as_bytes());
+    format!("{rewritten}checksum\t{checksum}\n")
+}
+
+fn downgrade_branch_manifest_to_v3(root: &Path) {
+    let hawdb_storage::branch_project::ProjectManifest::Branch(selector) =
+        hawdb_storage::branch_project::inspect_project_manifest(root).unwrap()
+    else {
+        panic!("expected branch project at {}", root.display());
+    };
+    let head_path = root
+        .join("branches")
+        .join(selector.main_branch_id().as_uuid().to_string())
+        .join("branch.head");
+    let head = hawdb_storage::branch_head::read_branch_head(&head_path).unwrap();
+    let mut objects =
+        hawdb_storage::immutable_object::ImmutableObjectStore::open(root.join("branches/objects"))
+            .unwrap();
+    let mut sealed =
+        hawdb_storage::sealed_root::SealedRoot::decode(&objects.read(head.sealed_root).unwrap())
+            .unwrap();
+    let old_manifest_ref = sealed.durable_manifest;
+    let original = String::from_utf8(objects.read(old_manifest_ref).unwrap()).unwrap();
+    let v3_text = rewrite_manifest_to_v3(&original);
+    let v3_ref = hawdb_storage::immutable_object::ObjectReference::for_bytes(
+        hawdb_storage::immutable_object::ObjectKind::DurableManifest,
+        hawdb_storage::immutable_object::ObjectKind::DurableManifest.current_format_version(),
+        v3_text.as_bytes(),
+    );
+    objects.publish(v3_ref, v3_text.as_bytes()).unwrap();
+    sealed.durable_manifest = v3_ref;
+    let new_sealed_bytes = sealed.encode().unwrap();
+    let new_sealed_ref = sealed.object_reference().unwrap();
+    objects.publish(new_sealed_ref, &new_sealed_bytes).unwrap();
+    let _ = fs::remove_file(objects.object_path(old_manifest_ref));
+    let new_head = hawdb_storage::branch_head::BranchHead {
+        sealed_root: new_sealed_ref,
+        ..head
+    };
+    fs::write(&head_path, new_head.encode().unwrap()).unwrap();
+    let catalog_path = hawdb_storage::branch_project::catalog_path(root);
+    let mut catalog = hawdb_storage::branch_catalog::read_catalog(&catalog_path).unwrap();
+    catalog.branches[0].base_root_digest = Some(*new_sealed_ref.sha256.as_bytes());
+    fs::write(&catalog_path, catalog.encode().unwrap()).unwrap();
+}
+
+fn dump_data_files(dump_dir: &Path) -> BTreeMap<String, Vec<u8>> {
+    let mut files = BTreeMap::new();
+    let data_dir = dump_dir.join("data");
+    for entry in fs::read_dir(data_dir).unwrap() {
+        let entry = entry.unwrap();
+        let name = entry.file_name().to_string_lossy().into_owned();
+        files.insert(name, fs::read(entry.path()).unwrap());
+    }
+    files
+}
+
+fn populate_v3_upgrade_fixture(path: &Path) {
+    let mut db = HawDBEmbedded::open(path).unwrap();
+    db.query_admitted("CREATE INDEX ON :Note(id)").unwrap();
+    for i in 0..16i64 {
+        cypher(
+            &mut db,
+            "CREATE (:Note {id: $id, tag: $tag})",
+            BTreeMap::from([
+                ("id".to_string(), Value::Int(i)),
+                ("tag".to_string(), Value::String(format!("t{}", i % 4))),
+            ]),
+        );
+    }
+    for i in 0..15i64 {
+        cypher(
+            &mut db,
+            "MATCH (a:Note {id: $from}), (b:Note {id: $to}) CREATE (a)-[:LINK {weight: $w}]->(b)",
+            BTreeMap::from([
+                ("from".to_string(), Value::Int(i)),
+                ("to".to_string(), Value::Int(i + 1)),
+                ("w".to_string(), Value::Int(i + 1)),
+            ]),
+        );
+    }
+    db.database_mut().checkpoint().unwrap();
+    drop(db);
+    downgrade_branch_manifest_to_v3(path);
+}
+
+#[test]
+fn v3_on_disk_store_upgrades_to_v4_with_identical_logical_dump_after_index_ddl() {
+    let temp = TempDir::new("v3-to-v4-upgrade");
+
+    // Case 1: authentic v3 branch-project store upgraded via index-only DDL + checkpoint -> v4 -> reopen.
+    let db_path = temp.path().join("v3-index-ddl");
+    populate_v3_upgrade_fixture(&db_path);
+    let pre_probe = hawdb_storage::probe::probe_storage(&db_path).unwrap();
+    assert_eq!(pre_probe.manifest_revision, Some(3));
+    assert_eq!(
+        pre_probe.compatibility,
+        hawdb_storage::probe::StorageCompatibility::WouldUpgrade { from: 3, to: 4 }
+    );
+    let pre_manifest_text = read_active_branch_manifest_text(&db_path);
+    assert!(pre_manifest_text.contains("version\thawdb-storage-v3\n"));
+    assert!(!pre_manifest_text.contains("property_projection_generation\t"));
+    let pre_manifest_copy = temp.path().join("pre-manifest.hawdb");
+    fs::write(&pre_manifest_copy, &pre_manifest_text).unwrap();
+    let pre_manifest =
+        hawdb_storage::durable_manifest::DurableManifest::load(&pre_manifest_copy).unwrap();
+    let base_graph_gen = pre_manifest.graph_generation().unwrap();
+    let base_adj_gen = pre_manifest
+        .canonical_adjacency_generation_artifacts
+        .unwrap()
+        .generation;
+    let base_proj_gen = pre_manifest.property_projection_generation().unwrap();
+
+    let dump_before = temp.path().join("dump-before");
+    let mut before_db = HawDBEmbedded::open(&db_path).unwrap();
+    before_db
+        .export_logical_dump_with_options(&dump_before, &small_pages())
+        .unwrap();
+    let pre_schema: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(dump_before.join("schema.json")).unwrap())
+            .unwrap();
+    let pre_data = dump_data_files(&dump_before);
+
+    before_db
+        .query_admitted("CREATE INDEX ON :Note(tag)")
+        .unwrap();
+    before_db.database_mut().checkpoint().unwrap();
+    drop(before_db);
+
+    let post_probe = hawdb_storage::probe::probe_storage(&db_path).unwrap();
+    assert_eq!(post_probe.manifest_revision, Some(4));
+    assert_eq!(
+        post_probe.compatibility,
+        hawdb_storage::probe::StorageCompatibility::Current
+    );
+    let post_manifest_text = read_active_branch_manifest_text(&db_path);
+    assert!(post_manifest_text.contains("version\thawdb-storage-v4\n"));
+    let post_manifest_copy = temp.path().join("post-manifest.hawdb");
+    fs::write(&post_manifest_copy, &post_manifest_text).unwrap();
+    let post_manifest =
+        hawdb_storage::durable_manifest::DurableManifest::load(&post_manifest_copy).unwrap();
+    assert_eq!(post_manifest.graph_generation(), Some(base_graph_gen));
+    assert_eq!(
+        post_manifest
+            .canonical_adjacency_generation_artifacts
+            .unwrap()
+            .generation,
+        base_adj_gen
+    );
+    assert!(post_manifest.property_projection_generation().unwrap() > base_proj_gen);
+
+    let dump_after = temp.path().join("dump-after");
+    let mut reopened = HawDBEmbedded::open(&db_path).unwrap();
+    let found = reopened
+        .query_admitted("MATCH (n:Note {tag: 't2'}) RETURN n.id ORDER BY n.id")
+        .unwrap()
+        .value_rows()
+        .map(|row| row.to_vec())
+        .collect::<Vec<_>>();
+    assert_eq!(
+        found,
+        vec![
+            vec![Value::Int(2)],
+            vec![Value::Int(6)],
+            vec![Value::Int(10)],
+            vec![Value::Int(14)],
+        ]
+    );
+    reopened
+        .export_logical_dump_with_options(&dump_after, &small_pages())
+        .unwrap();
+    let post_schema: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(dump_after.join("schema.json")).unwrap()).unwrap();
+    let post_data = dump_data_files(&dump_after);
+
+    assert_eq!(
+        post_data, pre_data,
+        "all logical dump data files must match identically across v3 -> index DDL -> v4"
+    );
+    let mut pre_schema_without_indexes = pre_schema.clone();
+    let mut post_schema_without_indexes = post_schema.clone();
+    pre_schema_without_indexes["graph"]
+        .as_object_mut()
+        .unwrap()
+        .remove("indexes");
+    post_schema_without_indexes["graph"]
+        .as_object_mut()
+        .unwrap()
+        .remove("indexes");
+    assert_eq!(post_schema_without_indexes, pre_schema_without_indexes);
+    let pre_indexes = pre_schema["graph"]["indexes"].as_array().unwrap();
+    let post_indexes = post_schema["graph"]["indexes"].as_array().unwrap();
+    assert_eq!(post_indexes.len(), pre_indexes.len() + 1);
+    assert_eq!(&post_indexes[..pre_indexes.len()], pre_indexes);
+    drop(reopened);
+
+    // Case 2: authentic v3 branch-project store upgraded via checkpoint without DDL produces an identical schema and data dump.
+    let no_ddl_path = temp.path().join("v3-no-ddl");
+    populate_v3_upgrade_fixture(&no_ddl_path);
+    let dump_no_ddl_before = temp.path().join("dump-no-ddl-before");
+    let mut no_ddl_db = HawDBEmbedded::open(&no_ddl_path).unwrap();
+    no_ddl_db
+        .export_logical_dump_with_options(&dump_no_ddl_before, &small_pages())
+        .unwrap();
+    no_ddl_db.database_mut().checkpoint().unwrap();
+    drop(no_ddl_db);
+    assert_eq!(
+        hawdb_storage::probe::probe_storage(&no_ddl_path)
+            .unwrap()
+            .manifest_revision,
+        Some(4)
+    );
+    let dump_no_ddl_after = temp.path().join("dump-no-ddl-after");
+    let no_ddl_reopened = HawDBEmbedded::open(&no_ddl_path).unwrap();
+    no_ddl_reopened
+        .export_logical_dump_with_options(&dump_no_ddl_after, &small_pages())
+        .unwrap();
+    assert_eq!(
+        dump_data_files(&dump_no_ddl_after),
+        dump_data_files(&dump_no_ddl_before)
+    );
+    assert_eq!(
+        fs::read_to_string(dump_no_ddl_after.join("schema.json")).unwrap(),
+        fs::read_to_string(dump_no_ddl_before.join("schema.json")).unwrap()
+    );
+}
