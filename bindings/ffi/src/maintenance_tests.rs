@@ -501,3 +501,47 @@ fn probe_storage_reports_missing_live_writer_and_damage_without_writing() {
         "invalid_argument"
     );
 }
+
+#[test]
+fn restore_installs_compression_backend_in_fresh_process() {
+    const TEST: &str = "maintenance_tests::restore_installs_compression_backend_in_fresh_process";
+    const BACKUP_ENV: &str = "HAWDB_FFI_TEST_FRESH_RESTORE_BACKUP";
+    const DEST_ENV: &str = "HAWDB_FFI_TEST_FRESH_RESTORE_DEST";
+
+    if let (Some(backup_path), Some(dest_path)) =
+        (std::env::var_os(BACKUP_ENV), std::env::var_os(DEST_ENV))
+    {
+        // First HawDB call in this process; must not open a database or call install() first.
+        let report = restore(Path::new(&backup_path), Path::new(&dest_path))
+            .expect("hawdb_restore should install compression backend in a fresh process");
+        assert!(report["file_count"].as_u64().unwrap() > 0, "{report}");
+        assert!(report["total_bytes"].as_u64().unwrap() > 0, "{report}");
+        return;
+    }
+
+    let directory = TestDirectory::new("fresh-restore");
+    let db = seeded(&directory.join("database"));
+    let backup_path = directory.join("backup");
+    let expected = backup(db, &backup_path).unwrap();
+    unsafe { hawdb_close(db) };
+
+    let restored_path = directory.join("restored");
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([TEST, "--exact", "--nocapture"])
+        .env(BACKUP_ENV, &backup_path)
+        .env(DEST_ENV, &restored_path)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "fresh-process hawdb_restore failed (status {}):\nstdout:\n{}\nstderr:\n{}",
+        output.status,
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let restored = open(&restored_path, "{}");
+    assert_eq!(ids(restored), json!([[1], [2], [3]]));
+    unsafe { hawdb_close(restored) };
+    assert!(expected["file_count"].as_u64().unwrap() > 0);
+}

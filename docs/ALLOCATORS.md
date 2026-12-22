@@ -151,9 +151,9 @@ The facade exports the provider/context traits, `EncoderState`/`DecoderState`,
 `CodecProgress`, `EncodeOperation`, parsed `FrameHeader`, and
 `CheckpointWorkContext`.
 
-Python, MoonBit and the C FFI install `bindings/compression-zstd` at their open
-boundary;
-Node, Go and Swift use that FFI boundary. This independent, unpublished
+Python installs `bindings/compression-zstd` at its open boundary; MoonBit and
+the C FFI install it at their open, restore and import boundaries. Node, Bun,
+Go, Swift and Android use that FFI boundary. This independent, unpublished
 adapter depends on the facade, never the reverse. It respects an already
 installed host provider. It uses public Zstd context APIs and the native
 allocator, not the test fixture's private custom-memory ABI. Rust hosts that

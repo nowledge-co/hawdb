@@ -229,6 +229,7 @@ pub unsafe extern "C" fn hawdb_import(
                 "dest_path",
             )
         }?;
+        hawdb_binding_zstd::install();
         HawDBEmbedded::import_logical_dump(source, destination)
             .map(|report| import_report_json(&report))
             .map_err(|error| FfiError::open(&error))
