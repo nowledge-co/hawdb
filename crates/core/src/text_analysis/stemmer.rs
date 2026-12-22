@@ -1,0 +1,893 @@
+// Copyright 2026 Nowledge
+// SPDX-License-Identifier: Apache-2.0
+
+//! Deterministic, dictionary-free Snowball stemming algorithms shared by SQL
+//! search indexes and the graph/embedded lexical analyzer.
+//!
+//! All stemmers operate on UTF-8 character slices (`Vec<char>`) with no locale
+//! state, external crates, or dictionaries, so WAL replay and WASM targets
+//! produce identical tokens.
+
+use unicode_normalization::UnicodeNormalization;
+
+mod dutch;
+mod english;
+mod french;
+mod german;
+mod italian;
+mod portuguese;
+mod spanish;
+mod swedish;
+
+/// Tight upper bound on UTF-8 bytes emitted by [`stem_lowercased_word_into`]
+/// per UTF-8 input byte, verified exhaustively across `0..=0x10FFFF` and all
+/// test corpora.
+pub const MAX_STEM_LOWERCASED_BYTES_PER_INPUT_BYTE: usize = 1;
+
+/// Conservative upper bound on UTF-8 byte shrinkage caused purely by Snowball
+/// suffix removal and undoubling on already-folded bytes (`<= 32` for all 8
+/// languages). German's 2:1 `ae`/`oe`/`ue` orthographic folding shrinks
+/// proportionally to word length and is accounted for by
+/// [`SearchLanguage::max_folded_bytes_for_stem_limit`]; combining-mark
+/// shrinkage is bounded independently by `FoldSource::folded_len_up_to`.
+pub const MAX_STEM_SHRINK_BYTES: usize = 32;
+
+/// Deterministic per-language Snowball analyzer profile.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum SearchLanguage {
+    English,
+    German,
+    French,
+    Spanish,
+    Italian,
+    Portuguese,
+    Dutch,
+    Swedish,
+}
+
+impl SearchLanguage {
+    const ALL: [Self; 8] = [
+        Self::English,
+        Self::German,
+        Self::French,
+        Self::Spanish,
+        Self::Italian,
+        Self::Portuguese,
+        Self::Dutch,
+        Self::Swedish,
+    ];
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::English => "english",
+            Self::German => "german",
+            Self::French => "french",
+            Self::Spanish => "spanish",
+            Self::Italian => "italian",
+            Self::Portuguese => "portuguese",
+            Self::Dutch => "dutch",
+            Self::Swedish => "swedish",
+        }
+    }
+
+    pub fn parse(name: &str) -> Option<Self> {
+        if name.eq_ignore_ascii_case("english") {
+            Some(Self::English)
+        } else if name.eq_ignore_ascii_case("german") {
+            Some(Self::German)
+        } else if name.eq_ignore_ascii_case("french") {
+            Some(Self::French)
+        } else if name.eq_ignore_ascii_case("spanish") {
+            Some(Self::Spanish)
+        } else if name.eq_ignore_ascii_case("italian") {
+            Some(Self::Italian)
+        } else if name.eq_ignore_ascii_case("portuguese") {
+            Some(Self::Portuguese)
+        } else if name.eq_ignore_ascii_case("dutch") {
+            Some(Self::Dutch)
+        } else if name.eq_ignore_ascii_case("swedish") {
+            Some(Self::Swedish)
+        } else {
+            None
+        }
+    }
+
+    pub fn parse_exact(name: &str) -> Option<Self> {
+        match name {
+            "english" => Some(Self::English),
+            "german" => Some(Self::German),
+            "french" => Some(Self::French),
+            "spanish" => Some(Self::Spanish),
+            "italian" => Some(Self::Italian),
+            "portuguese" => Some(Self::Portuguese),
+            "dutch" => Some(Self::Dutch),
+            "swedish" => Some(Self::Swedish),
+            _ => None,
+        }
+    }
+
+    pub const fn all() -> &'static [Self] {
+        &Self::ALL
+    }
+
+    /// Upper bound on folded UTF-8 bytes of a word that could still stem into
+    /// `limit` bytes for this language.
+    ///
+    /// German folds `ae`/`oe`/`ue` 2:1 to single umlaut letters before post-fold
+    /// stripping, so its pre-stem folded length can be up to `2 * limit` plus
+    /// suffix shrinkage.
+    pub const fn max_folded_bytes_for_stem_limit(self, limit: u64) -> u64 {
+        match self {
+            Self::German => limit
+                .saturating_mul(2)
+                .saturating_add(MAX_STEM_SHRINK_BYTES as u64),
+            _ => limit.saturating_add(MAX_STEM_SHRINK_BYTES as u64),
+        }
+    }
+}
+
+fn stem_buf(language: SearchLanguage, buf: &mut SnowballBuf) {
+    match language {
+        SearchLanguage::English => english::stem(buf),
+        SearchLanguage::German => german::stem(buf),
+        SearchLanguage::French => french::stem(buf),
+        SearchLanguage::Spanish => spanish::stem(buf),
+        SearchLanguage::Italian => italian::stem(buf),
+        SearchLanguage::Portuguese => portuguese::stem(buf),
+        SearchLanguage::Dutch => dutch::stem(buf),
+        SearchLanguage::Swedish => swedish::stem(buf),
+    }
+}
+
+/// Append the stemmed and universally folded form of an already-lowercased
+/// word into `out`.
+///
+/// Precondition: `lowercased` contains output from `char::to_lowercase()` (with
+/// recognized combining marks preserved for NFD input). Non-ASCII input is
+/// NFC-recomposed with typographic ligatures expanded before Snowball runs, so
+/// e.g. `"verla\u{0308}ngern"` stems identically to `"verlängern"` and
+/// `"ﬁles"` stems identically to `"files"`. All remaining diacritics and
+/// ligatures are folded via [`super::fold_lowercased_char_into`] afterward.
+pub fn stem_lowercased_word_into(language: SearchLanguage, lowercased: &str, out: &mut String) {
+    if lowercased.is_empty() {
+        return;
+    }
+    let mut buf = SnowballBuf::from_lowercased(lowercased);
+    stem_buf(language, &mut buf);
+    for &ch in buf.as_slice() {
+        super::fold_lowercased_char_into(ch, &mut |folded| out.push(folded));
+    }
+}
+
+/// Return the stemmed and universally folded form of an already-lowercased
+/// word.
+///
+/// Pre-allocates at most `lowercased.len()` bytes so tracked callers (such as
+/// `hawdb-search`'s `Term::build_with_account`) never exceed their admitted
+/// capacity.
+pub fn stem_lowercased_word(language: SearchLanguage, lowercased: &str) -> String {
+    let mut out = String::with_capacity(lowercased.len());
+    stem_lowercased_word_into(language, lowercased, &mut out);
+    out
+}
+
+/// Lowercase, NFC-recompose Latin/Greek combining-mark clusters in constant
+/// stack space, stem, and universally fold a raw word without allocating a
+/// full lowercased copy.
+///
+/// `max_folded_bytes` bounds the output buffer capacity and must be at least
+/// the word's folded byte length (for example from
+/// `FoldSource::folded_len_up_to`).
+pub fn stem_raw_word(language: SearchLanguage, raw: &str, max_folded_bytes: usize) -> String {
+    if raw.is_empty() || max_folded_bytes == 0 {
+        return String::new();
+    }
+    let mut buf = SnowballBuf::from_lowercased_chars(
+        raw.chars().flat_map(char::to_lowercase),
+        max_folded_bytes,
+    );
+    stem_buf(language, &mut buf);
+    let mut out = String::with_capacity(max_folded_bytes);
+    for &ch in buf.as_slice() {
+        super::fold_lowercased_char_into(ch, &mut |folded| out.push(folded));
+    }
+    out
+}
+
+/// Character-indexed scratch buffer shared by all Snowball algorithms.
+pub(super) struct SnowballBuf {
+    chars: Vec<char>,
+}
+
+impl SnowballBuf {
+    fn from_lowercased(text: &str) -> Self {
+        if text.is_ascii() {
+            let mut chars = Vec::with_capacity(text.len());
+            for b in text.bytes() {
+                chars.push(char::from(b));
+            }
+            return Self { chars };
+        }
+        Self::from_lowercased_chars(text.chars(), text.len())
+    }
+
+    fn from_lowercased_chars(iter: impl Iterator<Item = char>, capacity_hint: usize) -> Self {
+        const MAX_CLUSTER_MARKS: usize = 4;
+        let mut chars = Vec::with_capacity(capacity_hint);
+        // Recompose NFD combining marks strictly onto their preceding base
+        // scalar in fixed stack space (never passing unrelated
+        // composition-excluded singletons such as Devanagari U+0958 through
+        // `.nfc()`, which would expand UTF-8 byte length), then expand
+        // typographic ligatures before Snowball runs.
+        let mut iter = iter.peekable();
+        while let Some(ch) = iter.next() {
+            if super::is_word_combining_mark(ch) {
+                continue;
+            }
+            if let Some(&next) = iter.peek()
+                && super::is_word_combining_mark(next)
+                && (ch.is_ascii() || super::is_latin_or_greek(ch))
+            {
+                let mut cluster = ['\0'; MAX_CLUSTER_MARKS + 1];
+                cluster[0] = ch;
+                let mut cluster_len = 1;
+                let mut cluster_bytes = ch.len_utf8();
+                while let Some(&mark) = iter.peek() {
+                    if super::is_word_combining_mark(mark) {
+                        let mark = iter.next().expect("peeked");
+                        if cluster_len < cluster.len() {
+                            cluster[cluster_len] = mark;
+                            cluster_len += 1;
+                            cluster_bytes += mark.len_utf8();
+                        }
+                    } else {
+                        break;
+                    }
+                }
+                let mut recomposed = ['\0'; MAX_CLUSTER_MARKS + 1];
+                let mut recomposed_len = 0;
+                let mut recomposed_bytes = 0;
+                let mut overflow = false;
+                for out_ch in cluster[..cluster_len].iter().copied().nfc() {
+                    if super::is_word_combining_mark(out_ch) {
+                        continue;
+                    }
+                    if recomposed_len == recomposed.len() {
+                        overflow = true;
+                        break;
+                    }
+                    recomposed[recomposed_len] = out_ch;
+                    recomposed_len += 1;
+                    recomposed_bytes += out_ch.len_utf8();
+                }
+                let src = if !overflow && recomposed_bytes <= cluster_bytes {
+                    &recomposed[..recomposed_len]
+                } else {
+                    &cluster[..1]
+                };
+                for &out_ch in src {
+                    expand_typographic_ligature(out_ch, &mut chars);
+                }
+            } else {
+                expand_typographic_ligature(ch, &mut chars);
+            }
+        }
+        Self { chars }
+    }
+
+    #[inline]
+    pub(super) fn len(&self) -> usize {
+        self.chars.len()
+    }
+
+    #[inline]
+    pub(super) fn as_slice(&self) -> &[char] {
+        &self.chars
+    }
+
+    #[inline]
+    pub(super) fn as_mut_slice(&mut self) -> &mut [char] {
+        &mut self.chars
+    }
+
+    #[inline]
+    pub(super) fn get(&self, index: usize) -> Option<char> {
+        self.chars.get(index).copied()
+    }
+
+    #[inline]
+    pub(super) fn last(&self) -> Option<char> {
+        self.chars.last().copied()
+    }
+
+    #[inline]
+    pub(super) fn push(&mut self, ch: char) {
+        self.chars.push(ch);
+    }
+
+    #[inline]
+    pub(super) fn pop(&mut self) -> Option<char> {
+        self.chars.pop()
+    }
+
+    #[inline]
+    pub(super) fn truncate(&mut self, len: usize) {
+        self.chars.truncate(len);
+    }
+
+    #[inline]
+    pub(super) fn clear(&mut self) {
+        self.chars.clear();
+    }
+
+    pub(super) fn replace_all_chars(&mut self, new_chars: Vec<char>) {
+        self.chars = new_chars;
+    }
+
+    pub(super) fn starts_with_str(&self, prefix: &str) -> bool {
+        for (i, expected) in prefix.chars().enumerate() {
+            if self.chars.get(i).copied() != Some(expected) {
+                return false;
+            }
+        }
+        true
+    }
+
+    pub(super) fn ends_with_str(&self, suffix: &str) -> bool {
+        let suffix_len = suffix.chars().count();
+        if suffix_len > self.chars.len() {
+            return false;
+        }
+        let start = self.chars.len() - suffix_len;
+        self.chars[start..].iter().copied().eq(suffix.chars())
+    }
+
+    pub(super) fn slice_ends_with_str(slice: &[char], suffix: &str) -> bool {
+        let suffix_len = suffix.chars().count();
+        if suffix_len > slice.len() {
+            return false;
+        }
+        let start = slice.len() - suffix_len;
+        slice[start..].iter().copied().eq(suffix.chars())
+    }
+
+    pub(super) fn slice_ends_with_any(slice: &[char], suffixes: &[&str]) -> bool {
+        suffixes
+            .iter()
+            .any(|suffix| Self::slice_ends_with_str(slice, suffix))
+    }
+
+    pub(super) fn ends_with_in(&self, region: usize, suffix: &str) -> bool {
+        let suffix_len = suffix.chars().count();
+        if suffix_len > self.chars.len() {
+            return false;
+        }
+        let start = self.chars.len() - suffix_len;
+        start >= region && self.chars[start..].iter().copied().eq(suffix.chars())
+    }
+
+    /// Returns `(suffix, suffix_char_len)` for the longest suffix in `suffixes`
+    /// that matches the end of the buffer. Caller checks whether the match
+    /// starts inside `R1`/`R2`/`RV`.
+    pub(super) fn longest_suffix<'a>(&self, suffixes: &[&'a str]) -> Option<(&'a str, usize)> {
+        let mut best: Option<(&'a str, usize)> = None;
+        for &suffix in suffixes {
+            let suffix_len = suffix.chars().count();
+            if suffix_len <= self.chars.len()
+                && best.is_none_or(|(_, best_len)| suffix_len > best_len)
+                && self.chars[self.chars.len() - suffix_len..]
+                    .iter()
+                    .copied()
+                    .eq(suffix.chars())
+            {
+                best = Some((suffix, suffix_len));
+            }
+        }
+        best
+    }
+
+    pub(super) fn replace_suffix(&mut self, remove_chars: usize, replacement: &str) {
+        let keep = self.chars.len().saturating_sub(remove_chars);
+        self.chars.truncate(keep);
+        for ch in replacement.chars() {
+            self.chars.push(ch);
+        }
+    }
+
+    pub(super) fn equals_str(&self, target: &str) -> bool {
+        self.chars.iter().copied().eq(target.chars())
+    }
+
+    pub(super) fn find_r1(&self, is_vowel: fn(char) -> bool) -> usize {
+        self.find_r1_from(0, is_vowel)
+    }
+
+    pub(super) fn find_r1_from(&self, start: usize, is_vowel: fn(char) -> bool) -> usize {
+        let len = self.chars.len();
+        let mut i = start;
+        while i < len && !is_vowel(self.chars[i]) {
+            i += 1;
+        }
+        while i < len && is_vowel(self.chars[i]) {
+            i += 1;
+        }
+        if i < len {
+            i + 1
+        } else {
+            len
+        }
+    }
+
+    pub(super) fn find_r2(&self, r1: usize, is_vowel: fn(char) -> bool) -> usize {
+        self.find_r1_from(r1, is_vowel)
+    }
+
+    /// Standard Romance RV definition (Spanish, Italian, Portuguese).
+    pub(super) fn find_rv_romance(&self, is_vowel: fn(char) -> bool) -> usize {
+        let len = self.chars.len();
+        if len < 3 {
+            return len;
+        }
+        let c0_v = is_vowel(self.chars[0]);
+        let c1_v = is_vowel(self.chars[1]);
+        if !c1_v {
+            // If the second letter is a consonant, RV is the region after the
+            // next following vowel.
+            let mut i = 2;
+            while i < len {
+                if is_vowel(self.chars[i]) {
+                    return i + 1;
+                }
+                i += 1;
+            }
+            len
+        } else if c0_v && c1_v {
+            // If the first two letters are vowels, RV is the region after the
+            // next consonant.
+            let mut i = 2;
+            while i < len {
+                if !is_vowel(self.chars[i]) {
+                    return i + 1;
+                }
+                i += 1;
+            }
+            len
+        } else {
+            // Otherwise (consonant-vowel), RV is the region after the third
+            // letter.
+            3
+        }
+    }
+}
+
+#[inline]
+fn expand_typographic_ligature(ch: char, out: &mut Vec<char>) {
+    match ch {
+        'ﬀ' => out.extend(['f', 'f']),
+        'ﬁ' => out.extend(['f', 'i']),
+        'ﬂ' => out.extend(['f', 'l']),
+        'ﬃ' => out.extend(['f', 'f', 'i']),
+        'ﬄ' => out.extend(['f', 'f', 'l']),
+        'ﬅ' | 'ﬆ' => out.extend(['s', 't']),
+        'ĳ' => out.extend(['i', 'j']),
+        _ => out.push(ch),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::text_analysis::folded_lowercased_is_identity;
+
+    fn stem_text(lang: SearchLanguage, input: &str) -> String {
+        let lower: String = input.chars().flat_map(char::to_lowercase).collect();
+        stem_lowercased_word(lang, &lower)
+    }
+
+    #[test]
+    fn language_parsing_and_names() {
+        assert_eq!(SearchLanguage::all().len(), 8);
+        for &lang in SearchLanguage::all() {
+            let name = lang.as_str();
+            assert_eq!(SearchLanguage::parse(name), Some(lang));
+            assert_eq!(
+                SearchLanguage::parse(&name.to_ascii_uppercase()),
+                Some(lang)
+            );
+            assert_eq!(SearchLanguage::parse_exact(name), Some(lang));
+            assert_eq!(
+                SearchLanguage::parse_exact(&name.to_ascii_uppercase()),
+                None
+            );
+        }
+        assert_eq!(SearchLanguage::parse("porter"), None);
+        assert_eq!(SearchLanguage::parse("chinese"), None);
+    }
+
+    #[test]
+    fn german_snowball3_vectors_and_umlaut_equivalence() {
+        // Core problem examples from #2532.
+        assert_eq!(stem_text(SearchLanguage::German, "Rechnung"), "rechnung");
+        assert_eq!(stem_text(SearchLanguage::German, "Rechnungen"), "rechnung");
+        assert_eq!(stem_text(SearchLanguage::German, "verlängern"), "verlang");
+        assert_eq!(
+            stem_text(SearchLanguage::German, "verla\u{0308}ngern"),
+            "verlang"
+        );
+        assert_eq!(stem_text(SearchLanguage::German, "verlangern"), "verlang");
+        assert_eq!(stem_text(SearchLanguage::German, "verlaengern"), "verlang");
+        assert_eq!(stem_text(SearchLanguage::German, "Straße"), "strass");
+        assert_eq!(stem_text(SearchLanguage::German, "strasse"), "strass");
+        assert_eq!(stem_text(SearchLanguage::German, "Straßen"), "strass");
+        assert_eq!(stem_text(SearchLanguage::German, "Ärzte"), "arzt");
+        assert_eq!(stem_text(SearchLanguage::German, "Arzte"), "arzt");
+        assert_eq!(stem_text(SearchLanguage::German, "Aerzte"), "arzt");
+        assert_eq!(stem_text(SearchLanguage::German, "Arzt"), "arzt");
+        assert_eq!(stem_text(SearchLanguage::German, "Quelle"), "quell");
+        assert_eq!(stem_text(SearchLanguage::German, "Feuer"), "feu");
+        assert_eq!(stem_text(SearchLanguage::German, "Ergebnisse"), "ergebnis");
+        assert_eq!(stem_text(SearchLanguage::German, "Ergebnis"), "ergebnis");
+        assert_eq!(
+            stem_text(SearchLanguage::German, "Krankenversicherung"),
+            "krankenversicher"
+        );
+        assert_eq!(
+            stem_text(SearchLanguage::German, "Krankenversicherungen"),
+            "krankenversicher"
+        );
+        assert_eq!(stem_text(SearchLanguage::German, "Häuser"), "haus");
+        assert_eq!(stem_text(SearchLanguage::German, "Haeuser"), "haus");
+        assert_eq!(stem_text(SearchLanguage::German, "schön"), "schon");
+        assert_eq!(stem_text(SearchLanguage::German, "schoen"), "schon");
+        assert_eq!(stem_text(SearchLanguage::German, "müde"), "mud");
+        assert_eq!(stem_text(SearchLanguage::German, "muede"), "mud");
+    }
+
+    #[test]
+    fn english_porter2_vectors() {
+        for (word, expected) in [
+            ("invoice", "invoic"),
+            ("invoices", "invoic"),
+            ("invoicing", "invoic"),
+            ("running", "run"),
+            ("runs", "run"),
+            ("run", "run"),
+            ("generously", "generous"),
+            ("generous", "generous"),
+            ("communicating", "communic"),
+            ("communication", "communic"),
+            ("ﬁles", "file"),
+            ("files", "file"),
+            ("file", "file"),
+            ("skis", "ski"),
+            ("skies", "sky"),
+            ("dying", "die"),
+            ("lying", "lie"),
+            ("tying", "tie"),
+            ("news", "news"),
+            ("inning", "inning"),
+            ("innings", "inning"),
+            ("proceed", "proceed"),
+            ("succeed", "succeed"),
+            ("exceed", "exceed"),
+            ("yelling", "yell"),
+            ("happiness", "happi"),
+            ("happy", "happi"),
+            ("organizational", "organiz"),
+            ("relational", "relat"),
+            ("cement", "cement"),
+        ] {
+            assert_eq!(
+                stem_text(SearchLanguage::English, word),
+                expected,
+                "english word={word:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn romance_dutch_and_swedish_vectors() {
+        // French
+        assert_eq!(
+            stem_text(SearchLanguage::French, "facture"),
+            stem_text(SearchLanguage::French, "factures")
+        );
+        assert_eq!(
+            stem_text(SearchLanguage::French, "continuellement"),
+            stem_text(SearchLanguage::French, "continuel")
+        );
+        assert_eq!(
+            stem_text(SearchLanguage::French, "café"),
+            stem_text(SearchLanguage::French, "cafe\u{0301}")
+        );
+        assert_eq!(
+            stem_text(SearchLanguage::French, "chercher"),
+            stem_text(SearchLanguage::French, "cherchait")
+        );
+        assert_eq!(
+            stem_text(SearchLanguage::French, "chercher"),
+            stem_text(SearchLanguage::French, "chercherons")
+        );
+        assert_eq!(
+            stem_text(SearchLanguage::French, "chercherions"),
+            stem_text(SearchLanguage::French, "chercher")
+        );
+        // Spanish
+        assert_eq!(
+            stem_text(SearchLanguage::Spanish, "factura"),
+            stem_text(SearchLanguage::Spanish, "facturas")
+        );
+        assert_eq!(
+            stem_text(SearchLanguage::Spanish, "corriendo"),
+            stem_text(SearchLanguage::Spanish, "correr")
+        );
+        assert_eq!(
+            stem_text(SearchLanguage::Spanish, "comunicación"),
+            stem_text(SearchLanguage::Spanish, "comunicacio\u{0301}n")
+        );
+        assert_eq!(
+            stem_text(SearchLanguage::Spanish, "comunicación"),
+            stem_text(SearchLanguage::Spanish, "comunicaciones")
+        );
+        // Italian
+        assert_eq!(
+            stem_text(SearchLanguage::Italian, "fattura"),
+            stem_text(SearchLanguage::Italian, "fatture")
+        );
+        assert_eq!(
+            stem_text(SearchLanguage::Italian, "parlare"),
+            stem_text(SearchLanguage::Italian, "parlando")
+        );
+        assert_eq!(
+            stem_text(SearchLanguage::Italian, "città"),
+            stem_text(SearchLanguage::Italian, "citta")
+        );
+        // Portuguese
+        assert_eq!(
+            stem_text(SearchLanguage::Portuguese, "fatura"),
+            stem_text(SearchLanguage::Portuguese, "faturas")
+        );
+        assert_eq!(
+            stem_text(SearchLanguage::Portuguese, "informação"),
+            stem_text(SearchLanguage::Portuguese, "informações")
+        );
+        assert_eq!(
+            stem_text(SearchLanguage::Portuguese, "informações"),
+            stem_text(SearchLanguage::Portuguese, "informac\u{0327}o\u{0303}es")
+        );
+        assert_eq!(
+            stem_text(SearchLanguage::Portuguese, "correndo"),
+            stem_text(SearchLanguage::Portuguese, "correr")
+        );
+        // Dutch
+        assert_eq!(
+            stem_text(SearchLanguage::Dutch, "rekening"),
+            stem_text(SearchLanguage::Dutch, "rekeningen")
+        );
+        assert_eq!(
+            stem_text(SearchLanguage::Dutch, "factuur"),
+            stem_text(SearchLanguage::Dutch, "facturen")
+        );
+        assert_eq!(
+            stem_text(SearchLanguage::Dutch, "mogelijkheden"),
+            stem_text(SearchLanguage::Dutch, "mogelijkheid")
+        );
+        // Swedish
+        assert_eq!(
+            stem_text(SearchLanguage::Swedish, "faktura"),
+            stem_text(SearchLanguage::Swedish, "fakturor")
+        );
+        assert_eq!(
+            stem_text(SearchLanguage::Swedish, "räkningen"),
+            stem_text(SearchLanguage::Swedish, "räkning")
+        );
+        assert_eq!(
+            stem_text(SearchLanguage::Swedish, "räkning"),
+            stem_text(SearchLanguage::Swedish, "rakning")
+        );
+        assert_eq!(
+            stem_text(SearchLanguage::Swedish, "böcker"),
+            stem_text(SearchLanguage::Swedish, "bocker")
+        );
+    }
+
+    #[test]
+    fn german_orthographic_folding_stays_isolated() {
+        // German collapses ae/oe/ue to umlaut equivalents, whereas English must
+        // not treat `ae`/`oe`/`ue` as umlauts.
+        assert_eq!(
+            stem_text(SearchLanguage::German, "ae"),
+            stem_text(SearchLanguage::German, "ä")
+        );
+        assert_ne!(
+            stem_text(SearchLanguage::English, "caesar"),
+            stem_text(SearchLanguage::English, "casar")
+        );
+        assert_ne!(
+            stem_text(SearchLanguage::English, "queue"),
+            stem_text(SearchLanguage::English, "quue")
+        );
+        assert_ne!(
+            stem_text(SearchLanguage::English, "daemon"),
+            stem_text(SearchLanguage::English, "damon")
+        );
+        assert_ne!(
+            stem_text(SearchLanguage::English, "source"),
+            stem_text(SearchLanguage::English, "sorce")
+        );
+    }
+
+    #[test]
+    fn exhaustive_scalar_bounds_cjk_passthrough_and_edge_cases() {
+        for scalar in 0..=0x10FFFF {
+            let Some(ch) = char::from_u32(scalar) else {
+                continue;
+            };
+            let mut single = [0u8; 4];
+            let s = ch.encode_utf8(&mut single);
+            for &lang in SearchLanguage::all() {
+                let stemmed = stem_lowercased_word(lang, s);
+                assert!(
+                    stemmed.len()
+                        <= s.len()
+                            .saturating_mul(MAX_STEM_LOWERCASED_BYTES_PER_INPUT_BYTE),
+                    "lang={lang:?} scalar=U+{scalar:04X} ({ch:?}) expanded to {stemmed:?}"
+                );
+                assert!(
+                    stemmed.capacity() <= s.len(),
+                    "lang={lang:?} scalar=U+{scalar:04X} capacity {} > {}",
+                    stemmed.capacity(),
+                    s.len()
+                );
+                assert!(
+                    folded_lowercased_is_identity(&stemmed),
+                    "lang={lang:?} scalar=U+{scalar:04X} output {stemmed:?} not folded-idempotent"
+                );
+            }
+        }
+
+        let samples = [
+            "",
+            "a",
+            "s",
+            "\u{0308}",
+            "\u{0308}\u{0301}",
+            "---",
+            "verlängern",
+            "verla\u{0308}ngern",
+            "café",
+            "cafe\u{0301}",
+            "ﬁles",
+            "oﬄine",
+            "größe",
+            "straẞe",
+            "がっこう",
+            "データベース",
+            "한국어",
+            "数据库",
+        ];
+        for &lang in SearchLanguage::all() {
+            for sample in samples {
+                let lower: String = sample.chars().flat_map(char::to_lowercase).collect();
+                let out = stem_lowercased_word(lang, &lower);
+                assert!(out.len() <= lower.len(), "lang={lang:?} sample={sample:?}");
+                assert!(
+                    out.capacity() <= lower.len(),
+                    "lang={lang:?} sample={sample:?}"
+                );
+                assert!(
+                    folded_lowercased_is_identity(&out),
+                    "lang={lang:?} sample={sample:?} out={out:?}"
+                );
+            }
+            for cjk in ["がっこう", "データベース", "한국어", "数据库"] {
+                assert_eq!(stem_lowercased_word(lang, cjk), cjk);
+            }
+            // NFC == NFD parity.
+            let pairs = [
+                ("verlängern", "verla\u{0308}ngern"),
+                ("café", "cafe\u{0301}"),
+                ("niño", "nin\u{0303}o"),
+                ("città", "citta\u{0300}"),
+                ("informação", "informac\u{0327}a\u{0303}o"),
+                ("räkningen", "ra\u{0308}kningen"),
+                ("böcker", "bo\u{0308}cker"),
+            ];
+            for (nfc, nfd) in pairs {
+                assert_eq!(
+                    stem_lowercased_word(lang, nfc),
+                    stem_lowercased_word(lang, nfd),
+                    "lang={lang:?} nfc={nfc:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn snowball_regressions_and_raw_stem_parity() {
+        // Dutch Step 1 checks longest suffix before R1.
+        assert_eq!(stem_text(SearchLanguage::Dutch, "heden"), "heden");
+        assert_eq!(
+            stem_text(SearchLanguage::Dutch, "mogelijkheden"),
+            "mogelijk"
+        );
+        // Spanish Step 2b includes `-éis` and missing verb endings.
+        assert_eq!(stem_text(SearchLanguage::Spanish, "habléis"), "habl");
+        assert_eq!(stem_text(SearchLanguage::Spanish, "coméis"), "com");
+        assert_eq!(stem_text(SearchLanguage::Spanish, "habláramos"), "habl");
+        // Portuguese excludes Spanish `-ables` and covers full Step 2 verbs.
+        assert_eq!(stem_text(SearchLanguage::Portuguese, "falarão"), "fal");
+        assert_eq!(stem_text(SearchLanguage::Portuguese, "falarem"), "fal");
+        assert_eq!(stem_text(SearchLanguage::Portuguese, "falou"), "fal");
+        assert_eq!(stem_text(SearchLanguage::Portuguese, "falando"), "fal");
+        assert_eq!(stem_text(SearchLanguage::Portuguese, "notables"), "notabl");
+        // French runs Step 2a/2b after Step 1 `-amment`/`-emment`/`-ment(s)`,
+        // covers `-erai`/`-eras`/`-erez`/`-âmes`, and strips `-ë` after `gu`.
+        assert_eq!(stem_text(SearchLanguage::French, "constamment"), "const");
+        assert_eq!(stem_text(SearchLanguage::French, "constant"), "const");
+        assert_eq!(stem_text(SearchLanguage::French, "ambiguë"), "ambigu");
+        assert_eq!(stem_text(SearchLanguage::French, "parlerai"), "parl");
+        assert_eq!(stem_text(SearchLanguage::French, "parleras"), "parl");
+        assert_eq!(stem_text(SearchLanguage::French, "parlerez"), "parl");
+        assert_eq!(stem_text(SearchLanguage::French, "parlâmes"), "parl");
+        // English strips leading apostrophe before exception1.
+        assert_eq!(stem_text(SearchLanguage::English, "'skis"), "ski");
+        // German excludes `r` from Step 2 `st_ending`.
+        assert_eq!(stem_text(SearchLanguage::German, "erst"), "erst");
+        assert_eq!(stem_text(SearchLanguage::German, "lehrst"), "lehrst");
+
+        // `stem_raw_word` matches `stem_lowercased_word` and respects exact
+        // folded byte capacity across every scalar plus NFD/Zalgo/German cases.
+        for scalar in 0..=0x10FFFF {
+            let Some(ch) = char::from_u32(scalar) else {
+                continue;
+            };
+            let mut single = [0u8; 4];
+            let s = ch.encode_utf8(&mut single);
+            let lower: String = s.chars().flat_map(char::to_lowercase).collect();
+            let mut folded_len = 0usize;
+            for lch in lower.chars() {
+                super::super::fold_lowercased_char_into(lch, &mut |f| {
+                    folded_len += f.len_utf8();
+                });
+            }
+            for &lang in SearchLanguage::all() {
+                let raw = stem_raw_word(lang, s, folded_len);
+                let expected = stem_lowercased_word(lang, &lower);
+                assert_eq!(raw, expected, "lang={lang:?} scalar=U+{scalar:04X}");
+                assert!(raw.len() <= folded_len, "lang={lang:?} U+{scalar:04X}");
+                assert!(raw.capacity() <= folded_len, "lang={lang:?} U+{scalar:04X}");
+            }
+        }
+        let zalgo = format!("a{}", "\u{0308}".repeat(500));
+        let german_ae = "ae".repeat(35);
+        for (lang, word, folded_len, expected) in [
+            (SearchLanguage::German, zalgo.as_str(), 1usize, "a"),
+            (
+                SearchLanguage::German,
+                german_ae.as_str(),
+                70usize,
+                "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            ),
+            (
+                SearchLanguage::French,
+                "abacade\u{0301}ite\u{0301}",
+                10usize,
+                "abacade",
+            ),
+        ] {
+            let out = stem_raw_word(lang, word, folded_len);
+            assert_eq!(out, expected, "lang={lang:?} word={word:?}");
+            assert!(out.len() <= folded_len);
+            assert!(out.capacity() <= folded_len);
+        }
+        assert_eq!(
+            SearchLanguage::German.max_folded_bytes_for_stem_limit(35),
+            102
+        );
+        assert_eq!(
+            SearchLanguage::French.max_folded_bytes_for_stem_limit(35),
+            67
+        );
+    }
+}
