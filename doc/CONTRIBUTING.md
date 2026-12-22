@@ -6,7 +6,7 @@ Internal engineering design docs, specs, qualification evidence, and `docs/test-
 
 ## Local commands
 
-Use Node.js `^20.19.0 || >=22.0.0` (CI uses Node 22) and the pnpm version
+Use Node.js `^20.19.0 || >=22.12.0` (CI uses Node 22) and the pnpm version
 pinned by `packageManager` in `package.json`. The security updates require
 Node's support for loading ES modules from CommonJS dependencies.
 
