@@ -6,6 +6,10 @@ Internal engineering design docs, specs, qualification evidence, and `docs/test-
 
 ## Local commands
 
+Use Node.js `^20.19.0 || >=22.0.0` (CI uses Node 22) and the pnpm version
+pinned by `packageManager` in `package.json`. The security updates require
+Node's support for loading ES modules from CommonJS dependencies.
+
 ```bash
 cd doc
 pnpm install
@@ -16,6 +20,20 @@ pnpm build           # Production static build (writes doc/build/)
 npx wrangler dev     # Preview static build locally with Cloudflare Workers runtime
 npx wrangler deploy  # Deploy to Cloudflare Workers Static Assets
 ```
+
+## Dependency security
+
+The targeted pnpm overrides in `package.json` resolve six vulnerable transitive
+dependencies while Docusaurus and its plugins still request older major versions
+([#2556](https://github.com/nowledge-co/hawdb/issues/2556)). They apply only to
+affected version ranges. Retain each override until all of its upstream paths
+resolve a patched version without it.
+
+After changing an override, regenerate `pnpm-lock.yaml` with the pinned pnpm,
+then run `pnpm install --frozen-lockfile`, `pnpm audit`, `pnpm typecheck` and
+`pnpm build`. Smoke-test `pnpm start` too: production builds do not exercise
+the development server's WebSocket dependencies. Dependabot checks `/doc`
+weekly and groups minor and patch version updates.
 
 ## Code-generated reference pages
 
