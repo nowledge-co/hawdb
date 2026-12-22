@@ -2070,6 +2070,79 @@ fn skip_policy_keeps_folded_term_within_max_term_bytes() {
 
 #[test]
 #[cfg(feature = "full-text-search")]
+fn search_index_language_stemming_german_english_and_digest_stability() {
+    use crate::lexical_projection::analyzer_digest;
+
+    let legacy = SearchAnalyzerLexicon::default();
+    let fold = SearchAnalyzerLexicon::default().with_unicode_folding(true);
+    let de = SearchAnalyzerLexicon::default().with_analyzer_language(crate::SearchLanguage::German);
+    let en =
+        SearchAnalyzerLexicon::default().with_analyzer_language(crate::SearchLanguage::English);
+    // Distinct digests across Legacy, UnicodeFold, German, and English.
+    assert_ne!(analyzer_digest(&legacy), analyzer_digest(&fold));
+    assert_ne!(analyzer_digest(&fold), analyzer_digest(&de));
+    assert_ne!(analyzer_digest(&de), analyzer_digest(&en));
+    // Clearing language restores the exact v4 UnicodeFold digest.
+    assert_eq!(
+        analyzer_digest(&de.clone().without_analyzer_language()),
+        analyzer_digest(&fold)
+    );
+    // Selecting Legacy clears language and restores exact v3 Legacy digest.
+    assert_eq!(
+        analyzer_digest(
+            &de.clone()
+                .with_lexical_analyzer_mode(SearchLexicalAnalyzerMode::Legacy)
+        ),
+        analyzer_digest(&legacy)
+    );
+
+    let mut de_index = SearchIndex::in_memory().with_analyzer_lexicon(de);
+    de_index
+        .upsert(SearchDocument {
+            id: "de1".into(),
+            title: "Rechnungen verlängern".into(),
+            content: "Berliner Straße".into(),
+            embedding: None,
+            metadata: BTreeMap::new(),
+        })
+        .unwrap();
+    for query in [
+        "Rechnung",
+        "verlangern",
+        "verlaengern",
+        "verla\u{0308}ngern",
+        "strasse",
+    ] {
+        let hits = de_index.search(query, None, SearchMode::Text, 10).unwrap();
+        assert_eq!(
+            hits.iter().map(|h| h.id.as_str()).collect::<Vec<_>>(),
+            vec!["de1"],
+            "query={query:?}"
+        );
+    }
+
+    let mut en_index = SearchIndex::in_memory().with_analyzer_lexicon(en);
+    en_index
+        .upsert(SearchDocument {
+            id: "en1".into(),
+            title: "Monthly invoices".into(),
+            content: "ﬁles attached".into(),
+            embedding: None,
+            metadata: BTreeMap::new(),
+        })
+        .unwrap();
+    for query in ["invoice", "file"] {
+        let hits = en_index.search(query, None, SearchMode::Text, 10).unwrap();
+        assert_eq!(
+            hits.iter().map(|h| h.id.as_str()).collect::<Vec<_>>(),
+            vec!["en1"],
+            "query={query:?}"
+        );
+    }
+}
+
+#[test]
+#[cfg(feature = "full-text-search")]
 fn tokenizer_expands_knowledge_retrieval_aliases() {
     let mut index = SearchIndex::in_memory();
     index

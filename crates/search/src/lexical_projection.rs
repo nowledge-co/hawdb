@@ -137,7 +137,13 @@ pub(super) fn admitted_manifest_generation(
 
 pub(super) fn analyzer_digest(analyzer: &SearchAnalyzerLexicon) -> u64 {
     let mut digest = Digest::new();
-    digest.update(analyzer.format_version_bytes());
+    if let Some(language) = analyzer.analyzer_language() {
+        digest.update(crate::cjk_tokenizer::LANGUAGE_ANALYZER_FORMAT_VERSION_PREFIX);
+        digest.update(language.as_str().as_bytes());
+        digest.update(&[0]);
+    } else {
+        digest.update(analyzer.format_version_bytes());
+    }
     for rule in &analyzer.alias_rules {
         for input in &rule.inputs {
             digest.update(input.as_bytes());
@@ -170,7 +176,13 @@ pub(super) fn analyzer_digest_with_context(
         Ok(())
     };
     checkpoint(task)?;
-    update(analyzer.format_version_bytes())?;
+    if let Some(language) = analyzer.analyzer_language() {
+        update(crate::cjk_tokenizer::LANGUAGE_ANALYZER_FORMAT_VERSION_PREFIX)?;
+        update(language.as_str().as_bytes())?;
+        update(&[0])?;
+    } else {
+        update(analyzer.format_version_bytes())?;
+    }
     for rule in &analyzer.alias_rules {
         checkpoint(task)?;
         for input in &rule.inputs {

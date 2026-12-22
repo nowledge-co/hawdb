@@ -65,9 +65,14 @@ pub(super) const QUANTIZED_RABITQ_4BIT_ONLY_VERSION: u16 = 8;
 /// manifest, selecting the v4 Unicode diacritic/ligature folding analyzer.
 pub(crate) const UNICODE_FOLD_ANALYZER_VERSION: u16 = 9;
 
+/// Version 10 adds `analyzer_language` on the selector manifest, selecting an
+/// opt-in per-language Snowball analyzer (v5 digest prefix; requires
+/// `lexical_analyzer_mode: "unicode_fold"`).
+pub(crate) const LANGUAGE_ANALYZER_VERSION: u16 = 10;
+
 /// The highest selector version this reader decodes. It is also the
 /// `format_version` this writer stamps on a selector above the base version.
-pub(super) const READER_VERSION: u16 = UNICODE_FOLD_ANALYZER_VERSION;
+pub(super) const READER_VERSION: u16 = LANGUAGE_ANALYZER_VERSION;
 
 pub(super) const fn base_version() -> u16 {
     BASE_VERSION

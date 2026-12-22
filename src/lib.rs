@@ -660,7 +660,7 @@ pub use search::{
     SearchCandidateSetReport, SearchCheckpointReport, SearchDerivedArtifactReport, SearchDocument,
     SearchDocumentBody, SearchDocumentHeader, SearchDocumentSetDigest, SearchEmbeddingManifest,
     SearchEmptyReasonCode, SearchFallbackReasonCode, SearchFusionWeights,
-    SearchGenerationAdmission, SearchHit, SearchHitHydration, SearchIndex,
+    SearchGenerationAdmission, SearchHit, SearchHitHydration, SearchIndex, SearchLanguage,
     SearchLexicalAnalyzerMode, SearchLexicalFeasibilityCoverage, SearchLexicalFeasibilityMetrics,
     SearchLexicalOversizedTermPolicy, SearchLexicalProductionQualificationReport,
     SearchLexicalSourcePolicy, SearchLexicalTermPolicy, SearchMatchedBaseline, SearchMode,

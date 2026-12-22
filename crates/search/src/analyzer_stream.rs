@@ -519,10 +519,18 @@ fn visit_identifier_tokens<'a>(
         }
     }
     // English suffix stemming can shorten a token by at most 4 UTF-8 bytes
-    // (e.g., stripping "-ing" plus one doubled consonant).
-    let part_alloc_bound = control
-        .skip_term_bytes_above
-        .map(|limit| limit.get().saturating_add(4).max(max_alias));
+    // (e.g., stripping "-ing" plus one doubled consonant). Language stemmers
+    // compute their exact pre-stem folded bound via
+    // `SearchLanguage::max_folded_bytes_for_stem_limit` (accounting for German
+    // 2:1 `ae`/`oe`/`ue` orthographic folding as well as suffix shrinkage).
+    let part_alloc_bound = control.skip_term_bytes_above.map(|limit| {
+        let base = limit.get().max(max_alias);
+        if let Some(language) = analyzer.analyzer_language() {
+            language.max_folded_bytes_for_stem_limit(base)
+        } else {
+            limit.get().saturating_add(4).max(max_alias)
+        }
+    });
     for part in parts.clone() {
         if let Some(bound) = part_alloc_bound
             && lowercased_exceeds_bytes(part, bound)
@@ -531,7 +539,14 @@ fn visit_identifier_tokens<'a>(
                 && let Some(folded_len) = FoldSource::Raw(part).folded_len_up_to(bound, control)?
                 && folded_len > 0
             {
-                tokens.emit_with_expansions(Text::fold_from_raw(part, folded_len, control)?)?;
+                let folded = Text::fold_from_raw(part, folded_len, control)?;
+                tokens.emit_with_expansions(folded.clone())?;
+                if let Some(language) = analyzer.analyzer_language()
+                    && let Some(stemmed) = Text::stem_from_raw(part, language, folded_len, control)?
+                    && stemmed.as_str() != folded.as_str()
+                {
+                    tokens.emit_with_expansions(stemmed)?;
+                }
             }
             continue;
         }
@@ -620,11 +635,13 @@ impl<'text, 'control, F: FnMut(Text<'text>) -> Result<()>> TokenEmitter<'text, '
 
     fn emit_with_expansions(&mut self, token: Text<'text>) -> Result<()> {
         self.emit_token(token.clone())?;
-        for (stem, tail) in crate::english_suffix_parts(token.as_str())
-            .into_iter()
-            .flatten()
-        {
-            self.emit_token(token.suffix(stem.len(), tail, self.control)?)?;
+        if self.analyzer.analyzer_language().is_none() {
+            for (stem, tail) in crate::english_suffix_parts(token.as_str())
+                .into_iter()
+                .flatten()
+            {
+                self.emit_token(token.suffix(stem.len(), tail, self.control)?)?;
+            }
         }
         for alias in self.analyzer.semantic_alias_slices(token.as_str()) {
             self.emit_token(Text::Borrowed(alias))?;
@@ -638,6 +655,11 @@ impl<'text, 'control, F: FnMut(Text<'text>) -> Result<()>> TokenEmitter<'text, '
             && let Some(folded) = token.fold_diacritics(self.control)?
         {
             self.emit_with_expansions(folded)?;
+        }
+        if let Some(language) = self.analyzer.analyzer_language()
+            && let Some(stemmed) = token.stem_language(language, self.control)?
+        {
+            self.emit_with_expansions(stemmed)?;
         }
         Ok(())
     }

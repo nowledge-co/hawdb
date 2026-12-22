@@ -646,19 +646,43 @@ impl EmbeddedStoreOpenOptions {
                 )));
             }
         }
-        if let Some(migration) = &self.search_storage_format_migration
-            && let Some(target_analyzer) = migration.lexical_analyzer_mode
-            && let SearchProjectionOpenMode::IncrementalMaintenance(maintenance) =
+        if let Some(migration) = &self.search_storage_format_migration {
+            if migration.analyzer_language.is_some()
+                && matches!(
+                    migration.lexical_analyzer_mode,
+                    Some(crate::SearchLexicalAnalyzerMode::Legacy)
+                )
+            {
+                return Err(HawDBError::Semantic(
+                    "search_storage_format_migration sets analyzer_language with Legacy lexical_analyzer_mode; UnicodeFold is required"
+                        .to_string(),
+                ));
+            }
+            if let SearchProjectionOpenMode::IncrementalMaintenance(maintenance) =
                 &self.search_projection_open_mode
-        {
-            let configured = maintenance
-                .build_options
-                .analyzer_lexicon
-                .lexical_analyzer_mode();
-            if !configured.is_default() && configured != target_analyzer {
-                return Err(HawDBError::Semantic(format!(
-                    "IncrementalSearchMaintenanceOptions.build_options.analyzer_lexicon mode ({configured:?}) disagrees with search_storage_format_migration.lexical_analyzer_mode ({target_analyzer:?})"
-                )));
+            {
+                if let Some(target_analyzer) = migration.lexical_analyzer_mode {
+                    let configured = maintenance
+                        .build_options
+                        .analyzer_lexicon
+                        .lexical_analyzer_mode();
+                    if !configured.is_default() && configured != target_analyzer {
+                        return Err(HawDBError::Semantic(format!(
+                            "IncrementalSearchMaintenanceOptions.build_options.analyzer_lexicon mode ({configured:?}) disagrees with search_storage_format_migration.lexical_analyzer_mode ({target_analyzer:?})"
+                        )));
+                    }
+                }
+                if let Some(target_language) = migration.analyzer_language {
+                    let configured = maintenance
+                        .build_options
+                        .analyzer_lexicon
+                        .analyzer_language();
+                    if configured.is_some() && configured != Some(target_language) {
+                        return Err(HawDBError::Semantic(format!(
+                            "IncrementalSearchMaintenanceOptions.build_options.analyzer_lexicon language ({configured:?}) disagrees with search_storage_format_migration.analyzer_language ({target_language:?})"
+                        )));
+                    }
+                }
             }
         }
         let mut schema_owners = BTreeSet::new();

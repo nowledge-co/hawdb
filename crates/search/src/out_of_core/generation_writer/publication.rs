@@ -119,6 +119,7 @@ pub(super) struct PublishGenerationInput<'a> {
     pub(super) storage_format: super::super::SearchOutOfCoreStorageFormat,
     pub(super) vector_quantization: crate::out_of_core::SearchVectorQuantizationMode,
     pub(super) lexical_analyzer_mode: crate::SearchLexicalAnalyzerMode,
+    pub(super) analyzer_language: Option<crate::SearchLanguage>,
     pub(super) min_reader_version_floor: Option<u16>,
 }
 
@@ -930,6 +931,7 @@ pub(super) fn install_generation(
         vector_scoring: input.vector_scoring,
         vector_quantization: input.vector_quantization,
         lexical_analyzer_mode: input.lexical_analyzer_mode,
+        analyzer_language: input.analyzer_language,
         vector_index_binding: input
             .vector_index_descriptor
             .map(crate::vector_index::encode),

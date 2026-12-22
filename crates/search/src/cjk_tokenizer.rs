@@ -19,6 +19,39 @@ use std::sync::{Mutex, OnceLock};
 
 use serde::{Deserialize, Serialize};
 
+pub use hawdb_core::text_analysis::SearchLanguage;
+
+pub(crate) mod serde_option_search_language {
+    use super::SearchLanguage;
+    use serde::{de::Error as _, Deserialize, Deserializer, Serializer};
+
+    pub(crate) fn serialize<S>(
+        language: &Option<SearchLanguage>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        match language {
+            Some(language) => serializer.serialize_some(language.as_str()),
+            None => serializer.serialize_none(),
+        }
+    }
+
+    pub(crate) fn deserialize<'de, D>(deserializer: D) -> Result<Option<SearchLanguage>, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let raw = Option::<String>::deserialize(deserializer)?;
+        match raw {
+            None => Ok(None),
+            Some(name) => SearchLanguage::parse_exact(&name)
+                .map(Some)
+                .ok_or_else(|| D::Error::custom(format!("unknown search language {name:?}"))),
+        }
+    }
+}
+
 /// Lexical analysis profile persisted in out-of-core search projection selectors.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -75,6 +108,14 @@ pub(super) const UNICODE_FOLD_ANALYZER_FORMAT_VERSION: &[u8] =
 #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
 pub(super) const UNICODE_FOLD_ANALYZER_FORMAT_VERSION: &[u8] =
     b"hawdb-search-analyzer-v4-no-jieba-search-han-ngrams-unicode-fold";
+
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+pub(super) const LANGUAGE_ANALYZER_FORMAT_VERSION_PREFIX: &[u8] =
+    b"hawdb-search-analyzer-v5-jieba-0.11.0-search-han-ngrams-unicode-fold-lang:";
+
+#[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+pub(super) const LANGUAGE_ANALYZER_FORMAT_VERSION_PREFIX: &[u8] =
+    b"hawdb-search-analyzer-v5-no-jieba-search-han-ngrams-unicode-fold-lang:";
 
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 static CHINESE_TOKENIZER: OnceLock<Jieba> = OnceLock::new();

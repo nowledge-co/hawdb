@@ -174,6 +174,54 @@ impl<'a> Text<'a> {
         }
     }
 
+    pub(super) fn stem_language(
+        &self,
+        language: crate::SearchLanguage,
+        control: Control<'_>,
+    ) -> Result<Option<Self>> {
+        let text = self.as_str();
+        if text.is_empty() || text.contains('_') || text.chars().any(|ch| ch.is_ascii_digit()) {
+            return Ok(None);
+        }
+        let capacity = growing_bytes(
+            checked_mul(
+                text.len(),
+                hawdb_core::text_analysis::MAX_STEM_LOWERCASED_BYTES_PER_INPUT_BYTE,
+            )?,
+            1,
+        )
+        .ok_or_else(|| HawDBError::Execution("search stem capacity overflow".into()))?;
+        let stemmed = control.build(capacity, || {
+            hawdb_core::text_analysis::stem_lowercased_word(language, text)
+        })?;
+        if stemmed.as_str().is_empty() || stemmed.as_str() == text {
+            Ok(None)
+        } else {
+            Ok(Some(Self::Owned(stemmed)))
+        }
+    }
+
+    pub(super) fn stem_from_raw(
+        raw: &str,
+        language: crate::SearchLanguage,
+        exact_folded_bytes: usize,
+        control: Control<'_>,
+    ) -> Result<Option<Self>> {
+        if raw.is_empty() || raw.contains('_') || raw.chars().any(|ch| ch.is_ascii_digit()) {
+            return Ok(None);
+        }
+        let capacity = growing_bytes(exact_folded_bytes, 1)
+            .ok_or_else(|| HawDBError::Execution("search stem capacity overflow".into()))?;
+        let stemmed = control.build(capacity, || {
+            hawdb_core::text_analysis::stem_raw_word(language, raw, exact_folded_bytes)
+        })?;
+        if stemmed.as_str().is_empty() {
+            Ok(None)
+        } else {
+            Ok(Some(Self::Owned(stemmed)))
+        }
+    }
+
     pub(super) fn fold_from_raw(
         raw: &str,
         exact_folded_bytes: usize,

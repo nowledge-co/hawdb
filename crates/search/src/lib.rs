@@ -78,7 +78,7 @@ mod build_term;
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 mod cjk_dictionary;
 mod cjk_tokenizer;
-pub use cjk_tokenizer::SearchLexicalAnalyzerMode;
+pub use cjk_tokenizer::{SearchLanguage, SearchLexicalAnalyzerMode};
 #[cfg(test)]
 mod compression_tests;
 /// Internal assembly support for the embedded database facade.
@@ -1599,6 +1599,7 @@ pub struct SearchAnalyzerLexicon {
     alias_rules: Vec<SearchAnalyzerAliasRule>,
     stopwords: BTreeSet<String>,
     lexical_analyzer_mode: SearchLexicalAnalyzerMode,
+    analyzer_language: Option<SearchLanguage>,
 }
 
 impl SearchAnalyzerLexicon {
@@ -1616,14 +1617,45 @@ impl SearchAnalyzerLexicon {
             alias_rules: Vec::new(),
             stopwords: BTreeSet::new(),
             lexical_analyzer_mode: SearchLexicalAnalyzerMode::Legacy,
+            analyzer_language: None,
         }
     }
 
     /// Selects the lexical analyzer mode (`Legacy` v3 by default, or opt-in
-    /// `UnicodeFold` v4).
+    /// `UnicodeFold` v4). Selecting `Legacy` clears any language stemmer.
     pub fn with_lexical_analyzer_mode(mut self, mode: SearchLexicalAnalyzerMode) -> Self {
         self.lexical_analyzer_mode = mode;
+        if mode == SearchLexicalAnalyzerMode::Legacy {
+            self.analyzer_language = None;
+        }
         self
+    }
+
+    /// Selects an opt-in Snowball language analyzer (automatically enabling
+    /// `UnicodeFold`).
+    pub fn with_analyzer_language(mut self, language: SearchLanguage) -> Self {
+        self.lexical_analyzer_mode = SearchLexicalAnalyzerMode::UnicodeFold;
+        self.analyzer_language = Some(language);
+        self
+    }
+
+    /// Sets or clears the optional Snowball language analyzer.
+    pub fn with_optional_analyzer_language(self, language: Option<SearchLanguage>) -> Self {
+        match language {
+            Some(language) => self.with_analyzer_language(language),
+            None => self.without_analyzer_language(),
+        }
+    }
+
+    /// Clears any configured Snowball language analyzer.
+    pub fn without_analyzer_language(mut self) -> Self {
+        self.analyzer_language = None;
+        self
+    }
+
+    /// Returns the configured Snowball language analyzer, if any.
+    pub fn analyzer_language(&self) -> Option<SearchLanguage> {
+        self.analyzer_language
     }
 
     /// Convenience builder to opt into or out of the v4 `UnicodeFold` analyzer.
@@ -8488,8 +8520,10 @@ fn push_token_with_expansions(
     analyzer_lexicon: &SearchAnalyzerLexicon,
 ) {
     push_unique_token(tokens, token.to_owned(), analyzer_lexicon);
-    for normalized in normalize_english_suffixes(token) {
-        push_unique_token(tokens, normalized, analyzer_lexicon);
+    if analyzer_lexicon.analyzer_language().is_none() {
+        for normalized in normalize_english_suffixes(token) {
+            push_unique_token(tokens, normalized, analyzer_lexicon);
+        }
     }
     for alias in analyzer_lexicon.semantic_aliases(token) {
         push_unique_token(tokens, alias, analyzer_lexicon);
@@ -8509,6 +8543,15 @@ fn push_analyzed_token(
         let folded = hawdb_core::text_analysis::fold_lowercased_word(&token);
         if !folded.is_empty() {
             push_token_with_expansions(tokens, &folded, analyzer_lexicon);
+        }
+    }
+    if let Some(language) = analyzer_lexicon.analyzer_language()
+        && !token.contains('_')
+        && !token.chars().any(|ch| ch.is_ascii_digit())
+    {
+        let stemmed = hawdb_core::text_analysis::stem_lowercased_word(language, &token);
+        if !stemmed.is_empty() && stemmed != token {
+            push_token_with_expansions(tokens, &stemmed, analyzer_lexicon);
         }
     }
 }

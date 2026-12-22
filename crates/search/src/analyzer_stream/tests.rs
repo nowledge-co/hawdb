@@ -501,3 +501,218 @@ fn skip_accounts_for_folding_shrinkage_without_unbounded_allocation() {
         }
     }
 }
+
+#[test]
+fn analyzer_language_stems_german_and_english_with_skip_shrinkage() {
+    let german =
+        SearchAnalyzerLexicon::empty().with_analyzer_language(crate::SearchLanguage::German);
+    assert!(german.unicode_folding());
+    assert_eq!(
+        german.analyzer_language(),
+        Some(crate::SearchLanguage::German)
+    );
+    // Selecting Legacy clears language.
+    let cleared = german
+        .clone()
+        .with_lexical_analyzer_mode(crate::SearchLexicalAnalyzerMode::Legacy);
+    assert_eq!(cleared.analyzer_language(), None);
+    assert!(!cleared.unicode_folding());
+
+    for (input, expected) in [
+        ("Rechnungen", "rechnung"),
+        ("verlängern", "verlang"),
+        ("verla\u{0308}ngern", "verlang"),
+        ("verlaengern", "verlang"),
+        ("Straße", "strass"),
+        ("Quelle", "quell"),
+    ] {
+        let tokens = collect_token_list(input, &german);
+        assert!(
+            tokens.iter().any(|t| t == expected),
+            "input={input:?} expected={expected:?} tokens={tokens:?}"
+        );
+    }
+    let english =
+        SearchAnalyzerLexicon::empty().with_analyzer_language(crate::SearchLanguage::English);
+    let en_tokens = collect_token_list("invoices ﬁles running", &english);
+    for expected in ["invoic", "file", "run"] {
+        assert!(
+            en_tokens.iter().any(|t| t == expected),
+            "expected={expected:?} tokens={en_tokens:?}"
+        );
+    }
+
+    // Skip policy preserves stems that shrink into the limit and matches the
+    // full-analysis filter oracle, including combining-mark floods.
+    let corpus = [
+        "Rechnungen",
+        "verla\u{0308}ngern",
+        "verlaengern",
+        "Straße",
+        "invoices running",
+        "foo_bar Rechnungen",
+        "数据库 Rechnungen",
+    ];
+    for lexicon in [&german, &english] {
+        for limit in [6u64, 8, 12] {
+            for text in corpus {
+                let mut full_filtered = Vec::new();
+                visit_admitted_token_list(text, lexicon, Control::default(), |term, occ| {
+                    let s = term.into_untracked()?;
+                    if s.len() as u64 <= limit {
+                        full_filtered.push((s, occ));
+                    }
+                    Ok(())
+                })
+                .unwrap();
+                let mut skipped = Vec::new();
+                visit_admitted_token_list(
+                    text,
+                    lexicon,
+                    Control {
+                        skip_term_bytes_above: Some(std::num::NonZeroU64::new(limit).unwrap()),
+                        ..Default::default()
+                    },
+                    |term, occ| {
+                        skipped.push((term.into_untracked()?, occ));
+                        Ok(())
+                    },
+                )
+                .unwrap();
+                assert_eq!(skipped, full_filtered, "limit={limit} text={text:?}");
+            }
+        }
+    }
+    // Combining-mark flood with language stemmer stays bounded inside 64 KiB.
+    let budget = std::num::NonZeroUsize::new(64 * 1024).unwrap();
+    let ledger = hawdb_executor::QueryMemoryLedger::new(budget);
+    let account = ledger.account(
+        hawdb_executor::QueryMemoryClass::ExternalRead,
+        "language skip budget",
+        budget,
+    );
+    let flood = format!("x{} Rechnungen", "\u{0308}".repeat(256 * 1024));
+    let mut emitted = Vec::new();
+    visit_admitted_token_list(
+        &flood,
+        &german,
+        Control {
+            memory: Some(crate::analyzer_memory::Memory::Query(&account)),
+            skip_term_bytes_above: Some(std::num::NonZeroU64::new(8).unwrap()),
+            ..Default::default()
+        },
+        |term, _| {
+            emitted.push(term.as_str().to_owned());
+            Ok(())
+        },
+    )
+    .unwrap();
+    assert!(emitted.iter().any(|t| t == "rechnung"), "{emitted:?}");
+    assert_eq!(ledger.snapshot().used_bytes, 0);
+}
+
+#[test]
+fn analyzer_language_skip_parity() {
+    let german =
+        SearchAnalyzerLexicon::empty().with_analyzer_language(crate::SearchLanguage::German);
+    let french =
+        SearchAnalyzerLexicon::empty().with_analyzer_language(crate::SearchLanguage::French);
+    let portuguese =
+        SearchAnalyzerLexicon::empty().with_analyzer_language(crate::SearchLanguage::Portuguese);
+
+    let german_ae = "ae".repeat(35);
+    let french_nfd = format!("{}{}ité", "ab".repeat(10), "e\u{0301}".repeat(25));
+    let portuguese_nfd = format!("{}{}bações", "ab".repeat(17), "e\u{0301}".repeat(20));
+
+    for (lexicon, limit, text, must_contain) in [
+        (&german, 35u64, german_ae.as_str(), "a".repeat(35)),
+        (
+            &french,
+            46u64,
+            french_nfd.as_str(),
+            format!("{}{}", "ab".repeat(10), "e".repeat(25)),
+        ),
+        (
+            &portuguese,
+            56u64,
+            portuguese_nfd.as_str(),
+            format!("{}{}b", "ab".repeat(17), "e".repeat(20)),
+        ),
+    ] {
+        let mut full_filtered = Vec::new();
+        visit_admitted_token_list(text, lexicon, Control::default(), |term, occ| {
+            let s = term.into_untracked()?;
+            if s.len() as u64 <= limit {
+                full_filtered.push((s, occ));
+            }
+            Ok(())
+        })
+        .unwrap();
+        assert!(
+            full_filtered.iter().any(|(t, _)| t == &must_contain),
+            "oracle missing {must_contain:?} in {full_filtered:?}"
+        );
+        let mut skipped = Vec::new();
+        visit_admitted_token_list(
+            text,
+            lexicon,
+            Control {
+                skip_term_bytes_above: Some(std::num::NonZeroU64::new(limit).unwrap()),
+                ..Default::default()
+            },
+            |term, occ| {
+                skipped.push((term.into_untracked()?, occ));
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(skipped, full_filtered, "limit={limit} text={text:?}");
+    }
+
+    // Oversized German `ae` word skips cleanly under tight memory budget.
+    let budget = std::num::NonZeroUsize::new(64 * 1024).unwrap();
+    let ledger = hawdb_executor::QueryMemoryLedger::new(budget);
+    let account = ledger.account(
+        hawdb_executor::QueryMemoryClass::ExternalRead,
+        "german skip bound",
+        budget,
+    );
+    let oversized_ae = "ae".repeat(1000);
+    let mut emitted = Vec::new();
+    visit_admitted_token_list(
+        &oversized_ae,
+        &german,
+        Control {
+            memory: Some(crate::analyzer_memory::Memory::Query(&account)),
+            skip_term_bytes_above: Some(std::num::NonZeroU64::new(35).unwrap()),
+            ..Default::default()
+        },
+        |term, _| {
+            emitted.push(term.as_str().to_owned());
+            Ok(())
+        },
+    )
+    .unwrap();
+    assert!(emitted.is_empty(), "{emitted:?}");
+    assert_eq!(ledger.snapshot().used_bytes, 0);
+
+    // Zalgo combining marks stay bounded inside 64 KiB and emit `"x"`.
+    let zalgo = format!("x{}", "\u{0308}".repeat(20_000));
+    let mut emitted = Vec::new();
+    visit_admitted_token_list(
+        &zalgo,
+        &german,
+        Control {
+            memory: Some(crate::analyzer_memory::Memory::Query(&account)),
+            skip_term_bytes_above: Some(std::num::NonZeroU64::new(35).unwrap()),
+            ..Default::default()
+        },
+        |term, _| {
+            emitted.push(term.as_str().to_owned());
+            Ok(())
+        },
+    )
+    .unwrap();
+    assert_eq!(emitted, vec!["x"]);
+    assert_eq!(ledger.snapshot().used_bytes, 0);
+}

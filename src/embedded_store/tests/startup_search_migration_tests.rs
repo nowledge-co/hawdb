@@ -2432,3 +2432,149 @@ fn startup_v3_to_v4_unicode_fold_migration_and_side_by_side_rebuild() {
     .unwrap();
     drop(reopened);
 }
+
+#[test]
+fn startup_v3_to_v10_german_language_migration_and_side_by_side_rebuild() {
+    use crate::{SearchAnalyzerLexicon, SearchLanguage, SearchLexicalAnalyzerMode};
+
+    let fixture = StartupFixture::new("startup_v3_to_v10_de");
+    let docs = vec![
+        SearchDocument {
+            id: "memory:0001".into(),
+            title: "Rechnungen verlängern".into(),
+            content: "Berliner Straße".into(),
+            embedding: None,
+            metadata: BTreeMap::from([
+                ("kind".into(), "memory".into()),
+                ("external_id".into(), "0001".into()),
+            ]),
+        },
+        SearchDocument {
+            id: "memory:0002".into(),
+            title: "Frist verla\u{0308}ngern".into(),
+            content: "Hauptstrasse".into(),
+            embedding: None,
+            metadata: BTreeMap::from([
+                ("kind".into(), "memory".into()),
+                ("external_id".into(), "0002".into()),
+            ]),
+        },
+    ];
+    seed_bound_fixture(&fixture, &docs);
+    let v3_selector = std::fs::read(fixture.search.join(SELECTOR_FILE)).unwrap();
+
+    // Side-by-side rebuild into a v10 German directory leaves v3 untouched.
+    let rebuild_target = fixture.root.join("search_v10_rebuild");
+    {
+        let mut cfg = DatabaseConfig::default();
+        cfg.runtime_capabilities.background_maintenance = false;
+        let (handle, _) = EmbeddedStoreHandle::open_with_options(incremental_options(
+            &fixture,
+            IncrementalSearchMaintenanceOptions::default(),
+            Some(cfg),
+        ))
+        .unwrap();
+        let mut rebuild_opts = crate::SearchProjectionRebuildOptions::default();
+        rebuild_opts.maintenance.build_options.analyzer_lexicon =
+            SearchAnalyzerLexicon::default().with_analyzer_language(SearchLanguage::German);
+        handle
+            .rebuild_out_of_core_search_projection(
+                &rebuild_target,
+                rebuild_opts,
+                &mut crate::GraphOnlySearchProjectionRebuild,
+                hawdb_core::RuntimeTaskContext::default(),
+            )
+            .unwrap();
+        drop(handle);
+    }
+    let rebuilt_reader = SearchOutOfCoreReader::open_with_config_and_analyzer(
+        &rebuild_target,
+        Default::default(),
+        SearchAnalyzerLexicon::default().with_analyzer_language(SearchLanguage::German),
+    )
+    .unwrap();
+    assert_eq!(
+        rebuilt_reader.lexical_analyzer_mode(),
+        SearchLexicalAnalyzerMode::UnicodeFold
+    );
+    assert_eq!(
+        rebuilt_reader.analyzer_language(),
+        Some(SearchLanguage::German)
+    );
+    drop(rebuilt_reader);
+    assert_eq!(
+        std::fs::read(fixture.search.join(SELECTOR_FILE)).unwrap(),
+        v3_selector
+    );
+
+    // Conflicting Legacy + Some(German) migration is rejected before opening.
+    let mut conflict =
+        SearchStorageMigrationOptions::new(SearchOutOfCoreStorageFormat::CompactDeduplicated, true);
+    conflict.lexical_analyzer_mode = Some(SearchLexicalAnalyzerMode::Legacy);
+    conflict.analyzer_language = Some(SearchLanguage::German);
+    assert!(matches!(
+        EmbeddedStoreHandle::open_with_options(
+            incremental_options(
+                &fixture,
+                IncrementalSearchMaintenanceOptions::default(),
+                None
+            )
+            .with_search_storage_format_migration(conflict),
+        ),
+        Err(crate::HawDBError::Semantic(_))
+    ));
+
+    // Authorized v3 -> v10 German migration succeeds and preserves stemming on writes.
+    let mut de_maintenance = IncrementalSearchMaintenanceOptions::default();
+    de_maintenance.build_options.analyzer_lexicon =
+        SearchAnalyzerLexicon::default().with_analyzer_language(SearchLanguage::German);
+    let auth_mig =
+        SearchStorageMigrationOptions::new(SearchOutOfCoreStorageFormat::CompactDeduplicated, true)
+            .with_analyzer_language(SearchLanguage::German);
+    let (handle, _) = EmbeddedStoreHandle::open_with_options(
+        incremental_options(
+            &fixture,
+            IncrementalSearchMaintenanceOptions::default(),
+            None,
+        )
+        .with_search_storage_format_migration(auth_mig.clone()),
+    )
+    .unwrap();
+    #[cfg(feature = "full-text-search")]
+    for (query, expected_id) in [
+        ("Rechnung", "memory:0001"),
+        ("verlaengern", "memory:0001"),
+        ("strasse", "memory:0001"),
+    ] {
+        let hits = handle
+            .search_candidates(&crate::SearchCandidateRequest::text(query, 10))
+            .unwrap()
+            .into_bounded();
+        assert!(
+            hits.result.hits.iter().any(|hit| hit.id == expected_id),
+            "query={query:?} hits={:?}",
+            hits.result.hits
+        );
+    }
+    drop(handle);
+
+    // Conflicting language between maintenance options and migration target fails closed.
+    let en_mig =
+        SearchStorageMigrationOptions::new(SearchOutOfCoreStorageFormat::CompactDeduplicated, true)
+            .with_analyzer_language(SearchLanguage::English);
+    assert!(matches!(
+        EmbeddedStoreHandle::open_with_options(
+            incremental_options(&fixture, de_maintenance.clone(), None)
+                .with_search_storage_format_migration(en_mig),
+        ),
+        Err(crate::HawDBError::Semantic(_))
+    ));
+
+    // Restart with matching German maintenance options succeeds idempotently.
+    let (reopened, _) = EmbeddedStoreHandle::open_with_options(
+        incremental_options(&fixture, de_maintenance, None)
+            .with_search_storage_format_migration(auth_mig),
+    )
+    .unwrap();
+    drop(reopened);
+}

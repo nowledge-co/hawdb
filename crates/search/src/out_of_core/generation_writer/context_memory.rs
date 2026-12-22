@@ -322,6 +322,13 @@ impl Options {
                 .max(floor_version);
             self.min_reader_version_floor = Some(floor);
         }
+        if reader.analyzer_language().is_some() {
+            let floor = self
+                .min_reader_version_floor
+                .unwrap_or(0)
+                .max(crate::out_of_core::manifest_version::LANGUAGE_ANALYZER_VERSION);
+            self.min_reader_version_floor = Some(floor);
+        }
         Ok(())
     }
 
