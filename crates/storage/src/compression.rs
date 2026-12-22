@@ -14,6 +14,7 @@
 
 //! Streaming Zstd frames through one immutable, host-selectable process backend.
 
+pub mod asymmetric;
 mod backend;
 #[cfg(any(test, feature = "test-zstd"))]
 mod context;
