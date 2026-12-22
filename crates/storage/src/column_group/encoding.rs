@@ -47,6 +47,21 @@ pub const MAX_CHUNK_DECODED_BYTES: u64 = MAX_CHUNK_BODY_BYTES;
 const MIN_COMPRESS_BYTES: usize = 64;
 /// Minimum non-null values before split-stream pre-transforms are used for zstd.
 const SPLIT_STREAM_MIN_VALUES: usize = 16;
+/// Fixed-width (`f64`/`i64`) chunks at or below this count directly compare full
+/// compressed legacy vs split chunks (`<= 4 KiB`), guaranteeing zero regression.
+const SPLIT_EXACT_COMPARE_MAX_VALUES: usize = 512;
+/// Contiguous windows sampled across large chunks (`4 x 128 = 512` values = `4 KiB`)
+/// so local repeats/correlations are preserved at strictly O(1) probe cost.
+const SPLIT_PROBE_WINDOWS: usize = 4;
+const SPLIT_PROBE_WINDOW_LEN: usize = 128;
+/// String/byte tables at or below this raw payload size directly compare full
+/// compressed legacy vs split chunks.
+const SPLIT_TABLE_EXACT_COMPARE_MAX_BYTES: usize = 8 * 1024;
+/// Maximum sampled payload bytes across contiguous windows for large string/byte tables.
+const SPLIT_TABLE_PROBE_MAX_BYTES: usize = 8 * 1024;
+/// Skip split-stream probing for tables whose average row exceeds this size,
+/// where 4-byte length metadata is negligible compared to blob bytes.
+const SPLIT_TABLE_MAX_AVG_ROW_BYTES: usize = 2048;
 const ZSTD_LEVEL: i32 = 3;
 
 /// Physical encoding identifiers recorded in the group directory.
@@ -275,86 +290,174 @@ pub(super) fn encode_chunk_auto_with_encoder(
     let value_count = dense.len() as u32;
     let plan = select_plan(dense, &stats)?;
 
-    // When zstd compression is enabled on non-trivial chunks, prefer OpenZL-style
+    // When zstd compression is enabled on non-trivial chunks, consider OpenZL-style
     // split-stream layouts for floats, wide/monotonic ints, string tables, and
-    // binary tables. If zstd does not beat the compression threshold, fall back
-    // to the plain uncompressed layout so uncompressed reads pay zero transpose cost.
+    // binary tables. Small chunks directly compare full compressed legacy vs split
+    // frames; larger chunks run a bounded O(1) multi-window probe (<= 4–8 KiB) to
+    // avoid an unconditional second full compression pass while retaining the
+    // compressed legacy path whenever split does not strictly win.
+    let mut local_encoder: Option<FrameEncoder> = None;
     if compress && dense.len() >= SPLIT_STREAM_MIN_VALUES {
+        let enc = match encoder.as_deref_mut() {
+            Some(slot) => slot,
+            None => &mut local_encoder,
+        };
         match plan {
             SelectedPlan::Encoding(ChunkEncoding::PlainFloat) => {
-                let split_payload = encode_float_byte_split(dense)?;
-                let split_body =
-                    assemble_chunk_body(values, row_count, value_count, &split_payload);
-                let split_chunk = finish_chunk(
-                    ChunkEncoding::FloatByteSplit,
-                    split_body,
-                    true,
-                    encoder.as_deref_mut(),
-                )?;
-                if split_chunk.compressed {
-                    return Ok(split_chunk);
+                if dense.len() <= SPLIT_EXACT_COMPARE_MAX_VALUES {
+                    let base_payload = encode_plain_float(dense)?;
+                    let base_body =
+                        assemble_chunk_body(values, row_count, value_count, &base_payload);
+                    let base_chunk =
+                        finish_chunk(ChunkEncoding::PlainFloat, base_body, true, Some(enc))?;
+
+                    let split_payload = encode_float_byte_split(dense)?;
+                    let split_body =
+                        assemble_chunk_body(values, row_count, value_count, &split_payload);
+                    let split_chunk =
+                        finish_chunk(ChunkEncoding::FloatByteSplit, split_body, true, Some(enc))?;
+                    if split_chunk.compressed && split_chunk.bytes.len() < base_chunk.bytes.len() {
+                        return Ok(split_chunk);
+                    }
+                    return Ok(base_chunk);
                 }
-                let plain_payload = encode_plain_float(dense)?;
-                let plain_body =
-                    assemble_chunk_body(values, row_count, value_count, &plain_payload);
-                return finish_chunk(ChunkEncoding::PlainFloat, plain_body, false, None);
+                if probe_float_split_wins(dense, enc)? {
+                    let split_payload = encode_float_byte_split(dense)?;
+                    let split_body =
+                        assemble_chunk_body(values, row_count, value_count, &split_payload);
+                    let split_chunk =
+                        finish_chunk(ChunkEncoding::FloatByteSplit, split_body, true, Some(enc))?;
+                    if split_chunk.compressed {
+                        return Ok(split_chunk);
+                    }
+                }
             }
             SelectedPlan::Encoding(ChunkEncoding::StringTable) => {
-                let split_payload = encode_string_table_split(dense)?;
-                let split_body =
-                    assemble_chunk_body(values, row_count, value_count, &split_payload);
-                let split_chunk = finish_chunk(
-                    ChunkEncoding::StringTableSplit,
-                    split_body,
-                    true,
-                    encoder.as_deref_mut(),
-                )?;
-                if split_chunk.compressed {
-                    return Ok(split_chunk);
+                let raw_table_bytes = 4 * (dense.len() + 1) + stats.total_string_bytes;
+                if raw_table_bytes <= SPLIT_TABLE_EXACT_COMPARE_MAX_BYTES {
+                    let base_payload = encode_string_table(dense)?;
+                    let base_body =
+                        assemble_chunk_body(values, row_count, value_count, &base_payload);
+                    let base_chunk =
+                        finish_chunk(ChunkEncoding::StringTable, base_body, true, Some(enc))?;
+
+                    let split_payload = encode_string_table_split(dense)?;
+                    let split_body =
+                        assemble_chunk_body(values, row_count, value_count, &split_payload);
+                    let split_chunk =
+                        finish_chunk(ChunkEncoding::StringTableSplit, split_body, true, Some(enc))?;
+                    if split_chunk.compressed && split_chunk.bytes.len() < base_chunk.bytes.len() {
+                        return Ok(split_chunk);
+                    }
+                    return Ok(base_chunk);
                 }
-                let plain_payload = encode_string_table(dense)?;
-                let plain_body =
-                    assemble_chunk_body(values, row_count, value_count, &plain_payload);
-                return finish_chunk(ChunkEncoding::StringTable, plain_body, false, None);
+                if probe_indexed_slices_split_wins(
+                    dense.len(),
+                    stats.total_string_bytes,
+                    |i| match dense[i] {
+                        Value::String(s) => s.as_bytes(),
+                        _ => unreachable!("StringTable plan only holds strings"),
+                    },
+                    enc,
+                ) {
+                    let split_payload = encode_string_table_split(dense)?;
+                    let split_body =
+                        assemble_chunk_body(values, row_count, value_count, &split_payload);
+                    let split_chunk =
+                        finish_chunk(ChunkEncoding::StringTableSplit, split_body, true, Some(enc))?;
+                    if split_chunk.compressed {
+                        return Ok(split_chunk);
+                    }
+                }
             }
             SelectedPlan::Encoding(ChunkEncoding::ByteTable) => {
-                let split_payload = encode_binary_table_split(dense)?;
-                let split_body =
-                    assemble_chunk_body(values, row_count, value_count, &split_payload);
-                let split_chunk = finish_chunk(
-                    ChunkEncoding::ByteTableSplit,
-                    split_body,
-                    true,
-                    encoder.as_deref_mut(),
-                )?;
-                if split_chunk.compressed {
-                    return Ok(split_chunk);
+                let raw_table_bytes = 4 * (dense.len() + 1) + stats.total_binary_bytes;
+                if raw_table_bytes <= SPLIT_TABLE_EXACT_COMPARE_MAX_BYTES {
+                    let base_payload = encode_binary_table(dense)?;
+                    let base_body =
+                        assemble_chunk_body(values, row_count, value_count, &base_payload);
+                    let base_chunk =
+                        finish_chunk(ChunkEncoding::ByteTable, base_body, true, Some(enc))?;
+
+                    let split_payload = encode_binary_table_split(dense)?;
+                    let split_body =
+                        assemble_chunk_body(values, row_count, value_count, &split_payload);
+                    let split_chunk =
+                        finish_chunk(ChunkEncoding::ByteTableSplit, split_body, true, Some(enc))?;
+                    if split_chunk.compressed && split_chunk.bytes.len() < base_chunk.bytes.len() {
+                        return Ok(split_chunk);
+                    }
+                    return Ok(base_chunk);
                 }
-                let plain_payload = encode_binary_table(dense)?;
-                let plain_body =
-                    assemble_chunk_body(values, row_count, value_count, &plain_payload);
-                return finish_chunk(ChunkEncoding::ByteTable, plain_body, false, None);
+                if probe_indexed_slices_split_wins(
+                    dense.len(),
+                    stats.total_binary_bytes,
+                    |i| match dense[i] {
+                        Value::Binary(b) => b.as_slice(),
+                        _ => unreachable!("ByteTable plan only holds binaries"),
+                    },
+                    enc,
+                ) {
+                    let split_payload = encode_binary_table_split(dense)?;
+                    let split_body =
+                        assemble_chunk_body(values, row_count, value_count, &split_payload);
+                    let split_chunk =
+                        finish_chunk(ChunkEncoding::ByteTableSplit, split_body, true, Some(enc))?;
+                    if split_chunk.compressed {
+                        return Ok(split_chunk);
+                    }
+                }
             }
             SelectedPlan::Encoding(
                 int_encoding @ (ChunkEncoding::PlainInt | ChunkEncoding::BitPackedInt),
             ) if stats.all_int
                 && bits_for(stats.max_int.wrapping_sub(stats.min_int) as u64) >= 16 =>
             {
-                let base_payload =
-                    encode_selected_plan(SelectedPlan::Encoding(int_encoding), dense)?.1;
-                let base_body = assemble_chunk_body(values, row_count, value_count, &base_payload);
-                let base_chunk =
-                    finish_chunk(int_encoding, base_body, true, encoder.as_deref_mut())?;
+                let width = bits_for(stats.max_int.wrapping_sub(stats.min_int) as u64);
+                let base_uncompressed_len = 8
+                    + validity_bytes(row_count)
+                    + match int_encoding {
+                        ChunkEncoding::PlainInt => dense.len() * 8,
+                        ChunkEncoding::BitPackedInt => {
+                            9 + (dense.len() * usize::from(width)).div_ceil(8)
+                        }
+                        _ => unreachable!("matched PlainInt or BitPackedInt"),
+                    };
+                if dense.len() <= SPLIT_EXACT_COMPARE_MAX_VALUES {
+                    let base_payload =
+                        encode_selected_plan(SelectedPlan::Encoding(int_encoding), dense)?.1;
+                    let base_body =
+                        assemble_chunk_body(values, row_count, value_count, &base_payload);
+                    let base_chunk = finish_chunk(int_encoding, base_body, true, Some(enc))?;
 
-                let split_payload = encode_delta_int_byte_split(dense)?;
-                let split_body =
-                    assemble_chunk_body(values, row_count, value_count, &split_payload);
-                let split_chunk =
-                    finish_chunk(ChunkEncoding::DeltaIntByteSplit, split_body, true, encoder)?;
-                if split_chunk.compressed && split_chunk.bytes.len() < base_chunk.bytes.len() {
-                    return Ok(split_chunk);
+                    let split_payload = encode_delta_int_byte_split(dense)?;
+                    let split_body =
+                        assemble_chunk_body(values, row_count, value_count, &split_payload);
+                    let split_chunk = finish_chunk(
+                        ChunkEncoding::DeltaIntByteSplit,
+                        split_body,
+                        true,
+                        Some(enc),
+                    )?;
+                    if split_chunk.compressed && split_chunk.bytes.len() < base_chunk.bytes.len() {
+                        return Ok(split_chunk);
+                    }
+                    return Ok(base_chunk);
                 }
-                return Ok(base_chunk);
+                if probe_delta_int_split_wins(dense, int_encoding, stats.min_int, width, enc)? {
+                    let split_payload = encode_delta_int_byte_split(dense)?;
+                    let split_body =
+                        assemble_chunk_body(values, row_count, value_count, &split_payload);
+                    let split_chunk = finish_chunk(
+                        ChunkEncoding::DeltaIntByteSplit,
+                        split_body,
+                        true,
+                        Some(enc),
+                    )?;
+                    if split_chunk.compressed && split_chunk.bytes.len() < base_uncompressed_len {
+                        return Ok(split_chunk);
+                    }
+                }
             }
             _ => {}
         }
@@ -362,7 +465,12 @@ pub(super) fn encode_chunk_auto_with_encoder(
 
     let (encoding, payload) = encode_selected_plan(plan, dense)?;
     let body = assemble_chunk_body(values, row_count, value_count, &payload);
-    finish_chunk(encoding, body, compress, encoder)
+    let fallback_enc = match encoder {
+        Some(slot) => Some(slot),
+        None if local_encoder.is_some() => Some(&mut local_encoder),
+        None => None,
+    };
+    finish_chunk(encoding, body, compress, fallback_enc)
 }
 
 /// Decodes a stored chunk back to one `Value` per row, with `Value::Null`
@@ -663,7 +771,24 @@ fn encode_byte_chunk_inner(
         }
     }
 
-    if allow_split && compress && dense.len() >= SPLIT_STREAM_MIN_VALUES {
+    let build_plain_body = || {
+        let mut body = Vec::with_capacity(8 + validity.len() + 4 * (dense.len() + 1) + blob_bytes);
+        body.extend(row_count.to_le_bytes());
+        body.extend(value_count.to_le_bytes());
+        body.extend(&validity);
+        let mut offset = 0u32;
+        body.extend(offset.to_le_bytes());
+        for blob in &dense {
+            offset += blob.len() as u32;
+            body.extend(offset.to_le_bytes());
+        }
+        for blob in &dense {
+            body.extend_from_slice(blob);
+        }
+        body
+    };
+
+    let build_split_body = || {
         let count = dense.len();
         let mut split_body = Vec::with_capacity(8 + validity.len() + 4 * count + blob_bytes);
         split_body.extend(row_count.to_le_bytes());
@@ -681,46 +806,58 @@ fn encode_byte_chunk_inner(
         for blob in &dense {
             split_body.extend_from_slice(blob);
         }
-        let split_chunk = finish_chunk(
-            ChunkEncoding::ByteTableSplit,
-            split_body,
-            true,
-            encoder.as_deref_mut(),
-        )?;
-        if split_chunk.compressed {
-            return Ok(split_chunk);
+        split_body
+    };
+
+    let mut local_encoder: Option<FrameEncoder> = None;
+    if allow_split && compress && dense.len() >= SPLIT_STREAM_MIN_VALUES {
+        let enc = match encoder.as_deref_mut() {
+            Some(slot) => slot,
+            None => &mut local_encoder,
+        };
+        let raw_table_bytes = 4 * (dense.len() + 1) + blob_bytes;
+        if raw_table_bytes <= SPLIT_TABLE_EXACT_COMPARE_MAX_BYTES {
+            let base_chunk = finish_chunk(
+                ChunkEncoding::ByteTable,
+                build_plain_body(),
+                true,
+                Some(enc),
+            )?;
+            let split_chunk = finish_chunk(
+                ChunkEncoding::ByteTableSplit,
+                build_split_body(),
+                true,
+                Some(enc),
+            )?;
+            if split_chunk.compressed && split_chunk.bytes.len() < base_chunk.bytes.len() {
+                return Ok(split_chunk);
+            }
+            return Ok(base_chunk);
         }
-        // Incompressible: fall back to uncompressed ByteTable so reads stay direct.
-        let mut body = Vec::with_capacity(8 + validity.len() + 4 * (count + 1) + blob_bytes);
-        body.extend(row_count.to_le_bytes());
-        body.extend(value_count.to_le_bytes());
-        body.extend(&validity);
-        let mut offset = 0u32;
-        body.extend(offset.to_le_bytes());
-        for blob in &dense {
-            offset += blob.len() as u32;
-            body.extend(offset.to_le_bytes());
+        if probe_indexed_slices_split_wins(dense.len(), blob_bytes, |i| dense[i].as_slice(), enc) {
+            let split_chunk = finish_chunk(
+                ChunkEncoding::ByteTableSplit,
+                build_split_body(),
+                true,
+                Some(enc),
+            )?;
+            if split_chunk.compressed {
+                return Ok(split_chunk);
+            }
         }
-        for blob in dense {
-            body.extend_from_slice(blob);
-        }
-        return finish_chunk(ChunkEncoding::ByteTable, body, false, None);
     }
 
-    let mut body = Vec::with_capacity(8 + validity.len() + 4 * (dense.len() + 1) + blob_bytes);
-    body.extend(row_count.to_le_bytes());
-    body.extend(value_count.to_le_bytes());
-    body.extend(&validity);
-    let mut offset = 0u32;
-    body.extend(offset.to_le_bytes());
-    for blob in &dense {
-        offset += blob.len() as u32;
-        body.extend(offset.to_le_bytes());
-    }
-    for blob in dense {
-        body.extend_from_slice(blob);
-    }
-    finish_chunk(ChunkEncoding::ByteTable, body, compress, encoder)
+    let fallback_enc = match encoder {
+        Some(slot) => Some(slot),
+        None if local_encoder.is_some() => Some(&mut local_encoder),
+        None => None,
+    };
+    finish_chunk(
+        ChunkEncoding::ByteTable,
+        build_plain_body(),
+        compress,
+        fallback_enc,
+    )
 }
 
 /// Decodes a [`ChunkEncoding::ByteTable`] chunk back to one optional blob per
@@ -1664,6 +1801,198 @@ fn decode_binary_table(
 }
 
 // --- OpenZL-style split-stream codecs for zstd-3 ----------------------------
+
+fn sample_window_ranges(len: usize) -> [(usize, usize); SPLIT_PROBE_WINDOWS] {
+    debug_assert!(len > SPLIT_PROBE_WINDOWS * SPLIT_PROBE_WINDOW_LEN);
+    let span = len - SPLIT_PROBE_WINDOW_LEN;
+    let stride = span / (SPLIT_PROBE_WINDOWS - 1);
+    [
+        (0, SPLIT_PROBE_WINDOW_LEN),
+        (stride, stride + SPLIT_PROBE_WINDOW_LEN),
+        (stride * 2, stride * 2 + SPLIT_PROBE_WINDOW_LEN),
+        (span, len),
+    ]
+}
+
+fn probe_float_split_wins(
+    dense: &[&Value],
+    encoder: &mut Option<FrameEncoder>,
+) -> Result<bool, ColumnGroupError> {
+    let sample_count = SPLIT_PROBE_WINDOWS * SPLIT_PROBE_WINDOW_LEN;
+    let mut plain_sample = Vec::with_capacity(sample_count * 8);
+    let mut split_sample = vec![0u8; sample_count * 8];
+    let mut out_idx = 0usize;
+    for (start, end) in sample_window_ranges(dense.len()) {
+        for value in &dense[start..end] {
+            let Value::Float(v) = value else {
+                return Err(unsupported(format!(
+                    "float byte-split encoding cannot hold {value:?}"
+                )));
+            };
+            let bytes = v.to_le_bytes();
+            plain_sample.extend_from_slice(&bytes);
+            for (plane, &byte) in bytes.iter().enumerate() {
+                split_sample[plane * sample_count + out_idx] = byte;
+            }
+            out_idx += 1;
+        }
+    }
+    let Ok(plain_z) = compress_chunk_body(&plain_sample, Some(encoder)) else {
+        return Ok(false);
+    };
+    let Ok(split_z) = compress_chunk_body(&split_sample, Some(encoder)) else {
+        return Ok(false);
+    };
+    let best_plain = plain_sample.len().min(plain_z.len());
+    Ok(split_z.len() < best_plain
+        && best_plain.saturating_sub(split_z.len()) >= 32
+        && split_z.len().saturating_mul(100) <= best_plain.saturating_mul(98)
+        && split_z.len().saturating_mul(100) <= split_sample.len().saturating_mul(95))
+}
+
+fn probe_delta_int_split_wins(
+    dense: &[&Value],
+    int_encoding: ChunkEncoding,
+    min_int: i64,
+    width: u8,
+    encoder: &mut Option<FrameEncoder>,
+) -> Result<bool, ColumnGroupError> {
+    let sample_count = SPLIT_PROBE_WINDOWS * SPLIT_PROBE_WINDOW_LEN;
+    let mut ints = Vec::with_capacity(sample_count);
+    let mut split_sample = vec![0u8; sample_count * 8];
+    let mut out_idx = 0usize;
+    for (start, end) in sample_window_ranges(dense.len()) {
+        let mut prev = 0i64;
+        for value in &dense[start..end] {
+            let cur = expect_int(value)?;
+            ints.push(cur);
+            let encoded = zigzag_encode_i64(cur.wrapping_sub(prev)).to_le_bytes();
+            prev = cur;
+            for (plane, &byte) in encoded.iter().enumerate() {
+                split_sample[plane * sample_count + out_idx] = byte;
+            }
+            out_idx += 1;
+        }
+    }
+    let base_sample = match int_encoding {
+        ChunkEncoding::PlainInt => {
+            let mut buf = Vec::with_capacity(sample_count * 8);
+            for &v in &ints {
+                buf.extend_from_slice(&v.to_le_bytes());
+            }
+            buf
+        }
+        ChunkEncoding::BitPackedInt => {
+            let deltas = ints
+                .iter()
+                .map(|value| value.wrapping_sub(min_int) as u64)
+                .collect::<Vec<_>>();
+            let mut buf = Vec::with_capacity(9 + (sample_count * usize::from(width)).div_ceil(8));
+            buf.extend_from_slice(&min_int.to_le_bytes());
+            buf.push(width);
+            buf.extend(pack_values(&deltas, width));
+            buf
+        }
+        _ => unreachable!("probe_delta_int_split_wins only accepts PlainInt or BitPackedInt"),
+    };
+    let Ok(base_z) = compress_chunk_body(&base_sample, Some(encoder)) else {
+        return Ok(false);
+    };
+    let Ok(split_z) = compress_chunk_body(&split_sample, Some(encoder)) else {
+        return Ok(false);
+    };
+    let best_base = base_sample.len().min(base_z.len());
+    Ok(split_z.len() < best_base
+        && best_base.saturating_sub(split_z.len()) >= 32
+        && split_z.len().saturating_mul(100) <= best_base.saturating_mul(98)
+        && split_z.len().saturating_mul(100) <= split_sample.len().saturating_mul(95))
+}
+
+fn probe_indexed_slices_split_wins<'a, F>(
+    count: usize,
+    total_bytes: usize,
+    slice_at: F,
+    encoder: &mut Option<FrameEncoder>,
+) -> bool
+where
+    F: Fn(usize) -> &'a [u8],
+{
+    if count < SPLIT_STREAM_MIN_VALUES || total_bytes / count > SPLIT_TABLE_MAX_AVG_ROW_BYTES {
+        return false;
+    }
+    let per_window_max_rows = (count / SPLIT_PROBE_WINDOWS).min(SPLIT_PROBE_WINDOW_LEN);
+    if per_window_max_rows < 4 {
+        return false;
+    }
+    let per_window_byte_cap = SPLIT_TABLE_PROBE_MAX_BYTES / SPLIT_PROBE_WINDOWS;
+    let total_byte_cap = SPLIT_TABLE_PROBE_MAX_BYTES * 2;
+    let stride = (count - per_window_max_rows) / (SPLIT_PROBE_WINDOWS - 1);
+
+    let mut sampled: Vec<&'a [u8]> = Vec::with_capacity(per_window_max_rows * SPLIT_PROBE_WINDOWS);
+    let mut sampled_bytes = 0usize;
+    for w in 0..SPLIT_PROBE_WINDOWS {
+        let start = if w + 1 == SPLIT_PROBE_WINDOWS {
+            count - per_window_max_rows
+        } else {
+            w * stride
+        };
+        let end = start + per_window_max_rows;
+        let mut win_rows = 0usize;
+        let mut win_bytes = 0usize;
+        for idx in start..end {
+            let slice = slice_at(idx);
+            if sampled_bytes.saturating_add(slice.len()) > total_byte_cap {
+                break;
+            }
+            sampled.push(slice);
+            sampled_bytes += slice.len();
+            win_rows += 1;
+            win_bytes += slice.len();
+            if win_bytes >= per_window_byte_cap && win_rows >= 4 {
+                break;
+            }
+        }
+    }
+    let sample_count = sampled.len();
+    if sample_count < SPLIT_STREAM_MIN_VALUES {
+        return false;
+    }
+
+    let mut base_sample = Vec::with_capacity(4 * (sample_count + 1) + sampled_bytes);
+    let mut offset = 0u32;
+    base_sample.extend_from_slice(&offset.to_le_bytes());
+    for slice in &sampled {
+        offset += slice.len() as u32;
+        base_sample.extend_from_slice(&offset.to_le_bytes());
+    }
+    for slice in &sampled {
+        base_sample.extend_from_slice(slice);
+    }
+
+    let plane_bytes = sample_count * 4;
+    let mut split_sample = Vec::with_capacity(plane_bytes + sampled_bytes);
+    split_sample.resize(plane_bytes, 0);
+    for (i, slice) in sampled.iter().enumerate() {
+        let len_bytes = (slice.len() as u32).to_le_bytes();
+        split_sample[i] = len_bytes[0];
+        split_sample[sample_count + i] = len_bytes[1];
+        split_sample[sample_count * 2 + i] = len_bytes[2];
+        split_sample[sample_count * 3 + i] = len_bytes[3];
+        split_sample.extend_from_slice(slice);
+    }
+
+    let Ok(base_z) = compress_chunk_body(&base_sample, Some(encoder)) else {
+        return false;
+    };
+    let Ok(split_z) = compress_chunk_body(&split_sample, Some(encoder)) else {
+        return false;
+    };
+    let best_base = base_sample.len().min(base_z.len());
+    split_z.len() < best_base
+        && best_base.saturating_sub(split_z.len()) >= 32
+        && split_z.len().saturating_mul(100) <= best_base.saturating_mul(99)
+        && split_z.len().saturating_mul(100) <= split_sample.len().saturating_mul(95)
+}
 
 #[inline]
 fn zigzag_encode_i64(value: i64) -> u64 {
@@ -3699,6 +4028,7 @@ pub(super) mod tests {
         let bench_codec = |label: &str, values: &[Value], legacy: ChunkEncoding| {
             let iters = 20u128;
             let raw = encode_chunk_with(values, legacy, false).unwrap();
+            let mut enc_slot: Option<FrameEncoder> = None;
             let t_le = Instant::now();
             let mut leg = encode_chunk_with(values, legacy, true).unwrap();
             for _ in 1..iters {
@@ -3713,9 +4043,11 @@ pub(super) mod tests {
             let leg_dec_us = t_ld.elapsed().as_micros() / iters;
 
             let t_ae = Instant::now();
-            let mut auto = encode_chunk_auto(values, true).unwrap();
+            let mut auto =
+                encode_chunk_auto_with_encoder(values, true, Some(&mut enc_slot)).unwrap();
             for _ in 1..iters {
-                auto = encode_chunk_auto(black_box(values), true).unwrap();
+                auto = encode_chunk_auto_with_encoder(black_box(values), true, Some(&mut enc_slot))
+                    .unwrap();
             }
             let auto_enc_us = t_ae.elapsed().as_micros() / iters;
             let t_ad = Instant::now();
@@ -3747,6 +4079,26 @@ pub(super) mod tests {
             .collect();
         bench_codec("FLOAT_4K", &floats, ChunkEncoding::PlainFloat);
 
+        let mut seed = 123_456_789u64;
+        let mut repeated_floats = Vec::with_capacity(4096);
+        let mut last = 0.0f64;
+        for i in 0..4096usize {
+            seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+            let value = if i > 0 && i % 5 == 0 {
+                last
+            } else {
+                let next = (seed >> 11) as f64 / (1u64 << 53) as f64;
+                last = next;
+                next
+            };
+            repeated_floats.push(Value::Float(value));
+        }
+        bench_codec(
+            "FLOAT_REPEAT_4K",
+            &repeated_floats,
+            ChunkEncoding::PlainFloat,
+        );
+
         let mut ts = 1_700_000_000_000i64;
         let timestamps: Vec<Value> = (0..4096usize)
             .map(|i| {
@@ -3755,6 +4107,17 @@ pub(super) mod tests {
             })
             .collect();
         bench_codec("TS_4K", &timestamps, ChunkEncoding::BitPackedInt);
+
+        let mut int_seed = 987_654_321u64;
+        let random_ints: Vec<Value> = (0..4096usize)
+            .map(|_| {
+                int_seed = int_seed
+                    .wrapping_mul(6_364_136_223_846_793_005)
+                    .wrapping_add(1);
+                Value::Int((int_seed >> 20) as i64)
+            })
+            .collect();
+        bench_codec("INT_RANDOM_4K", &random_ints, ChunkEncoding::BitPackedInt);
 
         let topics = ["alpha", "beta", "gamma", "delta", "epsilon", "zeta"];
         let strings: Vec<Value> = (0..4096usize)
@@ -4345,6 +4708,246 @@ pub(super) mod tests {
                 decode_chunk(&body, encoding, false),
                 Err(ColumnGroupError::Corrupt(_))
             ));
+        }
+    }
+
+    #[test]
+    fn split_stream_auto_retains_legacy_when_split_loses_on_repeated_and_mixed_readings() {
+        // 1. Small mixed-repeat floats (exact compare path <= 512 values):
+        //    PlainFloat + zstd-3 beats FloatByteSplit + zstd-3 because the 12-row
+        //    repeat forms one contiguous 96-byte LZ77 match in PlainFloat.
+        {
+            let mut seed = 123_456_789u64;
+            let mut values = Vec::new();
+            for _ in 0..64 {
+                seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+                values.push(Value::Float(f64::from_bits(seed)));
+            }
+            values.extend_from_within(..12);
+            assert_eq!(
+                encode_chunk_auto(&values, false).unwrap().encoding,
+                ChunkEncoding::PlainFloat
+            );
+            let base = encode_chunk_with(&values, ChunkEncoding::PlainFloat, true).unwrap();
+            let forced_split =
+                encode_chunk_with(&values, ChunkEncoding::FloatByteSplit, true).unwrap();
+            let auto = encode_chunk_auto(&values, true).unwrap();
+            assert!(base.compressed);
+            assert!(
+                base.bytes.len() < forced_split.bytes.len(),
+                "fixture expects PlainFloat+zstd ({}) < FloatByteSplit+zstd ({})",
+                base.bytes.len(),
+                forced_split.bytes.len()
+            );
+            assert_eq!(auto.encoding, ChunkEncoding::PlainFloat);
+            assert!(auto.compressed);
+            assert!(
+                auto.bytes.len() <= base.bytes.len(),
+                "auto ({}) must not exceed PlainFloat+zstd ({})",
+                auto.bytes.len(),
+                base.bytes.len()
+            );
+            let decoded = decode_chunk(&auto.bytes, auto.encoding, auto.compressed).unwrap();
+            for (a, e) in decoded.iter().zip(&values) {
+                match (a, e) {
+                    (Value::Float(af), Value::Float(ef)) => assert_eq!(af.to_bits(), ef.to_bits()),
+                    _ => assert_eq!(a, e),
+                }
+            }
+        }
+
+        // 2. Large repeated-adjacent floats (bounded probe path > 512 values):
+        //    copying the previous [0, 1) reading every fifth row breaks 8-byte LZ77
+        //    matches under FloatByteSplit; probe must retain compressed PlainFloat.
+        {
+            let mut seed = 123_456_789u64;
+            let mut values = Vec::with_capacity(4096);
+            let mut last = 0.0f64;
+            for i in 0..4096usize {
+                seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+                let v = if i > 0 && i % 5 == 0 {
+                    last
+                } else {
+                    let next = (seed >> 11) as f64 / (1u64 << 53) as f64;
+                    last = next;
+                    next
+                };
+                values.push(Value::Float(v));
+            }
+            let base = encode_chunk_with(&values, ChunkEncoding::PlainFloat, true).unwrap();
+            let forced_split =
+                encode_chunk_with(&values, ChunkEncoding::FloatByteSplit, true).unwrap();
+            let auto = encode_chunk_auto(&values, true).unwrap();
+            assert!(base.compressed);
+            assert!(
+                base.bytes.len() < forced_split.bytes.len(),
+                "fixture expects PlainFloat+zstd ({}) < FloatByteSplit+zstd ({})",
+                base.bytes.len(),
+                forced_split.bytes.len()
+            );
+            assert_eq!(auto.encoding, ChunkEncoding::PlainFloat);
+            assert!(auto.compressed);
+            assert_eq!(auto.bytes.len(), base.bytes.len());
+            assert_eq!(
+                decode_chunk(&auto.bytes, auto.encoding, auto.compressed).unwrap(),
+                values
+            );
+        }
+
+        // 3. Repeated wide integers (both exact-compare and bounded-probe sizes):
+        //    auto must never exceed legacy BitPackedInt/PlainInt + zstd or drop compression.
+        for count in [128usize, 2048usize] {
+            let mut seed = 42_000_001u64;
+            let mut ints = Vec::with_capacity(count);
+            let mut last = 0i64;
+            for i in 0..count {
+                seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+                let v = if i > 0 && i % 3 == 0 {
+                    last
+                } else {
+                    let next = ((seed >> 16) as i64) - (1i64 << 40);
+                    last = next;
+                    next
+                };
+                ints.push(Value::Int(v));
+            }
+            let raw_plan = encode_chunk_auto(&ints, false).unwrap().encoding;
+            let base = encode_chunk_with(&ints, raw_plan, true).unwrap();
+            let auto = encode_chunk_auto(&ints, true).unwrap();
+            assert!(
+                auto.bytes.len() <= base.bytes.len(),
+                "count={count} auto({:?}={}B) exceeded base({:?}={}B)",
+                auto.encoding,
+                auto.bytes.len(),
+                base.encoding,
+                base.bytes.len()
+            );
+            assert_eq!(
+                decode_chunk(&auto.bytes, auto.encoding, auto.compressed).unwrap(),
+                ints
+            );
+        }
+
+        // 4. Small and large mixed/repeated StringTable and ByteTable (Value + opaque byte chunk):
+        //    auto must never exceed legacy StringTable/ByteTable + zstd and must keep compression
+        //    enabled whenever legacy compresses (including large-blob tables skipped by probe).
+        {
+            let mut seed = 777_777_777u64;
+            let mut small_blobs: Vec<Option<Vec<u8>>> = Vec::with_capacity(32);
+            for i in 0..32usize {
+                if i >= 24 {
+                    small_blobs.push(small_blobs[i - 24].clone());
+                } else {
+                    let mut buf = Vec::with_capacity(64);
+                    for _ in 0..8 {
+                        seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+                        buf.extend_from_slice(&seed.to_le_bytes());
+                    }
+                    small_blobs.push(Some(buf));
+                }
+            }
+            let base_opaque = encode_byte_chunk(&small_blobs, true).unwrap();
+            let auto_opaque = encode_byte_chunk_auto(&small_blobs, true).unwrap();
+            assert!(base_opaque.compressed);
+            assert!(auto_opaque.compressed);
+            assert!(auto_opaque.bytes.len() <= base_opaque.bytes.len());
+            assert_eq!(
+                decode_byte_chunk_with(
+                    &auto_opaque.bytes,
+                    auto_opaque.encoding,
+                    auto_opaque.compressed
+                )
+                .unwrap(),
+                small_blobs
+            );
+
+            let small_bin_values: Vec<Value> = small_blobs
+                .iter()
+                .enumerate()
+                .map(|(i, b)| {
+                    b.clone().map_or(Value::Null, |mut bytes| {
+                        // Keep all 32 values distinct so `select_plan` selects `ByteTable`
+                        // rather than `Dictionary`, while preserving 64-byte LZ77 repeats.
+                        bytes.push(i as u8);
+                        Value::Binary(bytes)
+                    })
+                })
+                .collect();
+            assert_eq!(
+                encode_chunk_auto(&small_bin_values, false)
+                    .unwrap()
+                    .encoding,
+                ChunkEncoding::ByteTable
+            );
+            let base_bin =
+                encode_chunk_with(&small_bin_values, ChunkEncoding::ByteTable, true).unwrap();
+            let auto_bin = encode_chunk_auto(&small_bin_values, true).unwrap();
+            assert!(base_bin.compressed);
+            assert!(auto_bin.compressed);
+            assert!(auto_bin.bytes.len() <= base_bin.bytes.len());
+            assert_eq!(
+                decode_chunk(&auto_bin.bytes, auto_bin.encoding, auto_bin.compressed).unwrap(),
+                small_bin_values
+            );
+
+            // Large-blob table (> 2 KiB average): probe skips split without disabling zstd.
+            let large_blobs: Vec<Option<Vec<u8>>> = (0..24usize)
+                .map(|i| {
+                    Some(format!("header-{i:02}:{}", "payload-block-".repeat(200)).into_bytes())
+                })
+                .collect();
+            let base_large = encode_byte_chunk(&large_blobs, true).unwrap();
+            let auto_large = encode_byte_chunk_auto(&large_blobs, true).unwrap();
+            assert_eq!(auto_large.encoding, ChunkEncoding::ByteTable);
+            assert!(auto_large.compressed);
+            assert_eq!(auto_large.bytes.len(), base_large.bytes.len());
+            assert_eq!(
+                decode_byte_chunk_with(
+                    &auto_large.bytes,
+                    auto_large.encoding,
+                    auto_large.compressed
+                )
+                .unwrap(),
+                large_blobs
+            );
+
+            // Small mixed/repeated UTF-8 strings: ensure StringTable is selected (distinct
+            // prefixes, >16-char alphabet, all unique values) and auto never exceeds StringTable+zstd.
+            let alphabet = b"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
+            let mut s_seed = 555_123_456u64;
+            let mut small_strings: Vec<Value> = Vec::with_capacity(40);
+            for i in 0..40usize {
+                if i >= 28 {
+                    let Value::String(prev) = &small_strings[i - 28] else {
+                        unreachable!();
+                    };
+                    small_strings.push(Value::String(format!("{prev}-{i:02}")));
+                } else {
+                    let mut s = String::with_capacity(48);
+                    for _ in 0..40 {
+                        s_seed = s_seed
+                            .wrapping_mul(6_364_136_223_846_793_005)
+                            .wrapping_add(1);
+                        let ch = alphabet[((s_seed >> 32) as usize) % alphabet.len()] as char;
+                        s.push(ch);
+                    }
+                    small_strings.push(Value::String(s));
+                }
+            }
+            assert_eq!(
+                encode_chunk_auto(&small_strings, false).unwrap().encoding,
+                ChunkEncoding::StringTable
+            );
+            let base_str =
+                encode_chunk_with(&small_strings, ChunkEncoding::StringTable, true).unwrap();
+            let auto_str = encode_chunk_auto(&small_strings, true).unwrap();
+            assert!(base_str.compressed);
+            assert!(auto_str.compressed);
+            assert!(auto_str.bytes.len() <= base_str.bytes.len());
+            assert_eq!(
+                decode_chunk(&auto_str.bytes, auto_str.encoding, auto_str.compressed).unwrap(),
+                small_strings
+            );
         }
     }
 }
