@@ -371,12 +371,15 @@ impl DiskAnnIndex {
             // This prefix makes the coordinates a canonical zero-copy VectorRef.
             prefix[20..24].copy_from_slice(&dimension_u32.to_le_bytes());
             writer.write_bytes(&prefix)?;
-            for (position, coordinate) in self.vector(ordinal)?.iter().enumerate() {
-                if position.is_multiple_of(4096) {
-                    checkpoint(task)?;
+            self.with_vector(ordinal, task, |vector| {
+                for (position, coordinate) in vector.iter().enumerate() {
+                    if position.is_multiple_of(4096) {
+                        checkpoint(task)?;
+                    }
+                    writer.write_bytes(&coordinate.to_le_bytes())?;
                 }
-                writer.write_bytes(&coordinate.to_le_bytes())?;
-            }
+                Ok(())
+            })?;
             for neighbor in self.neighbors(ordinal)? {
                 writer.write_bytes(&neighbor.to_le_bytes())?;
             }
@@ -453,7 +456,10 @@ impl DiskAnnIndex {
         for ordinal in 0..self.len() as u32 {
             yield_checkpoint(task)?;
             f16_row.clear();
-            crate::f16::encode_f16_slice(self.vector(ordinal)?, &mut f16_row);
+            self.with_vector(ordinal, task, |vector| {
+                crate::f16::encode_f16_slice(vector, &mut f16_row);
+                Ok(())
+            })?;
             writer.write_bytes(&f16_row)?;
         }
         checkpoint(task)?;

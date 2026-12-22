@@ -554,6 +554,60 @@ impl DiskAnnIndex {
         self.config
     }
 
+    pub(super) fn with_vector<T>(
+        &self,
+        ordinal: u32,
+        task: Option<&RuntimeTaskContext>,
+        f: impl FnOnce(&[f32]) -> Result<T>,
+    ) -> Result<T> {
+        match &self.vectors {
+            Vectors::Incremental(inc)
+                if inc.base.metadata().scalar_type == DiskAnnScalarType::Float16 =>
+            {
+                let &source = inc
+                    .source_ordinals
+                    .get(ordinal as usize)
+                    .ok_or_else(|| corrupt("DiskANN ordinal is outside its pinned graph"))?;
+                let base_len = inc.base.len();
+                if (source as usize) < base_len {
+                    std::thread_local! {
+                        static F16_SCRATCH_A: std::cell::RefCell<(Vec<u8>, Vec<f32>)> =
+                            const { std::cell::RefCell::new((Vec::new(), Vec::new())) };
+                        static F16_SCRATCH_B: std::cell::RefCell<(Vec<u8>, Vec<f32>)> =
+                            const { std::cell::RefCell::new((Vec::new(), Vec::new())) };
+                    }
+                    // Allow nested `with_vector` calls (e.g. `construction_distance`
+                    // comparing two base f16 ordinals) without RefCell panics.
+                    let run = |cell: &std::cell::RefCell<(Vec<u8>, Vec<f32>)>| {
+                        let mut scratch = cell.borrow_mut();
+                        let (byte_scratch, vec_scratch) = &mut *scratch;
+                        inc.base.read_embedding_by_ordinal_with_scratch(
+                            source,
+                            byte_scratch,
+                            vec_scratch,
+                            task,
+                        )?;
+                        f(vec_scratch.as_slice())
+                    };
+                    F16_SCRATCH_A.with(|a| {
+                        if a.try_borrow_mut().is_ok() {
+                            run(a)
+                        } else {
+                            F16_SCRATCH_B.with(run)
+                        }
+                    })
+                } else {
+                    let vector = inc
+                        .inserted
+                        .get(source as usize - base_len)
+                        .ok_or_else(|| corrupt("DiskANN ordinal is outside its pinned graph"))?;
+                    f(vector)
+                }
+            }
+            _ => f(self.vector(ordinal)?),
+        }
+    }
+
     pub(super) fn vector(&self, ordinal: u32) -> Result<&[f32]> {
         self.vectors
             .get(ordinal as usize)
@@ -706,7 +760,7 @@ impl DiskAnnIndex {
         right: u32,
         task: Option<&RuntimeTaskContext>,
     ) -> Result<f64> {
-        let raw = self.distance(self.vector(left)?, right, task)?;
+        let raw = self.with_vector(left, task, |vector| self.distance(vector, right, task))?;
         let squared = match self.metric {
             VectorDistance::Euclidean => raw * raw,
             // Squared Euclidean distance after unit normalization.
@@ -792,7 +846,9 @@ impl DiskAnnIndex {
                 if sample as usize == ordinal {
                     continue;
                 }
-                let raw = self.distance(self.vector(ordinal as u32)?, sample, task)?;
+                let raw = self.with_vector(ordinal as u32, task, |vector| {
+                    self.distance(vector, sample, task)
+                })?;
                 let radius = match self.metric {
                     VectorDistance::Euclidean => raw,
                     VectorDistance::Cosine => (2.0 * raw).sqrt(),
@@ -862,8 +918,9 @@ impl DiskAnnRead for DiskAnnIndex {
         ordinal: u32,
         task: Option<&RuntimeTaskContext>,
     ) -> Result<f64> {
-        let vector = self.vector(ordinal)?;
-        distance(self.metric, query, vector, task)
+        self.with_vector(ordinal, task, |vector| {
+            distance(self.metric, query, vector, task)
+        })
     }
     fn distance_prepared(
         &self,
@@ -871,9 +928,10 @@ impl DiskAnnRead for DiskAnnIndex {
         ordinal: u32,
         task: Option<&RuntimeTaskContext>,
     ) -> Result<f64> {
-        let vector = self.vector(ordinal)?;
-        with_distance_work(task, |checkpoint| {
-            query.distance_slices_with_work(self.metric, vector, checkpoint)
+        self.with_vector(ordinal, task, |vector| {
+            with_distance_work(task, |checkpoint| {
+                query.distance_slices_with_work(self.metric, vector, checkpoint)
+            })
         })
     }
 }
