@@ -301,7 +301,7 @@ pub use hawdb_search::candidate_evidence::{
     SearchCandidateFieldSummary, SearchCandidateFilterPushdownEvidence, SearchCandidateOutput,
     SearchCandidateReadinessOptions, SearchCandidateReadinessReport, SearchCandidateReport,
     SearchCandidateRequest, SearchCandidateShadowAccumulator, SearchCandidateShadowEvidence,
-    SEARCH_CANDIDATE_EVIDENCE_ROUTE, SEARCH_CANDIDATE_EVIDENCE_SOURCE,
+    TypedSearchCandidateRequest, SEARCH_CANDIDATE_EVIDENCE_ROUTE, SEARCH_CANDIDATE_EVIDENCE_SOURCE,
     SEARCH_CANDIDATE_PRIMARY_ENGINE, SEARCH_CANDIDATE_READINESS_PROTOCOL,
     SEARCH_CANDIDATE_REPORT_PROTOCOL, SEARCH_CANDIDATE_SHADOW_ENGINE,
     SEARCH_CANDIDATE_SHADOW_EVIDENCE_PROTOCOL, SEARCH_CANDIDATE_TRACE_EVIDENCE_SOURCE,
@@ -337,6 +337,8 @@ mod out_of_core_working_memory_tests;
 mod projection_id_page_tests;
 #[cfg(test)]
 mod read_limits_tests;
+#[cfg(test)]
+mod typed_candidate_tests;
 
 #[cfg(test)]
 mod runtime_status_facade_tests {
@@ -1794,6 +1796,25 @@ impl EmbeddedStore {
             Some(ActiveSearchProjection::OutOfCore(projection)) => {
                 projection.search_candidates_with_report(request)
             }
+            None => Err(missing_search_projection_error()),
+        }
+    }
+
+    pub fn search_typed_candidates(
+        &self,
+        request: &TypedSearchCandidateRequest,
+    ) -> Result<SearchCandidateOutput> {
+        match self.active_search_projection.as_ref() {
+            Some(ActiveSearchProjection::Resident(projection)) => projection
+                .try_search_typed_candidates_with_report_context(
+                    request,
+                    VectorSearchExecutionOptions::default(),
+                ),
+            Some(ActiveSearchProjection::OutOfCore(projection)) => projection
+                .search_typed_candidates_with_report_context(
+                    request,
+                    VectorSearchExecutionOptions::default(),
+                ),
             None => Err(missing_search_projection_error()),
         }
     }

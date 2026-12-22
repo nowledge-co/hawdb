@@ -777,6 +777,15 @@ fn stage(
     )?;
     writer.set_lexical_term_policy(reader.lexical_term_policy());
     writer.set_lexical_source_policy(reader.lexical_source_policy());
+    if reader.manifest.segments[selection.start..selection.end]
+        .iter()
+        .any(|segment| {
+            segment.descriptor_version
+                == Some(crate::out_of_core::TYPED_SYNOPSIS_DESCRIPTOR_VERSION)
+        })
+    {
+        writer.set_typed_metadata_synopsis(true);
+    }
     writer
         .stage
         .reserve_additional_disk(reader.config.max_uncompressed_segment_bytes.get())?;

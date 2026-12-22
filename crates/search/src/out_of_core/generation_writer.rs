@@ -373,6 +373,14 @@ impl SearchOutOfCoreGenerationWriter {
         self
     }
 
+    /// Opts this generation into persisting V5 segment descriptors carrying
+    /// exact `i64` and timestamp-millis typed metadata synopses (manifest
+    /// reader version 10). Default `false` emits byte-identical V3/V4 output.
+    pub fn with_typed_metadata_synopsis(mut self, enabled: bool) -> Self {
+        self.options.set_typed_metadata_synopsis(enabled);
+        self
+    }
+
     pub fn with_vector_quantization(
         mut self,
         vector_quantization: super::SearchVectorQuantizationMode,
@@ -403,6 +411,10 @@ impl SearchOutOfCoreGenerationWriter {
 
     pub(in crate::out_of_core) fn set_min_reader_version_floor(&mut self, floor: u16) {
         self.options.set_min_reader_version_floor(floor);
+    }
+
+    pub(in crate::out_of_core) fn set_typed_metadata_synopsis(&mut self, enabled: bool) {
+        self.options.set_typed_metadata_synopsis(enabled);
     }
 
     pub(in crate::out_of_core) fn set_drop_resident_snapshot(&mut self, drop: bool) {
@@ -1583,6 +1595,7 @@ impl SearchOutOfCoreGenerationWriter {
             self.task_context.clone(),
         )?
         .with_storage_format(storage_format)
+        .with_typed_metadata_synopsis(self.options.typed_metadata_synopsis())
         .with_id_only_vectors(id_only_vectors)
         .with_embedding_dimension(self.embedding_dimension);
         #[cfg(feature = "vector-search")]

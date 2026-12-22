@@ -1033,6 +1033,7 @@ struct SearchOutOfCoreSegmentManifest<S = String> {
 
 /// The descriptor grammar that can omit a value set (#1746).
 pub(crate) const VALUE_SUMMARY_DESCRIPTOR_VERSION: u16 = 4;
+pub(crate) const TYPED_SYNOPSIS_DESCRIPTOR_VERSION: u16 = 5;
 
 /// One immutable mutation artifact selected by the active manifest.
 ///
@@ -1238,7 +1239,13 @@ impl SearchOutOfCoreManifestBody {
     /// field is present, so a selector without one stays readable by the
     /// base reader.
     fn required_reader_version(&self) -> u16 {
-        if self.lexical_analyzer_mode == crate::SearchLexicalAnalyzerMode::UnicodeFold {
+        if self
+            .segments
+            .iter()
+            .any(|segment| segment.descriptor_version == Some(TYPED_SYNOPSIS_DESCRIPTOR_VERSION))
+        {
+            manifest_version::TYPED_METADATA_SYNOPSIS_VERSION
+        } else if self.lexical_analyzer_mode == crate::SearchLexicalAnalyzerMode::UnicodeFold {
             manifest_version::UNICODE_FOLD_ANALYZER_VERSION
         } else if self.vector_quantization == SearchVectorQuantizationMode::RaBitQ4BitOnly
             || self.segments.iter().any(|segment| {
@@ -1992,7 +1999,7 @@ impl SearchOutOfCoreSegmentReader {
                 },
             )
         };
-        let (descriptor, v4) = if verify_vector_only && let Some(context) = admission {
+        let (descriptor, header_version) = if verify_vector_only && let Some(context) = admission {
             let file = if let Some(capture) = capture {
                 context.require_read_limit(manifest.descriptor_len, max_artifact_read_bytes)?;
                 capture.open_artifact(
@@ -2087,18 +2094,32 @@ impl SearchOutOfCoreSegmentReader {
                     HawDBError::Storage(format!("search segment descriptor is not UTF-8: {error}"))
                 })
             })?;
-            let v4 = descriptor_text.starts_with(crate::SEARCH_SEGMENT_DESCRIPTOR_V4_HEADER)
+            let header_version = if descriptor_text
+                .starts_with(crate::SEARCH_SEGMENT_DESCRIPTOR_V5_HEADER)
+                && descriptor_text[crate::SEARCH_SEGMENT_DESCRIPTOR_V5_HEADER.len()..]
+                    .starts_with('\n')
+            {
+                crate::DescriptorHeaderVersion::V5
+            } else if descriptor_text.starts_with(crate::SEARCH_SEGMENT_DESCRIPTOR_V4_HEADER)
                 && descriptor_text[crate::SEARCH_SEGMENT_DESCRIPTOR_V4_HEADER.len()..]
-                    .starts_with('\n');
+                    .starts_with('\n')
+            {
+                crate::DescriptorHeaderVersion::V4
+            } else {
+                crate::DescriptorHeaderVersion::Legacy
+            };
             let descriptor =
                 crate::document_encoding::DecodedDescriptor::decode(descriptor_text, admission)?;
             drop(descriptor_bytes);
             drop(descriptor_path);
-            (descriptor, v4)
+            (descriptor, header_version)
         };
         match manifest.descriptor_version {
-            None if !v4 => {}
-            Some(VALUE_SUMMARY_DESCRIPTOR_VERSION) if v4 => {}
+            None if header_version == crate::DescriptorHeaderVersion::Legacy => {}
+            Some(VALUE_SUMMARY_DESCRIPTOR_VERSION)
+                if header_version == crate::DescriptorHeaderVersion::V4 => {}
+            Some(TYPED_SYNOPSIS_DESCRIPTOR_VERSION)
+                if header_version == crate::DescriptorHeaderVersion::V5 => {}
             version => {
                 return Err(HawDBError::Storage(format!(
                     "search segment descriptor grammar does not match manifest descriptor version {version:?}"
@@ -3724,11 +3745,128 @@ impl SearchOutOfCoreReader {
                 immutable_freshness: false,
                 scratch: None,
                 output: None,
+                typed_predicates: None,
             },
             SearchHitHydration::Documents,
         )?;
         output.metrics.query_memory_peak_bytes = working.peak_bytes();
         Ok(output)
+    }
+
+    /// Searches out-of-core segments with additive typed predicates.
+    pub fn search_with_typed_options(
+        &self,
+        query_text: &str,
+        query_embedding: Option<&[f32]>,
+        mode: SearchMode,
+        options: crate::TypedSearchQueryOptions,
+    ) -> Result<SearchOutOfCoreOutput> {
+        Ok(self
+            .search_with_typed_options_detailed(query_text, query_embedding, mode, options)?
+            .into_output())
+    }
+
+    /// Searches out-of-core segments with additive typed predicates and returns diagnostics.
+    pub fn search_with_typed_options_detailed(
+        &self,
+        query_text: &str,
+        query_embedding: Option<&[f32]>,
+        mode: SearchMode,
+        options: crate::TypedSearchQueryOptions,
+    ) -> Result<crate::TypedSearchOutOfCoreOutput> {
+        let compressed = self.default_compressed_vector_search_mode();
+        self.search_with_typed_options_execution_options(
+            None,
+            query_text,
+            query_embedding,
+            mode,
+            options,
+            compressed,
+            VectorSearchExecutionOptions::default(),
+        )
+    }
+
+    /// Searches out-of-core segments with typed predicates under caller execution options.
+    #[allow(clippy::too_many_arguments)]
+    pub fn search_with_typed_options_execution_options(
+        &self,
+        overlay: Option<&SearchOutOfCoreDeltaOverlay>,
+        query_text: &str,
+        query_embedding: Option<&[f32]>,
+        mode: SearchMode,
+        options: crate::TypedSearchQueryOptions,
+        compressed_vector_search_mode: CompressedVectorSearchMode,
+        vector_execution_options: VectorSearchExecutionOptions<'_>,
+    ) -> Result<crate::TypedSearchOutOfCoreOutput> {
+        let (options, typed_predicates) = options.into_parts();
+        self.search_with_materializer_typed(
+            overlay,
+            query_text,
+            query_embedding,
+            mode,
+            options,
+            query_memory::Execution {
+                base: SearchOutOfCoreExecutionContext {
+                    access_control: None,
+                    compressed_vector_search_mode,
+                    vector_execution_options,
+                },
+                query: None,
+                immutable_freshness: false,
+                scratch: None,
+                output: None,
+                typed_predicates: Some(&typed_predicates),
+            },
+            |candidates, context, metrics| {
+                self.hydrate_hits(candidates, context, SearchHitHydration::Documents, metrics)
+            },
+        )
+    }
+
+    /// Searches out-of-core segments with typed predicates under caller runtime admission.
+    #[allow(clippy::too_many_arguments)]
+    pub fn search_with_typed_options_admitted(
+        &self,
+        overlay: Option<&SearchOutOfCoreDeltaOverlay>,
+        query_text: &str,
+        query_embedding: Option<&[f32]>,
+        mode: SearchMode,
+        options: crate::TypedSearchQueryOptions,
+        execution: SearchOutOfCoreExecutionContext<'_>,
+        permit: &hawdb_qos::RuntimePermit,
+    ) -> Result<crate::TypedSearchOutOfCoreOutput> {
+        let task = execution
+            .vector_execution_options
+            .task_context
+            .ok_or_else(|| {
+                HawDBError::Execution(
+                    "admitted out-of-core search requires the permit's task context".into(),
+                )
+            })?;
+        let working =
+            query_memory::Working::new(execution.vector_execution_options.max_working_bytes, task)?;
+        let io = crate::build_memory::read::QueryIoScope::acquire(task)?;
+        let (options, typed_predicates) = options.into_parts();
+        let (mut output, typed_report) = self.search_with_materializer_and_typed_report(
+            overlay,
+            query_text,
+            query_embedding,
+            mode,
+            options,
+            query_memory::Execution {
+                base: execution,
+                query: Some(working.context(task, permit, &io)),
+                immutable_freshness: false,
+                scratch: None,
+                output: None,
+                typed_predicates: Some(&typed_predicates),
+            },
+            |candidates, context, metrics| {
+                self.hydrate_hits(candidates, context, SearchHitHydration::Documents, metrics)
+            },
+        )?;
+        output.metrics.query_memory_peak_bytes = working.peak_bytes();
+        Ok(crate::TypedSearchOutOfCoreOutput::new(output, typed_report))
     }
 
     #[doc(hidden)]
@@ -4231,13 +4369,70 @@ impl SearchOutOfCoreReader {
             &mut SearchOutOfCoreMetrics,
         ) -> Result<Vec<H>>,
     ) -> Result<SearchOutOfCoreOutput<H>> {
+        let (output, _) = self.search_with_materializer_and_typed_report(
+            overlay,
+            query_text,
+            query_embedding,
+            mode,
+            options,
+            execution,
+            materialize,
+        )?;
+        Ok(output)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn search_with_materializer_typed<'execution>(
+        &self,
+        overlay: Option<&SearchOutOfCoreDeltaOverlay>,
+        query_text: &str,
+        query_embedding: Option<&[f32]>,
+        mode: SearchMode,
+        options: SearchQueryOptions,
+        execution: impl Into<query_memory::Execution<'execution>>,
+        materialize: impl FnOnce(
+            &[SearchScoredCandidate],
+            HitHydrationContext<'_>,
+            &mut SearchOutOfCoreMetrics,
+        ) -> Result<Vec<SearchHit>>,
+    ) -> Result<crate::TypedSearchOutOfCoreOutput> {
+        let (output, typed_report) = self.search_with_materializer_and_typed_report(
+            overlay,
+            query_text,
+            query_embedding,
+            mode,
+            options,
+            execution,
+            materialize,
+        )?;
+        Ok(crate::TypedSearchOutOfCoreOutput::new(output, typed_report))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn search_with_materializer_and_typed_report<'execution, H>(
+        &self,
+        overlay: Option<&SearchOutOfCoreDeltaOverlay>,
+        query_text: &str,
+        query_embedding: Option<&[f32]>,
+        mode: SearchMode,
+        options: SearchQueryOptions,
+        execution: impl Into<query_memory::Execution<'execution>>,
+        materialize: impl FnOnce(
+            &[SearchScoredCandidate],
+            HitHydrationContext<'_>,
+            &mut SearchOutOfCoreMetrics,
+        ) -> Result<Vec<H>>,
+    ) -> Result<(SearchOutOfCoreOutput<H>, crate::TypedSearchPredicateReport)> {
         let query_memory::Execution {
             base: execution,
             query,
             immutable_freshness,
             scratch,
             output,
+            typed_predicates,
         } = execution.into();
+        let empty_typed = hawdb_optimizer_predicate::TypedSearchPredicateSet::empty();
+        let typed_predicates = typed_predicates.unwrap_or(&empty_typed);
         let output_memory = query_output::Memory(output);
         // Native results require working admission. An ordinary admitted read
         // charges working memory while its caller owns the result budget.
@@ -4324,28 +4519,47 @@ impl SearchOutOfCoreReader {
             .filter(|selection| selection.reduced());
         let query_terms = &normalized_terms.values;
         let mut predicate_pushdown = query_memory::Predicates::new(&metadata_filters, query)?;
+        let mut typed_report = crate::TypedSearchPredicateReport::for_predicates(typed_predicates);
         predicate_pushdown.report.parse_error =
             output_memory.optional(predicate_pushdown.report.parse_error.as_deref())?;
         let mut metrics = SearchOutOfCoreMetrics::default();
-        let candidate_set = self.build_candidate_set(
+        let candidate_set = self.build_candidate_set_typed(
             candidate_set::CandidateFilter {
                 predicates: &predicate_pushdown.predicates,
+                typed_predicates: Some(typed_predicates),
                 eligible: None,
                 overlay,
             },
             &mut predicate_pushdown.report,
+            &mut typed_report,
             &mut metrics,
             query,
             scratch,
             output_memory,
         )?;
+        if !typed_predicates.is_empty() || typed_predicates.is_unsatisfiable() {
+            let typed_count = typed_predicates.predicates().len();
+            predicate_pushdown.report.input_predicate_count = predicate_pushdown
+                .report
+                .input_predicate_count
+                .saturating_add(typed_count);
+            predicate_pushdown.report.pushed_predicate_count = predicate_pushdown
+                .report
+                .pushed_predicate_count
+                .saturating_add(typed_count);
+            predicate_pushdown.report.unsatisfiable |= typed_predicates.is_unsatisfiable();
+        }
         let filtered_document_count = match &candidate_set {
             CandidateSet::All(count) => *count,
             CandidateSet::Spilled(_) => {
                 candidate_set
                     .cardinality()
                     .saturating_add(overlay.map_or(0, |overlay| {
-                        overlay.matching_predicates_count(&predicate_pushdown.predicates)
+                        overlay.matching_predicates_count(
+                            &predicate_pushdown.predicates,
+                            typed_predicates,
+                            &mut typed_report.malformed_typed_metadata_count,
+                        )
                     }))
             }
         };
@@ -4430,6 +4644,7 @@ impl SearchOutOfCoreReader {
                 mode == SearchMode::Hybrid,
                 &candidate_set,
                 &predicate_pushdown.predicates,
+                typed_predicates,
                 overlay,
                 &mut metrics,
                 query,
@@ -4473,6 +4688,7 @@ impl SearchOutOfCoreReader {
                     query,
                     overlay,
                     predicates: &predicate_pushdown.predicates,
+                    typed_predicates,
                 },
                 &mut metrics,
             )?
@@ -4747,29 +4963,32 @@ impl SearchOutOfCoreReader {
         if let Some(query) = query {
             query.checkpoint()?;
         }
-        Ok(SearchOutOfCoreOutput {
-            result: SearchResultSet {
-                hits,
-                total_hits,
-                limit: options.limit,
-                offset: options.offset,
-                truncated,
-                truncation_reason_codes,
-                truncation_reasons,
-                empty_reason_codes,
-                empty_reasons,
-                fallback_reason_codes,
-                fallback_reasons,
-                retrievers,
-                candidate_set: candidate_report,
-                rank_window: options.rank_window,
-                fusion_weights: options.fusion_weights,
-                document_count: total_document_count,
-                filtered_document_count,
-                projection_freshness,
+        Ok((
+            SearchOutOfCoreOutput {
+                result: SearchResultSet {
+                    hits,
+                    total_hits,
+                    limit: options.limit,
+                    offset: options.offset,
+                    truncated,
+                    truncation_reason_codes,
+                    truncation_reasons,
+                    empty_reason_codes,
+                    empty_reasons,
+                    fallback_reason_codes,
+                    fallback_reasons,
+                    retrievers,
+                    candidate_set: candidate_report,
+                    rank_window: options.rank_window,
+                    fusion_weights: options.fusion_weights,
+                    document_count: total_document_count,
+                    filtered_document_count,
+                    projection_freshness,
+                },
+                metrics,
             },
-            metrics,
-        })
+            typed_report,
+        ))
     }
 
     fn hydrate_hits(

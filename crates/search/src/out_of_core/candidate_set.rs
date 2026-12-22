@@ -20,6 +20,7 @@ pub(super) mod tests;
 
 pub(super) struct CandidateFilter<'a> {
     pub(super) predicates: &'a hawdb_optimizer_predicate::SearchPredicateSet,
+    pub(super) typed_predicates: Option<&'a hawdb_optimizer_predicate::TypedSearchPredicateSet>,
     pub(super) eligible: Option<&'a hawdb_executor::vector_eligibility::VectorEligibleDomain<'a>>,
     pub(super) overlay: Option<&'a SearchOutOfCoreDeltaOverlay>,
 }
@@ -34,7 +35,32 @@ impl SearchOutOfCoreReader {
         scratch: Option<&'a ScratchDirectory>,
         output: super::query_output::Memory<'_>,
     ) -> Result<CandidateSet<'a>> {
+        let mut typed_report = crate::TypedSearchPredicateReport::default();
+        self.build_candidate_set_typed(
+            filter,
+            report,
+            &mut typed_report,
+            metrics,
+            context,
+            scratch,
+            output,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn build_candidate_set_typed<'a>(
+        &self,
+        filter: CandidateFilter<'_>,
+        report: &mut SearchPredicatePushdownReport,
+        typed_report: &mut crate::TypedSearchPredicateReport,
+        metrics: &mut SearchOutOfCoreMetrics,
+        context: Option<QueryContext<'a>>,
+        scratch: Option<&'a ScratchDirectory>,
+        output: super::query_output::Memory<'_>,
+    ) -> Result<CandidateSet<'a>> {
         let predicates = filter.predicates;
+        let empty_typed = hawdb_optimizer_predicate::TypedSearchPredicateSet::empty();
+        let typed_predicates = filter.typed_predicates.unwrap_or(&empty_typed);
         let mut eligibility = filter
             .eligible
             .map(|domain| {
@@ -53,7 +79,12 @@ impl SearchOutOfCoreReader {
         report.persisted_segment_descriptor_used = true;
         let mut field_pruning = super::query_output::report::Fields::new(predicates, context)?;
 
-        if predicates.is_empty() && self.visibility.is_empty() && eligibility.is_none() {
+        if predicates.is_empty()
+            && typed_predicates.is_empty()
+            && !typed_predicates.is_unsatisfiable()
+            && self.visibility.is_empty()
+            && eligibility.is_none()
+        {
             report.field_summaries = field_pruning.into_reports(output)?;
             return Ok(CandidateSet::All(
                 self.effective_document_count(filter.overlay),
@@ -88,16 +119,27 @@ impl SearchOutOfCoreReader {
         }
         let mut file = SpillFile::create(&self.config, context, scratch, output.0.is_some())?;
         file.write_all(CANDIDATE_FILE_HEADER)?;
-        let keys = crate::MetadataKeys::for_predicates(predicates);
-        let postings_query =
-            super::postings::Query::new(predicates, context.map(|context| context.memory))?;
+        let keys = crate::MetadataKeys::for_predicates_and_typed(predicates, typed_predicates);
+        let postings_query = if typed_predicates.is_unsatisfiable() {
+            None
+        } else {
+            super::postings::Query::new(predicates, context.map(|context| context.memory))?
+        };
         let residual_keys = postings_query
             .as_ref()
-            .filter(|query| !query.is_complete())
-            .map(|query| crate::MetadataKeys::for_predicate_iter(query.residual().iter().copied()));
+            .filter(|query| !query.is_complete() || !typed_predicates.is_empty())
+            .map(|query| {
+                crate::MetadataKeys::for_predicate_iter_and_typed(
+                    query.residual().iter().copied(),
+                    typed_predicates,
+                )
+            });
         if let Some(query) = &postings_query {
             report.postings_predicate_count = query.indexed_count();
-            report.postings_residual_predicate_count = query.residual().len();
+            report.postings_residual_predicate_count = query
+                .residual()
+                .len()
+                .saturating_add(typed_predicates.predicates().len());
         }
         let mut offset = CANDIDATE_FILE_HEADER.len() as u64;
         let mut cardinality = 0usize;
@@ -111,11 +153,28 @@ impl SearchOutOfCoreReader {
                     .visibility
                     .visible_count(artifact.content_segment_id, segment)?;
                 field_pruning.observe(segment, predicates);
-                if !segment.may_match_predicates(predicates) {
+                let legacy_match = segment.may_match_predicates(predicates);
+                if legacy_match
+                    && segment.has_typed_synopsis
+                    && !typed_predicates.is_empty()
+                    && !typed_predicates.is_unsatisfiable()
+                {
+                    typed_report.typed_synopsis_used = true;
+                }
+                let typed_match = if legacy_match {
+                    segment.may_match_typed_predicates(typed_predicates)
+                } else {
+                    true
+                };
+                if !legacy_match || !typed_match {
                     report.pruned_segment_count = report.pruned_segment_count.saturating_add(1);
                     report.segment_pruned_document_count = report
                         .segment_pruned_document_count
                         .saturating_add(visible_count);
+                    if legacy_match && !typed_match && !typed_predicates.is_unsatisfiable() {
+                        typed_report.typed_pruned_segment_count =
+                            typed_report.typed_pruned_segment_count.saturating_add(1);
+                    }
                     blocks.push(CandidateBlock::empty(layer, segment)?);
                     continue;
                 }
@@ -130,7 +189,9 @@ impl SearchOutOfCoreReader {
                 let mut block_cardinality = 0usize;
                 // Shared by the postings and scan paths: postings documents
                 // already satisfy every predicate.
-                let mut append = |document: &SearchMetadataDocument, satisfied: bool| {
+                let mut append = |document: &SearchMetadataDocument,
+                                  satisfied_legacy: bool,
+                                  satisfied_typed: bool| {
                     if let Some(eligibility) = &eligibility {
                         eligibility.charge_visit()?;
                     }
@@ -143,11 +204,21 @@ impl SearchOutOfCoreReader {
                     {
                         return Ok(());
                     }
-                    if !satisfied
+                    if !satisfied_legacy
                         && !crate::search_metadata_matches_predicates(
                             &document.id,
                             &document.metadata,
                             predicates,
+                        )
+                    {
+                        return Ok(());
+                    }
+                    if !satisfied_typed
+                        && !crate::typed_predicates::evaluate_typed_predicates(
+                            &document.id,
+                            &document.metadata,
+                            typed_predicates,
+                            &mut typed_report.malformed_typed_metadata_count,
                         )
                     {
                         return Ok(());
@@ -190,14 +261,14 @@ impl SearchOutOfCoreReader {
                 let mut indexed = false;
                 let mut prefiltered = false;
                 if let Some(query) = &postings_query {
-                    if query.is_complete() {
+                    if query.is_complete() && typed_predicates.is_empty() {
                         indexed = self.visit_postings_segment(
                             artifact,
                             segment,
                             query,
                             metrics,
                             context,
-                            |document| append(document, true),
+                            |document| append(document, true, true),
                         )?;
                     } else if let Some(selection) =
                         self.select_postings_segment(artifact, segment, query, metrics, context)?
@@ -219,7 +290,7 @@ impl SearchOutOfCoreReader {
                                     ),
                                     |document| {
                                         if query.matches_residual(document) {
-                                            append(document, true)?;
+                                            append(document, true, typed_predicates.is_empty())?;
                                         }
                                         Ok(())
                                     },
@@ -241,7 +312,7 @@ impl SearchOutOfCoreReader {
                                     }
                                     selected.next();
                                     if query.matches_residual(&document) {
-                                        append(&document, true)?;
+                                        append(&document, true, typed_predicates.is_empty())?;
                                     }
                                 }
                                 debug_assert!(selected.next().is_none());
@@ -261,13 +332,13 @@ impl SearchOutOfCoreReader {
                         metrics,
                         context,
                         super::metadata_query::MetadataVisit::all(Some(&keys)),
-                        |document| append(document, false),
+                        |document| append(document, false, typed_predicates.is_empty()),
                     )?;
                 } else {
                     for document in
                         self.read_metadata_segment_keys(artifact, segment, metrics, Some(&keys))?
                     {
-                        append(&document, false)?;
+                        append(&document, false, typed_predicates.is_empty())?;
                     }
                 }
                 if encoded.len() as u64 > self.config.max_candidate_block_bytes.get() {

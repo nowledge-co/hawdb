@@ -17,6 +17,7 @@
 mod projection_scan;
 pub use projection_scan::{SearchProjectionScanBudget, SearchProjectionScanReport};
 mod projection_id_page;
+mod typed_predicates;
 pub use projection_id_page::{
     SearchProjectionIdBatch, SearchProjectionIdPage, SearchProjectionPageGeneration,
 };
@@ -37,6 +38,10 @@ use hawdb_integrity::checksum_u64;
 use hawdb_optimizer_predicate::{
     normalize_search_enum_value, search_field_is_enum_like, SearchPredicate, SearchPredicateOp,
     SearchPredicateSet, SearchScalarValue,
+};
+pub use hawdb_optimizer_predicate::{
+    IntervalBoundMode, MissingStartPolicy, TypedScalarOp, TypedSearchPredicate,
+    TypedSearchPredicateSet, TypedSearchValue,
 };
 use hawdb_qos::{
     BackgroundWorkHint, BackgroundWorkPlan, LocalQosPolicy, LocalQosScheduler, LocalQosState,
@@ -66,6 +71,10 @@ use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 use std::sync::{Arc, Mutex};
+pub use typed_predicates::{
+    TypedSearchOutOfCoreOutput, TypedSearchPredicateReport, TypedSearchQueryOptions,
+    TypedSearchResultSet,
+};
 
 mod analyzer_lexicon;
 mod analyzer_memory;
@@ -900,6 +909,17 @@ pub struct SearchQueryOptions {
     pub fusion_weights: SearchFusionWeights,
     pub metadata_filters: BTreeMap<String, String>,
     pub policy_epoch: Option<u64>,
+}
+
+impl SearchQueryOptions {
+    /// Attaches typed scalar, interval-overlap, or bitemporal predicates
+    /// without altering [`SearchQueryOptions`]'s public struct layout.
+    pub fn with_typed_predicates(
+        self,
+        typed_predicates: TypedSearchPredicateSet,
+    ) -> TypedSearchQueryOptions {
+        TypedSearchQueryOptions::new(self, typed_predicates)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1893,6 +1913,8 @@ pub struct SearchIndex {
     /// Kinds whose documents only the host writes (#1814). Runtime policy,
     /// never persisted here; see [`Self::set_externally_owned_kinds`].
     externally_owned_kinds: BTreeSet<SearchProjectionKind>,
+    /// Opt-in flag to emit V5 descriptors with typed `i64`/timestamp synopses.
+    typed_metadata_synopsis: bool,
 }
 
 impl SearchIndex {
@@ -1902,6 +1924,18 @@ impl SearchIndex {
 
     pub fn is_persistent(&self) -> bool {
         self.path.is_some()
+    }
+
+    /// Opts this resident index into persisting V5 segment descriptors with
+    /// exact `i64` / timestamp-millis typed metadata synopses.
+    pub fn with_typed_metadata_synopsis(mut self, enabled: bool) -> Self {
+        self.typed_metadata_synopsis = enabled;
+        self
+    }
+
+    /// Sets whether resident descriptor builds emit V5 typed metadata synopses.
+    pub fn set_typed_metadata_synopsis(&mut self, enabled: bool) {
+        self.typed_metadata_synopsis = enabled;
     }
 
     /// Returns the backing directory path if this index is persisted on disk.
@@ -3730,6 +3764,81 @@ impl SearchIndex {
         )
     }
 
+    /// Searches resident documents with additive typed predicates.
+    pub fn search_with_typed_options(
+        &self,
+        query_text: &str,
+        query_embedding: Option<&[f32]>,
+        mode: SearchMode,
+        options: TypedSearchQueryOptions,
+    ) -> Result<SearchResultSet> {
+        Ok(self
+            .search_with_typed_options_detailed(query_text, query_embedding, mode, options)?
+            .into_result())
+    }
+
+    /// Searches resident documents with additive typed predicates and reports diagnostics.
+    pub fn search_with_typed_options_detailed(
+        &self,
+        query_text: &str,
+        query_embedding: Option<&[f32]>,
+        mode: SearchMode,
+        options: TypedSearchQueryOptions,
+    ) -> Result<TypedSearchResultSet> {
+        let (options, typed_predicates) = options.into_parts();
+        self.try_search_with_options_using_vector_backend_typed(
+            query_text,
+            query_embedding,
+            mode,
+            options,
+            &typed_predicates,
+            SearchExecutionStrategy::default_vector(false, VectorSearchExecutionOptions::default()),
+            None,
+        )
+    }
+
+    /// Searches resident documents with typed predicates under caller execution limits.
+    pub fn try_search_with_typed_options_context(
+        &self,
+        query_text: &str,
+        query_embedding: Option<&[f32]>,
+        mode: SearchMode,
+        options: TypedSearchQueryOptions,
+        vector_options: VectorSearchExecutionOptions<'_>,
+    ) -> Result<TypedSearchResultSet> {
+        let (options, typed_predicates) = options.into_parts();
+        self.try_search_with_options_using_vector_backend_typed(
+            query_text,
+            query_embedding,
+            mode,
+            options,
+            &typed_predicates,
+            SearchExecutionStrategy::default_vector(true, vector_options),
+            None,
+        )
+    }
+
+    /// Searches resident documents with typed predicates and mandatory access control.
+    pub fn try_search_with_typed_options_access_control(
+        &self,
+        query_text: &str,
+        query_embedding: Option<&[f32]>,
+        mode: SearchMode,
+        options: TypedSearchQueryOptions,
+        access_control: SearchAccessControlContext,
+    ) -> Result<TypedSearchResultSet> {
+        let (options, typed_predicates) = options.into_parts();
+        self.try_search_with_options_using_vector_backend_typed(
+            query_text,
+            query_embedding,
+            mode,
+            options,
+            &typed_predicates,
+            SearchExecutionStrategy::default_vector(true, VectorSearchExecutionOptions::default()),
+            Some(&access_control),
+        )
+    }
+
     /// Searches resident documents, returning unavailable-capability and execution errors.
     /// This entrypoint preserves in-memory payload access; `try_*` methods may read persisted ranges.
     pub fn search_with_options_prefer_compressed_vector_projection(
@@ -4330,6 +4439,31 @@ impl SearchIndex {
         strategy: SearchExecutionStrategy<'_>,
         access_control: Option<&SearchAccessControlContext>,
     ) -> Result<SearchResultSet> {
+        let empty = TypedSearchPredicateSet::empty();
+        Ok(self
+            .try_search_with_options_using_vector_backend_typed(
+                query_text,
+                query_embedding,
+                mode,
+                options,
+                &empty,
+                strategy,
+                access_control,
+            )?
+            .into_result())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn try_search_with_options_using_vector_backend_typed(
+        &self,
+        query_text: &str,
+        query_embedding: Option<&[f32]>,
+        mode: SearchMode,
+        options: SearchQueryOptions,
+        typed_predicates: &TypedSearchPredicateSet,
+        strategy: SearchExecutionStrategy<'_>,
+        access_control: Option<&SearchAccessControlContext>,
+    ) -> Result<TypedSearchResultSet> {
         if access_control.is_some() {
             self.runtime_capabilities
                 .require(RuntimeCapability::AccessControl)?;
@@ -4371,25 +4505,45 @@ impl SearchIndex {
             .map(|access_control| access_control.policy_epoch)
             .or(options.policy_epoch);
         let mut predicate_pushdown = search_metadata_predicate_pushdown(&metadata_filters);
+        let mut typed_report = TypedSearchPredicateReport::for_predicates(typed_predicates);
         let range_read = if matches!(payload_access, SearchPayloadAccess::PrunedRanges) {
-            self.read_pruned_search_segments(&predicate_pushdown.predicates)?
+            self.read_pruned_search_segments_typed(
+                &predicate_pushdown.predicates,
+                typed_predicates,
+            )?
         } else {
             None
         };
         let filtered = match &range_read {
-            Some(range_read) => filter_search_documents_with_persisted_segments(
+            Some(range_read) => filter_search_documents_with_persisted_segments_typed(
                 &range_read.documents,
                 &predicate_pushdown.predicates,
+                typed_predicates,
                 self.segment_descriptor
                     .as_ref()
                     .expect("range reads require a persisted segment descriptor"),
+                &mut typed_report,
             ),
-            None => filter_search_documents_with_segment_pruning(
+            None => filter_search_documents_with_segment_pruning_typed(
                 &self.documents,
                 &predicate_pushdown.predicates,
+                typed_predicates,
                 self.segment_descriptor.as_deref(),
+                &mut typed_report,
             ),
         };
+        if !typed_predicates.is_empty() || typed_predicates.is_unsatisfiable() {
+            let typed_count = typed_predicates.predicates().len();
+            predicate_pushdown.report.input_predicate_count = predicate_pushdown
+                .report
+                .input_predicate_count
+                .saturating_add(typed_count);
+            predicate_pushdown.report.pushed_predicate_count = predicate_pushdown
+                .report
+                .pushed_predicate_count
+                .saturating_add(typed_count);
+            predicate_pushdown.report.unsatisfiable |= typed_predicates.is_unsatisfiable();
+        }
         predicate_pushdown.report.segment_count = filtered.segment_count;
         predicate_pushdown.report.pruned_segment_count = filtered.pruned_segment_count;
         predicate_pushdown.report.scanned_segment_count = filtered.scanned_segment_count;
@@ -5084,26 +5238,29 @@ impl SearchIndex {
             filtered_document_count,
             total_hits,
         );
-        Ok(SearchResultSet {
-            hits,
-            total_hits,
-            limit,
-            offset: options.offset,
-            truncated,
-            truncation_reason_codes,
-            truncation_reasons,
-            empty_reason_codes,
-            empty_reasons,
-            fallback_reason_codes,
-            fallback_reasons,
-            retrievers,
-            candidate_set,
-            rank_window: options.rank_window,
-            fusion_weights: options.fusion_weights,
-            document_count,
-            filtered_document_count,
-            projection_freshness,
-        })
+        Ok(TypedSearchResultSet::new(
+            SearchResultSet {
+                hits,
+                total_hits,
+                limit,
+                offset: options.offset,
+                truncated,
+                truncation_reason_codes,
+                truncation_reasons,
+                empty_reason_codes,
+                empty_reasons,
+                fallback_reason_codes,
+                fallback_reasons,
+                retrievers,
+                candidate_set,
+                rank_window: options.rank_window,
+                fusion_weights: options.fusion_weights,
+                document_count,
+                filtered_document_count,
+                projection_freshness,
+            },
+            typed_report,
+        ))
     }
 
     fn require_search_capabilities(&self, mode: SearchMode) -> Result<()> {
@@ -5412,11 +5569,17 @@ impl SearchIndex {
             {
                 Some(descriptor)
             }
-            Ok(None) => Some(SearchSegmentDescriptor::build(&self.documents)),
+            Ok(None) => Some(SearchSegmentDescriptor::build_with_typed_synopsis(
+                &self.documents,
+                self.typed_metadata_synopsis,
+            )),
             Err(error @ HawDBError::FileDescriptors(_)) => return Err(error),
             Ok(Some(_)) | Err(_) => {
                 quarantine_rebuildable_artifact(path, SEARCH_SEGMENT_DESCRIPTOR_FILE);
-                let descriptor = SearchSegmentDescriptor::build(&self.documents);
+                let descriptor = SearchSegmentDescriptor::build_with_typed_synopsis(
+                    &self.documents,
+                    self.typed_metadata_synopsis,
+                );
                 let _ = write_search_segment_descriptor(path, &descriptor);
                 Some(descriptor)
             }
@@ -5550,6 +5713,7 @@ impl Default for SearchIndex {
             runtime_capabilities: crate::compiled_runtime_capabilities(),
             telemetry: None,
             externally_owned_kinds: BTreeSet::new(),
+            typed_metadata_synopsis: false,
         }
     }
 }
@@ -6799,6 +6963,13 @@ struct SearchSegmentDescriptor {
     segments: Vec<SearchSegmentDescriptorEntry>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DescriptorHeaderVersion {
+    Legacy,
+    V4,
+    V5,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 struct SearchSegmentDescriptorEntry {
     segment_id: u64,
@@ -6807,6 +6978,8 @@ struct SearchSegmentDescriptorEntry {
     document_count: usize,
     payload_range: Option<SearchSegmentPayloadRange>,
     metadata: BTreeMap<String, SearchSegmentFieldSummary>,
+    has_typed_synopsis: bool,
+    typed_synopsis: BTreeMap<String, typed_predicates::TypedFieldSynopsis>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -6847,12 +7020,27 @@ const SEARCH_SEGMENT_VALUE_SUMMARY_MAX_VALUE_BYTES: usize = 256;
 /// bytes per document per field, independent of document size.
 const SEARCH_SEGMENT_VALUE_SUMMARY_MAX_FIELD_BYTES: usize = 8 * 1024;
 
-fn filter_search_documents_with_segment_pruning<'a>(
+fn filter_search_documents_with_segment_pruning_typed<'a>(
     documents: &'a impl DocumentView,
     predicates: &SearchPredicateSet,
+    typed_predicates: &TypedSearchPredicateSet,
     descriptor: Option<&'a SearchSegmentDescriptor>,
+    typed_report: &mut TypedSearchPredicateReport,
 ) -> FilteredSearchDocuments<'a> {
-    if predicates.is_empty() {
+    if typed_predicates.is_unsatisfiable() || predicates.is_unsatisfiable() {
+        return FilteredSearchDocuments {
+            documents: Vec::new(),
+            segment_count: 0,
+            pruned_segment_count: 0,
+            scanned_segment_count: 0,
+            segment_pruning_candidate_document_count: 0,
+            segment_pruned_document_count: 0,
+            segment_scanned_document_count: 0,
+            persisted_segment_descriptor_used: false,
+            field_summaries: Vec::new(),
+        };
+    }
+    if predicates.is_empty() && typed_predicates.is_empty() {
         return FilteredSearchDocuments {
             documents: documents.values().collect(),
             segment_count: 0,
@@ -6869,10 +7057,17 @@ fn filter_search_documents_with_segment_pruning<'a>(
     if let Some(descriptor) =
         descriptor.filter(|descriptor| descriptor.matches_documents(documents))
     {
-        return filter_search_documents_with_persisted_segments(documents, predicates, descriptor);
+        return filter_search_documents_with_persisted_segments_typed(
+            documents,
+            predicates,
+            typed_predicates,
+            descriptor,
+            typed_report,
+        );
     }
 
     let predicate_fields = search_predicate_fields(predicates);
+    let typed_fields = typed_predicates.referenced_fields();
     let mut filtered_documents = Vec::new();
     let mut segment_documents = Vec::with_capacity(SEARCH_FILTER_SEGMENT_TARGET_DOCUMENTS);
     let mut pruning = SearchSegmentPruningState::new(predicates);
@@ -6880,24 +7075,30 @@ fn filter_search_documents_with_segment_pruning<'a>(
     for document in documents.values() {
         segment_documents.push(document);
         if segment_documents.len() == SEARCH_FILTER_SEGMENT_TARGET_DOCUMENTS {
-            filter_search_document_segment(
+            filter_search_document_segment_typed(
                 &mut filtered_documents,
                 &mut pruning,
                 &segment_documents,
                 &predicate_fields,
+                &typed_fields,
                 predicates,
+                typed_predicates,
+                typed_report,
             );
             segment_documents.clear();
         }
     }
 
     if !segment_documents.is_empty() {
-        filter_search_document_segment(
+        filter_search_document_segment_typed(
             &mut filtered_documents,
             &mut pruning,
             &segment_documents,
             &predicate_fields,
+            &typed_fields,
             predicates,
+            typed_predicates,
+            typed_report,
         );
     }
 
@@ -6914,10 +7115,12 @@ fn filter_search_documents_with_segment_pruning<'a>(
     }
 }
 
-fn filter_search_documents_with_persisted_segments<'a>(
+fn filter_search_documents_with_persisted_segments_typed<'a>(
     documents: &'a impl DocumentView,
     predicates: &SearchPredicateSet,
+    typed_predicates: &TypedSearchPredicateSet,
     descriptor: &'a SearchSegmentDescriptor,
+    typed_report: &mut TypedSearchPredicateReport,
 ) -> FilteredSearchDocuments<'a> {
     let mut filtered_documents = Vec::new();
     let mut pruned_segment_count = 0;
@@ -6928,9 +7131,26 @@ fn filter_search_documents_with_persisted_segments<'a>(
 
     for segment in &descriptor.segments {
         field_pruning.observe_persisted_segment(segment, predicates);
-        if !segment.may_match_predicates(predicates) {
+        let legacy_match = segment.may_match_predicates(predicates);
+        if legacy_match
+            && segment.has_typed_synopsis
+            && !typed_predicates.is_empty()
+            && !typed_predicates.is_unsatisfiable()
+        {
+            typed_report.typed_synopsis_used = true;
+        }
+        let typed_match = if legacy_match {
+            segment.may_match_typed_predicates(typed_predicates)
+        } else {
+            true
+        };
+        if !legacy_match || !typed_match {
             pruned_segment_count += 1;
             pruned_document_count += segment.document_count;
+            if legacy_match && !typed_match && !typed_predicates.is_unsatisfiable() {
+                typed_report.typed_pruned_segment_count =
+                    typed_report.typed_pruned_segment_count.saturating_add(1);
+            }
             continue;
         }
         scanned_segment_count += 1;
@@ -6939,7 +7159,15 @@ fn filter_search_documents_with_persisted_segments<'a>(
             documents
                 .range_documents(&segment.first_document_id, &segment.last_document_id)
                 .map(|(_, document)| document)
-                .filter(|document| search_document_matches_predicates(document, predicates)),
+                .filter(|document| {
+                    search_document_matches_predicates(document, predicates)
+                        && typed_predicates::evaluate_typed_predicates(
+                            &document.id,
+                            &document.metadata,
+                            typed_predicates,
+                            &mut typed_report.malformed_typed_metadata_count,
+                        )
+                }),
         );
     }
 
@@ -6956,12 +7184,16 @@ fn filter_search_documents_with_persisted_segments<'a>(
     }
 }
 
-fn filter_search_document_segment<'a>(
+#[allow(clippy::too_many_arguments)]
+fn filter_search_document_segment_typed<'a>(
     output: &mut Vec<&'a SearchDocument>,
     pruning: &mut SearchSegmentPruningState,
     segment_documents: &[&'a SearchDocument],
     predicate_fields: &BTreeSet<String>,
+    typed_fields: &BTreeSet<&str>,
     predicates: &SearchPredicateSet,
+    typed_predicates: &TypedSearchPredicateSet,
+    typed_report: &mut TypedSearchPredicateReport,
 ) {
     pruning.segment_count += 1;
     let summary = SearchFilterSegmentSummary::from_documents(segment_documents, predicate_fields);
@@ -6969,19 +7201,44 @@ fn filter_search_document_segment<'a>(
     pruning
         .field_pruning
         .observe_in_memory_segment(&summary, predicates);
-    if !summary.may_match_predicates(predicates) {
+    let legacy_match = summary.may_match_predicates(predicates);
+    let typed_match = if legacy_match && !typed_predicates.is_empty() {
+        let (doc_count, synopses) = typed_predicates::build_in_memory_typed_synopses(
+            segment_documents
+                .iter()
+                .map(|document| (document.id.as_str(), &document.metadata)),
+            typed_fields,
+        );
+        typed_report.typed_synopsis_used = true;
+        typed_predicates::segment_may_match_typed_predicates(
+            doc_count,
+            &synopses,
+            true,
+            typed_predicates,
+        )
+    } else {
+        true
+    };
+    if !legacy_match || !typed_match {
         pruning.pruned_segment_count += 1;
         pruning.segment_pruned_document_count += summary.document_count;
+        if legacy_match && !typed_match {
+            typed_report.typed_pruned_segment_count =
+                typed_report.typed_pruned_segment_count.saturating_add(1);
+        }
         return;
     }
     pruning.scanned_segment_count += 1;
     pruning.segment_scanned_document_count += summary.document_count;
-    output.extend(
-        segment_documents
-            .iter()
-            .copied()
-            .filter(|document| search_document_matches_predicates(document, predicates)),
-    );
+    output.extend(segment_documents.iter().copied().filter(|document| {
+        search_document_matches_predicates(document, predicates)
+            && typed_predicates::evaluate_typed_predicates(
+                &document.id,
+                &document.metadata,
+                typed_predicates,
+                &mut typed_report.malformed_typed_metadata_count,
+            )
+    }));
 }
 
 fn search_predicate_fields(predicates: &SearchPredicateSet) -> BTreeSet<String> {
@@ -7420,27 +7677,47 @@ impl SearchSegmentDescriptor {
             .any(SearchSegmentDescriptorEntry::omits_value_summaries)
     }
 
+    /// Whether any segment carries V5 typed `i64` / timestamp synopses.
+    fn has_typed_synopses(&self) -> bool {
+        self.segments
+            .iter()
+            .any(|segment| segment.has_typed_synopsis)
+    }
+
     fn build(documents: &impl DocumentView) -> Self {
+        Self::build_with_typed_synopsis(documents, false)
+    }
+
+    fn build_with_typed_synopsis(
+        documents: &impl DocumentView,
+        typed_metadata_synopsis: bool,
+    ) -> Self {
         let fields = search_segment_descriptor_fields(documents);
         let mut segments = Vec::new();
         let mut segment_documents = Vec::with_capacity(SEARCH_FILTER_SEGMENT_TARGET_DOCUMENTS);
         for document in documents.values() {
             segment_documents.push(document);
             if segment_documents.len() == SEARCH_FILTER_SEGMENT_TARGET_DOCUMENTS {
-                segments.push(SearchSegmentDescriptorEntry::from_documents(
-                    segments.len() as u64,
-                    &segment_documents,
-                    &fields,
-                ));
+                segments.push(
+                    SearchSegmentDescriptorEntry::from_documents_with_typed_synopsis(
+                        segments.len() as u64,
+                        &segment_documents,
+                        &fields,
+                        typed_metadata_synopsis,
+                    ),
+                );
                 segment_documents.clear();
             }
         }
         if !segment_documents.is_empty() {
-            segments.push(SearchSegmentDescriptorEntry::from_documents(
-                segments.len() as u64,
-                &segment_documents,
-                &fields,
-            ));
+            segments.push(
+                SearchSegmentDescriptorEntry::from_documents_with_typed_synopsis(
+                    segments.len() as u64,
+                    &segment_documents,
+                    &fields,
+                    typed_metadata_synopsis,
+                ),
+            );
         }
         Self {
             target_documents: SEARCH_FILTER_SEGMENT_TARGET_DOCUMENTS,
@@ -7525,10 +7802,20 @@ impl SearchSegmentDescriptorEntry {
         self.metadata.values().any(|summary| summary.values_omitted)
     }
 
+    #[cfg(test)]
     fn from_documents(
         segment_id: u64,
         documents: &[&SearchDocument],
         fields: &BTreeSet<String>,
+    ) -> Self {
+        Self::from_documents_with_typed_synopsis(segment_id, documents, fields, false)
+    }
+
+    fn from_documents_with_typed_synopsis(
+        segment_id: u64,
+        documents: &[&SearchDocument],
+        fields: &BTreeSet<String>,
+        has_typed_synopsis: bool,
     ) -> Self {
         let first_document_id = documents
             .first()
@@ -7542,8 +7829,18 @@ impl SearchSegmentDescriptorEntry {
             .iter()
             .map(|field| (field.clone(), SearchSegmentFieldSummary::default()))
             .collect::<BTreeMap<_, _>>();
+        let mut typed_synopsis = BTreeMap::<String, typed_predicates::TypedFieldSynopsis>::new();
         for document in documents {
             for field in fields {
+                if has_typed_synopsis
+                    && !matches!(field.as_str(), SEARCH_DOCUMENT_ID_FIELD | "space_id")
+                    && let Some(raw) = document.metadata.get(field)
+                {
+                    typed_synopsis
+                        .entry(field.clone())
+                        .or_default()
+                        .observe_raw(raw);
+                }
                 let values = search_document_field_values(document, field);
                 if values.is_empty() {
                     continue;
@@ -7558,6 +7855,11 @@ impl SearchSegmentDescriptorEntry {
                 }
             }
         }
+        if has_typed_synopsis {
+            for syn in typed_synopsis.values_mut() {
+                syn.finalize_document_count(documents.len());
+            }
+        }
         Self {
             segment_id,
             first_document_id,
@@ -7565,7 +7867,18 @@ impl SearchSegmentDescriptorEntry {
             document_count: documents.len(),
             payload_range: None,
             metadata,
+            has_typed_synopsis,
+            typed_synopsis,
         }
+    }
+
+    fn may_match_typed_predicates(&self, predicates: &TypedSearchPredicateSet) -> bool {
+        typed_predicates::segment_may_match_typed_predicates(
+            self.document_count,
+            &self.typed_synopsis,
+            self.has_typed_synopsis,
+            predicates,
+        )
     }
 
     fn may_match_predicates(&self, predicates: &SearchPredicateSet) -> bool {
@@ -8907,6 +9220,30 @@ impl MetadataKeys {
         Self::for_predicate_iter(predicates.predicates())
     }
 
+    pub(crate) fn for_predicates_and_typed(
+        predicates: &SearchPredicateSet,
+        typed_predicates: &TypedSearchPredicateSet,
+    ) -> Self {
+        let mut keys = Self::for_predicates(predicates);
+        for field in typed_predicates.referenced_fields() {
+            keys.encoded.insert(encode_string(field));
+            keys.plain.insert(field.to_owned());
+        }
+        keys
+    }
+
+    pub(crate) fn for_predicate_iter_and_typed<'a>(
+        predicates: impl IntoIterator<Item = &'a SearchPredicate>,
+        typed_predicates: &TypedSearchPredicateSet,
+    ) -> Self {
+        let mut keys = Self::for_predicate_iter(predicates);
+        for field in typed_predicates.referenced_fields() {
+            keys.encoded.insert(encode_string(field));
+            keys.plain.insert(field.to_owned());
+        }
+        keys
+    }
+
     pub(crate) fn for_predicate_iter<'a>(
         predicates: impl IntoIterator<Item = &'a SearchPredicate>,
     ) -> Self {
@@ -9119,7 +9456,9 @@ fn read_captured_search_segment_descriptor(
 #[cfg(test)]
 fn encode_search_segment_descriptor_body(descriptor: &SearchSegmentDescriptor) -> String {
     let mut body = String::new();
-    body.push_str(if descriptor.omits_value_summaries() {
+    body.push_str(if descriptor.has_typed_synopses() {
+        "HAWDB_SEARCH_SEGMENTS_V5\n"
+    } else if descriptor.omits_value_summaries() {
         "HAWDB_SEARCH_SEGMENTS_V4\n"
     } else {
         "HAWDB_SEARCH_SEGMENTS_V3\n"
@@ -9166,6 +9505,28 @@ fn encode_search_segment_descriptor_body(descriptor: &SearchSegmentDescriptor) -
                 timestamp_max
             ));
         }
+        if segment.has_typed_synopsis {
+            for (field, syn) in &segment.typed_synopsis {
+                for (kind, range) in [("I", syn.int64), ("T", syn.timestamp_millis)] {
+                    let Some(range) = range else {
+                        continue;
+                    };
+                    let (min_text, max_text) = if range.valid_count > 0 {
+                        (range.min_val.to_string(), range.max_val.to_string())
+                    } else {
+                        (String::new(), String::new())
+                    };
+                    body.push_str(&format!(
+                        "typed\t{}\t{kind}\t{}\t{}\t{}\t{}\t{min_text}\t{max_text}\n",
+                        encode_string(field),
+                        syn.non_null_count,
+                        u8::from(syn.has_null),
+                        u8::from(range.has_malformed),
+                        range.valid_count,
+                    ));
+                }
+            }
+        }
     }
     body
 }
@@ -9183,6 +9544,9 @@ pub(crate) struct SearchSegmentDescriptorStreamDecoder {
     segments: Vec<SearchSegmentDescriptorEntry>,
     current_segment: Option<SearchSegmentDescriptorEntry>,
     omitted_values_allowed: bool,
+    typed_synopses_allowed: bool,
+    saw_line: bool,
+    seen_typed_meta: BTreeMap<String, (u32, bool, u8)>,
     hasher: hawdb_integrity::Crc32cHasher,
 }
 
@@ -9196,6 +9560,9 @@ impl SearchSegmentDescriptorStreamDecoder {
             segments: Vec::new(),
             current_segment: None,
             omitted_values_allowed: false,
+            typed_synopses_allowed: false,
+            saw_line: false,
+            seen_typed_meta: BTreeMap::new(),
             hasher: hawdb_integrity::Crc32cHasher::new(),
         }
     }
@@ -9210,14 +9577,25 @@ impl SearchSegmentDescriptorStreamDecoder {
         task: Option<&hawdb_core::RuntimeTaskContext>,
     ) -> Result<()> {
         task.map_or(Ok(()), build_control::checkpoint)?;
+        let is_first_line = !self.saw_line;
+        self.saw_line = true;
         if line == "HAWDB_SEARCH_SEGMENTS_V1"
             || line == "HAWDB_SEARCH_SEGMENTS_V2"
             || line == "HAWDB_SEARCH_SEGMENTS_V3"
+            || line == SEARCH_SEGMENT_DESCRIPTOR_V4_HEADER
+            || line == SEARCH_SEGMENT_DESCRIPTOR_V5_HEADER
         {
-            return Ok(());
-        }
-        if line == SEARCH_SEGMENT_DESCRIPTOR_V4_HEADER {
-            self.omitted_values_allowed = true;
+            if !is_first_line {
+                return Err(HawDBError::Storage(format!(
+                    "search segment descriptor header appeared after first line: {line}"
+                )));
+            }
+            if line == SEARCH_SEGMENT_DESCRIPTOR_V4_HEADER {
+                self.omitted_values_allowed = true;
+            } else if line == SEARCH_SEGMENT_DESCRIPTOR_V5_HEADER {
+                self.omitted_values_allowed = true;
+                self.typed_synopses_allowed = true;
+            }
             return Ok(());
         }
         // The longest descriptor production has nine fields. Keep the field
@@ -9245,6 +9623,7 @@ impl SearchSegmentDescriptorStreamDecoder {
                 if let Some(segment) = self.current_segment.take() {
                     self.segments.push(segment);
                 }
+                self.seen_typed_meta.clear();
                 self.current_segment = Some(SearchSegmentDescriptorEntry {
                     segment_id: self.segments.len() as u64,
                     first_document_id: decode_string(raw_first)?,
@@ -9252,6 +9631,8 @@ impl SearchSegmentDescriptorStreamDecoder {
                     document_count: parse_usize(raw_count, "search segment document count")?,
                     payload_range: None,
                     metadata: BTreeMap::new(),
+                    has_typed_synopsis: self.typed_synopses_allowed,
+                    typed_synopsis: BTreeMap::new(),
                 });
             }
             ["segment", raw_segment_id, raw_first, raw_last, raw_count, raw_artifact_id, raw_offset, raw_length, raw_checksum] =>
@@ -9259,6 +9640,7 @@ impl SearchSegmentDescriptorStreamDecoder {
                 if let Some(segment) = self.current_segment.take() {
                     self.segments.push(segment);
                 }
+                self.seen_typed_meta.clear();
                 let length = parse_u64(raw_length, "search segment payload length")?;
                 self.current_segment = Some(SearchSegmentDescriptorEntry {
                     segment_id: parse_u64(raw_segment_id, "search segment id")?,
@@ -9275,7 +9657,108 @@ impl SearchSegmentDescriptorStreamDecoder {
                         checksum: parse_u64(raw_checksum, "search segment payload checksum")?,
                     }),
                     metadata: BTreeMap::new(),
+                    has_typed_synopsis: self.typed_synopses_allowed,
+                    typed_synopsis: BTreeMap::new(),
                 });
+            }
+            ["typed", raw_field, raw_kind, raw_non_null, raw_has_null, raw_has_malformed, raw_valid_count, raw_min, raw_max] =>
+            {
+                if !self.typed_synopses_allowed {
+                    return Err(HawDBError::Storage(
+                        "search segment descriptor typed synopsis appeared before V5".to_string(),
+                    ));
+                }
+                let Some(segment) = self.current_segment.as_mut() else {
+                    return Err(HawDBError::Storage(
+                        "search segment descriptor typed synopsis appeared before segment"
+                            .to_string(),
+                    ));
+                };
+                let kind_bit = match *raw_kind {
+                    "I" => 1u8,
+                    "T" => 2u8,
+                    other => {
+                        return Err(HawDBError::Storage(format!(
+                            "unknown search segment descriptor typed synopsis kind: {other}"
+                        )));
+                    }
+                };
+                let field_name = decode_string(raw_field)?;
+                let parse_flag = |raw: &str, label: &str| -> Result<bool> {
+                    match raw {
+                        "0" => Ok(false),
+                        "1" => Ok(true),
+                        _ => Err(HawDBError::Storage(format!(
+                            "invalid typed synopsis {label} flag: {raw}"
+                        ))),
+                    }
+                };
+                let non_null_count = raw_non_null.parse::<u32>().map_err(|_| {
+                    HawDBError::Storage(format!(
+                        "invalid typed synopsis non_null_count: {raw_non_null}"
+                    ))
+                })?;
+                let has_null = parse_flag(raw_has_null, "has_null")?;
+                let has_malformed = parse_flag(raw_has_malformed, "has_malformed")?;
+                let valid_count = raw_valid_count.parse::<u32>().map_err(|_| {
+                    HawDBError::Storage(format!(
+                        "invalid typed synopsis valid_count: {raw_valid_count}"
+                    ))
+                })?;
+                let (min_val, max_val) = if valid_count == 0 {
+                    if !raw_min.is_empty() || !raw_max.is_empty() {
+                        return Err(HawDBError::Storage(
+                            "typed synopsis with valid_count=0 must have empty min/max".to_string(),
+                        ));
+                    }
+                    (0, 0)
+                } else {
+                    let min_val = raw_min.parse::<i64>().map_err(|_| {
+                        HawDBError::Storage(format!("invalid typed synopsis min: {raw_min}"))
+                    })?;
+                    let max_val = raw_max.parse::<i64>().map_err(|_| {
+                        HawDBError::Storage(format!("invalid typed synopsis max: {raw_max}"))
+                    })?;
+                    (min_val, max_val)
+                };
+                let range = typed_predicates::TypedI64RangeSynopsis {
+                    min_val,
+                    max_val,
+                    valid_count,
+                    has_malformed,
+                };
+                range.validate(segment.document_count, non_null_count, has_null)?;
+                match self.seen_typed_meta.get_mut(&field_name) {
+                    Some((prev_non_null, prev_has_null, kinds)) => {
+                        if (*kinds & kind_bit) != 0 {
+                            return Err(HawDBError::Storage(format!(
+                                "duplicate typed synopsis entry for field {field_name} kind {raw_kind}"
+                            )));
+                        }
+                        if *prev_non_null != non_null_count || *prev_has_null != has_null {
+                            return Err(HawDBError::Storage(
+                                "typed synopsis kinds disagree on non_null_count or has_null"
+                                    .to_string(),
+                            ));
+                        }
+                        *kinds |= kind_bit;
+                    }
+                    None => {
+                        self.seen_typed_meta
+                            .insert(field_name.clone(), (non_null_count, has_null, kind_bit));
+                    }
+                }
+                if self.retain_metadata {
+                    let entry = segment.typed_synopsis.entry(field_name).or_default();
+                    entry.non_null_count = non_null_count;
+                    entry.has_null = has_null;
+                    match kind_bit {
+                        1 => entry.int64 = Some(range),
+                        2 => entry.timestamp_millis = Some(range),
+                        _ => unreachable!("validated kind"),
+                    }
+                    entry.validate_for_segment(segment.document_count)?;
+                }
             }
             ["field", raw_field, raw_present_count, raw_values, ranges @ ..]
                 if matches!(ranges.len(), 0 | 2 | 4) =>
@@ -9346,16 +9829,52 @@ impl SearchSegmentDescriptorStreamDecoder {
             .chain(self.current_segment.iter())
             .skip(accounted)
         {
+            let typed_bytes = segment
+                .typed_synopsis
+                .iter()
+                .try_fold(0usize, |acc, (k, _)| {
+                    build_memory::checked_add(
+                        acc,
+                        build_memory::checked_add(
+                            build_memory::MAP_ENTRY_BYTES,
+                            build_memory::checked_add(
+                                k.capacity(),
+                                std::mem::size_of::<typed_predicates::TypedFieldSynopsis>(),
+                            )?,
+                        )?,
+                    )
+                })?;
             total = build_memory::checked_add(
                 total,
                 build_memory::checked_add(
                     std::mem::size_of::<SearchSegmentDescriptorEntry>(),
                     build_memory::checked_add(
-                        segment.first_document_id.capacity(),
-                        segment.last_document_id.capacity(),
+                        typed_bytes,
+                        build_memory::checked_add(
+                            segment.first_document_id.capacity(),
+                            segment.last_document_id.capacity(),
+                        )?,
                     )?,
                 )?,
             )?;
+        }
+        if self.current_segment.is_some() && accounted < self.segment_count() {
+            let seen_bytes = self
+                .seen_typed_meta
+                .iter()
+                .try_fold(0usize, |acc, (k, _)| {
+                    build_memory::checked_add(
+                        acc,
+                        build_memory::checked_add(
+                            build_memory::MAP_ENTRY_BYTES,
+                            build_memory::checked_add(
+                                k.capacity(),
+                                std::mem::size_of::<(u32, bool, u8)>(),
+                            )?,
+                        )?,
+                    )
+                })?;
+            total = build_memory::checked_add(total, seen_bytes)?;
         }
         Ok(total)
     }
@@ -9531,6 +10050,10 @@ const SEARCH_SEGMENT_OMITTED_VALUES: &str = "~";
 /// Readers before #1746 reject it, so the selector that references it
 /// requires reader version 4 (`docs/SEARCH_PROJECTION_MANIFEST_VERSION.md`).
 const SEARCH_SEGMENT_DESCRIPTOR_V4_HEADER: &str = "HAWDB_SEARCH_SEGMENTS_V4";
+
+/// Header of an opt-in descriptor carrying exact `i64` / timestamp-millis typed
+/// metadata synopses. Requires manifest reader version 10.
+const SEARCH_SEGMENT_DESCRIPTOR_V5_HEADER: &str = "HAWDB_SEARCH_SEGMENTS_V5";
 
 fn decode_segment_value_summary_inner(
     input: &str,

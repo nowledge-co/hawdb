@@ -109,7 +109,9 @@ impl io::Write for DigestWriter {
 }
 
 fn write_body(sink: &mut impl DocumentSink, descriptor: &SearchSegmentDescriptor) -> fmt::Result {
-    sink.write_str(if descriptor.omits_value_summaries() {
+    sink.write_str(if descriptor.has_typed_synopses() {
+        "HAWDB_SEARCH_SEGMENTS_V5\n"
+    } else if descriptor.omits_value_summaries() {
         "HAWDB_SEARCH_SEGMENTS_V4\n"
     } else {
         "HAWDB_SEARCH_SEGMENTS_V3\n"
@@ -189,6 +191,30 @@ fn write_segment(
             sink.write_char('\t')?;
         }
         sink.write_char('\n')?;
+    }
+    if segment.has_typed_synopsis {
+        for (field, syn) in &segment.typed_synopsis {
+            for (kind, range) in [("I", syn.int64), ("T", syn.timestamp_millis)] {
+                let Some(range) = range else {
+                    continue;
+                };
+                sink.write_str("typed\t")?;
+                sink.write_hex(field)?;
+                write!(
+                    sink,
+                    "\t{kind}\t{}\t{}\t{}\t{}\t",
+                    syn.non_null_count,
+                    u8::from(syn.has_null),
+                    u8::from(range.has_malformed),
+                    range.valid_count,
+                )?;
+                if range.valid_count > 0 {
+                    writeln!(sink, "{}\t{}", range.min_val, range.max_val)?;
+                } else {
+                    sink.write_str("\t\n")?;
+                }
+            }
+        }
     }
     Ok(())
 }

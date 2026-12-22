@@ -93,4 +93,15 @@ impl ResidentProjectionRef<'_> {
             try_search_candidates_with_report_context(request, execution)
         )
     }
+
+    pub(super) fn try_search_typed_candidates_with_report_context(
+        &self,
+        request: &TypedSearchCandidateRequest,
+        execution: VectorSearchExecutionOptions<'_>,
+    ) -> Result<SearchCandidateOutput> {
+        read_projection!(
+            self,
+            try_search_typed_candidates_with_report_context(request, execution)
+        )
+    }
 }

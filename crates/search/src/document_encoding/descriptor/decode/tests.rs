@@ -31,6 +31,8 @@ fn encoded(fields: usize, values: usize) -> String {
             last_document_id: "z".into(),
             document_count: 1,
             payload_range: None,
+            has_typed_synopsis: false,
+            typed_synopsis: BTreeMap::new(),
             metadata: (0..fields)
                 .map(|field| {
                     (
@@ -196,6 +198,8 @@ fn body_descriptor(documents: usize, body_bytes: usize) -> String {
             last_document_id: "z".into(),
             document_count: documents,
             payload_range: None,
+            has_typed_synopsis: false,
+            typed_synopsis: BTreeMap::new(),
             metadata: BTreeMap::from([
                 (
                     "content".to_string(),
@@ -306,6 +310,8 @@ fn bounded_decode_keeps_value_sets_at_the_exact_bounds() {
                 last_document_id: "z".into(),
                 document_count: 1,
                 payload_range: None,
+                has_typed_synopsis: false,
+                typed_synopsis: BTreeMap::new(),
                 metadata: BTreeMap::from([(
                     "note".to_string(),
                     SearchSegmentFieldSummary {
@@ -378,7 +384,7 @@ fn streaming_descriptor_validation_succeeds_under_tight_budget_and_rejects_corru
     assert!(DecodedDescriptor::decode(&text, Some(&admission)).is_err());
 
     let file = hawdb_storage::file_io::File::open(&path).unwrap();
-    let (decoded, is_v4) = DecodedDescriptor::decode_admitted_file_without_metadata(
+    let (decoded, header_version) = DecodedDescriptor::decode_admitted_file_without_metadata(
         &file,
         raw_bytes.len() as u64,
         checksum,
@@ -386,7 +392,7 @@ fn streaming_descriptor_validation_succeeds_under_tight_budget_and_rejects_corru
         &admission,
     )
     .unwrap();
-    assert!(!is_v4);
+    assert_eq!(header_version, crate::DescriptorHeaderVersion::Legacy);
     assert_eq!(decoded.document_count, 1);
     assert_eq!(decoded.segments.len(), 1);
     assert!(decoded.segments[0].metadata.is_empty());

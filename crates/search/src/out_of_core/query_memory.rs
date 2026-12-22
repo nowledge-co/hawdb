@@ -25,6 +25,7 @@ pub(super) struct Execution<'a> {
     pub(super) immutable_freshness: bool,
     pub(super) scratch: Option<&'a ScratchDirectory>,
     pub(super) output: Option<&'a super::query_output::Frame<'a>>,
+    pub(super) typed_predicates: Option<&'a hawdb_optimizer_predicate::TypedSearchPredicateSet>,
 }
 
 impl<'a> From<SearchOutOfCoreExecutionContext<'a>> for Execution<'a> {
@@ -35,6 +36,7 @@ impl<'a> From<SearchOutOfCoreExecutionContext<'a>> for Execution<'a> {
             immutable_freshness: false,
             scratch: None,
             output: None,
+            typed_predicates: None,
         }
     }
 }
@@ -337,12 +339,14 @@ impl SearchOutOfCoreReader {
         context: Option<QueryContext<'_>>,
     ) -> Result<TextScores> {
         let predicates = hawdb_optimizer_predicate::SearchPredicateSet::default();
+        let empty_typed = hawdb_optimizer_predicate::TypedSearchPredicateSet::empty();
         self.query_text_scores_with_overlay(
             terms,
             retained_limit,
             prune,
             candidates,
             &predicates,
+            &empty_typed,
             None,
             metrics,
             context,
@@ -357,6 +361,7 @@ impl SearchOutOfCoreReader {
         prune: bool,
         candidates: &CandidateSet<'_>,
         predicates: &hawdb_optimizer_predicate::SearchPredicateSet,
+        typed_predicates: &hawdb_optimizer_predicate::TypedSearchPredicateSet,
         overlay: Option<&SearchOutOfCoreDeltaOverlay>,
         metrics: &mut SearchOutOfCoreMetrics,
         context: Option<QueryContext<'_>>,
@@ -507,6 +512,7 @@ impl SearchOutOfCoreReader {
                 terms,
                 statistics,
                 predicates,
+                typed_predicates,
                 retained.as_mut(),
                 &mut output.values,
                 &mut output.matching_count,
