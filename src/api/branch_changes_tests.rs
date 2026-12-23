@@ -775,6 +775,170 @@ fn branch_changes_missing_or_corrupt_base_root_fails_closed() {
     std::fs::write(&root_path, &saved).unwrap();
 }
 
+#[test]
+fn branch_changes_aligns_with_postgresql_uuid_null_order_3vl_datetime_and_tx_rules() {
+    let dir = TestDir::new("pg_compat");
+    let mut db = Database::open(dir.path()).unwrap();
+    db.query("CREATE (:Note {id: 'n1', title: 'orig', at: datetime('2026-01-01T00:00:00Z')})")
+        .unwrap();
+    db.query("CREATE (:Note {id: 'n_del', title: 'bye'})")
+        .unwrap();
+    db.checkpoint().unwrap();
+
+    let child = create_child(&mut db, "pg_child");
+    db.query_sql("USE BRANCH pg_child").unwrap();
+    // Deleted node has changed_fields = NULL; created node lists its properties;
+    // updated node changes DateTime offset at the same UTC instant.
+    db.query("CREATE (:Note {id: 'n2', title: 'new'})").unwrap();
+    db.query("MATCH (n:Note {id: 'n_del'}) DELETE n").unwrap();
+    db.query("MATCH (n:Note {id: 'n1'}) SET n.at = datetime('2026-01-01T08:00:00+08:00')")
+        .unwrap();
+    db.checkpoint().unwrap();
+
+    // 1. branch_id / parent_branch_id emit Value::Uuid and match both Uuid and uppercase string.
+    let by_uuid = db
+        .query_sql_with_params(
+            "SELECT branch_id, parent_branch_id, logical_key, changed_fields \
+             FROM system.branch_changes WHERE branch_id = $1",
+            &[Value::Uuid(child.id)],
+        )
+        .unwrap();
+    assert_eq!(by_uuid.rows.len(), 3);
+    assert!(matches!(by_uuid.rows[0].get("branch_id"), Some(Value::Uuid(id)) if *id == child.id));
+    assert!(matches!(
+        by_uuid.rows[0].get("parent_branch_id"),
+        Some(Value::Uuid(_))
+    ));
+
+    let by_upper = db
+        .query_sql_with_params(
+            "SELECT logical_key FROM system.branch_changes WHERE branch_id = $1",
+            &[Value::String(child.id.to_string().to_uppercase())],
+        )
+        .unwrap();
+    assert_eq!(by_upper.rows.len(), 3);
+
+    // DateTime offset change at same UTC instant is preserved as updated (not elided).
+    let keys: BTreeSet<String> = by_uuid
+        .rows
+        .iter()
+        .map(|row| val_str(row.get("logical_key").unwrap()).to_string())
+        .collect();
+    assert!(
+        keys.iter().any(|k| k.contains("n1") || k == "n1"),
+        "expected DateTime offset change on n1 to appear in branch_changes, got {keys:?}"
+    );
+
+    // 2. IS NULL, = NULL, and conflicting equalities return 0 rows; IS NOT NULL returns active rows.
+    for empty_sql in [
+        "SELECT logical_key FROM system.branch_changes WHERE branch_id IS NULL".to_string(),
+        "SELECT logical_key FROM system.branch_changes WHERE branch_id = NULL".to_string(),
+        format!(
+            "SELECT logical_key FROM system.branch_changes WHERE branch_id = '{}' AND branch_id = '{}'",
+            child.id,
+            hawdb_core::Uuid::from_bytes([9; 16])
+        ),
+    ] {
+        let rows = db.query_sql(&empty_sql).unwrap();
+        assert!(rows.rows.is_empty(), "expected 0 rows for {empty_sql}");
+    }
+    let not_null = db
+        .query_sql("SELECT logical_key FROM system.branch_changes WHERE branch_id IS NOT NULL")
+        .unwrap();
+    assert_eq!(not_null.rows.len(), 3);
+
+    // 3. ORDER BY defaults match PostgreSQL: ASC => NULLS LAST, DESC => NULLS FIRST,
+    //    and explicit NULLS FIRST / NULLS LAST overrides work.
+    let asc_default = db
+        .query_sql("SELECT changed_fields FROM system.branch_changes ORDER BY changed_fields ASC")
+        .unwrap();
+    assert_eq!(
+        asc_default.rows[0].get("changed_fields").unwrap(),
+        &Value::String("[\"at\"]".into())
+    );
+    assert_eq!(
+        asc_default.rows[1].get("changed_fields").unwrap(),
+        &Value::String("[\"id\",\"title\"]".into())
+    );
+    assert_eq!(
+        asc_default.rows[2].get("changed_fields").unwrap(),
+        &Value::Null
+    );
+
+    let desc_default = db
+        .query_sql("SELECT changed_fields FROM system.branch_changes ORDER BY changed_fields DESC")
+        .unwrap();
+    assert_eq!(
+        desc_default.rows[0].get("changed_fields").unwrap(),
+        &Value::Null
+    );
+    assert_eq!(
+        desc_default.rows[1].get("changed_fields").unwrap(),
+        &Value::String("[\"id\",\"title\"]".into())
+    );
+    assert_eq!(
+        desc_default.rows[2].get("changed_fields").unwrap(),
+        &Value::String("[\"at\"]".into())
+    );
+
+    let asc_nulls_first = db
+        .query_sql(
+            "SELECT changed_fields FROM system.branch_changes ORDER BY changed_fields ASC NULLS FIRST",
+        )
+        .unwrap();
+    assert_eq!(
+        asc_nulls_first.rows[0].get("changed_fields").unwrap(),
+        &Value::Null
+    );
+
+    let desc_nulls_last = db
+        .query_sql(
+            "SELECT changed_fields FROM system.branch_changes ORDER BY changed_fields DESC NULLS LAST",
+        )
+        .unwrap();
+    assert_eq!(
+        desc_nulls_last.rows[2].get("changed_fields").unwrap(),
+        &Value::Null
+    );
+
+    // 4. SQL 3VL: NOT (changed_fields = ...) and NOT IN exclude NULL rows.
+    let not_eq = db
+        .query_sql(
+            "SELECT logical_key FROM system.branch_changes WHERE NOT (changed_fields = '[\"title\"]')",
+        )
+        .unwrap();
+    assert_eq!(not_eq.rows.len(), 2);
+    let not_in = db
+        .query_sql(
+            "SELECT logical_key FROM system.branch_changes WHERE changed_fields NOT IN ('[\"title\"]')",
+        )
+        .unwrap();
+    assert_eq!(not_in.rows.len(), 2);
+
+    // 5. Read-only DML refusal.
+    for dml in [
+        "INSERT INTO system.branch_changes (branch_name) VALUES ('x')",
+        "UPDATE system.branch_changes SET branch_name = 'x'",
+        "DELETE FROM system.branch_changes",
+    ] {
+        let err = db.query_sql(dml).unwrap_err();
+        assert!(
+            err.to_string().contains("read-only"),
+            "expected read-only refusal for {dml}, got: {err}"
+        );
+    }
+
+    // 6. Uncommitted write transaction returns a clear scope error.
+    let mut tx = db.begin_transaction().unwrap();
+    let tx_err = tx
+        .query_sql("SELECT * FROM system.branch_changes")
+        .unwrap_err();
+    assert!(
+        tx_err.to_string().contains("uncommitted write transaction"),
+        "unexpected write-tx error: {tx_err}"
+    );
+}
+
 fn find_file_containing(dir: &std::path::Path, needle: &str) -> Option<PathBuf> {
     for entry in std::fs::read_dir(dir).ok()? {
         let entry = entry.ok()?;

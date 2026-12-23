@@ -743,15 +743,6 @@ fn validate_system_select_shape(select: &SelectStatement) -> Result<()> {
                 .to_string(),
         ));
     }
-    if select
-        .order_by
-        .iter()
-        .any(|item| item.nulls != hawdb_sql::SqlNullOrder::DialectDefault)
-    {
-        return Err(HawDBError::Semantic(
-            "system SQL does not support explicit NULLS FIRST/LAST".to_string(),
-        ));
-    }
     Ok(())
 }
 
@@ -839,14 +830,21 @@ fn execute_system_table_scan<Store: SystemSqlStore>(
         SystemTable::SearchProjectionChangefeed => {
             search_projection_changefeed_rows(context.store.search_projection_changefeed_status())
         }
-        SystemTable::BranchChanges => {
-            let target_branch_id = extract_branch_id_filter(scan.predicate.as_ref())?;
-            branch_change_rows(context.store.branch_changes(
+        SystemTable::BranchChanges => match extract_branch_id_filter(scan.predicate.as_ref())? {
+            BranchIdFilter::Empty => Vec::new(),
+            BranchIdFilter::Active => branch_change_rows(context.store.branch_changes(
                 context.catalog,
-                target_branch_id,
+                None,
                 task_context,
-            )?)?
-        }
+            )?)?,
+            BranchIdFilter::Specific(target_branch_id) => {
+                branch_change_rows(context.store.branch_changes(
+                    context.catalog,
+                    Some(target_branch_id),
+                    task_context,
+                )?)?
+            }
+        },
         SystemTable::PlanCache => plan_cache_rows(context.plan_cache_stats),
         SystemTable::SlowQueries => slow_query_rows(context.slow_queries),
         SystemTable::StatementSummary => statement_summary_rows(context.statement_summaries),
@@ -2484,18 +2482,30 @@ fn statement_summary_rows(records: &[StatementSummaryRecord]) -> Vec<Row> {
 }
 
 fn predicate_matches(predicate: &SqlPredicate, row: &Row) -> Result<bool> {
+    Ok(predicate_truth(predicate, row)?.unwrap_or(false))
+}
+
+fn predicate_truth(predicate: &SqlPredicate, row: &Row) -> Result<Option<bool>> {
     Ok(match &predicate.kind {
         ExprKind::And(left, right) => {
-            predicate_matches(left, row)? && predicate_matches(right, row)?
+            match (predicate_truth(left, row)?, predicate_truth(right, row)?) {
+                (Some(false), _) | (_, Some(false)) => Some(false),
+                (Some(true), Some(true)) => Some(true),
+                _ => None,
+            }
         }
         ExprKind::Or(left, right) => {
-            predicate_matches(left, row)? || predicate_matches(right, row)?
+            match (predicate_truth(left, row)?, predicate_truth(right, row)?) {
+                (Some(true), _) | (_, Some(true)) => Some(true),
+                (Some(false), Some(false)) => Some(false),
+                _ => None,
+            }
         }
-        ExprKind::Not(inner) => !predicate_matches(inner, row)?,
+        ExprKind::Not(inner) => predicate_truth(inner, row)?.map(|truth| !truth),
         ExprKind::Compare { left, op, right } => {
             let left = system_expression_value(left, row)?;
             let right = system_expression_value(right, row)?;
-            compare_values(&left, *op, &right)?
+            compare_values_truth(&left, *op, &right)?
         }
         ExprKind::InList {
             left,
@@ -2503,15 +2513,19 @@ fn predicate_matches(predicate: &SqlPredicate, row: &Row) -> Result<bool> {
             negated,
         } => {
             let left = system_expression_value(left, row)?;
-            let mut matched = false;
+            let mut matched = Some(false);
             for value in values {
                 let value = system_expression_value(value, row)?;
-                if compare_values(&left, SqlComparisonOp::Eq, &value)? {
-                    matched = true;
-                    break;
+                match compare_values_truth(&left, SqlComparisonOp::Eq, &value)? {
+                    Some(true) => {
+                        matched = Some(true);
+                        break;
+                    }
+                    None => matched = None,
+                    Some(false) => {}
                 }
             }
-            matched != *negated
+            matched.map(|value| value != *negated)
         }
         ExprKind::Like {
             left,
@@ -2522,21 +2536,27 @@ fn predicate_matches(predicate: &SqlPredicate, row: &Row) -> Result<bool> {
         } => {
             let left = system_expression_value(left, row)?;
             let pattern = system_expression_value(pattern, row)?;
+            if matches!(left.as_ref(), Value::Null) || matches!(pattern.as_ref(), Value::Null) {
+                return Ok(None);
+            }
             let (Value::String(value), Value::String(pattern)) = (left.as_ref(), pattern.as_ref())
             else {
-                return Ok(false);
+                return Ok(Some(false));
             };
-            hawdb_sql::sql_like_matches(value, pattern, *escape, *case_insensitive)? != *negated
+            Some(
+                hawdb_sql::sql_like_matches(value, pattern, *escape, *case_insensitive)?
+                    != *negated,
+            )
         }
         ExprKind::IsNull {
             expression,
             negated,
-        } => {
+        } => Some(
             matches!(
                 system_expression_value(expression, row)?.as_ref(),
                 Value::Null
-            ) != *negated
-        }
+            ) != *negated,
+        ),
         _ => {
             return Err(HawDBError::Semantic(
                 "unsupported system SQL predicate".into(),
@@ -2584,25 +2604,38 @@ fn system_expression_value<'a>(
     Ok(value)
 }
 
-fn compare_values(left: &Value, op: SqlComparisonOp, right: &Value) -> Result<bool> {
+fn compare_values_truth(left: &Value, op: SqlComparisonOp, right: &Value) -> Result<Option<bool>> {
     if matches!(left, Value::Null) || matches!(right, Value::Null) {
-        return Ok(false);
+        return Ok(None);
     }
-    let ordering = if left.logical_type().is_some_and(|kind| kind.is_numeric())
-        && right.logical_type().is_some_and(|kind| kind.is_numeric())
-    {
-        hawdb_core::numeric::compare_numeric(left.as_ref(), right.as_ref())?
-    } else {
-        left.cmp(right)
+    let ordering = match (left, right) {
+        (Value::Uuid(id), Value::String(raw)) => {
+            let parsed = raw.trim().parse::<hawdb_core::Uuid>().map_err(|_| {
+                HawDBError::Semantic(format!("invalid input syntax for type uuid: {raw}"))
+            })?;
+            id.cmp(&parsed)
+        }
+        (Value::String(raw), Value::Uuid(id)) => {
+            let parsed = raw.trim().parse::<hawdb_core::Uuid>().map_err(|_| {
+                HawDBError::Semantic(format!("invalid input syntax for type uuid: {raw}"))
+            })?;
+            parsed.cmp(id)
+        }
+        _ if left.logical_type().is_some_and(|kind| kind.is_numeric())
+            && right.logical_type().is_some_and(|kind| kind.is_numeric()) =>
+        {
+            hawdb_core::numeric::compare_numeric(left.as_ref(), right.as_ref())?
+        }
+        _ => left.cmp(right),
     };
-    Ok(match op {
+    Ok(Some(match op {
         SqlComparisonOp::Eq => ordering.is_eq(),
         SqlComparisonOp::NotEq => !ordering.is_eq(),
         SqlComparisonOp::Lt => ordering.is_lt(),
         SqlComparisonOp::Lte => !ordering.is_gt(),
         SqlComparisonOp::Gt => ordering.is_gt(),
         SqlComparisonOp::Gte => !ordering.is_lt(),
-    })
+    }))
 }
 
 fn compare_ordered_rows(left: &Row, right: &Row, order_by: &[SqlOrderItem]) -> Ordering {
@@ -2611,10 +2644,39 @@ fn compare_ordered_rows(left: &Row, right: &Row, order_by: &[SqlOrderItem]) -> O
             .expression
             .as_column()
             .expect("system ORDER BY columns were validated");
-        let ordering = left.get(&column.name).cmp(&right.get(&column.name));
-        let ordering = match item.direction {
-            SqlOrderDirection::Asc => ordering,
-            SqlOrderDirection::Desc => ordering.reverse(),
+        let left_val = left.get(&column.name).unwrap_or(&Value::Null);
+        let right_val = right.get(&column.name).unwrap_or(&Value::Null);
+        let nulls_first = match item.nulls {
+            hawdb_sql::SqlNullOrder::First => true,
+            hawdb_sql::SqlNullOrder::Last => false,
+            hawdb_sql::SqlNullOrder::DialectDefault => item.direction == SqlOrderDirection::Desc,
+        };
+        let ordering = match (
+            matches!(left_val, Value::Null),
+            matches!(right_val, Value::Null),
+        ) {
+            (true, true) => Ordering::Equal,
+            (true, false) => {
+                if nulls_first {
+                    Ordering::Less
+                } else {
+                    Ordering::Greater
+                }
+            }
+            (false, true) => {
+                if nulls_first {
+                    Ordering::Greater
+                } else {
+                    Ordering::Less
+                }
+            }
+            (false, false) => {
+                let ord = left_val.cmp(right_val);
+                match item.direction {
+                    SqlOrderDirection::Asc => ord,
+                    SqlOrderDirection::Desc => ord.reverse(),
+                }
+            }
         };
         if ordering != Ordering::Equal {
             return ordering;
@@ -2979,14 +3041,34 @@ fn format_table_name(select: &SelectStatement) -> String {
     }
 }
 
-fn extract_branch_id_filter(predicate: Option<&SqlPredicate>) -> Result<Option<hawdb_core::Uuid>> {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BranchIdFilter {
+    Active,
+    Specific(hawdb_core::Uuid),
+    Empty,
+}
+
+fn extract_branch_id_filter(predicate: Option<&SqlPredicate>) -> Result<BranchIdFilter> {
     let Some(predicate) = predicate else {
-        return Ok(None);
+        return Ok(BranchIdFilter::Active);
     };
     let mut found = None;
+    let mut empty = false;
     let mut error = None;
     visit_top_level_conjuncts(predicate, &mut |expr| {
         if error.is_some() {
+            return;
+        }
+        if let ExprKind::IsNull {
+            expression,
+            negated,
+        } = &expr.kind
+            && let ExprKind::Column(col) = &expression.kind
+            && col.name == "branch_id"
+        {
+            if !negated {
+                empty = true;
+            }
             return;
         }
         if let ExprKind::Compare {
@@ -3006,9 +3088,13 @@ fn extract_branch_id_filter(predicate: Option<&SqlPredicate>) -> Result<Option<h
                 if col.name != "branch_id" {
                     return;
                 }
+                if matches!(val, Value::Null) {
+                    empty = true;
+                    return;
+                }
                 let parsed = match val {
                     Value::Uuid(id) => Ok(*id),
-                    Value::String(raw) => raw.parse::<hawdb_core::Uuid>().map_err(|_| ()),
+                    Value::String(raw) => raw.trim().parse::<hawdb_core::Uuid>().map_err(|_| ()),
                     _ => Err(()),
                 };
                 match parsed {
@@ -3016,9 +3102,7 @@ fn extract_branch_id_filter(predicate: Option<&SqlPredicate>) -> Result<Option<h
                         if let Some(existing) = found
                             && existing != id
                         {
-                            error = Some(HawDBError::Semantic(
-                                "conflicting branch_id equality filters".to_string(),
-                            ));
+                            empty = true;
                         } else {
                             found = Some(id);
                         }
@@ -3042,7 +3126,10 @@ fn extract_branch_id_filter(predicate: Option<&SqlPredicate>) -> Result<Option<h
     if let Some(err) = error {
         return Err(err);
     }
-    Ok(found)
+    if empty {
+        return Ok(BranchIdFilter::Empty);
+    }
+    Ok(found.map_or(BranchIdFilter::Active, BranchIdFilter::Specific))
 }
 
 fn expr_references_column(expr: &Expr, name: &str) -> bool {
@@ -3128,16 +3215,13 @@ fn branch_change_rows(
             None => Value::Null,
         };
         rows.push(BTreeMap::from([
-            (
-                "branch_id".into(),
-                Value::String(entry.branch_id.to_string()),
-            ),
+            ("branch_id".into(), Value::Uuid(entry.branch_id)),
             ("branch_name".into(), Value::String(entry.branch_name)),
             (
                 "parent_branch_id".into(),
                 entry
                     .parent_branch_id
-                    .map(|id| Value::String(id.to_string()))
+                    .map(Value::Uuid)
                     .unwrap_or(Value::Null),
             ),
             ("source_revision".into(), source_revision),
@@ -3347,11 +3431,32 @@ mod tests {
         });
         assert_eq!(after, before);
         assert!(parameters.is_empty());
-        assert!(predicate_matches(
+        // Under SQL 3VL: (NULL IN (NULL, 5) OR NOT NULL = NULL) AND ('misses' LIKE 'hit%' OR NULL IS NULL)
+        // evaluates to (NULL OR NULL) AND (false OR true) = NULL (excluded).
+        assert!(!predicate_matches(
             &bound,
             &BTreeMap::from([
                 ("value".to_owned(), Value::Null),
                 ("metric".to_owned(), Value::String("misses".to_owned())),
+            ])
+        )
+        .unwrap());
+        assert_eq!(
+            predicate_truth(
+                &bound,
+                &BTreeMap::from([
+                    ("value".to_owned(), Value::Null),
+                    ("metric".to_owned(), Value::String("misses".to_owned())),
+                ])
+            )
+            .unwrap(),
+            None
+        );
+        assert!(predicate_matches(
+            &bound,
+            &BTreeMap::from([
+                ("value".to_owned(), Value::Int(5)),
+                ("metric".to_owned(), Value::String("hits".to_owned())),
             ])
         )
         .unwrap());
@@ -3821,7 +3926,24 @@ mod tests {
         .unwrap();
         assert_eq!(
             extract_branch_id_filter(Some(&bound)).unwrap(),
-            Some(target)
+            BranchIdFilter::Specific(target)
+        );
+        // Uppercase UUID text and Value::Uuid both resolve identically.
+        let upper_bound = bind_predicate(
+            hawdb_sql::parse_postgres_sql(
+                "SELECT * FROM system.branch_changes WHERE branch_id = $1",
+            )
+            .and_then(|stmt| match stmt {
+                SqlStatement::Select(s) => Ok(s.selection.unwrap()),
+                _ => unreachable!(),
+            })
+            .unwrap(),
+            &[Value::String(target.to_string().to_uppercase())],
+        )
+        .unwrap();
+        assert_eq!(
+            extract_branch_id_filter(Some(&upper_bound)).unwrap(),
+            BranchIdFilter::Specific(target)
         );
 
         let SqlStatement::Select(bad_select) = hawdb_sql::parse_postgres_sql(
@@ -3839,16 +3961,39 @@ mod tests {
         };
         assert_eq!(
             extract_branch_id_filter(default_select.selection.as_ref()).unwrap(),
-            None
+            BranchIdFilter::Active
         );
 
         let other = hawdb_core::Uuid::from_bytes([8; 16]);
+        for empty_sql in [
+            format!(
+                "SELECT * FROM system.branch_changes WHERE branch_id = '{target}' AND branch_id = '{other}'"
+            ),
+            "SELECT * FROM system.branch_changes WHERE branch_id IS NULL".to_string(),
+            "SELECT * FROM system.branch_changes WHERE branch_id = NULL".to_string(),
+        ] {
+            let SqlStatement::Select(s) = hawdb_sql::parse_postgres_sql(&empty_sql).unwrap() else {
+                panic!("SELECT");
+            };
+            assert_eq!(
+                extract_branch_id_filter(s.selection.as_ref()).unwrap(),
+                BranchIdFilter::Empty,
+                "expected Empty filter for {empty_sql}"
+            );
+        }
+        let SqlStatement::Select(not_null) = hawdb_sql::parse_postgres_sql(
+            "SELECT * FROM system.branch_changes WHERE branch_id IS NOT NULL",
+        )
+        .unwrap() else {
+            panic!("SELECT");
+        };
+        assert_eq!(
+            extract_branch_id_filter(not_null.selection.as_ref()).unwrap(),
+            BranchIdFilter::Active
+        );
         for bad_sql in [
             format!(
                 "SELECT * FROM system.branch_changes WHERE branch_id = '{target}' OR domain_kind = 'node'"
-            ),
-            format!(
-                "SELECT * FROM system.branch_changes WHERE branch_id = '{target}' AND branch_id = '{other}'"
             ),
             format!(
                 "SELECT * FROM system.branch_changes WHERE branch_id != '{target}'"
@@ -3856,7 +4001,6 @@ mod tests {
             format!(
                 "SELECT * FROM system.branch_changes WHERE branch_id IN ('{target}')"
             ),
-            "SELECT * FROM system.branch_changes WHERE branch_id IS NULL".to_string(),
         ] {
             let SqlStatement::Select(s) = hawdb_sql::parse_postgres_sql(&bad_sql).unwrap() else {
                 panic!("SELECT");

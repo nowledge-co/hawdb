@@ -981,7 +981,9 @@ fn values_equal(left: &Value, right: &Value) -> bool {
         (Value::Date(a), Value::Date(b)) => a == b,
         (Value::LocalTime(a), Value::LocalTime(b)) => a == b,
         (Value::LocalDateTime(a), Value::LocalDateTime(b)) => a == b,
-        (Value::DateTime(a), Value::DateTime(b)) => a == b,
+        (Value::DateTime(a), Value::DateTime(b)) => {
+            hawdb_core::temporal::datetime_cmp(a, b).is_eq()
+        }
         (Value::Duration(a), Value::Duration(b)) => a == b,
         _ => false,
     }
@@ -1014,8 +1016,10 @@ fn canonical_relational_scalar(value: &RelationalValue) -> String {
             hex
         }
         RelationalValue::Uuid(u) => u.to_string(),
-        RelationalValue::Timestamp(ts) => ts.get().to_string(),
-        RelationalValue::TimestampTz(ts) => ts.get().to_string(),
+        RelationalValue::Timestamp(ts) => hawdb_core::sql_timestamp::format_timestamp(ts.get())
+            .unwrap_or_else(|_| ts.get().to_string()),
+        RelationalValue::TimestampTz(ts) => hawdb_core::sql_timestamp::format_timestamptz(ts.get())
+            .unwrap_or_else(|_| ts.get().to_string()),
         RelationalValue::Vector(v) => {
             let bytes = v.encoded();
             let mut hex = String::with_capacity(bytes.len().saturating_mul(2));

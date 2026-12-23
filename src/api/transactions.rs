@@ -1178,6 +1178,15 @@ fn execute_database_transaction_prepared_sql_at_clock(
         crate::sql::SqlStatement::Select(select)
             if system_sql::is_virtual_catalog_select(select)
     ) {
+        if let crate::sql::SqlStatement::Select(select) = prepared.statement()
+            && select.from_table().schema.as_deref() == Some("system")
+            && select.from_table().name == "branch_changes"
+        {
+            return Err(HawDBError::Semantic(
+                "system.branch_changes cannot be queried inside an uncommitted write transaction; commit or use a read snapshot"
+                    .to_string(),
+            ));
+        }
         let graph_transaction = state
             .graph_transaction
             .as_ref()
