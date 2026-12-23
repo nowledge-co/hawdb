@@ -76,7 +76,7 @@ impl DecodedDescriptor {
         expected_file_checksum: u64,
         maximum: u64,
         admission: &ReadAdmission<'_>,
-    ) -> Result<(Self, bool)> {
+    ) -> Result<(Self, crate::DescriptorHeaderVersion)> {
         use std::io::Read as _;
 
         admission.require_read_limit(expected_len, maximum)?;
@@ -86,14 +86,15 @@ impl DecodedDescriptor {
         let max_line_bytes = usize::try_from(maximum).unwrap_or(usize::MAX);
 
         let mut memory = vec![admission.retained(size_of::<SearchSegmentDescriptor>())?];
-        let mut decoder = crate::SearchSegmentDescriptorStreamDecoder::new(true, false);
+        let mut decoder =
+            crate::SearchSegmentDescriptorStreamDecoder::streaming(admission.scratch(0)?);
         let mut file_checksum = hawdb_integrity::Crc32cHasher::new();
         let mut total_read = 0u64;
         let mut line_buf = Vec::<u8>::new();
         let mut pending = Vec::<u8>::new();
         let mut has_pending = false;
         let mut first_line_checked = false;
-        let mut is_v4 = false;
+        let mut header_version = crate::DescriptorHeaderVersion::Legacy;
         let mut accounted_segments = 0usize;
 
         let ensure_line_scratch = |needed: usize,
@@ -113,16 +114,27 @@ impl DecodedDescriptor {
             Ok(())
         };
 
-        let check_first_line = |raw_line: &[u8], first_checked: &mut bool, v4: &mut bool| {
-            if !*first_checked {
-                *first_checked = true;
-                let line_no_nl = raw_line.strip_suffix(b"\n").unwrap_or(raw_line);
-                *v4 = line_no_nl == crate::SEARCH_SEGMENT_DESCRIPTOR_V4_HEADER.as_bytes();
-            }
-        };
+        let check_first_line =
+            |raw_line: &[u8],
+             first_checked: &mut bool,
+             version: &mut crate::DescriptorHeaderVersion| {
+                if !*first_checked {
+                    *first_checked = true;
+                    let line_no_nl = raw_line.strip_suffix(b"\n").unwrap_or(raw_line);
+                    *version = if line_no_nl
+                        == crate::SEARCH_SEGMENT_DESCRIPTOR_V5_HEADER.as_bytes()
+                    {
+                        crate::DescriptorHeaderVersion::V5
+                    } else if line_no_nl == crate::SEARCH_SEGMENT_DESCRIPTOR_V4_HEADER.as_bytes() {
+                        crate::DescriptorHeaderVersion::V4
+                    } else {
+                        crate::DescriptorHeaderVersion::Legacy
+                    };
+                }
+            };
 
         let mut feed_body_raw = |raw_line: &[u8]| -> Result<()> {
-            check_first_line(raw_line, &mut first_line_checked, &mut is_v4);
+            check_first_line(raw_line, &mut first_line_checked, &mut header_version);
             let line_str = std::str::from_utf8(raw_line).map_err(|error| {
                 HawDBError::or_stop(&error, || {
                     HawDBError::Storage(format!("search segment descriptor is not UTF-8: {error}"))
@@ -213,8 +225,8 @@ impl DecodedDescriptor {
             ));
         };
         if !first_line_checked {
-            // Single-line (missing \n) cannot match the multi-line V4 header.
-            is_v4 = false;
+            // Single-line (missing \n) cannot match the multi-line V4/V5 headers.
+            header_version = crate::DescriptorHeaderVersion::Legacy;
         }
         let last_str = std::str::from_utf8(last_raw).map_err(|error| {
             HawDBError::or_stop(&error, || {
@@ -239,7 +251,7 @@ impl DecodedDescriptor {
                 value,
                 _memory: memory,
             },
-            is_v4,
+            header_version,
         ))
     }
 }
@@ -253,6 +265,7 @@ impl Plan {
     fn inspect(text: &str, admission: &ReadAdmission<'_>) -> Result<Self> {
         let mut records = 0;
         let mut fields = 0;
+        let mut typed_fields = 0;
         let mut values = 0;
         let mut largest = 0;
         let mut line_bytes = 0;
@@ -288,6 +301,8 @@ impl Plan {
                     if prefix_len == 6 && &prefix[..6] == b"field\t" {
                         fields = add(fields, 1)?;
                         is_field = true;
+                    } else if prefix_len == 6 && &prefix[..6] == b"typed\t" {
+                        typed_fields = add(typed_fields, 1)?;
                     } else if prefix_len == 8 && &prefix == b"segment\t" {
                         records = add(records, 1)?;
                     }
@@ -323,8 +338,20 @@ impl Plan {
         let retained = add(
             add(
                 add(
-                    add(text_bytes, mul(vector, 2)?)?,
-                    mul(fields, MAP_ENTRY_BYTES)?,
+                    add(
+                        add(text_bytes, mul(vector, 2)?)?,
+                        mul(fields, MAP_ENTRY_BYTES)?,
+                    )?,
+                    mul(
+                        typed_fields,
+                        add(
+                            add(
+                                MAP_ENTRY_BYTES,
+                                size_of::<crate::typed_predicates::TypedFieldSynopsis>(),
+                            )?,
+                            add(MAP_ENTRY_BYTES, size_of::<(u32, bool, u8)>())?,
+                        )?,
+                    )?,
                 )?,
                 mul(values, SET_ENTRY_BYTES)?,
             )?,

@@ -29,6 +29,7 @@ pub(super) struct Options {
     value: SearchOutOfCoreGenerationBuildOptions,
     storage_format: crate::out_of_core::SearchOutOfCoreStorageFormat,
     explicit_storage_format: bool,
+    typed_metadata_synopsis: bool,
     min_reader_version_floor: Option<u16>,
     // All owned payload drops before its originating reservation.
     _memory: QueryMemoryLease,
@@ -45,6 +46,7 @@ impl Options {
             value: self.value.clone(),
             storage_format: self.storage_format,
             explicit_storage_format: self.explicit_storage_format,
+            typed_metadata_synopsis: self.typed_metadata_synopsis,
             min_reader_version_floor: self.min_reader_version_floor,
             _memory: lease,
         })
@@ -62,9 +64,18 @@ impl Options {
             value,
             storage_format: crate::out_of_core::SearchOutOfCoreStorageFormat::default(),
             explicit_storage_format: false,
+            typed_metadata_synopsis: false,
             min_reader_version_floor: None,
             _memory: lease,
         })
+    }
+
+    pub(super) fn typed_metadata_synopsis(&self) -> bool {
+        self.typed_metadata_synopsis
+    }
+
+    pub(super) fn set_typed_metadata_synopsis(&mut self, enabled: bool) {
+        self.typed_metadata_synopsis = enabled;
     }
 
     pub(super) fn storage_format(&self) -> crate::out_of_core::SearchOutOfCoreStorageFormat {

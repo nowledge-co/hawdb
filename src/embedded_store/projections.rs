@@ -261,6 +261,34 @@ impl OutOfCoreSearchProjection {
             permit,
         )
     }
+
+    pub fn search_typed_candidates_with_report_context(
+        &self,
+        request: &TypedSearchCandidateRequest,
+        vector_execution_options: VectorSearchExecutionOptions<'_>,
+    ) -> Result<OutOfCoreSearchCandidateOutput> {
+        self.reader
+            .search_typed_candidates_with_overlay_report_context(
+                self.pending_overlay.as_deref(),
+                request,
+                vector_execution_options,
+            )
+    }
+
+    pub fn search_typed_candidates_with_report_admitted(
+        &self,
+        request: &TypedSearchCandidateRequest,
+        vector_execution_options: VectorSearchExecutionOptions<'_>,
+        permit: &RuntimePermit,
+    ) -> Result<OutOfCoreSearchCandidateOutput> {
+        self.reader
+            .search_typed_candidates_with_overlay_report_admitted(
+                self.pending_overlay.as_deref(),
+                request,
+                vector_execution_options,
+                permit,
+            )
+    }
 }
 
 impl SearchProjection {
@@ -407,6 +435,15 @@ impl SearchProjection {
     ) -> Result<SearchCandidateOutput> {
         self.index
             .try_search_candidates_with_report_context(request, vector_execution_options)
+    }
+
+    pub fn try_search_typed_candidates_with_report_context(
+        &self,
+        request: &TypedSearchCandidateRequest,
+        vector_execution_options: VectorSearchExecutionOptions<'_>,
+    ) -> Result<SearchCandidateOutput> {
+        self.index
+            .try_search_typed_candidates_with_report_context(request, vector_execution_options)
     }
 
     pub fn search_candidate_readiness(

@@ -598,6 +598,51 @@ impl<'a> EmbeddedReadSnapshot<'a> {
         Ok(output)
     }
 
+    /// Generates typed Search candidates using additive typed scalar,
+    /// interval-overlap, or bitemporal predicates on the pinned snapshot.
+    pub fn search_typed_candidates(
+        &mut self,
+        request: &TypedSearchCandidateRequest,
+    ) -> Result<SearchCandidateOutput> {
+        self.search_typed_candidates_with_report(request)
+    }
+
+    /// Equivalent to [`Self::search_typed_candidates`] and preserves candidate
+    /// and typed-predicate pushdown diagnostics.
+    pub fn search_typed_candidates_with_report(
+        &mut self,
+        request: &TypedSearchCandidateRequest,
+    ) -> Result<SearchCandidateOutput> {
+        self.task_context
+            .checkpoint()
+            .map_err(HawDBError::RuntimeTaskStopped)?;
+        let _ = self.statement_row_budget(request.request().limit.max(1))?;
+        let _ = self.remaining_payload_bytes()?;
+        let max_working_bytes = self.admitted_working_bytes()?;
+        let execution =
+            VectorSearchExecutionOptions::admitted(max_working_bytes, &self.task_context)
+                .with_release_mapped_pages(
+                    self.transaction.config().release_mapped_pages_after_search,
+                );
+        let output = match self.external.projection {
+            Some(SearchProjectionRef::Resident(projection)) => {
+                projection.try_search_typed_candidates_with_report_context(request, execution)?
+            }
+            Some(SearchProjectionRef::OutOfCore(projection)) => projection
+                .search_typed_candidates_with_report_admitted(request, execution, self.permit)?,
+            None => return Err(missing_search_projection_error()),
+        };
+        let rows = output.accept_bounded().hits.len();
+        let payload_bytes = output
+            .accept_bounded()
+            .hits
+            .iter()
+            .map(search_hit_payload_bytes)
+            .fold(0usize, usize::saturating_add);
+        self.consume(rows, payload_bytes)?;
+        Ok(output)
+    }
+
     /// Visits the complete current projection under this snapshot's retained pin.
     /// Both resident and out-of-core visitors own an immutable generation and
     /// may overlap writers without retaining the store read guard.
@@ -2334,6 +2379,20 @@ impl EmbeddedStoreHandle {
         request: &SearchCandidateRequest,
     ) -> Result<SearchCandidateOutput> {
         self.with_admitted_search(|read| read.search_candidates(request))
+    }
+
+    pub fn search_typed_candidates(
+        &self,
+        request: &TypedSearchCandidateRequest,
+    ) -> Result<SearchCandidateOutput> {
+        self.search_typed_candidates_with_report(request)
+    }
+
+    pub fn search_typed_candidates_with_report(
+        &self,
+        request: &TypedSearchCandidateRequest,
+    ) -> Result<SearchCandidateOutput> {
+        self.with_admitted_search(|read| read.search_typed_candidates(request))
     }
 
     /// Runs [`Self::search_candidates_with_report`] under the caller's

@@ -37,6 +37,8 @@ fn segment_constructor_admits_descriptor_before_decoding_rejected_field_maps() {
             last_document_id: "z".into(),
             document_count: 1,
             payload_range: None,
+            has_typed_synopsis: false,
+            typed_synopsis: BTreeMap::new(),
             metadata: (0..8192)
                 .map(|field| {
                     (

@@ -342,6 +342,7 @@ pub(super) struct RerankPolicy<'a> {
     pub(super) query: Option<QueryContext<'a>>,
     pub(super) overlay: Option<&'a SearchOutOfCoreDeltaOverlay>,
     pub(super) predicates: Option<&'a SearchPredicateSet>,
+    pub(super) typed_predicates: Option<&'a hawdb_optimizer_predicate::TypedSearchPredicateSet>,
 }
 
 /// How exact reranked distances are reported. The shared collector maximizes.
@@ -418,6 +419,7 @@ pub(super) struct ScanOptions<'a> {
     pub(super) query: Option<QueryContext<'a>>,
     pub(super) overlay: Option<&'a SearchOutOfCoreDeltaOverlay>,
     pub(super) predicates: &'a SearchPredicateSet,
+    pub(super) typed_predicates: &'a hawdb_optimizer_predicate::TypedSearchPredicateSet,
 }
 
 impl SearchOutOfCoreReader {
@@ -520,6 +522,7 @@ impl SearchOutOfCoreReader {
                 query: Some(query),
                 overlay: None,
                 predicates: None,
+                typed_predicates: None,
             },
         )
         .map_err(RabitqScanError::into_error)
@@ -585,6 +588,7 @@ impl SearchOutOfCoreReader {
                     options.query,
                     options.overlay,
                     options.predicates,
+                    options.typed_predicates,
                 );
             }
             // A per-query window replaces the default navigation window; the
@@ -636,6 +640,7 @@ impl SearchOutOfCoreReader {
                         query: options.query,
                         overlay: options.overlay,
                         predicates: Some(options.predicates),
+                        typed_predicates: Some(options.typed_predicates),
                     },
                 )
                 .map_err(RabitqScanError::into_error);
@@ -652,6 +657,7 @@ impl SearchOutOfCoreReader {
                     options.query,
                     options.overlay,
                     options.predicates,
+                    options.typed_predicates,
                 )?;
                 // A default (non-exact) query over vector layers without a
                 // DiskANN graph is an exact scan; never leave that silent.
@@ -688,6 +694,7 @@ impl SearchOutOfCoreReader {
                             query: options.query,
                             overlay: options.overlay,
                             predicates: Some(options.predicates),
+                            typed_predicates: Some(options.typed_predicates),
                         },
                     ) {
                         Ok(scan) => return Ok(scan),
@@ -702,6 +709,7 @@ impl SearchOutOfCoreReader {
                                 options.query,
                                 options.overlay,
                                 options.predicates,
+                                options.typed_predicates,
                             )?;
                             scan.fallback_reason_codes
                                 .push(SearchFallbackReasonCode::CompressedVectorBudgetExceeded);
@@ -727,6 +735,7 @@ impl SearchOutOfCoreReader {
                     options.query,
                     options.overlay,
                     options.predicates,
+                    options.typed_predicates,
                 )?;
                 scan.fallback_reason_codes
                     .push(SearchFallbackReasonCode::CompressedVectorProjectionUnavailable);
@@ -759,6 +768,7 @@ impl SearchOutOfCoreReader {
                                 query: options.query,
                                 overlay: options.overlay,
                                 predicates: Some(options.predicates),
+                                typed_predicates: Some(options.typed_predicates),
                             },
                         )
                         .map_err(RabitqScanError::into_error);
@@ -782,6 +792,7 @@ impl SearchOutOfCoreReader {
         context: Option<QueryContext<'_>>,
         overlay: Option<&SearchOutOfCoreDeltaOverlay>,
         predicates: &SearchPredicateSet,
+        typed_predicates: &hawdb_optimizer_predicate::TypedSearchPredicateSet,
     ) -> Result<VectorScoreScan> {
         let task_context = vector_execution_options.task_context;
         let metric = self.vector_metric()?;
@@ -907,6 +918,7 @@ impl SearchOutOfCoreReader {
                 metric,
                 self.vector_scoring(),
                 predicates,
+                typed_predicates,
                 &mut collector,
                 &mut vector_document_count,
                 task_context,
@@ -1661,12 +1673,15 @@ impl SearchOutOfCoreReader {
         }
         if let Some(overlay) = policy.overlay {
             let empty_predicates = SearchPredicateSet::default();
+            let empty_typed = hawdb_optimizer_predicate::TypedSearchPredicateSet::empty();
             let predicates = policy.predicates.unwrap_or(&empty_predicates);
+            let typed_predicates = policy.typed_predicates.unwrap_or(&empty_typed);
             overlay.score_vectors_into(
                 query_embedding,
                 policy.metric,
                 self.vector_scoring(),
                 predicates,
+                typed_predicates,
                 &mut collector,
                 &mut vector_document_count,
                 task_context,

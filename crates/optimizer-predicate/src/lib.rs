@@ -17,9 +17,14 @@
 #![cfg_attr(not(test), warn(clippy::print_stdout, clippy::print_stderr))]
 
 pub mod predicate;
+pub mod typed;
 pub use predicate::{
     normalize_search_enum_value, push_search_predicates, search_field_is_enum_like, SearchFieldRef,
     SearchPredicate, SearchPredicateConstructionError, SearchPredicateOp,
     SearchPredicateParseError, SearchPredicatePushdown, SearchPredicateSet, SearchScalarValue,
     SearchScanPredicateSupport,
+};
+pub use typed::{
+    IntervalBoundMode, MissingStartPolicy, TypedScalarOp, TypedSearchPredicate,
+    TypedSearchPredicateSet, TypedSearchValue,
 };

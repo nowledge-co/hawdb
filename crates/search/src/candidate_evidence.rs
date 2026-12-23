@@ -32,7 +32,7 @@ pub use report::{
     retrieval_projection_advisor_blocker_codes, retrieval_projection_advisor_json,
     search_candidate_report, RetrievalProjectionAdvisor, SearchCandidateOutput,
     SearchCandidateReadinessOptions, SearchCandidateReadinessReport, SearchCandidateReport,
-    SearchCandidateRequest,
+    SearchCandidateRequest, TypedSearchCandidateRequest,
 };
 pub use shadow::{
     search_candidate_shadow_evidence_json, SearchCandidateFieldSummary,

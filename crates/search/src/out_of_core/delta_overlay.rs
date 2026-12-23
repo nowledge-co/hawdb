@@ -450,12 +450,29 @@ impl SearchOutOfCoreDeltaOverlay {
         })
     }
 
-    pub(crate) fn matching_predicates_count(&self, predicates: &SearchPredicateSet) -> usize {
-        if predicates.is_empty() {
+    pub(crate) fn matching_predicates_count(
+        &self,
+        predicates: &SearchPredicateSet,
+        typed_predicates: &hawdb_optimizer_predicate::TypedSearchPredicateSet,
+        malformed_count: &mut usize,
+    ) -> usize {
+        if typed_predicates.is_unsatisfiable() || predicates.is_unsatisfiable() {
+            return 0;
+        }
+        if predicates.is_empty() && typed_predicates.is_empty() {
             return self.live_count;
         }
         self.live_documents()
-            .filter(|doc| search_document_matches_predicates(doc, predicates))
+            .filter(|doc| {
+                search_document_matches_predicates(doc, predicates)
+                    && (typed_predicates.is_empty()
+                        || crate::typed_predicates::evaluate_typed_predicates(
+                            &doc.id,
+                            &doc.metadata,
+                            typed_predicates,
+                            malformed_count,
+                        ))
+            })
             .count()
     }
 
@@ -487,6 +504,7 @@ impl SearchOutOfCoreDeltaOverlay {
         query_terms: &BTreeSet<String>,
         stats: &LexicalCorpusStatistics,
         predicates: &SearchPredicateSet,
+        typed_predicates: &hawdb_optimizer_predicate::TypedSearchPredicateSet,
         mut retained: Option<&mut BoundedScoreCollector>,
         values: &mut BTreeMap<String, f64>,
         matching_count: &mut usize,
@@ -494,7 +512,7 @@ impl SearchOutOfCoreDeltaOverlay {
         cache: &PostingBlockCache,
         context: Option<QueryContext<'_>>,
     ) -> Result<()> {
-        if query_terms.is_empty() || self.live_count == 0 {
+        if query_terms.is_empty() || self.live_count == 0 || typed_predicates.is_unsatisfiable() {
             return Ok(());
         }
         let average_len = stats.average_document_len();
@@ -505,12 +523,20 @@ impl SearchOutOfCoreDeltaOverlay {
                 (term, bm25_idf(stats.document_count(), df))
             })
             .collect();
+        let mut malformed_ignored = 0usize;
         for entry in self.entries.values().flatten() {
             if let Some(context) = context {
                 context.checkpoint()?;
             }
-            if !predicates.is_empty()
-                && !search_document_matches_predicates(&entry.document, predicates)
+            if (!predicates.is_empty()
+                && !search_document_matches_predicates(&entry.document, predicates))
+                || (!typed_predicates.is_empty()
+                    && !crate::typed_predicates::evaluate_typed_predicates(
+                        &entry.document.id,
+                        &entry.document.metadata,
+                        typed_predicates,
+                        &mut malformed_ignored,
+                    ))
             {
                 continue;
             }
@@ -554,23 +580,32 @@ impl SearchOutOfCoreDeltaOverlay {
         metric: VectorDistance,
         scoring: SearchVectorScoring,
         predicates: &SearchPredicateSet,
+        typed_predicates: &hawdb_optimizer_predicate::TypedSearchPredicateSet,
         collector: &mut BoundedScoreCollector,
         vector_document_count: &mut usize,
         task_context: Option<&RuntimeTaskContext>,
     ) -> Result<()> {
-        if self.live_count == 0 {
+        if self.live_count == 0 || typed_predicates.is_unsatisfiable() {
             return Ok(());
         }
         let query_scorer = VectorRelevanceQuery::with_work(query_embedding, metric, || {
             task_context.map_or(Ok(()), crate::build_control::checkpoint)
         })?
         .with_scoring(scoring);
+        let mut malformed_ignored = 0usize;
         for entry in self.entries.values().flatten() {
             if let Some(task) = task_context {
                 crate::build_control::checkpoint(task)?;
             }
-            if !predicates.is_empty()
-                && !search_document_matches_predicates(&entry.document, predicates)
+            if (!predicates.is_empty()
+                && !search_document_matches_predicates(&entry.document, predicates))
+                || (!typed_predicates.is_empty()
+                    && !crate::typed_predicates::evaluate_typed_predicates(
+                        &entry.document.id,
+                        &entry.document.metadata,
+                        typed_predicates,
+                        &mut malformed_ignored,
+                    ))
             {
                 continue;
             }

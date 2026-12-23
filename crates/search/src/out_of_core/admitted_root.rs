@@ -256,6 +256,7 @@ impl OpenedRoot {
                 immutable_freshness: self.stationary_immutable,
                 scratch: scratch.as_deref(),
                 output: Some(&output),
+                typed_predicates: None,
             },
         )?;
         output.finish(result).map_err(Into::into)
