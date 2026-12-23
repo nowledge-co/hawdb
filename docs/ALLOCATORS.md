@@ -159,14 +159,19 @@ installed host provider. It uses public Zstd context APIs and the native
 allocator, not the test fixture's private custom-memory ABI. Rust hosts that
 require global-allocator ownership must supply a provider with that policy.
 
-The binding adapter qualifies Zstd 1.5.7/1.6.0, compression level 3 and a 128-MiB
-maximum decode window. Checkpoint memory is reserved before native construction
-and before each frame's decode-buffer growth. Buffer admission grows in 1-MiB
-units and stays charged while the context retains buffers; small frames do not
-reserve the entire maximum window. Its 256-KiB decoder-context bound includes
-fixed Rust bookkeeping. Native context destruction precedes permit refunds,
-and callback panics are recorded in the active checkpoint scope. Requalify
-these bounds and the free-before-replacement rule for a new native version.
+The binding adapter qualifies Zstd 1.5.7/1.6.0, standard compression levels
+`1..=19` (default `3`, immutable-archive profile `12`, rejecting non-positive
+levels and ultra levels `>= 20`), and a 128-MiB maximum decode window.
+Checkpoint memory is reserved before native construction using the
+level-qualified native encoder bound (7 MiB native / 8 MiB workspace for levels
+`1..=6` through 95 MiB native / 96 MiB workspace for level `19`, with 51 MiB
+native / 52 MiB workspace for archive level `12`) and before each frame's
+decode-buffer growth. Buffer admission grows in 1-MiB units and stays charged
+while the context retains buffers; small frames do not reserve the entire
+maximum window. Its 256-KiB decoder-context bound includes fixed Rust
+bookkeeping. Native context destruction precedes permit refunds, and callback
+panics are recorded in the active checkpoint scope. Requalify these bounds and
+the free-before-replacement rule for a new native version.
 
 Bazel ordinary builds omit the fixture. Test commands explicitly select
 `--//:compression_test_support=true`; `.bazelrc` does not select it implicitly.

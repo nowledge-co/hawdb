@@ -7,7 +7,9 @@ Replay: `cargo test --locked -p hawdb-storage column_group`; `cargo test --locke
 Protects cost-based column-group encoding selection (`Const`, `StringRaw`,
 `HexString`, `StringDiff`, `StringPrefix`, `FloatByteSplit`, `DeltaIntByteSplit`,
 `StringTableSplit`, `ByteTableSplit`, `RunLength`, `Dictionary`, `BitPackedInt`,
-`Plain`), bit-packing round-trips, zstd context reuse, `MAX_CHUNK_DECODED_BYTES`
+`Plain`), bit-packing round-trips, zstd context reuse, configurable qualified
+Zstd compression levels (default `3` and archive profile `12`, plus fail-closed
+rejection of unqualified levels), `MAX_CHUNK_DECODED_BYTES`
 (`256 MiB`) decoded-amplification enforcement across all codecs,
 `ColumnGroupWriter::write_split` multi-group partitioning by decoded budget, and
 `GraphStore` columnar-shadow checkpoint/reopen equivalence and corruption

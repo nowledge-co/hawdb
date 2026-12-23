@@ -58,7 +58,7 @@ pub struct AppendSegmentConfig {
 impl Default for AppendSegmentConfig {
     fn default() -> Self {
         Self {
-            compression_level: 3,
+            compression_level: crate::compression::DEFAULT_COMPRESSION_LEVEL,
             max_segment_bytes: 1024 * 1024 * 1024,
             max_blocks: 1_000_000,
             max_rows: 10_000_000,
@@ -66,11 +66,24 @@ impl Default for AppendSegmentConfig {
             max_key_bytes: 1024 * 1024,
             max_row_bytes: 64 * 1024 * 1024,
             overflow_threshold_bytes: 4 * 1024,
-            overflow_compression_level: 3,
+            overflow_compression_level: crate::compression::DEFAULT_COMPRESSION_LEVEL,
             target_decoded_block_bytes: 1024 * 1024,
             max_compressed_block_bytes: 64 * 1024 * 1024,
             max_decoded_block_bytes: 256 * 1024 * 1024,
             decoded_block_cache_bytes: 16 * 1024 * 1024,
+        }
+    }
+}
+
+impl AppendSegmentConfig {
+    /// Returns an immutable-archive configuration using
+    /// [`crate::compression::ARCHIVE_COMPRESSION_LEVEL`] (`12`) for segment
+    /// blocks and externalized overflow values.
+    pub fn archive() -> Self {
+        Self {
+            compression_level: crate::compression::ARCHIVE_COMPRESSION_LEVEL,
+            overflow_compression_level: crate::compression::ARCHIVE_COMPRESSION_LEVEL,
+            ..Self::default()
         }
     }
 }
@@ -1856,5 +1869,61 @@ mod tests {
             .read_partition("events", &RelationalKey(Vec::new()), None, 1)
             .expect("read global partition");
         assert_eq!(read.rows.len(), 1);
+    }
+
+    #[test]
+    fn archive_compression_level_round_trips_and_matches_checkpoint_encode() {
+        let topics = ["alpha", "beta", "gamma", "delta", "epsilon", "zeta"];
+        let rows: Vec<AppendTableRow> = (0..256i64)
+            .map(|seq| {
+                let payload = format!(
+                    "{{\"seq\":{seq},\"topic\":\"{}\",\"bucket\":{},\"note\":\"immutable-append-segment-archive-entry-{}\"}}",
+                    topics[(seq as usize) % topics.len()],
+                    seq % 17,
+                    (seq * 31) % 89
+                );
+                AppendTableRow {
+                    table: "events".to_string(),
+                    partition_key: RelationalKey(vec![RelationalValue::Text("p0".to_string())]),
+                    order_key: RelationalKey(vec![RelationalValue::BigInt(seq)]),
+                    row: RelationalRow::new(vec![
+                        RelationalValue::Text("p0".to_string()),
+                        RelationalValue::BigInt(seq),
+                        RelationalValue::Text(payload),
+                    ]),
+                }
+            })
+            .collect();
+
+        let default_out = AppendSegmentWriter::encode(1, 1, &rows, AppendSegmentConfig::default())
+            .expect("encode default segment");
+        let archive_out = AppendSegmentWriter::encode(1, 1, &rows, AppendSegmentConfig::archive())
+            .expect("encode archive segment");
+        assert!(
+            archive_out.encoded.len() < default_out.encoded.len(),
+            "archive level 12 ({} B) should shrink append segment below level 3 ({} B)",
+            archive_out.encoded.len(),
+            default_out.encoded.len()
+        );
+
+        let work = crate::background::CheckpointWorkContext::new(
+            hawdb_core::RuntimeTaskContext::default(),
+        );
+        let checkpoint_out = checkpoint::encode(1, 1, &rows, AppendSegmentConfig::archive(), &work)
+            .expect("encode archive segment with checkpoint work context");
+        assert_eq!(checkpoint_out, archive_out);
+
+        // Standard default reader opens and decodes the archive segment identically.
+        let reader = AppendSegmentReader::open(archive_out.encoded, AppendSegmentConfig::default())
+            .expect("open archive segment with default reader");
+        let read = reader
+            .read_partition(
+                "events",
+                &RelationalKey(vec![RelationalValue::Text("p0".to_string())]),
+                None,
+                rows.len(),
+            )
+            .expect("read archive segment");
+        assert_eq!(read.rows, rows);
     }
 }

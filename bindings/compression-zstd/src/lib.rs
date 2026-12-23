@@ -11,10 +11,32 @@ use std::sync::{Arc, Once};
 use zstd::zstd_safe::{self as safe, InBuffer, OutBuffer};
 
 const MIB: usize = 1024 * 1024;
-const ENCODER_NATIVE_BYTES: usize = 7 * MIB;
 const DECODER_NATIVE_BYTES: usize = 192 * 1024;
 const MAX_WINDOW: u64 = 1 << 27;
 const MAX_BUFFER_UNITS: usize = 129;
+
+fn encoder_native_bytes(level: i32) -> io::Result<usize> {
+    qualified()?;
+    // Qualified against Zstd 1.5.7/1.6.0 worst-case native CCtx allocations
+    // (unpledged streaming and multi-window inputs). Level 3 retains its exact
+    // 7 MiB native / 8 MiB workspace admission bound.
+    match level {
+        1..=6 => Ok(7 * MIB),
+        7..=8 => Ok(11 * MIB),
+        9 => Ok(19 * MIB),
+        10..=11 => Ok(31 * MIB),
+        12 => Ok(51 * MIB),
+        13 | 16 => Ok(43 * MIB),
+        14 => Ok(59 * MIB),
+        15 => Ok(75 * MIB),
+        17..=18 => Ok(63 * MIB),
+        19 => Ok(95 * MIB),
+        _ => Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "binding Zstd supports compression levels 1..=19",
+        )),
+    }
+}
 
 /// Install the binding's backend unless a host already installed its own.
 pub fn install() {
@@ -89,8 +111,8 @@ impl CompressionBackend for ZstdBackend {
         level: i32,
         work: Option<&CheckpointWorkContext>,
     ) -> io::Result<EncoderState> {
-        self.encoder_workspace_bytes(level)?;
-        let memory = Reservation::acquire(work, ENCODER_NATIVE_BYTES)?;
+        let native_bytes = encoder_native_bytes(level)?;
+        let memory = Reservation::acquire(work, native_bytes)?;
         let mut context = safe::CCtx::try_create().ok_or(io::ErrorKind::OutOfMemory)?;
         native(context.set_parameter(safe::CParameter::CompressionLevel(level)))?;
         EncoderState::new(Encoder { context, memory }, work)
@@ -101,14 +123,7 @@ impl CompressionBackend for ZstdBackend {
     }
 
     fn encoder_workspace_bytes(&self, level: i32) -> io::Result<usize> {
-        qualified()?;
-        if level != 3 {
-            return Err(io::Error::new(
-                io::ErrorKind::Unsupported,
-                "binding Zstd supports compression level 3",
-            ));
-        }
-        Ok(8 * MIB)
+        Ok(encoder_native_bytes(level)? + MIB)
     }
 
     fn decoder_context_bytes(&self) -> io::Result<usize> {

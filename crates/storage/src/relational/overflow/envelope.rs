@@ -32,7 +32,7 @@ const OVERFLOW_MAGIC: &[u8; 8] = b"SKOVFL01";
 const OVERFLOW_CODEC_RAW: u8 = 0;
 const OVERFLOW_CODEC_ZSTD: u8 = 1;
 pub(super) const OVERFLOW_HEADER_BYTES: usize = 32;
-pub(super) const DEFAULT_ZSTD_LEVEL: i32 = 3;
+pub(super) const DEFAULT_ZSTD_LEVEL: i32 = crate::compression::DEFAULT_COMPRESSION_LEVEL;
 const MIN_ZSTD_SAVINGS_BYTES: usize = 64;
 const MIN_ZSTD_SAVINGS_PERCENT: usize = 25;
 const COMPRESSION_SAMPLE_BYTES: usize = 4 * 1024;
@@ -720,5 +720,61 @@ mod tests {
         assert!(compression_is_worthwhile(4096, 3072));
         assert!(!compression_is_worthwhile(4096, 3073));
         assert!(!compression_is_worthwhile(100, 50));
+    }
+
+    #[test]
+    fn archive_compression_level_round_trips_and_matches_checkpoint_envelope() {
+        let topics = ["alpha", "beta", "gamma", "delta", "epsilon", "zeta"];
+        let mut payload = String::new();
+        for i in 0..512usize {
+            payload.push_str(&format!(
+                "{{\"id\":{i},\"topic\":\"{}\",\"bucket\":{},\"text\":\"immutable-overflow-archive-payload-{}\"}}\n",
+                topics[i % topics.len()],
+                i % 23,
+                (i * 37) % 101
+            ));
+        }
+        let raw = payload.as_bytes();
+
+        let default_env = encode_overflow_envelope(
+            RelationalScalarType::Text,
+            raw,
+            RelationalOverflowConfig::default(),
+        )
+        .unwrap();
+        let archive_env = encode_overflow_envelope(
+            RelationalScalarType::Text,
+            raw,
+            RelationalOverflowConfig::archive(),
+        )
+        .unwrap();
+        assert!(
+            archive_env.bytes.len() < default_env.bytes.len(),
+            "archive level 12 ({} B) should shrink overflow envelope below level 3 ({} B)",
+            archive_env.bytes.len(),
+            default_env.bytes.len()
+        );
+
+        let work = crate::background::CheckpointWorkContext::new(
+            hawdb_core::RuntimeTaskContext::default(),
+        );
+        let checkpoint_env = checkpoint::encode_overflow_envelope_with_work_context(
+            RelationalScalarType::Text,
+            raw,
+            RelationalOverflowConfig::archive(),
+            &work,
+        )
+        .unwrap();
+        assert_eq!(checkpoint_env, archive_env);
+
+        let mut budget = RelationalHydrationBudget::default();
+        let decoded = decode_overflow_envelope(
+            &archive_env.reference,
+            &archive_env.bytes,
+            &mut budget,
+            None,
+        )
+        .unwrap();
+        assert_eq!(decoded, RelationalValue::Text(payload));
     }
 }

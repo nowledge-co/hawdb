@@ -48,14 +48,27 @@ impl CompressionBackend for TestZstdBackend {
     }
 
     fn encoder_workspace_bytes(&self, level: i32) -> io::Result<usize> {
+        const MIB: usize = 1024 * 1024;
         context::require_version()?;
-        if level != 3 {
-            return Err(io::Error::new(
+        // Qualified against Zstd 1.5.7/1.6.0 worst-case (unpledged stream and
+        // multi-window) native allocations including Rust callback headers.
+        // Level 3 retains its exact 8 MiB search/checkpoint allowance.
+        match level {
+            1..=6 => Ok(8 * MIB),
+            7..=8 => Ok(12 * MIB),
+            9 => Ok(20 * MIB),
+            10..=11 => Ok(32 * MIB),
+            12 => Ok(52 * MIB),
+            13 | 16 => Ok(44 * MIB),
+            14 => Ok(60 * MIB),
+            15 => Ok(76 * MIB),
+            17..=18 => Ok(64 * MIB),
+            19 => Ok(96 * MIB),
+            _ => Err(io::Error::new(
                 io::ErrorKind::Unsupported,
-                "workspace bound is qualified for level 3",
-            ));
+                "workspace bound is qualified for compression levels 1..=19",
+            )),
         }
-        Ok(8 * 1024 * 1024)
     }
 
     fn decoder_context_bytes(&self) -> io::Result<usize> {
