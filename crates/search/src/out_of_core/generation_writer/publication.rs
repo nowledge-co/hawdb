@@ -620,15 +620,12 @@ pub(super) fn install_generation(
                     };
                 }
                 let selected = &active.segments[start..end];
-                // Crisis selection may cross levels, but only for a pair.
-                // Both paths promote from the highest input without demotion.
+                // Tiered size-ratio, incremental, and crisis selections may cross levels.
+                // All paths promote from the highest input without demotion.
                 let source_level = selected
                     .iter()
                     .fold(0, |level, segment| level.max(segment.level));
-                if (*target_level != source_level
-                    && *target_level != source_level.saturating_add(1))
-                    || (*segment_count != 2
-                        && selected.iter().any(|segment| segment.level != source_level))
+                if *target_level != source_level && *target_level != source_level.saturating_add(1)
                 {
                     return Err(HawDBError::Storage(
                         "search segment compaction source levels do not match its target".into(),
