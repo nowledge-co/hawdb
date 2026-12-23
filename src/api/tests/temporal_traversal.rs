@@ -272,10 +272,16 @@ fn inline_where_dead_slot_pruning_and_plan_cache_reuse() {
         ("id".into(), Value::String("n3".into())),
         ("active".into(), Value::Bool(false)),
     ]);
+    // GraphMatch pipelines cache exact parameter variants: a new parameter
+    // combination misses, a repeated one hits, and both return exact rows.
     let active_rows = db
         .query_with_params(query_eq_template, &params_active)
         .unwrap();
     assert_eq!(sorted_ids(&active_rows, "id"), vec!["n2", "n3"]);
+    let miss_explain = db
+        .explain_query_with_params(query_eq_template, &params_inactive)
+        .unwrap();
+    assert_eq!(miss_explain.plan_cache_lookup, PlanCacheLookup::Miss);
     let hit_explain = db
         .explain_query_with_params(query_eq_template, &params_inactive)
         .unwrap();

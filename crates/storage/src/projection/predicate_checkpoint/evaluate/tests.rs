@@ -89,6 +89,68 @@ fn checkpoint_units_predicate_evaluation_matches_ordinary_value_and_missing_prop
 }
 
 #[test]
+fn eq_and_ne_are_exact_complements_and_exclude_null() {
+    let local = scheduler();
+    let probe = Arc::new(CheckpointWorkProbe::default());
+    let ctx = probe.context(local.clone());
+
+    let cases = [
+        (Value::Int(5), Value::Float(5.0), true),
+        (Value::Decimal("5.00".parse().unwrap()), Value::Int(5), true),
+        (Value::Float(-0.0), Value::Float(0.0), true),
+        (
+            Value::Int(9_007_199_254_740_993),
+            Value::Float(9_007_199_254_740_992.0),
+            false,
+        ),
+    ];
+    for (actual, expected, should_equal) in cases {
+        let props = BTreeMap::from([("v".into(), actual.clone())]);
+        let eq = ProjectedRelationshipPredicate::Eq {
+            property: "v".into(),
+            value: expected.clone(),
+        };
+        let ne = ProjectedRelationshipPredicate::Ne {
+            property: "v".into(),
+            value: expected.clone(),
+        };
+        assert_eq!(
+            eq.matches(&props),
+            should_equal,
+            "{actual:?} == {expected:?}"
+        );
+        assert_eq!(matches(&eq, &props, &ctx).unwrap(), should_equal);
+        assert_eq!(
+            ne.matches(&props),
+            !should_equal,
+            "{actual:?} != {expected:?}"
+        );
+        assert_eq!(matches(&ne, &props, &ctx).unwrap(), !should_equal);
+    }
+
+    // NULL = NULL and NULL <> NULL are both UNKNOWN (false in filter).
+    for (props, literal) in [
+        (BTreeMap::from([("v".into(), Value::Null)]), Value::Null),
+        (BTreeMap::new(), Value::Null),
+        (BTreeMap::from([("v".into(), Value::Null)]), Value::Int(1)),
+    ] {
+        let eq = ProjectedRelationshipPredicate::Eq {
+            property: "v".into(),
+            value: literal.clone(),
+        };
+        let ne = ProjectedRelationshipPredicate::Ne {
+            property: "v".into(),
+            value: literal,
+        };
+        assert!(!eq.matches(&props));
+        assert!(!matches(&eq, &props, &ctx).unwrap());
+        assert!(!ne.matches(&props));
+        assert!(!matches(&ne, &props, &ctx).unwrap());
+    }
+    probe.assert_released(&local);
+}
+
+#[test]
 fn checkpoint_units_predicate_evaluation_splits_wide_comparisons_before_completion() {
     let local = scheduler();
     for value in [

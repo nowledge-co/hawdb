@@ -1705,12 +1705,6 @@ fn bind_logical_plan(plan: &mut LogicalPlan, parameters: BindingAction<'_>) -> R
             bind_logical_plan(left, parameters)?;
             bind_logical_plan(right, parameters)?;
         }
-        LogicalPlan::GraphMatch { program, input } => {
-            bind_program(program, parameters)?;
-            if let Some(input) = input {
-                bind_logical_plan(input, parameters)?;
-            }
-        }
         LogicalPlan::NodeColumnLookup {
             input,
             node_visibility_predicate,

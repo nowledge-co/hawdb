@@ -151,8 +151,23 @@ pub(in crate::projection) fn matches(
             property: name,
             value,
         } => match property(properties, name, work)? {
-            Some(actual) => equal(actual, value, work)?,
-            None => false,
+            Some(actual) if !matches!(actual, Value::Null) && !matches!(value, Value::Null) => {
+                match (actual, value) {
+                    (Value::String(actual), Value::String(value)) => {
+                        compare(actual.as_bytes(), value.as_bytes(), work)?.is_eq()
+                    }
+                    _ => {
+                        let unit = work.start_unit().map_err(HawDBError::from_storage_error)?;
+                        let ordering = crate::predicate::comparable_value_ordering(actual, value);
+                        unit.finish();
+                        match ordering {
+                            Some(ordering) => ordering.is_eq(),
+                            None => equal(actual, value, work)?,
+                        }
+                    }
+                }
+            }
+            _ => false,
         },
         ProjectedRelationshipPredicate::Ne {
             property: name,

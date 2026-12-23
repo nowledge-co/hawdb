@@ -47,7 +47,14 @@ impl ProjectedRelationshipPredicate {
             Self::Or(predicates) => predicates
                 .iter()
                 .any(|predicate| predicate.matches(properties)),
-            Self::Eq { property, value } => properties.get(property) == Some(value),
+            Self::Eq { property, value } => properties.get(property).is_some_and(|actual| {
+                !matches!(actual, Value::Null)
+                    && !matches!(value, Value::Null)
+                    && match crate::predicate::comparable_value_ordering(actual, value) {
+                        Some(ordering) => ordering.is_eq(),
+                        None => actual == value,
+                    }
+            }),
             Self::Ne { property, value } => properties.get(property).is_some_and(|actual| {
                 !matches!(actual, Value::Null)
                     && !matches!(value, Value::Null)
