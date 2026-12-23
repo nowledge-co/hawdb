@@ -734,3 +734,458 @@ fn large_calendar_boundaries_and_offset_conversion_are_checked() {
         assert_eq!(statement_now().offset(), UtcOffset::UTC);
     });
 }
+
+#[test]
+fn parse_date_bounds_covers_all_precisions_and_rejects_overflow_and_subday() {
+    let cases = [
+        ("2024", "2024-01-01", "2025-01-01", TemporalPrecision::Year),
+        (
+            "2024-Q1",
+            "2024-01-01",
+            "2024-04-01",
+            TemporalPrecision::Quarter,
+        ),
+        (
+            "2024-Q2",
+            "2024-04-01",
+            "2024-07-01",
+            TemporalPrecision::Quarter,
+        ),
+        (
+            "2024-Q3",
+            "2024-07-01",
+            "2024-10-01",
+            TemporalPrecision::Quarter,
+        ),
+        (
+            "2024Q4",
+            "2024-10-01",
+            "2025-01-01",
+            TemporalPrecision::Quarter,
+        ),
+        (
+            "2024-02",
+            "2024-02-01",
+            "2024-03-01",
+            TemporalPrecision::Month,
+        ),
+        (
+            "2023-02",
+            "2023-02-01",
+            "2023-03-01",
+            TemporalPrecision::Month,
+        ),
+        (
+            "2024-W30",
+            "2024-07-22",
+            "2024-07-29",
+            TemporalPrecision::Week,
+        ),
+        (
+            "2024W30",
+            "2024-07-22",
+            "2024-07-29",
+            TemporalPrecision::Week,
+        ),
+        (
+            "2020-W53",
+            "2020-12-28",
+            "2021-01-04",
+            TemporalPrecision::Week,
+        ),
+        (
+            "2025-W01",
+            "2024-12-30",
+            "2025-01-06",
+            TemporalPrecision::Week,
+        ),
+        (
+            "1900-02",
+            "1900-02-01",
+            "1900-03-01",
+            TemporalPrecision::Month,
+        ),
+        (
+            "2024-07-15",
+            "2024-07-15",
+            "2024-07-16",
+            TemporalPrecision::Day,
+        ),
+        (
+            "20240715",
+            "2024-07-15",
+            "2024-07-16",
+            TemporalPrecision::Day,
+        ),
+        (
+            "2024-W30-3",
+            "2024-07-24",
+            "2024-07-25",
+            TemporalPrecision::Day,
+        ),
+        (
+            "2024W303",
+            "2024-07-24",
+            "2024-07-25",
+            TemporalPrecision::Day,
+        ),
+        (
+            "2024-060",
+            "2024-02-29",
+            "2024-03-01",
+            TemporalPrecision::Day,
+        ),
+        (
+            "2024060",
+            "2024-02-29",
+            "2024-03-01",
+            TemporalPrecision::Day,
+        ),
+        (
+            "2024-366",
+            "2024-12-31",
+            "2025-01-01",
+            TemporalPrecision::Day,
+        ),
+        (
+            "-0001-Q4",
+            "-0001-10-01",
+            "0000-01-01",
+            TemporalPrecision::Quarter,
+        ),
+    ];
+    for (input, start, end, precision) in cases {
+        let bounds = parse_date_bounds(input).unwrap_or_else(|e| panic!("{input}: {e}"));
+        assert_eq!(bounds.precision, precision, "{input}");
+        assert_eq!(bounds.start, parse_date(start).unwrap(), "{input}");
+        assert_eq!(bounds.end, parse_date(end).unwrap(), "{input}");
+        assert!(bounds.start < bounds.end, "{input}");
+    }
+    for invalid in [
+        "",
+        "2024-Q0",
+        "2024-Q5",
+        "2024-13",
+        "202402",
+        "2023-366",
+        "2024-07-15T12:00Z",
+        "+999999",
+        "+999999-Q4",
+        "+999999-12",
+        "+999999-12-31",
+        "+999999-W52",
+        "2023-W53",
+    ] {
+        assert!(
+            parse_date_bounds(invalid).is_err(),
+            "expected error for '{invalid}'"
+        );
+    }
+    // `parse_date` must remain unchanged and reject quarter syntax.
+    assert!(parse_date("2024-Q3").is_err());
+}
+
+#[test]
+fn parse_datetime_bounds_and_functions_handle_precision_offsets_null_and_overflow() {
+    let plus2 = UtcOffset::from_hms(2, 0, 0).unwrap();
+    let cases = [
+        (
+            "2024",
+            UtcOffset::UTC,
+            "2024-01-01T00:00:00Z",
+            "2025-01-01T00:00:00Z",
+            TemporalPrecision::Year,
+        ),
+        (
+            "2024-Q3",
+            plus2,
+            "2024-07-01T00:00:00+02:00",
+            "2024-10-01T00:00:00+02:00",
+            TemporalPrecision::Quarter,
+        ),
+        (
+            "2024-07-15T14Z",
+            UtcOffset::UTC,
+            "2024-07-15T14:00:00Z",
+            "2024-07-15T15:00:00Z",
+            TemporalPrecision::Hour,
+        ),
+        (
+            "2024-07-15T14:30Z",
+            UtcOffset::UTC,
+            "2024-07-15T14:30:00Z",
+            "2024-07-15T14:31:00Z",
+            TemporalPrecision::Minute,
+        ),
+        (
+            "2024-07-15T14:30:05+02:00",
+            UtcOffset::UTC,
+            "2024-07-15T14:30:05+02:00",
+            "2024-07-15T14:30:06+02:00",
+            TemporalPrecision::Second,
+        ),
+        (
+            "2024-07-15T14:30:05.1Z",
+            UtcOffset::UTC,
+            "2024-07-15T14:30:05.1Z",
+            "2024-07-15T14:30:05.2Z",
+            TemporalPrecision::Millisecond,
+        ),
+        (
+            "2024-07-15T14:30:05.1234Z",
+            UtcOffset::UTC,
+            "2024-07-15T14:30:05.1234Z",
+            "2024-07-15T14:30:05.1235Z",
+            TemporalPrecision::Microsecond,
+        ),
+        (
+            "2024-07-15T14:30:05.123456789Z",
+            UtcOffset::UTC,
+            "2024-07-15T14:30:05.123456789Z",
+            "2024-07-15T14:30:05.123456790Z",
+            TemporalPrecision::Nanosecond,
+        ),
+        (
+            "2024-07-15T14:30:05,5Z",
+            UtcOffset::UTC,
+            "2024-07-15T14:30:05.5Z",
+            "2024-07-15T14:30:05.6Z",
+            TemporalPrecision::Millisecond,
+        ),
+        (
+            "2024-07-15T14",
+            UtcOffset::UTC,
+            "2024-07-15T14:00:00Z",
+            "2024-07-15T15:00:00Z",
+            TemporalPrecision::Hour,
+        ),
+        (
+            "2024-07-15T1430",
+            UtcOffset::UTC,
+            "2024-07-15T14:30:00Z",
+            "2024-07-15T14:31:00Z",
+            TemporalPrecision::Minute,
+        ),
+        (
+            "2024-07-15T143005",
+            plus2,
+            "2024-07-15T14:30:05+02:00",
+            "2024-07-15T14:30:06+02:00",
+            TemporalPrecision::Second,
+        ),
+        // Sub-day bounds on +999999-12-31 remain valid when end does not overflow.
+        (
+            "+999999-12-31T10:00:00Z",
+            UtcOffset::UTC,
+            "+999999-12-31T10:00:00Z",
+            "+999999-12-31T10:00:01Z",
+            TemporalPrecision::Second,
+        ),
+        // Explicit input offset overrides default_offset.
+        (
+            "2024-07-15T14:30Z",
+            plus2,
+            "2024-07-15T14:30:00Z",
+            "2024-07-15T14:31:00Z",
+            TemporalPrecision::Minute,
+        ),
+    ];
+    for (input, default_offset, start, end, precision) in cases {
+        let bounds =
+            parse_datetime_bounds(input, default_offset).unwrap_or_else(|e| panic!("{input}: {e}"));
+        assert_eq!(bounds.precision, precision, "{input}");
+        assert_eq!(bounds.start, parse_datetime(start).unwrap(), "{input}");
+        assert_eq!(bounds.end, parse_datetime(end).unwrap(), "{input}");
+        assert!(datetime_cmp(&bounds.start, &bounds.end).is_lt(), "{input}");
+    }
+    for invalid in [
+        "2024-Q3T12:00Z",
+        "2024-02T12:00Z",
+        "2024-07-15T12:00[Europe/Berlin]",
+        "2024-07-15T24:00:00Z",
+        "2024-07-15T12:00:60Z",
+        "2024-07-15T12:00:00.1234567890Z",
+        "+999999-12-31T23:59:59Z",
+        "+999999-12-31T23:59:59-01:00",
+    ] {
+        assert!(
+            parse_datetime_bounds(invalid, UtcOffset::UTC).is_err(),
+            "expected error for '{invalid}'"
+        );
+    }
+    let pin = datetime_from_timestamp(0, 0).unwrap();
+    assert_eq!(
+        evaluate(TemporalFunction::DateBounds, &[Value::Null], pin).unwrap(),
+        Value::Null
+    );
+    assert_eq!(
+        evaluate(
+            TemporalFunction::DateTimeBounds,
+            &[Value::String("2024".into()), Value::Null],
+            pin
+        )
+        .unwrap(),
+        Value::Null
+    );
+    let date_map = evaluate(
+        TemporalFunction::DateBounds,
+        &[Value::String("2024-Q3".into())],
+        pin,
+    )
+    .unwrap();
+    let Value::Map(entries) = date_map else {
+        panic!("expected map");
+    };
+    assert_eq!(entries["start"], date("2024-07-01"));
+    assert_eq!(entries["end"], date("2024-10-01"));
+    assert_eq!(entries["precision"], Value::String("quarter".into()));
+    let Value::Map(dt_from_date) = evaluate(
+        TemporalFunction::DateTimeBounds,
+        &[date("2024-07-01"), Value::String("+02:00".into())],
+        pin,
+    )
+    .unwrap() else {
+        panic!("expected map");
+    };
+    assert_eq!(dt_from_date["start"], datetime("2024-07-01T00:00:00+02:00"));
+    assert_eq!(dt_from_date["end"], datetime("2024-07-02T00:00:00+02:00"));
+    assert_eq!(dt_from_date["precision"], Value::String("day".into()));
+    let Value::Map(dt_from_local) = evaluate(
+        TemporalFunction::DateTimeBounds,
+        &[
+            Value::LocalDateTime(parse_local_datetime("2024-07-01T12:00:00").unwrap()),
+            Value::String("+02:00".into()),
+        ],
+        pin,
+    )
+    .unwrap() else {
+        panic!("expected map");
+    };
+    assert_eq!(
+        dt_from_local["start"],
+        datetime("2024-07-01T12:00:00+02:00")
+    );
+    assert_eq!(
+        dt_from_local["end"],
+        datetime("2024-07-01T12:00:00.000000001+02:00")
+    );
+    assert_eq!(
+        dt_from_local["precision"],
+        Value::String("nanosecond".into())
+    );
+    assert!(evaluate(TemporalFunction::DateTimeBounds, &[Value::Int(42)], pin,).is_err());
+    assert!(evaluate(TemporalFunction::DateBounds, &[Value::Int(42)], pin).is_err());
+    assert!(evaluate(TemporalFunction::DateBounds, &[date("+999999-12-31")], pin,).is_err());
+    assert!(evaluate(
+        TemporalFunction::DateTimeBounds,
+        &[datetime("+999999-12-31T23:59:59.999999999Z")],
+        pin,
+    )
+    .is_err());
+}
+
+#[test]
+fn bounds_reject_non_ascii_tokens_without_panicking() {
+    for invalid in ["202\u{e9}", "2024W1\u{e9}", "20241\u{e9}0"] {
+        assert!(parse_date_bounds(invalid).is_err());
+        assert!(parse_date(invalid).is_err());
+    }
+    for invalid in ["2024-01-01T1\u{e9}0", "2024-01-01T12+1\u{e9}0"] {
+        assert!(parse_datetime_bounds(invalid, UtcOffset::UTC).is_err());
+        assert!(parse_datetime(invalid).is_err());
+    }
+    assert!(evaluate(
+        TemporalFunction::DateTimeBounds,
+        &[
+            Value::String("2024".into()),
+            Value::String("+1\u{e9}0".into())
+        ],
+        now()
+    )
+    .is_err());
+}
+
+#[test]
+fn date_ranges_canonicalize_and_handle_empty_and_unbounded() {
+    use std::ops::Bound::*;
+    let feb = parse_date_bounds("2024-02").unwrap().range().unwrap();
+    let first = parse_date("2024-02-01").unwrap();
+    let leap = parse_date("2024-02-29").unwrap();
+    let march = parse_date("2024-03-01").unwrap();
+    assert_eq!(
+        feb,
+        Range::new(Excluded(first.previous_day().unwrap()), Included(leap)).unwrap()
+    );
+    assert_eq!(feb.bounds(), Some((Included(first), Excluded(march))));
+    assert!(feb.contains(first) && feb.contains(leap) && !feb.contains(march));
+    let all = Range::new(Unbounded, Unbounded).unwrap();
+    let empty = Range::empty();
+    assert_eq!(all.bounds(), Some((Unbounded, Unbounded)));
+    assert_eq!(empty.bounds(), None);
+    assert!(all.contains_range(&feb) && feb.contains_range(&empty));
+    assert!(empty.contains_range(&empty) && !empty.contains_range(&all));
+    assert!(!empty.adjacent(&feb) && !empty.overlaps(&feb));
+    assert_eq!(all.intersection(&feb), feb);
+    let tail = Range::new(Excluded(leap), Unbounded).unwrap();
+    assert!(feb.adjacent(&tail) && tail.adjacent(&feb));
+    assert_eq!(tail.intersection(&feb), empty);
+    assert_eq!(Range::new(Excluded(leap), Excluded(march)).unwrap(), empty);
+    assert!(Range::new(Included(march), Excluded(first)).is_err());
+    assert!(Range::new(Unbounded, Included(Date::MAX)).is_err());
+    assert!(Range::new(Excluded(Date::MAX), Unbounded).is_err());
+    assert_eq!(
+        Range::new(Excluded(Date::MAX), Included(Date::MAX)).unwrap(),
+        empty
+    );
+}
+
+#[test]
+fn timestamp_ranges_preserve_endpoint_inclusivity_and_compare_instants() {
+    use std::ops::Bound::*;
+    let t = parse_local_datetime("2024-02-01T00:00").unwrap();
+    for left_closed in [true, false] {
+        for right_closed in [true, false] {
+            let left = Range::new(
+                Unbounded,
+                if left_closed {
+                    Included(t)
+                } else {
+                    Excluded(t)
+                },
+            )
+            .unwrap();
+            let right = Range::new(
+                if right_closed {
+                    Included(t)
+                } else {
+                    Excluded(t)
+                },
+                Unbounded,
+            )
+            .unwrap();
+            assert_eq!(left.contains(t), left_closed);
+            assert_eq!(right.contains(t), right_closed);
+            assert_eq!(left.adjacent(&right), left_closed != right_closed);
+            assert_eq!(left.overlaps(&right), left_closed && right_closed);
+            assert_eq!(
+                left.intersection(&right).bounds(),
+                (left_closed && right_closed).then_some((Included(t), Included(t)))
+            );
+        }
+    }
+    let hour = parse_datetime_bounds("2024-01-01T00Z", UtcOffset::UTC)
+        .unwrap()
+        .range()
+        .unwrap();
+    let same = parse_datetime_bounds("2024-01-01T08+08:00", UtcOffset::UTC)
+        .unwrap()
+        .range()
+        .unwrap();
+    assert_eq!(hour, same);
+    let start = parse_datetime("2023-12-31T19:00-05:00").unwrap();
+    let end = parse_datetime("2024-01-01T09:00+08:00").unwrap();
+    assert!(hour.contains(start));
+    assert!(!hour.contains(end));
+    assert!(hour.adjacent(&Range::new(Included(end), Unbounded).unwrap()));
+    assert!(datetime_cmp(&start, &parse_datetime("2024-01-01T00Z").unwrap()).is_lt());
+}

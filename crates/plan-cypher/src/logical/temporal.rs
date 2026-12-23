@@ -73,12 +73,26 @@ pub(super) fn fold_constant(expression: ProjectionExpression) -> ProjectionExpre
             }
         }
         ProjectionExpression::PropertyAccess { expression, key } => {
+            let is_bounds_call = matches!(
+                expression.as_ref(),
+                ProjectionExpression::TemporalFunction {
+                    function: temporal::TemporalFunction::DateBounds
+                        | temporal::TemporalFunction::DateTimeBounds,
+                    ..
+                }
+            );
             let expression = fold_constant(*expression);
-            if let ProjectionExpression::Literal(value) = &expression
-                && temporal::is_temporal(value)
-                && let Ok(component) = temporal::component(value, &key)
-            {
-                return ProjectionExpression::Literal(component);
+            if let ProjectionExpression::Literal(value) = &expression {
+                if temporal::is_temporal(value)
+                    && let Ok(component) = temporal::component(value, &key)
+                {
+                    return ProjectionExpression::Literal(component);
+                }
+                if is_bounds_call && let Value::Map(entries) = value {
+                    return ProjectionExpression::Literal(
+                        entries.get(&key).cloned().unwrap_or(Value::Null),
+                    );
+                }
             }
             ProjectionExpression::PropertyAccess {
                 expression: Box::new(expression),

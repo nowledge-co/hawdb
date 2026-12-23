@@ -577,7 +577,7 @@ fn evaluate_scoped<'a>(
         ProjectionExpression::TemporalFunction {
             function,
             arguments,
-        } => temporal::function(*function, arguments, evaluate),
+        } => temporal::function(*function, arguments, evaluate, account, work),
         ProjectionExpression::PropertyAccess { expression, key } => {
             temporal::property(evaluate(expression)?, key, account)
         }

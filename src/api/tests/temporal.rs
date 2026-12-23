@@ -991,3 +991,165 @@ fn clock_reading_timezone_maps_are_not_replayed_from_the_plan_cache() {
     });
     assert_eq!(row["dt"], datetime("2026-10-31T13:00:00+01:00"));
 }
+
+#[test]
+fn fuzzy_date_bounds_fold_cache_by_exact_value_and_prune_source_segments() {
+    let mut db = database();
+    let q1 = params(&[("q", Value::String("2024-Q1".into()))]);
+    let q2 = params(&[("q", Value::String("2024-Q2".into()))]);
+    let q3 = params(&[("q", Value::String("2024-Q3".into()))]);
+    let bad_q = params(&[("q", Value::String("2024-Q5".into()))]);
+    db.query("CREATE (:Event {id: 1, on: date('2024-02-15'), at: datetime('2024-06-10T02:00:00+02:00')})").unwrap();
+    db.query("CREATE (:Event {id: 2, on: date('2024-08-15'), at: datetime('2024-06-10T00:00:00-02:00')})").unwrap();
+    db.query(
+        "CREATE (:Event {id: 3, on: date('2024-10-01'), at: datetime('2024-06-10T03:00:00Z')})",
+    )
+    .unwrap();
+
+    let row = single_row(&mut db, "RETURN date.bounds('2024-Q3') AS b");
+    let Value::Map(bounds) = &row["b"] else {
+        panic!("expected map, got {:?}", row["b"]);
+    };
+    assert_eq!(bounds["start"], date("2024-07-01"));
+    assert_eq!(bounds["end"], date("2024-10-01"));
+    assert_eq!(bounds["precision"], Value::String("quarter".into()));
+
+    let row = single_row_with(&mut db, "RETURN datetime.bounds($q, '+02:00') AS b", &q3);
+    let Value::Map(dt_bounds) = &row["b"] else {
+        panic!("expected map, got {:?}", row["b"]);
+    };
+    assert_eq!(dt_bounds["start"], datetime("2024-07-01T00:00:00+02:00"));
+    assert_eq!(dt_bounds["end"], datetime("2024-10-01T00:00:00+02:00"));
+    assert_eq!(dt_bounds["precision"], Value::String("quarter".into()));
+
+    // Constant-folded WHERE bounds become native PropertyCompare and keep
+    // exact parameter values isolated in the plan cache.
+    let window_query =
+        "MATCH (e:Event) WHERE e.on >= date.bounds($q).start AND e.on < date.bounds($q).end RETURN e.id AS id";
+    let explained = format!(
+        "{:?}",
+        db.explain_query_with_params(window_query, &q3)
+            .unwrap()
+            .physical_plan
+    );
+    assert!(!explained.contains("TemporalFunction"), "{explained}");
+    assert!(explained.contains("PropertyCompare"), "{explained}");
+    let before_q1 = db.plan_cache_stats().unwrap();
+    assert_eq!(ids(&mut db, window_query, &q1), vec![Value::Int(1)]);
+    let after_q1 = db.plan_cache_stats().unwrap();
+    assert_eq!(after_q1.misses, before_q1.misses + 1);
+    assert_eq!(ids(&mut db, window_query, &q2), Vec::<Value>::new());
+    let after_q2 = db.plan_cache_stats().unwrap();
+    assert_eq!(after_q2.misses, after_q1.misses + 1);
+    assert_eq!(ids(&mut db, window_query, &q3), vec![Value::Int(2)]);
+    let after_q3_hit = db.plan_cache_stats().unwrap();
+    assert_eq!(after_q3_hit.hits, after_q2.hits + 1);
+    assert_eq!(ids(&mut db, window_query, &q1), vec![Value::Int(1)]);
+    let after_q1_hit = db.plan_cache_stats().unwrap();
+    assert_eq!(after_q1_hit.hits, after_q3_hit.hits + 1);
+
+    // An invalid first parameter value must not poison folding of later valid ones.
+    let bad_first = "MATCH (e:Event) WHERE e.on >= date.bounds($q).start RETURN e.id AS id";
+    assert!(db.query_with_params(bad_first, &bad_q).is_err());
+    let valid_plan = format!(
+        "{:?}",
+        db.explain_query_with_params(bad_first, &q1)
+            .unwrap()
+            .physical_plan
+    );
+    assert!(!valid_plan.contains("TemporalFunction"), "{valid_plan}");
+    assert!(valid_plan.contains("PropertyCompare"), "{valid_plan}");
+
+    // Persistent Source checkpoint + reopen preserves exact DateTime offset
+    // boundary matches while using per-tag temporal segment zone maps.
+    let path = unique_test_dir("temporal_source_zone_map");
+    {
+        let mut persistent = Database::open(&path).unwrap();
+        persistent
+            .query("CREATE (:Source {id: 's1', on: date('2024-06-10'), at: datetime('2024-06-10T02:00:00+02:00')})")
+            .unwrap();
+        persistent
+            .query("CREATE (:Source {id: 's2', on: date('2024-06-12'), at: datetime('2024-06-10T00:00:00-02:00')})")
+            .unwrap();
+        persistent.checkpoint().unwrap();
+    }
+    let mut reopened = Database::open_with_config(
+        &path,
+        DatabaseConfig {
+            storage_residency_mode: hawdb_storage::config::StorageResidencyMode::OutOfCore,
+            ..DatabaseConfig::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        ids(
+            &mut reopened,
+            "MATCH (s:Source) WHERE s.on = date('2024-06-13') RETURN s.id AS id",
+            &BTreeMap::new()
+        ),
+        Vec::<Value>::new()
+    );
+    assert_eq!(
+        ids(
+            &mut reopened,
+            "MATCH (s:Source) WHERE s.at > datetime('2024-06-10T00:00:00Z') RETURN s.id AS id",
+            &BTreeMap::new()
+        ),
+        vec![Value::String("s1".into()), Value::String("s2".into())]
+    );
+    assert_eq!(
+        ids(
+            &mut reopened,
+            "MATCH (s:Source) WHERE s.at < datetime('2024-06-10T02:00:00Z') RETURN s.id AS id",
+            &BTreeMap::new()
+        ),
+        vec![Value::String("s1".into()), Value::String("s2".into())]
+    );
+    assert_eq!(
+        ids(
+            &mut reopened,
+            "MATCH (s:Source) WHERE s.at > datetime('2024-06-10T02:00:00Z') RETURN s.id AS id",
+            &BTreeMap::new()
+        ),
+        Vec::<Value>::new()
+    );
+    // Equal-UTC distinct-offset tie-breaking: +02:00 sorts after Z at the same
+    // UTC instant, and -02:00 sorts before Z.
+    assert_eq!(
+        ids(
+            &mut reopened,
+            "MATCH (s:Source) WHERE s.at > datetime('2024-06-10T02:00:00+02:00') RETURN s.id AS id",
+            &BTreeMap::new()
+        ),
+        vec![Value::String("s2".into())]
+    );
+    assert_eq!(
+        ids(
+            &mut reopened,
+            "MATCH (s:Source) WHERE s.at < datetime('2024-06-10T00:00:00-02:00') RETURN s.id AS id",
+            &BTreeMap::new()
+        ),
+        vec![Value::String("s1".into())]
+    );
+}
+
+#[test]
+fn bounds_reject_non_ascii_tokens_in_parameters() {
+    let mut db = database();
+    for (expression, input) in [
+        ("date.bounds($q)", "202\u{e9}"),
+        ("datetime.bounds($q)", "2024-01-01T1\u{e9}0"),
+        ("datetime.bounds($q)", "2024-01-01T12+1\u{e9}0"),
+        ("datetime.bounds('2024', $q)", "+1\u{e9}0"),
+    ] {
+        let query = format!("MATCH (x:One) RETURN {expression} AS b");
+        let args = params(&[("q", Value::String(input.into()))]);
+        let error = db.query_with_params(&query, &args).unwrap_err();
+        assert!(
+            matches!(&error, HawDBError::Execution(message) if message.contains(input)),
+            "{query}: {error}"
+        );
+    }
+    let row = single_row(&mut db, "RETURN date.bounds('2024-02').end AS last");
+    assert_eq!(row["last"], date("2024-03-01"));
+}

@@ -20,6 +20,8 @@ pub(super) fn function<'a>(
     function: hawdb_core::TemporalFunction,
     arguments: &'a [ProjectionExpression],
     evaluate: impl Fn(&'a ProjectionExpression) -> Result<ProjectedValue<'a>>,
+    account: Option<&QueryMemoryAccount>,
+    work: &ListWork,
 ) -> Result<ProjectedValue<'a>> {
     let mut values = Vec::with_capacity(arguments.len());
     for argument in arguments {
@@ -29,15 +31,40 @@ pub(super) fn function<'a>(
         }
         values.push(value);
     }
-    // Arguments are scalars, strings or small maps; the result is inline
-    // apart from a boxed duration, which is charged once the value is owned.
+    // Arguments are scalars, strings or small maps; map results (e.g.
+    // `date.bounds`/`datetime.bounds`) and boxed durations are charged below.
     let owned = values
         .into_iter()
         .map(ProjectedValue::into_owned)
         .collect::<Vec<_>>();
-    hawdb_core::temporal::evaluate(function, &owned, hawdb_core::temporal::statement_now())
-        .map(ProjectedValue::scalar)
-        .map_err(HawDBError::from_execution_error)
+    let result =
+        hawdb_core::temporal::evaluate(function, &owned, hawdb_core::temporal::statement_now())
+            .map_err(HawDBError::from_execution_error)?;
+    match result {
+        Value::Map(map) => charge_map(map, account, work),
+        other => Ok(ProjectedValue::scalar(other)),
+    }
+}
+
+fn charge_map<'a>(
+    map: std::collections::BTreeMap<String, Value>,
+    account: Option<&QueryMemoryAccount>,
+    work: &ListWork,
+) -> Result<ProjectedValue<'a>> {
+    let bytes = map_memory_bytes(&map).saturating_add(std::mem::size_of::<Value>());
+    match account {
+        Some(account) => {
+            let allocation = account.reserve(bytes)?;
+            Ok(ProjectedValue {
+                value: Cow::Owned(Value::Map(map)),
+                _allocation: Some(allocation),
+            })
+        }
+        None => {
+            work.charge_unaccounted(bytes)?;
+            Ok(ProjectedValue::scalar(Value::Map(map)))
+        }
+    }
 }
 
 /// `value.key`: a temporal component, a map entry, or NULL for NULL.
@@ -92,18 +119,5 @@ pub(super) fn map_literal<'a>(
     for (key, value) in entries {
         map.insert(key.clone(), evaluate(value)?.into_owned());
     }
-    let bytes = map_memory_bytes(&map).saturating_add(std::mem::size_of::<Value>());
-    match account {
-        Some(account) => {
-            let allocation = account.reserve(bytes)?;
-            Ok(ProjectedValue {
-                value: Cow::Owned(Value::Map(map)),
-                _allocation: Some(allocation),
-            })
-        }
-        None => {
-            work.charge_unaccounted(bytes)?;
-            Ok(ProjectedValue::scalar(Value::Map(map)))
-        }
-    }
+    charge_map(map, account, work)
 }

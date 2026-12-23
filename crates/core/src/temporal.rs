@@ -21,11 +21,13 @@
 //! openCypher requires: one month or one day has no fixed length.
 
 mod arithmetic;
+mod bounds;
 pub mod codec;
 mod component;
 mod construct;
 mod format;
 mod parse;
+mod range;
 mod text;
 pub use text::{parse_metadata_millis, parse_rfc3339_millis};
 
@@ -46,12 +48,14 @@ use crate::Value;
 
 use arithmetic::between;
 pub use arithmetic::{arithmetic, truncate, TemporalArithmeticOp};
+pub use bounds::{parse_date_bounds, parse_datetime_bounds, TemporalBounds, TemporalPrecision};
 pub use component::component;
 pub use construct::{construct, from_epoch, from_epoch_millis};
 pub use format::{format_date, format_datetime, format_local_datetime, format_local_time};
 pub use parse::{
     parse_date, parse_datetime, parse_duration, parse_local_datetime, parse_local_time,
 };
+pub use range::{Range, RangeElement};
 
 pub(crate) const NANOS_PER_SECOND: i128 = 1_000_000_000;
 pub(crate) const SECONDS_PER_DAY: i128 = 86_400;
@@ -222,6 +226,10 @@ pub enum TemporalFunction {
     DurationInSeconds,
     /// `date.truncate(unit, value)` and its siblings.
     Truncate(TemporalKind),
+    /// `date.bounds(x)` -> `{start, end, precision}` half-open interval.
+    DateBounds,
+    /// `datetime.bounds(x[, timezone])` -> `{start, end, precision}` half-open interval.
+    DateTimeBounds,
     /// `datetime.fromepoch(seconds, nanoseconds)`.
     DateTimeFromEpoch,
     /// `datetime.fromepochmillis(milliseconds)`.
@@ -237,7 +245,7 @@ const KINDS: [TemporalKind; 4] = [
 
 impl TemporalFunction {
     /// Every function, for parser dispatch and exhaustive tests.
-    pub const ALL: [Self; 15] = [
+    pub const ALL: [Self; 17] = [
         Self::Construct(TemporalKind::Date),
         Self::Construct(TemporalKind::LocalTime),
         Self::Construct(TemporalKind::LocalDateTime),
@@ -251,6 +259,8 @@ impl TemporalFunction {
         Self::Truncate(TemporalKind::LocalTime),
         Self::Truncate(TemporalKind::LocalDateTime),
         Self::Truncate(TemporalKind::DateTime),
+        Self::DateBounds,
+        Self::DateTimeBounds,
         Self::DateTimeFromEpoch,
         Self::DateTimeFromEpochMillis,
     ];
@@ -287,6 +297,8 @@ impl TemporalFunction {
             Self::DurationInDays => ("duration", Some("inDays")),
             Self::DurationInSeconds => ("duration", Some("inSeconds")),
             Self::Truncate(kind) => (kind.function_name(), Some("truncate")),
+            Self::DateBounds => ("date", Some("bounds")),
+            Self::DateTimeBounds => ("datetime", Some("bounds")),
             Self::DateTimeFromEpoch => ("datetime", Some("fromepoch")),
             Self::DateTimeFromEpochMillis => ("datetime", Some("fromepochmillis")),
         }
@@ -304,7 +316,8 @@ impl TemporalFunction {
     pub const fn arity(self) -> (usize, usize) {
         match self {
             Self::Construct(_) => (0, 1),
-            Self::Duration | Self::DateTimeFromEpochMillis => (1, 1),
+            Self::Duration | Self::DateBounds | Self::DateTimeFromEpochMillis => (1, 1),
+            Self::DateTimeBounds => (1, 2),
             Self::DurationBetween
             | Self::DurationInMonths
             | Self::DurationInDays
@@ -376,6 +389,10 @@ pub fn evaluate(
                 )));
             };
             truncate(kind, unit, &arguments[1])
+        }
+        TemporalFunction::DateBounds => bounds::evaluate_date_bounds(&arguments[0]),
+        TemporalFunction::DateTimeBounds => {
+            bounds::evaluate_datetime_bounds(&arguments[0], arguments.get(1))
         }
         TemporalFunction::DateTimeFromEpoch => match (&arguments[0], &arguments[1]) {
             (Value::Int(seconds), Value::Int(nanos)) => from_epoch(*seconds, *nanos),
