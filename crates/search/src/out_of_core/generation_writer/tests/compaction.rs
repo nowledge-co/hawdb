@@ -2725,3 +2725,86 @@ fn off_lease_cleanup_preserves_live_reader_pin_and_synced_selector_closure() {
     drop(reader);
     fs::remove_dir_all(root).unwrap();
 }
+
+#[test]
+fn tiered_size_ratio_cross_level_window_len_ge_3_publishes_cleanly() {
+    // Regression test for hawdb#2587: #2577 added choose_tiered_size_ratio_run
+    // which can select contiguous cross-level windows with len >= 3, while
+    // publication.rs still rejected cross-level selections whenever
+    // segment_count != 2.
+    let root = append_only_root("tiered_cross_level_pub_2587", 3);
+    let compact_fan3 = |root: &Path| {
+        let reader = SearchOutOfCoreReader::open(root).unwrap();
+        let p = SearchOutOfCoreSegmentCompactionPolicy::new(
+            NonZeroUsize::new(3).unwrap(),
+            NonZeroU64::new(256 * 1024 * 1024).unwrap(),
+        )
+        .unwrap()
+        .with_max_merge_segments(NonZeroUsize::new(3).unwrap())
+        .unwrap()
+        .with_crisis_segment_count(NonZeroUsize::new(64).unwrap());
+        SearchOutOfCoreGenerationWriter::compact_segments(&reader, p, Default::default())
+            .unwrap()
+            .unwrap();
+    };
+    let mut next_doc = 3usize;
+    let append_n = |next_doc: &mut usize, n: usize| {
+        for _ in 0..n {
+            append(&root, *next_doc);
+            *next_doc += 1;
+        }
+    };
+    // Build [L2, L1, L1, L0, L0, L0] using only real appends and fan-in-3 merges.
+    compact_fan3(&root); // [L1]
+    append_n(&mut next_doc, 3);
+    compact_fan3(&root); // [L1, L1]
+    append_n(&mut next_doc, 3);
+    compact_fan3(&root); // [L1, L1, L1]
+    compact_fan3(&root); // [L2]
+    append_n(&mut next_doc, 3);
+    compact_fan3(&root); // [L2, L1]
+    append_n(&mut next_doc, 3);
+    compact_fan3(&root); // [L2, L1, L1]
+    append_n(&mut next_doc, 3); // [L2, L1, L1, L0, L0, L0]
+
+    let reader = SearchOutOfCoreReader::open(&root).unwrap();
+    let levels: Vec<u32> = reader.manifest.segments.iter().map(|s| s.level).collect();
+    assert_eq!(levels, vec![2, 1, 1, 0, 0, 0]);
+    let before = reader.hydrate_documents(&ids(next_doc)).unwrap().documents;
+    let before_digest = reader.manifest.documents_digest;
+
+    // level_fan_in=4 ensures choose_run finds no run; tiered_trigger=6 matches.
+    let tiered_policy = SearchOutOfCoreSegmentCompactionPolicy::new(
+        NonZeroUsize::new(4).unwrap(),
+        NonZeroU64::new(256 * 1024 * 1024).unwrap(),
+    )
+    .unwrap()
+    .with_level_size_ratio(NonZeroU64::new(2).unwrap())
+    .unwrap()
+    .with_crisis_segment_count(NonZeroUsize::new(8).unwrap());
+    let report = SearchOutOfCoreGenerationWriter::compact_segments(
+        &reader,
+        tiered_policy,
+        Default::default(),
+    )
+    .unwrap()
+    .expect("tiered cross-level window should be selected");
+    assert!(
+        report.source_segment_count() >= 3,
+        "expected cross-level window len >= 3, got {}",
+        report.source_segment_count()
+    );
+    let compacted = SearchOutOfCoreReader::open(&root).unwrap();
+    assert_eq!(compacted.manifest.documents_digest, before_digest);
+    assert_eq!(
+        compacted
+            .hydrate_documents(&ids(next_doc))
+            .unwrap()
+            .documents,
+        before
+    );
+    assert_eq!(compacted.manifest.segments.len(), 1);
+    assert_eq!(compacted.manifest.segments[0].level, 3);
+    drop((reader, compacted));
+    fs::remove_dir_all(root).unwrap();
+}
