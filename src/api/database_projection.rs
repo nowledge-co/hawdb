@@ -53,6 +53,27 @@ impl Database {
         })
     }
 
+    pub fn search_projection_relationship_changefeed_status(
+        &self,
+    ) -> Result<hawdb_storage::projection::SearchProjectionRelationshipChangefeedStatus> {
+        Ok(self
+            .runtime
+            .get()?
+            .store
+            .search_projection_relationship_changefeed_status())
+    }
+
+    pub fn search_projection_relationship_changes_after(
+        &self,
+        after_commit_epoch: u64,
+    ) -> Result<Option<Vec<hawdb_storage::projection::SearchProjectionRelationshipChange>>> {
+        Ok(self
+            .runtime
+            .get()?
+            .store
+            .search_projection_relationship_changes_after(after_commit_epoch))
+    }
+
     pub fn search_projection_changefeed_readiness(
         &self,
         search_index: &SearchIndex,

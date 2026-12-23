@@ -754,6 +754,7 @@ SYSTEM_TABLE_NOTES: dict[str, str] = {
     "system.graph_statistics": "Stored graph label and relationship count statistics.",
     "system.projected_graphs": "Active in-memory CSR/CSC projected graphs for analytics.",
     "system.search_projection_changefeed": "Search projection changefeed lag and generation status.",
+    "system.search_projection_relationship_changefeed": "Optional v2 relationship search projection changefeed status.",
     "system.plan_cache": "Plan cache entry counts, hits, misses, bypasses, evictions, and charged bytes.",
     "system.slow_queries": "Recent queries exceeding `slow_query_log_threshold_micros`.",
     "system.statement_summary": "Aggregated execution and latency summaries by normalized statement.",

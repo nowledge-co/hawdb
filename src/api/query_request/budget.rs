@@ -147,6 +147,41 @@ impl<S: crate::executor::ExecutionStore> BudgetedReadSnapshot<S> {
     }
 }
 
+impl BudgetedReadSnapshot {
+    pub fn rebind_relationship_search_hits(
+        &mut self,
+        hits: &[crate::search::SearchHit],
+        access_control: Option<&crate::QueryAccessControlContext>,
+        max_rows: usize,
+    ) -> Result<crate::RelationshipSearchRebindOutput> {
+        if max_rows == 0 {
+            return Err(HawDBError::Execution(
+                "relationship search rebind requires max_rows greater than zero".into(),
+            ));
+        }
+        let remaining = self.remaining_limits();
+        let remaining_rows = remaining.max_rows.unwrap_or(max_rows);
+        if remaining_rows == 0 {
+            return Err(HawDBError::read_budget_exceeded(
+                ReadBudgetResource::Rows,
+                self.budget.max_rows,
+                "bounded read snapshot exhausted max_rows",
+            ));
+        }
+        let effective_max_rows = max_rows.min(remaining_rows);
+        let output = self
+            .transaction
+            .rebind_relationship_search_hits_with_limits(
+                hits,
+                access_control,
+                effective_max_rows,
+                remaining.max_payload_bytes,
+            )?;
+        self.consume_output(output.hits.len(), output.report.output_payload_bytes)?;
+        Ok(output)
+    }
+}
+
 impl<S: crate::executor::ExecutionStore + hawdb_system_sql::SystemSqlStore>
     BudgetedReadSnapshot<S>
 {

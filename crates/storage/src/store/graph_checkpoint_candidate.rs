@@ -495,6 +495,14 @@ impl GraphStore {
             source.search_projection_change_log_start_epoch;
         self.search_projection_change_log_retained_bytes =
             source.search_projection_change_log_retained_bytes;
+        self.capture_relationship_search_changes = source.capture_relationship_search_changes;
+        self.relationship_change_capture_limits = source.relationship_change_capture_limits;
+        self.search_projection_relationship_changes =
+            source.search_projection_relationship_changes.clone();
+        self.search_projection_relationship_change_log_start_epoch =
+            source.search_projection_relationship_change_log_start_epoch;
+        self.search_projection_relationship_change_log_retained_bytes =
+            source.search_projection_relationship_change_log_retained_bytes;
         self.checkpoint_statistics = source.checkpoint_statistics.clone();
         self.advanced_statistics_dirty = source.advanced_statistics_dirty;
         self.statistics_recomputes = Arc::clone(&source.statistics_recomputes);

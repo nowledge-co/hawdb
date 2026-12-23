@@ -168,6 +168,12 @@ pub struct DatabaseConfig {
     pub max_search_projection_change_log_bytes: Option<usize>,
     pub search_projection_relational_change_limits:
         hawdb_storage::relational::RelationalPrimaryKeyChangeCaptureLimits,
+    /// Opt-in capture of relationship mutation identities for the optional v2
+    /// edge search projection changefeed. Off by default.
+    pub capture_relationship_search_changes: bool,
+    /// Per-commit key and byte limits for optional v2 relationship change capture.
+    pub relationship_change_capture_limits:
+        hawdb_storage::projection::RelationshipChangeCaptureLimits,
     /// Maximum entries per graph physical-plan, parameter-binding-template,
     /// or relational SQL-template cache.
     pub max_plan_cache_entries: Option<usize>,
@@ -291,6 +297,8 @@ impl DatabaseConfig {
             checkpoint_generation_retention: self.checkpoint_generation_retention,
             checkpoint_block_mode: self.checkpoint_block_mode,
             relational_only_v9_recovery: self.relational_only_v9_recovery,
+            capture_relationship_search_changes: self.capture_relationship_search_changes,
+            relationship_change_capture_limits: self.relationship_change_capture_limits,
         }
     }
 }
@@ -364,6 +372,8 @@ impl Default for DatabaseConfig {
                 DEFAULT_SEARCH_PROJECTION_CHANGE_LOG_MAX_BYTES,
             ),
             search_projection_relational_change_limits: Default::default(),
+            capture_relationship_search_changes: false,
+            relationship_change_capture_limits: Default::default(),
             max_plan_cache_entries: Some(DEFAULT_PLAN_CACHE_MAX_ENTRIES),
             max_parameter_binding_cache_bytes: 16 * 1024 * 1024,
             max_physical_plan_cache_bytes: 16 * 1024 * 1024,

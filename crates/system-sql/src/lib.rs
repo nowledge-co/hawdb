@@ -39,7 +39,10 @@ use hawdb_sql::{
 use hawdb_storage::{
     append_table::{AppendOrderMode, AppendState, AppendStorageResidencyReport},
     config::{RelationalIndexMode, StorageResidencyMode},
-    projection::{ProjectedGraphStatus, SearchProjectionChangefeedStatus},
+    projection::{
+        ProjectedGraphStatus, SearchProjectionChangefeedStatus,
+        SearchProjectionRelationshipChangefeedStatus,
+    },
     relational::{
         RelationalColumnDefault, RelationalComparisonOp, RelationalPredicate, RelationalScalarType,
         RelationalState, RelationalTableSchema, RelationalValue,
@@ -173,6 +176,9 @@ pub trait SystemSqlStore {
     fn statistics(&self, catalog: &Catalog) -> GraphStatistics;
     fn projected_graph_statuses(&self) -> Vec<ProjectedGraphStatus>;
     fn search_projection_changefeed_status(&self) -> SearchProjectionChangefeedStatus;
+    fn search_projection_relationship_changefeed_status(
+        &self,
+    ) -> SearchProjectionRelationshipChangefeedStatus;
 }
 
 #[doc(hidden)]
@@ -252,6 +258,7 @@ enum SystemTable {
     GraphStatistics,
     ProjectedGraphs,
     SearchProjectionChangefeed,
+    SearchProjectionRelationshipChangefeed,
     PlanCache,
     SlowQueries,
     StatementSummary,
@@ -798,6 +805,13 @@ fn execute_system_table_scan<Store: SystemSqlStore>(
         }
         SystemTable::SearchProjectionChangefeed => {
             search_projection_changefeed_rows(context.store.search_projection_changefeed_status())
+        }
+        SystemTable::SearchProjectionRelationshipChangefeed => {
+            search_projection_relationship_changefeed_rows(
+                context
+                    .store
+                    .search_projection_relationship_changefeed_status(),
+            )
         }
         SystemTable::PlanCache => plan_cache_rows(context.plan_cache_stats),
         SystemTable::SlowQueries => slow_query_rows(context.slow_queries),
@@ -2218,6 +2232,65 @@ fn search_projection_changefeed_rows(status: SearchProjectionChangefeedStatus) -
     ])]
 }
 
+fn search_projection_relationship_changefeed_rows(
+    status: SearchProjectionRelationshipChangefeedStatus,
+) -> Vec<Row> {
+    vec![BTreeMap::from([
+        ("enabled".to_string(), Value::Bool(status.enabled)),
+        (
+            "graph_commit_epoch".to_string(),
+            u64_value(status.graph_commit_epoch),
+        ),
+        (
+            "resume_floor_commit_epoch".to_string(),
+            u64_value(status.resume_floor_commit_epoch),
+        ),
+        (
+            "oldest_retained_mutation_id".to_string(),
+            option_u64_value(
+                status
+                    .oldest_retained_mutation_id
+                    .map(|id| id.commit_epoch()),
+            ),
+        ),
+        (
+            "newest_retained_mutation_id".to_string(),
+            option_u64_value(
+                status
+                    .newest_retained_mutation_id
+                    .map(|id| id.commit_epoch()),
+            ),
+        ),
+        (
+            "first_rebuild_required_mutation_id".to_string(),
+            option_u64_value(
+                status
+                    .first_rebuild_required_mutation_id
+                    .map(|id| id.commit_epoch()),
+            ),
+        ),
+        (
+            "retained_mutation_count".to_string(),
+            usize_value(status.retained_mutation_count),
+        ),
+        (
+            "retained_bytes".to_string(),
+            usize_value(status.retained_bytes),
+        ),
+        (
+            "max_retained_bytes".to_string(),
+            status
+                .max_retained_bytes
+                .map(usize_value)
+                .unwrap_or(Value::Null),
+        ),
+        (
+            "restart_recoverable".to_string(),
+            Value::Bool(status.restart_recoverable),
+        ),
+    ])]
+}
+
 fn optional_string_value(value: Option<&str>) -> Value {
     value
         .map(|value| Value::String(value.to_string()))
@@ -2592,6 +2665,9 @@ fn system_table(select: &SelectStatement) -> Result<SystemTable> {
         (Some("system"), "search_projection_changefeed") => {
             Ok(SystemTable::SearchProjectionChangefeed)
         }
+        (Some("system"), "search_projection_relationship_changefeed") => {
+            Ok(SystemTable::SearchProjectionRelationshipChangefeed)
+        }
         (Some("system"), "plan_cache") => Ok(SystemTable::PlanCache),
         (Some("system"), "slow_queries") => Ok(SystemTable::SlowQueries),
         (Some("system"), "statement_summary") => Ok(SystemTable::StatementSummary),
@@ -2666,6 +2742,9 @@ fn validate_column(table: SystemTable, column: &SqlColumnRef) -> Result<()> {
             SystemTable::GraphStatistics => "graph_statistics",
             SystemTable::ProjectedGraphs => "projected_graphs",
             SystemTable::SearchProjectionChangefeed => "search_projection_changefeed",
+            SystemTable::SearchProjectionRelationshipChangefeed => {
+                "search_projection_relationship_changefeed"
+            }
             SystemTable::PlanCache => "plan_cache",
             SystemTable::SlowQueries => "slow_queries",
             SystemTable::StatementSummary => "statement_summary",
@@ -2792,6 +2871,18 @@ fn table_columns(table: SystemTable) -> &'static [&'static str] {
             "oldest_retained_mutation_id",
             "newest_retained_mutation_id",
             "retained_mutation_count",
+            "restart_recoverable",
+        ],
+        SystemTable::SearchProjectionRelationshipChangefeed => &[
+            "enabled",
+            "graph_commit_epoch",
+            "resume_floor_commit_epoch",
+            "oldest_retained_mutation_id",
+            "newest_retained_mutation_id",
+            "first_rebuild_required_mutation_id",
+            "retained_mutation_count",
+            "retained_bytes",
+            "max_retained_bytes",
             "restart_recoverable",
         ],
         SystemTable::PlanCache => &["metric", "value"],
@@ -3047,6 +3138,23 @@ mod tests {
 
         fn search_projection_changefeed_status(&self) -> SearchProjectionChangefeedStatus {
             SearchProjectionChangefeedStatus {
+                graph_commit_epoch: 0,
+                resume_floor_commit_epoch: 0,
+                oldest_retained_mutation_id: None,
+                newest_retained_mutation_id: None,
+                first_rebuild_required_mutation_id: None,
+                retained_mutation_count: 0,
+                retained_bytes: 0,
+                max_retained_bytes: None,
+                restart_recoverable: true,
+            }
+        }
+
+        fn search_projection_relationship_changefeed_status(
+            &self,
+        ) -> SearchProjectionRelationshipChangefeedStatus {
+            SearchProjectionRelationshipChangefeedStatus {
+                enabled: false,
                 graph_commit_epoch: 0,
                 resume_floor_commit_epoch: 0,
                 oldest_retained_mutation_id: None,
@@ -3544,6 +3652,74 @@ mod tests {
                 ),
             ])]
         );
+    }
+
+    #[test]
+    fn relationship_changefeed_view_exposes_ten_columns_without_changing_legacy_view() {
+        let store = TestStore;
+        let catalog = Catalog::default();
+        let relational_state = RelationalState::default();
+        let append_state = AppendState::default();
+        let plan_cache_stats = PlanCacheStats {
+            max_bytes: None,
+            max_entry_bytes: None,
+            charged_bytes: None,
+            rejected_admissions: 0,
+            max_entries: None,
+            entries: 0,
+            hits: 0,
+            misses: 0,
+            admissions: 0,
+            disabled_misses: 0,
+            bypasses: 0,
+            evictions: 0,
+            memory_pressure_events: 0,
+        };
+        let context = SystemSqlContext {
+            catalog: &catalog,
+            store: &store,
+            relational_state: &relational_state,
+            append_state: &append_state,
+            runtime: default_runtime(),
+            plan_cache_stats: &plan_cache_stats,
+            slow_queries: &[],
+            statement_summaries: &[],
+        };
+
+        let legacy = query_sql(
+            "SELECT * FROM system.search_projection_changefeed",
+            None,
+            None,
+            &context,
+        )
+        .unwrap();
+        assert_eq!(legacy.rows.schema().columns().len(), 6);
+        assert_eq!(legacy.rows.len(), 1);
+
+        let rel = query_sql(
+            "SELECT * FROM system.search_projection_relationship_changefeed",
+            None,
+            None,
+            &context,
+        )
+        .unwrap();
+        assert_eq!(
+            rel.rows.schema().columns(),
+            &[
+                "enabled",
+                "graph_commit_epoch",
+                "resume_floor_commit_epoch",
+                "oldest_retained_mutation_id",
+                "newest_retained_mutation_id",
+                "first_rebuild_required_mutation_id",
+                "retained_mutation_count",
+                "retained_bytes",
+                "max_retained_bytes",
+                "restart_recoverable",
+            ]
+        );
+        assert_eq!(rel.rows.len(), 1);
+        assert_eq!(rel.rows[0].get("enabled"), Some(&Value::Bool(false)));
     }
 }
 

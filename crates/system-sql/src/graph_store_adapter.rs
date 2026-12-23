@@ -45,4 +45,10 @@ impl crate::SystemSqlStore for GraphStore {
     ) -> hawdb_storage::projection::SearchProjectionChangefeedStatus {
         GraphStore::search_projection_changefeed_status(self)
     }
+
+    fn search_projection_relationship_changefeed_status(
+        &self,
+    ) -> hawdb_storage::projection::SearchProjectionRelationshipChangefeedStatus {
+        GraphStore::search_projection_relationship_changefeed_status(self)
+    }
 }

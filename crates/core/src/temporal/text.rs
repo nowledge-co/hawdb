@@ -22,6 +22,11 @@ pub fn parse_metadata_millis(text: &str) -> Option<i64> {
     if let Some(millis) = parse_rfc3339_millis(text) {
         return Some(millis);
     }
+    // Accept PostgreSQL-compatible TIMESTAMPTZ forms outside RFC 3339 (such as
+    // sub-minute offsets `±HH:MM:SS` or extended years `4714 BC .. 294276 AD`).
+    if let Ok(value) = super::parse_datetime(text) {
+        return Some(epoch_millis(value));
+    }
     // Legacy strftime parsing skips whitespace before numeric fields, permits
     // unpadded years, and permits zero whitespace between the date and clock.
     // Keep that grammar separate from the strict Cypher/SQL constructors.

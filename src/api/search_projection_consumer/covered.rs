@@ -250,7 +250,30 @@ impl Database {
         mapper: ProjectionMappingFunction,
         scope: crate::ProjectionSourceScope,
     ) -> CatchUpResult<ProjectionConsumerStagingSession<'consumer>> {
-        let scope_bytes = scope.retained_bytes();
+        self.begin_search_projection_consumer_catch_up_with_relationship_domains(
+            consumer,
+            config,
+            mapper,
+            scope,
+            &[],
+        )
+    }
+
+    pub(super) fn begin_search_projection_consumer_catch_up_with_relationship_domains<'consumer>(
+        &mut self,
+        consumer: &'consumer SearchProjectionConsumer,
+        config: ProjectionConsumerCatchUpConfig,
+        mapper: ProjectionMappingFunction,
+        scope: crate::ProjectionSourceScope,
+        relationship_types: &[String],
+    ) -> CatchUpResult<ProjectionConsumerStagingSession<'consumer>> {
+        let rel_bytes = relationship_types.iter().fold(
+            relationship_types
+                .len()
+                .saturating_mul(std::mem::size_of::<String>()),
+            |bytes, name| bytes.saturating_add(name.len()),
+        );
+        let scope_bytes = scope.retained_bytes().saturating_add(rel_bytes);
         if scope_bytes > config.reads.dependency_bytes.get() {
             return Err(
                 ProjectionFeedError::BudgetExceeded(crate::ProjectionFeedResource::Bytes).into(),
@@ -284,6 +307,7 @@ impl Database {
         let mut source =
             self.begin_prepared_projection_feed(config.after_epoch, config.reads, config.feed)?;
         source.record_source_scope(&scope)?;
+        source.record_relationship_domains(relationship_types)?;
         config.build.source_graph_commit_epoch = Some(source.source_epoch());
         // Source mappings materialize query results as well as build state.
         // Preserve the separate result admission instead of treating the

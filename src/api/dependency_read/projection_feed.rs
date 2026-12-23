@@ -135,6 +135,20 @@ impl PreparedProjectionFeed {
         Ok(())
     }
 
+    pub(in crate::api) fn record_relationship_domains(
+        &mut self,
+        relationship_types: &[String],
+    ) -> Result<()> {
+        for rel_type in relationship_types {
+            self.prepared
+                .dependencies
+                .graph
+                .record(VersionKey::ReadRelationshipDomain(Some(rel_type.clone())))
+                .map_err(HawDBError::from_execution_error)?;
+        }
+        Ok(())
+    }
+
     pub(super) fn into_completed_read(
         self,
     ) -> std::result::Result<PreparedRead, ProjectionFeedError> {

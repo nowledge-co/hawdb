@@ -89,6 +89,38 @@ pub(crate) fn encode_checkpoint_body_with_work_context<'a>(
             relational_changes,
         ))?;
     }
+    if has_relationship_search_projection_section(image) {
+        validate_search_projection_relationship_checkpoint_changes(
+            image.search_projection_relationship_change_log_start_epoch,
+            image.commit_epoch,
+            image.search_projection_relationship_changes.iter(),
+        )?;
+        body.write(format_args!(
+            "search_projection_relationship_change_log_start_epoch\t{}\n",
+            image.search_projection_relationship_change_log_start_epoch
+        ))?;
+        for change in image.search_projection_relationship_changes {
+            let kind = encode_relationship_search_projection_change_kind(&change.changes);
+            let (upserts, deletes) = match &change.changes {
+                RelationshipChangeCapture::Captured {
+                    upsert_rel_ids,
+                    delete_rel_document_ids,
+                    ..
+                } => (
+                    upsert_rel_ids.as_slice(),
+                    delete_rel_document_ids.as_slice(),
+                ),
+                RelationshipChangeCapture::RequiresRebuild { .. } => (&[][..], &[][..]),
+            };
+            body.write(format_args!(
+                "search_projection_relationship_change\t{}\t{}\t{}\t{}\n",
+                change.commit_epoch,
+                kind,
+                encode_u64_vec(upserts.iter().copied())?,
+                encode_string_vec(deletes)?,
+            ))?;
+        }
+    }
     for label in image.catalog.labels() {
         if !label.name.is_empty() {
             body.write(format_args!(

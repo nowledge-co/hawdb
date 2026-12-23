@@ -195,6 +195,11 @@ pub struct WalReplayConfig {
     /// relational artifacts, and WAL integrity and replaying non-graph WAL
     /// records in memory. Requires read-only open with `RecoveryMode::Strict`.
     pub relational_only_v9_recovery: bool,
+    /// Opt-in capture of relationship mutation identities for the optional v2
+    /// edge search projection changefeed. Off by default.
+    pub capture_relationship_search_changes: bool,
+    /// Per-commit key and byte limits for optional v2 relationship change capture.
+    pub relationship_change_capture_limits: crate::projection::RelationshipChangeCaptureLimits,
 }
 
 impl Default for WalReplayConfig {
@@ -224,6 +229,9 @@ impl Default for WalReplayConfig {
             checkpoint_generation_retention: CheckpointGenerationRetention::default(),
             checkpoint_block_mode: CheckpointBlockMode::default(),
             relational_only_v9_recovery: false,
+            capture_relationship_search_changes: false,
+            relationship_change_capture_limits:
+                crate::projection::RelationshipChangeCaptureLimits::default(),
         }
     }
 }

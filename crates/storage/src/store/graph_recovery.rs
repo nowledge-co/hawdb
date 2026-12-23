@@ -293,11 +293,17 @@ impl GraphStore {
             &ops,
             None,
         )?;
+        let staged_relationship_change = self.prepare_relationship_search_changes_for_ops(
+            &working_catalog,
+            target_commit_epoch,
+            &ops,
+        )?;
         // The mapping is durable before the WAL batch; recovery never observes imported
         // graph rows without the stable identities required to address them.
         self.replace_stable_id_mapping_for_epoch(stable_id_mapping, target_commit_epoch)?;
         self.append_durable_wal_batch(&ops)?;
         self.install_search_projection_change(staged_projection_change);
+        self.install_relationship_search_change(staged_relationship_change);
         for op in ops {
             self.apply_wal_op(catalog, op)?;
         }
@@ -465,6 +471,18 @@ impl GraphStore {
             .into_iter()
             .map(Arc::new)
             .collect();
+        let loaded_search_projection_relationship_change_log_start_epoch =
+            decoded.search_projection_relationship_change_log_start_epoch;
+        if let Some(start_epoch) = loaded_search_projection_relationship_change_log_start_epoch {
+            self.search_projection_relationship_change_log_start_epoch = start_epoch;
+        }
+        self.search_projection_relationship_change_log_retained_bytes =
+            decoded.search_projection_relationship_change_log_retained_bytes;
+        self.search_projection_relationship_changes = decoded
+            .search_projection_relationship_changes
+            .into_iter()
+            .map(Arc::new)
+            .collect();
         self.basic_statistics = decoded.basic_statistics.into();
         self.checkpoint_statistics = decoded.checkpoint_statistics.into();
         if !self.relational_only_recovery {
@@ -589,6 +607,37 @@ impl GraphStore {
                         .to_string(),
                 ));
             }
+        }
+        match loaded_search_projection_relationship_change_log_start_epoch {
+            Some(start_epoch) => {
+                crate::checkpoint::validate_search_projection_relationship_checkpoint_changes(
+                    start_epoch,
+                    self.commit_epoch,
+                    self.search_projection_relationship_changes
+                        .iter()
+                        .map(Arc::as_ref),
+                )?;
+            }
+            None if !self.search_projection_relationship_changes.is_empty() => {
+                return Err(HawDBError::Storage(
+                    "checkpoint search projection relationship changes are missing their start epoch"
+                        .to_string(),
+                ));
+            }
+            None => {}
+        }
+        if !self.capture_relationship_search_changes {
+            // Keep disabled stores free of retained entries and start_epoch so
+            // subsequent checkpoints stay byte-identical to v1.
+            self.search_projection_relationship_changes = Default::default();
+            self.search_projection_relationship_change_log_retained_bytes = 0;
+            self.search_projection_relationship_change_log_start_epoch = 0;
+        } else if loaded_search_projection_relationship_change_log_start_epoch.is_none()
+            && self.commit_epoch > 0
+        {
+            // Reopening a v1 checkpoint with relationship capture enabled must
+            // fence off pre-checkpoint uncaptured commits before WAL replay.
+            self.search_projection_relationship_change_log_start_epoch = self.commit_epoch;
         }
         if canonical_records && !self.relational_only_recovery {
             let reader = self
