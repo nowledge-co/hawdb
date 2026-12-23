@@ -136,12 +136,22 @@ fn chained_optional_match(program: &GraphMatchProgram, input: LogicalPlan) -> Op
         min_hops,
         max_hops,
         target,
+        hop_predicate,
+        materialize_relationships,
+        path_variable,
     }] = program.steps.as_slice()
     else {
         return None;
     };
-    // Expand reads one relationship type; a disjunction stays a GraphMatch.
-    if !rel_types.is_empty() {
+    // Expand reads one relationship type and has no per-hop predicate,
+    // materialized relationship list, or path binding; those stay a GraphMatch.
+    if !rel_types.is_empty()
+        || hop_predicate.is_some()
+        || *materialize_relationships
+        || path_variable.is_some()
+        || ((*min_hops != 1 || *max_hops != 1)
+            && (relationship.is_some() || !properties.is_empty()))
+    {
         return None;
     }
     // Expand cannot encode target-node properties. A filter above an optional
@@ -594,12 +604,23 @@ fn chained_match(program: &GraphMatchProgram, input: &LogicalPlan) -> Option<Log
         min_hops,
         max_hops,
         target,
+        hop_predicate,
+        materialize_relationships,
+        path_variable,
     }] = program.steps.as_slice()
     else {
         return None;
     };
-    // Expand reads one relationship type; a disjunction stays a GraphMatch.
-    if expand_source != &source.variable || !rel_types.is_empty() {
+    // Expand reads one relationship type and has no per-hop predicate,
+    // materialized relationship list, or path binding; those stay a GraphMatch.
+    if expand_source != &source.variable
+        || !rel_types.is_empty()
+        || hop_predicate.is_some()
+        || *materialize_relationships
+        || path_variable.is_some()
+        || ((*min_hops != 1 || *max_hops != 1)
+            && (relationship.is_some() || !properties.is_empty()))
+    {
         return None;
     }
 
@@ -754,6 +775,9 @@ fn lower_optional_count_match(items: &[Aggregation], input: &LogicalPlan) -> Opt
         min_hops: 1,
         max_hops: 1,
         target,
+        hop_predicate: None,
+        materialize_relationships: false,
+        path_variable: None,
     }] = program.steps.as_slice()
     else {
         return None;
@@ -888,12 +912,22 @@ fn initial_match(program: &GraphMatchProgram) -> Option<LogicalPlan> {
             min_hops,
             max_hops,
             target,
+            hop_predicate,
+            materialize_relationships,
+            path_variable,
         } = step
         else {
             return None;
         };
-        // Expand reads one relationship type; a disjunction stays a GraphMatch.
-        if !rel_types.is_empty() {
+        // Expand reads one relationship type and has no per-hop predicate,
+        // materialized relationship list, or path binding; those stay a GraphMatch.
+        if !rel_types.is_empty()
+            || hop_predicate.is_some()
+            || *materialize_relationships
+            || path_variable.is_some()
+            || ((*min_hops != 1 || *max_hops != 1)
+                && (relationship.is_some() || !properties.is_empty()))
+        {
             return None;
         }
         if source != &source_variable || !introduced.insert(target.variable.as_str()) {

@@ -79,6 +79,9 @@ fn branches(
                 min_hops: 1,
                 max_hops: 1,
                 target: node("m", None),
+                hop_predicate: None,
+                materialize_relationships: false,
+                path_variable: None,
             },
         ],
         ..program.clone()
@@ -96,6 +99,9 @@ fn branches(
                 min_hops: 1,
                 max_hops: 1,
                 target: node("n", None),
+                hop_predicate: None,
+                materialize_relationships: false,
+                path_variable: None,
             },
         ],
         predicate: Some(match guard {

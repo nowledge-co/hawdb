@@ -192,3 +192,112 @@ fn checkpoint_units_predicate_evaluation_cancels_each_actual_unit_and_retries_co
         retry.assert_released(&local);
     }
 }
+
+#[test]
+fn checkpoint_evaluator_matches_in_memory_for_temporal_and_extended_operators() {
+    let dt_utc =
+        Value::DateTime(hawdb_core::temporal::parse_datetime("2026-06-01T12:00:00Z").unwrap());
+    let dt_plus2 =
+        Value::DateTime(hawdb_core::temporal::parse_datetime("2026-06-01T14:00:00+02:00").unwrap());
+    let d_may = Value::Date(hawdb_core::temporal::parse_date("2026-05-01").unwrap());
+    let d_jun = Value::Date(hawdb_core::temporal::parse_date("2026-06-01").unwrap());
+    let dec = Value::Decimal(hawdb_core::Decimal::new(1250, 2).unwrap());
+    let dec_other = Value::Decimal(hawdb_core::Decimal::new(1251, 2).unwrap());
+    let dur = Value::Duration(Box::new(
+        hawdb_core::temporal::parse_duration("P2D").unwrap(),
+    ));
+
+    let props_active = BTreeMap::from([
+        ("start".to_string(), d_may.clone()),
+        ("at".to_string(), dt_utc.clone()),
+        ("cost".to_string(), dec.clone()),
+        ("span".to_string(), dur.clone()),
+        ("weight".to_string(), Value::Int(1)),
+    ]);
+    let props_closed = BTreeMap::from([
+        ("start".to_string(), d_may.clone()),
+        ("end".to_string(), d_jun.clone()),
+        ("at".to_string(), dt_plus2.clone()),
+        ("cost".to_string(), dec_other),
+        ("weight".to_string(), Value::Int(2)),
+    ]);
+    let props_null_end = BTreeMap::from([
+        ("start".to_string(), d_may.clone()),
+        ("end".to_string(), Value::Null),
+    ]);
+
+    let predicates = [
+        ProjectedRelationshipPredicate::Eq {
+            property: "at".into(),
+            value: dt_plus2.clone(),
+        },
+        ProjectedRelationshipPredicate::Eq {
+            property: "cost".into(),
+            value: dec,
+        },
+        ProjectedRelationshipPredicate::Eq {
+            property: "span".into(),
+            value: dur,
+        },
+        ProjectedRelationshipPredicate::Ne {
+            property: "start".into(),
+            value: d_jun.clone(),
+        },
+        ProjectedRelationshipPredicate::Ne {
+            property: "weight".into(),
+            value: Value::Float(1.0),
+        },
+        ProjectedRelationshipPredicate::Lt {
+            property: "start".into(),
+            value: d_jun.clone(),
+        },
+        ProjectedRelationshipPredicate::Lte {
+            property: "start".into(),
+            value: d_may.clone(),
+        },
+        ProjectedRelationshipPredicate::Gt {
+            property: "end".into(),
+            value: d_may.clone(),
+        },
+        ProjectedRelationshipPredicate::IsNull {
+            property: "end".into(),
+        },
+        ProjectedRelationshipPredicate::IsNotNull {
+            property: "end".into(),
+        },
+        ProjectedRelationshipPredicate::And(vec![
+            ProjectedRelationshipPredicate::Lte {
+                property: "start".into(),
+                value: d_jun.clone(),
+            },
+            ProjectedRelationshipPredicate::Or(vec![
+                ProjectedRelationshipPredicate::IsNull {
+                    property: "end".into(),
+                },
+                ProjectedRelationshipPredicate::Gt {
+                    property: "end".into(),
+                    value: d_jun,
+                },
+            ]),
+        ]),
+    ];
+
+    let local = scheduler();
+    for predicate in &predicates {
+        for props in [&props_active, &props_closed, &props_null_end] {
+            let expected = predicate.matches(props);
+            let probe = Arc::new(CheckpointWorkProbe::default());
+            let actual = matches(predicate, props, &probe.context(local.clone())).unwrap();
+            assert_eq!(actual, expected, "predicate={predicate:?}, props={props:?}");
+            probe.assert_released(&local);
+        }
+    }
+
+    let ne_weight = ProjectedRelationshipPredicate::Ne {
+        property: "weight".into(),
+        value: Value::Float(1.0),
+    };
+    assert!(!ne_weight.matches(&props_active));
+    assert!(ne_weight.matches(&props_closed));
+    assert!(!ne_weight.matches(&props_null_end));
+}

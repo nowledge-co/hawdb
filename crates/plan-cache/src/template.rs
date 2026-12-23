@@ -666,6 +666,15 @@ fn folded_predicate_parameters(statement: &cypher::Statement) -> BTreeSet<String
     }
     fn pipeline(query: &cypher::QueryPipeline, exact: &mut BTreeSet<String>) {
         for clause in &query.clauses {
+            if let cypher::ClauseKind::Match { patterns, .. } = &clause.kind {
+                for pattern in patterns {
+                    for step in &pattern.steps {
+                        if let Some(hop_predicate) = &step.relationship.predicate {
+                            collect_predicate(&hop_predicate.kind, exact);
+                        }
+                    }
+                }
+            }
             let condition = match &clause.kind {
                 cypher::ClauseKind::Match { predicate, .. } => predicate.as_ref(),
                 cypher::ClauseKind::With(projection) | cypher::ClauseKind::Return(projection) => {
@@ -960,9 +969,15 @@ fn marker_use_in_program(program: &hawdb_plan_cypher::GraphMatchProgram, name: &
         let node = match step {
             GraphMatchStep::Node(node) => node,
             GraphMatchStep::Expand {
-                target, properties, ..
+                target,
+                properties,
+                hop_predicate,
+                ..
             } => {
                 marker_use = marker_use.combine(values_marker_use(properties.values(), name));
+                if let Some(hop_predicate) = hop_predicate {
+                    marker_use = marker_use.combine(marker_use_in_predicate(hop_predicate, name));
+                }
                 target
             }
             // Hop bounds and types are literals; endpoints are Node steps.
@@ -1246,6 +1261,7 @@ fn marker_use_in_projection_expression(
         | ProjectionExpression::ListFunction { .. }
         | ProjectionExpression::StringFunction { .. }
         | ProjectionExpression::ListComprehension(_)
+        | ProjectionExpression::ListQuantifier(_)
         | ProjectionExpression::List(_)
         | ProjectionExpression::ListIndex { .. }
         | ProjectionExpression::Conversion { .. }
@@ -1689,6 +1705,12 @@ fn bind_logical_plan(plan: &mut LogicalPlan, parameters: BindingAction<'_>) -> R
             bind_logical_plan(left, parameters)?;
             bind_logical_plan(right, parameters)?;
         }
+        LogicalPlan::GraphMatch { program, input } => {
+            bind_program(program, parameters)?;
+            if let Some(input) = input {
+                bind_logical_plan(input, parameters)?;
+            }
+        }
         LogicalPlan::NodeColumnLookup {
             input,
             node_visibility_predicate,
@@ -1919,6 +1941,7 @@ fn bind_projection_expression(
         | ProjectionExpression::IsNull { .. }
         | ProjectionExpression::ListFunction { .. }
         | ProjectionExpression::ListComprehension(_)
+        | ProjectionExpression::ListQuantifier(_)
         | ProjectionExpression::List(_)
         | ProjectionExpression::ListIndex { .. }
         | ProjectionExpression::Conversion { .. }
@@ -2035,9 +2058,15 @@ fn bind_program(
         let node = match step {
             GraphMatchStep::Node(node) => node,
             GraphMatchStep::Expand {
-                target, properties, ..
+                target,
+                properties,
+                hop_predicate,
+                ..
             } => {
                 bind_value_map(properties, parameters)?;
+                if let Some(hop_predicate) = hop_predicate {
+                    bind_predicate(hop_predicate, parameters)?;
+                }
                 target
             }
             GraphMatchStep::ShortestPath(_) => continue,

@@ -215,6 +215,9 @@ impl Transformer<'_> {
                 if name.eq_ignore_ascii_case("reduce") {
                     return self.reduce(node, depth);
                 }
+                if let Some(quantifier) = hawdb_core::ListQuantifier::from_function_name(name) {
+                    return self.list_quantifier(node, quantifier, depth);
+                }
                 let string_function = hawdb_core::StringFunction::from_function_name(name);
                 let numeric_function = hawdb_core::NumericFunction::from_function_name(name);
                 let list_function = ListFunction::from_function_name(name);
@@ -422,6 +425,37 @@ impl Transformer<'_> {
             elements.push(self.captured_reference(tree.children(*child)[0], captured_depth + 2)?);
         }
         Ok(Some(ScalarExpressionKind::List(elements)))
+    }
+    /// `all|any|none|single(variable IN list WHERE predicate)`.
+    fn list_quantifier(
+        &mut self,
+        node: NodeId,
+        quantifier: hawdb_core::ListQuantifier,
+        depth: usize,
+    ) -> Result<ScalarExpressionKind> {
+        let variable = self
+            .iter_named_children(node, rule_id!("v_identifier"))
+            .next()
+            .map(|id| self.text(id).to_owned());
+        let list = self
+            .iter_named_children(node, rule_id!("x_case_scalar"))
+            .next();
+        let predicate = self.iter_named_children(node, rule_id!("x_or")).next();
+        let (Some(variable), Some(list), Some(predicate)) = (variable, list, predicate) else {
+            return Err(self.error(
+                node,
+                &format!(
+                    "{}() requires `variable IN list WHERE predicate`",
+                    quantifier.function_name()
+                ),
+            ));
+        };
+        Ok(ScalarExpressionKind::ListQuantifier {
+            quantifier,
+            variable,
+            list: Box::new(self.case_scalar(list, depth)?),
+            predicate: Box::new(self.case_boolean(predicate, depth)?),
+        })
     }
     /// `reduce(accumulator = initial, variable IN list | expression)`.
     fn reduce(&mut self, node: NodeId, depth: usize) -> Result<ScalarExpressionKind> {

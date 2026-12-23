@@ -82,7 +82,7 @@ fn storage_owned_projected_artifact_preserves_structural_corruption_fallback() {
     // reaches the storage-owned structural decoder rather than an outer gate.
     for (from, to) in [
         ("HAWDB_PROJECTED_GRAPHS_V1", "HAWDB_PROJECTED_GRAPHS_V0"),
-        ("artifact_version\t2", "artifact_version\t3"),
+        ("artifact_version\t3", "artifact_version\t4"),
         ("\t2\t1\n", "\t3\t1\n"),
         ("csr_offsets\t0,1,1", "csr_offsets\t1,1,1"),
         ("csc_sources\t0\n", "csc_sources\t2\n"),
@@ -422,7 +422,7 @@ fn checkpoint_writes_projected_graph_artifacts() {
     let artifact =
         read_test_durable_text(&active_storage_root(&path).join("projected_graphs.hawdb")).unwrap();
     assert!(artifact.contains("HAWDB_PROJECTED_GRAPHS_V1\n"));
-    assert!(artifact.contains("artifact_version\t2\n"));
+    assert!(artifact.contains("artifact_version\t3\n"));
     assert!(artifact.contains(&format!("projection_epoch\t{projection_epoch}\n")));
     assert!(artifact.contains("commit_epoch\t4\n"));
     assert!(artifact.contains("graph\t456e746974794f6e6c794772617068"));
@@ -858,5 +858,49 @@ fn read_only_open_ignores_corrupt_projected_graph_artifact_without_cleanup() {
         assert_eq!(output.rows.len(), 2);
     }
     assert!(artifact_path.exists());
+    std::fs::remove_dir_all(path).unwrap();
+}
+
+#[test]
+fn projected_graph_temporal_open_end_predicates_persist_across_reopen() {
+    let path = unique_test_dir("temporal-v3-open-end");
+    {
+        let mut db = Database::open(&path).unwrap();
+        db.query("CREATE (:Entity {id: 'a'}), (:Entity {id: 'b'}), (:Entity {id: 'c'}), (:Entity {id: 'd'})")
+            .unwrap();
+        db.query(
+            "MATCH (a:Entity {id: 'a'}), (b:Entity {id: 'b'}) CREATE (a)-[:REL {rel_start: date('2025-01-01'), kind: 'live'}]->(b)",
+        )
+        .unwrap();
+        db.query(
+            "MATCH (a:Entity {id: 'a'}), (c:Entity {id: 'c'}) CREATE (a)-[:REL {rel_start: date('2025-01-01'), rel_end: date('2027-01-01'), kind: 'live'}]->(c)",
+        )
+        .unwrap();
+        db.query(
+            "MATCH (a:Entity {id: 'a'}), (d:Entity {id: 'd'}) CREATE (a)-[:REL {rel_start: date('2025-01-01'), rel_end: date('2025-06-01'), kind: 'live'}]->(d)",
+        )
+        .unwrap();
+        db.query(
+            "CALL project_graph('ActiveAt2026', ['Entity'], {'REL': \"r.rel_start <= date('2026-01-01') AND (r.rel_end IS NULL OR r.rel_end > date('2026-01-01')) AND r.kind <> 'archived'\"})",
+        )
+        .unwrap();
+        db.checkpoint().unwrap();
+        let mem_status = db.projected_graph_statuses().unwrap();
+        assert_eq!(mem_status[0].edge_count, Some(2));
+    }
+
+    let artifact =
+        read_test_durable_text(&active_storage_root(&path).join("projected_graphs.hawdb")).unwrap();
+    assert!(artifact.contains("artifact_version\t3\n"));
+
+    let mut reopened = Database::open(&path).unwrap();
+    let status = reopened.projected_graph_statuses().unwrap();
+    assert_eq!(status.len(), 1);
+    assert_eq!(status[0].name, "ActiveAt2026");
+    assert_eq!(status[0].edge_count, Some(2));
+    let output = reopened
+        .query("CALL page_rank('ActiveAt2026') RETURN node, pagerank_score")
+        .unwrap();
+    assert_eq!(output.rows.len(), 4);
     std::fs::remove_dir_all(path).unwrap();
 }

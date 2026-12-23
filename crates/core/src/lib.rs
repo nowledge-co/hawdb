@@ -78,7 +78,8 @@ pub use histogram::{
     PropertyEstimateSource,
 };
 pub use list_function::{
-    ListFunction, MAX_LIST_EXPRESSION_WORK, MAX_RANGE_LENGTH, MAX_UNACCOUNTED_LIST_BYTES,
+    ListFunction, ListQuantifier, MAX_LIST_EXPRESSION_WORK, MAX_RANGE_LENGTH,
+    MAX_UNACCOUNTED_LIST_BYTES,
 };
 pub use logical_type::{LogicalType, VectorDimension};
 pub use numeric_function::NumericFunction;

@@ -193,6 +193,15 @@ pub enum GraphMatchStep {
         min_hops: usize,
         max_hops: usize,
         target: GraphMatchNode,
+        /// Optional inline per-hop `WHERE` predicate evaluated before target
+        /// hydration and recursion.
+        hop_predicate: Option<Box<Predicate>>,
+        /// Whether a bounded step must materialize traversed `RelRecord`s into
+        /// the relationship-list slot (`false` keeps only an `O(depth)` trail).
+        materialize_relationships: bool,
+        /// Optional path value column bound by a finite bounded pattern
+        /// `MATCH p = (a)-[:T*lo..hi]->(b)` (`None` when unused or demoted).
+        path_variable: Option<String>,
     },
     /// Binds `path` to the shortest path(s) between two already bound nodes.
     ShortestPath(Box<GraphMatchShortestPath>),
@@ -248,6 +257,9 @@ impl std::fmt::Debug for GraphMatchStep {
                 min_hops,
                 max_hops,
                 target,
+                hop_predicate,
+                materialize_relationships,
+                path_variable,
             } => {
                 let mut debug = f.debug_struct("Expand");
                 debug
@@ -264,8 +276,17 @@ impl std::fmt::Debug for GraphMatchStep {
                     .field("direction", direction)
                     .field("min_hops", min_hops)
                     .field("max_hops", max_hops)
-                    .field("target", target)
-                    .finish()
+                    .field("target", target);
+                if let Some(hop_predicate) = hop_predicate {
+                    debug.field("hop_predicate", hop_predicate);
+                }
+                if *materialize_relationships {
+                    debug.field("materialize_relationships", materialize_relationships);
+                }
+                if let Some(path_variable) = path_variable {
+                    debug.field("path_variable", path_variable);
+                }
+                debug.finish()
             }
             Self::ShortestPath(path) => f.debug_tuple("ShortestPath").field(path).finish(),
         }
@@ -366,6 +387,9 @@ impl hawdb_core::RetainedHeapBytes for GraphMatchStep {
                 min_hops,
                 max_hops,
                 target,
+                hop_predicate,
+                materialize_relationships,
+                path_variable,
             } => hawdb_core::checked_retained_heap_sum([
                 hawdb_core::RetainedHeapBytes::retained_heap_bytes(source),
                 hawdb_core::RetainedHeapBytes::retained_heap_bytes(relationship),
@@ -376,6 +400,9 @@ impl hawdb_core::RetainedHeapBytes for GraphMatchStep {
                 hawdb_core::RetainedHeapBytes::retained_heap_bytes(min_hops),
                 hawdb_core::RetainedHeapBytes::retained_heap_bytes(max_hops),
                 hawdb_core::RetainedHeapBytes::retained_heap_bytes(target),
+                hawdb_core::RetainedHeapBytes::retained_heap_bytes(hop_predicate),
+                hawdb_core::RetainedHeapBytes::retained_heap_bytes(materialize_relationships),
+                hawdb_core::RetainedHeapBytes::retained_heap_bytes(path_variable),
             ]),
         }
     }

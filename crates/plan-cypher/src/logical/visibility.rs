@@ -328,6 +328,15 @@ fn restrict_program(program: &mut GraphMatchProgram, predicate_for: &impl Fn(&st
         restrict_predicate(&mut predicate, predicate_for);
         predicates.push(predicate);
     }
+    for step in &mut program.steps {
+        if let GraphMatchStep::Expand {
+            hop_predicate: Some(hop_predicate),
+            ..
+        } = step
+        {
+            restrict_predicate(hop_predicate, predicate_for);
+        }
+    }
     program.predicate = match predicates.len() {
         0 => None,
         1 => predicates.pop(),
@@ -544,6 +553,15 @@ pub fn validate_node_visibility_predicates(
         } => predicates.extend(predicate.iter().chain(rel_predicate)),
         LogicalPlan::GraphMatch { program, input } => {
             predicates.extend(&program.predicate);
+            for step in &program.steps {
+                if let GraphMatchStep::Expand {
+                    hop_predicate: Some(hop_predicate),
+                    ..
+                } = step
+                {
+                    predicates.push(hop_predicate);
+                }
+            }
             children.extend(input.as_deref());
         }
         LogicalPlan::NodeCartesianProduct { left, right } => {

@@ -136,7 +136,7 @@ HawDB currently tracks persistent format version **`11`**. HawDB's on-disk forma
 | `crates/storage/src/index_page.rs` | `const PAGE_MAGIC: &[u8; 8] = b"SKINIDX1";` |
 | `crates/storage/src/index_page.rs` | `const PAGE_VERSION: u16 = 1;` |
 | `crates/storage/src/persistent_format.rs` | `pub const PERSISTENT_FORMAT_VERSION: u32 = 11;` |
-| `crates/storage/src/projection/artifact.rs` | `const PROJECTED_GRAPH_ARTIFACT_VERSION: u64 = 2;` |
+| `crates/storage/src/projection/artifact.rs` | `const PROJECTED_GRAPH_ARTIFACT_VERSION: u64 = 3;` |
 | `crates/storage/src/projection_generation.rs` | `const DATA_MAGIC: &[u8; 8] = b"SKPRGD01";` |
 | `crates/storage/src/projection_generation.rs` | `const MANIFEST_MAGIC: &[u8; 8] = b"SKPRGM01";` |
 | `crates/storage/src/projection_generation.rs` | `const HEAD_MAGIC: &[u8; 8] = b"SKPRGH01";` |

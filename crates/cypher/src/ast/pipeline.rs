@@ -138,6 +138,8 @@ pub struct RelationshipPatternKind {
     pub min_hops: usize,
     pub max_hops: usize,
     pub search: PathSearch,
+    /// Optional inline per-hop `WHERE` predicate inside `[...]`.
+    pub predicate: Option<Box<PredicateExpression>>,
 }
 
 // Written by hand so a pattern without a disjunction keeps the derived output:
@@ -156,8 +158,11 @@ impl std::fmt::Debug for RelationshipPatternKind {
             .field("direction", &self.direction)
             .field("min_hops", &self.min_hops)
             .field("max_hops", &self.max_hops)
-            .field("search", &self.search)
-            .finish()
+            .field("search", &self.search);
+        if let Some(predicate) = &self.predicate {
+            debug.field("predicate", predicate);
+        }
+        debug.finish()
     }
 }
 

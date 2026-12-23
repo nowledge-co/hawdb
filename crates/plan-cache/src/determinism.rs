@@ -19,6 +19,11 @@ pub fn match_is_deterministic(
                     .values()
                     .chain(step.target.properties.values())
                     .all(value_is_deterministic)
+                    && step
+                        .relationship
+                        .predicate
+                        .as_ref()
+                        .is_none_or(|predicate| predicate_is_deterministic(&predicate.kind))
             })
     }) && predicate.is_none_or(|predicate| predicate_is_deterministic(&predicate.kind))
 }
@@ -167,6 +172,9 @@ pub fn scalar_is_deterministic(expression: &cypher::ScalarExpression) -> bool {
         | Scalar::Path(_)
         | Scalar::PropertyAccess { .. }
         | Scalar::MapLiteral(_) => true,
+        Scalar::ListQuantifier {
+            list, predicate, ..
+        } => scalar_is_deterministic(list) && scalar_is_deterministic(predicate),
         // A clock read (`date()`) differs between executions; a map
         // argument with only `timezone` reads the clock at run time.
         Scalar::TemporalFunction {

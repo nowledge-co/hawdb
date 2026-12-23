@@ -18,9 +18,10 @@ use crate::traversal::shortest_path_bfs::{
     ShortestPathBfs, ShortestPathBfsOutcome, ShortestPathBfsSpec,
 };
 use crate::traversal::{
-    projected_node_with_allocation, visit_bounded_expand_trails, visit_one_hop_adjacency_entries,
+    projected_node_with_allocation, visit_bounded_expand_filtered_trails,
+    visit_bounded_expand_trails, visit_one_hop_adjacency_entries,
     visit_one_hop_relationship_records, visit_zero_hop_expand_target, BoundedTrailSpec,
-    OneHopRecordSpec,
+    FilteredTrailHooks, FilteredTrailOptions, OneHopRecordSpec,
 };
 use crate::{ExecutionLimit, QueryMemoryAccount, QueryMemoryClass, QueryMemoryLease};
 use hawdb_core::{HawDBError, RelTypeId, Result, Value};
@@ -589,15 +590,29 @@ fn validate_program(program: &GraphMatchProgram) -> Result<()> {
             properties,
             min_hops,
             max_hops,
+            hop_predicate,
+            path_variable,
             ..
         } = step
             && (*min_hops != 1 || *max_hops != 1)
-            && (relationship.is_some() || !properties.is_empty() || rel_type.is_empty())
         {
-            return Err(HawDBError::Execution(
-                "bounded MATCH expansion requires a typed pattern without relationship bindings"
-                    .to_string(),
-            ));
+            if rel_type.is_empty() {
+                return Err(HawDBError::Execution(
+                    "bounded MATCH expansion requires a typed pattern".to_string(),
+                ));
+            }
+            if (relationship.is_some()
+                || !properties.is_empty()
+                || hop_predicate.is_some()
+                || path_variable.is_some())
+                && (*max_hops == crate::traversal::UNBOUNDED_EXPAND_MAX_HOPS
+                    || *max_hops > hawdb_plan_cypher::MAX_SHORTEST_PATH_HOPS)
+            {
+                return Err(HawDBError::Execution(format!(
+                    "bounded MATCH expansion with variables, properties, or inline WHERE requires a finite max_hops <= {}",
+                    hawdb_plan_cypher::MAX_SHORTEST_PATH_HOPS
+                )));
+            }
         }
     }
     Ok(())
@@ -1119,6 +1134,9 @@ impl MatchRuntime<'_> {
                 min_hops,
                 max_hops,
                 target,
+                hop_predicate,
+                materialize_relationships,
+                path_variable,
             } => {
                 let bounded = *min_hops != 1 || *max_hops != 1;
                 let Some(source_id) = row.nodes.get(source).map(|node| node.id) else {
@@ -1158,14 +1176,56 @@ impl MatchRuntime<'_> {
                                 self.adjacency_memory(),
                                 self.context.task_context,
                                 &mut |node, hop| {
-                                    self.visit_target(
+                                    let rel_lease = if bounded && *materialize_relationships {
+                                        match relationship.as_ref() {
+                                            Some(rel_var) => {
+                                                let list = Value::List(Vec::new());
+                                                let lease = self.source_account.reserve(
+                                                    value_memory_bytes(&list)
+                                                        .saturating_add(rel_var.len()),
+                                                )?;
+                                                row.values.insert(rel_var.clone(), list);
+                                                Some((rel_var.as_str(), lease))
+                                            }
+                                            None => None,
+                                        }
+                                    } else {
+                                        None
+                                    };
+                                    let path_lease = if bounded {
+                                        match path_variable.as_ref() {
+                                            Some(path_var) => {
+                                                let path_val = path_value(
+                                                    vec![node_value(&node, self.context.catalog)],
+                                                    Vec::new(),
+                                                );
+                                                let lease = self.source_account.reserve(
+                                                    value_memory_bytes(&path_val)
+                                                        .saturating_add(path_var.len()),
+                                                )?;
+                                                row.values.insert(path_var.clone(), path_val);
+                                                Some((path_var.as_str(), lease))
+                                            }
+                                            None => None,
+                                        }
+                                    } else {
+                                        None
+                                    };
+                                    let control = self.visit_target(
                                         index,
                                         row,
                                         used,
                                         target,
                                         (Target::Read(node), hop),
                                         emit,
-                                    )
+                                    );
+                                    if let Some((path_var, _lease)) = path_lease {
+                                        row.values.remove(path_var);
+                                    }
+                                    if let Some((rel_var, _lease)) = rel_lease {
+                                        row.values.remove(rel_var);
+                                    }
+                                    control
                                 },
                             );
                         }
@@ -1200,7 +1260,214 @@ impl MatchRuntime<'_> {
                             "bounded MATCH expansion requires a typed pattern".to_string(),
                         ));
                     };
-                    return visit_bounded_expand_trails(
+                    if hop_predicate.is_none()
+                        && properties.is_empty()
+                        && !*materialize_relationships
+                        && path_variable.is_none()
+                    {
+                        return visit_bounded_expand_trails(
+                            self.store,
+                            BoundedTrailSpec {
+                                source: source_id,
+                                rel_type_ids,
+                                direction: *direction,
+                                target_label_ids: labels.as_deref(),
+                                min_hops: *min_hops,
+                                max_hops: *max_hops,
+                            },
+                            &excluded,
+                            target_properties,
+                            self.adjacency_memory(),
+                            self.context.task_context,
+                            &mut |node, hop, trail| {
+                                if bound_target.is_some_and(|id| id != node.id) {
+                                    return Ok(ScanControl::Continue);
+                                }
+                                let _used = self
+                                    .account
+                                    .reserve(trail.len().saturating_mul(USED_RELATIONSHIP_BYTES))?;
+                                used.extend(trail.iter().copied());
+                                let control = self.visit_target(
+                                    index,
+                                    row,
+                                    used,
+                                    target,
+                                    (observed(node), hop),
+                                    emit,
+                                );
+                                for id in trail {
+                                    used.remove(id);
+                                }
+                                control
+                            },
+                        );
+                    }
+                    let rel_projection = relationship
+                        .as_deref()
+                        .filter(|_| !*materialize_relationships && path_variable.is_none())
+                        .and_then(|name| self.relationship_projection(name));
+                    let source_node = if path_variable.is_some() {
+                        row.nodes.get(source).cloned()
+                    } else {
+                        None
+                    };
+                    struct BoundedHopVisitor<'a, 'b, 'r, 'u, 'e> {
+                        runtime: &'a MatchRuntime<'b>,
+                        row: &'r mut Binding,
+                        used: &'u mut BTreeSet<RelId>,
+                        index: usize,
+                        relationship: Option<&'a str>,
+                        target: &'a GraphMatchNode,
+                        bound_target: Option<NodeId>,
+                        hop_predicate: Option<&'a Predicate>,
+                        materialize_relationships: bool,
+                        path_variable: Option<&'a str>,
+                        emit: &'e mut dyn FnMut(&Binding) -> Result<ScanControl>,
+                    }
+                    impl FilteredTrailHooks for BoundedHopVisitor<'_, '_, '_, '_, '_> {
+                        fn accept_hop(
+                            &mut self,
+                            rel: hawdb_storage_contracts::RelRecord,
+                        ) -> Result<Option<hawdb_storage_contracts::RelRecord>>
+                        {
+                            self.runtime.charge_candidate()?;
+                            let Some(hp) = self.hop_predicate else {
+                                return Ok(Some(rel));
+                            };
+                            let edge_bytes = relationship_memory_bytes(&rel);
+                            let _edge =
+                                self.runtime
+                                    .source_account
+                                    .reserve(edge_bytes.saturating_add(
+                                        self.relationship.map_or(0, graph_slot_entry_bytes),
+                                    ))?;
+                            let hop_context = crate::expression::PredicateEvaluationContext {
+                                catalog: self.runtime.context.catalog,
+                                store: self.runtime.store,
+                                observer: self.runtime.context.observer,
+                                adjacency_memory: self.runtime.adjacency_memory(),
+                                task_context: self.runtime.context.task_context,
+                                prepared: None,
+                            };
+                            if let Some(rel_var) = self.relationship {
+                                self.row.relationships.insert(rel_var.to_string(), rel);
+                                let eval =
+                                    crate::expression::evaluate_predicate_with_prepared_context(
+                                        hp,
+                                        self.row,
+                                        &hop_context,
+                                    );
+                                let rel = self
+                                    .row
+                                    .relationships
+                                    .remove(rel_var)
+                                    .expect("hop relationship was inserted");
+                                Ok(eval?.then_some(rel))
+                            } else {
+                                let passed =
+                                    crate::expression::evaluate_predicate_with_prepared_context(
+                                        hp,
+                                        self.row,
+                                        &hop_context,
+                                    )?;
+                                Ok(passed.then_some(rel))
+                            }
+                        }
+
+                        fn on_match(
+                            &mut self,
+                            node: NodeRecord,
+                            hop: usize,
+                            trail: &[RelId],
+                            records: &[hawdb_storage_contracts::RelRecord],
+                            path_nodes: &[NodeRecord],
+                        ) -> Result<ScanControl> {
+                            if self.bound_target.is_some_and(|id| id != node.id) {
+                                return Ok(ScanControl::Continue);
+                            }
+                            let observed = match self.bound_target {
+                                Some(_) => Target::Bound,
+                                None => Target::Read(node),
+                            };
+                            let _used = self
+                                .runtime
+                                .account
+                                .reserve(trail.len().saturating_mul(USED_RELATIONSHIP_BYTES))?;
+                            self.used.extend(trail.iter().copied());
+                            let list_lease = if self.materialize_relationships
+                                && let Some(rel_var) = self.relationship
+                            {
+                                let list = Value::List(
+                                    records
+                                        .iter()
+                                        .map(|record| {
+                                            relationship_value(record, self.runtime.context.catalog)
+                                        })
+                                        .collect(),
+                                );
+                                let lease = self.runtime.source_account.reserve(
+                                    value_memory_bytes(&list).saturating_add(rel_var.len()),
+                                )?;
+                                self.row.values.insert(rel_var.to_string(), list);
+                                Some((rel_var, lease))
+                            } else {
+                                None
+                            };
+                            let path_lease = if let Some(path_var) = self.path_variable {
+                                let path_val = path_value(
+                                    path_nodes
+                                        .iter()
+                                        .map(|n| node_value(n, self.runtime.context.catalog))
+                                        .collect(),
+                                    records
+                                        .iter()
+                                        .map(|r| {
+                                            relationship_value(r, self.runtime.context.catalog)
+                                        })
+                                        .collect(),
+                                );
+                                let lease = self.runtime.source_account.reserve(
+                                    value_memory_bytes(&path_val).saturating_add(path_var.len()),
+                                )?;
+                                self.row.values.insert(path_var.to_string(), path_val);
+                                Some((path_var, lease))
+                            } else {
+                                None
+                            };
+                            let control = self.runtime.visit_target(
+                                self.index,
+                                self.row,
+                                self.used,
+                                self.target,
+                                (observed, hop),
+                                self.emit,
+                            );
+                            if let Some((path_var, _lease)) = path_lease {
+                                self.row.values.remove(path_var);
+                            }
+                            if let Some((rel_var, _lease)) = list_lease {
+                                self.row.values.remove(rel_var);
+                            }
+                            for id in trail {
+                                self.used.remove(id);
+                            }
+                            control
+                        }
+                    }
+                    let mut visitor = BoundedHopVisitor {
+                        runtime: self,
+                        row,
+                        used,
+                        index,
+                        relationship: relationship.as_deref(),
+                        target,
+                        bound_target,
+                        hop_predicate: hop_predicate.as_deref(),
+                        materialize_relationships: *materialize_relationships,
+                        path_variable: path_variable.as_deref(),
+                        emit,
+                    };
+                    return visit_bounded_expand_filtered_trails(
                         self.store,
                         BoundedTrailSpec {
                             source: source_id,
@@ -1210,31 +1477,19 @@ impl MatchRuntime<'_> {
                             min_hops: *min_hops,
                             max_hops: *max_hops,
                         },
-                        &excluded,
-                        target_properties,
+                        FilteredTrailOptions {
+                            excluded: &excluded,
+                            target_properties,
+                            rel_properties: properties,
+                            rel_projection,
+                            materialize_relationships: *materialize_relationships,
+                            materialize_path: path_variable.is_some(),
+                            source_node: source_node.as_ref(),
+                            observer: self.context.observer,
+                        },
                         self.adjacency_memory(),
                         self.context.task_context,
-                        &mut |node, hop, trail| {
-                            if bound_target.is_some_and(|id| id != node.id) {
-                                return Ok(ScanControl::Continue);
-                            }
-                            let _used = self
-                                .account
-                                .reserve(trail.len().saturating_mul(USED_RELATIONSHIP_BYTES))?;
-                            used.extend(trail.iter().copied());
-                            let control = self.visit_target(
-                                index,
-                                row,
-                                used,
-                                target,
-                                (observed(node), hop),
-                                emit,
-                            );
-                            for id in trail {
-                                used.remove(id);
-                            }
-                            control
-                        },
+                        &mut visitor,
                     );
                 }
                 let bound_relationship = relationship
@@ -1247,7 +1502,7 @@ impl MatchRuntime<'_> {
                 {
                     return Ok(ScanControl::Continue);
                 }
-                if relationship.is_none() && properties.is_empty() {
+                if relationship.is_none() && properties.is_empty() && hop_predicate.is_none() {
                     // Nothing reads an anonymous relationship without property
                     // constraints beyond its id and endpoint.
                     return visit_step_types(rel_type_ids, &mut |rel_type_id| {
@@ -1357,19 +1612,42 @@ impl MatchRuntime<'_> {
                                 }
                                 _ => None,
                             };
-                            let control = self.visit_edge_target(
-                                index,
-                                row,
-                                used,
-                                EdgeTarget {
-                                    conjuncts: edge_conjuncts,
-                                    pattern: target,
-                                    labels: labels.as_deref(),
-                                    neighbor: bound_target.is_none().then_some(neighbor),
-                                    edge_bytes,
-                                },
-                                emit,
-                            );
+                            let hop_passed = match hop_predicate {
+                                Some(hp) => {
+                                    let hop_context =
+                                        crate::expression::PredicateEvaluationContext {
+                                            catalog: self.context.catalog,
+                                            store: self.store,
+                                            observer: self.context.observer,
+                                            adjacency_memory: self.adjacency_memory(),
+                                            task_context: self.context.task_context,
+                                            prepared: None,
+                                        };
+                                    crate::expression::evaluate_predicate_with_prepared_context(
+                                        hp,
+                                        row,
+                                        &hop_context,
+                                    )
+                                }
+                                None => Ok(true),
+                            };
+                            let control = match hop_passed {
+                                Ok(true) => self.visit_edge_target(
+                                    index,
+                                    row,
+                                    used,
+                                    EdgeTarget {
+                                        conjuncts: edge_conjuncts,
+                                        pattern: target,
+                                        labels: labels.as_deref(),
+                                        neighbor: bound_target.is_none().then_some(neighbor),
+                                        edge_bytes,
+                                    },
+                                    emit,
+                                ),
+                                Ok(false) => Ok(ScanControl::Continue),
+                                Err(error) => Err(error),
+                            };
                             if let Some(variable) = inserted {
                                 row.relationships.discard(variable);
                             }

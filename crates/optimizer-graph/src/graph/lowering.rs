@@ -170,11 +170,14 @@ impl CascadesOptimizer {
         catalog: &OptimizerCatalog,
         directive: OptimizerSearchDirective,
     ) -> Result<PhysicalPlanRoot, OptimizerSearchDirectiveError> {
-        let rewrite = rewrite_logical_plan_with_catalog(
-            root.plan(),
-            catalog,
-            self.context.qualification_options(),
-        );
+        let rewrite_options = if directive == OptimizerSearchDirective::DirectFallback {
+            self.context
+                .qualification_options()
+                .without_rule(crate::OptionalOptimizerRule::PushPathQuantifierIntoExpand)
+        } else {
+            self.context.qualification_options()
+        };
+        let rewrite = rewrite_logical_plan_with_catalog(root.plan(), catalog, rewrite_options);
         let logical = rewrite.plan();
         let required_groups = logical_group_count(logical);
         let max_groups = self.context.optimizer_config().max_groups;
@@ -2068,6 +2071,7 @@ fn collect_projection_properties(
         | ProjectionExpression::ListFunction { .. }
         | ProjectionExpression::StringFunction { .. }
         | ProjectionExpression::ListComprehension(_)
+        | ProjectionExpression::ListQuantifier(_)
         | ProjectionExpression::List(_)
         | ProjectionExpression::ListIndex { .. }
         | ProjectionExpression::Conversion { .. }

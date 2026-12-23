@@ -98,6 +98,7 @@ pub(super) fn collect(
         target,
         min_hops: 1,
         max_hops: 1,
+        hop_predicate: None,
         ..
     }] = rest
     else {

@@ -44,6 +44,9 @@ fn expand(
         min_hops: hops.0,
         max_hops: hops.1,
         target: node(target),
+        hop_predicate: None,
+        materialize_relationships: false,
+        path_variable: None,
     }
 }
 
