@@ -150,6 +150,13 @@ impl Database {
     /// also attempt bounded pending-child recovery; inspect
     /// `branch_create_recovery_report` for retained, busy or unattempted receipts.
     ///
+    /// The first handle to access main's data takes its exclusive lease, even
+    /// when that handle is read-only. Another handle can therefore open later
+    /// and make this handle's first query return [`HawDBError::BranchBusy`].
+    /// To require main before serving requests, call [`Self::commit_epoch`]
+    /// immediately after opening and propagate any admission error. The two
+    /// calls are separate, so another handle can still win between them.
+    ///
     /// The first writable open publishes the project's main branch from the
     /// complete legacy state. Read-only legacy opens do not adopt that layout.
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
