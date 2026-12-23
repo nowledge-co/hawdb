@@ -9540,6 +9540,9 @@ pub(crate) struct SearchSegmentDescriptorStreamDecoder {
     typed_synopses_allowed: bool,
     saw_line: bool,
     seen_typed_meta: BTreeMap<String, (u32, bool, u8)>,
+    // Full decodes precharge the map in Plan::inspect. Streaming validation
+    // instead owns only the current segment's duplicate-detection keys.
+    typed_scratch: Option<hawdb_executor::QueryMemoryLease>,
     hasher: hawdb_integrity::Crc32cHasher,
 }
 
@@ -9556,7 +9559,22 @@ impl SearchSegmentDescriptorStreamDecoder {
             typed_synopses_allowed: false,
             saw_line: false,
             seen_typed_meta: BTreeMap::new(),
+            typed_scratch: None,
             hasher: hawdb_integrity::Crc32cHasher::new(),
+        }
+    }
+
+    pub(crate) fn streaming(scratch: hawdb_executor::QueryMemoryLease) -> Self {
+        Self {
+            typed_scratch: Some(scratch),
+            ..Self::new(true, false)
+        }
+    }
+
+    fn clear_typed_metadata(&mut self) {
+        self.seen_typed_meta.clear();
+        if let Some(scratch) = &mut self.typed_scratch {
+            scratch.reset();
         }
     }
 
@@ -9616,7 +9634,7 @@ impl SearchSegmentDescriptorStreamDecoder {
                 if let Some(segment) = self.current_segment.take() {
                     self.segments.push(segment);
                 }
-                self.seen_typed_meta.clear();
+                self.clear_typed_metadata();
                 self.current_segment = Some(SearchSegmentDescriptorEntry {
                     segment_id: self.segments.len() as u64,
                     first_document_id: decode_string(raw_first)?,
@@ -9633,7 +9651,7 @@ impl SearchSegmentDescriptorStreamDecoder {
                 if let Some(segment) = self.current_segment.take() {
                     self.segments.push(segment);
                 }
-                self.seen_typed_meta.clear();
+                self.clear_typed_metadata();
                 let length = parse_u64(raw_length, "search segment payload length")?;
                 self.current_segment = Some(SearchSegmentDescriptorEntry {
                     segment_id: parse_u64(raw_segment_id, "search segment id")?,
@@ -9737,6 +9755,15 @@ impl SearchSegmentDescriptorStreamDecoder {
                         *kinds |= kind_bit;
                     }
                     None => {
+                        if let Some(scratch) = &mut self.typed_scratch {
+                            scratch.grow(build_memory::checked_add(
+                                build_memory::MAP_ENTRY_BYTES,
+                                build_memory::checked_add(
+                                    field_name.len(),
+                                    std::mem::size_of::<(u32, bool, u8)>(),
+                                )?,
+                            )?)?;
+                        }
                         self.seen_typed_meta
                             .insert(field_name.clone(), (non_null_count, has_null, kind_bit));
                     }
@@ -9850,24 +9877,6 @@ impl SearchSegmentDescriptorStreamDecoder {
                     )?,
                 )?,
             )?;
-        }
-        if self.current_segment.is_some() && accounted < self.segment_count() {
-            let seen_bytes = self
-                .seen_typed_meta
-                .iter()
-                .try_fold(0usize, |acc, (k, _)| {
-                    build_memory::checked_add(
-                        acc,
-                        build_memory::checked_add(
-                            build_memory::MAP_ENTRY_BYTES,
-                            build_memory::checked_add(
-                                k.capacity(),
-                                std::mem::size_of::<(u32, bool, u8)>(),
-                            )?,
-                        )?,
-                    )
-                })?;
-            total = build_memory::checked_add(total, seen_bytes)?;
         }
         Ok(total)
     }

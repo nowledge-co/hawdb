@@ -86,7 +86,8 @@ impl DecodedDescriptor {
         let max_line_bytes = usize::try_from(maximum).unwrap_or(usize::MAX);
 
         let mut memory = vec![admission.retained(size_of::<SearchSegmentDescriptor>())?];
-        let mut decoder = crate::SearchSegmentDescriptorStreamDecoder::new(true, false);
+        let mut decoder =
+            crate::SearchSegmentDescriptorStreamDecoder::streaming(admission.scratch(0)?);
         let mut file_checksum = hawdb_integrity::Crc32cHasher::new();
         let mut total_read = 0u64;
         let mut line_buf = Vec::<u8>::new();
