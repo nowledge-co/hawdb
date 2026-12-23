@@ -45,4 +45,44 @@ impl crate::SystemSqlStore for GraphStore {
     ) -> hawdb_storage::projection::SearchProjectionChangefeedStatus {
         GraphStore::search_projection_changefeed_status(self)
     }
+
+    fn branch_changes(
+        &self,
+        catalog: &Catalog,
+        target_branch_id: Option<hawdb_core::Uuid>,
+        task_context: Option<&hawdb_core::RuntimeTaskContext>,
+    ) -> hawdb_core::error::Result<Vec<hawdb_storage::branch_changes::BranchChangeRow>> {
+        let target = target_branch_id
+            .map(hawdb_storage::branch_catalog::BranchId::new)
+            .transpose()
+            .map_err(|error| hawdb_core::error::HawDBError::Semantic(error.to_string()))?;
+        GraphStore::branch_changes(
+            self,
+            catalog,
+            target,
+            hawdb_storage::branch_changes::BranchChangesLimits::default(),
+            task_context,
+        )
+    }
+
+    fn branch_changes_with_context(
+        &self,
+        catalog: &Catalog,
+        context: hawdb_storage::store::BranchChangesContext<'_>,
+        target_branch_id: Option<hawdb_core::Uuid>,
+        task_context: Option<&hawdb_core::RuntimeTaskContext>,
+    ) -> hawdb_core::error::Result<Vec<hawdb_storage::branch_changes::BranchChangeRow>> {
+        let target = target_branch_id
+            .map(hawdb_storage::branch_catalog::BranchId::new)
+            .transpose()
+            .map_err(|error| hawdb_core::error::HawDBError::Semantic(error.to_string()))?;
+        GraphStore::branch_changes_with_context(
+            self,
+            catalog,
+            context,
+            target,
+            hawdb_storage::branch_changes::BranchChangesLimits::default(),
+            task_context,
+        )
+    }
 }

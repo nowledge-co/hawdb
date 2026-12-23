@@ -1183,7 +1183,7 @@ fn execute_database_transaction_prepared_sql_at_clock(
             .as_ref()
             .expect("database transaction must own a graph workspace");
         let plan_cache_stats = runtime.plan_cache.borrow().stats();
-        return system_sql::query_sql_with_params(
+        return system_sql::query_sql_with_params_context(
             sql_text,
             parameters,
             max_rows,
@@ -1201,6 +1201,7 @@ fn execute_database_transaction_prepared_sql_at_clock(
                 slow_queries: &[],
                 statement_summaries: &[],
             },
+            options.task_context,
         )
         .map(sql_query_result);
     }

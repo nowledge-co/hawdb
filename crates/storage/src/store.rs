@@ -147,7 +147,7 @@ mod graph_recovery;
 mod immutable_root;
 #[doc(hidden)]
 pub use immutable_root::{
-    AdmittedBranchStore, BranchAdmissionError, BranchAdmissionRequest,
+    AdmittedBranchStore, BranchAdmissionError, BranchAdmissionRequest, BranchChangesContext,
     CapturedBranchAdmissionRequest, PreparedImmutableRootHandoff, SealedBranchSource,
 };
 #[path = "store/pending_nodes.rs"]
