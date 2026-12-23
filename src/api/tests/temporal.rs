@@ -1132,3 +1132,24 @@ fn fuzzy_date_bounds_fold_cache_by_exact_value_and_prune_source_segments() {
         vec![Value::String("s1".into())]
     );
 }
+
+#[test]
+fn bounds_reject_non_ascii_tokens_in_parameters() {
+    let mut db = database();
+    for (expression, input) in [
+        ("date.bounds($q)", "202\u{e9}"),
+        ("datetime.bounds($q)", "2024-01-01T1\u{e9}0"),
+        ("datetime.bounds($q)", "2024-01-01T12+1\u{e9}0"),
+        ("datetime.bounds('2024', $q)", "+1\u{e9}0"),
+    ] {
+        let query = format!("MATCH (x:One) RETURN {expression} AS b");
+        let args = params(&[("q", Value::String(input.into()))]);
+        let error = db.query_with_params(&query, &args).unwrap_err();
+        assert!(
+            matches!(&error, HawDBError::Execution(message) if message.contains(input)),
+            "{query}: {error}"
+        );
+    }
+    let row = single_row(&mut db, "RETURN date.bounds('2024-02').end AS last");
+    assert_eq!(row["last"], date("2024-03-01"));
+}

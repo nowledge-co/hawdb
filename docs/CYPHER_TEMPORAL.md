@@ -152,6 +152,31 @@ break ties. Legacy V1 `source_scan_segments.hawdb` descriptors without optional
 reads. Columnar shadow chunk zone maps still leave temporal columns in residual
 rows.
 
+## Temporal ranges in the Rust core
+
+The Rust parsers expose the same finite half-open window through
+`TemporalBounds::range()`. For example, `parse_date_bounds("2024-02")?.range()?`
+contains February 29 and excludes March 1. Converting a window to a range
+drops the precision label. Keep the original bounds when precision matters.
+
+`hawdb_core::temporal::Range::new` accepts two `std::ops::Bound` values.
+It rejects reversed endpoints and distinguishes `Range::empty()` from
+two unbounded ends. The operations are `contains`, `contains_range`,
+`overlaps`, `adjacent`, and `intersection`. Every range contains the empty
+range. Empty ranges never overlap or adjoin another range.
+
+| Endpoint | PostgreSQL analogue | Boundary behavior |
+| --- | --- | --- |
+| `Date` | `daterange` | Canonicalize to `[start, end)` by advancing excluded lower and included upper dates one day. Reject overflow. |
+| `PlainDateTime` | `tsrange` | Preserve both inclusion flags, even for neighboring timestamps. |
+| `OffsetDateTime` | `tstzrange` | Preserve inclusion flags and compare UTC instants. Equal instants with different offsets compare equal. |
+
+These operations are Rust helpers. Cypher bounds still return maps, and
+Cypher scalar comparisons still use the offset to break ties. For example,
+`08:00+08:00` and `00:00Z` on the same date are one instant for range
+membership but distinct Cypher scalar values. The Rust helpers add no SQL
+range syntax, persisted range type, or new index format.
+
 ## Persistence and format compatibility
 
 Every persistent encoder stores the same fixed-width little-endian payload

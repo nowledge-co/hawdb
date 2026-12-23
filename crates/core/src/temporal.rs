@@ -27,6 +27,7 @@ mod component;
 mod construct;
 mod format;
 mod parse;
+mod range;
 mod text;
 pub use text::{parse_metadata_millis, parse_rfc3339_millis};
 
@@ -54,6 +55,7 @@ pub use format::{format_date, format_datetime, format_local_datetime, format_loc
 pub use parse::{
     parse_date, parse_datetime, parse_duration, parse_local_datetime, parse_local_time,
 };
+pub use range::{Range, RangeElement};
 
 pub(crate) const NANOS_PER_SECOND: i128 = 1_000_000_000;
 pub(crate) const SECONDS_PER_DAY: i128 = 86_400;

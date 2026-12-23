@@ -4,6 +4,7 @@
 //! Half-open `[start, end)` bounds for partial/fuzzy ISO 8601 dates and datetimes.
 
 use std::collections::BTreeMap;
+use std::ops::Bound::{Excluded, Included};
 
 use super::construct::attach;
 use super::parse::{
@@ -12,7 +13,7 @@ use super::parse::{
 };
 use super::types::{date_from_ymd, from_epoch_nanos, offset_from_seconds};
 use super::{
-    datetime_cmp, Date, OffsetDateTime, SignedDuration, TemporalError, TemporalResult, Time,
+    Date, OffsetDateTime, Range, RangeElement, SignedDuration, TemporalError, TemporalResult, Time,
     UtcOffset,
 };
 use crate::Value;
@@ -59,6 +60,26 @@ pub struct TemporalBounds<T> {
     pub precision: TemporalPrecision,
 }
 
+impl<T: RangeElement> TemporalBounds<T> {
+    /// Interpret the parsed precision as a half-open interval. Zoned endpoints
+    /// compare by instant here, independently of Cypher scalar ordering.
+    pub fn range(&self) -> TemporalResult<Range<T>> {
+        Range::new(Included(self.start), Excluded(self.end))
+    }
+
+    fn checked(start: T, end: T, precision: TemporalPrecision) -> TemporalResult<Self> {
+        let bounds = Self {
+            start,
+            end,
+            precision,
+        };
+        if bounds.range()?.is_empty() {
+            return Err(TemporalError::new("empty temporal bounds"));
+        }
+        Ok(bounds)
+    }
+}
+
 /// Parses a partial or full ISO 8601 date string into half-open `[start, end)`.
 ///
 /// Supported forms: `YYYY`, `YYYY-Q[1-4]`, `YYYYQ[1-4]`, `YYYY-MM`, `YYYY-Www`,
@@ -72,16 +93,7 @@ pub fn parse_date_bounds(input: &str) -> TemporalResult<TemporalBounds<Date>> {
     }
     let (start, precision) = parse_date_with_precision(text, true)?;
     let end = exclusive_date_end(start, precision, input)?;
-    if start >= end {
-        return Err(TemporalError::new(format!(
-            "date bounds are not strictly ordered: '{input}'"
-        )));
-    }
-    Ok(TemporalBounds {
-        start,
-        end,
-        precision,
-    })
+    TemporalBounds::checked(start, end, precision)
 }
 
 fn exclusive_date_end(
@@ -147,16 +159,7 @@ pub fn parse_datetime_bounds(
             .ok_or_else(|| invalid("datetime", input))?;
         let end = attach(date_bounds.end.with_time(Time::MIDNIGHT), default_offset)
             .ok_or_else(|| TemporalError::new(format!("datetime bounds overflow: '{input}'")))?;
-        if !datetime_cmp(&start, &end).is_lt() {
-            return Err(TemporalError::new(format!(
-                "datetime bounds are not strictly ordered: '{input}'"
-            )));
-        }
-        return Ok(TemporalBounds {
-            start,
-            end,
-            precision: date_bounds.precision,
-        });
+        return TemporalBounds::checked(start, end, date_bounds.precision);
     };
     let (start_date, date_precision) =
         parse_date_with_precision(date_text, true).map_err(|_| invalid("datetime", input))?;
@@ -172,16 +175,7 @@ pub fn parse_datetime_bounds(
     let start =
         attach(start_date.with_time(time), offset).ok_or_else(|| invalid("datetime", input))?;
     let end = add_step_checked(start, offset, step_nanos, input)?;
-    if !datetime_cmp(&start, &end).is_lt() {
-        return Err(TemporalError::new(format!(
-            "datetime bounds are not strictly ordered: '{input}'"
-        )));
-    }
-    Ok(TemporalBounds {
-        start,
-        end,
-        precision,
-    })
+    TemporalBounds::checked(start, end, precision)
 }
 
 fn add_step_checked(

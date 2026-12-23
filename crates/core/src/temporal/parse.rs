@@ -67,7 +67,7 @@ pub(super) fn parse_date_with_precision(
     } else {
         4
     };
-    if unsigned.len() < year_len {
+    if unsigned.len() < year_len || !unsigned.is_ascii() {
         return Err(invalid("date", input));
     }
     let (year_text, rest) = unsigned.split_at(year_len);
@@ -207,7 +207,7 @@ pub(super) fn parse_time_with_precision(
     };
     let fields: Vec<&str> = if clock.contains(':') {
         clock.split(':').collect()
-    } else if !clock.is_empty() && clock.len() % 2 == 0 && clock.len() <= 6 {
+    } else if matches!(clock.len(), 2 | 4 | 6) && all_digits(clock) {
         (0..clock.len())
             .step_by(2)
             .map(|index| &clock[index..index + 2])
@@ -350,7 +350,7 @@ pub(crate) fn parse_offset(input: &str) -> TemporalResult<UtcOffset> {
     let body = &text[1..];
     let fields: Vec<&str> = if body.contains(':') {
         body.split(':').collect()
-    } else if body.len() == 2 || body.len() == 4 || body.len() == 6 {
+    } else if matches!(body.len(), 2 | 4 | 6) && all_digits(body) {
         (0..body.len())
             .step_by(2)
             .map(|index| &body[index..index + 2])

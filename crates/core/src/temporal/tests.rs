@@ -1083,3 +1083,109 @@ fn parse_datetime_bounds_and_functions_handle_precision_offsets_null_and_overflo
     )
     .is_err());
 }
+
+#[test]
+fn bounds_reject_non_ascii_tokens_without_panicking() {
+    for invalid in ["202\u{e9}", "2024W1\u{e9}", "20241\u{e9}0"] {
+        assert!(parse_date_bounds(invalid).is_err());
+        assert!(parse_date(invalid).is_err());
+    }
+    for invalid in ["2024-01-01T1\u{e9}0", "2024-01-01T12+1\u{e9}0"] {
+        assert!(parse_datetime_bounds(invalid, UtcOffset::UTC).is_err());
+        assert!(parse_datetime(invalid).is_err());
+    }
+    assert!(evaluate(
+        TemporalFunction::DateTimeBounds,
+        &[
+            Value::String("2024".into()),
+            Value::String("+1\u{e9}0".into())
+        ],
+        now()
+    )
+    .is_err());
+}
+
+#[test]
+fn date_ranges_canonicalize_and_handle_empty_and_unbounded() {
+    use std::ops::Bound::*;
+    let feb = parse_date_bounds("2024-02").unwrap().range().unwrap();
+    let first = parse_date("2024-02-01").unwrap();
+    let leap = parse_date("2024-02-29").unwrap();
+    let march = parse_date("2024-03-01").unwrap();
+    assert_eq!(
+        feb,
+        Range::new(Excluded(first.previous_day().unwrap()), Included(leap)).unwrap()
+    );
+    assert_eq!(feb.bounds(), Some((Included(first), Excluded(march))));
+    assert!(feb.contains(first) && feb.contains(leap) && !feb.contains(march));
+    let all = Range::new(Unbounded, Unbounded).unwrap();
+    let empty = Range::empty();
+    assert_eq!(all.bounds(), Some((Unbounded, Unbounded)));
+    assert_eq!(empty.bounds(), None);
+    assert!(all.contains_range(&feb) && feb.contains_range(&empty));
+    assert!(empty.contains_range(&empty) && !empty.contains_range(&all));
+    assert!(!empty.adjacent(&feb) && !empty.overlaps(&feb));
+    assert_eq!(all.intersection(&feb), feb);
+    let tail = Range::new(Excluded(leap), Unbounded).unwrap();
+    assert!(feb.adjacent(&tail) && tail.adjacent(&feb));
+    assert_eq!(tail.intersection(&feb), empty);
+    assert_eq!(Range::new(Excluded(leap), Excluded(march)).unwrap(), empty);
+    assert!(Range::new(Included(march), Excluded(first)).is_err());
+    assert!(Range::new(Unbounded, Included(Date::MAX)).is_err());
+    assert!(Range::new(Excluded(Date::MAX), Unbounded).is_err());
+    assert_eq!(
+        Range::new(Excluded(Date::MAX), Included(Date::MAX)).unwrap(),
+        empty
+    );
+}
+
+#[test]
+fn timestamp_ranges_preserve_endpoint_inclusivity_and_compare_instants() {
+    use std::ops::Bound::*;
+    let t = parse_local_datetime("2024-02-01T00:00").unwrap();
+    for left_closed in [true, false] {
+        for right_closed in [true, false] {
+            let left = Range::new(
+                Unbounded,
+                if left_closed {
+                    Included(t)
+                } else {
+                    Excluded(t)
+                },
+            )
+            .unwrap();
+            let right = Range::new(
+                if right_closed {
+                    Included(t)
+                } else {
+                    Excluded(t)
+                },
+                Unbounded,
+            )
+            .unwrap();
+            assert_eq!(left.contains(t), left_closed);
+            assert_eq!(right.contains(t), right_closed);
+            assert_eq!(left.adjacent(&right), left_closed != right_closed);
+            assert_eq!(left.overlaps(&right), left_closed && right_closed);
+            assert_eq!(
+                left.intersection(&right).bounds(),
+                (left_closed && right_closed).then_some((Included(t), Included(t)))
+            );
+        }
+    }
+    let hour = parse_datetime_bounds("2024-01-01T00Z", UtcOffset::UTC)
+        .unwrap()
+        .range()
+        .unwrap();
+    let same = parse_datetime_bounds("2024-01-01T08+08:00", UtcOffset::UTC)
+        .unwrap()
+        .range()
+        .unwrap();
+    assert_eq!(hour, same);
+    let start = parse_datetime("2023-12-31T19:00-05:00").unwrap();
+    let end = parse_datetime("2024-01-01T09:00+08:00").unwrap();
+    assert!(hour.contains(start));
+    assert!(!hour.contains(end));
+    assert!(hour.adjacent(&Range::new(Included(end), Unbounded).unwrap()));
+    assert!(datetime_cmp(&start, &parse_datetime("2024-01-01T00Z").unwrap()).is_lt());
+}
