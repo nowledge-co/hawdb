@@ -161,9 +161,16 @@ drops the precision label. Keep the original bounds when precision matters.
 
 `hawdb_core::temporal::Range::new` accepts two `std::ops::Bound` values.
 It rejects reversed endpoints and distinguishes `Range::empty()` from
-two unbounded ends. The operations are `contains`, `contains_range`,
-`overlaps`, `adjacent`, and `intersection`. Every range contains the empty
+two unbounded ends. Predicates include `contains`, `contains_range`,
+`overlaps`, and `adjacent`. Every range contains the empty
 range. Empty ranges never overlap or adjoin another range.
+
+For fuzzy windows, `intersection` returns their shared portion. As with
+PostgreSQL single ranges, `union` (+) and `difference` (-) return an error
+if two separate pieces would be needed. Only `merge` (range_merge) fills
+gaps. For example, the union of January and March 2024 fails, while their
+merge spans Q1 including February. Subtracting February from Q1 fails,
+but subtracting March returns January through February.
 
 | Endpoint | PostgreSQL analogue | Boundary behavior |
 | --- | --- | --- |

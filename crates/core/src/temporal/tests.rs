@@ -1189,3 +1189,46 @@ fn timestamp_ranges_preserve_endpoint_inclusivity_and_compare_instants() {
     assert!(hour.adjacent(&Range::new(Included(end), Unbounded).unwrap()));
     assert!(datetime_cmp(&start, &parse_datetime("2024-01-01T00Z").unwrap()).is_lt());
 }
+
+#[test]
+fn fuzzy_months_distinguish_exact_union_and_difference_from_merge() {
+    let window = |s| parse_date_bounds(s).unwrap().range().unwrap();
+    let jan = window("2024-01");
+    let feb = window("2024-02");
+    let mar = window("2024-03");
+    let q1 = window("2024-Q1");
+    let empty = Range::empty();
+    assert!(jan.union(&mar).is_err() && mar.union(&jan).is_err());
+    assert_eq!(jan.merge(&mar), q1);
+    assert!(q1.difference(&feb).is_err());
+    assert_eq!(q1.difference(&mar).unwrap(), jan.union(&feb).unwrap());
+    assert_eq!(q1.difference(&jan).unwrap(), mar.union(&feb).unwrap());
+    assert_eq!(feb.union(&q1).unwrap(), q1);
+    assert_eq!(feb.difference(&q1).unwrap(), empty);
+    assert_eq!(feb.difference(&mar).unwrap(), feb);
+    for r in [empty, q1] {
+        assert_eq!(r.union(&empty).unwrap(), r);
+        assert_eq!(empty.union(&r).unwrap(), r);
+        assert_eq!(r.difference(&empty).unwrap(), r);
+        assert_eq!(empty.difference(&r).unwrap(), empty);
+    }
+}
+
+#[test]
+fn timestamp_set_operations_preserve_single_instant_gaps() {
+    use std::ops::Bound::*;
+    let a = parse_datetime("2024-01-01T00Z").unwrap();
+    let b = parse_datetime("2024-01-01T08+08:00").unwrap();
+    let left = Range::new(Unbounded, Excluded(a)).unwrap();
+    let right = Range::new(Excluded(b), Unbounded).unwrap();
+    let all = Range::new(Unbounded, Unbounded).unwrap();
+    let point = Range::new(Included(a), Included(b)).unwrap();
+    assert!(left.union(&right).is_err());
+    assert_eq!(left.merge(&right), all);
+    assert!(all.difference(&point).is_err());
+    let tail = all.difference(&left).unwrap();
+    assert_eq!(tail.bounds(), Some((Included(a), Unbounded)));
+    assert_eq!(tail.difference(&right).unwrap(), point);
+    assert_eq!(left.union(&tail).unwrap(), all);
+    assert_eq!(tail.difference(&point).unwrap(), right);
+}

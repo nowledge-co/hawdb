@@ -136,4 +136,41 @@ impl<T: RangeElement> Range<T> {
             _ => Self::empty(),
         }
     }
+
+    /// Smallest enclosing range (PostgreSQL range_merge), including any gap.
+    pub fn merge(&self, other: &Self) -> Self {
+        match (self.0, other.0) {
+            (None, _) => *other,
+            (_, None) => *self,
+            (Some((a, b)), Some((c, d))) => Self::from_cuts(a.min(c), b.max(d)),
+        }
+    }
+
+    /// Exact union. A gap requires a multirange and cannot be silently filled.
+    pub fn union(&self, other: &Self) -> TemporalResult<Self> {
+        if let (Some((a, b)), Some((c, d))) = (self.0, other.0)
+            && (b < c || d < a)
+        {
+            return Err(TemporalError::new("range union would not be contiguous"));
+        }
+        Ok(self.merge(other))
+    }
+
+    /// Exact subtraction. Reject a split rather than losing either remainder.
+    pub fn difference(&self, other: &Self) -> TemporalResult<Self> {
+        let (Some((a, b)), Some((c, d))) = (self.0, other.0) else {
+            return Ok(*self);
+        };
+        if b <= c || d <= a {
+            return Ok(*self);
+        }
+        match (a < c, d < b) {
+            (true, true) => Err(TemporalError::new(
+                "range difference would not be contiguous",
+            )),
+            (true, false) => Ok(Self::from_cuts(a, c)),
+            (false, true) => Ok(Self::from_cuts(d, b)),
+            (false, false) => Ok(Self::empty()),
+        }
+    }
 }
