@@ -885,6 +885,10 @@ impl Display for HawDBError {
                 f,
                 "execution error: system schema {owner} requires upgrade from version {installed_version} to {expected_version} but the database is read-only"
             ),
+            // Preserve the original database and transaction write diagnostic (#1823).
+            HawDBError::ReadOnly { operation: "database_write" } => {
+                f.write_str("execution error: database is opened in read-only mode")
+            }
             HawDBError::ReadOnly { operation } => {
                 write!(f, "execution error: {operation} requires a writable handle; this handle is read-only")
             }

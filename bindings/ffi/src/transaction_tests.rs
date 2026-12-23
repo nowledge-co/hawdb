@@ -372,7 +372,7 @@ fn a_read_only_handle_cannot_commit_writes() {
         )
         .and_then(|_| commit(db))
     });
-    assert!(refused.is_err(), "read-only transaction wrote: {refused:?}");
+    assert_eq!(refused.unwrap_err()["kind"], "read_only");
     let _ = rollback(db);
     assert_eq!(rows(sql(db, "SELECT COUNT(*) FROM events")), json!([[0]]));
     unsafe { hawdb_close(db) };

@@ -474,7 +474,12 @@ impl DurableStore {
         &self,
         proposed: crate::branch_project::ProjectSelector,
     ) -> Result<crate::branch_project::ProjectSelector> {
-        if self.read_only || self.branch_runtime.is_some() {
+        if self.read_only {
+            return Err(HawDBError::ReadOnly {
+                operation: "reserve_branch_project_identity",
+            });
+        }
+        if self.branch_runtime.is_some() {
             return Err(HawDBError::Storage(
                 "project bootstrap requires the writable legacy directory lease".into(),
             ));

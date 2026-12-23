@@ -495,9 +495,9 @@ impl GraphStore {
             )
         })?;
         if durable.read_only {
-            return Err(HawDBError::Storage(
-                "read-only database cannot compact relational row pages".to_string(),
-            ));
+            return Err(HawDBError::ReadOnly {
+                operation: "compact_relational_row_pages",
+            });
         }
         let materialized_sidecars = !self.canonical_base_out_of_core
             || !self.relational_state.canonical_row_metadata_only();
@@ -680,9 +680,9 @@ impl GraphStore {
             )
         })?;
         if durable.read_only {
-            return Err(HawDBError::Storage(
-                "read-only database cannot compact relational overflow".to_string(),
-            ));
+            return Err(HawDBError::ReadOnly {
+                operation: "compact_relational_overflow",
+            });
         }
         let admitted_memory_bytes = config.admission_bytes()?;
         // Explicit maintenance admission (#2070): a typed, non-poisoning

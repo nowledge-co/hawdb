@@ -397,11 +397,9 @@ impl Database {
 
     fn ensure_branch_writable(&self) -> Result<(), BranchLifecycleError> {
         if self.config.read_only {
-            return Err(BranchLifecycleError::Transition(
-                storage::CatalogTransitionError::InvalidState(
-                    "read-only storage cannot change branch metadata",
-                ),
-            ));
+            return Err(BranchLifecycleError::Runtime(HawDBError::ReadOnly {
+                operation: "change_branch_metadata",
+            }));
         }
         Ok(())
     }

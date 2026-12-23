@@ -1366,8 +1366,13 @@ fn startup_migration_enforces_exclusive_publish_lease_and_rejects_future_selecto
             .err()
             .expect("read-only database lease must be rejected");
         assert!(
-            matches!(ro_err, HawDBError::Semantic(_)),
-            "expected Semantic refusal for read-only lease, got {ro_err:?}"
+            matches!(
+                ro_err,
+                HawDBError::ReadOnly {
+                    operation: "migrate_search_storage_format"
+                }
+            ),
+            "expected typed refusal for read-only lease, got {ro_err:?}"
         );
 
         let empty_dir = std::env::temp_dir().join(format!(

@@ -506,6 +506,7 @@ impl<S: crate::executor::ExecutionStore> DatabaseReadTransaction<S> {
             ));
         }
         if matches!(body, cypher::Statement::Checkpoint) {
+            self.config.ensure_write_mode()?;
             return Err(HawDBError::Execution(
                 "CHECKPOINT is not allowed inside a read transaction".to_string(),
             ));
@@ -528,6 +529,7 @@ impl<S: crate::executor::ExecutionStore> DatabaseReadTransaction<S> {
             )?,
         };
         if executor::is_mutation_plan(&optimized.physical_plan)? {
+            self.config.ensure_write_mode()?;
             return Err(HawDBError::Execution(
                 "read transaction query must not be a mutation".to_string(),
             ));
@@ -1121,6 +1123,16 @@ where
             join_planning,
         } = options;
         reject_locking_select_without_manager(prepared.statement(), false)?;
+        // SQL sessions on read-only handles use a pinned reader even for
+        // attempted writes. Classify them before the SELECT-only planner.
+        if self.config.read_only {
+            use crate::sql::SqlStatement;
+            match prepared.statement() {
+                SqlStatement::Select(_) | SqlStatement::Explain(_) | SqlStatement::Branch(_) => {}
+                SqlStatement::Query(query) if !query.contains_data_modifying_cte() => {}
+                _ => self.config.ensure_write_mode()?,
+            }
+        }
         if let crate::sql::SqlStatement::Branch(statement) = prepared.statement() {
             return observability::execute_branch_sql_at_path(
                 self.branch_catalog_path.as_deref(),

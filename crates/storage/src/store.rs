@@ -3077,9 +3077,9 @@ impl GraphStore {
             return Ok(0);
         };
         if durable.read_only {
-            return Err(HawDBError::Storage(
-                "read-only storage cannot reclaim obsolete generations".into(),
-            ));
+            return Err(HawDBError::ReadOnly {
+                operation: "reclaim_obsolete_generations",
+            });
         }
         Ok(durable.reclaim_old_generations_zero_wal(pinned_reader_generations))
     }
@@ -3147,9 +3147,9 @@ impl GraphStore {
             .as_ref()
             .is_some_and(|durable| durable.read_only)
         {
-            return Err(HawDBError::Storage(
-                "stable id mapping persistence is not allowed in read-only mode".to_string(),
-            ));
+            return Err(HawDBError::ReadOnly {
+                operation: "persist_stable_id_mapping",
+            });
         }
         if let Some(durable) = &mut self.durable {
             durable.write_stable_id_mapping(&mapping, covered_commit_epoch)?;
@@ -3170,9 +3170,9 @@ impl GraphStore {
             .as_ref()
             .is_some_and(|durable| durable.read_only)
         {
-            return Err(HawDBError::Storage(
-                "stable id mapping persistence is not allowed in read-only mode".to_string(),
-            ));
+            return Err(HawDBError::ReadOnly {
+                operation: "persist_stable_id_mapping",
+            });
         }
         let existing = self.stable_id_mapping()?;
         let mapping = StoreStableIdMapping {
