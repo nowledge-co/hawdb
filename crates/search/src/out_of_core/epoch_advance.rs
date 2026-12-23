@@ -100,16 +100,27 @@ fn no_op_report(
 /// lease and has already decoded `active` from its selector under that lease.
 fn publish(
     root: &Path,
+    identity: hawdb_storage::file_io::SourceDirectoryIdentity,
     active: &SearchOutOfCoreManifestBody,
     source: u64,
     target: u64,
+    memory: &crate::build_memory::BuildMemory,
+    task: &hawdb_core::RuntimeTaskContext,
 ) -> Result<SearchProjectionEpochAdvanceReport> {
     let content = active.content_source_graph_commit_epoch.unwrap_or(source);
     let mut next = active.clone();
-    next.generation = active
-        .generation
-        .checked_add(1)
-        .ok_or_else(|| HawDBError::Storage("search out-of-core generation overflow".into()))?;
+    // Allocate through discovery so metadata-only epoch advances never claim a
+    // stage generation reserved in IN_FLIGHT_GENERATIONS by off-lease builders.
+    let (next_generation, _) = super::generation_writer::discovery::allocate_generation(
+        root,
+        identity,
+        Some(active.generation),
+        MAX_OUT_OF_CORE_MANIFEST_BYTES,
+        false,
+        memory,
+        task,
+    )?;
+    next.generation = next_generation;
     next.source_graph_commit_epoch = Some(target);
     next.content_source_graph_commit_epoch = Some(content);
     let bytes = next.encode_with_min_reader_version_floor(Some(active.min_reader_version))?;
@@ -193,7 +204,7 @@ impl SearchIndex {
         let advance_from = admit_target(source, target)?;
         let task = hawdb_core::RuntimeTaskContext::default();
         let memory = crate::build_memory::BuildMemory::new(&task)?;
-        let _lease =
+        let lease =
             SearchProjectionPublishLease::acquire_micro_commit_with_context(&path, &memory, &task)?;
         let Some((bytes, active)) = read_active(&path)? else {
             return Err(uncheckpointed(
@@ -219,7 +230,15 @@ impl SearchIndex {
         let Some(from) = advance_from else {
             return Ok(no_op_report(&active, target));
         };
-        let report = publish(&path, &active, from, target)?;
+        let report = publish(
+            &path,
+            lease.source_identity(),
+            &active,
+            from,
+            target,
+            &memory,
+            &task,
+        )?;
         *self
             .artifact_source_graph_commit_epoch
             .lock()
@@ -271,7 +290,7 @@ impl SearchOutOfCoreReader {
         let advance_from = admit_target(self.manifest.source_graph_commit_epoch, target)?;
         let task = hawdb_core::RuntimeTaskContext::default();
         let memory = crate::build_memory::BuildMemory::new(&task)?;
-        let _lease = SearchProjectionPublishLease::acquire_micro_commit_with_context(
+        let lease = SearchProjectionPublishLease::acquire_micro_commit_with_context(
             &self.root, &memory, &task,
         )?;
         let Some((_, active)) = read_active(&self.root)? else {
@@ -288,7 +307,15 @@ impl SearchOutOfCoreReader {
         let Some(from) = advance_from else {
             return Ok(no_op_report(&active, target));
         };
-        publish(&self.root, &active, from, target)
+        publish(
+            &self.root,
+            lease.source_identity(),
+            &active,
+            from,
+            target,
+            &memory,
+            &task,
+        )
     }
 }
 

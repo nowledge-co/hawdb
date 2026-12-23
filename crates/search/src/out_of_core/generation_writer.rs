@@ -56,7 +56,7 @@ mod compaction;
 mod consumer;
 mod context_memory;
 pub(in crate::out_of_core) mod delta;
-mod discovery;
+pub(super) mod discovery;
 mod governed;
 mod initial;
 pub(in crate::out_of_core) mod io;
@@ -1272,6 +1272,7 @@ impl SearchOutOfCoreGenerationWriter {
             && self.document_count > self.options.max_content_documents.get()
         {
             let report = initial::prepare(&self, generation)?;
+            self.held_spool.take();
             return Ok(SearchOutOfCorePreparedGeneration::partitioned(
                 self, base, generation, report,
             ));
@@ -1290,6 +1291,7 @@ impl SearchOutOfCoreGenerationWriter {
                 drop(artifacts);
                 drop(source);
                 let report = initial::prepare(&self, generation)?;
+                self.held_spool.take();
                 return Ok(SearchOutOfCorePreparedGeneration::partitioned(
                     self, base, generation, report,
                 ));

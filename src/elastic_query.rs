@@ -588,10 +588,13 @@ pub(crate) fn execute_prepared_elastic_sync(
         options,
         deadline,
     } = exec;
+    let mut prepared = Some(prepared);
     let execution_request = pool.governor().map(|governor| {
         // One execution lane until simultaneous parallel floors are admitted.
         // Memory is owned by the query grant, not by the execution permit.
         prepared
+            .as_ref()
+            .expect("prepared query exists before admission")
             .admission()
             .runtime_work_request_for_snapshot(0, governor.snapshot())
             .with_cpu_slots(1)
@@ -600,32 +603,115 @@ pub(crate) fn execute_prepared_elastic_sync(
     });
     let priority =
         execution_request.map_or(RuntimeWorkPriority::Foreground, |request| request.priority);
+    let planning_bytes = prepared
+        .as_ref()
+        .expect("prepared query exists before admission")
+        .planning_memory_bytes()
+        .max(crate::api::runtime_planning_request(request.cypher.len(), priority).memory_bytes);
     let policy = requirements
         .policy(options.initial_bytes, options.hard_bytes)
         .map_err(ElasticQueryError::Memory)?
         .with_priority(priority);
-    let pending = pool.request(policy).map_err(ElasticQueryError::Memory)?;
-    observation.attach(pending.observation());
-    observation.phase(ElasticQueryPhase::Queued);
-    let owner = pending
-        .admit_waiting(&context, deadline.saturating_duration_since(Instant::now()))
-        .map_err(ElasticQueryError::Memory)?;
+    let (owner, prepaid_rebuild) = match pool
+        .try_admit_or_request(policy)
+        .map_err(ElasticQueryError::Memory)?
+    {
+        Ok(owner) => {
+            observation.attach(Some(owner.observation()));
+            observation.phase(ElasticQueryPhase::Queued);
+            (owner, false)
+        }
+        Err(mut pending) => {
+            observation.attach(pending.observation());
+            observation.phase(ElasticQueryPhase::Queued);
+            match pending.try_admit() {
+                Ok(Some(owner)) => (owner, false),
+                outcome => {
+                    match outcome {
+                        Ok(None) => {}
+                        Err(ElasticMemoryError::Governor(error)) if error.retryable => {}
+                        Err(error) => return Err(ElasticQueryError::Memory(error)),
+                        Ok(Some(_)) => unreachable!(),
+                    }
+                    // Release planning memory before waiting so queued plans
+                    // never deadlock or starve queries that can free capacity
+                    // (HawDBPreparedAdmission::QueuedPreparationReleasesMemory).
+                    drop(prepared.take());
+                    let prepaid = match std::num::NonZeroU64::new(planning_bytes) {
+                        Some(bytes) => pending
+                            .set_pending_workspace(bytes)
+                            .map_err(ElasticQueryError::Memory)?,
+                        None => false,
+                    };
+                    let owner = pending
+                        .admit_waiting(&context, deadline.saturating_duration_since(Instant::now()))
+                        .map_err(ElasticQueryError::Memory)?;
+                    (owner, prepaid)
+                }
+            }
+        }
+    };
     let execution = pool
         .governor()
         .zip(execution_request)
         .map(|(governor, work)| {
-            governor.admit_waiting(
-                work.with_retained_memory_bytes(
-                    prepared
-                        .planning_memory_bytes()
-                        .saturating_add(owner.granted_bytes()),
-                ),
-                &context,
-                Some(deadline),
-            )
+            let initial_retained = prepared
+                .as_ref()
+                .map_or(0, |plan| plan.planning_memory_bytes())
+                .saturating_add(owner.granted_bytes());
+            match governor.try_admit(work.with_retained_memory_bytes(initial_retained)) {
+                Ok(permit) => Ok(permit),
+                Err(error) if error.retryable || prepared.is_some() => {
+                    // Drop planning memory before blocking in the governor queue
+                    // or retrying after a hard capacity refusal in the band
+                    // `exec <= capacity < exec + planning`.
+                    drop(prepared.take());
+                    governor.admit_waiting(
+                        work.with_retained_memory_bytes(owner.granted_bytes()),
+                        &context,
+                        Some(deadline),
+                    )
+                }
+                Err(error) => Err(hawdb_qos::RuntimeAdmissionWaitError::Refused {
+                    error,
+                    waited: None,
+                }),
+            }
         })
         .transpose()
         .map_err(ElasticQueryError::Admission)?;
+    let (prepared, _rebuild_charges) = if let Some(prepared) = prepared {
+        (prepared, None)
+    } else {
+        let phase = if prepaid_rebuild {
+            owner.take_pending_workspace_phase()
+        } else {
+            std::num::NonZeroU64::new(planning_bytes)
+                .map(|bytes| owner.enter_phase(bytes).map_err(ElasticQueryError::Memory))
+                .transpose()?
+        };
+        let memory = if planning_bytes > 0 {
+            Some(
+                owner
+                    .reserve(planning_bytes)
+                    .map_err(ElasticQueryError::Memory)?,
+            )
+        } else {
+            None
+        };
+        let rebuilt = database
+            .prepare_runtime_request(request)
+            .map_err(ElasticQueryError::Query)?;
+        if !rebuilt.uses_read_snapshot() || rebuilt.uses_external_seed() {
+            return Err(ElasticQueryError::UnsupportedStatement);
+        }
+        if rebuilt.elastic_memory_requirements() != Some(requirements) {
+            return Err(ElasticQueryError::Query(HawDBError::Execution(
+                "query admission changed during preparation; retry the query".into(),
+            )));
+        }
+        (rebuilt, Some((memory, phase)))
+    };
     let task: RuntimeTaskContext = match &execution {
         Some(execution) => owner.bind_execution_context(execution, context),
         None => owner.bind_task_context(

@@ -1225,11 +1225,20 @@ impl EmbeddedStoreHandle {
             }))
     }
 
-    /// The generation the search projection serves now. Every publication
+    /// The generation the search projection serves now. Every on-disk publication
     /// (delta, catch-up batch, compaction) that has returned is covered by it,
-    /// so a host that reads it after its own publication returns holds a
+    /// so a host that reads it after its own on-disk publication returns holds a
     /// serial at or above that publication's (a concurrent publication can
     /// only raise it, which only delays whatever is gated on it).
+    ///
+    /// Note: when [`SearchProjectionBatchPublishConfig`] (`batch_publish`) is
+    /// enabled, writes staged in the in-memory pending overlay do not advance
+    /// this on-disk generation until the batch is flushed. Hosts retiring
+    /// durability repair entries must check
+    /// [`Self::search_projection_can_retire_generation`] (or verify
+    /// `!handle.search_projection_has_unflushed_batch()?`) rather than comparing
+    /// `search_projection_synced_generation() >= search_projection_generation()`
+    /// alone while an in-memory batch is pending.
     ///
     /// Generations are only comparable within one open of the store: after a
     /// power loss the projection falls back to a durable generation and the next
@@ -1243,6 +1252,39 @@ impl EmbeddedStoreHandle {
         Ok(store
             .out_of_core_search_projection()
             .map(|projection| projection.reader.generation()))
+    }
+
+    /// Returns `true` when `batch_publish` currently holds unflushed search
+    /// projection deltas in volatile RAM that have not yet been published to
+    /// an on-disk generation.
+    pub fn search_projection_has_unflushed_batch(&self) -> Result<bool> {
+        let store = self.read_store()?;
+        Ok(store.has_pending_search_delta_batch())
+    }
+
+    /// Returns `true` when every write up through `observed_generation` is
+    /// power-loss durable and no volatile `batch_publish` overlay delta remains
+    /// unflushed. Hosts using `AtCheckpoint` (with or without `batch_publish`)
+    /// should gate external repair-entry retirement on this check.
+    pub fn search_projection_can_retire_generation(
+        &self,
+        observed_generation: u64,
+    ) -> Result<bool> {
+        let store = self.read_store()?;
+        let Some(projection) = store.out_of_core_search_projection() else {
+            return Ok(false);
+        };
+        if projection.has_pending_batch() {
+            return Ok(false);
+        }
+        let synced = match projection.deferred_sync.as_ref() {
+            None => Some(projection.reader.generation()),
+            Some(sync) => sync
+                .synced_generation_plus_one
+                .load(std::sync::atomic::Ordering::Acquire)
+                .checked_sub(1),
+        };
+        Ok(synced.is_some_and(|generation| generation >= observed_generation))
     }
 
     /// The newest generation that survives a power loss: with
