@@ -936,3 +936,76 @@ fn distinct_set_return_budgets_apply_only_to_the_final_window() {
         vec![Value::Bool(true); 3]
     );
 }
+
+#[test]
+fn issue_2151_slice3_standalone_return_and_create_set() {
+    let mut db = Database::new();
+
+    // 1. Standalone RETURN (#2151 item 9) yields exactly one row.
+    let math = db.query("RETURN 1 + 2 AS s").unwrap();
+    assert_eq!(math.rows.len(), 1);
+    assert_eq!(math.rows[0].get("s"), Some(&Value::Int(3)));
+
+    let ts = db
+        .query_with_params(
+            "RETURN timestamp($t) AS t, NULL AS missing, true AND false AS b",
+            &BTreeMap::from([("t".into(), string("2026-12-02T05:49:25.123456+02:00"))]),
+        )
+        .unwrap();
+    assert_eq!(ts.rows.len(), 1);
+    assert!(matches!(ts.rows[0].get("t"), Some(Value::Int(_))));
+    assert_eq!(ts.rows[0].get("missing"), Some(&Value::Null));
+    assert_eq!(ts.rows[0].get("b"), Some(&Value::Bool(false)));
+
+    // 2. Node CREATE ... SET ... RETURN (#2151 item 6).
+    let created = db
+        .query("CREATE (n:Source {id: 's-new'}) SET n.label = 'created' RETURN n.id AS id, n.label AS label")
+        .unwrap();
+    assert_eq!(created.rows.len(), 1);
+    assert_eq!(created.rows[0].get("id"), Some(&string("s-new")));
+    assert_eq!(created.rows[0].get("label"), Some(&string("created")));
+
+    db.query("CREATE (:Source {id: 's-old', superseded_by: 'init'})")
+        .unwrap();
+
+    // 3. Exact #2151 relationship CREATE ... SET statement:
+    //    relationship property reads pre-SET state while RETURN sees post-SET.
+    let revised = db
+        .query_with_params(
+            "MATCH (n:Source {id: $newer}), (o:Source {id: $older}) \
+             CREATE (n)-[r:REVISED_AS {prev: o.superseded_by, reason: $reason}]->(o) \
+             SET o.superseded_by = $newer \
+             SET r.tag = 'v2' \
+             RETURN o.superseded_by AS cur",
+            &BTreeMap::from([
+                ("newer".into(), string("s-new")),
+                ("older".into(), string("s-old")),
+                ("reason".into(), string("update")),
+            ]),
+        )
+        .unwrap();
+    assert_eq!(revised.rows.len(), 1);
+    assert_eq!(revised.rows[0].get("cur"), Some(&string("s-new")));
+
+    let rel = db
+        .query(
+            "MATCH (:Source {id: 's-new'})-[r:REVISED_AS]->(o:Source {id: 's-old'}) \
+             RETURN r.prev AS prev, r.reason AS reason, r.tag AS tag, o.superseded_by AS sup",
+        )
+        .unwrap();
+    assert_eq!(rel.rows.len(), 1);
+    assert_eq!(rel.rows[0].get("prev"), Some(&string("init")));
+    assert_eq!(rel.rows[0].get("reason"), Some(&string("update")));
+    assert_eq!(rel.rows[0].get("tag"), Some(&string("v2")));
+    assert_eq!(rel.rows[0].get("sup"), Some(&string("s-new")));
+
+    // 4. Unsupported clause after CREATE stays refused.
+    let err = db
+        .query(
+            "MATCH (n:Source {id: 's-new'}), (o:Source {id: 's-old'}) \
+             CREATE (n)-[:OTHER]->(o) DELETE o",
+        )
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("unsupported following clauses"), "{err}");
+}

@@ -75,7 +75,7 @@ fn expected_after_main_transitions(expected: &serde_json::Value) -> &serde_json:
     use std::collections::BTreeMap;
     use std::sync::OnceLock;
     type TransitionMap = BTreeMap<(String, String), serde_json::Value>;
-    static TRANSITIONS: OnceLock<[TransitionMap; 14]> = OnceLock::new();
+    static TRANSITIONS: OnceLock<[TransitionMap; 15]> = OnceLock::new();
     // Keep each earlier oracle immutable. Main #1411 changes row bindings and
     // read-only UNWIND; #1403 expands ORDER BY and changes aggregate sort ASTs.
     // #1382 adds temporal syntax and generic scalar/postfix behavior. Every
@@ -123,6 +123,9 @@ fn expected_after_main_transitions(expected: &serde_json::Value) -> &serde_json:
             ),
             include_str!(
                 "../../../fixtures/migration_main_2151_boolean_predicate_exprs_peg_baseline_v1.jsonl"
+            ),
+            include_str!(
+                "../../../fixtures/migration_main_2151_return_timestamp_peg_baseline_v1.jsonl"
             ),
         ]
         .map(|fixture| {
@@ -228,6 +231,34 @@ fn main_1791_set_expression_diagnostic(query: &str, entry: &str) -> Option<(Stri
         })
         .get(&(query.to_owned(), entry.to_owned()))
         .cloned()
+}
+
+fn main_2151_return_timestamp_diagnostic(
+    query: &str,
+) -> Option<(&'static str, Option<&'static str>)> {
+    match query {
+        "MATCH (n) RETURN timestamp()"
+        | "MATCH (n) RETURN timestamp() AS value"
+        | "MATCH (n) RETURN timestamp() ORDER BY timestamp()"
+        | "MATCH (n) RETURN timestamp() WITH 1 AS x RETURN x"
+        | "MATCH (n) RETURN TIMESTAMP()"
+        | "MATCH (n) RETURN CAST()" => Some((
+            "Err(Parse(\"unexpected trailing input",
+            Some("Err(Parse(\"expected value"),
+        )),
+        "MATCH (n) RETURN CAST (n.p)" => Some((
+            "Err(Parse(\"unexpected trailing input",
+            Some("Err(Parse(\"expected AS"),
+        )),
+        "MATCH (n) RETURN CURRENT_TIMESTAMP (n.p)" => Some((
+            "Err(Parse(\"unexpected trailing input",
+            Some("Err(Parse(\"expected ')'"),
+        )),
+        "MATCH (n) RETURN TIMESTAMP (n.p)" | "MATCH (n) RETURN CURRENT_TIMESTAMP()" => {
+            Some(("Err(Parse(\"unexpected trailing input", None))
+        }
+        _ => None,
+    }
 }
 
 fn is_main_1550_scalar_regex_transition(query: &str, entry: &str) -> bool {
@@ -984,6 +1015,22 @@ fn diagnostic_repairs_preserve_independently_exported_main_messages_and_location
             if let Some((previous, current)) = main_1791_set_expression_diagnostic(query, entry) {
                 assert_eq!(previous, case["expected"].as_str().unwrap(), "{query}");
                 assert_eq!(format!("{result:?}"), current, "{query}");
+                continue;
+            }
+            if let Some((previous, current)) = main_2151_return_timestamp_diagnostic(query) {
+                let expected = case["expected"].as_str().unwrap();
+                assert!(
+                    expected.starts_with(previous),
+                    "{query}: expected {expected:?} to start with {previous:?}"
+                );
+                match current {
+                    None => assert!(result.is_ok(), "{query}: {result:?}"),
+                    Some(prefix) => assert!(
+                        format!("{result:?}").starts_with(prefix),
+                        "{query}: {:?}",
+                        result
+                    ),
+                }
                 continue;
             }
             assert_eq!(

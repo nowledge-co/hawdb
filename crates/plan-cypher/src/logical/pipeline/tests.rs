@@ -1631,13 +1631,14 @@ fn create_return_binds_created_variables_to_summary_columns() {
         "CREATE (o:Item) RETURN o ORDER BY o.id",
         "CREATE (o:Item) RETURN o, count(*)",
         "CREATE (o:Item) WITH o RETURN o",
-        "CREATE (o:Item) SET o.id = 1 RETURN o",
     ] {
         assert!(
             plan_pipeline_query(query, &BTreeMap::new()).is_err(),
             "{query}"
         );
     }
+    // CREATE followed by SET is now supported (#2151).
+    assert!(plan_pipeline_query("CREATE (o:Item) SET o.id = 1 RETURN o", &BTreeMap::new()).is_ok());
 }
 
 #[test]
