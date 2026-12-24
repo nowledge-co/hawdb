@@ -68,7 +68,7 @@ pub(super) unsafe fn score<const FOUR_BIT: bool>(codes: &[u8], query: &[f32]) ->
     let weight = _mm256_set1_ps(if FOUR_BIT { 8.0 } else { 1.0 });
     let refinement_mask = _mm256_set1_epi32(7);
     // Negative zero preserves IEEE-754 additive identity for empty/negative-zero inputs.
-    let mut sum = -0.0f32;
+    let mut acc = _mm256_set1_ps(-0.0f32);
     let (chunks, tail) = query.as_chunks::<8>();
     for (block, chunk) in chunks.iter().enumerate() {
         let sign_mask = _mm256_cmpgt_epi32(
@@ -94,21 +94,19 @@ pub(super) unsafe fn score<const FOUR_BIT: bool>(codes: &[u8], query: &[f32]) ->
             );
             values = _mm256_add_ps(values, _mm256_cvtepi32_ps(extra));
         }
-        let mut products = [0.0f32; 8];
         // SAFETY: as_chunks guarantees eight readable f32 values; loadu
-        // does not require alignment. The output array has eight writable lanes.
-        unsafe {
-            _mm256_storeu_ps(
-                products.as_mut_ptr(),
-                _mm256_mul_ps(_mm256_loadu_ps(chunk.as_ptr()), values),
-            );
-        }
-        // Preserve legacy left-to-right scalar accumulation order, including
-        // rounding and near-tie boundaries.
-        for product in products {
-            sum += product;
-        }
+        // does not require alignment.
+        let products = unsafe { _mm256_mul_ps(_mm256_loadu_ps(chunk.as_ptr()), values) };
+        acc = _mm256_add_ps(acc, products);
     }
+    // Fixed 8-lane pairwise reduction matching Scalar and NEON bit-for-bit:
+    // ((lane0 + lane4) + (lane2 + lane6)) + ((lane1 + lane5) + (lane3 + lane7)).
+    let low = _mm256_castps256_ps128(acc);
+    let high = _mm256_extractf128_ps::<1>(acc);
+    let sum4 = _mm_add_ps(low, high);
+    let sum2 = _mm_add_ps(sum4, _mm_movehl_ps(sum4, sum4));
+    let sum1 = _mm_add_ss(sum2, _mm_shuffle_ps::<1>(sum2, sum2));
+    let mut sum = _mm_cvtss_f32(sum1);
     let bit_width = if FOUR_BIT {
         RaBitQBitWidth::Four
     } else {

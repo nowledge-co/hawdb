@@ -92,9 +92,10 @@ fn select_neon() -> Result<ScanKernel> {
     Err(ProjectionError::UnsupportedKernel("neon"))
 }
 
-/// Returns the integer-code inner product in strict left-to-right dimension
-/// order so Scalar, AVX2, and NEON preserve legacy IEEE-754 rounding, ties,
-/// and candidate ordering/membership across platforms.
+/// Returns the integer-code inner product using fixed 8-lane accumulation and
+/// pairwise reduction `((lane0 + lane4) + (lane2 + lane6)) + ((lane1 + lane5) + (lane3 + lane7))`,
+/// followed by the remaining tail in left-to-right order, so Scalar, AVX2, and
+/// NEON produce bit-identical IEEE-754 results across platforms.
 /// RaBitQ reconstruction parameters are applied by the scan layer because they
 /// vary per vector.
 pub(crate) fn score_codes(codes: &[u8], query: &[f32], bit_width: RaBitQBitWidth) -> f32 {
@@ -108,7 +109,7 @@ pub(crate) fn score_codes(codes: &[u8], query: &[f32], bit_width: RaBitQBitWidth
 pub(crate) fn score_scalar<const FOUR_BIT: bool>(codes: &[u8], query: &[f32]) -> f32 {
     let (signs, refinement) = codes.split_at(query.len().div_ceil(8));
     // Negative zero preserves IEEE-754 additive identity for empty/negative-zero inputs.
-    let mut sum = -0.0f32;
+    let mut lanes = [-0.0f32; 8];
     let (chunks, tail) = query.as_chunks::<8>();
     for (block, chunk) in chunks.iter().enumerate() {
         let sign_byte = signs[block];
@@ -123,15 +124,20 @@ pub(crate) fn score_scalar<const FOUR_BIT: bool>(codes: &[u8], query: &[f32]) ->
             for (lane, &value) in chunk.iter().enumerate() {
                 let sign = ((sign_byte >> lane) & 1) << 3;
                 let extra = ((packed >> (lane * 3)) & 7) as u8;
-                sum += value * f32::from(sign | extra);
+                lanes[lane] += value * f32::from(sign | extra);
             }
         } else {
             for (lane, &value) in chunk.iter().enumerate() {
                 let sign = (sign_byte >> lane) & 1;
-                sum += value * f32::from(sign);
+                lanes[lane] += value * f32::from(sign);
             }
         }
     }
+    let s0 = lanes[0] + lanes[4];
+    let s1 = lanes[1] + lanes[5];
+    let s2 = lanes[2] + lanes[6];
+    let s3 = lanes[3] + lanes[7];
+    let mut sum = (s0 + s2) + (s1 + s3);
     let bit_width = if FOUR_BIT {
         RaBitQBitWidth::Four
     } else {

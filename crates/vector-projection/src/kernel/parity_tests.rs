@@ -116,10 +116,29 @@ fn supported_kernels() -> Vec<ScanKernel> {
     kernels
 }
 
-/// Previous `origin/main` left-to-right dimension-order `f32` accumulator.
-fn legacy_left_to_right_score_f32(codes: &[u8], query: &[f32], bit_width: RaBitQBitWidth) -> f32 {
-    let mut sum = -0.0f32;
-    for (dimension, &value) in query.iter().enumerate() {
+/// Canonical fixed 8-lane `f32` accumulator matching Scalar, AVX2, and NEON.
+fn fixed_8_lane_score_f32(codes: &[u8], query: &[f32], bit_width: RaBitQBitWidth) -> f32 {
+    let mut lanes = [-0.0f32; 8];
+    let (chunks, tail) = query.as_chunks::<8>();
+    for (block, chunk) in chunks.iter().enumerate() {
+        for (lane, &value) in chunk.iter().enumerate() {
+            let dimension = block * 8 + lane;
+            lanes[lane] += value
+                * f32::from(crate::codec::code_at(
+                    codes,
+                    query.len(),
+                    dimension,
+                    bit_width,
+                ));
+        }
+    }
+    let s0 = lanes[0] + lanes[4];
+    let s1 = lanes[1] + lanes[5];
+    let s2 = lanes[2] + lanes[6];
+    let s3 = lanes[3] + lanes[7];
+    let mut sum = (s0 + s2) + (s1 + s3);
+    for (offset, &value) in tail.iter().enumerate() {
+        let dimension = query.len() - tail.len() + offset;
         sum += value
             * f32::from(crate::codec::code_at(
                 codes,
@@ -172,31 +191,33 @@ fn unit_vector(state: &mut u64, dimension: usize) -> Vec<f32> {
     raw.into_iter().map(|v| (v * inv) as f32).collect()
 }
 
-/// Compatibility regression verifying that every supported RaBitQ kernel
-/// (`Scalar`, `Avx2`, `Neon`) preserves bit-identical scores and exact legacy
-/// top-k candidate ordering and membership across catastrophic-cancellation
+/// Regression verifying that every supported RaBitQ kernel (`Scalar`, `Avx2`,
+/// `Neon`) produces bit-identical scores and identical top-k candidate
+/// ordering/membership under fixed 8-lane accumulation across cancellation
 /// witnesses, high-dimensional cancellation stress, normalized embeddings, and
 /// adversarial near-tie boundaries.
 #[test]
-fn legacy_left_to_right_score_and_topk_compatibility() {
+fn fixed_8_lane_score_and_topk_determinism() {
     let kernels = supported_kernels();
     assert!(!kernels.is_empty());
 
     // 1. Explicit catastrophic-cancellation witness from PR #2242 review:
     //    one-bit codes all set and query [1.0, 1e-8, -1.0, 1e-8, 0, 0, 0, 0].
+    //    Fixed 8-lane accumulation isolates each lane before reduction and
+    //    recovers the exact f64 result (2e-8).
     {
         let codes = [0xffu8];
         let query = [1.0f32, 1e-8, -1.0, 1e-8, 0.0, 0.0, 0.0, 0.0];
         let exact = exact_reference_score_f64(&codes, &query, RaBitQBitWidth::One);
-        let legacy = legacy_left_to_right_score_f32(&codes, &query, RaBitQBitWidth::One);
-        assert_eq!(legacy, 1e-8_f32);
+        let reference = fixed_8_lane_score_f32(&codes, &query, RaBitQBitWidth::One);
+        assert_eq!(reference, 2e-8_f32);
         assert!((exact - 2e-8_f64).abs() < 1e-14);
         for &kernel in &kernels {
             let k_score = score_function(kernel)(&codes, &query, RaBitQBitWidth::One);
             assert_eq!(
                 k_score.to_bits(),
-                legacy.to_bits(),
-                "kernel {kernel:?} diverged from legacy left-to-right score on cancellation witness"
+                reference.to_bits(),
+                "kernel {kernel:?} diverged from fixed 8-lane score on cancellation witness"
             );
         }
     }
@@ -219,12 +240,12 @@ fn legacy_left_to_right_score_and_topk_compatibility() {
                         query[i + 1] = -mag + eps;
                     }
                 }
-                let legacy = legacy_left_to_right_score_f32(&codes, &query, width);
+                let reference = fixed_8_lane_score_f32(&codes, &query, width);
                 for &kernel in &kernels {
                     let k_score = score_function(kernel)(&codes, &query, width);
                     assert_eq!(
                         k_score.to_bits(),
-                        legacy.to_bits(),
+                        reference.to_bits(),
                         "kernel {kernel:?} diverged on cancellation stress (width={width:?}, dim={dimension})"
                     );
                 }
@@ -232,7 +253,7 @@ fn legacy_left_to_right_score_and_topk_compatibility() {
         }
     }
 
-    // 3. Representative normalized embedding top-k compatibility (512 candidates, k=10 & k=50).
+    // 3. Representative normalized embedding top-k determinism (512 candidates, k=10 & k=50).
     for width in [RaBitQBitWidth::One, RaBitQBitWidth::Four] {
         for dimension in [128usize, 384, 768, 1536] {
             let num_candidates = 512usize;
@@ -248,22 +269,22 @@ fn legacy_left_to_right_score_and_topk_compatibility() {
             let query = unit_vector(&mut state, dimension);
             let query_sum: f32 = query.iter().copied().sum();
 
-            let mut legacy_scores = Vec::with_capacity(num_candidates);
+            let mut ref_scores = Vec::with_capacity(num_candidates);
             let mut per_kernel_scores: Vec<Vec<(usize, f32)>> = kernels
                 .iter()
                 .map(|_| Vec::with_capacity(num_candidates))
                 .collect();
 
             for (id, (packed, enc)) in encoded.iter().enumerate() {
-                let raw_legacy = legacy_left_to_right_score_f32(packed, &query, width);
-                let legacy =
-                    raw_legacy * enc.reconstruction_scale + query_sum * enc.reconstruction_offset;
-                legacy_scores.push((id, legacy));
+                let raw_ref = fixed_8_lane_score_f32(packed, &query, width);
+                let reference =
+                    raw_ref * enc.reconstruction_scale + query_sum * enc.reconstruction_offset;
+                ref_scores.push((id, reference));
                 for (k_idx, &kernel) in kernels.iter().enumerate() {
                     let k_raw = score_function(kernel)(packed, &query, width);
                     assert_eq!(
                         k_raw.to_bits(),
-                        raw_legacy.to_bits(),
+                        raw_ref.to_bits(),
                         "kernel {kernel:?} diverged on normalized embeddings (width={width:?}, dim={dimension})"
                     );
                     let k_val =
@@ -273,11 +294,11 @@ fn legacy_left_to_right_score_and_topk_compatibility() {
             }
 
             for k in [10usize, 50] {
-                let top_legacy = rank_top_k_f32(&legacy_scores, k);
+                let top_ref = rank_top_k_f32(&ref_scores, k);
                 for (k_idx, &kernel) in kernels.iter().enumerate() {
                     assert_eq!(
                         rank_top_k_f32(&per_kernel_scores[k_idx], k),
-                        top_legacy,
+                        top_ref,
                         "kernel {kernel:?} changed top-{k} order/membership (width={width:?}, dim={dimension})"
                     );
                 }
@@ -285,7 +306,7 @@ fn legacy_left_to_right_score_and_topk_compatibility() {
         }
     }
 
-    // 4. Adversarial near-tie top-k boundary compatibility.
+    // 4. Adversarial near-tie top-k boundary determinism.
     for width in [RaBitQBitWidth::One, RaBitQBitWidth::Four] {
         let dimension = 384usize;
         let k = 10usize;
@@ -311,33 +332,33 @@ fn legacy_left_to_right_score_and_topk_compatibility() {
             }
             candidates.push(codes);
         }
-        let mut legacy_scores = Vec::with_capacity(candidates.len());
+        let mut ref_scores = Vec::with_capacity(candidates.len());
         let mut per_kernel_scores: Vec<Vec<(usize, f32)>> = kernels
             .iter()
             .map(|_| Vec::with_capacity(candidates.len()))
             .collect();
         for (id, codes) in candidates.iter().enumerate() {
-            let legacy = legacy_left_to_right_score_f32(codes, &query, width);
-            legacy_scores.push((id, legacy));
+            let reference = fixed_8_lane_score_f32(codes, &query, width);
+            ref_scores.push((id, reference));
             for (k_idx, &kernel) in kernels.iter().enumerate() {
                 let k_val = score_function(kernel)(codes, &query, width);
-                assert_eq!(k_val.to_bits(), legacy.to_bits());
+                assert_eq!(k_val.to_bits(), reference.to_bits());
                 per_kernel_scores[k_idx].push((id, k_val));
             }
         }
-        let top_legacy = rank_top_k_f32(&legacy_scores, k);
+        let top_ref = rank_top_k_f32(&ref_scores, k);
         for (k_idx, &kernel) in kernels.iter().enumerate() {
             assert_eq!(
                 rank_top_k_f32(&per_kernel_scores[k_idx], k),
-                top_legacy,
+                top_ref,
                 "kernel {kernel:?} changed adversarial near-tie top-{k} (width={width:?})"
             );
         }
     }
 
     // 5. Cancellation top-1 boundary regression from PR #2242 review:
-    //    candidate 0 ([0xff, 0x00]) scores 1e-8 under legacy left-to-right f32
-    //    and must stay top-1 ahead of candidate 1 ([0x00, 0x02], score 5e-9)
+    //    candidate 0 ([0xff, 0x00]) scores 2e-8 under fixed 8-lane f32
+    //    and remains top-1 ahead of candidate 1 ([0x00, 0x02], score 5e-9)
     //    on every supported kernel.
     {
         let query = [1.0f32, 1e-8, -1.0, 1e-8, 0.0, 0.0, 0.0, 0.0];
@@ -346,25 +367,24 @@ fn legacy_left_to_right_score_and_topk_compatibility() {
         combined_query.extend_from_slice(&query);
         combined_query.extend_from_slice(&query_alt);
         let candidates = [[0xffu8, 0x00u8], [0x00u8, 0x02u8]];
-        let mut legacy_scores = Vec::new();
+        let mut ref_scores = Vec::new();
         let mut per_kernel_scores: Vec<Vec<(usize, f32)>> =
             kernels.iter().map(|_| Vec::new()).collect();
         for (id, codes) in candidates.iter().enumerate() {
-            let legacy =
-                legacy_left_to_right_score_f32(codes, &combined_query, RaBitQBitWidth::One);
-            legacy_scores.push((id, legacy));
+            let reference = fixed_8_lane_score_f32(codes, &combined_query, RaBitQBitWidth::One);
+            ref_scores.push((id, reference));
             for (k_idx, &kernel) in kernels.iter().enumerate() {
                 let k_val = score_function(kernel)(codes, &combined_query, RaBitQBitWidth::One);
-                assert_eq!(k_val.to_bits(), legacy.to_bits());
+                assert_eq!(k_val.to_bits(), reference.to_bits());
                 per_kernel_scores[k_idx].push((id, k_val));
             }
         }
-        let top1_legacy = rank_top_k_f32(&legacy_scores, 1);
-        assert_eq!(top1_legacy, vec![0]);
+        let top1_ref = rank_top_k_f32(&ref_scores, 1);
+        assert_eq!(top1_ref, vec![0]);
         for (k_idx, &kernel) in kernels.iter().enumerate() {
             assert_eq!(
                 rank_top_k_f32(&per_kernel_scores[k_idx], 1),
-                top1_legacy,
+                top1_ref,
                 "kernel {kernel:?} changed cancellation top-1 membership"
             );
         }
