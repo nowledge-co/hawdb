@@ -1062,7 +1062,7 @@ fn fuzzy_date_bounds_fold_cache_by_exact_value_and_prune_source_segments() {
 
     // Persistent Source checkpoint + reopen preserves exact DateTime offset
     // boundary matches while using per-tag temporal segment zone maps.
-    let path = unique_test_dir("temporal_source_zone_map");
+    let path = TestDir::new("temporal_source_zone_map");
     {
         let mut persistent = Database::open(&path).unwrap();
         persistent

@@ -906,7 +906,7 @@ fn read_transaction_retains_independent_adjacency_origin_until_release() {
 /// `read_transaction_retains_independent_adjacency_origin_until_release`).
 #[test]
 fn read_transaction_keeps_edge_properties_of_its_snapshot_across_checkpoints() {
-    let path = unique_test_dir("read_transaction_edge_properties_snapshot");
+    let path = TestDir::new("read_transaction_edge_properties_snapshot");
     let mut db = Database::open(&path).unwrap();
     let automatic_suspension = db.runtime.suspend_automatic_checkpoint().unwrap();
     db.query("CREATE (:EdgeNote {id: 1})-[:LINK {weight: 0, label: 'old'}]->(:EdgeTarget {id: 2})")
@@ -958,7 +958,7 @@ fn compact_csr_adjacency_reads_across_checkpoints_and_reopen() {
             .collect()
     }
 
-    let path = unique_test_dir("compact_csr_adjacency_checkpoints");
+    let path = TestDir::new("compact_csr_adjacency_checkpoints");
     {
         let mut db = Database::open(&path).unwrap();
         let automatic_suspension = db.runtime.suspend_automatic_checkpoint().unwrap();
@@ -1031,7 +1031,7 @@ fn compact_csr_adjacency_reads_across_checkpoints_and_reopen() {
 /// one whose properties match, without creating another.
 #[test]
 fn merge_resolves_parallel_reference_edges_and_matches_the_right_one() {
-    let path = unique_test_dir("merge_parallel_reference_edges");
+    let path = TestDir::new("merge_parallel_reference_edges");
     let config = || DatabaseConfig {
         storage_residency_mode: StorageResidencyMode::OutOfCore,
         ..DatabaseConfig::default()

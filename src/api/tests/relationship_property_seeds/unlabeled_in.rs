@@ -90,8 +90,8 @@ fn mem_database() -> Database {
     db
 }
 
-fn reopened_out_of_core(name: &str, config: DatabaseConfig) -> Database {
-    let path = unique_test_dir(name);
+fn reopened_out_of_core(name: &str, config: DatabaseConfig) -> (Database, TestDir) {
+    let path = TestDir::new(name);
     {
         let mut db = Database::open(&path).unwrap();
         populate_mem(&mut db);
@@ -106,7 +106,7 @@ fn reopened_out_of_core(name: &str, config: DatabaseConfig) -> Database {
     )
     .unwrap();
     assert!(db.storage_residency_report().unwrap().out_of_core);
-    db
+    (db, path)
 }
 
 fn occurrence(table: i64, offsets: Value) -> BTreeMap<String, Value> {
@@ -360,13 +360,16 @@ fn written_lists() -> Vec<(i64, Value)> {
 #[test]
 fn transaction_writes_match_the_node_first_expand() {
     for out_of_core in [false, true] {
-        let mut db = if out_of_core {
+        let (mut db, _dir) = if out_of_core {
             reopened_out_of_core(
                 "relationship_seeds_in_transaction",
                 DatabaseConfig::default(),
             )
         } else {
-            mem_database()
+            (
+                mem_database(),
+                TestDir::new("relationship_seeds_in_resident_unused"),
+            )
         };
         let mut transaction = db.begin_transaction().unwrap();
         for write in WRITES {
@@ -401,7 +404,7 @@ fn transaction_writes_match_the_node_first_expand() {
 /// with the delta, and the report shows the seeding.
 #[test]
 fn out_of_core_in_lists_seed_from_the_persisted_projection() {
-    let mut db = reopened_out_of_core(
+    let (mut db, _dir) = reopened_out_of_core(
         "relationship_seeds_in_out_of_core",
         DatabaseConfig::default(),
     );
@@ -453,7 +456,7 @@ fn tight_memory_budgets_match_the_node_first_expand_for_in_lists() {
         };
         let mut resident = Database::new_with_config(config.clone());
         populate_mem(&mut resident);
-        let out_of_core =
+        let (out_of_core, _dir) =
             reopened_out_of_core(&format!("relationship_seeds_in_budget_{index}"), config);
         for mut db in [resident, out_of_core] {
             for (table, offsets) in [(3, ints(&[5, 6])), (3, ints(&(0..60).collect::<Vec<_>>()))] {

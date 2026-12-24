@@ -13,7 +13,7 @@ static TEST_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 #[test]
 fn embedded_handle_opens_database_and_writes_slow_query_log() {
-    let root = unique_test_dir("embedded-open");
+    let root = TestDir::new("embedded-open");
     let db_path = root.join("graph");
     let slow_log_path = root.join("slow-query-log.jsonl");
     let mut engine = HawDBEmbedded::open_with_options(
@@ -49,7 +49,7 @@ fn embedded_handle_opens_database_and_writes_slow_query_log() {
 
 #[test]
 fn embedded_handle_opens_store() {
-    let root = unique_test_dir("embedded-nowledge-mem");
+    let root = TestDir::new("embedded-nowledge-mem");
     let graph_path = root.join("graph");
     let (store, open_report) = HawDBEmbedded::open_embedded_store(
         EmbeddedStoreOpenOptions::graph_only(&graph_path, GraphMode::WritableCutover),
@@ -314,7 +314,7 @@ fn transaction_sql_reports_provisional_affected_rows() {
 fn relational_refusals_carry_their_kind_on_both_sql_paths() {
     use crate::{RelationalErrorKind, RelationalErrorSurface};
     const INSERT: &str = "INSERT INTO items (id, name) VALUES ($1, $2)";
-    let root = unique_test_dir("embedded-relational-kind");
+    let root = TestDir::new("embedded-relational-kind");
     for mut engine in [
         HawDBEmbedded::open_in_memory(),
         HawDBEmbedded::open(root.join("graph")).unwrap(),
@@ -610,7 +610,8 @@ fn admitted_sql_result_budget_follows_the_governor_and_names_the_read_ceiling() 
 
 #[test]
 fn admitted_branch_catalog_sql_does_not_wait_for_a_busy_runtime() {
-    let path = unique_test_dir("embedded-admitted-branch-catalog").join("graph");
+    let root = TestDir::new("embedded-admitted-branch-catalog");
+    let path = root.join("graph");
     let mut writer = HawDBEmbedded::open(&path).unwrap();
     writer
         .query_admitted("CREATE (:Memory {id: 'kept'})")
@@ -801,7 +802,7 @@ fn query_path_readiness_rejects_raw_database_access() {
 
 #[test]
 fn admitted_sync_queries_hold_runtime_governor_permits() {
-    let root = unique_test_dir("embedded-admitted-query");
+    let root = TestDir::new("embedded-admitted-query");
     let mut engine = HawDBEmbedded::open(root.join("graph")).unwrap();
 
     engine
@@ -1206,7 +1207,7 @@ fn sync_queries_rebuild_preparation_when_only_execution_fits() {
 
 #[test]
 fn saturated_sync_admission_rejects_before_parsing() {
-    let root = unique_test_dir("embedded-planning-gate");
+    let root = TestDir::new("embedded-planning-gate");
     let mut engine = HawDBEmbedded::open(root.join("graph")).unwrap();
     let governor = engine.runtime_governor().clone();
     let busy = governor
@@ -1236,7 +1237,7 @@ fn saturated_sync_admission_rejects_before_parsing() {
 
 #[test]
 fn admitted_sync_query_rejects_before_mutation_when_memory_is_unavailable() {
-    let root = unique_test_dir("embedded-admission-reject");
+    let root = TestDir::new("embedded-admission-reject");
     let governor = RuntimeGovernorConfig {
         memory_budget_bytes: Some(1),
         ..RuntimeGovernorConfig::default()
@@ -1268,7 +1269,7 @@ fn admitted_sync_query_rejects_before_mutation_when_memory_is_unavailable() {
 
 #[test]
 fn admitted_sync_query_reports_pre_execution_cancellation() {
-    let root = unique_test_dir("embedded-admission-cancel");
+    let root = TestDir::new("embedded-admission-cancel");
     let mut engine = HawDBEmbedded::open(root.join("graph")).unwrap();
     let cancellation = hawdb_core::RuntimeCancellationToken::new();
     cancellation.cancel();
@@ -1299,7 +1300,7 @@ fn host_can_override_mobile_runtime_capabilities() {
 
 #[test]
 fn explicit_storage_io_budget_overrides_profile_default() {
-    let root = unique_test_dir("embedded-io-budget");
+    let root = TestDir::new("embedded-io-budget");
     let storage_device = StorageDeviceProfile::host_provided(
         hawdb_qos::StorageMediaKind::Rotational,
         NonZeroUsize::new(1),
@@ -1346,7 +1347,7 @@ fn explicit_storage_io_budget_overrides_profile_default() {
 
 #[test]
 fn device_profile_drives_default_io_budget_without_cpu_inference() {
-    let root = unique_test_dir("embedded-device-profile");
+    let root = TestDir::new("embedded-device-profile");
     let storage_device = StorageDeviceProfile::host_provided(
         hawdb_qos::StorageMediaKind::NonRotational,
         NonZeroUsize::new(12),
@@ -1366,7 +1367,7 @@ fn device_profile_drives_default_io_budget_without_cpu_inference() {
 
 #[test]
 fn embedded_governor_applies_adaptive_resource_updates() {
-    let root = unique_test_dir("embedded-adaptive-runtime");
+    let root = TestDir::new("embedded-adaptive-runtime");
     let initial = RuntimeResourceSnapshot::from_parts(
         RuntimeResourceBudget::from_limits(NonZeroUsize::new(4).unwrap(), None, None),
         RuntimeMemorySnapshot::from_limits(Some(8_u64 << 30), Some(4_u64 << 30), None, None, None),
@@ -1415,7 +1416,7 @@ fn embedded_governor_applies_adaptive_resource_updates() {
 
 #[test]
 fn shared_host_and_mobile_profiles_share_storage_and_core_cypher_semantics() {
-    let root = unique_test_dir("embedded-profile-compatibility");
+    let root = TestDir::new("embedded-profile-compatibility");
     let graph_path = root.join("graph");
     let storage_version = {
         let mut shared_host = HawDBEmbedded::open(&graph_path).unwrap();
@@ -1814,6 +1815,34 @@ fn unified_elastic_v2_persistent_single_owner_rejects_cache_cooperation_and_pres
     drop((single_out, single));
     assert_eq!(single_pool.snapshot().granted_bytes, 0);
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+struct TestDir(PathBuf);
+
+impl TestDir {
+    fn new(prefix: &str) -> Self {
+        Self(unique_test_dir(prefix))
+    }
+}
+
+impl std::ops::Deref for TestDir {
+    type Target = std::path::Path;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl AsRef<std::path::Path> for TestDir {
+    fn as_ref(&self) -> &std::path::Path {
+        &self.0
+    }
+}
+
+impl Drop for TestDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
 }
 
 fn unique_test_dir(prefix: &str) -> PathBuf {
