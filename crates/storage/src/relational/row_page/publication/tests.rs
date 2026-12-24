@@ -922,7 +922,8 @@ fn row_page_manifest_authenticates_legacy_layout_magic() {
         .unwrap();
     let path = directory.join(RELATIONAL_ROW_PAGE_MANIFEST_FILE);
     let mut encoded = fs::read(&path).unwrap();
-    for magic in [b"SKRPGM02", b"SKRPGM03", b"SKRPGM04"] {
+    assert_eq!(&encoded[..8], b"SKRPGM02");
+    for magic in [b"SKRPGM03", b"SKRPGM04", b"SKRPGM05"] {
         encoded[..8].copy_from_slice(magic);
         fs::write(&path, &encoded).unwrap();
         assert!(matches!(
@@ -930,6 +931,191 @@ fn row_page_manifest_authenticates_legacy_layout_magic() {
             RelationalRowPagePublicationError::Corrupt(message)
                 if message.contains("row-page manifest checksum mismatch")
         ));
+    }
+    fs::remove_dir_all(directory).unwrap();
+}
+
+#[test]
+fn row_page_manifest_writes_oldest_layout_needed_by_indexes() {
+    use crate::relational::{RelationalComparisonOp, RelationalIndexSchema, RelationalPredicate};
+
+    let base_schema = |table: &str, indexes: Vec<RelationalIndexSchema>| {
+        let mut schema = crate::relational::row_page::test_row_page_schema(table, 2);
+        schema.indexes = indexes;
+        schema
+    };
+    let plain_index = || RelationalIndexSchema {
+        name: "plain_idx".into(),
+        columns: vec!["value_1".into()],
+        included_columns: Vec::new(),
+        unique: false,
+        predicate: None,
+    };
+    let predicate_index = || RelationalIndexSchema {
+        name: "partial_idx".into(),
+        columns: vec!["value_1".into()],
+        included_columns: Vec::new(),
+        unique: false,
+        predicate: Some(RelationalPredicate::Compare {
+            column: "id".into(),
+            op: RelationalComparisonOp::Gt,
+            value: RelationalValue::BigInt(0),
+        }),
+    };
+    let include_index = || RelationalIndexSchema {
+        name: "include_idx".into(),
+        columns: vec!["id".into()],
+        included_columns: vec!["value_1".into()],
+        unique: false,
+        predicate: None,
+    };
+    let combined_index = || RelationalIndexSchema {
+        name: "combined_idx".into(),
+        columns: vec!["id".into()],
+        included_columns: vec!["value_1".into()],
+        unique: false,
+        predicate: Some(RelationalPredicate::Compare {
+            column: "id".into(),
+            op: RelationalComparisonOp::Gt,
+            value: RelationalValue::BigInt(0),
+        }),
+    };
+    let delta_for = |table: &str, indexes: Vec<RelationalIndexSchema>, generation: u64| {
+        let schema = base_schema(table, indexes);
+        let schema_digest =
+            crate::relational::index_shadow::relational_schema_digest(&schema).unwrap();
+        let mut row_page = page(generation, generation, 10 + generation, 1, 2);
+        row_page.schema_digest = schema_digest;
+        RelationalRowPageTableDelta {
+            replaces_base: generation > 1,
+            last_row_id: 0,
+            table: table.to_string(),
+            schema: Some(schema),
+            schema_digest,
+            column_count: NonZeroU32::new(2).unwrap(),
+            next_page_id: NonZeroU64::new(generation + 1).unwrap(),
+            dirty_pages: vec![row_page],
+            deleted_page_ids: Vec::new(),
+        }
+    };
+
+    let config = RelationalRowPagePublicationConfig::default();
+    let cases = [
+        ("full-no-index", vec![], b"SKRPGM02"),
+        ("full-plain-index", vec![plain_index()], b"SKRPGM02"),
+        ("predicate-only", vec![predicate_index()], b"SKRPGM03"),
+        ("include-only", vec![include_index()], b"SKRPGM04"),
+        ("combined-single", vec![combined_index()], b"SKRPGM05"),
+        (
+            "combined-split",
+            vec![predicate_index(), include_index()],
+            b"SKRPGM05",
+        ),
+    ];
+    let local = hawdb_qos::LocalQosScheduler::new(hawdb_qos::LocalQosPolicy {
+        max_background_operations: Some(1),
+        max_total_background_operations: Some(1),
+        ..hawdb_qos::LocalQosPolicy::default()
+    });
+    let probe = std::sync::Arc::new(crate::background::CheckpointWorkProbe::default());
+    let work = probe.context(local);
+    for (label, indexes, expected_magic) in cases {
+        let directory = unique_test_dir(&format!("oldest-layout-{label}"));
+        let delta = delta_for("documents", indexes.clone(), 1);
+        RelationalRowPagePublisher::new(config)
+            .publish(&directory, 1, 11, None, vec![delta])
+            .unwrap();
+        let bytes = fs::read(directory.join(RELATIONAL_ROW_PAGE_MANIFEST_FILE)).unwrap();
+        assert_eq!(&bytes[..8], expected_magic, "{label}");
+
+        let reader = RelationalRowPageRootReader::open_latest(&directory, config)
+            .unwrap()
+            .unwrap();
+        let manifest = reader.manifest();
+        assert_eq!(manifest.tables[0].schema.indexes, indexes, "{label}");
+        assert_eq!(
+            manifest.root_set_digest,
+            manifest::root_set_digest(&manifest.tables).unwrap(),
+            "{label}"
+        );
+        assert_eq!(
+            manifest.root_set_digest,
+            manifest::root_set_digest_with_work_context(&manifest.tables, &work).unwrap(),
+            "{label}"
+        );
+        assert_eq!(
+            manifest::encode_manifest(manifest, config).unwrap(),
+            bytes,
+            "{label}"
+        );
+        assert_eq!(
+            manifest::encode_manifest_with_work_context(manifest, config, &work).unwrap(),
+            bytes,
+            "{label}"
+        );
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    // Two tables whose indexes use different legacy extensions require Combined (SKRPGM05).
+    let directory = unique_test_dir("oldest-layout-cross-table");
+    RelationalRowPagePublisher::new(config)
+        .publish(
+            &directory,
+            1,
+            11,
+            None,
+            vec![
+                delta_for("alpha", vec![predicate_index()], 1),
+                delta_for("beta", vec![include_index()], 1),
+            ],
+        )
+        .unwrap();
+    let bytes = fs::read(directory.join(RELATIONAL_ROW_PAGE_MANIFEST_FILE)).unwrap();
+    assert_eq!(&bytes[..8], b"SKRPGM05");
+    let reader = RelationalRowPageRootReader::open_latest(&directory, config)
+        .unwrap()
+        .unwrap();
+    assert_eq!(reader.manifest().tables.len(), 2);
+    assert_eq!(
+        reader.manifest().tables[0].schema.indexes,
+        vec![predicate_index()]
+    );
+    assert_eq!(
+        reader.manifest().tables[1].schema.indexes,
+        vec![include_index()]
+    );
+    fs::remove_dir_all(directory).unwrap();
+
+    // Dropping partial/covering indexes falls back to older layouts on re-checkpoint.
+    let directory = unique_test_dir("oldest-layout-downgrade");
+    let publisher = RelationalRowPagePublisher::new(config);
+    for (generation, indexes, expected_magic) in [
+        (1, vec![predicate_index(), include_index()], b"SKRPGM05"),
+        (2, vec![predicate_index()], b"SKRPGM03"),
+        (3, vec![plain_index()], b"SKRPGM02"),
+        (4, vec![predicate_index(), include_index()], b"SKRPGM05"),
+        (5, vec![include_index()], b"SKRPGM04"),
+        (6, vec![], b"SKRPGM02"),
+    ] {
+        publisher
+            .publish(
+                &directory,
+                generation,
+                10 + generation,
+                (generation > 1).then_some(generation - 1),
+                vec![delta_for("documents", indexes.clone(), generation)],
+            )
+            .unwrap();
+        let bytes = fs::read(directory.join(RELATIONAL_ROW_PAGE_MANIFEST_FILE)).unwrap();
+        assert_eq!(&bytes[..8], expected_magic, "generation {generation}");
+        let reader = RelationalRowPageRootReader::open_latest(&directory, config)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            reader.manifest().tables[0].schema.indexes,
+            indexes,
+            "generation {generation}"
+        );
     }
     fs::remove_dir_all(directory).unwrap();
 }
