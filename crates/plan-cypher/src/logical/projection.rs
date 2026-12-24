@@ -301,6 +301,37 @@ impl PlannedReturns {
 }
 
 impl PlannedReturns {
+    pub(super) fn expressions(&self) -> Vec<&ProjectionExpression> {
+        let mut expressions = Vec::new();
+        match self {
+            PlannedReturns::Projections(items) => {
+                expressions.extend(items.iter().map(|item| &item.expression));
+            }
+            PlannedReturns::Aggregations { group_keys, items } => {
+                expressions.extend(group_keys.iter().map(|item| &item.expression));
+                for item in items {
+                    if let AggregateTarget::Expression(expr) = &item.target {
+                        expressions.push(expr);
+                    }
+                }
+            }
+            PlannedReturns::AggregateProjection {
+                group_keys,
+                items,
+                projections,
+            } => {
+                expressions.extend(group_keys.iter().map(|item| &item.expression));
+                for item in items {
+                    if let AggregateTarget::Expression(expr) = &item.target {
+                        expressions.push(expr);
+                    }
+                }
+                expressions.extend(projections.iter().map(|item| &item.expression));
+            }
+        }
+        expressions
+    }
+
     pub(super) fn names(&self) -> Vec<String> {
         match self {
             PlannedReturns::Projections(items) => {
@@ -830,6 +861,10 @@ pub(super) fn plan_projection_with_columns(
         ScalarExpressionKind::ListComprehension { .. } => (
             plan_scalar_expression_with_columns(scope, column_scope, value, parameters)?,
             "list_comprehension".to_string(),
+        ),
+        ScalarExpressionKind::ListQuantifier { quantifier, .. } => (
+            plan_scalar_expression_with_columns(scope, column_scope, value, parameters)?,
+            quantifier.function_name().to_string(),
         ),
         ScalarExpressionKind::NumericFunction { function, .. } => (
             plan_scalar_expression_with_columns(scope, column_scope, value, parameters)?,
@@ -1676,6 +1711,20 @@ pub(super) fn plan_scalar_expression_with_columns(
             },
             parameters,
         ),
+        ScalarExpressionKind::ListQuantifier {
+            quantifier,
+            variable,
+            list,
+            predicate,
+        } => plan_list_quantifier(
+            scope,
+            column_scope,
+            *quantifier,
+            variable,
+            list,
+            predicate,
+            parameters,
+        ),
         ScalarExpressionKind::NumericFunction { function, argument } => {
             Ok(ProjectionExpression::NumericFunction {
                 function: *function,
@@ -1928,6 +1977,37 @@ fn plan_list_comprehension(
             list,
             predicate: parts.predicate.map(bind_body).transpose()?,
             projection: parts.projection.map(bind_body).transpose()?,
+        },
+    )))
+}
+
+fn plan_list_quantifier(
+    scope: &BTreeSet<String>,
+    column_scope: &BTreeSet<String>,
+    quantifier: hawdb_core::ListQuantifier,
+    variable: &str,
+    list: &ScalarExpression,
+    predicate: &ScalarExpression,
+    parameters: &BTreeMap<String, Value>,
+) -> Result<ProjectionExpression> {
+    if scope.contains(variable) || column_scope.contains(variable) {
+        return Err(HawDBError::Semantic(format!(
+            "{}() variable '{variable}' shadows a variable that is already in scope; use a different name",
+            quantifier.function_name()
+        )));
+    }
+    let list = plan_scalar_expression_with_columns(scope, column_scope, list, parameters)?;
+    let mut body_columns = column_scope.clone();
+    body_columns.insert(variable.to_string());
+    let mut planned_predicate =
+        plan_scalar_expression_with_columns(scope, &body_columns, predicate, parameters)?;
+    bind_list_local(&mut planned_predicate, variable)?;
+    Ok(ProjectionExpression::ListQuantifier(Box::new(
+        ListQuantifierProjection {
+            quantifier,
+            variable: variable.to_string(),
+            list,
+            predicate: planned_predicate,
         },
     )))
 }

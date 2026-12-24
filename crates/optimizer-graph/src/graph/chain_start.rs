@@ -545,6 +545,9 @@ impl<'a> Chain<'a> {
                 min_hops: expand.min_hops,
                 max_hops: expand.max_hops,
                 target: node(index + 1),
+                hop_predicate: None,
+                materialize_relationships: false,
+                path_variable: None,
             });
         }
         LogicalPlan::GraphMatch {

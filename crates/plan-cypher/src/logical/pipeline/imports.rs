@@ -200,6 +200,7 @@ fn native_projection_self(expression: &ProjectionExpression, needed: &mut BTreeS
         | ProjectionExpression::ListFunction { .. }
         | ProjectionExpression::StringFunction { .. }
         | ProjectionExpression::ListComprehension(_)
+        | ProjectionExpression::ListQuantifier(_)
         | ProjectionExpression::LocalVariable { .. }
         | ProjectionExpression::List(_)
         | ProjectionExpression::ListIndex { .. }

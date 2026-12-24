@@ -80,6 +80,11 @@ pub(super) fn bind_shortest_path_pipeline(
             "ALL SHORTEST does not support relationship property filters",
         ));
     }
+    if relationship.predicate.is_some() {
+        return Err(unsupported(
+            "ALL SHORTEST does not support inline relationship WHERE predicates",
+        ));
+    }
     let scope = BTreeSet::from([source.variable.clone(), target.variable.clone()]);
     let predicate = predicate.as_ref().map(|predicate| &predicate.kind);
     if let Some(predicate) = predicate {
@@ -226,6 +231,7 @@ pub(super) struct ShortestPathMatch<'a> {
     pub(super) optional: bool,
     pub(super) patterns: &'a [hawdb_cypher::MatchPattern],
     pub(super) predicate: Option<&'a hawdb_cypher::PredicateExpression>,
+    pub(super) referenced: &'a BTreeSet<String>,
 }
 
 /// Refuses WHERE conjuncts that read a shortest-path variable of the same
@@ -289,6 +295,7 @@ pub(super) fn bind_shortest_path_match(
         optional,
         patterns,
         predicate,
+        referenced,
     } = clause;
     scope.adopt_unwound_nodes(patterns);
     let imports = scope.imports();
@@ -314,7 +321,14 @@ pub(super) fn bind_shortest_path_match(
     let mut paths = Vec::new();
     for (index, pattern) in patterns.iter().enumerate() {
         if !is_shortest_path_pattern(pattern) {
-            bind_ordinary_pattern(pattern, scope, &mut introduced, &mut steps, parameters)?;
+            bind_ordinary_pattern(
+                pattern,
+                referenced,
+                scope,
+                &mut introduced,
+                &mut steps,
+                parameters,
+            )?;
             continue;
         }
         let [step] = pattern.steps.as_slice() else {
@@ -332,6 +346,11 @@ pub(super) fn bind_shortest_path_match(
         if !relationship.properties.is_empty() {
             return Err(unsupported(
                 "shortestPath does not support relationship property patterns",
+            ));
+        }
+        if relationship.predicate.is_some() {
+            return Err(unsupported(
+                "shortestPath does not support inline relationship WHERE predicates",
             ));
         }
         if relationship.min_hops > 1 {
@@ -551,42 +570,40 @@ fn push_endpoint_node(steps: &mut Vec<GraphMatchStep>, node: GraphMatchNode) {
 /// clauses that also contain shortest-path patterns.
 fn bind_ordinary_pattern(
     pattern: &hawdb_cypher::MatchPattern,
+    referenced: &BTreeSet<String>,
     scope: &mut Scope,
     introduced: &mut Vec<String>,
     steps: &mut Vec<GraphMatchStep>,
     parameters: &BTreeMap<String, Value>,
 ) -> Result<()> {
+    let materialized_path = materializable_bounded_path(pattern, referenced).map(str::to_string);
     if let Some(variable) = &pattern.variable {
         if scope.0.contains_key(variable) {
             return Err(HawDBError::Semantic(format!(
                 "path variable '{variable}' is already bound"
             )));
         }
-        scope
-            .0
-            .insert(variable.clone(), BindingType::UnmaterializedPath);
+        if materialized_path.is_some() {
+            scope.0.insert(variable.clone(), BindingType::Path);
+            introduced.push(variable.clone());
+        } else {
+            scope
+                .0
+                .insert(variable.clone(), BindingType::UnmaterializedPath);
+        }
     }
     scope.bind_graph(&pattern.first.variable, GraphEntityKind::Node, introduced)?;
     steps.push(GraphMatchStep::Node(bind_node(&pattern.first, parameters)?));
     let mut source = pattern.first.variable.clone();
     for step in &pattern.steps {
-        let relationship = &step.relationship;
-        validate_bounded_relationship(relationship)?;
-        if let Some(variable) = &relationship.variable {
-            scope.bind_graph(variable, GraphEntityKind::Relationship, introduced)?;
-        }
-        scope.bind_graph(&step.target.variable, GraphEntityKind::Node, introduced)?;
-        steps.push(GraphMatchStep::Expand {
+        steps.push(bind_expand_step(
             source,
-            relationship: relationship.variable.clone(),
-            rel_type: relationship.rel_type.clone(),
-            rel_types: relationship.rel_type_disjunction.clone(),
-            properties: bind_properties(&relationship.properties, parameters)?,
-            direction: relationship.direction,
-            min_hops: relationship.min_hops,
-            max_hops: relationship.max_hops,
-            target: bind_node(&step.target, parameters)?,
-        });
+            step,
+            materialized_path.clone(),
+            scope,
+            introduced,
+            parameters,
+        )?);
         source = step.target.variable.clone();
     }
     Ok(())

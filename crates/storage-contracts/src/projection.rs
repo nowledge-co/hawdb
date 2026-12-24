@@ -27,8 +27,15 @@ pub struct ProjectedGraphDefinition {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ProjectedRelationshipPredicate {
     And(Vec<ProjectedRelationshipPredicate>),
+    Or(Vec<ProjectedRelationshipPredicate>),
     Eq { property: String, value: Value },
+    Ne { property: String, value: Value },
+    Lt { property: String, value: Value },
+    Lte { property: String, value: Value },
+    Gt { property: String, value: Value },
     Gte { property: String, value: Value },
+    IsNull { property: String },
+    IsNotNull { property: String },
 }
 
 impl ProjectedRelationshipPredicate {
@@ -37,11 +44,47 @@ impl ProjectedRelationshipPredicate {
             Self::And(predicates) => predicates
                 .iter()
                 .all(|predicate| predicate.matches(properties)),
-            Self::Eq { property, value } => properties.get(property) == Some(value),
+            Self::Or(predicates) => predicates
+                .iter()
+                .any(|predicate| predicate.matches(properties)),
+            Self::Eq { property, value } => properties.get(property).is_some_and(|actual| {
+                !matches!(actual, Value::Null)
+                    && !matches!(value, Value::Null)
+                    && match crate::predicate::comparable_value_ordering(actual, value) {
+                        Some(ordering) => ordering.is_eq(),
+                        None => actual == value,
+                    }
+            }),
+            Self::Ne { property, value } => properties.get(property).is_some_and(|actual| {
+                !matches!(actual, Value::Null)
+                    && !matches!(value, Value::Null)
+                    && match crate::predicate::comparable_value_ordering(actual, value) {
+                        Some(ordering) => !ordering.is_eq(),
+                        None => actual != value,
+                    }
+            }),
+            Self::Lt { property, value } => properties
+                .get(property)
+                .and_then(|actual| crate::predicate::comparable_value_ordering(actual, value))
+                .is_some_and(|ordering| ordering.is_lt()),
+            Self::Lte { property, value } => properties
+                .get(property)
+                .and_then(|actual| crate::predicate::comparable_value_ordering(actual, value))
+                .is_some_and(|ordering| !ordering.is_gt()),
+            Self::Gt { property, value } => properties
+                .get(property)
+                .and_then(|actual| crate::predicate::comparable_value_ordering(actual, value))
+                .is_some_and(|ordering| ordering.is_gt()),
             Self::Gte { property, value } => properties
                 .get(property)
                 .and_then(|actual| crate::predicate::comparable_value_ordering(actual, value))
                 .is_some_and(|ordering| !ordering.is_lt()),
+            Self::IsNull { property } => properties
+                .get(property)
+                .is_none_or(|value| matches!(value, Value::Null)),
+            Self::IsNotNull { property } => properties
+                .get(property)
+                .is_some_and(|value| !matches!(value, Value::Null)),
         }
     }
 }

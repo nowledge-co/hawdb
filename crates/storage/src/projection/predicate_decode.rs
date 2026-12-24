@@ -48,7 +48,7 @@ pub(super) fn decode(
             "projected relationship predicate operator must be a string".into(),
         ));
     };
-    if operator == "and" && count == 2 {
+    if matches!(operator.as_str(), "and" | "or") && count == 2 {
         if let Some(Value::List(children)) = fields.next()
             && !children.is_empty()
         {
@@ -56,17 +56,34 @@ pub(super) fn decode(
             for child in children {
                 backend.push(&mut predicates, decode(child, backend)?)?;
             }
-            return Ok(ProjectedRelationshipPredicate::And(predicates));
+            return Ok(if operator == "and" {
+                ProjectedRelationshipPredicate::And(predicates)
+            } else {
+                ProjectedRelationshipPredicate::Or(predicates)
+            });
         }
-    } else if matches!(operator.as_str(), "eq" | "gte")
+    } else if matches!(operator.as_str(), "eq" | "ne" | "lt" | "lte" | "gt" | "gte")
         && count == 3
         && let Some(Value::String(property)) = fields.next()
     {
         let value = fields.next().expect("arity checked");
-        return Ok(if operator == "eq" {
-            ProjectedRelationshipPredicate::Eq { property, value }
+        return Ok(match operator.as_str() {
+            "eq" => ProjectedRelationshipPredicate::Eq { property, value },
+            "ne" => ProjectedRelationshipPredicate::Ne { property, value },
+            "lt" => ProjectedRelationshipPredicate::Lt { property, value },
+            "lte" => ProjectedRelationshipPredicate::Lte { property, value },
+            "gt" => ProjectedRelationshipPredicate::Gt { property, value },
+            "gte" => ProjectedRelationshipPredicate::Gte { property, value },
+            _ => unreachable!("matched above"),
+        });
+    } else if matches!(operator.as_str(), "is_null" | "is_not_null")
+        && count == 2
+        && let Some(Value::String(property)) = fields.next()
+    {
+        return Ok(if operator == "is_null" {
+            ProjectedRelationshipPredicate::IsNull { property }
         } else {
-            ProjectedRelationshipPredicate::Gte { property, value }
+            ProjectedRelationshipPredicate::IsNotNull { property }
         });
     }
     Err(HawDBError::Storage(format!(

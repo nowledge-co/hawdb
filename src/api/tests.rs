@@ -240,6 +240,7 @@ mod system_schema_cypher;
 mod system_schema_registry;
 mod system_variables;
 mod temporal;
+mod temporal_traversal;
 mod thread_compaction_reads;
 mod thread_distillation_reads;
 mod thread_lifecycle;

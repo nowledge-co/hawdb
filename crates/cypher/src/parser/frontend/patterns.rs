@@ -184,6 +184,7 @@ impl Transformer<'_> {
                 .map(|id| self.properties(id, depth))
                 .transpose()?
                 .unwrap_or_default();
+            let predicate = self.fold_where(body, depth, anonymous)?.map(Box::new);
             let relationship = self.source(
                 edge,
                 RelationshipPatternKind {
@@ -195,6 +196,7 @@ impl Transformer<'_> {
                     min_hops,
                     max_hops,
                     search,
+                    predicate,
                 },
             );
             let target = self.pattern_node(

@@ -266,7 +266,7 @@ fn unsupported_pattern_shapes_are_rejected() {
             "MATCH (a) RETURN [(a)-[r:R*1..2]->(b) | b] AS x",
             &["a"],
             &[],
-            "relationship variables are supported only for one-hop patterns",
+            "bounded variable-length relationship variables and property maps are not supported",
         ),
         (
             "MATCH (a) RETURN [(a)-[:R]->(b)-[r]->(r) | b] AS x",

@@ -479,6 +479,17 @@ pub fn write_projection_expression(output: &mut String, expression: &ProjectionE
             }
             output.push(')');
         }
+        ProjectionExpression::ListQuantifier(quantifier) => {
+            output.push_str("list_quantifier(");
+            output.push_str(quantifier.quantifier.function_name());
+            output.push(',');
+            write_identifier(output, &quantifier.variable);
+            output.push(',');
+            write_projection_expression(output, &quantifier.list);
+            output.push_str(",where=");
+            write_projection_expression(output, &quantifier.predicate);
+            output.push(')');
+        }
         ProjectionExpression::NumericFunction { function, argument } => {
             output.push_str("numeric_function(");
             output.push_str(function.function_name());

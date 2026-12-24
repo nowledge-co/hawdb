@@ -40,6 +40,9 @@ fn expand(source: &str, relationship: Option<&str>, target: GraphMatchNode) -> G
         min_hops: 1,
         max_hops: 1,
         target,
+        hop_predicate: None,
+        materialize_relationships: false,
+        path_variable: None,
     }
 }
 
@@ -574,6 +577,9 @@ fn imported_and_variable_length_relationships_are_not_projected() {
                 min_hops: 1,
                 max_hops: 2,
                 target: node("c", &[]),
+                hop_predicate: None,
+                materialize_relationships: false,
+                path_variable: None,
             },
         ],
         predicate: None,
@@ -704,4 +710,106 @@ fn unwind_consumes_only_an_unread_source_column() {
             "{case}: {decisions:?}"
         );
     }
+}
+
+#[test]
+fn bounded_hop_predicate_prunes_dead_relationship_list_and_projects_edge_props() {
+    let make_plan = |output: ProjectionExpression| -> PhysicalPlan {
+        let hop_predicate = Box::new(Predicate::PropertyCompare {
+            variable: "r".into(),
+            property: "x".into(),
+            op: hawdb_plan_cypher::ComparisonOp::Gt,
+            value: Value::Int(0),
+        });
+        PhysicalPlan::ProjectExec {
+            items: vec![Projection {
+                expression: output,
+                name: "out".into(),
+            }],
+            input: Box::new(PhysicalPlan::GraphMatchExec {
+                program: GraphMatchProgram {
+                    imports: Vec::new(),
+                    introduced: vec!["a".into(), "r".into(), "b".into()],
+                    projected_nodes: BTreeMap::new(),
+                    projected_relationships: BTreeMap::new(),
+                    predicate_steps: Vec::new(),
+                    edge_predicates: Vec::new(),
+                    steps: vec![
+                        GraphMatchStep::Node(node("a", &[])),
+                        GraphMatchStep::Expand {
+                            source: "a".into(),
+                            relationship: Some("r".into()),
+                            rel_type: "T".into(),
+                            rel_types: Vec::new(),
+                            properties: BTreeMap::new(),
+                            direction: RelationshipDirection::Outgoing,
+                            min_hops: 1,
+                            max_hops: 3,
+                            target: node("b", &[]),
+                            hop_predicate: Some(hop_predicate),
+                            materialize_relationships: true,
+                            path_variable: None,
+                        },
+                    ],
+                    predicate: None,
+                    optional: false,
+                    hash_join: None,
+                    id_set_conjuncts: Vec::new(),
+                    seeded_union: Vec::new(),
+                },
+                input: None,
+            }),
+        }
+    };
+
+    // Dead `r`: materialize_relationships pruned to false, only `x` projected.
+    let dead = project_graph_match_reads(
+        make_plan(ProjectionExpression::Property {
+            variable: "b".into(),
+            property: "id".into(),
+        }),
+        &mut Vec::new(),
+    );
+    let PhysicalPlan::ProjectExec { input, .. } = dead else {
+        panic!("expected ProjectExec");
+    };
+    let PhysicalPlan::GraphMatchExec { program, .. } = *input else {
+        panic!("expected GraphMatchExec");
+    };
+    let GraphMatchStep::Expand {
+        materialize_relationships,
+        ..
+    } = &program.steps[1]
+    else {
+        panic!("expected Expand");
+    };
+    assert!(!materialize_relationships);
+    assert_eq!(
+        program.projected_relationships.get("r"),
+        Some(&BTreeSet::from(["x".to_string()]))
+    );
+
+    // Live `r`: materialize_relationships stays true and full record is kept.
+    let live = project_graph_match_reads(
+        make_plan(ProjectionExpression::ListFunction {
+            function: hawdb_core::ListFunction::Size,
+            arguments: vec![ProjectionExpression::Column("r".into())],
+        }),
+        &mut Vec::new(),
+    );
+    let PhysicalPlan::ProjectExec { input, .. } = live else {
+        panic!("expected ProjectExec");
+    };
+    let PhysicalPlan::GraphMatchExec { program, .. } = *input else {
+        panic!("expected GraphMatchExec");
+    };
+    let GraphMatchStep::Expand {
+        materialize_relationships,
+        ..
+    } = &program.steps[1]
+    else {
+        panic!("expected Expand");
+    };
+    assert!(materialize_relationships);
+    assert!(!program.projected_relationships.contains_key("r"));
 }
