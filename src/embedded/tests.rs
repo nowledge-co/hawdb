@@ -1851,3 +1851,165 @@ fn unique_test_dir(prefix: &str) -> PathBuf {
     let _ = std::fs::remove_dir_all(&dir);
     dir
 }
+
+fn critical_snapshot_from(healthy: &RuntimeResourceSnapshot) -> RuntimeResourceSnapshot {
+    use crate::qos::RuntimeMemorySnapshot;
+    let critical = RuntimeResourceSnapshot::from_parts(
+        healthy.cpu,
+        RuntimeMemorySnapshot::from_limits(
+            healthy.memory.host_total_bytes,
+            Some(0),
+            None,
+            None,
+            None,
+        ),
+    );
+    assert_eq!(
+        critical.memory.pressure,
+        crate::qos::RuntimeMemoryPressure::Critical
+    );
+    critical
+}
+
+fn is_governor_memory_pressure(
+    result: &std::result::Result<crate::qos::RuntimePermit, crate::qos::RuntimeAdmissionError>,
+) -> bool {
+    matches!(
+        result,
+        Err(error) if error.code == crate::qos::RuntimeAdmissionCode::MemoryPressure
+    )
+}
+
+#[test]
+fn default_embedded_governor_clears_stale_critical_memory_pressure_without_explicit_refresh() {
+    use crate::qos::{RuntimeMemoryPressure, RuntimeWorkRequest};
+    use std::time::{Duration, Instant};
+
+    let root = TestDir::new("embedded-stale-pressure");
+    let engine = HawDBEmbedded::open(root.join("graph")).unwrap();
+    let healthy = engine.runtime_governor().snapshot();
+    assert!(!healthy.resources_pinned);
+    if healthy.resources.memory.pressure == RuntimeMemoryPressure::Critical {
+        eprintln!("skipping: test host itself is under critical memory pressure");
+        return;
+    }
+    assert!(engine
+        .runtime_governor()
+        .update_resources(critical_snapshot_from(&healthy.resources)));
+    let started = Instant::now();
+    let mut attempts = 0;
+    let mut last = engine
+        .runtime_governor()
+        .try_admit(RuntimeWorkRequest::background_maintenance(1));
+    while is_governor_memory_pressure(&last) && started.elapsed() < Duration::from_secs(3) {
+        attempts += 1;
+        std::thread::sleep(Duration::from_millis(250));
+        last = engine
+            .runtime_governor()
+            .try_admit(RuntimeWorkRequest::background_maintenance(1));
+    }
+    let still_refused = is_governor_memory_pressure(&last);
+    if still_refused
+        && RuntimeResourceSnapshot::detect().memory.pressure == RuntimeMemoryPressure::Critical
+    {
+        eprintln!("skipping: test host came under critical memory pressure");
+        return;
+    }
+    assert!(
+        !still_refused,
+        "default HawDBEmbedded governor stayed at memory_pressure after {attempts} retries ({:?}): {last:?}",
+        started.elapsed()
+    );
+}
+
+#[test]
+fn process_memory_policy_embedded_governor_detects_and_refreshes_host_pressure() {
+    use crate::qos::{
+        ProcessMemoryPolicy, ProcessMemoryPolicyConfig, RuntimeMemoryPressure, RuntimeWorkRequest,
+    };
+    use std::time::{Duration, Instant};
+
+    let root = TestDir::new("embedded-policy-stale-pressure");
+    let policy = ProcessMemoryPolicy::from_current_process(ProcessMemoryPolicyConfig::new(
+        std::num::NonZeroU64::new(64 * 1024 * 1024 * 1024).unwrap(),
+    ))
+    .unwrap();
+    let engine = HawDBEmbedded::open_with_process_memory_policy(
+        HawDBEmbeddedOpenOptions::new(root.join("graph")),
+        policy.clone(),
+    )
+    .unwrap();
+    let healthy = engine.runtime_governor().snapshot();
+    assert!(!healthy.resources_pinned);
+    assert!(engine
+        .runtime_governor()
+        .process_memory_policy_snapshot()
+        .is_some());
+    if healthy.resources.memory.pressure == RuntimeMemoryPressure::Critical {
+        eprintln!("skipping: test host itself is under critical memory pressure");
+        return;
+    }
+    assert!(engine
+        .runtime_governor()
+        .update_resources(critical_snapshot_from(&healthy.resources)));
+    let started = Instant::now();
+    let mut last = engine
+        .runtime_governor()
+        .try_admit(RuntimeWorkRequest::background_maintenance(1));
+    while is_governor_memory_pressure(&last) && started.elapsed() < Duration::from_secs(3) {
+        std::thread::sleep(Duration::from_millis(250));
+        last = engine
+            .runtime_governor()
+            .try_admit(RuntimeWorkRequest::background_maintenance(1));
+    }
+    let still_refused = is_governor_memory_pressure(&last);
+    if still_refused
+        && RuntimeResourceSnapshot::detect().memory.pressure == RuntimeMemoryPressure::Critical
+    {
+        eprintln!("skipping: test host came under critical memory pressure");
+        return;
+    }
+    assert!(
+        !still_refused,
+        "policy-attached HawDBEmbedded governor stayed at memory_pressure: {last:?}"
+    );
+    assert_eq!(
+        engine
+            .runtime_governor()
+            .snapshot()
+            .resources
+            .memory
+            .pressure,
+        RuntimeMemoryPressure::Normal
+    );
+}
+
+#[test]
+fn pinned_embedded_governor_keeps_explicit_snapshot_across_retries() {
+    use crate::qos::{RuntimeAdmissionCode, RuntimeMemoryPressure, RuntimeWorkRequest};
+
+    let root = TestDir::new("embedded-pinned-pressure");
+    let healthy = RuntimeResourceSnapshot::detect();
+    let critical = critical_snapshot_from(&healthy);
+    let engine = HawDBEmbedded::open_with_options(
+        HawDBEmbeddedOpenOptions::new(root.join("graph")).with_resource_snapshot(critical),
+    )
+    .unwrap();
+    assert!(engine.runtime_governor().snapshot().resources_pinned);
+    for _ in 0..3 {
+        let err = engine
+            .runtime_governor()
+            .try_admit(RuntimeWorkRequest::background_maintenance(1))
+            .expect_err("pinned critical snapshot must remain enforced");
+        assert_eq!(err.code, RuntimeAdmissionCode::MemoryPressure);
+    }
+    assert_eq!(
+        engine
+            .runtime_governor()
+            .snapshot()
+            .resources
+            .memory
+            .pressure,
+        RuntimeMemoryPressure::Critical
+    );
+}
