@@ -3037,22 +3037,25 @@ fn apply_projection_delta_and_checkpoint_refuses_busy_lease_without_mutating_sta
     // Zero in-memory mutation, zero epoch advance, and zero on-disk head change.
     assert!(index.document("memory:doc-a").is_some());
     assert!(index.document("memory:doc-b").is_none());
-    let text_opts = || SearchQueryOptions {
-        limit: 10,
-        offset: 0,
-        rank_window: None,
-        fusion_weights: SearchFusionWeights::default(),
-        metadata_filters: BTreeMap::new(),
-        policy_epoch: None,
-    };
-    let hits_a = index
-        .search_with_options("original", None, SearchMode::Text, text_opts())
-        .unwrap();
-    assert_eq!(hits_a.total_hits, 1);
-    let hits_b = index
-        .search_with_options("replacement", None, SearchMode::Text, text_opts())
-        .unwrap();
-    assert_eq!(hits_b.total_hits, 0);
+    #[cfg(feature = "full-text-search")]
+    {
+        let text_opts = || SearchQueryOptions {
+            limit: 10,
+            offset: 0,
+            rank_window: None,
+            fusion_weights: SearchFusionWeights::default(),
+            metadata_filters: BTreeMap::new(),
+            policy_epoch: None,
+        };
+        let hits_a = index
+            .search_with_options("original", None, SearchMode::Text, text_opts())
+            .unwrap();
+        assert_eq!(hits_a.total_hits, 1);
+        let hits_b = index
+            .search_with_options("replacement", None, SearchMode::Text, text_opts())
+            .unwrap();
+        assert_eq!(hits_b.total_hits, 0);
+    }
     assert_eq!(index.projection_freshness(), before_freshness);
     assert_eq!(
         std::fs::read(path.join(out_of_core::OUT_OF_CORE_MANIFEST_FILE)).unwrap(),
