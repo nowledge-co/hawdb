@@ -685,7 +685,7 @@ fn assert_full_postings(
         }
     }
     let mut actual = BTreeMap::new();
-    for block in &reader.manifest.blocks {
+    for block in &reader.all_blocks_for_test() {
         if block.kind != BlockKind::Postings {
             continue;
         }

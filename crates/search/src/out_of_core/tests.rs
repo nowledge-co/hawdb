@@ -205,6 +205,8 @@ mod candidate_budget;
 #[cfg(all(feature = "full-text-search", feature = "vector-search"))]
 mod delta_overlay;
 #[cfg(feature = "full-text-search")]
+mod lexical_dir_diag;
+#[cfg(feature = "full-text-search")]
 mod long_query;
 mod reader_admission;
 #[cfg(feature = "full-text-search")]
