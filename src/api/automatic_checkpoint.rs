@@ -27,7 +27,8 @@ use crate::error::{HawDBError, Result};
 use hawdb_core::{RuntimeMemoryError, RuntimeTaskContext};
 use hawdb_qos::{
     RuntimeAdmissionCode, RuntimeAdmissionError, RuntimeAdmissionWaitError, RuntimeGovernor,
-    RuntimeMaintenanceWork, RuntimeWorkRequest,
+    RuntimeMaintenanceWork, RuntimeTelemetryEvent, RuntimeTelemetryEventKind, RuntimeTelemetrySink,
+    RuntimeWorkKind, RuntimeWorkPriority, RuntimeWorkRequest,
 };
 use hawdb_scheduler::{Priority, Scheduler, SchedulerConfig, SchedulerError, TaskKey};
 use hawdb_storage::background::{
@@ -424,6 +425,9 @@ pub(super) struct State {
     /// Replaces `CAPACITY_WAIT_TOTAL_LIMIT` (#2163).
     #[cfg(test)]
     capacity_wait_total_for_test: Option<Duration>,
+    /// Replaces `UNBOUNDED_DRAIN_RECHECK` (#2108).
+    #[cfg(test)]
+    drain_recheck_interval_for_test: Option<Duration>,
     /// The owner admission's memory report at the latest completion.
     #[cfg(test)]
     completed_memory_report: Option<hawdb_qos::RuntimeMaintenanceMemoryReport>,
@@ -433,6 +437,7 @@ pub(super) struct State {
 pub(super) struct Control {
     #[cfg(test)]
     frontend_clock: Mutex<Option<Instant>>,
+    telemetry: Mutex<Option<Arc<dyn RuntimeTelemetrySink>>>,
     work_progress: Arc<AtomicU64>,
     /// Oversized canonical records met by this owner's checkpoints (#2081).
     oversized_records: Arc<hawdb_storage::background::CheckpointOversizedRecordLog>,
@@ -618,6 +623,25 @@ impl<'a> HeadroomDrainWait<'a> {
 /// notifies it.
 const UNBOUNDED_DRAIN_RECHECK: Duration = Duration::from_secs(30);
 
+fn headroom_drain_wait_target(state: &State, backoff_active: bool) -> &'static str {
+    if state.suspensions > 0 {
+        "suspended"
+    } else if backoff_active {
+        "deferred_backoff"
+    } else {
+        match state.phase {
+            Phase::Idle => "idle",
+            Phase::Preparing => "preparing",
+            Phase::Draining => "draining",
+            Phase::Finalizing => "finalizing",
+            Phase::Discarding => "discarding",
+            Phase::Handoff => "handoff",
+            Phase::Retiring => "retiring",
+            Phase::Releasing => "releasing",
+        }
+    }
+}
+
 enum SourceRefresh {
     Current,
     Captured(Option<Box<Source>>),
@@ -668,6 +692,15 @@ impl Control {
     #[cfg(all(test, feature = "background-maintenance", not(target_arch = "wasm32")))]
     pub(super) fn suspensions_for_test(&self) -> usize {
         self.lock().unwrap().suspensions
+    }
+
+    /// Attaches or clears the host telemetry sink used for drain-wait progress
+    /// events (#2108), independent of whether a `RuntimeGovernor` is set.
+    pub(super) fn set_telemetry_sink(&self, telemetry: Option<Arc<dyn RuntimeTelemetrySink>>) {
+        *self
+            .telemetry
+            .lock()
+            .unwrap_or_else(|error| error.into_inner()) = telemetry;
     }
 
     pub(super) fn attach_frontend(&self, runtime: &Arc<super::runtime_cell::SharedBranchRuntime>) {
@@ -863,6 +896,18 @@ impl Control {
             if state.attempts_started != attempts && backoff.is_none() && state.suspensions == 0 {
                 return Ok(());
             }
+            let recheck = {
+                #[cfg(test)]
+                {
+                    state
+                        .drain_recheck_interval_for_test
+                        .unwrap_or(UNBOUNDED_DRAIN_RECHECK)
+                }
+                #[cfg(not(test))]
+                {
+                    UNBOUNDED_DRAIN_RECHECK
+                }
+            };
             let remaining = match bound {
                 Some(bound) => {
                     let remaining =
@@ -870,10 +915,10 @@ impl Control {
                     if remaining.is_zero() {
                         return Err(drain.busy());
                     }
-                    remaining
+                    remaining.min(recheck)
                 }
                 // Re-check the owner's stall even when nothing notifies.
-                None => UNBOUNDED_DRAIN_RECHECK,
+                None => recheck,
             };
             #[cfg(test)]
             let backoff = if self
@@ -888,12 +933,82 @@ impl Control {
                 backoff
             };
             let timeout = backoff.map_or(remaining, |backoff| backoff.min(remaining));
-            state = self
+            let (next_state, wait_result) = self
                 .changed
                 .wait_timeout(state, timeout)
-                .map_err(|_| Self::poisoned())?
-                .0;
+                .map_err(|_| Self::poisoned())?;
+            state = next_state;
+            if wait_result.timed_out()
+                && let Some((sink, event)) =
+                    self.headroom_drain_wait_telemetry(&state, (completed, attempts), bound, drain)
+            {
+                // Never invoke host telemetry callbacks while holding the
+                // owner mutex (#2108).
+                drop(state);
+                sink.record_runtime(event);
+                state = self.lock()?;
+            }
         }
+    }
+
+    /// Builds a [`RuntimeTelemetryEventKind::HeadroomDrainWait`] event when a
+    /// recheck interval elapsed and the wait is still continuing (#2108).
+    /// Returns `None` if no sink is configured or the wait is about to exit.
+    fn headroom_drain_wait_telemetry(
+        &self,
+        state: &State,
+        (completed, attempts): (u64, u64),
+        bound: Option<hawdb_core::time::Instant>,
+        drain: &HeadroomDrainWait<'_>,
+    ) -> Option<(Arc<dyn RuntimeTelemetrySink>, RuntimeTelemetryEvent)> {
+        if drain.wait.check().is_err()
+            || self.failed.load(Ordering::Acquire)
+            || (bound.is_none() && state.memory_stall.stalled_since.is_some())
+            || !state.enabled
+            || state.stopping
+            || state.report.completed_checkpoints != completed
+        {
+            return None;
+        }
+        let now = self.frontend_now();
+        let backoff_active = state.memory_stall.retry_at.is_some_and(|at| at > now);
+        if state.attempts_started != attempts && !backoff_active && state.suspensions == 0 {
+            return None;
+        }
+        let deadline_remaining_micros = match bound {
+            Some(bound) => {
+                let remaining = bound.saturating_duration_since(hawdb_core::time::Instant::now());
+                if remaining.is_zero() {
+                    return None;
+                }
+                Some(remaining.as_micros().min(u128::from(u64::MAX)) as u64)
+            }
+            None => None,
+        };
+        let sink = self
+            .telemetry
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .clone()?;
+        let elapsed_micros = drain
+            .waited()
+            .unwrap_or_default()
+            .as_micros()
+            .min(u128::from(u64::MAX)) as u64;
+        let wait_target = headroom_drain_wait_target(state, backoff_active);
+        Some((
+            sink,
+            RuntimeTelemetryEvent {
+                kind: RuntimeTelemetryEventKind::HeadroomDrainWait,
+                priority: Some(RuntimeWorkPriority::Foreground),
+                work_kind: Some(RuntimeWorkKind::Mutation),
+                admission_code: None,
+                retryable: Some(true),
+                elapsed_micros,
+                wait_target: Some(wait_target),
+                wait_deadline_remaining_micros: deadline_remaining_micros,
+            },
+        ))
     }
 
     /// Whether a live-overlay headroom shortfall can be resolved by waiting:

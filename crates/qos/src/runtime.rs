@@ -417,6 +417,7 @@ pub enum RuntimeTelemetryEventKind {
     Cancelled,
     DeadlineExceeded,
     ResourcesAdjusted,
+    HeadroomDrainWait,
 }
 
 impl RuntimeTelemetryEventKind {
@@ -429,6 +430,7 @@ impl RuntimeTelemetryEventKind {
             Self::Cancelled => "cancelled",
             Self::DeadlineExceeded => "deadline_exceeded",
             Self::ResourcesAdjusted => "resources_adjusted",
+            Self::HeadroomDrainWait => "headroom_drain_wait",
         }
     }
 }
@@ -441,6 +443,13 @@ pub struct RuntimeTelemetryEvent {
     pub admission_code: Option<RuntimeAdmissionCode>,
     pub retryable: Option<bool>,
     pub elapsed_micros: u64,
+    /// Owner phase or wait state for [`RuntimeTelemetryEventKind::HeadroomDrainWait`]
+    /// (for example `"preparing"`, `"deferred_backoff"`, `"handoff"`, or `"suspended"`).
+    pub wait_target: Option<&'static str>,
+    /// Remaining microseconds until the caller's wait deadline for
+    /// [`RuntimeTelemetryEventKind::HeadroomDrainWait`], or `None` when unbounded
+    /// or not applicable.
+    pub wait_deadline_remaining_micros: Option<u64>,
 }
 
 pub trait RuntimeTelemetrySink: Debug + Send + Sync {
@@ -1428,6 +1437,8 @@ impl RuntimeGovernor {
                 admission_code: None,
                 retryable: None,
                 elapsed_micros: 0,
+                wait_target: None,
+                wait_deadline_remaining_micros: None,
             }),
             Err(error) => self.inner.record(RuntimeTelemetryEvent {
                 kind: RuntimeTelemetryEventKind::AdmissionRejected,
@@ -1436,6 +1447,8 @@ impl RuntimeGovernor {
                 admission_code: Some(error.code),
                 retryable: Some(error.retryable),
                 elapsed_micros: 0,
+                wait_target: None,
+                wait_deadline_remaining_micros: None,
             }),
         }
         Some(result)
@@ -1616,6 +1629,8 @@ impl RuntimeGovernor {
             admission_code: Some(code),
             retryable: Some(true),
             elapsed_micros,
+            wait_target: None,
+            wait_deadline_remaining_micros: None,
         });
     }
 
@@ -1647,6 +1662,8 @@ impl RuntimeGovernor {
             admission_code: None,
             retryable: None,
             elapsed_micros: 0,
+            wait_target: None,
+            wait_deadline_remaining_micros: None,
         });
     }
 
@@ -1720,6 +1737,8 @@ impl RuntimeGovernor {
                 admission_code: None,
                 retryable: None,
                 elapsed_micros: 0,
+                wait_target: None,
+                wait_deadline_remaining_micros: None,
             });
             if let Some(next) = next {
                 next.notify();
@@ -1932,6 +1951,8 @@ impl RuntimePermit {
             admission_code: None,
             retryable: None,
             elapsed_micros: 0,
+            wait_target: None,
+            wait_deadline_remaining_micros: None,
         });
         self.released = true;
     }
