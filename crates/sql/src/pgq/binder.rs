@@ -365,6 +365,7 @@ impl<'a> GraphTableBinder<'a> {
         Ok(())
     }
 
+    #[cfg_attr(not(target_arch = "wasm32"), stacksafe::stacksafe)]
     fn bind_path(&self, path: &GraphPathSyntax) -> Result<BoundPgqPath, PgqBindError> {
         let factors = path
             .factors
@@ -499,6 +500,7 @@ impl<'a> GraphTableBinder<'a> {
         Ok(bound)
     }
 
+    #[cfg_attr(not(target_arch = "wasm32"), stacksafe::stacksafe)]
     fn bind_expression(
         &self,
         expression: &ExpressionSyntax,

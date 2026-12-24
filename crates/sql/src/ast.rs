@@ -96,6 +96,7 @@ impl SqlQueryStatement {
 
     /// Visits every base `SELECT` in lexical order, including CTE definitions
     /// and nested set-operation branches.
+    #[cfg_attr(not(target_arch = "wasm32"), stacksafe::stacksafe)]
     pub fn visit_selects(&self, visit: &mut impl FnMut(&SelectStatement)) {
         for cte in &self.with {
             if let SqlCommonTableExpressionBody::Query(query) = &cte.body {
@@ -451,6 +452,7 @@ pub enum SqlSubqueryPredicate {
 }
 
 impl SqlSubqueryPredicate {
+    #[cfg_attr(not(target_arch = "wasm32"), stacksafe::stacksafe)]
     pub fn visit_scalar_expressions(&self, visit: &mut impl FnMut(&SqlExpression)) {
         match self {
             Self::Scalar(predicate) => visit(predicate),
@@ -464,6 +466,7 @@ impl SqlSubqueryPredicate {
         }
     }
 
+    #[cfg_attr(not(target_arch = "wasm32"), stacksafe::stacksafe)]
     pub fn visit_scalar_expressions_mut(&mut self, visit: &mut impl FnMut(&mut SqlExpression)) {
         match self {
             Self::Scalar(predicate) => visit(predicate),
@@ -477,6 +480,7 @@ impl SqlSubqueryPredicate {
         }
     }
 
+    #[cfg_attr(not(target_arch = "wasm32"), stacksafe::stacksafe)]
     pub fn visit_queries(&self, visit: &mut impl FnMut(&SqlQueryStatement)) {
         match self {
             Self::Scalar(_) => {}

@@ -123,6 +123,7 @@ pub fn membership_conjunct(predicate: &Predicate) -> Option<(&str, &str)> {
 /// constants (including membership in a constant list, as visibility
 /// policies use), combined by AND, OR and NOT. Anything else, including
 /// arithmetic and functions, may fail.
+#[cfg_attr(not(target_arch = "wasm32"), stacksafe::stacksafe)]
 pub fn predicate_cannot_fail(predicate: &Predicate) -> bool {
     match predicate {
         Predicate::And(children) | Predicate::Or(children) => {

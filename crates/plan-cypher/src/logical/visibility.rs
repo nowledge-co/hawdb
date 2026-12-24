@@ -16,6 +16,7 @@ use super::*;
 
 /// Applies a node visibility policy while preserving each clause's optional boundary.
 /// The facade supplies its policy values; plan traversal belongs to the plan owner.
+#[cfg_attr(not(target_arch = "wasm32"), stacksafe::stacksafe)]
 pub fn apply_node_visibility_predicates(
     logical: LogicalPlan,
     predicate_for: &impl Fn(&str) -> Predicate,
@@ -360,6 +361,7 @@ fn restrict_projections(items: &mut [Projection], predicate_for: &impl Fn(&str) 
 
 /// Restricts the match program of every pattern expression in `expression`,
 /// including patterns nested in another pattern's arguments or body.
+#[cfg_attr(not(target_arch = "wasm32"), stacksafe::stacksafe)]
 fn restrict_expression(
     expression: &mut ProjectionExpression,
     predicate_for: &impl Fn(&str) -> Predicate,
@@ -400,6 +402,7 @@ fn restrict_expression(
     });
 }
 
+#[cfg_attr(not(target_arch = "wasm32"), stacksafe::stacksafe)]
 fn restrict_predicate(predicate: &mut Predicate, predicate_for: &impl Fn(&str) -> Predicate) {
     match predicate {
         Predicate::And(predicates) | Predicate::Or(predicates) => {
@@ -679,6 +682,7 @@ fn admits(predicate: Option<&Predicate>, policy: &Predicate) -> bool {
     }
 }
 
+#[cfg_attr(not(target_arch = "wasm32"), stacksafe::stacksafe)]
 fn validate_expression(
     expression: &ProjectionExpression,
     predicate_for: &impl Fn(&str) -> Predicate,
@@ -721,6 +725,7 @@ fn validate_expression(
     result
 }
 
+#[cfg_attr(not(target_arch = "wasm32"), stacksafe::stacksafe)]
 fn validate_predicate_expressions(
     predicate: &Predicate,
     predicate_for: &impl Fn(&str) -> Predicate,

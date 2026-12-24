@@ -98,6 +98,7 @@ fn collect_statement_parameters(statement: &SqlStatement, positions: &mut BTreeS
     }
 }
 
+#[cfg_attr(not(target_arch = "wasm32"), stacksafe::stacksafe)]
 fn collect_query_parameters(query: &SqlQueryStatement, positions: &mut BTreeSet<usize>) {
     for cte in &query.with {
         match &cte.body {
@@ -117,6 +118,7 @@ fn collect_query_parameters(query: &SqlQueryStatement, positions: &mut BTreeSet<
     collect_bound_parameter(query.offset, positions);
 }
 
+#[cfg_attr(not(target_arch = "wasm32"), stacksafe::stacksafe)]
 fn collect_query_body_parameters(body: &SqlQueryBody, positions: &mut BTreeSet<usize>) {
     match body {
         SqlQueryBody::Select(select) => collect_select_parameters(select, positions),
@@ -220,6 +222,7 @@ fn collect_select_parameters(select: &SelectStatement, positions: &mut BTreeSet<
     collect_bound_parameter(select.offset, positions);
 }
 
+#[cfg_attr(not(target_arch = "wasm32"), stacksafe::stacksafe)]
 fn collect_subquery_predicate_parameters(
     predicate: &crate::SqlSubqueryPredicate,
     positions: &mut BTreeSet<usize>,

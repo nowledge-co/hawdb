@@ -24,6 +24,7 @@ pub(super) fn rewrite(
     rewrite_plan(plan, options, events)
 }
 
+#[cfg_attr(not(target_arch = "wasm32"), stacksafe::stacksafe)]
 fn rewrite_plan(
     plan: LogicalPlan,
     options: OptimizerQualificationOptions,
@@ -407,6 +408,7 @@ fn is_boolean_or_null(expression: &ProjectionExpression) -> bool {
     }
 }
 
+#[cfg_attr(not(target_arch = "wasm32"), stacksafe::stacksafe)]
 fn is_pure_hop_expression(
     expression: &ProjectionExpression,
     disallowed: &BTreeSet<&str>,
@@ -548,6 +550,7 @@ fn choose_edge_variable(program: &GraphMatchProgram, step_index: usize, local_va
     }
 }
 
+#[cfg_attr(not(target_arch = "wasm32"), stacksafe::stacksafe)]
 fn rewrite_local_to_edge(expression: &mut ProjectionExpression, local_var: &str, edge_var: &str) {
     match expression {
         ProjectionExpression::LocalVariable { name, property } if name == local_var => {

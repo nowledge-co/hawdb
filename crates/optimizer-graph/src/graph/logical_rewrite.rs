@@ -137,6 +137,7 @@ fn rewrite_logical_plan_with_pass_limit(
     unreachable!("fixed-point loop always returns")
 }
 
+#[cfg_attr(not(target_arch = "wasm32"), stacksafe::stacksafe)]
 fn rewrite_bottom_up(plan: LogicalPlan, events: &mut Vec<RuleEvent>) -> LogicalPlan {
     let plan = match plan {
         LogicalPlan::VectorIndexSearch(scan) => LogicalPlan::VectorIndexSearch(Box::new(
@@ -461,6 +462,7 @@ fn projection_column_dependencies(items: &[Projection]) -> Option<BTreeSet<Strin
     Some(columns)
 }
 
+#[cfg_attr(not(target_arch = "wasm32"), stacksafe::stacksafe)]
 fn collect_projection_columns(
     expression: &ProjectionExpression,
     columns: &mut BTreeSet<String>,
@@ -534,6 +536,7 @@ fn collect_projection_columns(
     }
 }
 
+#[cfg_attr(not(target_arch = "wasm32"), stacksafe::stacksafe)]
 fn projection_expression_references_column(expression: &ProjectionExpression) -> bool {
     match expression {
         ProjectionExpression::Case { .. }
@@ -594,6 +597,7 @@ fn projection_expression_references_column(expression: &ProjectionExpression) ->
     }
 }
 
+#[cfg_attr(not(target_arch = "wasm32"), stacksafe::stacksafe)]
 fn rewrite_filter(
     predicate: Predicate,
     input: LogicalPlan,
@@ -759,6 +763,7 @@ fn predicates_from_terms(predicates: Vec<Predicate>) -> Predicate {
     simplify_predicate(Predicate::And(predicates))
 }
 
+#[cfg_attr(not(target_arch = "wasm32"), stacksafe::stacksafe)]
 fn predicate_references_only_input_variables(
     predicate: &Predicate,
     target: &str,
@@ -898,6 +903,7 @@ fn canonical_empty_limit(input: LogicalPlan) -> LogicalPlan {
     }
 }
 
+#[cfg_attr(not(target_arch = "wasm32"), stacksafe::stacksafe)]
 fn simplify_predicate(predicate: Predicate) -> Predicate {
     match predicate {
         Predicate::And(predicates) => simplify_conjunction(predicates),
@@ -1137,6 +1143,7 @@ fn record(events: &mut Vec<RuleEvent>, rule: &'static str) {
     ));
 }
 
+#[cfg_attr(not(target_arch = "wasm32"), stacksafe::stacksafe)]
 fn logical_node_count(plan: &LogicalPlan) -> usize {
     match plan {
         LogicalPlan::VectorIndexSearch(scan) => {
@@ -1720,5 +1727,40 @@ mod tests {
             .events()
             .iter()
             .any(|event| event.rule() == "transformation:prune_unused_aggregates"));
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn deep_filter_rewrite_and_node_count_survive_256k_stack() {
+        const DEPTH: usize = 500;
+        let mut plan = LogicalPlan::NodeScan {
+            variable: "n".into(),
+            label: "Item".into(),
+        };
+        for _ in 0..DEPTH {
+            plan = LogicalPlan::Filter {
+                predicate: Predicate::PropertyIsNotNull {
+                    variable: "n".into(),
+                    property: "id".into(),
+                },
+                input: Box::new(plan),
+            };
+        }
+        let handle = std::thread::Builder::new()
+            .stack_size(256 * 1024)
+            .spawn(move || {
+                let mut events = Vec::new();
+                let count = logical_node_count(&plan);
+                assert_eq!(count, DEPTH + 1);
+                let rewritten = rewrite_bottom_up(plan, &mut events);
+                let mut cur = Some(rewritten);
+                while let Some(node) = cur.take() {
+                    if let LogicalPlan::Filter { input, .. } = node {
+                        cur = Some(*input);
+                    }
+                }
+            })
+            .unwrap();
+        handle.join().unwrap();
     }
 }

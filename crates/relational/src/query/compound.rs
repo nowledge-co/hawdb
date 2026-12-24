@@ -192,6 +192,7 @@ struct PlannedOutput {
     types: Vec<Option<RelationalScalarType>>,
 }
 
+#[cfg_attr(not(target_arch = "wasm32"), stacksafe::stacksafe)]
 fn plan_query_typed<'a, R: RelationalQueryStoreReader>(
     query: &SqlQueryStatement,
     parameters: &[Value],
@@ -361,6 +362,7 @@ fn plan_recursive_cte<'a, R: RelationalQueryStoreReader>(
     Ok(PlannedOutput { schema, types })
 }
 
+#[cfg_attr(not(target_arch = "wasm32"), stacksafe::stacksafe)]
 fn plan_body_typed<'a, R: RelationalQueryStoreReader>(
     body: &SqlQueryBody,
     parameters: &[Value],
@@ -958,6 +960,7 @@ struct TypedOutput {
     types: Vec<Option<RelationalScalarType>>,
 }
 
+#[cfg_attr(not(target_arch = "wasm32"), stacksafe::stacksafe)]
 fn execute_query_typed<'a, R: RelationalQueryStoreReader>(
     query: SqlQueryStatement,
     parameters: &[Value],
@@ -1865,6 +1868,7 @@ fn attach_recursive_rows(
         .map_err(HawDBError::from_execution_error)
 }
 
+#[cfg_attr(not(target_arch = "wasm32"), stacksafe::stacksafe)]
 fn execute_body<'a, R: RelationalQueryStoreReader>(
     body: SqlQueryBody,
     parameters: &[Value],

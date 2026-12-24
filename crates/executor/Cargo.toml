@@ -21,6 +21,9 @@ hawdb-storage-contracts = { path = "../storage-contracts", version = "0.56.0" }
 [target.'cfg(not(all(target_arch = "wasm32", target_os = "unknown")))'.dependencies]
 fs2 = "0.4.3"
 
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+stacksafe = "1.0.3"
+
 [[bench]]
 name = "binding_batch_growth"
 harness = false

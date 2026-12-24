@@ -1391,6 +1391,7 @@ pub(super) fn plan_scalar_expression(
     plan_scalar_expression_with_columns(scope, &BTreeSet::new(), expression, parameters)
 }
 
+#[cfg_attr(not(target_arch = "wasm32"), stacksafe::stacksafe)]
 pub(super) fn plan_scalar_expression_with_columns(
     scope: &BTreeSet<String>,
     column_scope: &BTreeSet<String>,

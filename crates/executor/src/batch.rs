@@ -590,6 +590,7 @@ fn execute_binding_batches_inner(
     )
 }
 
+#[cfg_attr(not(target_arch = "wasm32"), stacksafe::stacksafe)]
 fn dispatch_batch_operator<D: BatchDispatch>(plan: &PhysicalPlan, dispatch: D) -> D::Output {
     match plan {
         PhysicalPlan::EmptyExec => dispatch.supported(stream_empty_batches),
@@ -1307,3 +1308,39 @@ fn dispatch_batch_operator<D: BatchDispatch>(plan: &PhysicalPlan, dispatch: D) -
 
 #[cfg(test)]
 pub(crate) mod tests;
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod stacksafe_tests {
+    use super::*;
+
+    #[test]
+    fn deep_filter_batch_dispatch_and_analysis_survive_256k_stack() {
+        const DEPTH: usize = 500;
+        let mut plan = PhysicalPlan::SeqNodeScan {
+            variable: "n".into(),
+            label: "Item".into(),
+        };
+        for _ in 0..DEPTH {
+            plan = PhysicalPlan::FilterExec {
+                predicate: Predicate::PropertyIsNotNull {
+                    variable: "n".into(),
+                    property: "id".into(),
+                },
+                input: Box::new(plan),
+            };
+        }
+        let handle = std::thread::Builder::new()
+            .stack_size(256 * 1024)
+            .spawn(move || {
+                assert!(BatchPlanRef::try_new(&plan).is_some());
+                let mut cur = Some(plan);
+                while let Some(node) = cur.take() {
+                    if let PhysicalPlan::FilterExec { input, .. } = node {
+                        cur = Some(*input);
+                    }
+                }
+            })
+            .unwrap();
+        handle.join().unwrap();
+    }
+}

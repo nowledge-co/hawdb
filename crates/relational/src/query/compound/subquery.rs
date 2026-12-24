@@ -541,6 +541,7 @@ pub(super) fn execute_select_with_subqueries<'a, R: RelationalQueryStoreReader>(
     Ok(output)
 }
 
+#[cfg_attr(not(target_arch = "wasm32"), stacksafe::stacksafe)]
 fn validate_subquery_shapes(
     predicate: &SqlSubqueryPredicate,
     owner: &SelectStatement,
@@ -593,6 +594,7 @@ fn validate_subquery_shapes(
     }
 }
 
+#[cfg_attr(not(target_arch = "wasm32"), stacksafe::stacksafe)]
 fn validate_nested_subquery_shapes(
     query: &SqlQueryStatement,
     parameters: &[Value],
@@ -610,6 +612,7 @@ fn validate_nested_subquery_shapes(
     validate_nested_body_shapes(&query.body, parameters, state, &local)
 }
 
+#[cfg_attr(not(target_arch = "wasm32"), stacksafe::stacksafe)]
 fn validate_nested_body_shapes(
     body: &SqlQueryBody,
     parameters: &[Value],
@@ -720,6 +723,7 @@ fn bind_outer_query_references(
     bind_outer_query_references_scoped(query, row, state, &CteScope::default(), &[])
 }
 
+#[cfg_attr(not(target_arch = "wasm32"), stacksafe::stacksafe)]
 fn bind_outer_query_references_scoped(
     query: &mut SqlQueryStatement,
     row: &super::super::BoundRow<'_>,
@@ -741,6 +745,7 @@ fn bind_outer_query_references_scoped(
     bind_outer_body_references(&mut query.body, row, state, &local, shadowing)
 }
 
+#[cfg_attr(not(target_arch = "wasm32"), stacksafe::stacksafe)]
 fn bind_outer_body_references(
     body: &mut SqlQueryBody,
     row: &super::super::BoundRow<'_>,
@@ -831,6 +836,7 @@ fn bind_outer_select_references(
 
 type LocalRelation<'a> = (String, String, RelationColumns<'a>);
 
+#[cfg_attr(not(target_arch = "wasm32"), stacksafe::stacksafe)]
 fn bind_outer_predicate_expressions(
     predicate: &mut SqlSubqueryPredicate,
     local: &[LocalRelation<'_>],

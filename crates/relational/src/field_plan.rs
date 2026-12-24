@@ -594,6 +594,7 @@ fn collect_subquery_correlation_columns(
     result
 }
 
+#[cfg_attr(not(target_arch = "wasm32"), stacksafe::stacksafe)]
 fn collect_query_correlation_columns(
     query: &SqlQueryStatement,
     outer: &[FieldBinding<'_>],
@@ -623,6 +624,7 @@ fn collect_query_correlation_columns(
     collect_body_correlation_columns(&query.body, outer, state, &local, ancestors, output)
 }
 
+#[cfg_attr(not(target_arch = "wasm32"), stacksafe::stacksafe)]
 fn collect_body_correlation_columns(
     body: &SqlQueryBody,
     outer: &[FieldBinding<'_>],
@@ -810,6 +812,7 @@ fn resolve_field_binding<'a>(
     Ok(first)
 }
 
+#[cfg_attr(not(target_arch = "wasm32"), stacksafe::stacksafe)]
 fn collect_expression_hydration_columns(
     expression: &SqlExpression,
     metadata_columns: &mut Vec<SqlColumnRef>,
