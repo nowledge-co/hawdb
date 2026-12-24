@@ -4078,3 +4078,129 @@ fn incremental_unique_validation_skips_unchanged_and_catches_conflicts_out_of_co
     }
     assert_eq!(outcomes_by_mode[0], outcomes_by_mode[1]);
 }
+
+#[test]
+fn create_property_descriptor_rejects_conflicting_redeclaration() {
+    let dir = std::env::temp_dir().join(format!(
+        "hawdb_prop_redeclare_test_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut catalog = Catalog::default();
+    let mut store = GraphStore::open(&dir, &mut catalog).unwrap();
+
+    let id = store
+        .create_property_descriptor(
+            &mut catalog,
+            TableKind::Node,
+            "Entity",
+            "score",
+            PropertyType::Float,
+            true,
+        )
+        .unwrap();
+    // Identical re-declaration is idempotent.
+    assert_eq!(
+        store
+            .create_property_descriptor(
+                &mut catalog,
+                TableKind::Node,
+                "Entity",
+                "score",
+                PropertyType::Float,
+                true,
+            )
+            .unwrap(),
+        id
+    );
+
+    // Conflicting type is rejected with both existing and requested definitions.
+    let type_err = store
+        .create_property_descriptor(
+            &mut catalog,
+            TableKind::Node,
+            "Entity",
+            "score",
+            PropertyType::Int,
+            true,
+        )
+        .unwrap_err();
+    assert!(
+        matches!(
+            &type_err,
+            HawDBError::Schema {
+                surface: hawdb_core::RelationalErrorSurface::Storage,
+                message,
+            } if message.contains("already declared as Float") && message.contains("requested Int")
+        ),
+        "unexpected type conflict error: {type_err:?}"
+    );
+
+    // Conflicting nullability is rejected with both existing and requested definitions.
+    let null_err = store
+        .create_property_descriptor(
+            &mut catalog,
+            TableKind::Node,
+            "Entity",
+            "score",
+            PropertyType::Float,
+            false,
+        )
+        .unwrap_err();
+    assert!(
+        matches!(
+            &null_err,
+            HawDBError::Schema {
+                surface: hawdb_core::RelationalErrorSurface::Storage,
+                message,
+            } if message.contains("already declared as Float") && message.contains("requested Float NOT NULL")
+        ),
+        "unexpected nullability conflict error: {null_err:?}"
+    );
+
+    // Re-declaring a property with a DEFAULT without specifying that default conflicts.
+    let table_id = catalog.get_or_create_table(TableKind::Node, "Entity");
+    catalog.get_or_create_property_with_default(
+        table_id,
+        "status",
+        PropertyType::String,
+        true,
+        Some(hawdb_core::DeclaredPropertyDefault::declare(
+            hawdb_core::PropertyDefault::Value(Value::String("active".to_string())),
+        )),
+        hawdb_core::SchemaObjectState::Public,
+    );
+    let default_err = store
+        .create_property_descriptor(
+            &mut catalog,
+            TableKind::Node,
+            "Entity",
+            "status",
+            PropertyType::String,
+            true,
+        )
+        .unwrap_err();
+    assert!(
+        matches!(
+            &default_err,
+            HawDBError::Schema {
+                surface: hawdb_core::RelationalErrorSurface::Storage,
+                message,
+            } if message.contains("already declared as String DEFAULT String(\"active\")")
+                && message.contains("requested String")
+        ),
+        "unexpected default conflict error: {default_err:?}"
+    );
+
+    let descriptor = catalog.property_descriptor(id).unwrap();
+    assert_eq!(descriptor.value_type, PropertyType::Float);
+    assert!(descriptor.nullable);
+    assert_eq!(descriptor.default, None);
+
+    drop(store);
+    let _ = std::fs::remove_dir_all(&dir);
+}

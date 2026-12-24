@@ -136,6 +136,17 @@ impl GraphStore {
     ) -> Result<PropertyId> {
         let table_id = ensure_table_descriptor(catalog, table_kind, table);
         if let Some(id) = catalog.property_descriptor_id(table_id, property) {
+            if let Some(existing) = catalog.property_descriptor(id) {
+                ensure_property_declaration_matches(
+                    table,
+                    property,
+                    existing,
+                    value_type,
+                    nullable,
+                    None,
+                    "create_property_descriptor",
+                )?;
+            }
             return Ok(id);
         }
         let (ops, declared, state) = property_declaration_ops(
