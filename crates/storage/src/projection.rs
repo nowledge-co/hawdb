@@ -241,6 +241,18 @@ pub fn projection_document_id_for_relationship(
     )
 }
 
+/// Use identical scalar validation for document creation, deletion and snapshot rebind.
+#[doc(hidden)]
+pub fn relationship_projection_scalar_id(value: &Value) -> Option<String> {
+    match value {
+        Value::Null | Value::List(_) | Value::Map(_) | Value::Vector(_) | Value::Binary(_) => None,
+        _ => {
+            let s = projection_value_to_string(value);
+            (!s.trim().is_empty() && !s.chars().any(char::is_control)).then_some(s)
+        }
+    }
+}
+
 /// Builds `relationship:<rel_type>:<external_id>` from `properties["id"]` or
 /// an explicit `stable_id` mapping. Rejects empty, whitespace-only, or
 /// control-character segments and `:` inside `rel_type`. Returns `None` when
@@ -256,21 +268,10 @@ pub fn projection_document_id_for_rel_type_and_properties(
     {
         return None;
     }
-    let scalar_id = |value: &Value| -> Option<String> {
-        match value {
-            Value::Null | Value::List(_) | Value::Map(_) | Value::Vector(_) | Value::Binary(_) => {
-                None
-            }
-            _ => {
-                let s = projection_value_to_string(value);
-                (!s.trim().is_empty() && !s.chars().any(char::is_control)).then_some(s)
-            }
-        }
-    };
     let external_id = properties
         .get("id")
-        .and_then(scalar_id)
-        .or_else(|| stable_id.and_then(scalar_id))?;
+        .and_then(relationship_projection_scalar_id)
+        .or_else(|| stable_id.and_then(relationship_projection_scalar_id))?;
     Some(format!("relationship:{rel_type}:{external_id}"))
 }
 

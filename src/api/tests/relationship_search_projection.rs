@@ -364,6 +364,10 @@ fn relationship_document_builder_and_interval_overlaps_filter() {
     index.upsert(submin_doc).unwrap();
     index.upsert(ext_doc).unwrap();
 
+    assert_eq!(index.document_count(), 4);
+    if !cfg!(feature = "full-text-search") {
+        return;
+    }
     let submin_hits = index
         .search_with_typed_options(
             "pg timestamptz",
@@ -1826,12 +1830,20 @@ fn registered_consumer_replays_relationship_feed_uuid_delete_endpoint_rename_and
         );
 
         // Initial projection contains both w1 and the UUID-only edge.
-        let initial_hits = search_text(&consumer, "works");
-        let initial_ids: BTreeSet<_> = initial_hits.hits.iter().map(|h| h.id.clone()).collect();
-        assert_eq!(
-            initial_ids,
-            BTreeSet::from(["relationship:WORKS_AT:w1".to_string(), uuid_doc_id.clone()])
-        );
+        assert!(consumer
+            .projection()
+            .index()
+            .unwrap()
+            .document(&uuid_doc_id)
+            .is_some());
+        if cfg!(feature = "full-text-search") {
+            let initial_hits = search_text(&consumer, "works");
+            let initial_ids: BTreeSet<_> = initial_hits.hits.iter().map(|h| h.id.clone()).collect();
+            assert_eq!(
+                initial_ids,
+                BTreeSet::from(["relationship:WORKS_AT:w1".to_string(), uuid_doc_id.clone()])
+            );
+        }
 
         // 2. Deleting the edge identified only by its persisted UUID emits a delete event
         //    and retracts its projected document through the registered consumer.
@@ -1881,34 +1893,43 @@ fn registered_consumer_replays_relationship_feed_uuid_delete_endpoint_rename_and
         run_catch_up(&mut db, &mut consumer, &def);
 
         // Consumer now has w1 and w2 with updated endpoint IDs, and no longer has the deleted UUID edge.
-        let after_hits = search_text(&consumer, "alice-v2");
-        let after_ids: BTreeSet<_> = after_hits.hits.iter().map(|h| h.id.clone()).collect();
-        assert_eq!(
-            after_ids,
-            BTreeSet::from([
-                "relationship:WORKS_AT:w1".to_string(),
-                "relationship:WORKS_AT:w2".to_string(),
-            ])
-        );
-        for hit in &after_hits.hits {
-            assert_eq!(hit.source_id.as_deref(), Some("alice-v2"));
+        let index = consumer.projection().index().unwrap();
+        assert!(index.document(&uuid_doc_id).is_none());
+        for id in ["relationship:WORKS_AT:w1", "relationship:WORKS_AT:w2"] {
+            let doc = index.document(id).unwrap();
+            assert_eq!(doc.metadata["source_id"], "alice-v2");
+            assert_eq!(doc.metadata["target_external_id"], "acme-v2");
         }
-        // Rebinding published consumer hits against the canonical snapshot succeeds with 0 stale drops.
-        {
-            let mut tx = db.begin_read_transaction().unwrap();
-            let rebound = tx
-                .rebind_relationship_search_hits(&after_hits.hits, None, 10)
-                .unwrap();
-            assert_eq!(rebound.hits.len(), 2);
-            assert_eq!(rebound.report.dropped_stale_metadata, 0);
-            for entry in &rebound.hits {
-                assert_eq!(entry.source_external_id.as_deref(), Some("alice-v2"));
-                assert_eq!(entry.target_external_id.as_deref(), Some("acme-v2"));
+        if cfg!(feature = "full-text-search") {
+            let after_hits = search_text(&consumer, "alice-v2");
+            let after_ids: BTreeSet<_> = after_hits.hits.iter().map(|h| h.id.clone()).collect();
+            assert_eq!(
+                after_ids,
+                BTreeSet::from([
+                    "relationship:WORKS_AT:w1".to_string(),
+                    "relationship:WORKS_AT:w2".to_string(),
+                ])
+            );
+            for hit in &after_hits.hits {
+                assert_eq!(hit.source_id.as_deref(), Some("alice-v2"));
             }
+            // Rebinding published consumer hits against the canonical snapshot succeeds with 0 stale drops.
+            {
+                let mut tx = db.begin_read_transaction().unwrap();
+                let rebound = tx
+                    .rebind_relationship_search_hits(&after_hits.hits, None, 10)
+                    .unwrap();
+                assert_eq!(rebound.hits.len(), 2);
+                assert_eq!(rebound.report.dropped_stale_metadata, 0);
+                for entry in &rebound.hits {
+                    assert_eq!(entry.source_external_id.as_deref(), Some("alice-v2"));
+                    assert_eq!(entry.target_external_id.as_deref(), Some("acme-v2"));
+                }
+            }
+            // Deleted UUID edge is absent from the consumer.
+            let advisor_hits = search_text(&consumer, "advisor");
+            assert!(advisor_hits.hits.is_empty());
         }
-        // Deleted UUID edge is absent from the consumer.
-        let advisor_hits = search_text(&consumer, "advisor");
-        assert!(advisor_hits.hits.is_empty());
 
         // 4. Checkpoint so relationships live in the canonical base / out-of-core
         //    adjacency, then rename an endpoint (`id` and separately `name`) and verify catch-up + coverage.
@@ -1919,10 +1940,18 @@ fn registered_consumer_replays_relationship_feed_uuid_delete_endpoint_rename_and
         db.query("MATCH (p:Person {id: 'alice-v3'}) SET p.name = 'Alicia'")
             .unwrap();
         run_catch_up(&mut db, &mut consumer, &def);
-        let post_ckpt_hits = search_text(&consumer, "Alicia");
-        assert_eq!(post_ckpt_hits.hits.len(), 2);
-        for hit in &post_ckpt_hits.hits {
-            assert_eq!(hit.source_id.as_deref(), Some("alice-v3"));
+        let index = consumer.projection().index().unwrap();
+        assert!(index
+            .document("relationship:WORKS_AT:w2")
+            .unwrap()
+            .content
+            .contains("Alicia"));
+        if cfg!(feature = "full-text-search") {
+            let post_ckpt_hits = search_text(&consumer, "Alicia");
+            assert_eq!(post_ckpt_hits.hits.len(), 2);
+            for hit in &post_ckpt_hits.hits {
+                assert_eq!(hit.source_id.as_deref(), Some("alice-v3"));
+            }
         }
 
         // 5. Verify PreparedRead for `WHERE id(r) = $id` tracks the relationship
@@ -1970,23 +1999,81 @@ fn registered_consumer_replays_relationship_feed_uuid_delete_endpoint_rename_and
         db.query("MATCH ()-[r:WORKS_AT {id: 'w1'}]->() DELETE r")
             .unwrap();
         run_catch_up(&mut db, &mut consumer, &def);
-        let final_hits = search_text(&consumer, "works");
-        let final_ids: Vec<_> = final_hits.hits.iter().map(|h| h.id.as_str()).collect();
-        assert_eq!(final_ids, vec!["relationship:WORKS_AT:w2"]);
-        let final_rebound = {
-            let mut tx = db.begin_read_transaction().unwrap();
-            tx.rebind_relationship_search_hits(&final_hits.hits, None, 10)
-                .unwrap()
-        };
-        assert_eq!(final_rebound.hits.len(), 1);
-        assert_eq!(
-            final_rebound.hits[0].source_external_id.as_deref(),
-            Some("alice-v3")
-        );
-        assert_eq!(
-            final_rebound.hits[0].target_external_id.as_deref(),
-            Some("acme-v3")
-        );
+        let index = consumer.projection().index().unwrap();
+        assert!(index.document("relationship:WORKS_AT:w1").is_none());
+        let remaining = index.document("relationship:WORKS_AT:w2").unwrap();
+        assert_eq!(remaining.metadata["source_id"], "alice-v3");
+        assert_eq!(remaining.metadata["target_external_id"], "acme-v3");
+        if cfg!(feature = "full-text-search") {
+            let final_hits = search_text(&consumer, "works");
+            let final_ids: Vec<_> = final_hits.hits.iter().map(|h| h.id.as_str()).collect();
+            assert_eq!(final_ids, vec!["relationship:WORKS_AT:w2"]);
+            let final_rebound = {
+                let mut tx = db.begin_read_transaction().unwrap();
+                tx.rebind_relationship_search_hits(&final_hits.hits, None, 10)
+                    .unwrap()
+            };
+            assert_eq!(final_rebound.hits.len(), 1);
+            assert_eq!(
+                final_rebound.hits[0].source_external_id.as_deref(),
+                Some("alice-v3")
+            );
+            assert_eq!(
+                final_rebound.hits[0].target_external_id.as_deref(),
+                Some("acme-v3")
+            );
+        }
     }
     let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn relationship_rebind_uses_stable_uuid_when_property_id_contains_control_characters() {
+    let mut db = Database::new();
+    db.query_with_params(
+        "CREATE (:Entity {id: 'a'})-[:LINKS {id: $id}]->(:Entity {id: 'b'})",
+        &BTreeMap::from([("id".into(), Value::String("invalid\nid".into()))]),
+    )
+    .unwrap();
+    let uuid = hawdb_core::Uuid::from_bytes([0x42; 16]);
+    let document = {
+        let mut runtime = db.runtime.get_mut().unwrap();
+        let edge = runtime
+            .store
+            .relationship_records_owned()
+            .next()
+            .unwrap()
+            .unwrap();
+        let mut mapping = hawdb_storage::projection::StoreStableIdMapping::default();
+        mapping
+            .relationship_stable_ids
+            .insert(edge.id, Value::Uuid(uuid));
+        runtime.store.replace_stable_id_mapping(mapping).unwrap();
+        build_relationship_search_document(
+            "LINKS",
+            &edge.properties,
+            Some(&Value::Uuid(uuid)),
+            RelationshipEndpoints::default(),
+            "edge",
+            "a links b",
+            None,
+        )
+        .unwrap()
+    };
+    assert_eq!(document.id, format!("relationship:LINKS:{uuid}"));
+    let mut tx = db.begin_read_transaction().unwrap();
+    let result = tx
+        .rebind_relationship_search_hits(
+            &[fake_hit(
+                &document.id,
+                Some("relationship"),
+                Some(&uuid.to_string()),
+                Some("a"),
+            )],
+            None,
+            1,
+        )
+        .unwrap();
+    assert_eq!(result.hits.len(), 1);
+    assert_eq!(result.hits[0].external_id, uuid.to_string());
 }

@@ -310,11 +310,9 @@ impl DatabaseReadTransaction {
                     let ext_id = record
                         .properties
                         .get("id")
-                        .and_then(scalar_or_temporal_string)
-                        .filter(|id| !id.trim().is_empty())
+                        .and_then(hawdb_storage::projection::relationship_projection_scalar_id)
                         .or_else(|| match self.store.lookup_relationship_stable_id(record.id) {
-                            Ok(Some(value)) => scalar_or_temporal_string(&value)
-                                .filter(|id| !id.trim().is_empty()),
+                            Ok(Some(value)) => hawdb_storage::projection::relationship_projection_scalar_id(&value),
                             Ok(None) => None,
                             Err(error) => {
                                 stopped_error = Some(error);
