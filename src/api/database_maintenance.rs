@@ -1893,31 +1893,50 @@ impl Database {
 
     pub fn storage_checkpoint_background_work_plan(
         &self,
+        hint: BackgroundWorkHint,
+    ) -> Result<Option<BackgroundWorkPlan>> {
+        let policy = *self.local_qos_scheduler().policy();
+        self.storage_checkpoint_background_work_plan_for(&policy, hint)
+    }
+
+    /// A storage checkpoint is one whole-store durability pass whose cost is
+    /// bounded by the store's dirty delta and checkpoint working-memory floor,
+    /// not by the per-task operation cap meant for incremental background
+    /// units. Its QoS charge is therefore the estimated operation count
+    /// clamped to `policy`'s per-task cap: a small store is charged its real
+    /// count, a large store one full task slot. Background enablement, the
+    /// total and per-class budgets, and stricter host limits still apply
+    /// (#2034, mirroring #2031).
+    fn storage_checkpoint_background_work_plan_for(
+        &self,
+        policy: &LocalQosPolicy,
         mut hint: BackgroundWorkHint,
     ) -> Result<Option<BackgroundWorkPlan>> {
-        Ok({
-            if self.config.read_only {
-                return Ok(None);
-            }
-            let pressure = self.storage_pressure_snapshot()?;
-            if !pressure.recommends_checkpoint() {
-                return Ok(None);
-            }
-            hint.recent_delta_operations = hint
-                .recent_delta_operations
-                .max(self.runtime.get()?.store.checkpoint_estimated_operations());
-            hint.source_graph_commit_lag = hint.source_graph_commit_lag.max(
-                pressure
-                    .current_commit_epoch
-                    .saturating_sub(pressure.checkpoint_commit_epoch),
-            );
-            hint.staleness_millis = hint.staleness_millis.max(pressure.wal_age_millis);
-            Some(BackgroundWorkPlan::background(
-                WorkClass::Mutation,
-                self.runtime.get()?.store.checkpoint_estimated_operations(),
-                hint,
-            ))
-        })
+        if self.config.read_only {
+            return Ok(None);
+        }
+        let pressure = self.storage_pressure_snapshot()?;
+        if !pressure.recommends_checkpoint() {
+            return Ok(None);
+        }
+        let estimated_operations = self.runtime.get()?.store.checkpoint_estimated_operations();
+        hint.recent_delta_operations = hint.recent_delta_operations.max(estimated_operations);
+        hint.source_graph_commit_lag = hint.source_graph_commit_lag.max(
+            pressure
+                .current_commit_epoch
+                .saturating_sub(pressure.checkpoint_commit_epoch),
+        );
+        hint.staleness_millis = hint.staleness_millis.max(pressure.wal_age_millis);
+        let charged_operations = policy
+            .max_background_operations
+            .map_or(estimated_operations, |cap| {
+                estimated_operations.min(cap.max(1))
+            });
+        Ok(Some(BackgroundWorkPlan::background(
+            WorkClass::Mutation,
+            charged_operations,
+            hint,
+        )))
     }
 
     /// Attempts pressure-triggered checkpoint work under the supplied background
@@ -1929,7 +1948,7 @@ impl Database {
         hint: BackgroundWorkHint,
     ) -> Result<()> {
         self.ensure_runtime_capability(hawdb_core::RuntimeCapability::BackgroundMaintenance)?;
-        let Some(plan) = self.storage_checkpoint_background_work_plan(hint)? else {
+        let Some(plan) = self.storage_checkpoint_background_work_plan_for(policy, hint)? else {
             return Ok(());
         };
         policy.admit_or_refuse(state, &plan.request)?;
@@ -1940,10 +1959,12 @@ impl Database {
     /// scheduler. For an explicit App-triggered checkpoint, use [`Self::checkpoint`].
     pub fn checkpoint_scheduled_background(&mut self, hint: BackgroundWorkHint) -> Result<()> {
         self.ensure_runtime_capability(hawdb_core::RuntimeCapability::BackgroundMaintenance)?;
-        let Some(plan) = self.storage_checkpoint_background_work_plan(hint)? else {
+        let scheduler = self.local_qos_scheduler_for_work();
+        let Some(plan) =
+            self.storage_checkpoint_background_work_plan_for(scheduler.policy(), hint)?
+        else {
             return Ok(());
         };
-        let scheduler = self.local_qos_scheduler_for_work();
         let permit = scheduler.try_start_or_refuse(plan.request)?;
         let result = self.checkpoint();
         permit.finish_with_outcome(result.is_ok());
@@ -2481,12 +2502,22 @@ impl Database {
         search_index: Option<&SearchIndex>,
         options: BackgroundMaintenanceOptions,
     ) -> Result<Vec<BackgroundMaintenanceCandidate>> {
+        let policy = *self.local_qos_scheduler().policy();
+        self.background_maintenance_candidates_for(search_index, &policy, options)
+    }
+
+    fn background_maintenance_candidates_for(
+        &self,
+        search_index: Option<&SearchIndex>,
+        policy: &LocalQosPolicy,
+        options: BackgroundMaintenanceOptions,
+    ) -> Result<Vec<BackgroundMaintenanceCandidate>> {
         Ok({
             let mut candidates = Vec::new();
 
             if options.include_storage_checkpoint
                 && let Some(plan) =
-                    self.storage_checkpoint_background_work_plan(options.hint.clone())?
+                    self.storage_checkpoint_background_work_plan_for(policy, options.hint.clone())?
             {
                 candidates.push(BackgroundMaintenanceCandidate::new(
                     BackgroundMaintenanceKind::StorageCheckpoint,
@@ -2653,7 +2684,8 @@ impl Database {
         options: BackgroundMaintenanceOptions,
     ) -> Result<Vec<RankedBackgroundMaintenance>> {
         Ok({
-            let candidates = self.background_maintenance_candidates(search_index, options)?;
+            let candidates =
+                self.background_maintenance_candidates_for(search_index, policy, options)?;
             let plans = candidates
                 .iter()
                 .map(|candidate| candidate.plan.clone())
