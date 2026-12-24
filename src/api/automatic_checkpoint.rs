@@ -458,7 +458,9 @@ pub(super) struct Control {
 /// caller's task. Its cancellation or deadline stops any wait with its own
 /// typed `RuntimeTaskStopped`, never `BranchBusy`; its wait deadline
 /// ([`RuntimeTaskContext::wait_deadline`]) also shortens the bounded
-/// capacity waits when it is earlier than their own limit (#1933).
+/// capacity waits when it is earlier than their own limit (#1933), and
+/// bounds non-capacity publication fences alongside the default
+/// [`HEADROOM_DRAIN_WAIT_LIMIT`] (#2104).
 #[derive(Clone, Copy, Default)]
 pub(super) struct FrontendWait<'a> {
     task: Option<&'a RuntimeTaskContext>,
@@ -484,6 +486,14 @@ impl<'a> FrontendWait<'a> {
 
     fn task_deadline(&self) -> Option<hawdb_core::time::Instant> {
         self.task.and_then(RuntimeTaskContext::deadline)
+    }
+
+    fn is_unbounded(&self) -> bool {
+        matches!(
+            self.task
+                .and_then(RuntimeTaskContext::explicit_admission_wait),
+            Some(hawdb_core::RuntimeAdmissionWait::Unbounded)
+        )
     }
 
     /// Registers `control` to be woken when the caller's task is cancelled,
@@ -1071,6 +1081,13 @@ impl Control {
         // Real time, unlike the policy clock: when the bounded capacity wait
         // began, for the `waited` of its busy result.
         let mut capacity_started = None;
+        // Real time, unlike the policy clock: when a non-capacity publication
+        // fence wait began and its default bound (#2104), aligned with
+        // `HeadroomDrainWait` (caller wait deadline, unbounded only when
+        // explicitly requested without a task deadline, else
+        // `HEADROOM_DRAIN_WAIT_LIMIT`).
+        let mut fence_started = None;
+        let mut fence_deadline = None;
         let caller_deadline = wait.caller_deadline();
         let task_deadline = wait.task_deadline();
         // Expires a bounded capacity wait at the caller's own earlier
@@ -1254,6 +1271,34 @@ impl Control {
                 }
                 break;
             }
+            let waits_for_fence = must_fence && !waits_for_capacity && rearm_remaining.is_none();
+            let fence_limit = if waits_for_fence {
+                let started = *fence_started.get_or_insert_with(hawdb_core::time::Instant::now);
+                let limit = wait.bound.or(caller_deadline).or_else(|| {
+                    (!wait.is_unbounded()).then(|| {
+                        *fence_deadline.get_or_insert_with(|| {
+                            started
+                                .checked_add(HEADROOM_DRAIN_WAIT_LIMIT)
+                                .unwrap_or(started)
+                        })
+                    })
+                });
+                if let Some(limit) = limit
+                    && hawdb_core::time::Instant::now() >= limit
+                {
+                    self.ensure_healthy()?;
+                    // A task's own deadline reports `RuntimeTaskStopped`, not
+                    // `BranchBusy`.
+                    wait.check()?;
+                    return Err(HawDBError::branch_busy_after(
+                        AUTOMATIC_CHECKPOINT_CAPACITY,
+                        Some(started.elapsed()),
+                    ));
+                }
+                limit
+            } else {
+                None
+            };
             if !notified_owner {
                 // Entering pressure backoff requests an attempt immediately.
                 // The owner and this predicate share the mutex, so the wake
@@ -1285,14 +1330,18 @@ impl Control {
             };
             // The caller's deadlines are real time, even under a frozen
             // policy clock: a capacity or re-arm wait ends at its wait
-            // deadline, and every other fence at its task deadline, where the
-            // check above stops it.
-            let caller_limit =
-                if must_fence && (capacity_remaining.is_some() || rearm_remaining.is_some()) {
+            // deadline, a non-capacity publication fence ends at `fence_limit`
+            // (aligned with `HeadroomDrainWait`, #2104), and every other wait
+            // at its task deadline, where the check above stops it.
+            let caller_limit = if must_fence {
+                if capacity_remaining.is_some() || rearm_remaining.is_some() {
                     caller_deadline
                 } else {
-                    task_deadline
-                };
+                    fence_limit
+                }
+            } else {
+                task_deadline
+            };
             let caller_limit = match (caller_limit, wait.bound) {
                 (Some(limit), Some(bound)) => Some(limit.min(bound)),
                 (limit, bound) => limit.or(bound),
