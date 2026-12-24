@@ -112,6 +112,19 @@ impl MutationRunBudget {
         Ok(())
     }
 
+    pub(super) const fn limit(&self) -> u64 {
+        self.limit
+    }
+
+    pub(super) fn admit_existing_run(
+        &mut self,
+        open_working_bytes: u64,
+        retained_bytes: u64,
+    ) -> Result<()> {
+        self.check(open_working_bytes)?;
+        self.retain(retained_bytes)
+    }
+
     fn retain(&mut self, additional: u64) -> Result<()> {
         self.retained = self.check(additional)?;
         Ok(())
@@ -939,23 +952,27 @@ impl SearchMutationRun {
     }
 }
 
-pub(super) fn run_targets_any_segment(
+#[derive(Debug, Clone, Copy)]
+pub(super) struct RebasedRunInspection {
+    pub(super) targets_selected: bool,
+    pub(super) open_working_bytes: u64,
+    pub(super) retained_bytes: u64,
+}
+
+pub(super) fn inspect_rebased_run(
     root: &Path,
     manifest: &SearchOutOfCoreMutationRunManifest,
     selected_segment_ids: &BTreeSet<u64>,
     memory: &crate::build_memory::BuildMemory,
     task: &hawdb_core::RuntimeTaskContext,
-) -> Result<bool> {
-    if selected_segment_ids.is_empty() {
-        return Ok(false);
-    }
+) -> Result<RebasedRunInspection> {
     let io = super::generation_writer::io::GenerationIo::new(memory, task);
     let path = io.path(root, Path::new(&manifest.file))?;
     let file = io.native(&[&path], || hawdb_storage::file_io::File::open(&path))??;
     let scalar = streaming::preflight(&file, manifest)?;
-    let working_bytes =
-        usize::try_from(streaming::working_bytes(manifest.entry_count, scalar)?.max(8192))
-            .map_err(|_| HawDBError::Storage("search mutation-run budget exceeds usize".into()))?;
+    let open_working_bytes = streaming::working_bytes(manifest.entry_count, scalar)?;
+    let working_bytes = usize::try_from(open_working_bytes.max(8192))
+        .map_err(|_| HawDBError::Storage("search mutation-run budget exceeds usize".into()))?;
     let _lease = memory.spool.reserve(working_bytes)?;
     let file = terms::TermFile::new(file, Some(memory))?;
     let envelope = streaming::decode(file, manifest, scalar)?;
@@ -966,11 +983,27 @@ pub(super) fn run_targets_any_segment(
             "search mutation-run envelope checksum mismatch".to_string(),
         ));
     }
-    Ok(envelope
-        .body
-        .entries
-        .iter()
-        .any(|entry| selected_segment_ids.contains(&entry.target_segment_id)))
+    let targets_selected = !selected_segment_ids.is_empty()
+        && envelope
+            .body
+            .entries
+            .iter()
+            .any(|entry| selected_segment_ids.contains(&entry.target_segment_id));
+    let retained_bytes = add(
+        add(
+            envelope.body.retained_capacity()?,
+            (std::mem::size_of::<terms::TermFile>() + 2 * std::mem::size_of::<usize>()) as u64,
+        )?,
+        multiply(
+            envelope.body.entries.len() as u64,
+            crate::build_memory::SET_ENTRY_BYTES,
+        )?,
+    )?;
+    Ok(RebasedRunInspection {
+        targets_selected,
+        open_working_bytes,
+        retained_bytes,
+    })
 }
 
 pub(super) fn validate_closure(

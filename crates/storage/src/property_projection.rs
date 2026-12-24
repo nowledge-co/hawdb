@@ -1450,9 +1450,11 @@ impl PersistentPropertyProjectionWriter {
             return Ok(None);
         }
         let max_entries = self.config.max_generated_entries.get();
+        let max_key_bytes = self.config.max_index_key_bytes.get();
         let mut reusable_indices = BTreeSet::new();
         let mut has_non_empty_blocks = false;
         let mut total_entries = 0u64;
+        let mut prev_file: Option<File> = None;
         for (def_idx, definition) in definitions.iter().enumerate() {
             let unit = work.start_unit()?;
             let key = (
@@ -1479,9 +1481,7 @@ impl PersistentPropertyProjectionWriter {
                 .saturating_add(definition.property.len() as u64)
                 .saturating_add(4);
             let hard_max = self.config.target_block_bytes.get().max(
-                self.config
-                    .max_index_key_bytes
-                    .get()
+                max_key_bytes
                     .saturating_add(header_bytes)
                     .saturating_add(16),
             );
@@ -1508,7 +1508,31 @@ impl PersistentPropertyProjectionWriter {
                                 entry_key,
                                 entry_value,
                             )?;
-                        if block.length.get() < 24 || block.length.get() > hard_max {
+                        if block.length.get() < 24
+                            || block.length.get() > hard_max
+                            || encoded_standalone_value_len(&block.min_key)? > max_key_bytes
+                            || encoded_standalone_value_len(&block.max_key)? > max_key_bytes
+                        {
+                            compatible = false;
+                            unit.finish();
+                            return Ok(GraphDescriptorTreeScanControl::Stop);
+                        }
+                        let max_possible_key_len = block
+                            .length
+                            .get()
+                            .saturating_sub(header_bytes)
+                            .saturating_sub(u64::from(block.entry_count).saturating_mul(12));
+                        if block.entry_count > 2
+                            && max_possible_key_len > max_key_bytes
+                            && !reuse_block_keys_within_limit(
+                                &mut prev_file,
+                                reuse.previous,
+                                &block,
+                                header_bytes,
+                                max_key_bytes,
+                                work,
+                            )?
+                        {
                             compatible = false;
                             unit.finish();
                             return Ok(GraphDescriptorTreeScanControl::Stop);
@@ -1541,7 +1565,13 @@ impl PersistentPropertyProjectionWriter {
             if let Some(error) = scan_error {
                 return Err(error);
             }
-            scan_result?;
+            match scan_result {
+                Ok(_) => {}
+                Err(GraphDescriptorTreeError::Admission(_)) => {
+                    compatible = false;
+                }
+                Err(error) => return Err(error.into()),
+            }
             if compatible {
                 total_entries = running_entries;
                 has_non_empty_blocks |= def_has_blocks;
@@ -1559,7 +1589,61 @@ impl PersistentPropertyProjectionWriter {
             }))
         }
     }
+}
 
+fn reuse_block_keys_within_limit(
+    prev_file: &mut Option<File>,
+    previous: &PersistentPropertyProjectionReader,
+    block: &PersistentPropertyProjectionBlockDescriptor,
+    header_bytes: u64,
+    max_key_bytes: u64,
+    work: &CheckpointWorkContext,
+) -> Result<bool, PersistentPropertyProjectionError> {
+    if prev_file.is_none() {
+        *prev_file = Some(File::open(&previous.path)?);
+    }
+    let file = prev_file.as_mut().expect("previous projection file opened");
+    let encoded = {
+        let _wave = work.io_wave()?;
+        read_projection_block_uncached(file, block, previous.max_block_bytes)?
+    };
+    let mut cursor = usize::try_from(header_bytes).map_err(|_| {
+        PersistentPropertyProjectionError::Corrupt(
+            "property projection block header size overflows usize".to_string(),
+        )
+    })?;
+    if cursor > encoded.len() {
+        return Ok(false);
+    }
+    for _ in 0..block.entry_count {
+        let Some(len_end) = cursor.checked_add(4) else {
+            return Ok(false);
+        };
+        if len_end > encoded.len() {
+            return Ok(false);
+        }
+        let value_len = u64::from(u32::from_le_bytes(
+            encoded[cursor..len_end].try_into().expect("u32"),
+        ));
+        if value_len > max_key_bytes {
+            return Ok(false);
+        }
+        let Some(next) = usize::try_from(value_len)
+            .ok()
+            .and_then(|len| len_end.checked_add(len))
+            .and_then(|end| end.checked_add(8))
+        else {
+            return Ok(false);
+        };
+        if next > encoded.len() {
+            return Ok(false);
+        }
+        cursor = next;
+    }
+    Ok(cursor == encoded.len())
+}
+
+impl PersistentPropertyProjectionWriter {
     #[allow(clippy::too_many_arguments)]
     fn write_fallible_inner<N, T>(
         &self,

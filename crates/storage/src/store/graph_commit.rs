@@ -4070,9 +4070,61 @@ fn collect_version_writes(
 struct RelationalVersionTable {
     columns: usize,
     primary_positions: Vec<usize>,
-    unique_indexes: Vec<(String, Vec<usize>)>,
+    unique_indexes: Vec<(
+        String,
+        Vec<usize>,
+        Option<hawdb_storage::relational::RelationalPredicate>,
+    )>,
     cross_row_constraints: bool,
     preserves_constraint_keys: bool,
+}
+
+fn relational_numeric_expression_references_column(
+    expression: &hawdb_storage::relational::RelationalNumericExpression,
+    column: &str,
+) -> bool {
+    use hawdb_storage::relational::RelationalNumericExpression;
+    match expression {
+        RelationalNumericExpression::Value(_) => false,
+        RelationalNumericExpression::Column(name) => name == column,
+        RelationalNumericExpression::Binary { left, right, .. } => {
+            relational_numeric_expression_references_column(left, column)
+                || relational_numeric_expression_references_column(right, column)
+        }
+        RelationalNumericExpression::Negate(inner)
+        | RelationalNumericExpression::Cast {
+            expression: inner, ..
+        } => relational_numeric_expression_references_column(inner, column),
+    }
+}
+
+fn relational_predicate_references_column(
+    predicate: &hawdb_storage::relational::RelationalPredicate,
+    column: &str,
+) -> bool {
+    use hawdb_storage::relational::RelationalPredicate;
+    match predicate {
+        RelationalPredicate::NumericCompare { left, right, .. } => {
+            relational_numeric_expression_references_column(left, column)
+                || relational_numeric_expression_references_column(right, column)
+        }
+        RelationalPredicate::NumericIsNull { expression, .. } => {
+            relational_numeric_expression_references_column(expression, column)
+        }
+        RelationalPredicate::RowCompare { fields, .. } => fields.iter().any(|field| {
+            relational_predicate_references_column(&field.equality, column)
+                || field.ordering.as_ref().is_some_and(|ordering| {
+                    relational_predicate_references_column(ordering, column)
+                })
+        }),
+        RelationalPredicate::And(left, right) | RelationalPredicate::Or(left, right) => {
+            relational_predicate_references_column(left, column)
+                || relational_predicate_references_column(right, column)
+        }
+        RelationalPredicate::Not(inner) => relational_predicate_references_column(inner, column),
+        RelationalPredicate::Compare { column: name, .. }
+        | RelationalPredicate::IsNull { column: name, .. } => name == column,
+    }
 }
 
 // An equality under only AND ancestors is necessary for a row to match.
@@ -4180,10 +4232,13 @@ fn collect_relational_version_writes(
                             .unique_constraints
                             .iter()
                             .any(|columns| columns.contains(column))
-                        && !schema
-                            .indexes
-                            .iter()
-                            .any(|index| index.unique && index.columns.contains(column))
+                        && !schema.indexes.iter().any(|index| {
+                            index.unique
+                                && (index.columns.contains(column)
+                                    || index.predicate.as_ref().is_some_and(|predicate| {
+                                        relational_predicate_references_column(predicate, column)
+                                    }))
+                        })
                         && !schema
                             .foreign_keys
                             .iter()
@@ -4214,15 +4269,17 @@ fn collect_relational_version_writes(
                 .unique_constraints
                 .iter()
                 .enumerate()
-                .map(|(ordinal, columns)| (relational_unique_index_name(ordinal), columns))
+                .map(|(ordinal, columns)| (relational_unique_index_name(ordinal), columns, None))
                 .chain(
                     schema
                         .indexes
                         .iter()
                         .filter(|index| index.unique)
-                        .map(|index| (index.name.clone(), &index.columns)),
+                        .map(|index| {
+                            (index.name.clone(), &index.columns, index.predicate.as_ref())
+                        }),
                 );
-            for (name, columns) in unique_columns {
+            for (name, columns, predicate) in unique_columns {
                 let Some(positions) = columns
                     .iter()
                     .map(|column| schema.column_position(column))
@@ -4230,7 +4287,7 @@ fn collect_relational_version_writes(
                 else {
                     return record_live_version(writes, VersionKey::Database);
                 };
-                unique_indexes.push((name, positions));
+                unique_indexes.push((name, positions, predicate.cloned()));
             }
             entry.insert(RelationalVersionTable {
                 columns: schema.columns.len(),
@@ -4305,7 +4362,18 @@ fn collect_relational_version_writes(
                             ),
                         },
                     )?;
-                    for (index, positions) in &metadata.unique_indexes {
+                    let schema = state.table_schema(table).expect("classified schema");
+                    for (index, positions, predicate) in &metadata.unique_indexes {
+                        if let Some(predicate) = predicate {
+                            match hawdb_storage::relational::predicate_truth(schema, row, predicate)
+                            {
+                                Ok(Some(true)) => {}
+                                Ok(Some(false) | None) => continue,
+                                Err(_) => {
+                                    return record_live_version(writes, VersionKey::Database);
+                                }
+                            }
+                        }
                         let key = RelationalKey(
                             positions
                                 .iter()

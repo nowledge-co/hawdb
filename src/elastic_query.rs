@@ -588,10 +588,13 @@ pub(crate) fn execute_prepared_elastic_sync(
         options,
         deadline,
     } = exec;
+    let mut prepared = Some(prepared);
     let execution_request = pool.governor().map(|governor| {
         // One execution lane until simultaneous parallel floors are admitted.
         // Memory is owned by the query grant, not by the execution permit.
         prepared
+            .as_ref()
+            .expect("prepared query exists before admission")
             .admission()
             .runtime_work_request_for_snapshot(0, governor.snapshot())
             .with_cpu_slots(1)
@@ -600,32 +603,120 @@ pub(crate) fn execute_prepared_elastic_sync(
     });
     let priority =
         execution_request.map_or(RuntimeWorkPriority::Foreground, |request| request.priority);
+    let planning_bytes = pool.governor().map_or(0, |_| {
+        prepared
+            .as_ref()
+            .expect("prepared query exists before admission")
+            .planning_memory_bytes()
+            .max(crate::api::runtime_planning_request(request.cypher.len(), priority).memory_bytes)
+    });
     let policy = requirements
         .policy(options.initial_bytes, options.hard_bytes)
         .map_err(ElasticQueryError::Memory)?
         .with_priority(priority);
-    let pending = pool.request(policy).map_err(ElasticQueryError::Memory)?;
-    observation.attach(pending.observation());
-    observation.phase(ElasticQueryPhase::Queued);
-    let owner = pending
-        .admit_waiting(&context, deadline.saturating_duration_since(Instant::now()))
-        .map_err(ElasticQueryError::Memory)?;
-    let execution = pool
-        .governor()
-        .zip(execution_request)
-        .map(|(governor, work)| {
-            governor.admit_waiting(
-                work.with_retained_memory_bytes(
-                    prepared
+    let owner = match pool
+        .try_admit_or_request(policy)
+        .map_err(ElasticQueryError::Memory)?
+    {
+        Ok(owner) => {
+            observation.attach(Some(owner.observation()));
+            observation.phase(ElasticQueryPhase::Queued);
+            owner
+        }
+        Err(mut pending) => {
+            observation.attach(pending.observation());
+            observation.phase(ElasticQueryPhase::Queued);
+            match pending.try_admit() {
+                Ok(Some(owner)) => owner,
+                outcome => {
+                    match outcome {
+                        Ok(None) => {}
+                        Err(ElasticMemoryError::Governor(error)) if error.retryable => {}
+                        Err(error) => return Err(ElasticQueryError::Memory(error)),
+                        Ok(Some(_)) => unreachable!(),
+                    }
+                    // On a governed pool, release governor-backed planning
+                    // memory before waiting so queued plans never deadlock or
+                    // starve queries that can free capacity
+                    // (HawDBPreparedAdmission::QueuedPreparationReleasesMemory).
+                    // Never charge rebuild planning memory against `owner`'s
+                    // execution `hard_bytes` ceiling.
+                    if planning_bytes > 0 {
+                        drop(prepared.take());
+                    }
+                    pending
+                        .admit_waiting(&context, deadline.saturating_duration_since(Instant::now()))
+                        .map_err(ElasticQueryError::Memory)?
+                }
+            }
+        }
+    };
+    let (execution, prepared) = match pool.governor().zip(execution_request) {
+        None => (
+            None,
+            prepared.expect("ungoverned prepared query is retained across admission"),
+        ),
+        Some((governor, work)) => {
+            let immediate = match prepared.take() {
+                Some(plan) => {
+                    let initial_retained = plan
                         .planning_memory_bytes()
-                        .saturating_add(owner.granted_bytes()),
-                ),
-                &context,
-                Some(deadline),
-            )
-        })
-        .transpose()
-        .map_err(ElasticQueryError::Admission)?;
+                        .saturating_add(owner.granted_bytes());
+                    match governor.try_admit(work.with_retained_memory_bytes(initial_retained)) {
+                        Ok(permit) => Some((permit, plan)),
+                        Err(error) if error.retryable || plan.planning_memory_bytes() > 0 => {
+                            // Release governor-backed planning memory before
+                            // blocking in the governor queue or retrying after
+                            // a hard capacity refusal.
+                            drop(plan);
+                            None
+                        }
+                        Err(error) => {
+                            return Err(ElasticQueryError::Admission(
+                                hawdb_qos::RuntimeAdmissionWaitError::Refused {
+                                    error,
+                                    waited: None,
+                                },
+                            ));
+                        }
+                    }
+                }
+                None => None,
+            };
+            match immediate {
+                Some((permit, plan)) => (Some(permit), plan),
+                None => {
+                    // Atomically acquire the execution lane and planning memory
+                    // from the governor, then detach planning memory onto the
+                    // rebuilt plan so `owner` keeps its full execution budget.
+                    let mut permit = governor
+                        .admit_waiting(
+                            work.with_memory_bytes(planning_bytes)
+                                .with_retained_memory_bytes(owner.granted_bytes()),
+                            &context,
+                            Some(deadline),
+                        )
+                        .map_err(ElasticQueryError::Admission)?;
+                    let planning_memory = permit
+                        .take_retained_memory()
+                        .ok_or(ElasticQueryError::Memory(ElasticMemoryError::InvalidPolicy))?;
+                    let rebuilt = database
+                        .prepare_runtime_request(request)
+                        .map_err(ElasticQueryError::Query)?
+                        .with_planning_memory(planning_memory);
+                    if !rebuilt.uses_read_snapshot() || rebuilt.uses_external_seed() {
+                        return Err(ElasticQueryError::UnsupportedStatement);
+                    }
+                    if rebuilt.elastic_memory_requirements() != Some(requirements) {
+                        return Err(ElasticQueryError::Query(HawDBError::Execution(
+                            "query admission changed during preparation; retry the query".into(),
+                        )));
+                    }
+                    (Some(permit), rebuilt)
+                }
+            }
+        }
+    };
     let task: RuntimeTaskContext = match &execution {
         Some(execution) => owner.bind_execution_context(execution, context),
         None => owner.bind_task_context(
@@ -868,5 +959,251 @@ mod tests {
             assert_eq!(binding.is_enabled(), binding.active().is_some());
             assert!(binding.active().is_none());
         }
+    }
+
+    #[test]
+    fn queued_ungoverned_elastic_query_with_tight_hard_limit_succeeds() {
+        let n = |bytes| NonZeroU64::new(bytes).unwrap();
+        let pool =
+            ElasticMemoryPool::new(n(64 << 10), n(4 << 10), NonZeroUsize::new(4).unwrap()).unwrap();
+        let competing = pool
+            .request(
+                crate::experimental::ElasticMemoryPolicy::new(
+                    n(64 << 10),
+                    n(64 << 10),
+                    n(64 << 10),
+                )
+                .unwrap(),
+            )
+            .unwrap()
+            .try_admit()
+            .unwrap()
+            .unwrap();
+
+        let worker_pool = pool.clone();
+        let observation = ElasticQueryObservation::default();
+        let worker_observation = observation.clone();
+        let handle = std::thread::spawn(move || {
+            let mut db = Database::new();
+            let options =
+                ElasticQueryOptions::new(n(4 << 10), n(32 << 10), Duration::from_secs(5)).unwrap();
+            query_elastic_observed(
+                &mut db,
+                QueryRequest::new("UNWIND [1, 2, 3] AS x RETURN x ORDER BY x"),
+                &worker_pool,
+                options,
+                &worker_observation,
+            )
+        });
+
+        let wait_deadline = Instant::now() + Duration::from_secs(5);
+        while pool.snapshot().pending_queries == 0 {
+            assert!(
+                Instant::now() < wait_deadline,
+                "timed out waiting for ungoverned elastic query to queue"
+            );
+            std::thread::yield_now();
+        }
+        assert_eq!(observation.report().phase, ElasticQueryPhase::Queued);
+
+        drop(competing);
+        let result = handle
+            .join()
+            .unwrap()
+            .expect("queued ungoverned elastic query with tight hard_bytes must not hit HardLimit");
+        assert_eq!(result.output.rows.len(), 3);
+        drop(result);
+        assert_eq!(pool.snapshot().granted_bytes, 0);
+    }
+
+    #[test]
+    fn queued_governed_elastic_query_releases_planning_memory_without_hitting_hard_limit() {
+        let n = |bytes| NonZeroU64::new(bytes).unwrap();
+        let resources = hawdb_qos::RuntimeResourceSnapshot::from_parts(
+            hawdb_qos::RuntimeResourceBudget::from_limits(
+                NonZeroUsize::new(2).unwrap(),
+                None,
+                None,
+            ),
+            hawdb_qos::RuntimeMemorySnapshot::from_limits(
+                Some(16 << 20),
+                Some(16 << 20),
+                None,
+                None,
+                None,
+            ),
+        );
+        let governor = hawdb_qos::RuntimeGovernor::new(
+            hawdb_qos::RuntimeGovernorConfig {
+                memory_budget_bytes: Some(16 << 20),
+                memory_fraction_per_million: 1_000_000,
+                ..hawdb_qos::RuntimeGovernorConfig::shared_host()
+            },
+            resources,
+            hawdb_qos::IoConcurrencyBudget::new(2, 2),
+        );
+        let pool = ElasticMemoryPool::new_governed(
+            governor.clone(),
+            n(4 << 20),
+            n(4 << 10),
+            NonZeroUsize::new(4).unwrap(),
+        )
+        .unwrap();
+        let competing = pool
+            .request(
+                crate::experimental::ElasticMemoryPolicy::new(n(4 << 20), n(4 << 20), n(4 << 20))
+                    .unwrap(),
+            )
+            .unwrap()
+            .try_admit()
+            .unwrap()
+            .unwrap();
+        assert_eq!(governor.snapshot().admitted_memory_bytes, 4 << 20);
+
+        let worker_pool = pool.clone();
+        let observation = ElasticQueryObservation::default();
+        let worker_observation = observation.clone();
+        let handle = std::thread::spawn(move || {
+            let mut db = Database::new();
+            // Hard limit (64 KiB) is far below the 1 MiB planning reservation.
+            let options =
+                ElasticQueryOptions::new(n(4 << 10), n(64 << 10), Duration::from_secs(5)).unwrap();
+            query_elastic_observed(
+                &mut db,
+                QueryRequest::new("UNWIND [10, 20, 30] AS x RETURN x ORDER BY x"),
+                &worker_pool,
+                options,
+                &worker_observation,
+            )
+        });
+
+        let wait_deadline = Instant::now() + Duration::from_secs(5);
+        while pool.snapshot().pending_queries == 0
+            || governor.snapshot().admitted_memory_bytes != (4 << 20)
+        {
+            assert!(
+                Instant::now() < wait_deadline,
+                "timed out waiting for governed elastic query to queue and release planning memory (pending={}, admitted={})",
+                pool.snapshot().pending_queries,
+                governor.snapshot().admitted_memory_bytes,
+            );
+            std::thread::yield_now();
+        }
+        // Only the competing grant may remain charged on the governor while queued.
+        assert_eq!(pool.snapshot().pending_queries, 1);
+        assert_eq!(governor.snapshot().admitted_memory_bytes, 4 << 20);
+        assert_eq!(governor.snapshot().active_cpu_slots, 0);
+
+        drop(competing);
+        let result = handle.join().unwrap().expect(
+            "queued governed elastic query with tight hard_bytes must rebuild from governor without HardLimit",
+        );
+        assert_eq!(result.output.rows.len(), 3);
+        drop(result);
+        assert_eq!(pool.snapshot().granted_bytes, 0);
+        assert_eq!(governor.snapshot().admitted_memory_bytes, 0);
+        assert_eq!(governor.snapshot().active_cpu_slots, 0);
+    }
+
+    #[test]
+    fn governed_elastic_query_waiting_for_cpu_releases_planning_memory_without_hitting_hard_limit()
+    {
+        let n = |bytes| NonZeroU64::new(bytes).unwrap();
+        let resources = hawdb_qos::RuntimeResourceSnapshot::from_parts(
+            hawdb_qos::RuntimeResourceBudget::from_limits(
+                NonZeroUsize::new(1).unwrap(),
+                None,
+                None,
+            ),
+            hawdb_qos::RuntimeMemorySnapshot::from_limits(
+                Some(16 << 20),
+                Some(16 << 20),
+                None,
+                None,
+                None,
+            ),
+        );
+        let governor = hawdb_qos::RuntimeGovernor::new(
+            hawdb_qos::RuntimeGovernorConfig {
+                memory_budget_bytes: Some(16 << 20),
+                memory_fraction_per_million: 1_000_000,
+                ..hawdb_qos::RuntimeGovernorConfig::shared_host()
+            },
+            resources,
+            hawdb_qos::IoConcurrencyBudget::new(1, 1),
+        );
+        let pool = ElasticMemoryPool::new_governed(
+            governor.clone(),
+            n(4 << 20),
+            n(4 << 10),
+            NonZeroUsize::new(4).unwrap(),
+        )
+        .unwrap();
+
+        // Prepare first (while CPU slot is free), then occupy the sole CPU slot
+        // so `execute_prepared_elastic_sync` admits `owner` immediately and
+        // blocks in `governor.admit_waiting`.
+        let mut db = Database::new();
+        let cypher = "UNWIND [1, 2, 3, 4] AS x RETURN x ORDER BY x";
+        let planning = governor
+            .try_admit(crate::api::runtime_planning_request(
+                cypher.len(),
+                RuntimeWorkPriority::Foreground,
+            ))
+            .unwrap();
+        let prepared = db
+            .prepare_runtime_request(QueryRequest::new(cypher))
+            .unwrap()
+            .with_planning_memory(planning.into_retained_memory().unwrap());
+        let requirements = prepared.elastic_memory_requirements().unwrap();
+        let cpu_holder = governor
+            .try_admit(hawdb_qos::RuntimeWorkRequest::foreground_query(0, 0))
+            .unwrap();
+
+        let worker_pool = pool.clone();
+        let handle = std::thread::spawn(move || {
+            let options =
+                ElasticQueryOptions::new(n(4 << 10), n(64 << 10), Duration::from_secs(5)).unwrap();
+            let mut observation = ObservationGuard::begin(None).unwrap();
+            execute_prepared_elastic_sync(
+                &mut db,
+                prepared,
+                requirements,
+                QueryRequest::new(cypher),
+                RuntimeTaskContext::default(),
+                ElasticSyncExecution {
+                    pool: &worker_pool,
+                    options,
+                    deadline: Instant::now() + Duration::from_secs(5),
+                },
+                &mut observation,
+            )
+        });
+
+        let wait_deadline = Instant::now() + Duration::from_secs(5);
+        while governor.snapshot().queued_admission_waiters == 0 {
+            assert!(
+                Instant::now() < wait_deadline,
+                "timed out waiting for governed elastic query to queue on governor CPU slot"
+            );
+            std::thread::yield_now();
+        }
+        // Planning memory (1 MiB+) must be released before waiting in the governor queue:
+        // only the elastic owner's execution grant remains charged.
+        assert_eq!(
+            governor.snapshot().admitted_memory_bytes,
+            pool.snapshot().granted_bytes
+        );
+        assert!(pool.snapshot().granted_bytes <= (64 << 10));
+
+        drop(cpu_holder);
+        let result = handle.join().unwrap().expect(
+            "governed elastic query queued on CPU must rebuild from governor without HardLimit",
+        );
+        assert_eq!(result.output.rows.len(), 4);
+        drop(result);
+        assert_eq!(pool.snapshot().granted_bytes, 0);
+        assert_eq!(governor.snapshot().admitted_memory_bytes, 0);
+        assert_eq!(governor.snapshot().active_cpu_slots, 0);
     }
 }

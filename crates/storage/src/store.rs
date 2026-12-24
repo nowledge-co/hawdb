@@ -2205,6 +2205,12 @@ impl GraphStore {
     }
 
     #[doc(hidden)]
+    pub fn mark_post_wal_apply_poisoned(&self) {
+        self.post_wal_apply_poisoned
+            .store(true, AtomicOrdering::Release);
+    }
+
+    #[doc(hidden)]
     pub fn projection_generation_store(
         &self,
     ) -> Result<hawdb_storage::projection_generation::ProjectionGenerationStore> {

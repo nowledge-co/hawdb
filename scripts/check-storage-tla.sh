@@ -65,6 +65,65 @@ load_specifications() {
       return 1
     fi
   done
+
+  if [[ -d "$repository_root/docs/tla/mutants" ]]; then
+    validate_mutant_inventory
+  fi
+}
+
+validate_mutant_inventory() {
+  local mutants_file="$repository_root/docs/tla/mutants/mutants.txt"
+  if [[ ! -f "$mutants_file" ]]; then
+    printf 'storage TLA+ mutant manifest is missing: %s\n' "$mutants_file" >&2
+    return 1
+  fi
+
+  local -a declared_mutants=()
+  local module
+  local config
+  local invariant
+  while read -r module config invariant; do
+    [[ -n "$module" ]] || continue
+    if [[ -z "$config" ]] || [[ -z "$invariant" ]]; then
+      printf 'storage TLA+ mutant entry is malformed: %s %s %s\n' \
+        "$module" "$config" "$invariant" >&2
+      return 1
+    fi
+    if [[ ! -f "$repository_root/docs/tla/$module.tla" ]] ||
+      [[ ! -f "$repository_root/docs/tla/mutants/$config.cfg" ]]; then
+      printf 'storage TLA+ mutant pair is missing: module=%s config=%s\n' \
+        "$module" "$config" >&2
+      return 1
+    fi
+    declared_mutants+=("$config")
+  done < "$mutants_file"
+
+  if [[ "${#declared_mutants[@]}" -eq 0 ]]; then
+    printf 'storage TLA+ mutant manifest is empty: %s\n' "$mutants_file" >&2
+    return 1
+  fi
+
+  local declared_list
+  local unique_list
+  declared_list="$(printf '%s\n' "${declared_mutants[@]}")"
+  unique_list="$(printf '%s\n' "${declared_mutants[@]}" | LC_ALL=C sort -u)"
+  if [[ "$(printf '%s\n' "$declared_list" | wc -l)" != "$(printf '%s\n' "$unique_list" | wc -l)" ]]; then
+    printf 'storage TLA+ mutant manifest contains duplicate config entries: %s\n' \
+      "$mutants_file" >&2
+    return 1
+  fi
+
+  local path
+  local mutant_config
+  for path in "$repository_root"/docs/tla/mutants/*.cfg; do
+    [[ -f "$path" ]] || continue
+    mutant_config="$(basename "$path" .cfg)"
+    if ! grep -Fxq "$mutant_config" <<< "$unique_list"; then
+      printf 'storage TLA+ mutant config is not declared in mutants.txt: %s\n' \
+        "$mutant_config" >&2
+      return 1
+    fi
+  done
 }
 
 load_specifications
@@ -105,11 +164,18 @@ verify_tlc_log() {
     printf 'TLA+ complete success evidence is missing or contains an error: %s\n' "$result" >&2
     return 1
   }
-  if [[ "${2:-}" == "HawDBCowPagePublication" || "${2:-}" == "HawDBLockWaitFairness" || "${2:-}" == "HawDBLockWaitGraph" || "${2:-}" == "HawDBGovernedWriterProgress" || "${2:-}" == "HawDBAgedWriterProgress" || "${2:-}" == "HawDBGovernedConflictRetry" ]] &&
-    ! grep -Eq '^Checking ([1-9][0-9]* branches of )?temporal properties for the complete state space' "$result"; then
-    printf 'TLA+ final complete-state-space liveness evidence is missing: %s\n' "$result" >&2
-    return 1
-  fi
+  case "${2:-}" in
+    HawDBAgedWriterProgress | HawDBAutomaticHandoffWake | HawDBBoundedMorselMerge | \
+    HawDBCowPagePublication | HawDBCrdtReplication | HawDBGossipDelivery | \
+    HawDBGovernedConflictRetry | HawDBGovernedWriterProgress | HawDBLockWaitFairness | \
+    HawDBLockWaitGraph | HawDBOverflowPublication | HawDBPageCacheAdmission | \
+    HawDBStatisticsEligibility | HawDBWalDoctor | HawDBWalGroupCommit)
+      if ! grep -Eq '^Checking ([1-9][0-9]* branches of )?temporal properties for the complete state space' "$result"; then
+        printf 'TLA+ final complete-state-space liveness evidence is missing: %s\n' "$result" >&2
+        return 1
+      fi
+      ;;
+  esac
 }
 
 verify_results() {
@@ -298,6 +364,7 @@ readonly tla_jar
 readonly tla_java="${TLA_JAVA:-java}"
 
 check_mutants() {
+  validate_mutant_inventory
   local mutants_file="$repository_root/docs/tla/mutants/mutants.txt"
   local mutant_state_root="$tla_work_root/mutants"
   local checked=0
@@ -328,9 +395,17 @@ check_mutants() {
       printf 'storage TLA+ mutant survived unexpectedly: %s\n' "$config" >&2
       return 1
     fi
-    if ! grep -Fq "Invariant $invariant is violated." "$log"; then
-      printf 'storage TLA+ mutant did not violate %s: %s\n' \
-        "$invariant" "$config" >&2
+    local expected_message
+    if [[ "$invariant" == "TEMPORAL" ]]; then
+      expected_message="Temporal properties were violated."
+    elif [[ "$invariant" == action:* ]]; then
+      expected_message="Action property ${invariant#action:} is violated."
+    else
+      expected_message="Invariant $invariant is violated."
+    fi
+    if ! grep -Fq "$expected_message" "$log"; then
+      printf 'storage TLA+ mutant did not report "%s": %s\n' \
+        "$expected_message" "$config" >&2
       cat "$log" >&2
       return 1
     fi

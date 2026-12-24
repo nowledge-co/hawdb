@@ -532,7 +532,7 @@ fn inspect_wal_tail_locked(path: &Path, options: WalDoctorOptions) -> Result<Wal
         fence.validate_retained(wal_len, expected_lsn)?;
     }
     if let Some(record) = load_single_pending_record(path)? {
-        validate_pending_truncated_wal(path, &record)?;
+        validate_pending_truncated_wal(path, &record, options)?;
         return Ok(record.plan);
     }
     Err(HawDBError::Storage(
@@ -629,7 +629,7 @@ fn apply_wal_tail_repair_locked(
         ));
     }
     let wal_path = boundary.wal_path(path);
-    validate_manifest_identity(path, requested_plan)?;
+    validate_manifest_identity(path, requested_plan, options)?;
     let pending = load_matching_pending_record(path, &requested_plan.plan_id)?;
     let current = file_checksum(&wal_path)?;
     let original_matches = file_identity_matches(
@@ -674,7 +674,7 @@ fn apply_wal_tail_repair_locked(
             "WAL doctor repair plan no longer matches the current database state".to_string(),
         ));
     }
-    validate_manifest_identity(path, requested_plan)?;
+    validate_manifest_identity(path, requested_plan, options)?;
 
     let prepared = match pending {
         Some(record) => {
@@ -695,7 +695,7 @@ fn apply_wal_tail_repair_locked(
     super::process_crash_failpoint("after_wal_repair_prepare");
 
     protect_repaired_prefix(path, requested_plan)?;
-    validate_manifest_identity(path, requested_plan)?;
+    validate_manifest_identity(path, requested_plan, options)?;
     let before_truncate = file_checksum(&wal_path)?;
     if !file_identity_matches(
         before_truncate,
@@ -854,8 +854,12 @@ fn finalize_repair(
     })
 }
 
-fn validate_manifest_identity(path: &Path, plan: &WalTailRepairPlan) -> Result<()> {
-    let boundary = WalRepairBoundary::load(path, WalDoctorOptions::default())?;
+fn validate_manifest_identity(
+    path: &Path,
+    plan: &WalTailRepairPlan,
+    options: WalDoctorOptions,
+) -> Result<()> {
+    let boundary = WalRepairBoundary::load(path, options)?;
     let identity = file_checksum(&boundary.selector_path)?;
     if file_identity_matches(
         identity,
@@ -894,14 +898,18 @@ fn validate_checkpoint_boundary(path: &Path, manifest: DurableManifest) -> Resul
     Ok(())
 }
 
-fn validate_pending_truncated_wal(path: &Path, record: &WalRepairAuditRecord) -> Result<()> {
+fn validate_pending_truncated_wal(
+    path: &Path,
+    record: &WalRepairAuditRecord,
+    options: WalDoctorOptions,
+) -> Result<()> {
     if record.state != WalRepairAuditState::Prepared {
         return Err(HawDBError::Storage(
             "pending WAL doctor record has an invalid state".to_string(),
         ));
     }
-    validate_manifest_identity(path, &record.plan)?;
-    let boundary = WalRepairBoundary::load(path, WalDoctorOptions::default())?;
+    validate_manifest_identity(path, &record.plan, options)?;
+    let boundary = WalRepairBoundary::load(path, options)?;
     let identity = file_checksum(&boundary.wal_path(path))?;
     if !file_identity_matches(
         identity,

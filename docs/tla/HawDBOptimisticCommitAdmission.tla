@@ -1,6 +1,6 @@
 ---------------- MODULE HawDBOptimisticCommitAdmission ----------------
 EXTENDS Naturals, Integers, Sequences, FiniteSets
-CONSTANTS Transactions, Keys, MaxEpoch, AllowMixed, ReleaseEarly, SkipValidation, ValidateDurableOnly, IgnorePoison, AcknowledgeFailedSync, LoseAcknowledgedPrefix, ReorderRecovery
+CONSTANTS Transactions, Keys, MaxEpoch, AllowMixed, ReleaseEarly, SkipValidation, ValidateDurableOnly, IgnorePoison, AcknowledgeFailedSync, LoseAcknowledgedPrefix, ReorderRecovery, DropIntentOnYield
 VARIABLES phase, base, key, intents, regular, batch, history, durable, crashed, batched, acknowledged, appended, poisoned, poisonEpoch, uncertain
 vars == <<phase, base, key, intents, regular, batch, history, durable, crashed, batched, acknowledged, appended, poisoned, poisonEpoch, uncertain>>
 Phases == {"idle", "active", "queued", "accepted", "rejected", "ready", "failedReady", "done", "conflict", "aborted", "uncertainReady", "uncertainDone"}
@@ -19,13 +19,13 @@ Init ==
     /\ acknowledged = {} /\ appended = <<>>
     /\ poisoned = FALSE /\ poisonEpoch = 0 /\ uncertain = {}
 Begin(t, k) ==
-    /\ ~crashed /\ (~poisoned \/ IgnorePoison) /\ phase[t] = "idle" /\ batch = {}
+    /\ ~crashed /\ (~poisoned \/ IgnorePoison) /\ phase[t] = "idle"
     /\ phase' = [phase EXCEPT ![t] = "active"]
     /\ base' = [base EXCEPT ![t] = durable]
     /\ key' = [key EXCEPT ![t] = k]
     /\ UNCHANGED <<acknowledged, appended, poisoned, poisonEpoch, uncertain, intents, regular, batch, history, durable, crashed, batched>>
 Enqueue(t) ==
-    /\ phase[t] = "active"
+    /\ ~crashed /\ phase[t] = "active"
     /\ regular = "none" \/ (AllowMixed /\ regular = "shared")
     /\ phase' = [phase EXCEPT ![t] = "queued"]
     /\ intents' = intents \union {t}
@@ -36,7 +36,7 @@ AcquireRegular(mode) ==
     /\ regular' = mode
     /\ UNCHANGED <<acknowledged, appended, poisoned, poisonEpoch, uncertain, phase, base, key, intents, batch, history, durable, crashed, batched>>
 ReleaseRegular ==
-    /\ regular # "none"
+    /\ ~crashed /\ regular # "none"
     /\ regular' = "none"
     /\ UNCHANGED <<acknowledged, appended, poisoned, poisonEpoch, uncertain, phase, base, key, intents, batch, history, durable, crashed, batched>>
 RegularWrite(k) ==
@@ -64,8 +64,14 @@ Process(t) ==
     /\ appended' = history'
     /\ intents' = IF ReleaseEarly THEN intents \ {t} ELSE intents
     /\ UNCHANGED <<acknowledged, poisoned, poisonEpoch, uncertain, base, key, regular, batch, durable, crashed, batched>>
+HeadroomYield(t) ==
+    /\ ~crashed /\ (~poisoned \/ IgnorePoison)
+    /\ t \in batch /\ phase[t] = "queued"
+    /\ batch' = batch \ {t}
+    /\ intents' = IF DropIntentOnYield THEN intents \ {t} ELSE intents
+    /\ UNCHANGED <<acknowledged, appended, poisoned, poisonEpoch, uncertain, phase, base, key, regular, history, durable, crashed, batched>>
 Sync ==
-    /\ batch # {} /\ \A t \in batch: phase[t] \in {"accepted", "rejected"}
+    /\ ~crashed /\ batch # {} /\ \A t \in batch: phase[t] \in {"accepted", "rejected"}
     /\ durable' = Len(history)
     /\ phase' = [t \in Transactions |-> IF t \in batch
                     THEN IF phase[t] = "accepted" THEN "ready" ELSE "failedReady" ELSE phase[t]]
@@ -73,7 +79,7 @@ Sync ==
     /\ batch' = {}
     /\ UNCHANGED <<acknowledged, appended, poisoned, poisonEpoch, uncertain, base, key, intents, regular, history, crashed>>
 Retire(t) ==
-    /\ phase[t] \in {"ready", "failedReady", "uncertainReady"}
+    /\ ~crashed /\ phase[t] \in {"ready", "failedReady", "uncertainReady"}
     /\ phase' = [phase EXCEPT ![t] = IF @ = "ready" THEN "done" ELSE IF @ = "uncertainReady" THEN "uncertainDone" ELSE "conflict"]
     /\ acknowledged' = IF phase[t] = "ready"
           THEN acknowledged \union {i \in 1..Len(history): history[i].tx = t}
@@ -81,11 +87,11 @@ Retire(t) ==
     /\ intents' = intents \ {t}
     /\ UNCHANGED <<appended, poisoned, poisonEpoch, uncertain, base, key, regular, batch, history, durable, crashed, batched>>
 Rollback(t) ==
-    /\ phase[t] = "active"
+    /\ ~crashed /\ phase[t] = "active"
     /\ phase' = [phase EXCEPT ![t] = "aborted"]
     /\ UNCHANGED <<acknowledged, appended, poisoned, poisonEpoch, uncertain, base, key, intents, regular, batch, history, durable, crashed, batched>>
 FailSync ==
-    /\ batch # {} /\ \A t \in batch: phase[t] \in {"accepted", "rejected"}
+    /\ ~crashed /\ batch # {} /\ \A t \in batch: phase[t] \in {"accepted", "rejected"}
     /\ \E t \in batch: phase[t] = "accepted"
     /\ poisoned' = TRUE /\ poisonEpoch' = Len(history)
     /\ uncertain' = uncertain \union {t \in batch: phase[t] = "accepted"}
@@ -95,6 +101,18 @@ FailSync ==
           ELSE phase[t]]
     /\ batch' = {}
     /\ UNCHANGED <<base, key, intents, regular, history, durable, crashed, batched, acknowledged, appended>>
+FailPostSyncCheckpoint ==
+    /\ ~crashed /\ batch # {} /\ \A t \in batch: phase[t] \in {"accepted", "rejected"}
+    /\ \E t \in batch: phase[t] = "accepted"
+    /\ durable' = Len(history)
+    /\ poisoned' = TRUE /\ poisonEpoch' = Len(history)
+    /\ uncertain' = uncertain \union {t \in batch: phase[t] = "accepted"}
+    /\ phase' = [t \in Transactions |-> IF t \in batch
+          THEN IF phase[t] = "rejected" THEN "failedReady"
+               ELSE IF AcknowledgeFailedSync THEN "ready" ELSE "uncertainReady"
+          ELSE phase[t]]
+    /\ batch' = {}
+    /\ UNCHANGED <<base, key, intents, regular, history, crashed, batched, acknowledged, appended>>
 Crash ==
     /\ ~crashed
     \* Complete unacknowledged records may survive a failed sync. A torn
@@ -107,11 +125,11 @@ Crash ==
     /\ UNCHANGED <<base, key, batched, acknowledged, appended, poisoned, poisonEpoch, uncertain>>
 Next ==
     \/ \E t \in Transactions, k \in Keys: Begin(t, k)
-    \/ \E t \in Transactions: Enqueue(t) \/ Process(t) \/ Retire(t) \/ Rollback(t)
+    \/ \E t \in Transactions: Enqueue(t) \/ Process(t) \/ HeadroomYield(t) \/ Retire(t) \/ Rollback(t)
     \/ \E mode \in {"shared", "exclusive"}: AcquireRegular(mode)
     \/ \E k \in Keys: RegularWrite(k)
     \/ \E group \in SUBSET Transactions: StartBatch(group)
-    \/ ReleaseRegular \/ Sync \/ FailSync \/ Crash
+    \/ ReleaseRegular \/ Sync \/ FailSync \/ FailPostSyncCheckpoint \/ Crash
 TypeInvariant ==
     /\ phase \in [Transactions -> Phases] /\ base \in [Transactions -> 0..MaxEpoch]
     /\ key \in [Transactions -> Keys] /\ intents \subseteq Transactions /\ batch \subseteq Transactions

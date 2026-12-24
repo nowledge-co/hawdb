@@ -632,6 +632,14 @@ impl Database {
         let checkpointed = checkpoint_due && checkpoint_error.is_none();
         if let Some(guard) = migration_guard.take() {
             if let Some(error) = checkpoint_error {
+                // The migration committed while the store was temporarily
+                // downgraded from Authoritative to Shadow. Without the
+                // post-migration checkpoint we cannot re-enter Authoritative
+                // in place, so fail closed and require reopen rather than
+                // leaving a live Authoritative handle stuck in Shadow mode.
+                if let Ok(runtime) = self.runtime.get() {
+                    runtime.store.mark_post_wal_apply_poisoned();
+                }
                 return Err(error);
             }
             self.runtime

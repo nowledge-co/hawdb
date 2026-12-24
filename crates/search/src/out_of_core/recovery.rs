@@ -426,7 +426,8 @@ fn quarantine_unselected_newer_artifacts(
             candidates.insert(name);
         }
     }
-    let stamp = unix_millis();
+    let pid = std::process::id();
+    let stamp = u64::try_from(unix_millis()).unwrap_or(u64::MAX);
     let mut moved = 0usize;
     for name in candidates {
         if keep.contains(&name) {
@@ -436,7 +437,7 @@ fn quarantine_unselected_newer_artifacts(
         if !from.exists() {
             continue;
         }
-        let to = root.join(format!("{name}.corrupt.{stamp}"));
+        let to = root.join(format!("{name}.corrupt.{pid}.{stamp}"));
         if fs::rename(&from, &to).is_ok() {
             moved += 1;
         }
