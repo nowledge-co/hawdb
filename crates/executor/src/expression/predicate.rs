@@ -501,7 +501,6 @@ fn contains_lowercase_needle(haystack: &str, lower_needle: &str) -> bool {
     haystack.to_lowercase().contains(lower_needle)
 }
 
-#[cfg_attr(not(target_arch = "wasm32"), stacksafe::stacksafe)]
 fn evaluate_predicate_truth(
     predicate: &Predicate,
     binding: &Binding,

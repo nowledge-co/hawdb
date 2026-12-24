@@ -290,7 +290,6 @@ impl<'a> ListLocals<'a> {
     }
 }
 
-#[cfg_attr(not(target_arch = "wasm32"), stacksafe::stacksafe)]
 fn evaluate_scoped<'a>(
     expression: &'a ProjectionExpression,
     catalog: &'a Catalog,
@@ -1024,7 +1023,6 @@ fn expr_cannot_fail_scalar(
     }
 }
 
-#[cfg_attr(not(target_arch = "wasm32"), stacksafe::stacksafe)]
 fn expr_cannot_fail_boolean(
     expression: &ProjectionExpression,
     local_var: &str,
