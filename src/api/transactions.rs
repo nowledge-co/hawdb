@@ -95,7 +95,9 @@ impl DatabaseTransactionState {
         Ok(Self {
             snapshot_pin: Some(pin),
             read_dependencies: None,
-            graph_transaction: Some(runtime.store.begin_mutation_transaction(&runtime.catalog)),
+            graph_transaction: Some(Box::new(
+                runtime.store.begin_mutation_transaction(&runtime.catalog),
+            )),
             relational_transaction: hawdb_storage::relational::RelationalTransaction::default(),
             relational_state: runtime.store.relational_state().clone(),
             append_transaction: hawdb_storage::append_table::AppendTransaction::default(),
@@ -150,6 +152,10 @@ impl DatabaseTransactionState {
             .as_mut()
             .expect("database transaction must own a graph workspace")
             .restore(savepoint);
+    }
+
+    pub(super) fn take_for_commit_boxed(&mut self) -> Box<Self> {
+        Box::new(self.take_for_commit())
     }
 
     pub(super) fn take_for_commit(&mut self) -> Self {
@@ -1759,15 +1765,15 @@ pub(crate) fn commit_database_transaction_state_with_context(
     task_context: Option<&hawdb_core::RuntimeTaskContext>,
 ) -> Result<TransactionCommitResult> {
     let result = (|| {
-        let prepared = state
+        let mut prepared = state
             .graph_transaction
             .take()
             .expect("database transaction must own a graph workspace")
-            .prepare_commit(
-                db.config.mutation_limits,
-                state.relational_transaction.writes.is_empty()
-                    && state.append_transaction.writes.is_empty(),
-            )?;
+            .compact_boxed_for_commit(db.config.mutation_limits)?;
+        prepared.encode_graph_wal(
+            state.relational_transaction.writes.is_empty()
+                && state.append_transaction.writes.is_empty(),
+        )?;
         commit_database_transaction_state_inner(
             db,
             state,

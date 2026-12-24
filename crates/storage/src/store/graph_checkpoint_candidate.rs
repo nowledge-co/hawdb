@@ -427,9 +427,22 @@ impl GraphStore {
     #[doc(hidden)]
     pub fn adopt_selected_checkpoint(
         &mut self,
-        mut selected: Self,
+        selected: Self,
         expected_source: CheckpointSourceIdentity,
     ) -> Result<Self> {
+        self.adopt_selected_checkpoint_boxed(Box::new(selected), expected_source)
+            .map(|old| *old)
+    }
+
+    /// Heap-boxed variant of [`Self::adopt_selected_checkpoint`] that swaps
+    /// the serving store in place without placing either `GraphStore` on the
+    /// caller's stack.
+    #[doc(hidden)]
+    pub fn adopt_selected_checkpoint_boxed(
+        &mut self,
+        mut selected: Box<Self>,
+        expected_source: CheckpointSourceIdentity,
+    ) -> Result<Box<Self>> {
         self.ensure_usable()?;
         selected.ensure_usable()?;
         let valid = self.checkpoint_source_identity() == Some(expected_source)
@@ -455,11 +468,11 @@ impl GraphStore {
             ));
         }
         selected.inherit_live_checkpoint_ownership(self);
-        let old = std::mem::replace(self, selected);
+        std::mem::swap(self, &mut *selected);
         // This store now serves the caught-up tail as resident delta, bounded
         // by `max_out_of_core_delta_bytes`, not by the governor (#2124).
         self.release_decoded_checkpoint_charges();
-        Ok(old)
+        Ok(selected)
     }
 
     fn inherit_live_checkpoint_ownership(&mut self, source: &mut Self) {
