@@ -297,25 +297,42 @@ fn embedded_runtime_setup(
     governor_config: Option<RuntimeGovernorConfig>,
     process_memory_policy: Option<ProcessMemoryPolicy>,
 ) -> EmbeddedRuntimeSetup {
-    let resource_snapshot_pinned = resource_snapshot.is_some();
-    let resource_snapshot = resource_snapshot.unwrap_or_else(RuntimeResourceSnapshot::detect);
-    let cpu = resource_snapshot.cpu;
     let storage_io =
         storage_io.unwrap_or_else(|| default_io_budget(deployment_profile, storage_device));
     let governor_config =
         governor_config.unwrap_or_else(|| default_runtime_governor_config(deployment_profile));
-    let runtime_governor = match process_memory_policy {
-        Some(policy) => RuntimeGovernor::new_with_process_memory_policy(
-            governor_config,
-            resource_snapshot,
-            storage_io,
-            policy,
-        ),
-        None => RuntimeGovernor::new(governor_config, resource_snapshot, storage_io),
+    let (runtime_governor, resource_snapshot) = match (resource_snapshot, process_memory_policy) {
+        (Some(resource_snapshot), Some(policy)) => {
+            let governor = RuntimeGovernor::new_with_process_memory_policy(
+                governor_config,
+                resource_snapshot,
+                storage_io,
+                policy,
+            );
+            governor.pin_resources();
+            (governor, resource_snapshot)
+        }
+        (Some(resource_snapshot), None) => {
+            let governor = RuntimeGovernor::new(governor_config, resource_snapshot, storage_io);
+            governor.pin_resources();
+            (governor, resource_snapshot)
+        }
+        (None, Some(policy)) => {
+            let governor = RuntimeGovernor::detect_with_process_memory_policy(
+                governor_config,
+                storage_io,
+                policy,
+            );
+            let snapshot = governor.snapshot().resources;
+            (governor, snapshot)
+        }
+        (None, None) => {
+            let governor = RuntimeGovernor::detect(governor_config, storage_io);
+            let snapshot = governor.snapshot().resources;
+            (governor, snapshot)
+        }
     };
-    if resource_snapshot_pinned {
-        runtime_governor.pin_resources();
-    }
+    let cpu = resource_snapshot.cpu;
     EmbeddedRuntimeSetup {
         runtime_governor,
         runtime_resources: EmbeddedRuntimeResources {
