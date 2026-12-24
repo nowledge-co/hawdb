@@ -194,18 +194,12 @@ pub fn scalar_is_deterministic(expression: &cypher::ScalarExpression) -> bool {
 fn return_is_deterministic(expression: &cypher::ReturnExpression) -> bool {
     match &expression.kind {
         cypher::ReturnExpressionKind::Value(value) => scalar_is_deterministic(value),
-        cypher::ReturnExpressionKind::Arithmetic { first, rest } => {
-            return_is_deterministic(first)
-                && rest.iter().all(|(_, value)| return_is_deterministic(value))
-        }
         cypher::ReturnExpressionKind::Aggregate(cypher::AggregateExpression::Expression {
             argument,
             ..
         }) => return_is_deterministic(argument),
-        cypher::ReturnExpressionKind::ListFunction { arguments, .. } => {
-            arguments.iter().all(return_is_deterministic)
-        }
         cypher::ReturnExpressionKind::Aggregate(_) | cypher::ReturnExpressionKind::Path(_) => true,
+        other => other.all_children(return_is_deterministic),
     }
 }
 
@@ -253,5 +247,45 @@ fn predicate_is_deterministic(predicate: &cypher::PropertyPredicate) -> bool {
         | Predicate::IsNotNull { .. }
         | Predicate::ParameterIsNull { .. }
         | Predicate::ParameterIsNotNull { .. } => true,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn nested_aggregate_return_expressions_check_leaf_determinism() {
+        for query in [
+            "MATCH (n:Item) RETURN COALESCE(MAX(n.ts), datetime()) AS latest",
+            "MATCH (n:Item) RETURN CASE WHEN MAX(n.ts) IS NOT NULL THEN MAX(n.ts) ELSE datetime() END AS latest",
+            "MATCH (n:Item) RETURN [COUNT(n), datetime()] AS pair",
+        ] {
+            let pipeline = cypher::parse_pipeline(query).unwrap();
+            let cypher::ClauseKind::Return(projection) = &pipeline.clauses.last().unwrap().kind
+            else {
+                panic!("expected RETURN");
+            };
+            assert!(
+                !return_is_deterministic(&projection.items[0].expression),
+                "expected non-deterministic: {query}"
+            );
+        }
+        for query in [
+            "MATCH (n:Item) RETURN COALESCE(MAX(n.ts), 0) AS latest",
+            "MATCH (n:Item) RETURN CASE WHEN MAX(n.ts) IS NOT NULL THEN MAX(n.ts) ELSE n.created_at END AS latest",
+            "MATCH (n:Item) RETURN lower(MAX(n.name)) AS name",
+            "MATCH (n:Item) RETURN [COUNT(n), MAX(n.score)] AS pair",
+        ] {
+            let pipeline = cypher::parse_pipeline(query).unwrap();
+            let cypher::ClauseKind::Return(projection) = &pipeline.clauses.last().unwrap().kind
+            else {
+                panic!("expected RETURN");
+            };
+            assert!(
+                return_is_deterministic(&projection.items[0].expression),
+                "expected deterministic: {query}"
+            );
+        }
     }
 }

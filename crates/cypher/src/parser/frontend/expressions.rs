@@ -355,6 +355,12 @@ impl Transformer<'_> {
                 }
             }
             "x_case" => self.case_expression(node, depth)?,
+            "r_aggregate" => {
+                return Err(self.error(
+                    node,
+                    "aggregate functions are not supported in this expression position",
+                ));
+            }
             _ => unreachable!("scalar primary"),
         })
     }
