@@ -813,21 +813,16 @@ fn crowded_explicit_work_above_the_floor_is_refused_retryably_then_completes() {
     db.query_sql("CREATE TABLE t (id BIGINT PRIMARY KEY, body TEXT)")
         .unwrap();
     db.query_sql("INSERT INTO t VALUES (1, 'one')").unwrap();
-    // Capacity fits the largest owner charge (a compaction's configured
-    // allowance) plus the floor and a margin, so no refusal below is
+    // Capacity fits the largest owner charge (overflow compaction's unhydrated
+    // closure scan allowance; row-page compaction uses the shared 64 KiB owner
+    // charge, #2099) plus the floor and a margin, so no refusal below is
     // permanent.
-    let largest_owner = db
-        .runtime
-        .get()
-        .unwrap()
-        .store
-        .relational_row_page_compaction_admission_bytes(Default::default())
-        .unwrap()
-        .max(
-            crate::store::RelationalOverflowCompactionConfig::default()
-                .admission_bytes()
-                .unwrap(),
-        );
+    let largest_owner = hawdb_storage::background::EXPLICIT_CHECKPOINT_OWNER_MEMORY_BYTES.max(
+        crate::store::RelationalOverflowCompactionConfig::default()
+            .admission_bytes()
+            .unwrap(),
+    );
+    assert!(largest_owner + CHECKPOINT_WORKING_MEMORY_FLOOR_BYTES <= 128 * MIB);
     let capacity = largest_owner + CHECKPOINT_WORKING_MEMORY_FLOOR_BYTES + 8 * MIB;
     let governor = capacity_governor(capacity);
     db.set_runtime_governor(governor.clone());
@@ -1292,4 +1287,110 @@ fn cypher_checkpoint_under_caller_permit_accounts_memory_cumulatively_without_do
         caller.task().reserve_working_memory(1),
         Err(hawdb_core::RuntimeMemoryError::Closed)
     ));
+}
+
+#[test]
+fn default_relational_compactions_are_admitted_on_256_mib_governor() {
+    use std::num::NonZeroU64;
+
+    let fixture = Fixture::new();
+    let seed_db_dir = fixture.0.with_extension("seed-256m");
+    {
+        let mut seed = Database::open_with_config(
+            &seed_db_dir,
+            DatabaseConfig {
+                relational_index_mode: crate::RelationalIndexMode::Shadow,
+                ..DatabaseConfig::default()
+            },
+        )
+        .unwrap();
+        seed.query_sql("CREATE TABLE docs (id BIGINT PRIMARY KEY, body TEXT)")
+            .unwrap();
+        let body = format!("overflow-{}", "x".repeat(8 * 1024));
+        seed.query_sql(&format!("INSERT INTO docs VALUES (1, '{body}')"))
+            .unwrap();
+        seed.checkpoint().unwrap();
+    }
+    let mut db = Database::open_with_config(
+        &seed_db_dir,
+        DatabaseConfig {
+            storage_residency_mode: crate::StorageResidencyMode::OutOfCore,
+            relational_index_mode: crate::RelationalIndexMode::Authoritative,
+            ..DatabaseConfig::default()
+        },
+    )
+    .unwrap();
+    let row_requirement = db
+        .runtime
+        .get()
+        .unwrap()
+        .store
+        .relational_row_page_compaction_admission_bytes(Default::default())
+        .unwrap();
+    let overflow_allowance = crate::store::RelationalOverflowCompactionConfig::default()
+        .admission_bytes()
+        .unwrap();
+    assert_eq!(row_requirement, CHECKPOINT_WORKING_MEMORY_FLOOR_BYTES);
+    assert!(row_requirement <= 128 * MIB);
+    assert!(overflow_allowance + CHECKPOINT_WORKING_MEMORY_FLOOR_BYTES <= 128 * MIB);
+
+    let governor = capacity_governor(256 * MIB);
+    db.set_runtime_governor(governor.clone());
+
+    let row_report = db
+        .compact_relational_row_pages_context(Default::default(), &refuse())
+        .unwrap();
+    assert_eq!(
+        row_report.admitted_memory_bytes,
+        CHECKPOINT_WORKING_MEMORY_FLOOR_BYTES
+    );
+    assert_idle(&governor);
+
+    let overflow_report = db
+        .compact_relational_overflow_context(Default::default(), &refuse())
+        .unwrap();
+    assert_eq!(overflow_report.admitted_memory_bytes, overflow_allowance);
+    assert_idle(&governor);
+
+    drop(db);
+    let _ = std::fs::remove_dir_all(&seed_db_dir);
+    // Keep materialized-allowance refusal typed and non-retryable (#2099).
+    let mut mat_db = seeded(&fixture, 8);
+    mat_db
+        .query_sql("CREATE TABLE docs (id BIGINT PRIMARY KEY, body TEXT)")
+        .unwrap();
+    mat_db
+        .query_sql("INSERT INTO docs VALUES (1, 'hello')")
+        .unwrap();
+    mat_db.set_runtime_governor(governor.clone());
+    let err = mat_db
+        .compact_relational_row_pages_context(
+            crate::store::RelationalRowPageCompactionConfig {
+                max_materialized_checkpoint_bytes: NonZeroU64::new(1).unwrap(),
+                ..Default::default()
+            },
+            &refuse(),
+        )
+        .unwrap_err();
+    match err {
+        HawDBError::ResourceBudgetExceeded(budget) => {
+            assert!(!budget.retryable, "{budget:?}");
+            assert_eq!(budget.resource, hawdb_core::ResourceBudgetKind::MemoryBytes);
+            assert_eq!(budget.scope, hawdb_core::ResourceBudgetScope::Operator);
+            assert_eq!(budget.budget, 1);
+            assert!(budget.requested > budget.budget, "{budget:?}");
+            assert_eq!(
+                budget.budget_option,
+                "RelationalRowPageCompactionConfig.max_materialized_checkpoint_bytes"
+            );
+            assert!(
+                budget.message.contains("materialized checkpoint allowance"),
+                "{}",
+                budget.message
+            );
+        }
+        other => panic!("expected typed ResourceBudgetExceeded, got {other:?}"),
+    }
+    assert!(!mat_db.storage_handle_poisoned().unwrap());
+    assert_idle(&governor);
 }

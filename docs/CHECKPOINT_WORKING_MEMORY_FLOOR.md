@@ -303,6 +303,8 @@ minimum capacity at which it can succeed.
 |---|---|---|
 | Automatic round | 64 KiB | 67,108,864 |
 | `Database` / `ConcurrentDatabase` checkpoint, settle | 64 KiB | 67,108,864 |
+| `Database::compact_relational_row_pages_context` | 64 KiB (was `config.admission_bytes()` 212 MiB + `max_materialized_checkpoint_bytes * 2` 128 MiB + columnar shadow, #2099) | 67,108,864 (was ~404 MiB without shadow, plus shadow) |
+| `Database::compact_relational_overflow_context` | 26 MiB (`reference_sort` 8 MiB + `overlay` 16 MiB + 2 row pages 2 MiB; was 154 MiB including unused `2 * DEFAULT_MAX_RELATIONAL_HYDRATION_BYTES`, #2099) | 94,306,304 (`26 MiB + 64 MiB - 64 KiB`, `<= 128 MiB`; was ~218 MiB) |
 | `EmbeddedStoreHandle` checkpoint, settle | 64 KiB (was 64 MiB blocking-operator memory + columnar shadow reservation) | 67,108,864 (was 84,992,928 with the shadow off, plus at least 208 MiB with it on) |
 | `EmbeddedStoreHandle::apply_schema_migration_registries_context` (writable) | 64 KiB (migration statements charged incrementally, #2101) | 67,108,864 (`schema_migration_apply_capacity_required_bytes()`) |
 
@@ -343,10 +345,18 @@ The handle's former 64 MiB charge protected nothing: incremental checkpoint
 allocations draw on the floor and then the governor, never on the fixed owner
 charge (`crates/qos/src/runtime/working_memory/incremental.rs`), and the
 handle runs the same `Database` checkpoint code as the 64 KiB paths. The
-columnar shadow (off by default) is not part of any checkpoint requirement:
-after publication its build makes one non-waiting admission of its own
-builder reservation, on every path, and a refusal fails only the shadow
-build, which the next checkpoint retries.
+columnar shadow (off by default) is not part of any checkpoint or compaction
+requirement (#2070, #2099): after publication its build makes one non-waiting
+admission of its own builder reservation, on every path, and a refusal fails
+only the shadow build, which the next checkpoint retries.
+
+For row-page compaction, exceeding
+`RelationalRowPageCompactionConfig::max_materialized_checkpoint_bytes` on a
+materialized store is refused before checkpoint preparation with a
+non-retryable `HawDBError::ResourceBudgetExceeded` (`scope = Operator`,
+`budget_option = RelationalRowPageCompactionConfig.max_materialized_checkpoint_bytes`,
+`requested` = estimated materialized bytes, `budget` = configured limit),
+leaving the handle unpoisoned (#2099).
 
 #### Cypher `CHECKPOINT` inside an admitted query
 

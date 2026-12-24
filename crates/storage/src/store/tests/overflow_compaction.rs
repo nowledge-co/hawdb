@@ -17,8 +17,14 @@ use super::*;
 #[test]
 fn exact_overflow_compaction_rewrites_reachable_closure_without_hydration() {
     let default_config = super::RelationalOverflowCompactionConfig::default();
-    assert_eq!(default_config.admission_bytes().unwrap(), 154 * 1024 * 1024);
-    assert!(default_config.admission_bytes().unwrap() < 512 * 1024 * 1024);
+    // Unhydrated closure scan only: sort (8 MiB) + overlay (16 MiB) + 2 row
+    // pages (2 MiB); overflow payloads are never hydrated (#2099).
+    assert_eq!(default_config.admission_bytes().unwrap(), 26 * 1024 * 1024);
+    assert!(
+        default_config.admission_bytes().unwrap()
+            + crate::background::EXPLICIT_CHECKPOINT_WORKING_MEMORY_FLOOR_BYTES
+            <= 128 * 1024 * 1024
+    );
     let path = unique_test_dir("exact-overflow-compaction");
     let seed_replay = WalReplayConfig {
         relational_index_mode: RelationalIndexMode::Shadow,
