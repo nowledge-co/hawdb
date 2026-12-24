@@ -2220,7 +2220,7 @@ rule r_sum_allowing_aggregates(depth:Depth) -> NodeId =
 
  rule detach_clause(depth:Depth) -> NodeId = mark:capture_mark() result:((enter(depth) start:position!() children:(((([token if token.is_keyword(cx.input, "DETACH")] { () } / fail("DETACH"))) (([token if token.is_keyword(cx.input, "DELETE")] { () } / fail("DELETE"))) c2:((c0:(v_identifier(depth.descend(0,0))) c1:((saved:diagnostic() begin:position!() result:(c:(((([token if token.kind == TokenKind::Comma] { () } / fail("','"))) c1:(v_identifier(depth.descend(0,0))) { (c1,) })) { c } / failed:repetition_stop(begin,saved) { failed }) { result })*) { (c0,c1) })) { (c2,) })) end:position!() {? cx.node(191,start,end,children) }) / rewind_capture(mark,false) rejected:expected!("matching Cypher rule") {rejected}) {result}
 
- rule v_identifier(depth:Depth) -> NodeId = mark:capture_mark() result:((enter(depth) start:position!() children:(([token if token.kind == TokenKind::Word] { () } / fail("identifier"))) end:position!() {? cx.node(192,start,end,children) }) / rewind_capture(mark,false) rejected:expected!("matching Cypher rule") {rejected}) {result}
+ rule v_identifier(depth:Depth) -> NodeId = mark:capture_mark() result:((enter(depth) start:position!() children:(([token if matches!(token.kind, TokenKind::Word | TokenKind::QuotedIdentifier)] { () } / fail("identifier"))) end:position!() {? cx.node(192,start,end,children) }) / rewind_capture(mark,false) rejected:expected!("matching Cypher rule") {rejected}) {result}
 
  rule v_value(depth:Depth) -> NodeId = mark:capture_mark() begin:position!() saved:diagnostic() result:((enter(depth) start:position!() children:((a:(v_parameter(depth.descend(0,0))) { Either::Left(a) } / b:((a:(v_list(depth.descend(0,0))) { Either::Left(a) } / b:((a:(v_string(depth.descend(0,0))) { Either::Left(a) } / b:((a:(v_number(depth.descend(0,0))) { Either::Left(a) } / b:((a:(v_boolean(depth.descend(0,0))) { Either::Left(a) } / b:((a:(v_null(depth.descend(0,0))) { Either::Left(a) } / b:((a:(v_current_timestamp(depth.descend(0,0))) { Either::Left(a) } / b:((a:(v_timestamp(depth.descend(0,0))) { Either::Left(a) } / b:((a:(v_cast(depth.descend(0,0))) { Either::Left(a) } / b:((a:(v_temporal(depth.descend(1,0))) { Either::Left(a) } / b:(v_property(depth.descend(0,0))) { Either::Right(b) })) { Either::Right(b) })) { Either::Right(b) })) { Either::Right(b) })) { Either::Right(b) })) { Either::Right(b) })) { Either::Right(b) })) { Either::Right(b) })) { Either::Right(b) })) { Either::Right(b) })) end:position!() {? cx.node(193,start,end,children) }) / rewind_capture(mark,false) value_failure(begin,saved) rejected:expected!("matching Cypher rule") {rejected}) {result}
 
@@ -2301,7 +2301,7 @@ rule r_sum_allowing_aggregates(depth:Depth) -> NodeId =
 
  rule schema_create(depth:Depth) -> NodeId = mark:capture_mark() result:((enter(depth) start:position!() children:((a:(schema_index(depth.descend(0,0))) { Either::Left(a) } / b:((a:(schema_constraint(depth.descend(0,0))) { Either::Left(a) } / b:((a:(schema_property(depth.descend(0,0))) { Either::Left(a) } / b:(schema_table(depth.descend(0,0))) { Either::Right(b) })) { Either::Right(b) })) { Either::Right(b) })) end:position!() {? cx.node(230,start,end,children) }) / rewind_capture(mark,false) rejected:expected!("matching Cypher rule") {rejected}) {result}
 
- rule schema_identifier(depth:Depth) -> NodeId = mark:capture_mark() result:((enter(depth) start:position!() children:(([token if token.kind == TokenKind::Word] { () } / fail("a Cypher schema token"))) end:position!() {? cx.node(231,start,end,children) }) / rewind_capture(mark,false) rejected:expected!("matching Cypher rule") {rejected}) {result}
+ rule schema_identifier(depth:Depth) -> NodeId = mark:capture_mark() result:((enter(depth) start:position!() children:(([token if matches!(token.kind, TokenKind::Word | TokenKind::QuotedIdentifier)] { () } / fail("a Cypher schema token"))) end:position!() {? cx.node(231,start,end,children) }) / rewind_capture(mark,false) rejected:expected!("matching Cypher rule") {rejected}) {result}
 
  rule schema_kind(depth:Depth) -> NodeId = mark:capture_mark() result:((enter(depth) start:position!() children:(([token if { token.kind == TokenKind::Word && { let word = token.text(cx.input); match word.len() { 4 => word.eq_ignore_ascii_case("NODE"), 12 => word.eq_ignore_ascii_case("RELATIONSHIP"), _ => false } } }] { () } / fail("NODE"))) end:position!() {? cx.node(232,start,end,children) }) / rewind_capture(mark,false) rejected:expected!("matching Cypher rule") {rejected}) {result}
 
@@ -2415,6 +2415,7 @@ fn recognize_inner<'a>(
                 matches!(
                     token.kind,
                     TokenKind::Word
+                        | TokenKind::QuotedIdentifier
                         | TokenKind::String
                         | TokenKind::UnterminatedString
                         | TokenKind::Number

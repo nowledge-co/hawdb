@@ -363,11 +363,11 @@ impl Transformer<'_> {
         if let Some(items) = self.tree.child(node, rule_id!("u_yields")) {
             for item in self.tree.children(items) {
                 let name = self
-                    .text(self.tree.required(*item, rule_id!("v_identifier")))
-                    .to_owned();
+                    .ident(self.tree.required(*item, rule_id!("v_identifier")))
+                    .into_owned();
                 let alias = self.tree.child(*item, rule_id!("u_yield_alias")).map(|id| {
-                    self.text(self.tree.required(id, rule_id!("v_identifier")))
-                        .to_owned()
+                    self.ident(self.tree.required(id, rule_id!("v_identifier")))
+                        .into_owned()
                 });
                 yields.push(self.source(*item, YieldItemKind { name, alias }));
             }
@@ -393,8 +393,10 @@ impl Transformer<'_> {
                     .named_children(returned, rule_id!("v_identifier"))
                     .into_iter()
                     .map(|id| {
-                        let expression = self
-                            .source(id, ScalarExpressionKind::Variable(self.text(id).to_owned()));
+                        let expression = self.source(
+                            id,
+                            ScalarExpressionKind::Variable(self.ident(id).into_owned()),
+                        );
                         let expression = self.source(id, ReturnExpressionKind::Value(expression));
                         self.source(
                             id,

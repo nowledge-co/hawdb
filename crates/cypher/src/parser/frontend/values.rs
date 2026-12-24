@@ -14,10 +14,12 @@ impl Transformer<'_> {
             return self.value(node, depth);
         }
         self.check_depth(node, depth, 1)?;
-        let variable = self.text(self.tree.required(node, rule_id!("v_identifier")));
+        let variable = self
+            .ident(self.tree.required(node, rule_id!("v_identifier")))
+            .into_owned();
         let kind = if let Some(contents) = self.tree.child(node, rule_id!("v_conversion_contents"))
         {
-            let function = hawdb_core::ConversionFunction::from_function_name(variable)
+            let function = hawdb_core::ConversionFunction::from_function_name(&variable)
                 .expect("matched conversion name");
             let argument = self.property_value(self.tree.children(contents)[0], depth + 1)?;
             ValueExpressionKind::Conversion {
@@ -27,7 +29,7 @@ impl Transformer<'_> {
         } else {
             let index = self.tree.required(node, rule_id!("v_number"));
             ValueExpressionKind::BindingIndex {
-                variable: variable.to_owned(),
+                variable,
                 index: self.text(index).parse().map_err(|_| {
                     let span = self.tree.span(index, self.tokens);
                     if let Some((whole, _)) = self.text(index).split_once('.') {
@@ -48,21 +50,24 @@ impl Transformer<'_> {
         let span = self.tree.span(node, self.tokens);
         &self.input[span.start..span.end]
     }
-    fn identifiers(&self, node: NodeId) -> impl Iterator<Item = &str> {
+    pub(super) fn ident(&self, node: NodeId) -> std::borrow::Cow<'_, str> {
+        super::lexer::unquote_identifier(self.text(node))
+    }
+    fn identifiers(&self, node: NodeId) -> impl Iterator<Item = std::borrow::Cow<'_, str>> {
         self.tree
             .children(node)
             .iter()
             .filter(|id| self.tree.rule_id(**id) == rule_id!("v_identifier"))
-            .map(|id| self.text(*id))
+            .map(|id| self.ident(*id))
     }
     pub(super) fn ids(&self, node: NodeId) -> Vec<String> {
-        self.identifiers(node).map(str::to_owned).collect()
+        self.identifiers(node).map(|s| s.into_owned()).collect()
     }
     pub(super) fn identifier_pair(&self, node: NodeId) -> (String, String) {
         let mut names = self.identifiers(node);
         (
-            names.next().expect("first identifier").to_owned(),
-            names.next().expect("second identifier").to_owned(),
+            names.next().expect("first identifier").into_owned(),
+            names.next().expect("second identifier").into_owned(),
         )
     }
     pub(super) fn joined_ids(&self, node: NodeId, separator: &str) -> String {
@@ -76,7 +81,7 @@ impl Transformer<'_> {
             if index > 0 {
                 result.push_str(separator);
             }
-            result.push_str(name);
+            result.push_str(&name);
         }
         result
     }
@@ -85,16 +90,16 @@ impl Transformer<'_> {
         let selected = self.tree.children(node)[0];
         let kind = match self.tree.node(selected).name.expect("named value rule") {
             "v_parameter" => ValueExpressionKind::Parameter(
-                self.text(self.tree.required(selected, rule_id!("v_identifier")))
-                    .to_owned(),
+                self.ident(self.tree.required(selected, rule_id!("v_identifier")))
+                    .into_owned(),
             ),
             "v_property" => {
                 let mut names = self.identifiers(selected);
-                let variable = names.next().expect("value binding").to_owned();
+                let variable = names.next().expect("value binding").into_owned();
                 if let Some(property) = names.next() {
                     ValueExpressionKind::BindingProperty {
                         variable,
-                        property: property.to_owned(),
+                        property: property.into_owned(),
                     }
                 } else {
                     ValueExpressionKind::Binding(variable)
@@ -190,8 +195,8 @@ impl Transformer<'_> {
         let mut properties = std::collections::BTreeMap::new();
         for child in children {
             let name = self
-                .text(self.tree.required(child, rule_id!("v_identifier")))
-                .to_owned();
+                .ident(self.tree.required(child, rule_id!("v_identifier")))
+                .into_owned();
             let value_node = self
                 .tree
                 .child(child, rule_id!("v_property_value"))

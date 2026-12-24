@@ -12,12 +12,15 @@ impl Transformer<'_> {
     fn schema_text(&self, node: NodeId) -> &str {
         self.tokens[self.tree.node(node).start].text(self.input)
     }
+    fn schema_ident(&self, node: NodeId) -> std::borrow::Cow<'_, str> {
+        super::lexer::unquote_identifier(self.schema_text(node))
+    }
     fn schema_ids(&self, node: NodeId) -> Vec<String> {
         self.tree
             .children(node)
             .iter()
             .filter(|id| self.tree.rule_id(**id) == rule_id!("schema_identifier"))
-            .map(|id| self.schema_text(*id).to_owned())
+            .map(|id| self.schema_ident(*id).into_owned())
             .collect()
     }
     fn schema_kind(&self, node: NodeId) -> SchemaTableKind {
@@ -302,7 +305,10 @@ impl Transformer<'_> {
                     || !clause[1].is_keyword(self.input, "KEY")
                     || clause[2].kind != TokenKind::LeftParen
                     || clause[4].kind != TokenKind::RightParen
-                    || clause[3].kind != TokenKind::Word
+                    || !matches!(
+                        clause[3].kind,
+                        TokenKind::Word | TokenKind::QuotedIdentifier
+                    )
                 {
                     let has_comma = clause.iter().any(|t| t.kind == TokenKind::Comma);
                     let message = if has_comma {
@@ -317,7 +323,8 @@ impl Transformer<'_> {
                         self.error_at(pos, "multiple PRIMARY KEY declarations are not supported")
                     );
                 }
-                primary_key = Some(clause[3].text(self.input).to_owned());
+                primary_key =
+                    Some(super::lexer::unquote_identifier(clause[3].text(self.input)).into_owned());
                 continue;
             }
             if clause[0].is_keyword(self.input, "CONSTRAINT")
@@ -329,10 +336,15 @@ impl Transformer<'_> {
                     "table-level constraints other than PRIMARY KEY(column) are not supported in CREATE NODE TABLE",
                 ));
             }
-            if clause[0].kind != TokenKind::Word || clause.len() < 2 {
+            if !matches!(
+                clause[0].kind,
+                TokenKind::Word | TokenKind::QuotedIdentifier
+            ) || clause.len() < 2
+            {
                 return Err(self.error_at(pos, "expected column name and type"));
             }
-            let col_name = clause[0].text(self.input).to_owned();
+            let col_name =
+                super::lexer::unquote_identifier(clause[0].text(self.input)).into_owned();
             if !seen_columns.insert(col_name.clone()) {
                 return Err(self.error_at(
                     pos,

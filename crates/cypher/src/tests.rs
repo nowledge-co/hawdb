@@ -172,6 +172,7 @@ fn assert_grouped_count(
     assert_eq!(projection.items[1].alias.as_deref(), Some(alias));
 }
 
+mod backtick_identifiers;
 mod backtracking;
 mod comparison_chains;
 mod default_pipeline;

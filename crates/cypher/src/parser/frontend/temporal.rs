@@ -27,18 +27,20 @@ impl Transformer<'_> {
         let member = self
             .tree
             .child(name, rule_id!("v_identifier"))
-            .map(|id| self.text(id));
-        TemporalFunction::from_name(namespace.text(self.input), member).ok_or_else(|| {
-            if scalar {
-                super::parse_error(
-                    self.input,
-                    namespace.span().end,
-                    &format!("unknown temporal function {}.*", namespace.text(self.input)),
-                )
-            } else {
-                self.error(node, "unknown temporal function")
-            }
-        })
+            .map(|id| self.ident(id));
+        TemporalFunction::from_name(namespace.text(self.input), member.as_deref()).ok_or_else(
+            || {
+                if scalar {
+                    super::parse_error(
+                        self.input,
+                        namespace.span().end,
+                        &format!("unknown temporal function {}.*", namespace.text(self.input)),
+                    )
+                } else {
+                    self.error(node, "unknown temporal function")
+                }
+            },
+        )
     }
     fn temporal_arity(&self, node: NodeId, function: TemporalFunction, count: usize) -> Result<()> {
         let (min, max) = function.arity();
@@ -106,8 +108,8 @@ impl Transformer<'_> {
         let mut entries = Vec::new();
         for pair in self.tree.children(node).as_chunks::<2>().0 {
             let span = self.tree.span(pair[0], self.tokens);
-            let key = &input[span.start..span.end];
-            if !keys.insert(key) {
+            let key = super::lexer::unquote_identifier(&input[span.start..span.end]);
+            if !keys.insert(key.clone()) {
                 return Err(super::parse_error(
                     input,
                     span.end,
@@ -115,7 +117,7 @@ impl Transformer<'_> {
                 ));
             }
             let value = self.case_scalar(pair[1], depth)?;
-            entries.push((key.to_owned(), value));
+            entries.push((key.into_owned(), value));
         }
         Ok(entries)
     }
@@ -123,7 +125,7 @@ impl Transformer<'_> {
         self.check_depth(node, depth, 1)?;
         let mut entries = BTreeMap::new();
         for pair in self.tree.children(node).as_chunks::<2>().0 {
-            let key = self.text(pair[0]).to_owned();
+            let key = self.ident(pair[0]).into_owned();
             if entries.contains_key(&key) {
                 return Err(super::parse_error(
                     self.input,
@@ -256,18 +258,19 @@ impl Transformer<'_> {
         let mut identifiers = self.iter_named_children(node, rule_id!("v_identifier"));
         let variable_node = identifiers.next().expect("reference variable");
         let property_node = identifiers.next().expect("reference property");
-        let variable = self.text(variable_node);
-        let property = self.text(property_node).to_owned();
-        let literal = if variable.eq_ignore_ascii_case("true") {
+        let raw_variable = self.text(variable_node);
+        let property = self.ident(property_node).into_owned();
+        let literal = if raw_variable.eq_ignore_ascii_case("true") {
             Some(Value::Bool(true))
-        } else if variable.eq_ignore_ascii_case("false") {
+        } else if raw_variable.eq_ignore_ascii_case("false") {
             Some(Value::Bool(false))
-        } else if variable.eq_ignore_ascii_case("null") {
+        } else if raw_variable.eq_ignore_ascii_case("null") {
             Some(Value::Null)
         } else {
             None
         };
-        if variable.eq_ignore_ascii_case("CASE") {
+        let variable = self.ident(variable_node);
+        if raw_variable.eq_ignore_ascii_case("CASE") {
             return Err(self.error(node, "expected CASE expression"));
         }
         let kind = if let Some(literal) = literal {
@@ -279,7 +282,7 @@ impl Transformer<'_> {
             }
         } else {
             ScalarExpressionKind::Property {
-                variable: variable.to_owned(),
+                variable: variable.into_owned(),
                 property,
             }
         };
@@ -342,8 +345,8 @@ impl Transformer<'_> {
         let input = self.input;
         for pair in self.tree.children(node).as_chunks::<2>().0 {
             let span = self.tree.span(pair[0], self.tokens);
-            let key = &input[span.start..span.end];
-            if !keys.insert(key) {
+            let key = super::lexer::unquote_identifier(&input[span.start..span.end]);
+            if !keys.insert(key.clone()) {
                 return Err(super::parse_error(
                     input,
                     span.end,
@@ -355,7 +358,7 @@ impl Transformer<'_> {
             } else {
                 self.captured_value_scalar(pair[1], depth + 1)?
             };
-            entries.push((key.to_owned(), value));
+            entries.push((key.into_owned(), value));
         }
         Ok(self.source(node, ScalarExpressionKind::MapLiteral(entries)))
     }
