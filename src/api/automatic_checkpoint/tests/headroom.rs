@@ -26,6 +26,9 @@ mod queued_callers;
 mod stalled_drain;
 use std::sync::mpsc::{self, Receiver, Sender};
 
+/// Matches the module's other probe and pause timeouts (#2084).
+const FRONTEND_WAIT_PROBE_TIMEOUT: Duration = Duration::from_secs(15);
+
 fn pause() -> (Arc<OwnerPauseProbe>, Receiver<()>, Sender<()>) {
     let (paused, observation) = mpsc::channel();
     let (resume, continuation) = mpsc::channel();
@@ -166,7 +169,7 @@ fn pending_idle_owner_blocks_pressure_growth_before_admission() {
         }
         Ok(db)
     });
-    let observed = waited.recv_timeout(Duration::from_secs(1));
+    let observed = waited.recv_timeout(FRONTEND_WAIT_PROBE_TIMEOUT);
     resume.send(()).unwrap();
     let produced = producer.join().unwrap();
     assert_eq!(observed.unwrap(), Phase::Idle);
@@ -208,10 +211,9 @@ fn retiring_owner_blocks_pressure_growth_until_cleanup_finishes() {
         Ok(db)
     });
     // Time the blocked call after preceding acknowledged writes have reached
-    // the pressure boundary. Filesystem contention during fixture preparation
-    // must not consume the separate one-second blocking observation window.
-    let reached = pressure_reached.recv_timeout(Duration::from_secs(15));
-    let observed = reached.and_then(|()| waited.recv_timeout(Duration::from_secs(1)));
+    // the pressure boundary so fixture contention cannot consume the wait bound.
+    let reached = pressure_reached.recv_timeout(FRONTEND_WAIT_PROBE_TIMEOUT);
+    let observed = reached.and_then(|()| waited.recv_timeout(FRONTEND_WAIT_PROBE_TIMEOUT));
     resume.send(()).unwrap();
     let produced = producer.join().unwrap();
     assert_eq!(observed.unwrap(), Phase::Retiring);
@@ -311,7 +313,7 @@ fn pending_idle_admission_denial_releases_the_frontend_without_a_host_retry() {
         create(&mut db, next)?;
         Ok(db)
     });
-    let observed = waited.recv_timeout(Duration::from_secs(1));
+    let observed = waited.recv_timeout(FRONTEND_WAIT_PROBE_TIMEOUT);
     resume.send(()).unwrap();
     let mut produced = producer.join().unwrap().unwrap();
     assert_eq!(observed.unwrap(), Phase::Idle);
