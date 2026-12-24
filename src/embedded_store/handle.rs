@@ -3482,7 +3482,8 @@ impl EmbeddedStoreHandle {
         match admit_runtime(&governor, request, &task) {
             Err(HawDBError::RuntimeAdmissionRefused(refusal))
                 if refusal.code
-                    == crate::RuntimeAdmissionCode::BackgroundTaskSaturated.as_str() => {}
+                    == crate::RuntimeAdmissionCode::BackgroundTaskSaturated.as_str()
+                    || refusal.code == crate::RuntimeAdmissionCode::QueuedAhead.as_str() => {}
             result => return result,
         }
 
