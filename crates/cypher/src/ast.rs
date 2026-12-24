@@ -557,11 +557,13 @@ pub enum ScalarExpressionKind {
     JsonString {
         expression: Box<ScalarExpression>,
         path: ValueExpression,
+        null_on_error: bool,
     },
     JsonValue {
         expression: Box<ScalarExpression>,
         path: ValueExpression,
         null_on_non_scalar: bool,
+        null_on_error: bool,
     },
     Left {
         expression: Box<ScalarExpression>,

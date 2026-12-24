@@ -72,3 +72,29 @@ JSON, non-string documents, invalid paths, memory/result limits and cancellation
 remain errors. It does not accept error-suppression clauses or change either
 existing `json_value` mode. This additive query capability changes no stored
 bytes and does not authorize a host data-plane cutover.
+
+## Error-tolerant selection
+
+[`try_json_string(document, path)` and `try_json_value(document, path)`](https://github.com/nowledge-co/hawdb/issues/2012)
+mirror `json_string` and `json_value` using the same dotted literal or
+parameter paths, `CASE`/`COALESCE`/`WITH`/predicate/aggregate positions, and
+1 MiB per-document limit, but return `NULL` for per-row data-shape errors:
+
+- malformed JSON documents,
+- documents exceeding the 1 MiB input limit,
+- non-string documents,
+- selected arrays or objects (for `try_json_value`; `try_json_string` already
+  returns `NULL` for non-string values), and
+- integers outside signed 64-bit range or unrepresentable numbers (for
+  `try_json_value`).
+
+```cypher
+MATCH (m:Memory)
+RETURN coalesce(try_json_string(m.metadata, '$.state'), 'unknown') AS state,
+       try_json_value(m.metadata, '$.score') AS score
+```
+
+This keeps a single malformed legacy document from aborting a full scan.
+Plan-time invalid paths, temporary parse-memory reservations, result budgets,
+and task cancellation/stop errors are **not** swallowed and still fail the
+query. Neither function accepts `NULL ON NONSCALAR` or `NULL ON ERROR`.

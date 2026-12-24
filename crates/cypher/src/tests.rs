@@ -3434,6 +3434,66 @@ fn parses_json_value_null_on_nonscalar_as_an_explicit_mode() {
 }
 
 #[test]
+fn parses_try_json_selectors_without_error_suppression_clauses() {
+    for function in ["try_json_string", "TRY_JSON_STRING", "Try_Json_String"] {
+        let statement = parse(&format!(
+            "MATCH (m:Memory) WHERE {function}(m.metadata, $path) = 'active' RETURN {function}(m.metadata, '$.state') AS state"
+        ))
+        .unwrap();
+        let Statement::Pipeline(query) = statement else {
+            panic!("expected pipeline");
+        };
+        let ReturnExpressionKind::Value(value) = &pipeline_return(&query).items[0].expression.kind
+        else {
+            panic!("expected scalar return");
+        };
+        assert!(matches!(
+            &value.kind,
+            ScalarExpressionKind::JsonString {
+                null_on_error: true,
+                ..
+            }
+        ));
+    }
+    for function in ["try_json_value", "TRY_JSON_VALUE", "Try_Json_Value"] {
+        let statement = parse(&format!(
+            "MATCH (m:Memory) WHERE {function}(m.metadata, $path) = 'active' RETURN {function}(m.metadata, '$.state') AS state"
+        ))
+        .unwrap();
+        let Statement::Pipeline(query) = statement else {
+            panic!("expected pipeline");
+        };
+        let ReturnExpressionKind::Value(value) = &pipeline_return(&query).items[0].expression.kind
+        else {
+            panic!("expected scalar return");
+        };
+        assert!(matches!(
+            &value.kind,
+            ScalarExpressionKind::JsonValue {
+                null_on_non_scalar: false,
+                null_on_error: true,
+                ..
+            }
+        ));
+    }
+    for expression in [
+        "try_json_string(m.metadata)",
+        "try_json_string(m.metadata, '$.state', 1)",
+        "try_json_string(m.metadata, '$.state' NULL ON NONSCALAR)",
+        "try_json_string(m.metadata, '$.state' NULL ON ERROR)",
+        "try_json_value(m.metadata)",
+        "try_json_value(m.metadata, '$.state', 1)",
+        "try_json_value(m.metadata, '$.state' NULL ON NONSCALAR)",
+        "try_json_value(m.metadata, '$.state' NULL ON ERROR)",
+    ] {
+        assert!(
+            parse(&format!("MATCH (m:Memory) RETURN {expression}")).is_err(),
+            "{expression}"
+        );
+    }
+}
+
+#[test]
 fn parses_coalesce_and_left_predicates() {
     let statement = parse(
         "MATCH (m:Memory) WHERE COALESCE(m.created_at, m.last_accessed_at) >= $cutoff AND LEFT(COALESCE(m.title, ''), 4) = 'Graph' RETURN m.id",
