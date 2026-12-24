@@ -119,12 +119,52 @@ impl std::error::Error for AppendTableError {
             Self::PublishOutcomeUnknown(error) => Some(error.as_ref()),
             Self::FileDescriptors(error) => Some(error),
             Self::UnsupportedFormat(error) => Some(error),
+            Self::Constraint(_) => Some(&hawdb_core::RelationalErrorKind::Constraint),
+            Self::Schema(_) => Some(&hawdb_core::RelationalErrorKind::Schema),
             _ => None,
         }
     }
 }
 
 impl AppendTableError {
+    /// The typed kind of a constraint or schema refusal, mirroring
+    /// `RelationalError::kind`.
+    pub const fn kind(&self) -> Option<hawdb_core::RelationalErrorKind> {
+        match self {
+            Self::Constraint(_) => Some(hawdb_core::RelationalErrorKind::Constraint),
+            Self::Schema(_) => Some(hawdb_core::RelationalErrorKind::Schema),
+            _ => None,
+        }
+    }
+
+    /// Maps an [`Self::Admission`] refusal onto a non-retryable typed
+    /// [`hawdb_core::ResourceBudgetError`] while preserving the exact message.
+    pub fn admission_budget_error(&self) -> Option<hawdb_core::ResourceBudgetError> {
+        let Self::Admission(message) = self else {
+            return None;
+        };
+        let resource = if message.contains("rows")
+            || message.contains("count")
+            || message.contains("values")
+        {
+            hawdb_core::ResourceBudgetKind::WorkUnits
+        } else {
+            hawdb_core::ResourceBudgetKind::MemoryBytes
+        };
+        Some(hawdb_core::ResourceBudgetError {
+            resource,
+            scope: hawdb_core::ResourceBudgetScope::Operator,
+            owner: "append table".to_string(),
+            memory_class: None,
+            requested: 0,
+            used: 0,
+            budget: 0,
+            budget_option: "AppendMutationLimits",
+            message: self.to_string(),
+            retryable: false,
+        })
+    }
+
     pub(crate) fn from_io(context: &str, error: std::io::Error) -> Self {
         match hawdb_core::error::file_descriptor_error(&error) {
             Some(error) => Self::FileDescriptors(error),
