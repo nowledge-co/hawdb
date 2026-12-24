@@ -1173,6 +1173,7 @@ pub struct GraphStore {
     projected_graphs: CowSegment<BTreeMap<String, ProjectedGraphDefinition>>,
     projected_graph_artifacts: crate::projection::artifact::CheckpointProjectedGraphRoot,
     stable_id_mapping: CowSegment<StoreStableIdMapping>,
+    stable_id_mapping_reader: Option<Arc<crate::stable_identity::StableIdentityMappingReader>>,
     initial_import_source_fingerprint: Option<String>,
     search_projection_database_identity: Option<hawdb_core::Uuid>,
     search_projection_change_log_start_epoch: u64,
@@ -2589,6 +2590,7 @@ impl GraphStore {
             projected_graphs: CowSegment::default(),
             projected_graph_artifacts: Default::default(),
             stable_id_mapping: CowSegment::default(),
+            stable_id_mapping_reader: None,
             initial_import_source_fingerprint: None,
             search_projection_database_identity: None,
             search_projection_change_log_start_epoch: 0,
@@ -2930,14 +2932,41 @@ impl GraphStore {
         start_epoch: u64,
         limits: ProjectionFeedLimits,
     ) -> std::result::Result<ProjectionFeedCursor, ProjectionFeedError> {
+        self.capture_projection_feed_with_relationships(start_epoch, limits, false)
+    }
+
+    #[doc(hidden)]
+    pub fn capture_projection_feed_with_relationships(
+        &self,
+        start_epoch: u64,
+        limits: ProjectionFeedLimits,
+        include_relationships: bool,
+    ) -> std::result::Result<ProjectionFeedCursor, ProjectionFeedError> {
         self.ensure_usable().map_err(ProjectionFeedError::Source)?;
-        ProjectionFeedCursor::capture(
-            &self.search_projection_graph_changes,
-            self.search_projection_change_log_start_epoch,
-            self.commit_epoch,
-            start_epoch,
-            limits,
-        )
+        if include_relationships {
+            if !self.capture_relationship_search_changes {
+                return Err(ProjectionFeedError::RequiresRebuild);
+            }
+            ProjectionFeedCursor::capture_with_relationships(
+                &self.search_projection_graph_changes,
+                self.search_projection_change_log_start_epoch,
+                Some((
+                    &self.search_projection_relationship_changes,
+                    self.search_projection_relationship_change_log_start_epoch,
+                )),
+                self.commit_epoch,
+                start_epoch,
+                limits,
+            )
+        } else {
+            ProjectionFeedCursor::capture(
+                &self.search_projection_graph_changes,
+                self.search_projection_change_log_start_epoch,
+                self.commit_epoch,
+                start_epoch,
+                limits,
+            )
+        }
     }
 
     pub fn search_projection_changes_after(
@@ -3052,6 +3081,7 @@ impl GraphStore {
     ) -> Option<Vec<hawdb_storage::projection::SearchProjectionRelationshipChange>> {
         if !self.capture_relationship_search_changes
             || after_commit_epoch < self.search_projection_relationship_change_log_start_epoch
+            || after_commit_epoch > self.commit_epoch
         {
             return None;
         }
@@ -3224,10 +3254,27 @@ impl GraphStore {
     }
 
     pub fn stable_id_mapping(&self) -> Result<StoreStableIdMapping> {
-        self.durable.as_ref().map_or_else(
-            || Ok((*self.stable_id_mapping).clone()),
-            DurableStore::materialize_stable_id_mapping,
-        )
+        if let Some(durable) = &self.durable {
+            durable.materialize_stable_id_mapping()
+        } else if let Some(reader) = &self.stable_id_mapping_reader {
+            DurableStore::materialize_stable_id_mapping_from_reader(reader)
+        } else {
+            Ok((*self.stable_id_mapping).clone())
+        }
+    }
+
+    pub fn lookup_relationship_stable_id(&self, id: RelId) -> Result<Option<Value>> {
+        if let Some(durable) = &self.durable {
+            durable.lookup_relationship_stable_id(id)
+        } else if let Some(reader) = &self.stable_id_mapping_reader {
+            DurableStore::lookup_relationship_stable_id_from_reader(reader, id)
+        } else {
+            Ok(self
+                .stable_id_mapping
+                .relationship_stable_ids
+                .get(&id)
+                .cloned())
+        }
     }
 
     #[doc(hidden)]
@@ -3277,8 +3324,10 @@ impl GraphStore {
         if let Some(durable) = &mut self.durable {
             durable.write_stable_id_mapping(&mapping, covered_commit_epoch)?;
             self.stable_id_mapping = CowSegment::default();
+            self.stable_id_mapping_reader = None;
         } else {
             self.stable_id_mapping = mapping.into();
+            self.stable_id_mapping_reader = None;
         }
         Ok(())
     }
@@ -3405,6 +3454,11 @@ impl GraphStore {
             projected_graphs: self.projected_graphs.clone(),
             projected_graph_artifacts: self.projected_graph_artifacts.clone(),
             stable_id_mapping: self.stable_id_mapping.clone(),
+            stable_id_mapping_reader: self
+                .durable
+                .as_ref()
+                .and_then(DurableStore::stable_id_mapping_reader)
+                .or_else(|| self.stable_id_mapping_reader.clone()),
             initial_import_source_fingerprint: self.initial_import_source_fingerprint.clone(),
             search_projection_database_identity: self.search_projection_database_identity,
             search_projection_change_log_start_epoch: self.search_projection_change_log_start_epoch,

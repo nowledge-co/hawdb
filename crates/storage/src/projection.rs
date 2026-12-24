@@ -859,6 +859,22 @@ pub struct SearchProjectionRelationshipChangefeedStatus {
     pub restart_recoverable: bool,
 }
 
+impl SearchProjectionRelationshipChangefeedStatus {
+    pub const fn can_resume_after(self, source_graph_commit_epoch: u64) -> bool {
+        self.enabled
+            && source_graph_commit_epoch >= self.resume_floor_commit_epoch
+            && source_graph_commit_epoch <= self.graph_commit_epoch
+    }
+
+    pub const fn is_cursor_ahead(self, source_graph_commit_epoch: u64) -> bool {
+        source_graph_commit_epoch > self.graph_commit_epoch
+    }
+
+    pub const fn requires_rebuild_after(self, source_graph_commit_epoch: u64) -> bool {
+        !self.enabled || source_graph_commit_epoch < self.resume_floor_commit_epoch
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{projection_document_id_for_node, ProjectedGraphArtifactData};

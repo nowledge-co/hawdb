@@ -116,6 +116,7 @@ pub struct ProjectionConsumerStagingSession<'consumer> {
     session: ProjectionStagingSession<'consumer>,
     base: Base,
     scope: crate::ProjectionSourceScope,
+    relationship_types: Vec<String>,
 }
 impl<'consumer> ProjectionConsumerStagingSession<'consumer> {
     pub fn source_epoch(&self) -> u64 {
@@ -137,7 +138,13 @@ impl<'consumer> ProjectionConsumerStagingSession<'consumer> {
         mapper: ProjectionBaselineMappingFunction,
     ) -> CatchUpResult<ProjectionConsumerCoverageSession<'consumer>> {
         let scope = std::mem::take(&mut self.scope);
-        self.verify_complete_source_in(config, mapper, scope)
+        let relationship_types = std::mem::take(&mut self.relationship_types);
+        self.verify_complete_source_in_with_relationships(
+            config,
+            mapper,
+            scope,
+            &relationship_types,
+        )
     }
 
     /// Bind exhaustive verification to the projection's declared source domain.
@@ -148,12 +155,25 @@ impl<'consumer> ProjectionConsumerStagingSession<'consumer> {
         mapper: ProjectionBaselineMappingFunction,
         scope: crate::ProjectionSourceScope,
     ) -> CatchUpResult<ProjectionConsumerCoverageSession<'consumer>> {
+        self.verify_complete_source_in_with_relationships(config, mapper, scope, &[])
+    }
+
+    fn verify_complete_source_in_with_relationships(
+        self,
+        config: ProjectionCoverageConfig,
+        mapper: ProjectionBaselineMappingFunction,
+        scope: crate::ProjectionSourceScope,
+        relationship_types: &[String],
+    ) -> CatchUpResult<ProjectionConsumerCoverageSession<'consumer>> {
         let _descriptor_operation = self.base.descriptor_operation()?;
         let operations = self.session.sorting_report().input_operations;
         Ok(ProjectionConsumerCoverageSession {
-            session: self
-                .session
-                .verify_complete_source_in(config, mapper, scope)?,
+            session: self.session.verify_complete_source_in_with_relationships(
+                config,
+                mapper,
+                scope,
+                relationship_types,
+            )?,
             base: self.base,
             operations,
         })
@@ -304,8 +324,12 @@ impl Database {
             task: config.task,
             build: Default::default(),
         };
-        let mut source =
-            self.begin_prepared_projection_feed(config.after_epoch, config.reads, config.feed)?;
+        let mut source = self.begin_prepared_projection_feed_with_relationships(
+            config.after_epoch,
+            config.reads,
+            config.feed,
+            !relationship_types.is_empty(),
+        )?;
         source.record_source_scope(&scope)?;
         source.record_relationship_domains(relationship_types)?;
         config.build.source_graph_commit_epoch = Some(source.source_epoch());
@@ -337,6 +361,7 @@ impl Database {
         Ok(ProjectionConsumerStagingSession {
             session,
             scope,
+            relationship_types: relationship_types.to_vec(),
             base: Base {
                 receipt,
                 _pin: pin,

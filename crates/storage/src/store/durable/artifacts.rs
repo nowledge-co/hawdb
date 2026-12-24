@@ -483,15 +483,48 @@ impl DurableStore {
         self.open_stable_id_mapping_reader()
     }
 
+    pub(in crate::store) fn stable_id_mapping_reader(
+        &self,
+    ) -> Option<Arc<StableIdentityMappingReader>> {
+        self.stable_id_mapping_reader.clone()
+    }
+
+    pub(in crate::store) fn materialize_stable_id_mapping_from_reader(
+        reader: &StableIdentityMappingReader,
+    ) -> Result<StoreStableIdMapping> {
+        reader
+            .materialize(StableIdentityMaterializeLimits::default())
+            .map(|(mapping, _)| mapping)
+            .map_err(stable_identity_error)
+    }
+
+    pub(in crate::store) fn lookup_relationship_stable_id_from_reader(
+        reader: &StableIdentityMappingReader,
+        id: crate::RelId,
+    ) -> Result<Option<hawdb_core::Value>> {
+        reader
+            .lookup(
+                StableIdentityKey::relationship(id.0),
+                crate::stable_identity::StableIdentityReadLimits::default(),
+            )
+            .map(|(value, _)| value)
+            .map_err(stable_identity_error)
+    }
+
     pub(in crate::store) fn materialize_stable_id_mapping(&self) -> Result<StoreStableIdMapping> {
         self.stable_id_mapping_reader.as_ref().map_or_else(
             || Ok(StoreStableIdMapping::default()),
-            |reader| {
-                reader
-                    .materialize(StableIdentityMaterializeLimits::default())
-                    .map(|(mapping, _)| mapping)
-                    .map_err(stable_identity_error)
-            },
+            |reader| Self::materialize_stable_id_mapping_from_reader(reader),
+        )
+    }
+
+    pub(in crate::store) fn lookup_relationship_stable_id(
+        &self,
+        id: crate::RelId,
+    ) -> Result<Option<hawdb_core::Value>> {
+        self.stable_id_mapping_reader.as_ref().map_or_else(
+            || Ok(None),
+            |reader| Self::lookup_relationship_stable_id_from_reader(reader, id),
         )
     }
 

@@ -605,7 +605,9 @@ impl GraphStore {
                 until_checkpoint: 0,
                 bytes: MAX_BYTES,
             },
+            created_node_ids: BTreeSet::new(),
             created_rel_ids: BTreeSet::new(),
+            deleted_rel_ids: BTreeSet::new(),
             upserts: BTreeSet::new(),
             deletes: BTreeSet::new(),
             id_property: BTreeSet::from(["id".to_string()]),
@@ -769,7 +771,9 @@ struct RelationshipCollector<'a> {
     store: &'a GraphStore,
     catalog: &'a Catalog,
     budget: Budget,
+    created_node_ids: BTreeSet<NodeId>,
     created_rel_ids: BTreeSet<RelId>,
+    deleted_rel_ids: BTreeSet<RelId>,
     upserts: BTreeSet<RelId>,
     deletes: BTreeSet<String>,
     id_property: BTreeSet<String>,
@@ -783,6 +787,10 @@ impl RelationshipCollector<'_> {
         for op in ops {
             self.budget.work()?;
             match op {
+                WalOp::CreateNode { id, .. } => {
+                    self.budget.bytes(32)?;
+                    self.created_node_ids.insert(*id);
+                }
                 WalOp::CreateRelationship { id, .. } => {
                     self.budget.bytes(32)?;
                     self.created_rel_ids.insert(*id);
@@ -794,7 +802,7 @@ impl RelationshipCollector<'_> {
         Ok(())
     }
 
-    fn record_old_document_id(&mut self, id: RelId) -> CaptureResult<()> {
+    fn record_old_document_id(&mut self, id: RelId) -> CaptureResult<bool> {
         struct CaptureReadAllocation(usize);
 
         impl hawdb_storage_contracts::read_view::GraphReadAllocation for CaptureReadAllocation {
@@ -841,14 +849,78 @@ impl RelationshipCollector<'_> {
         let hawdb_storage_contracts::read_view::AdmittedRelationshipRead::Relationship(record) =
             read
         else {
-            return Ok(());
+            return Ok(false);
         };
         let (record, _lease) = record.into_parts();
-        if let Some(doc_id) = projection_document_id_for_relationship(self.catalog, &record, None)
-            && !self.deletes.contains(&doc_id)
-        {
-            self.budget.bytes(64usize.saturating_add(doc_id.len()))?;
-            self.deletes.insert(doc_id);
+        let mut doc_id = projection_document_id_for_relationship(self.catalog, &record, None);
+        if doc_id.is_none() {
+            let stable_id = self.store.lookup_relationship_stable_id(id)?;
+            doc_id =
+                projection_document_id_for_relationship(self.catalog, &record, stable_id.as_ref());
+        }
+        if let Some(doc_id) = doc_id {
+            if !self.deletes.contains(&doc_id) {
+                self.budget.bytes(64usize.saturating_add(doc_id.len()))?;
+                self.deletes.insert(doc_id);
+            }
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
+    fn endpoint_relationships(&mut self, node_id: NodeId) -> CaptureResult<()> {
+        if self.created_node_ids.contains(&node_id) {
+            return Ok(());
+        }
+        if self.store.canonical_base.is_some() && self.store.canonical_adjacency.is_none() {
+            return Err(CaptureError::Limit);
+        }
+        for direction in [AdjacencyDirection::Outgoing, AdjacencyDirection::Incoming] {
+            let map = match direction {
+                AdjacencyDirection::Outgoing => &self.store.outgoing,
+                AdjacencyDirection::Incoming => &self.store.incoming,
+            };
+            for (_, entries) in map.range(&(node_id, RelTypeId(0)), &(node_id, RelTypeId(u32::MAX)))
+            {
+                for entry in entries.iter() {
+                    self.budget.work()?;
+                    let rel_id = entry.relationship_id;
+                    if self.store.relationship_tombstones.contains(&rel_id)
+                        || self.deleted_rel_ids.contains(&rel_id)
+                    {
+                        continue;
+                    }
+                    self.upsert(rel_id)?;
+                }
+            }
+            if let Some(adjacency) = &self.store.canonical_adjacency {
+                let mut callback_error = None;
+                let result = adjacency
+                    .scan_endpoint_inputs_control(node_id, direction, None, |entry| {
+                        let result = self.budget.work().and_then(|()| {
+                            let rel_id = entry.relationship_id;
+                            if self.store.relationship_tombstones.contains(&rel_id)
+                                || self.store.relationships.contains_key(&rel_id)
+                                || self.deleted_rel_ids.contains(&rel_id)
+                            {
+                                return Ok(());
+                            }
+                            self.upsert(rel_id)
+                        });
+                        match result {
+                            Ok(()) => Ok(CanonicalScanControl::Continue),
+                            Err(error) => {
+                                callback_error = Some(error);
+                                Ok(CanonicalScanControl::Stop)
+                            }
+                        }
+                    })
+                    .map_err(HawDBError::from_storage_error);
+                result?;
+                if let Some(error) = callback_error {
+                    return Err(error);
+                }
+            }
         }
         Ok(())
     }
@@ -874,17 +946,28 @@ impl RelationshipCollector<'_> {
                 WalOp::SetRelationshipProperty { id, property, .. } => {
                     self.upsert(*id)?;
                     if property == "id" && !self.created_rel_ids.contains(id) {
-                        self.record_old_document_id(*id)?;
+                        let _ = self.record_old_document_id(*id)?;
                     }
                 }
                 WalOp::DeleteRelationship { id } => {
+                    if !self.deleted_rel_ids.contains(id) {
+                        self.budget.bytes(32)?;
+                        self.deleted_rel_ids.insert(*id);
+                    }
                     if self.created_rel_ids.contains(id) {
                         // Create followed by delete in the same commit elides cleanly.
                         self.upserts.remove(id);
-                    } else {
+                    } else if self.record_old_document_id(*id)? {
                         self.upserts.remove(id);
-                        self.record_old_document_id(*id)?;
+                    } else {
+                        // Edge has neither `properties["id"]` nor a persisted
+                        // scalar/UUID stable_id: emit the native rel_id so a
+                        // registered projector observes absence at E and retracts.
+                        self.upsert(*id)?;
                     }
+                }
+                WalOp::SetNodeProperty { id, property, .. } if property == "id" => {
+                    self.endpoint_relationships(*id)?;
                 }
                 WalOp::Batch(ops) => self.collect(ops, depth + 1)?,
                 _ => {}

@@ -77,15 +77,51 @@ pub(super) fn collect(
     {
         return Err(refusal());
     }
-    let values = outer
+    let node_values = outer
         .and_then(|predicate| ids(predicate, &root.variable))
         .or_else(|| {
             program
                 .predicate
                 .as_ref()
                 .and_then(|predicate| ids(predicate, &root.variable))
-        })
-        .ok_or_else(refusal)?;
+        });
+    let Some(values) = node_values else {
+        let [GraphMatchStep::Expand {
+            source,
+            relationship: Some(rel_var),
+            rel_type,
+            rel_types,
+            direction,
+            min_hops: 1,
+            max_hops: 1,
+            target,
+            ..
+        }] = rest
+        else {
+            return Err(refusal());
+        };
+        if source != &root.variable || !rel_types.is_empty() {
+            return Err(refusal());
+        }
+        let rel_values = outer
+            .and_then(|predicate| ids(predicate, rel_var))
+            .or_else(|| {
+                program
+                    .predicate
+                    .as_ref()
+                    .and_then(|predicate| ids(predicate, rel_var))
+            })
+            .ok_or_else(refusal)?;
+        return record_relationship_ids(
+            rel_values,
+            rel_type,
+            &root.label,
+            &target.label,
+            *direction,
+            store,
+            dependencies,
+        );
+    };
     record_ids(values, &root.label, dependencies)?;
     if rest.is_empty() {
         return Ok(());
@@ -142,17 +178,20 @@ pub(super) fn collect(
 
 pub(super) fn collect_expand(
     plan: &PhysicalPlan,
+    outer: Option<&Predicate>,
     catalog: &Catalog,
     store: &GraphStore,
     dependencies: &mut GraphReadDependencies,
 ) -> Result<()> {
     let PhysicalPlan::AdjacencyExpandExec {
         source_variable,
+        rel_variable,
         target_label,
         rel_type,
         direction,
         min_hops: 1,
         max_hops: 1,
+        optional,
         input,
         ..
     } = plan
@@ -165,7 +204,24 @@ pub(super) fn collect_expand(
     if variable != source_variable {
         return Err(refusal());
     }
-    let values = bound_ids(input, variable).ok_or_else(refusal)?;
+    let Some(values) = bound_ids(input, variable) else {
+        if *optional {
+            return Err(refusal());
+        }
+        let rel_var = rel_variable.as_deref().ok_or_else(refusal)?;
+        let rel_values = outer
+            .and_then(|predicate| ids(predicate, rel_var))
+            .ok_or_else(refusal)?;
+        return record_relationship_ids(
+            rel_values,
+            rel_type,
+            root_label,
+            target_label,
+            *direction,
+            store,
+            dependencies,
+        );
+    };
     record_ids(values, root_label, dependencies)?;
     if covered_hop(dependencies, root_label, rel_type, target_label) {
         return Ok(());
@@ -196,6 +252,52 @@ pub(super) fn collect_expand(
                 &mut work,
             )?;
         }
+    }
+    Ok(())
+}
+
+fn record_relationship_ids(
+    values: &[Value],
+    rel_type: &str,
+    root_label: &str,
+    target_label: &str,
+    direction: RelationshipDirection,
+    store: &GraphStore,
+    dependencies: &mut GraphReadDependencies,
+) -> Result<()> {
+    if values.len() > MAX_ADJACENCY_WORK {
+        return Err(refusal());
+    }
+    let record_relationship = !dependencies.covers_relationship_domain(rel_type);
+    let (record_source, record_target) = match direction {
+        RelationshipDirection::Outgoing => (
+            !dependencies.covers_node_domain(root_label),
+            !dependencies.covers_node_domain(target_label),
+        ),
+        RelationshipDirection::Incoming => (
+            !dependencies.covers_node_domain(target_label),
+            !dependencies.covers_node_domain(root_label),
+        ),
+        RelationshipDirection::Undirected => {
+            let covered = dependencies.covers_node_domain(root_label)
+                && dependencies.covers_node_domain(target_label);
+            (!covered, !covered)
+        }
+    };
+    let mut work = MAX_ADJACENCY_WORK;
+    for value in values {
+        let Value::Int(value) = value else {
+            return Err(refusal());
+        };
+        let value = u64::try_from(*value).map_err(|_| refusal())?;
+        store.collect_prepared_relationship_dependencies(
+            dependencies,
+            RelId(value),
+            record_relationship,
+            record_source,
+            record_target,
+            &mut work,
+        )?;
     }
     Ok(())
 }

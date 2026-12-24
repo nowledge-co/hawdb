@@ -1442,3 +1442,533 @@ fn relationship_changefeed_fences_toggle_and_v1_reopen() {
     }
     let _ = std::fs::remove_dir_all(&toggle_root);
 }
+
+fn rel_doc_from_row(row: hawdb_executor::QueryRowRef<'_>) -> Option<SearchDocument> {
+    let ext_id = row.get("id").and_then(|v| match v {
+        Value::Null => None,
+        other => Some(other.clone()),
+    })?;
+    let role = row
+        .get("role")
+        .and_then(|v| match v {
+            Value::String(s) => Some(s.clone()),
+            _ => None,
+        })
+        .unwrap_or_default();
+    let src = row.get("src").and_then(|v| match v {
+        Value::String(s) => Some(s.as_str()),
+        _ => None,
+    });
+    let dst = row.get("dst").and_then(|v| match v {
+        Value::String(s) => Some(s.as_str()),
+        _ => None,
+    });
+    let mut props = BTreeMap::new();
+    props.insert("id".to_string(), ext_id);
+    props.insert("role".to_string(), Value::String(role.clone()));
+    build_relationship_search_document(
+        "WORKS_AT",
+        &props,
+        None,
+        RelationshipEndpoints {
+            source_external_id: src,
+            target_external_id: dst,
+        },
+        format!("works {role}"),
+        format!(
+            "src={} dst={} role={role}",
+            src.unwrap_or(""),
+            dst.unwrap_or("")
+        ),
+        None,
+    )
+    .ok()
+}
+
+fn rel_consumer_init(source: &mut DatabaseReadTransaction, index: &mut SearchIndex) -> Result<()> {
+    let mapping = source.store.stable_id_mapping()?;
+    let rel_type_id = source.catalog.rel_type_id("WORKS_AT");
+    for rel in source.store.relationship_records_owned() {
+        let rel = rel?;
+        if Some(rel.rel_type) != rel_type_id {
+            continue;
+        }
+        let src_node = source.store.node_owned(rel.source)?;
+        let dst_node = source.store.node_owned(rel.target)?;
+        let src_id = src_node
+            .as_ref()
+            .and_then(|n| n.properties.get("id"))
+            .and_then(|v| match v {
+                Value::String(s) => Some(s.as_str()),
+                _ => None,
+            });
+        let dst_id = dst_node
+            .as_ref()
+            .and_then(|n| n.properties.get("id"))
+            .and_then(|v| match v {
+                Value::String(s) => Some(s.as_str()),
+                _ => None,
+            });
+        let role = rel
+            .properties
+            .get("role")
+            .and_then(|v| match v {
+                Value::String(s) => Some(s.as_str()),
+                _ => None,
+            })
+            .unwrap_or("");
+        let stable_id = mapping.relationship_stable_ids.get(&rel.id);
+        let doc = build_relationship_search_document(
+            "WORKS_AT",
+            &rel.properties,
+            stable_id,
+            RelationshipEndpoints {
+                source_external_id: src_id,
+                target_external_id: dst_id,
+            },
+            format!("works {role}"),
+            format!(
+                "src={} dst={} role={role}",
+                src_id.unwrap_or(""),
+                dst_id.unwrap_or("")
+            ),
+            None,
+        )?;
+        index.upsert(doc)?;
+    }
+    Ok(())
+}
+
+fn rel_consumer_delta(
+    ctx: &mut crate::ProjectionMappingContext<'_, '_, '_>,
+    input: crate::ProjectionMappingInput<'_>,
+    _: &[u8],
+) -> Result<crate::ProjectionMappingStatus> {
+    match input {
+        crate::ProjectionMappingInput::GraphRelationship { rel_id, .. } => {
+            let rows = ctx.query_with_params(
+                "MATCH (s)-[r:WORKS_AT]->(t) WHERE id(r) = $id RETURN s.id AS src, t.id AS dst, r.id AS id, r.role AS role",
+                &BTreeMap::from([("id".into(), Value::Int(rel_id as i64))]),
+            )?;
+            if let Some(row) = rows.output.rows.first()
+                && let Some(doc) = rel_doc_from_row(row)
+            {
+                ctx.upsert(doc)?;
+            }
+        }
+        crate::ProjectionMappingInput::DeleteDocument { document_id, .. } => {
+            ctx.delete(document_id)?;
+        }
+        _ => {}
+    }
+    Ok(crate::ProjectionMappingStatus::Done)
+}
+
+fn rel_consumer_full(
+    ctx: &mut crate::ProjectionBaselineMappingContext<'_, '_>,
+    input: crate::ProjectionFullSourceItem<'_>,
+) -> Result<Option<SearchDocument>> {
+    let crate::ProjectionFullSourceItem::GraphRelationshipCandidate { rel_id } = input else {
+        return Ok(None);
+    };
+    let rows = ctx.query_with_params(
+        "MATCH (s)-[r:WORKS_AT]->(t) WHERE id(r) = $id RETURN s.id AS src, t.id AS dst, r.id AS id, r.role AS role",
+        &BTreeMap::from([("id".into(), Value::Int(rel_id as i64))]),
+    )?;
+    Ok(rows.output.rows.first().and_then(rel_doc_from_row))
+}
+
+#[test]
+fn registered_consumer_replays_relationship_feed_uuid_delete_endpoint_rename_and_cursor_ahead() {
+    use crate::search::SearchBaselineComparisonLimits;
+    use crate::{
+        PreparedReadLimits, ProjectionBaselineMappingLimits, ProjectionConsumerCatchUpConfig,
+        ProjectionCoverageConfig, ProjectionCoverageStep, ProjectionFeedError,
+        ProjectionFeedLimits, ProjectionMappingLimits, ProjectionSourceDurability,
+        ProjectionStagingSessionStep,
+    };
+    use hawdb_storage::projection::{RelationshipChangeCapture, StoreStableIdMapping};
+
+    let search_text = |consumer: &crate::SearchProjectionConsumer, query: &str| {
+        consumer
+            .projection()
+            .index()
+            .unwrap()
+            .search_with_typed_options(
+                query,
+                None,
+                SearchMode::Text,
+                SearchQueryOptions {
+                    limit: 10,
+                    offset: 0,
+                    rank_window: None,
+                    fusion_weights: SearchFusionWeights::default(),
+                    metadata_filters: BTreeMap::new(),
+                    policy_epoch: None,
+                }
+                .into(),
+            )
+            .unwrap()
+    };
+
+    let nz = |v: usize| NonZeroUsize::new(v).unwrap();
+    let catch_up_cfg = || ProjectionConsumerCatchUpConfig {
+        reads: PreparedReadLimits {
+            dependency_entries: nz(128),
+            dependency_bytes: nz(16_384),
+            statement_rows: nz(16),
+            statement_payload_bytes: nz(16_384),
+        },
+        feed: ProjectionFeedLimits {
+            items: nz(1000),
+            work: nz(10_000),
+            bytes: nz(65_536),
+        },
+        mapping: ProjectionMappingLimits {
+            calls: nz(1000),
+            queries: nz(1000),
+            reserved_rows: nz(4000),
+            reserved_payload_bytes: nz(4 << 20),
+            queries_per_call: nz(1),
+            input_bytes: nz(4096),
+            continuation_bytes: nz(128),
+        },
+        sorting: Default::default(),
+        task: Default::default(),
+    };
+    let coverage_cfg = |feed| ProjectionCoverageConfig {
+        feed,
+        source: Default::default(),
+        mapping: ProjectionBaselineMappingLimits {
+            calls: nz(1000),
+            queries: nz(1000),
+            reserved_rows: nz(4000),
+            reserved_payload_bytes: nz(4 << 20),
+            queries_per_call: nz(1),
+        },
+        comparison: SearchBaselineComparisonLimits {
+            lookups: nz(1000),
+            compressed_segment_bytes: NonZeroU64::new(65_536).unwrap(),
+            expanded_segment_bytes: NonZeroU64::new(65_536).unwrap(),
+            total_compressed_bytes: NonZeroU64::new(64 << 20).unwrap(),
+            total_expanded_bytes: NonZeroU64::new(64 << 20).unwrap(),
+        },
+    };
+    let run_catch_up = |db: &mut Database,
+                        consumer: &mut crate::SearchProjectionConsumer,
+                        def: &SearchProjectionDefinition| {
+        let cfg = catch_up_cfg();
+        let mut session = db
+            .begin_defined_search_projection_consumer_catch_up(consumer, def, cfg.clone())
+            .unwrap();
+        for _ in 0..10_000 {
+            if session.advance(cfg.feed, Default::default()).unwrap()
+                == ProjectionStagingSessionStep::Complete
+            {
+                break;
+            }
+        }
+        let mut coverage = session
+            .verify_complete_source(coverage_cfg(cfg.feed))
+            .unwrap();
+        for _ in 0..10_000 {
+            if coverage.advance(cfg.feed, Default::default()).unwrap()
+                == ProjectionCoverageStep::Complete
+            {
+                break;
+            }
+        }
+        let covered = coverage.finish().unwrap();
+        db.publish_search_projection_consumer_covered_update(
+            consumer,
+            covered,
+            ProjectionSourceDurability::RequireKnownDurable,
+        )
+        .unwrap();
+    };
+
+    let root = unique_test_dir("hawdb_rel_consumer_replay");
+    let projection_dir = root.join("projection");
+    let edge_uuid = hawdb_core::Uuid::from_bytes([0x5a; 16]);
+    let uuid_doc_id = format!("relationship:WORKS_AT:{edge_uuid}");
+    {
+        let mut db = Database::open(&root).unwrap();
+        db.query(
+            "CREATE (:Person {id: 'alice'})-[:WORKS_AT {id: 'w1', role: 'engineer'}]->(:Org {id: 'acme'})",
+        )
+        .unwrap();
+        // Create an edge without `properties["id"]` identified solely by its
+        // persisted UUID in StoreStableIdMapping.
+        db.query(
+            "MATCH (p:Person {id: 'alice'}), (o:Org {id: 'acme'}) CREATE (p)-[:WORKS_AT {role: 'advisor'}]->(o)",
+        )
+        .unwrap();
+        let uuid_rel_id = {
+            let runtime = db.runtime.get().unwrap();
+            runtime
+                .store
+                .relationship_records_owned()
+                .map(Result::unwrap)
+                .find(|rel| !rel.properties.contains_key("id"))
+                .expect("uuid-only relationship exists")
+                .id
+        };
+        {
+            let mut runtime = db.runtime.get_mut().unwrap();
+            let mut mapping = StoreStableIdMapping::default();
+            mapping
+                .relationship_stable_ids
+                .insert(uuid_rel_id, Value::Uuid(edge_uuid));
+            runtime.store.replace_stable_id_mapping(mapping).unwrap();
+        }
+
+        // Verify rebind also resolves the edge identified only by persisted UUID.
+        {
+            let mut tx = db.begin_read_transaction().unwrap();
+            let rebound = tx
+                .rebind_relationship_search_hits(
+                    &[fake_hit(
+                        &uuid_doc_id,
+                        Some("relationship"),
+                        Some(&edge_uuid.to_string()),
+                        Some("alice"),
+                    )],
+                    None,
+                    10,
+                )
+                .unwrap();
+            assert_eq!(rebound.hits.len(), 1);
+            assert_eq!(rebound.hits[0].external_id, edge_uuid.to_string());
+        }
+
+        let def = SearchProjectionDefinition::from_domains(
+            SearchProjectionConsumerId::new("rel-consumer-e2e").unwrap(),
+            NonZeroU64::new(1).unwrap(),
+            ProjectionDomainSpec {
+                node_labels: Vec::new(),
+                relational_tables: Vec::new(),
+                relationship_types: vec!["WORKS_AT".into()],
+            },
+            rel_consumer_init,
+            rel_consumer_delta,
+            rel_consumer_full,
+        )
+        .unwrap();
+        let mut consumer = db
+            .open_or_create_defined_search_projection_consumer(
+                &def,
+                &projection_dir,
+                SearchProjectionConsumerOptions::new(NonZeroU64::new(1000).unwrap()),
+            )
+            .unwrap();
+
+        // 1. Ahead-of-stream cursor is distinguished from a valid caught-up cursor.
+        let head = db.commit_epoch().unwrap();
+        let status = db
+            .search_projection_relationship_changefeed_status()
+            .unwrap();
+        assert!(status.can_resume_after(head));
+        assert!(!status.is_cursor_ahead(head));
+        assert!(!status.can_resume_after(head + 1));
+        assert!(status.is_cursor_ahead(head + 1));
+        assert_eq!(
+            db.search_projection_relationship_changes_after(head)
+                .unwrap(),
+            Some(Vec::new())
+        );
+        let ahead_err = db
+            .search_projection_relationship_changes_after(head + 1)
+            .unwrap_err();
+        assert!(
+            matches!(ahead_err, HawDBError::Semantic(_))
+                && ahead_err
+                    .to_string()
+                    .contains("ahead of current commit epoch"),
+            "expected ahead-of-stream error, got {ahead_err:?}"
+        );
+        assert!(db
+            .runtime
+            .get()
+            .unwrap()
+            .store
+            .search_projection_relationship_changes_after(head + 1)
+            .is_none());
+        let feed_ahead = db.begin_prepared_projection_feed_with_relationships(
+            head + 1,
+            catch_up_cfg().reads,
+            catch_up_cfg().feed,
+            true,
+        );
+        assert!(
+            matches!(
+                feed_ahead,
+                Err(ProjectionFeedError::FutureCursor {
+                    requested,
+                    source
+                }) if requested == head + 1 && source == head
+            ),
+            "expected FutureCursor for ahead-of-stream feed cursor, got {feed_ahead:?}"
+        );
+
+        // Initial projection contains both w1 and the UUID-only edge.
+        let initial_hits = search_text(&consumer, "works");
+        let initial_ids: BTreeSet<_> = initial_hits.hits.iter().map(|h| h.id.clone()).collect();
+        assert_eq!(
+            initial_ids,
+            BTreeSet::from(["relationship:WORKS_AT:w1".to_string(), uuid_doc_id.clone()])
+        );
+
+        // 2. Deleting the edge identified only by its persisted UUID emits a delete event
+        //    and retracts its projected document through the registered consumer.
+        let before_uuid_del = db.commit_epoch().unwrap();
+        db.query("MATCH ()-[r:WORKS_AT {role: 'advisor'}]->() DELETE r")
+            .unwrap();
+        let uuid_del_events = db
+            .search_projection_relationship_changes_after(before_uuid_del)
+            .unwrap()
+            .unwrap();
+        assert_eq!(uuid_del_events.len(), 1);
+        match &uuid_del_events[0].changes {
+            RelationshipChangeCapture::Captured {
+                upsert_rel_ids,
+                delete_rel_document_ids,
+                ..
+            } => {
+                assert!(upsert_rel_ids.is_empty());
+                assert_eq!(delete_rel_document_ids, &vec![uuid_doc_id.clone()]);
+            }
+            other => panic!("expected Captured UUID delete, got {other:?}"),
+        }
+
+        // 3. Updating w1, creating w2, and renaming both endpoints of w1 all replay
+        //    through the registered consumer without leaving stale endpoint metadata.
+        db.query("MATCH ()-[r:WORKS_AT {id: 'w1'}]->() SET r.role = 'staff'")
+            .unwrap();
+        db.query(
+            "MATCH (p:Person {id: 'alice'}), (o:Org {id: 'acme'}) CREATE (p)-[:WORKS_AT {id: 'w2', role: 'lead'}]->(o)",
+        )
+        .unwrap();
+        let before_rename = db.commit_epoch().unwrap();
+        db.query("MATCH (p:Person {id: 'alice'}) SET p.id = 'alice-v2'")
+            .unwrap();
+        db.query("MATCH (o:Org {id: 'acme'}) SET o.id = 'acme-v2'")
+            .unwrap();
+        let rename_events = db
+            .search_projection_relationship_changes_after(before_rename)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            rename_events.len(),
+            2,
+            "both source and target endpoint renames must emit relationship change events"
+        );
+
+        run_catch_up(&mut db, &mut consumer, &def);
+
+        // Consumer now has w1 and w2 with updated endpoint IDs, and no longer has the deleted UUID edge.
+        let after_hits = search_text(&consumer, "alice-v2");
+        let after_ids: BTreeSet<_> = after_hits.hits.iter().map(|h| h.id.clone()).collect();
+        assert_eq!(
+            after_ids,
+            BTreeSet::from([
+                "relationship:WORKS_AT:w1".to_string(),
+                "relationship:WORKS_AT:w2".to_string(),
+            ])
+        );
+        for hit in &after_hits.hits {
+            assert_eq!(hit.source_id.as_deref(), Some("alice-v2"));
+        }
+        // Rebinding published consumer hits against the canonical snapshot succeeds with 0 stale drops.
+        {
+            let mut tx = db.begin_read_transaction().unwrap();
+            let rebound = tx
+                .rebind_relationship_search_hits(&after_hits.hits, None, 10)
+                .unwrap();
+            assert_eq!(rebound.hits.len(), 2);
+            assert_eq!(rebound.report.dropped_stale_metadata, 0);
+            for entry in &rebound.hits {
+                assert_eq!(entry.source_external_id.as_deref(), Some("alice-v2"));
+                assert_eq!(entry.target_external_id.as_deref(), Some("acme-v2"));
+            }
+        }
+        // Deleted UUID edge is absent from the consumer.
+        let advisor_hits = search_text(&consumer, "advisor");
+        assert!(advisor_hits.hits.is_empty());
+
+        // 4. Checkpoint so relationships live in the canonical base / out-of-core
+        //    adjacency, then rename an endpoint again and verify catch-up + coverage.
+        db.checkpoint().unwrap();
+        db.query("MATCH (p:Person {id: 'alice-v2'}) SET p.id = 'alice-v3'")
+            .unwrap();
+        run_catch_up(&mut db, &mut consumer, &def);
+        let post_ckpt_hits = search_text(&consumer, "alice-v3");
+        assert_eq!(post_ckpt_hits.hits.len(), 2);
+        for hit in &post_ckpt_hits.hits {
+            assert_eq!(hit.source_id.as_deref(), Some("alice-v3"));
+        }
+
+        // 5. Verify PreparedRead for `WHERE id(r) = $id` tracks the relationship
+        //    and its endpoints: unrelated mutations pass, endpoint mutation conflicts.
+        let w2_rel_id = {
+            let runtime = db.runtime.get().unwrap();
+            runtime
+                .store
+                .relationship_records_owned()
+                .map(Result::unwrap)
+                .find(|rel| rel.properties.get("id") == Some(&Value::String("w2".into())))
+                .expect("w2 relationship exists")
+                .id
+                .0
+        };
+        let mut prepared = db.begin_prepared_read(catch_up_cfg().reads).unwrap();
+        let rows = prepared
+            .query_with_params(
+                "MATCH (s)-[r:WORKS_AT]->(t) WHERE id(r) = $id RETURN s.id AS src, t.id AS dst, r.role AS role",
+                &BTreeMap::from([("id".into(), Value::Int(w2_rel_id as i64))]),
+            )
+            .unwrap();
+        assert_eq!(rows.output.rows.len(), 1);
+        let deps = prepared.finish().unwrap();
+        db.query("CREATE (:Unrelated {id: 'u1'})").unwrap();
+        db.validate_prepared_projection_source(
+            &deps,
+            deps.source_epoch(),
+            ProjectionSourceDurability::RequireKnownDurable,
+        )
+        .expect("unrelated node creation must not conflict with relationship prepared read");
+        db.query("MATCH (o:Org {id: 'acme-v2'}) SET o.id = 'acme-v3'")
+            .unwrap();
+        assert!(
+            db.validate_prepared_projection_source(
+                &deps,
+                deps.source_epoch(),
+                ProjectionSourceDurability::RequireKnownDurable,
+            )
+            .is_err(),
+            "endpoint mutation must invalidate relationship-ID prepared read"
+        );
+
+        // 6. Delete w1 and verify registered consumer replay retracts w1 while keeping w2.
+        db.query("MATCH ()-[r:WORKS_AT {id: 'w1'}]->() DELETE r")
+            .unwrap();
+        run_catch_up(&mut db, &mut consumer, &def);
+        let final_hits = search_text(&consumer, "works");
+        let final_ids: Vec<_> = final_hits.hits.iter().map(|h| h.id.as_str()).collect();
+        assert_eq!(final_ids, vec!["relationship:WORKS_AT:w2"]);
+        let final_rebound = {
+            let mut tx = db.begin_read_transaction().unwrap();
+            tx.rebind_relationship_search_hits(&final_hits.hits, None, 10)
+                .unwrap()
+        };
+        assert_eq!(final_rebound.hits.len(), 1);
+        assert_eq!(
+            final_rebound.hits[0].source_external_id.as_deref(),
+            Some("alice-v3")
+        );
+        assert_eq!(
+            final_rebound.hits[0].target_external_id.as_deref(),
+            Some("acme-v3")
+        );
+    }
+    let _ = std::fs::remove_dir_all(&root);
+}

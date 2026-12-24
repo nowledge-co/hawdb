@@ -135,6 +135,18 @@ impl SearchProjectionRelationshipChangeLog {
         self.len == 0
     }
 
+    pub(super) fn get(&self, index: usize) -> Option<&Arc<SearchProjectionRelationshipChange>> {
+        let first = self.pages.front()?;
+        if index < first.len() {
+            first.get(index)
+        } else {
+            let offset = index - first.len();
+            self.pages
+                .get(1 + offset / PAGE_ENTRIES)?
+                .get(offset % PAGE_ENTRIES)
+        }
+    }
+
     pub(super) fn first(&self) -> Option<&Arc<SearchProjectionRelationshipChange>> {
         self.pages.front().and_then(|page| page.front())
     }

@@ -306,12 +306,24 @@ impl DatabaseReadTransaction {
                         return hawdb_storage::store::GraphScanControl::Stop;
                     }
                     visited = visited.saturating_add(1);
-                    if let Some(ext_id) = record
+                    let ext_id = record
                         .properties
                         .get("id")
                         .and_then(scalar_or_temporal_string)
-                        .filter(|id| !id.trim().is_empty() && wanted_ids.contains(id))
-                    {
+                        .filter(|id| !id.trim().is_empty())
+                        .or_else(|| match self.store.lookup_relationship_stable_id(record.id) {
+                            Ok(Some(value)) => scalar_or_temporal_string(&value)
+                                .filter(|id| !id.trim().is_empty()),
+                            Ok(None) => None,
+                            Err(error) => {
+                                stopped_error = Some(error);
+                                None
+                            }
+                        });
+                    if stopped_error.is_some() {
+                        return hawdb_storage::store::GraphScanControl::Stop;
+                    }
+                    if let Some(ext_id) = ext_id.filter(|id| wanted_ids.contains(id)) {
                         let key = (rel_type_id, ext_id);
                         match seen_rel_ids.get(&key).copied() {
                             None => {

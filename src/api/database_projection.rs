@@ -67,9 +67,14 @@ impl Database {
         &self,
         after_commit_epoch: u64,
     ) -> Result<Option<Vec<hawdb_storage::projection::SearchProjectionRelationshipChange>>> {
-        Ok(self
-            .runtime
-            .get()?
+        let runtime = self.runtime.get()?;
+        let current_epoch = runtime.store.commit_epoch();
+        if after_commit_epoch > current_epoch {
+            return Err(HawDBError::Semantic(format!(
+                "relationship search changefeed cursor {after_commit_epoch} is ahead of current commit epoch {current_epoch}"
+            )));
+        }
+        Ok(runtime
             .store
             .search_projection_relationship_changes_after(after_commit_epoch))
     }
