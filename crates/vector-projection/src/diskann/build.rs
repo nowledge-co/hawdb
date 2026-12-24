@@ -571,6 +571,7 @@ impl DiskAnnIndex {
         let threads = build_threads(count, config, task, required)?;
         if threads == 1 {
             index.insert_sequentially(config, task)?;
+            index.enforce_in_degree_floor(config, task)?;
             return Ok(index);
         }
         let mut scratches = (0..threads)
@@ -661,6 +662,8 @@ impl DiskAnnIndex {
                 yield_checkpoint(task)?;
             }
         }
+        drop(scratches);
+        index.enforce_in_degree_floor(config, task)?;
         Ok(index)
     }
 
@@ -941,6 +944,117 @@ impl DiskAnnIndex {
         }
         selected.sort_unstable();
         Ok(selected)
+    }
+
+    /// Ensures low in-degree vertices (occluded out of neighbors' lists during
+    /// reverse-edge pruning, #1971) receive reverse links from their nearest
+    /// out-neighbors without exceeding `max_degree`, breaking the Hamiltonian
+    /// backbone ring, or pushing any donor target below the floor.
+    fn enforce_in_degree_floor(
+        &mut self,
+        config: DiskAnnBuildConfig,
+        task: Option<&RuntimeTaskContext>,
+    ) -> Result<()> {
+        let count = self.nodes.len();
+        if count <= 2 || config.max_degree <= 2 {
+            return Ok(());
+        }
+        let target_in_degree = (config.max_degree / 4)
+            .clamp(1, 8)
+            .min(count - 1)
+            .min(config.max_degree - 1);
+        if target_in_degree <= 1 {
+            // The Hamiltonian backbone ring already guarantees in-degree >= 1.
+            return Ok(());
+        }
+        let mut in_degree = vec![0u32; count];
+        for ordinal in 0..count {
+            checkpoint(task)?;
+            for &neighbor in &self.nodes[ordinal].neighbors {
+                in_degree[neighbor as usize] += 1;
+            }
+        }
+        let mut ranked_out: Vec<Neighbor> = Vec::with_capacity(config.max_degree);
+        for v in 0..count {
+            if (in_degree[v] as usize) >= target_in_degree {
+                continue;
+            }
+            yield_checkpoint(task)?;
+            ranked_out.clear();
+            for &u in &self.nodes[v].neighbors {
+                if u as usize == v {
+                    continue;
+                }
+                ranked_out.push(Neighbor {
+                    ordinal: u,
+                    id: self.id(u)?,
+                    distance: self.construction_distance(v as u32, u, task)?,
+                    expanded: false,
+                });
+            }
+            ranked_out.sort_unstable_by(Neighbor::compare);
+
+            let v_u32 = v as u32;
+            for candidate in &ranked_out {
+                if (in_degree[v] as usize) >= target_in_degree {
+                    break;
+                }
+                let u = candidate.ordinal;
+                let u_idx = u as usize;
+                if self.nodes[u_idx].neighbors.contains(&v_u32) {
+                    continue;
+                }
+                if self.nodes[u_idx].neighbors.len() < config.max_degree {
+                    self.nodes[u_idx].neighbors.push(v_u32);
+                    self.nodes[u_idx].neighbors.sort_unstable();
+                    in_degree[v] += 1;
+                    continue;
+                }
+                let backbone = self.successor[u_idx];
+                let mut best_victim: Option<(usize, u32, f64, u32, u64)> = None;
+                for pos in 0..self.nodes[u_idx].neighbors.len() {
+                    let w = self.nodes[u_idx].neighbors[pos];
+                    let w_deg = in_degree[w as usize];
+                    if w == backbone || (w_deg as usize) <= target_in_degree {
+                        continue;
+                    }
+                    let dist = self.construction_distance(u, w, task)?;
+                    let wid = self.id(w)?;
+                    let replace = match best_victim {
+                        None => true,
+                        Some((_, _, best_dist, best_deg, best_id)) => dist
+                            .total_cmp(&best_dist)
+                            .then_with(|| w_deg.cmp(&best_deg))
+                            .then_with(|| wid.cmp(&best_id))
+                            .is_gt(),
+                    };
+                    if replace {
+                        best_victim = Some((pos, w, dist, w_deg, wid));
+                    }
+                }
+                if let Some((pos, w, _, _, _)) = best_victim {
+                    self.nodes[u_idx].neighbors[pos] = v_u32;
+                    self.nodes[u_idx].neighbors.sort_unstable();
+                    in_degree[w as usize] -= 1;
+                    in_degree[v] += 1;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[cfg(test)]
+    pub(super) fn successor_for_test(&self, ordinal: u32) -> u32 {
+        self.successor[ordinal as usize]
+    }
+
+    #[cfg(test)]
+    pub(super) fn strip_non_backbone_incoming_for_test(&mut self, target_ordinal: u32) {
+        for u in 0..self.nodes.len() {
+            if self.successor[u] != target_ordinal {
+                self.nodes[u].neighbors.retain(|&n| n != target_ordinal);
+            }
+        }
     }
 
     fn compute_radii(

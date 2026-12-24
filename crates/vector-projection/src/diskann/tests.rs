@@ -1113,7 +1113,7 @@ fn traversed(graph: &DiskAnnIndex, query: &[f32], beam_width: usize) -> (Vec<u64
 fn diskann_small_domain_scan_finds_a_neighbor_that_traversal_cannot_reach() {
     let (entries, query) = hard_to_reach_entries();
     let target = entries.len() as u64 - 1;
-    let graph = DiskAnnIndex::build(
+    let mut graph = DiskAnnIndex::build(
         query.len(),
         VectorDistance::Cosine,
         entries.clone(),
@@ -1121,6 +1121,13 @@ fn diskann_small_domain_scan_finds_a_neighbor_that_traversal_cannot_reach() {
         None,
     )
     .unwrap();
+    // Since #1971's in-degree floor now makes this outlier directly reachable,
+    // strip non-backbone incoming links to `target` so this test keeps
+    // exercising #1972's adaptive exact-scan fallback on an occluded vertex.
+    let target_ordinal = (0..graph.len() as u32)
+        .find(|&ordinal| graph.id(ordinal).unwrap() == target)
+        .unwrap();
+    graph.strip_non_backbone_incoming_for_test(target_ordinal);
     // The fixture must keep showing the defect: traversal scores most of the
     // graph, yet the nearest vector is never discovered.
     let (navigated, scored) = traversed(&graph, &query, 256);
