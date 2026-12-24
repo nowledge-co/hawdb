@@ -36,6 +36,7 @@ pub mod backup;
 pub mod branch_abandonment;
 #[doc(hidden)]
 pub mod branch_catalog;
+pub mod branch_changes;
 #[doc(hidden)]
 pub mod branch_create_recovery;
 #[doc(hidden)]
