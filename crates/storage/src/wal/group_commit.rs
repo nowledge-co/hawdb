@@ -341,6 +341,11 @@ pub struct WalGroupCommitSnapshot {
     pub adaptive_delay_clamp_count: u64,
     pub submitted_commits: u64,
     pub completed_commits: u64,
+    /// Commit attempts that yielded unapplied to wait for a live-overlay drain
+    /// before re-entering the group commit queue (#2106). Yielded attempts are
+    /// subtracted from `submitted_commits` so `submitted_commits - completed_commits`
+    /// reflects only in-flight and genuinely failed commits.
+    pub drain_yield_count: u64,
     pub group_count: u64,
     pub coalescing_wait_count: u64,
     pub shared_sync_count: u64,
