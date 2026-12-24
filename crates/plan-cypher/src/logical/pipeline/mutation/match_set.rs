@@ -424,8 +424,18 @@ fn bind_relationship(
     let mut assignments = Vec::with_capacity(write.post_sets.len());
     for set in write.post_sets {
         if !write.merge && write.pattern.variable.as_deref() == Some(set.variable.as_str()) {
-            // Fold simple SET assignments targeting the newly created
-            // relationship into its creation property map (#2151).
+            // Fold SET assignments targeting the newly created relationship into
+            // its creation property map (#2151). Refuse row/graph reads after
+            // an earlier SET so we never silently observe stale pre-SET values.
+            let reads_row_or_graph = match &set.value {
+                SetValueExpression::Value(value) => value.kind.reads_row_binding(),
+                _ => true,
+            };
+            if !assignments.is_empty() && reads_row_or_graph {
+                return Err(unsupported(
+                    "SET on a newly created relationship after another SET cannot read row or graph bindings",
+                ));
+            }
             let expression = match &set.value {
                 SetValueExpression::Value(value) => row_value_expression(value.clone())?,
                 SetValueExpression::Expression(expression) => expression.clone(),

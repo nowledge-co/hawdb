@@ -999,7 +999,52 @@ fn issue_2151_slice3_standalone_return_and_create_set() {
     assert_eq!(rel.rows[0].get("tag"), Some(&string("v2")));
     assert_eq!(rel.rows[0].get("sup"), Some(&string("s-new")));
 
-    // 4. Unsupported clause after CREATE stays refused.
+    // 4. Folding SET on a newly created relationship after an earlier SET must
+    //    fail closed when reading row/graph bindings rather than seeing stale
+    //    pre-SET state, while constants/parameters and first-order SET still fold.
+    let stale_err = db
+        .query(
+            "MATCH (n:Source {id: 's-new'}), (o:Source {id: 's-old'}) \
+             CREATE (n)-[r:STALE_CHECK]->(o) \
+             SET o.superseded_by = 's-after' \
+             SET r.after = o.superseded_by",
+        )
+        .unwrap_err()
+        .to_string();
+    assert!(
+        stale_err.contains("cannot read row or graph bindings"),
+        "{stale_err}"
+    );
+    let unchanged = db
+        .query("MATCH (o:Source {id: 's-old'}) RETURN o.superseded_by AS sup")
+        .unwrap();
+    assert_eq!(unchanged.rows[0].get("sup"), Some(&string("s-new")));
+
+    let first_order = db
+        .query_with_params(
+            "MATCH (n:Source {id: 's-new'}), (o:Source {id: 's-old'}) \
+             CREATE (n)-[r:FIRST_ORDER]->(o) \
+             SET r.before = o.superseded_by \
+             SET o.superseded_by = 's-final' \
+             SET r.note = $note \
+             RETURN o.superseded_by AS sup",
+            &BTreeMap::from([("note".into(), string("ok"))]),
+        )
+        .unwrap();
+    assert_eq!(first_order.rows[0].get("sup"), Some(&string("s-final")));
+    let first_order_rel = db
+        .query(
+            "MATCH (:Source {id: 's-new'})-[r:FIRST_ORDER]->(:Source {id: 's-old'}) \
+             RETURN r.before AS before, r.note AS note",
+        )
+        .unwrap();
+    assert_eq!(
+        first_order_rel.rows[0].get("before"),
+        Some(&string("s-new"))
+    );
+    assert_eq!(first_order_rel.rows[0].get("note"), Some(&string("ok")));
+
+    // 5. Unsupported clause after CREATE stays refused.
     let err = db
         .query(
             "MATCH (n:Source {id: 's-new'}), (o:Source {id: 's-old'}) \
