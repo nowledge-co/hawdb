@@ -18,6 +18,7 @@ mod admitted_transaction;
 mod begin_wait;
 mod capacity_wait;
 mod drain_wait_telemetry;
+mod fence_wait;
 mod foreground;
 mod notifications;
 mod preparation_backoff;
