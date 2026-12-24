@@ -103,50 +103,48 @@ pub(super) fn plan_sort_items(
 }
 
 /// Resolves an aggregate `ORDER BY` key to the column its projection already
-/// computes: the alias of an equal projected item, else the key's default
-/// name. Ordering never introduces an aggregate of its own.
+/// computes by matching the AST expression against the projected items and
+/// returning that item's deduplicated output name. Ordering never introduces
+/// an aggregate of its own and never collides on shared default names such as
+/// `"case"`.
 pub(super) fn plan_aggregate_sort_item(
     scope: &BTreeSet<String>,
     columns: &BTreeSet<String>,
-    projection: (&[ReturnItem], &BTreeSet<String>),
+    projection: (&[ReturnItem], &[String], &BTreeSet<String>),
     item: &OrderItem,
     expression: &ReturnExpression,
     parameters: &BTreeMap<String, Value>,
 ) -> Result<SortItem> {
-    let (items, projection_names) = projection;
-    let alias = items
+    let (items, output_names, projection_names) = projection;
+    if let Some(index) = items
         .iter()
-        .find(|projected| &projected.expression == expression)
-        .and_then(|projected| projected.alias.clone());
-    let name = match alias {
-        Some(alias) => alias,
-        None => {
-            let returned = AstNode::synthetic(ReturnItemKind {
-                expression: expression.clone(),
-                alias: None,
-            });
-            plan_return_items_with_columns(
-                scope,
-                columns,
-                std::slice::from_ref(&returned),
-                parameters,
-            )?
-            .names()
-            .swap_remove(0)
-        }
-    };
-    if !projection_names.contains(&name) {
-        return Err(HawDBError::Semantic(format!(
-            "aggregate ORDER BY key '{name}' must also be projected by the RETURN or WITH"
-        )));
+        .position(|projected| &projected.expression == expression)
+        && let Some(name) = output_names.get(index)
+        && projection_names.contains(name)
+    {
+        return Ok(SortItem {
+            key: SortKey::Column(name.clone()),
+            direction: match item.direction {
+                CypherOrderDirection::Asc => SortDirection::Asc,
+                CypherOrderDirection::Desc => SortDirection::Desc,
+            },
+        });
     }
-    Ok(SortItem {
-        key: SortKey::Column(name),
-        direction: match item.direction {
-            CypherOrderDirection::Asc => SortDirection::Asc,
-            CypherOrderDirection::Desc => SortDirection::Desc,
-        },
-    })
+    let returned = AstNode::synthetic(ReturnItemKind {
+        expression: expression.clone(),
+        alias: None,
+    });
+    let name = plan_return_items_with_columns(
+        scope,
+        columns,
+        std::slice::from_ref(&returned),
+        parameters,
+    )?
+    .names()
+    .swap_remove(0);
+    Err(HawDBError::Semantic(format!(
+        "aggregate ORDER BY key '{name}' must also be projected by the RETURN or WITH"
+    )))
 }
 
 pub(super) fn plan_order_value_expression(

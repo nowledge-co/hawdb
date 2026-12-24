@@ -664,6 +664,30 @@ mod tests {
         assert!(matches!(err, HawDBError::Semantic(_)), "{err:?}");
         assert!(err.to_string().contains("must also be projected"), "{err}");
 
+        // Distinct unaliased CASE expressions share the default name "case";
+        // ORDER BY must match by AST and bind the deduplicated output column,
+        // never silently sort by an earlier CASE.
+        let plan = plan_pipeline_query(
+            "MATCH (n:Item) RETURN n.kind AS kind, \
+             CASE WHEN max(n.a) IS NOT NULL THEN max(n.a) ELSE 0 END, \
+             CASE WHEN max(n.b) IS NOT NULL THEN max(n.b) ELSE 0 END \
+             ORDER BY CASE WHEN max(n.b) IS NOT NULL THEN max(n.b) ELSE 0 END DESC",
+            &BTreeMap::new(),
+        )
+        .unwrap();
+        let text = format!("{plan:?}");
+        assert!(text.contains("key: Column(\"case#2\")"), "{text}");
+
+        let err = plan_pipeline_query(
+            "MATCH (n:Item) RETURN n.kind AS kind, \
+             CASE WHEN max(n.a) IS NOT NULL THEN max(n.a) ELSE 0 END \
+             ORDER BY CASE WHEN max(n.b) IS NOT NULL THEN max(n.b) ELSE 0 END DESC",
+            &BTreeMap::new(),
+        )
+        .unwrap_err();
+        assert!(matches!(err, HawDBError::Semantic(_)), "{err:?}");
+        assert!(err.to_string().contains("must also be projected"), "{err}");
+
         for invalid in [
             "MATCH (n:Item) RETURN max(count(n.x)) AS bad",
             "MATCH (n:Item) RETURN max(coalesce(count(n.x), 0)) AS bad",

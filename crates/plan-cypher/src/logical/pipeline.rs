@@ -1907,7 +1907,7 @@ fn bind_projection(
             sort_items.push(plan_aggregate_sort_item(
                 &graph,
                 &columns,
-                (&projection.items, &projected_names),
+                (&projection.items, &names, &projected_names),
                 item,
                 expression,
                 parameters,
