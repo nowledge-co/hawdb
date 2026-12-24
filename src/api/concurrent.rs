@@ -1328,9 +1328,12 @@ impl ConcurrentDatabaseTransaction {
             let result_slot = Arc::clone(&committed_result);
             let yielded = Arc::new(Mutex::new(None));
             let yield_slot = Arc::clone(&yielded);
+            let yield_flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let task_yield_flag = Arc::clone(&yield_flag);
             let task_context = self.task_context.clone();
-            let result = inner.commits.execute_grouped_with_admission(
+            let result = inner.commits.execute_grouped_with_admission_and_yield(
                 self.admission.clone(),
+                yield_flag,
                 move |database| {
                     // Cancellation before the commit boundary rejects without WAL.
                     // Never turn a durable success into cancellation afterward.
@@ -1355,7 +1358,10 @@ impl ConcurrentDatabaseTransaction {
                         } => {
                             // Nothing was applied. Hand the transaction back
                             // so it waits for the drain without holding the
-                            // sequencer other writers need (#1933).
+                            // sequencer other writers need (#1933). Mark it as
+                            // yielded so group commit metrics do not count it
+                            // as a failed task (#2106).
+                            task_yield_flag.store(true, std::sync::atomic::Ordering::Release);
                             *yield_slot.lock().map_err(|_| {
                                 HawDBError::Execution(
                                     "concurrent transaction yield slot is poisoned".to_string(),

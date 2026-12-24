@@ -960,3 +960,55 @@ fn wait_for_deferred_attempts<T: std::fmt::Debug>(
         std::thread::sleep(Duration::from_millis(5));
     }
 }
+
+/// With WAL group commit enabled, a large commit that yields for a
+/// live-overlay drain and re-enters after the drain completes cleanly without
+/// leaving a phantom failed task (`submitted_commits - completed_commits`) in
+/// `WalGroupCommitSnapshot` (#2106).
+#[test]
+fn concurrent_drain_yield_with_wal_group_commit_does_not_count_as_failed() {
+    let fixture = Fixture::new();
+    let mut db = Database::open_with_config(&fixture.0, config()).unwrap();
+    let lines = fill_below_trigger(&mut db);
+    let epoch = db.commit_epoch().unwrap();
+    let checkpoints = completed(&db);
+    let governor = transaction_governor();
+    let permit = district_permit(&governor);
+    let group_config = hawdb_storage::wal::group_commit::WalGroupCommitConfig::benchmark_candidate(
+        std::num::NonZeroUsize::new(4).unwrap(),
+        hawdb_storage::wal::group_commit::DEFAULT_WAL_GROUP_COMMIT_MAX_BYTES,
+        hawdb_storage::wal::group_commit::DEFAULT_WAL_GROUP_COMMIT_MAX_DELAY,
+    )
+    .unwrap();
+    let db = crate::ConcurrentDatabase::new_with_wal_group_commit(db, group_config);
+    let mut transaction = db
+        .begin_admitted_transaction(
+            crate::ConcurrentTransactionOptions::default(),
+            permit,
+            waiting_task(),
+        )
+        .unwrap();
+    stage_district(&mut transaction, lines..lines + DISTRICT_LINES);
+    transaction.commit().unwrap();
+    let snapshot = db.wal_group_commit_snapshot().unwrap();
+    assert!(
+        snapshot.drain_yield_count >= 1,
+        "expected a drain yield under group commit: {snapshot:?}"
+    );
+    assert_eq!(
+        snapshot.submitted_commits, snapshot.completed_commits,
+        "drain yield must not be counted as a failed task: {snapshot:?}"
+    );
+    assert!(completed_concurrent(&db) > checkpoints);
+    assert_eq!(db.commit_epoch().unwrap(), epoch + 1);
+    drop(db);
+    let mut reopened = Database::open_with_config(&fixture.0, config()).unwrap();
+    assert_order_lines(&mut reopened, lines + DISTRICT_LINES);
+}
+
+fn completed_concurrent(db: &crate::ConcurrentDatabase) -> u64 {
+    db.automatic_checkpoint_report()
+        .unwrap()
+        .unwrap()
+        .completed_checkpoints
+}

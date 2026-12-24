@@ -368,12 +368,29 @@ impl CommitSequencer {
         admission: Option<Arc<hawdb_qos::RuntimePermit>>,
         task: impl FnOnce(&mut Database) -> Result<QueryOutput> + Send + 'static,
     ) -> Result<QueryOutput> {
+        self.execute_grouped_with_admission_and_yield(
+            admission,
+            Arc::new(AtomicBool::new(false)),
+            task,
+        )
+    }
+
+    pub(super) fn execute_grouped_with_admission_and_yield(
+        &self,
+        admission: Option<Arc<hawdb_qos::RuntimePermit>>,
+        yielded_for_drain: Arc<AtomicBool>,
+        task: impl FnOnce(&mut Database) -> Result<QueryOutput> + Send + 'static,
+    ) -> Result<QueryOutput> {
         if !self.group_commit.config.is_enabled() {
             let mut database = self.lock()?;
             let _execution = self.metrics.commit_execution.start();
             return task(&mut database);
         }
-        let request = Arc::new(QueuedCommit::new_with_admission(Box::new(task), admission));
+        let request = Arc::new(QueuedCommit::new_with_admission_and_yield(
+            Box::new(task),
+            admission,
+            yielded_for_drain,
+        ));
         {
             let mut state = self.group_commit.lock_state()?;
             state.metrics.submitted_commits = state.metrics.submitted_commits.saturating_add(1);
@@ -459,7 +476,7 @@ impl CommitSequencer {
                         &mut completed,
                         format!("WAL group commit stopped before its durability barrier: {error}"),
                     );
-                    self.record_failed_group();
+                    self.record_failed_group(&completed);
                     complete_commit_requests(completed)?;
                     self.group_commit.available.notify_all();
                 }
@@ -470,16 +487,20 @@ impl CommitSequencer {
                     &mut completed,
                     "WAL group commit task panicked; the commit sequencer is poisoned and the database must be closed and reopened".to_string(),
                 );
-                self.record_failed_group();
+                self.record_failed_group(&completed);
                 complete_commit_requests(completed)?;
                 self.group_commit.available.notify_all();
                 return Ok(());
             }
         };
 
+        let yielded_commits = completed
+            .iter()
+            .filter(|(request, _)| request.yielded_for_drain())
+            .count() as u64;
         let completed_commits = completed
             .iter()
-            .filter(|(_, result)| result.is_ok())
+            .filter(|(request, result)| !request.yielded_for_drain() && result.is_ok())
             .count() as u64;
         {
             let mut state = self.group_commit.lock_state_recover();
@@ -488,11 +509,25 @@ impl CommitSequencer {
                     .fsync_window
                     .record(Instant::now(), flush.fsync_micros);
             }
+            state.metrics.submitted_commits = state
+                .metrics
+                .submitted_commits
+                .saturating_sub(yielded_commits);
+            state.metrics.drain_yield_count = state
+                .metrics
+                .drain_yield_count
+                .saturating_add(yielded_commits);
             state.metrics.completed_commits = state
                 .metrics
                 .completed_commits
                 .saturating_add(completed_commits);
-            state.metrics.group_count = state.metrics.group_count.saturating_add(1);
+            // A group that only yielded unapplied commits wrote and synced nothing (#2106).
+            if yielded_commits < completed.len() as u64
+                || flush.fsync_performed
+                || flush.entry_count > 0
+            {
+                state.metrics.group_count = state.metrics.group_count.saturating_add(1);
+            }
             state.metrics.shared_sync_count = state
                 .metrics
                 .shared_sync_count
@@ -522,9 +557,23 @@ impl CommitSequencer {
         Ok(())
     }
 
-    fn record_failed_group(&self) {
+    fn record_failed_group(&self, completed: &[(Arc<QueuedCommit>, Result<QueryOutput>)]) {
+        let yielded_commits = completed
+            .iter()
+            .filter(|(request, _)| request.yielded_for_drain())
+            .count() as u64;
         let mut state = self.group_commit.lock_state_recover();
-        state.metrics.group_count = state.metrics.group_count.saturating_add(1);
+        state.metrics.submitted_commits = state
+            .metrics
+            .submitted_commits
+            .saturating_sub(yielded_commits);
+        state.metrics.drain_yield_count = state
+            .metrics
+            .drain_yield_count
+            .saturating_add(yielded_commits);
+        if yielded_commits < completed.len() as u64 || completed.is_empty() {
+            state.metrics.group_count = state.metrics.group_count.saturating_add(1);
+        }
     }
 
     fn execute_group_commit_tasks(
@@ -802,6 +851,7 @@ type CommitTask = Box<dyn FnOnce(&mut Database) -> Result<QueryOutput> + Send + 
 struct QueuedCommit {
     task: Mutex<Option<CommitTask>>,
     result: Mutex<Option<Result<QueryOutput>>>,
+    yielded_for_drain: Arc<AtomicBool>,
     // The task closure is consumed before shared sync. Keep admission on the
     // request itself so it survives execution, sync and result publication.
     _admission: Option<Arc<hawdb_qos::RuntimePermit>>,
@@ -813,15 +863,29 @@ impl QueuedCommit {
         Self::new_with_admission(task, None)
     }
 
+    #[cfg(test)]
     fn new_with_admission(
         task: CommitTask,
         admission: Option<Arc<hawdb_qos::RuntimePermit>>,
     ) -> Self {
+        Self::new_with_admission_and_yield(task, admission, Arc::new(AtomicBool::new(false)))
+    }
+
+    fn new_with_admission_and_yield(
+        task: CommitTask,
+        admission: Option<Arc<hawdb_qos::RuntimePermit>>,
+        yielded_for_drain: Arc<AtomicBool>,
+    ) -> Self {
         Self {
             task: Mutex::new(Some(task)),
             result: Mutex::new(None),
+            yielded_for_drain,
             _admission: admission,
         }
+    }
+
+    fn yielded_for_drain(&self) -> bool {
+        self.yielded_for_drain.load(Ordering::Acquire)
     }
 
     fn take_task(&self) -> Result<CommitTask> {
@@ -1593,6 +1657,88 @@ mod group_commit_tests {
         let state = sequencer.group_commit.lock_state().unwrap();
         assert!(!state.leader_active);
         assert_eq!(state.metrics.completed_commits, 1);
+    }
+
+    #[test]
+    fn drain_yield_is_excluded_from_failed_group_metrics_and_real_error_is_retained() {
+        let sequencer = CommitSequencer::new(Database::new(), test_config(2));
+
+        // 1. A yield-only group leaves submitted == completed == 0 and group_count == 0.
+        let yield_flag = Arc::new(AtomicBool::new(false));
+        let task_flag = Arc::clone(&yield_flag);
+        let yielding = Arc::new(QueuedCommit::new_with_admission_and_yield(
+            Box::new(move |_| {
+                task_flag.store(true, Ordering::Release);
+                Err(HawDBError::branch_busy("automatic checkpoint capacity"))
+            }),
+            None,
+            yield_flag,
+        ));
+        {
+            let mut state = sequencer.group_commit.lock_state().unwrap();
+            state.metrics.submitted_commits += 1;
+            state.queue.push_back(Arc::clone(&yielding));
+            state.leader_active = true;
+        }
+        sequencer.run_group_commit().unwrap();
+        assert!(yielding.take_result().unwrap().unwrap().is_err());
+        {
+            let state = sequencer.group_commit.lock_state().unwrap();
+            assert_eq!(state.metrics.submitted_commits, 0);
+            assert_eq!(state.metrics.completed_commits, 0);
+            assert_eq!(state.metrics.drain_yield_count, 1);
+            assert_eq!(state.metrics.group_count, 0);
+        }
+
+        // 2. A group containing both a drain-yield and a real error still counts
+        //    the real error as failed (submitted - completed == 1) and increments group_count.
+        let yield_flag = Arc::new(AtomicBool::new(false));
+        let task_flag = Arc::clone(&yield_flag);
+        let yielding = Arc::new(QueuedCommit::new_with_admission_and_yield(
+            Box::new(move |_| {
+                task_flag.store(true, Ordering::Release);
+                Err(HawDBError::branch_busy("automatic checkpoint capacity"))
+            }),
+            None,
+            yield_flag,
+        ));
+        let failing = Arc::new(QueuedCommit::new(Box::new(|_| {
+            Err(HawDBError::Execution("real failure".to_string()))
+        })));
+        {
+            let mut state = sequencer.group_commit.lock_state().unwrap();
+            state.metrics.submitted_commits += 2;
+            state.queue.push_back(Arc::clone(&yielding));
+            state.queue.push_back(Arc::clone(&failing));
+            state.leader_active = true;
+        }
+        sequencer.run_group_commit().unwrap();
+        assert!(failing.take_result().unwrap().unwrap().is_err());
+        {
+            let state = sequencer.group_commit.lock_state().unwrap();
+            assert_eq!(state.metrics.submitted_commits, 1);
+            assert_eq!(state.metrics.completed_commits, 0);
+            assert_eq!(state.metrics.drain_yield_count, 2);
+            assert_eq!(state.metrics.group_count, 1);
+        }
+
+        // 3. Re-entry succeeds cleanly: submitted == 2, completed == 1 (only the real error remains).
+        let retry = Arc::new(QueuedCommit::new(successful_task()));
+        {
+            let mut state = sequencer.group_commit.lock_state().unwrap();
+            state.metrics.submitted_commits += 1;
+            state.queue.push_back(Arc::clone(&retry));
+            state.leader_active = true;
+        }
+        sequencer.run_group_commit().unwrap();
+        assert!(retry.take_result().unwrap().unwrap().is_ok());
+        {
+            let state = sequencer.group_commit.lock_state().unwrap();
+            assert_eq!(state.metrics.submitted_commits, 2);
+            assert_eq!(state.metrics.completed_commits, 1);
+            assert_eq!(state.metrics.drain_yield_count, 2);
+            assert_eq!(state.metrics.group_count, 2);
+        }
     }
 
     #[test]
