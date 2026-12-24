@@ -226,9 +226,9 @@ pub(super) fn bind_relationship_pipeline(
         }] => (write, Some(projection)),
         _ => return None,
     };
-    let (pattern, merge, on_create) = match &write.kind {
+    let (pattern, merge, on_create, on_match) = match &write.kind {
         ClauseKind::Create(patterns) => match patterns.as_slice() {
-            [pattern] => (pattern, false, &[][..]),
+            [pattern] => (pattern, false, &[][..], &[][..]),
             _ => return None,
         },
         ClauseKind::Merge {
@@ -236,10 +236,10 @@ pub(super) fn bind_relationship_pipeline(
             on_create,
             on_match,
         } => {
-            if !on_match.is_empty() {
+            if !on_match.is_empty() && !independent_node_matches(prefix) {
                 return None;
             }
-            (pattern, true, on_create.as_slice())
+            (pattern, true, on_create.as_slice(), on_match.as_slice())
         }
         _ => return None,
     };
@@ -253,6 +253,7 @@ pub(super) fn bind_relationship_pipeline(
     if pattern.variable.is_some()
         || !bound(&pattern.first)
         || !bound(&step.target)
+        || (!on_match.is_empty() && pattern.first.variable == step.target.variable)
         || relationship.rel_type.is_empty()
         || !relationship.rel_type_disjunction.is_empty()
         || relationship.min_hops != 1
@@ -274,10 +275,36 @@ pub(super) fn bind_relationship_pipeline(
             target,
             pattern: relationship,
             on_create,
+            on_match,
         },
         returns,
         parameters,
     ))
+}
+
+/// Whether `prefix` consists solely of more than two independent node
+/// `MATCH` patterns, so `MERGE ... ON MATCH SET` can reuse row evaluation
+/// without capturing `UNWIND`, `WITH`, `OPTIONAL MATCH`, or two-node shapes
+/// that keep their atomic errors (#1808).
+fn independent_node_matches(prefix: &[Clause]) -> bool {
+    let mut node_patterns = 0usize;
+    for clause in prefix {
+        let ClauseKind::Match {
+            optional: false,
+            patterns,
+            ..
+        } = &clause.kind
+        else {
+            return false;
+        };
+        for pattern in patterns {
+            if pattern.variable.is_some() || !pattern.steps.is_empty() {
+                return false;
+            }
+            node_patterns += 1;
+        }
+    }
+    node_patterns > 2
 }
 
 struct RelationshipWrite<'a> {
@@ -286,6 +313,7 @@ struct RelationshipWrite<'a> {
     target: &'a str,
     pattern: &'a hawdb_cypher::RelationshipPattern,
     on_create: &'a [SetProperty],
+    on_match: &'a [SetProperty],
 }
 
 fn bind_relationship(
@@ -349,10 +377,31 @@ fn bind_relationship(
             plan_scalar_expression_with_columns(&graph, &values, &expression, parameters)?,
         ));
     }
-    // The created relationship is not in RETURN's scope; matched variables
-    // are.
+    let on_match = if write.on_match.is_empty() {
+        Vec::new()
+    } else {
+        if write.pattern.variable.is_none() {
+            return Err(unsupported(
+                "relationship MERGE ON MATCH SET requires a bound relationship variable",
+            ));
+        }
+        bind_on_match_set_assignments(
+            write.pattern.variable.as_deref(),
+            write.on_match,
+            parameters,
+        )?
+    };
+    // The created relationship is not in RETURN's scope unless this is a
+    // relationship MERGE with ON MATCH SET (#1808).
+    let mut return_graph = graph;
+    if write.merge
+        && !on_match.is_empty()
+        && let Some(variable) = &write.pattern.variable
+    {
+        return_graph.insert(variable.clone());
+    }
     let returns = returns
-        .map(|projection| bind_return(&graph, &values, projection, parameters))
+        .map(|projection| bind_return(&return_graph, &values, projection, parameters))
         .transpose()?;
     Ok(LogicalPlan::MatchSet(Box::new(MatchSet {
         input,
@@ -360,11 +409,13 @@ fn bind_relationship(
         assignments: Vec::new(),
         relationship: Some(MatchSetRelationship {
             merge: write.merge,
+            variable: write.pattern.variable.clone(),
             source: write.source.to_string(),
             target: write.target.to_string(),
             rel_type: write.pattern.rel_type.clone(),
             properties,
             on_create,
+            on_match,
         }),
         returns,
     })))

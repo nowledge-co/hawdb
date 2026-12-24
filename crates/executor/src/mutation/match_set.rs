@@ -10,7 +10,7 @@
 //! the caller commits the returned mutation, so a failing row leaves no
 //! partial effect.
 
-use super::node_set_value;
+use super::{node_set_assignment, node_set_value};
 use crate::binding::{map_memory_bytes, value_memory_bytes, Binding};
 use crate::expression::evaluate_projection_expression;
 use crate::memory::DEFAULT_EXECUTION_BATCH_ROWS;
@@ -87,6 +87,7 @@ impl Loaded {
 
 /// One input row: its scalar values and, per graph binding, the entity it
 /// holds (`None` for an unmatched OPTIONAL variable).
+#[derive(Clone)]
 struct InputRow {
     binding: Binding,
     entities: Vec<(usize, Option<MutationEntity>)>,
@@ -113,12 +114,52 @@ pub fn match_set_row_bytes(row: &Row) -> usize {
 /// RETURN rows and the returned mutation's values grow it. Exceeding its
 /// account refuses the statement with `ResourceBudgetExceeded` before any
 /// write.
+pub type OutgoingRelationshipLookup<'a> =
+    dyn FnMut(NodeId, NodeId, &str) -> Result<Vec<RelRecord>> + 'a;
+
+/// Read-only lookup for relationship `MERGE ... ON MATCH SET ... RETURN`
+/// evaluation over rows (#1808).
+pub struct RelationshipMergeReturnContext<'a> {
+    pub next_rel_id: u64,
+    pub find_outgoing: &'a mut OutgoingRelationshipLookup<'a>,
+}
+
+struct MergeReturnRows {
+    variable: String,
+    rows: Vec<(InputRow, Arc<RelRecord>)>,
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn resolve_match_set(
     plan: &MatchSet<PhysicalPlan>,
     input: Vec<Row>,
     catalog: &Catalog,
     load: &mut dyn FnMut(MutationEntity) -> Result<Option<MatchSetRecord>>,
+    charge: &mut QueryMemoryLease,
+    limits: MutationLimits,
+    output_limits: OutputLimits,
+    task_context: Option<&RuntimeTaskContext>,
+) -> Result<MatchSetOutcome> {
+    resolve_match_set_with_relationship_merge(
+        plan,
+        input,
+        catalog,
+        load,
+        None,
+        charge,
+        limits,
+        output_limits,
+        task_context,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn resolve_match_set_with_relationship_merge(
+    plan: &MatchSet<PhysicalPlan>,
+    input: Vec<Row>,
+    catalog: &Catalog,
+    load: &mut dyn FnMut(MutationEntity) -> Result<Option<MatchSetRecord>>,
+    mut relationship_merge: Option<RelationshipMergeReturnContext<'_>>,
     charge: &mut QueryMemoryLease,
     limits: MutationLimits,
     output_limits: OutputLimits,
@@ -251,22 +292,145 @@ pub fn resolve_match_set(
     }
 
     let mut mutations = Vec::new();
+    let mut merge_return_rows: Option<MergeReturnRows> = None;
     if let Some(relationship) = &plan.relationship {
-        for (index, row) in rows.iter_mut().enumerate() {
-            checkpoint(index, task_context)?;
-            if let Some(mutation) =
-                relationship_mutation(relationship, row, plan, &records, catalog, charge)?
-            {
+        let project_merged_rel = plan.returns.is_some()
+            && relationship.merge
+            && !relationship.on_match.is_empty()
+            && relationship.variable.is_some();
+        if project_merged_rel {
+            let rel_var = relationship
+                .variable
+                .clone()
+                .expect("checked variable is Some");
+            let mut next_rel_id = relationship_merge
+                .as_ref()
+                .map(|ctx| ctx.next_rel_id)
+                .unwrap_or(0);
+            let mut tracked = BTreeMap::<(NodeId, NodeId), Vec<Arc<RelRecord>>>::new();
+            let mut expanded = Vec::with_capacity(rows.len());
+            for (index, row) in rows.iter_mut().enumerate() {
+                checkpoint(index, task_context)?;
+                let Some((source, target, mutation)) =
+                    relationship_mutation(relationship, row, plan, &records, catalog, charge)?
+                else {
+                    continue;
+                };
+                if let GraphMutation::MergeRelationshipsBetweenMatches(request) = &mutation {
+                    let key = (source, target);
+                    let candidates = match tracked.entry(key) {
+                        std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
+                        std::collections::btree_map::Entry::Vacant(entry) => {
+                            let existing = if let Some(ctx) = relationship_merge.as_mut() {
+                                (ctx.find_outgoing)(source, target, &request.rel_type)?
+                            } else {
+                                Vec::new()
+                            };
+                            let mut list = Vec::with_capacity(existing.len());
+                            for record in existing {
+                                charge.grow(
+                                    std::mem::size_of::<RelRecord>()
+                                        .saturating_add(map_memory_bytes(&record.properties)),
+                                )?;
+                                list.push(Arc::new(record));
+                            }
+                            entry.insert(list)
+                        }
+                    };
+                    let matched_indices = candidates
+                        .iter()
+                        .enumerate()
+                        .filter_map(|(idx, record)| {
+                            hawdb_storage_contracts::predicate::properties_contain_all(
+                                &record.properties,
+                                &request.rel_match_properties,
+                            )
+                            .then_some(idx)
+                        })
+                        .collect::<Vec<_>>();
+                    if !matched_indices.is_empty() {
+                        for idx in matched_indices {
+                            if expanded.len() >= limits.max_affected_rows.get() {
+                                return Err(affected_rows_exceeded(limits));
+                            }
+                            let record = Arc::make_mut(&mut candidates[idx]);
+                            for assignment in &request.on_match_assignments {
+                                let value =
+                                    evaluate_node_set_value(&record.properties, assignment)?;
+                                charge.grow(value_memory_bytes(&value))?;
+                                if let Some(replaced) =
+                                    record.properties.insert(assignment.property.clone(), value)
+                                {
+                                    charge.shrink(value_memory_bytes(&replaced));
+                                }
+                            }
+                            expanded.push((row.clone(), Arc::clone(&candidates[idx])));
+                        }
+                    } else {
+                        if expanded.len() >= limits.max_affected_rows.get() {
+                            return Err(affected_rows_exceeded(limits));
+                        }
+                        let mut properties = request.rel_match_properties.clone();
+                        for (property, value) in &request.on_create_properties {
+                            properties.insert(property.clone(), value.clone());
+                        }
+                        let rel_type = catalog
+                            .rel_type_id(&request.rel_type)
+                            .unwrap_or(hawdb_core::RelTypeId(0));
+                        let created = RelRecord {
+                            id: RelId(next_rel_id),
+                            source,
+                            target,
+                            rel_type,
+                            properties,
+                        };
+                        next_rel_id += 1;
+                        charge.grow(
+                            std::mem::size_of::<RelRecord>()
+                                .saturating_add(map_memory_bytes(&created.properties)),
+                        )?;
+                        let created = Arc::new(created);
+                        candidates.push(Arc::clone(&created));
+                        expanded.push((row.clone(), created));
+                    }
+                }
                 mutations.push(mutation);
+            }
+            merge_return_rows = Some(MergeReturnRows {
+                variable: rel_var,
+                rows: expanded,
+            });
+        } else {
+            for (index, row) in rows.iter_mut().enumerate() {
+                checkpoint(index, task_context)?;
+                if let Some((_, _, mutation)) =
+                    relationship_mutation(relationship, row, plan, &records, catalog, charge)?
+                {
+                    mutations.push(mutation);
+                }
             }
         }
     }
 
     let mut output = Vec::new();
     if let Some(returns) = &plan.returns {
+        let (mut return_rows, attached_rels) = if let Some(merged) = merge_return_rows {
+            let mut only_rows = Vec::with_capacity(merged.rows.len());
+            let mut only_rels = Vec::with_capacity(merged.rows.len());
+            for (row, rel) in merged.rows {
+                only_rows.push(row);
+                only_rels.push(rel);
+            }
+            (only_rows, Some((merged.variable, only_rels)))
+        } else {
+            (rows, None)
+        };
         output = project_returns(
             returns,
-            &mut rows,
+            &mut return_rows,
+            attached_rels
+                .as_ref()
+                .map(|(var, rels)| (var.as_str(), rels.as_slice())),
             ReturnContext {
                 plan,
                 records: &records,
@@ -328,7 +492,7 @@ fn relationship_mutation(
     records: &BTreeMap<MutationEntity, Loaded>,
     catalog: &Catalog,
     charge: &mut QueryMemoryLease,
-) -> Result<Option<GraphMutation>> {
+) -> Result<Option<(NodeId, NodeId, GraphMutation)>> {
     let endpoint = |variable: &str| {
         row.entities
             .iter()
@@ -362,14 +526,18 @@ fn relationship_mutation(
             value: Value::Int(id.0 as i64),
         })
     };
-    Ok(Some(if relationship.merge {
+    let mutation = if relationship.merge {
         GraphMutation::MergeRelationshipsBetweenMatches(MatchedRelationshipMerge {
             source_label: String::new(),
             source_filter: filter(source),
             rel_type: relationship.rel_type.clone(),
             rel_match_properties: properties,
             on_create_properties: on_create,
-            on_match_assignments: Vec::new(),
+            on_match_assignments: relationship
+                .on_match
+                .iter()
+                .map(node_set_assignment)
+                .collect(),
             target_label: String::new(),
             target_filter: filter(target),
         })
@@ -382,7 +550,8 @@ fn relationship_mutation(
             target_label: String::new(),
             target_filter: filter(target),
         })
-    }))
+    };
+    Ok(Some((source, target, mutation)))
 }
 
 /// Projects every updated row, then applies DISTINCT, ORDER BY, SKIP and
@@ -398,6 +567,7 @@ struct ReturnContext<'a> {
 fn project_returns(
     returns: &MatchSetReturn,
     rows: &mut [InputRow],
+    attached_relationships: Option<(&str, &[Arc<RelRecord>])>,
     context: ReturnContext<'_>,
     charge: &mut QueryMemoryLease,
     task_context: Option<&RuntimeTaskContext>,
@@ -445,6 +615,11 @@ fn project_returns(
         }
         checkpoint(index, task_context)?;
         attach(&mut row.binding, &row.entities, plan, records);
+        if let Some((variable, relationships)) = attached_relationships {
+            row.binding
+                .relationships
+                .insert_arc(variable.to_string(), Arc::clone(&relationships[index]));
+        }
         let result = project_row(returns, &keys, &row.binding, catalog);
         row.binding.nodes.clear();
         row.binding.relationships.clear();

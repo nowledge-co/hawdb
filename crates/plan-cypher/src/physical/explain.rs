@@ -359,8 +359,13 @@ impl PhysicalPlan {
                     },
                 );
                 let relationship = set.relationship.as_ref().map_or_else(String::new, |write| {
+                    let on_match = if write.on_match.is_empty() {
+                        String::new()
+                    } else {
+                        format!(" on_match={}", write.on_match.len())
+                    };
                     format!(
-                        " {}=({})-[:{}]->({}) properties={} on_create={}",
+                        " {}=({})-[:{}]->({}) properties={} on_create={}{on_match}",
                         if write.merge { "merge" } else { "create" },
                         write.source,
                         write.rel_type,

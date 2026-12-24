@@ -1331,6 +1331,8 @@ pub trait InternalGraphEngine {
 
     fn relationship_owned(&self, id: RelId) -> Result<Option<RelRecord>>;
 
+    fn next_rel_id(&self) -> u64;
+
     fn adjacency_group_stats(
         &self,
         node_id: NodeId,
@@ -1384,6 +1386,10 @@ impl InternalGraphEngine for GraphStore {
 
     fn relationship_owned(&self, id: RelId) -> Result<Option<RelRecord>> {
         GraphStore::relationship_owned(self, id)
+    }
+
+    fn next_rel_id(&self) -> u64 {
+        self.next_rel_id
     }
 
     fn adjacency_group_stats(

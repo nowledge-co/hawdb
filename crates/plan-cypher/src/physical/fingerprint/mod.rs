@@ -746,6 +746,15 @@ impl PhysicalPlan {
                         }
                         output.push('}');
                     }
+                    if !relationship.on_match.is_empty() {
+                        output.push_str(",var=");
+                        if let Some(variable) = &relationship.variable {
+                            write_identifier(output, variable);
+                        }
+                        output.push_str(",on_match=[");
+                        write_set_assignments(output, &relationship.on_match);
+                        output.push(']');
+                    }
                     output.push(')');
                 }
                 output.push_str(",returns=");
