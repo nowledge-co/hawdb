@@ -132,3 +132,146 @@ fn consumer_creation_cancelled_while_waiting_for_the_catalog_lock_stops() {
         "{error:?}"
     );
 }
+
+/// Every non-create/open consumer operation honors a short caller deadline
+/// when the branch catalog metadata lock stays held (#2105), instead of
+/// falling back to a fresh 5 s default wait.
+#[test]
+fn remaining_consumer_operations_honor_short_catalog_lock_deadline() {
+    let fixture = Fixture::new();
+    let mut db = fixture.database();
+    append(&mut db, 1);
+    let mut consumer = db
+        .create_search_projection_consumer(
+            id("ops"),
+            fixture.0.join("ops"),
+            options(100),
+            initialize,
+        )
+        .unwrap();
+    append(&mut db, 2);
+    // Catch up once so there is a retired generation directory for cleanup /
+    // retry_cleanup to inspect under the catalog metadata lock.
+    db.catch_up_search_projection_consumer(&mut consumer, 10, 10, 1, |_, _| Ok(Default::default()))
+        .unwrap();
+    append(&mut db, 3);
+    let held = hold_catalog(&fixture);
+    let wait = Duration::from_millis(150);
+
+    let assert_short_busy = |label: &str, started: Instant, error: HawDBError| {
+        let elapsed = started.elapsed();
+        assert!(
+            matches!(
+                error,
+                HawDBError::BranchBusy {
+                    resource: "branch catalog metadata",
+                    waited: Some(_),
+                    ..
+                }
+            ),
+            "{label}: expected BranchBusy, got {error:?}"
+        );
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "{label}: waited {elapsed:?} instead of honoring {wait:?}"
+        );
+    };
+
+    // begin_search_projection_consumer_catch_up passes config.task directly.
+    let started = Instant::now();
+    let err = db
+        .begin_search_projection_consumer_catch_up(
+            &consumer,
+            ProjectionConsumerCatchUpConfig {
+                task: RuntimeTaskContext::default().with_admission_wait(wait),
+                ..super::covered::config()
+            },
+            |_, _, _| Ok(crate::ProjectionMappingStatus::Done),
+        )
+        .err()
+        .expect("begin catch-up should fail busy");
+    match err {
+        ProjectionConsumerCatchUpError::Consumer(Error::Database(db_err)) => {
+            assert_short_busy("begin_catch_up", started, db_err);
+        }
+        other => panic!("begin_catch_up: unexpected error {other:?}"),
+    }
+
+    // Operations without a task parameter inherit the active caller scope.
+    let scoped = |label: &str, f: &mut dyn FnMut() -> SearchProjectionConsumerResult<()>| {
+        let task = RuntimeTaskContext::default().with_admission_wait(wait);
+        let started = Instant::now();
+        let err = match hawdb_storage::branch_project::with_catalog_lock_wait(Some(&task), f) {
+            Err(err) => err,
+            Ok(()) => panic!("{label}: expected BranchBusy, got Ok(())"),
+        };
+        let Error::Database(db_err) = err else {
+            panic!("{label}: expected database error, got {err:?}");
+        };
+        assert_short_busy(label, started, db_err);
+    };
+
+    scoped("catch_up", &mut || {
+        db.catch_up_search_projection_consumer(&mut consumer, 10, 10, 1, |_, _| {
+            Ok(Default::default())
+        })
+        .map(|_| ())
+    });
+    scoped("renew", &mut || {
+        db.renew_search_projection_consumer(&consumer).map(|_| ())
+    });
+    let cleanup_task = RuntimeTaskContext::default().with_admission_wait(wait);
+    let started = Instant::now();
+    let report = hawdb_storage::branch_project::with_catalog_lock_wait(Some(&cleanup_task), || {
+        db.cleanup_search_projection_consumer(
+            &consumer,
+            &hawdb_search::consumer::ConsumerCleanupOptions::default(),
+        )
+    })
+    .expect("cleanup reports busy generations in its report");
+    let elapsed = started.elapsed();
+    assert!(
+        report.busy_generations >= 1 && report.failed_generations == 0 && report.retry_required,
+        "cleanup: expected busy report, got {report:?}"
+    );
+    assert!(
+        elapsed < Duration::from_secs(2),
+        "cleanup: waited {elapsed:?} instead of honoring {wait:?}"
+    );
+    let retry_task = RuntimeTaskContext::default().with_admission_wait(wait);
+    let started = Instant::now();
+    let report = hawdb_storage::branch_project::with_catalog_lock_wait(Some(&retry_task), || {
+        db.retry_search_projection_consumer_cleanup(
+            &id("ops"),
+            fixture.0.join("ops"),
+            &hawdb_search::consumer::ConsumerCleanupOptions::default(),
+        )
+    })
+    .expect("retry_cleanup reports busy generations in its report");
+    let elapsed = started.elapsed();
+    assert!(
+        report.busy_generations >= 1 && report.failed_generations == 0 && report.retry_required,
+        "retry_cleanup: expected busy report, got {report:?}"
+    );
+    assert!(
+        elapsed < Duration::from_secs(2),
+        "retry_cleanup: waited {elapsed:?} instead of honoring {wait:?}"
+    );
+    scoped("unregister", &mut || {
+        db.unregister_search_projection_consumer(&id("ops"))
+    });
+    scoped("open_or_create", &mut || {
+        db.open_or_create_search_projection_consumer(
+            id("ops2"),
+            fixture.0.join("ops2"),
+            options(100),
+            initialize,
+        )
+        .map(|_| ())
+    });
+    scoped("resolve", &mut || {
+        db.resolve_search_projection_consumer_publication(&mut consumer)
+    });
+
+    drop(held);
+}

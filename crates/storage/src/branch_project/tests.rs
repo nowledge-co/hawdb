@@ -419,6 +419,127 @@ fn metadata_capture_and_refresh_ignore_replacement_even_with_matching_selector()
 }
 
 #[test]
+fn catalog_lock_wait_shares_single_deadline_across_multiple_acquisitions() {
+    use std::time::Duration;
+
+    let fixture = Fixture::new(4);
+    let branches = SourceDirectory::capture(fixture.root(), &fixture.files.io_context()).unwrap();
+    let wait = Duration::from_millis(250);
+    let task = hawdb_core::RuntimeTaskContext::default().with_admission_wait(wait);
+    let started = std::time::Instant::now();
+    let (first, second) = with_catalog_lock_wait(Some(&task), || {
+        // First wait succeeds after consuming part of the shared deadline.
+        let mut attempts = 0usize;
+        let first = acquire_catalog_metadata_waiting_with(&branches, || {
+            attempts += 1;
+            if attempts == 1 {
+                std::thread::sleep(Duration::from_millis(120));
+                Err(io::Error::new(io::ErrorKind::WouldBlock, "held"))
+            } else {
+                Ok(())
+            }
+        });
+        // A nested scope with a longer deadline cannot extend the outer one.
+        let longer =
+            hawdb_core::RuntimeTaskContext::default().with_admission_wait(Duration::from_secs(60));
+        let second = with_catalog_lock_wait(Some(&longer), || {
+            acquire_catalog_metadata_waiting_with::<()>(&branches, || {
+                Err(io::Error::new(io::ErrorKind::WouldBlock, "held"))
+            })
+        });
+        (first, second)
+    });
+    let elapsed = started.elapsed();
+    assert!(first.is_ok(), "{first:?}");
+    let Err(HawDBError::BranchBusy {
+        resource,
+        waited: Some(waited),
+        ..
+    }) = second
+    else {
+        panic!("expected BranchBusy after shared deadline: {second:?}");
+    };
+    assert_eq!(resource, "branch catalog metadata");
+    assert!(elapsed >= wait, "elapsed {elapsed:?} < {wait:?}");
+    assert!(
+        elapsed < Duration::from_secs(2),
+        "second acquisition extended deadline: elapsed={elapsed:?}, waited={waited:?}"
+    );
+}
+
+#[test]
+fn catalog_lock_wait_lazy_default_deadline_is_shared_by_nested_none_scopes() {
+    use std::time::Duration;
+
+    let fixture = Fixture::new(4);
+    let branches = SourceDirectory::capture(fixture.root(), &fixture.files.io_context()).unwrap();
+    let (first_deadline, second_deadline) = with_catalog_lock_wait(None, || {
+        // Before contention, no deadline is recorded yet.
+        CATALOG_LOCK_SCOPE
+            .with(|cell| assert!(cell.borrow().as_ref().unwrap().deadline.get().is_none()));
+        let mut attempts = 0usize;
+        acquire_catalog_metadata_waiting_with(&branches, || {
+            attempts += 1;
+            if attempts == 1 {
+                Err(io::Error::new(io::ErrorKind::WouldBlock, "held"))
+            } else {
+                Ok(())
+            }
+        })
+        .unwrap();
+        let d1 = CATALOG_LOCK_SCOPE
+            .with(|cell| cell.borrow().as_ref().unwrap().deadline.get())
+            .expect("first contention initializes default deadline");
+        let d2 = with_catalog_lock_wait(None, || {
+            CATALOG_LOCK_SCOPE
+                .with(|cell| cell.borrow().as_ref().unwrap().deadline.get())
+                .expect("nested None scope inherits outer deadline")
+        });
+        // Even a nested Some(task) with no explicit deadline keeps the same deadline.
+        let d3 = with_catalog_lock_wait(Some(&hawdb_core::RuntimeTaskContext::default()), || {
+            CATALOG_LOCK_SCOPE
+                .with(|cell| cell.borrow().as_ref().unwrap().deadline.get())
+                .expect("nested task without deadline inherits outer deadline")
+        });
+        assert_eq!(d1, d2);
+        assert_eq!(d1, d3);
+        (d1, d3)
+    });
+    assert!(first_deadline == second_deadline);
+    assert!(
+        first_deadline.saturating_duration_since(hawdb_core::time::Instant::now())
+            <= CATALOG_METADATA_LOCK_WAIT + Duration::from_secs(1)
+    );
+}
+
+#[test]
+fn catalog_lock_wait_stops_immediately_on_cancelled_task() {
+    use std::time::Duration;
+
+    let fixture = Fixture::new(4);
+    let branches = SourceDirectory::capture(fixture.root(), &fixture.files.io_context()).unwrap();
+    let token = hawdb_core::RuntimeCancellationToken::new();
+    token.cancel();
+    let task = hawdb_core::RuntimeTaskContext::new(
+        token,
+        Some(std::time::Instant::now() + Duration::from_secs(600)),
+    );
+    let error = with_catalog_lock_wait(Some(&task), || {
+        acquire_catalog_metadata_waiting_with::<()>(&branches, || {
+            Err(io::Error::new(io::ErrorKind::WouldBlock, "held"))
+        })
+    })
+    .unwrap_err();
+    assert!(
+        matches!(
+            error,
+            HawDBError::RuntimeTaskStopped(hawdb_core::RuntimeCancellationReason::Cancelled)
+        ),
+        "expected RuntimeTaskStopped(Cancelled), got {error:?}"
+    );
+}
+
+#[test]
 fn transferred_project_capture_rejects_same_uuid_replacement_without_recapture() {
     let fixture = Fixture::new(4);
     let selector = identity(151, 152);

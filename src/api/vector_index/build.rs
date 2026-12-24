@@ -148,45 +148,48 @@ impl Database {
         consumer: &mut SearchProjectionConsumer,
         mut build: VectorIndexBuildOptions,
     ) -> std::result::Result<(), VectorIndexBuildError> {
-        self.ensure_runtime_capability(hawdb_core::RuntimeCapability::VectorSearch)?;
-        build.bind_memory_limit()?;
-        let mut input_error = None;
-        let mut producer_memory = None;
-        let mut admission_error = None;
-        let result = self.rebuild_consumer_with_initializer(
-            consumer,
-            build.task.clone(),
-            &mut admission_error,
-            |source, index, permit, previous| {
-                let mapped = (|| {
-                    producer_memory = Some(
-                        permit
-                            .reserve_retained_memory(build.memory_bytes.get() as u64)
-                            .map_err(VectorIndexBuildError::Admission)?,
-                    );
-                    let definition = previous;
-                    let field = VectorIndexField::from_target(definition.target());
-                    build_source(
-                        source,
-                        index,
-                        definition.name(),
-                        &field,
-                        &build,
-                        Some(definition),
-                    )
-                })();
-                mapped.map_err(|error| {
-                    input_error = Some(error);
-                    HawDBError::Execution("vector index source reconstruction failed".into())
-                })
-            },
-        );
-        drop(producer_memory);
-        match (input_error, admission_error) {
-            (Some(error), _) => Err(error),
-            (None, Some(error)) => Err(VectorIndexBuildError::Admission(error)),
-            (None, None) => result.map_err(VectorIndexBuildError::Consumer),
-        }
+        let scope = build.task.clone();
+        hawdb_storage::branch_project::with_catalog_lock_wait(Some(&scope), || {
+            self.ensure_runtime_capability(hawdb_core::RuntimeCapability::VectorSearch)?;
+            build.bind_memory_limit()?;
+            let mut input_error = None;
+            let mut producer_memory = None;
+            let mut admission_error = None;
+            let result = self.rebuild_consumer_with_initializer(
+                consumer,
+                build.task.clone(),
+                &mut admission_error,
+                |source, index, permit, previous| {
+                    let mapped = (|| {
+                        producer_memory = Some(
+                            permit
+                                .reserve_retained_memory(build.memory_bytes.get() as u64)
+                                .map_err(VectorIndexBuildError::Admission)?,
+                        );
+                        let definition = previous;
+                        let field = VectorIndexField::from_target(definition.target());
+                        build_source(
+                            source,
+                            index,
+                            definition.name(),
+                            &field,
+                            &build,
+                            Some(definition),
+                        )
+                    })();
+                    mapped.map_err(|error| {
+                        input_error = Some(error);
+                        HawDBError::Execution("vector index source reconstruction failed".into())
+                    })
+                },
+            );
+            drop(producer_memory);
+            match (input_error, admission_error) {
+                (Some(error), _) => Err(error),
+                (None, Some(error)) => Err(VectorIndexBuildError::Admission(error)),
+                (None, None) => result.map_err(VectorIndexBuildError::Consumer),
+            }
+        })
     }
 }
 

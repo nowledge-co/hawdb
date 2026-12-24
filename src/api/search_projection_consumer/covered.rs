@@ -250,6 +250,19 @@ impl Database {
         mapper: ProjectionMappingFunction,
         scope: crate::ProjectionSourceScope,
     ) -> CatchUpResult<ProjectionConsumerStagingSession<'consumer>> {
+        let task = config.task.clone();
+        hawdb_storage::branch_project::with_catalog_lock_wait(Some(&task), || {
+            self.begin_search_projection_consumer_catch_up_in_scope(consumer, config, mapper, scope)
+        })
+    }
+
+    fn begin_search_projection_consumer_catch_up_in_scope<'consumer>(
+        &mut self,
+        consumer: &'consumer SearchProjectionConsumer,
+        config: ProjectionConsumerCatchUpConfig,
+        mapper: ProjectionMappingFunction,
+        scope: crate::ProjectionSourceScope,
+    ) -> CatchUpResult<ProjectionConsumerStagingSession<'consumer>> {
         let scope_bytes = scope.retained_bytes();
         if scope_bytes > config.reads.dependency_bytes.get() {
             return Err(

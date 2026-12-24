@@ -36,68 +36,71 @@ impl Database {
         consumer: &mut SearchProjectionConsumer,
         mut build: VectorIndexBuildOptions,
     ) -> std::result::Result<VectorIndexUpdateReport, VectorIndexBuildError> {
-        self.ensure_runtime_capability(hawdb_core::RuntimeCapability::VectorSearch)?;
-        build.bind_memory_limit()?;
-        checkpoint(&build.task)?;
-        self.search_projection_consumer_readiness(consumer, None)
-            .map_err(VectorIndexBuildError::Consumer)?;
-        let base_epoch = consumer.canonical_vector_source_epoch()?.ok_or_else(|| {
-            invalid("incremental vector maintenance requires a fixed canonical baseline")
-        })?;
-        let definition = consumer
-            .vector_index_descriptor()?
-            .ok_or_else(|| invalid("Consumer has no vector definition"))?;
-        if definition.backend() != build.backend || definition.distance() != build.distance {
-            return Err(invalid(
-                "incremental maintenance cannot change the bound vector algorithm",
-            )
-            .into());
-        }
-        if self.commit_epoch()? == base_epoch {
-            return Ok(VectorIndexUpdateReport {
-                base_epoch,
-                source_epoch: base_epoch,
-                mapped_candidates: 0,
-                upserted_vectors: 0,
-                retraction_candidates: 0,
-                feed_work: 0,
-                feed_items: 0,
-                feed_bytes: 0,
-            });
-        }
-        let mut input_error = None;
-        let mut producer_memory = None;
-        let mut report = None;
-        let mut admission_error = None;
-        let result = self.rebuild_consumer_with_initializer(
-            consumer,
-            build.task.clone(),
-            &mut admission_error,
-            |source, index, permit, definition| {
-                let mapped = (|| {
-                    producer_memory = Some(
-                        permit
-                            .reserve_retained_memory(build.memory_bytes.get() as u64)
-                            .map_err(VectorIndexBuildError::Admission)?,
-                    );
-                    report = Some(build_delta(source, index, definition, base_epoch, &build)?);
-                    Ok(())
-                })();
-                mapped.map_err(|error| {
-                    input_error = Some(error);
-                    HawDBError::Execution("incremental canonical vector mapping failed".into())
-                })
-            },
-        );
-        drop(producer_memory);
-        if let Some(error) = input_error {
-            return Err(error);
-        }
-        if let Some(error) = admission_error {
-            return Err(VectorIndexBuildError::Admission(error));
-        }
-        result.map_err(VectorIndexBuildError::Consumer)?;
-        report.ok_or_else(|| invalid("completed vector update has no mapping report").into())
+        let scope = build.task.clone();
+        hawdb_storage::branch_project::with_catalog_lock_wait(Some(&scope), || {
+            self.ensure_runtime_capability(hawdb_core::RuntimeCapability::VectorSearch)?;
+            build.bind_memory_limit()?;
+            checkpoint(&build.task)?;
+            self.search_projection_consumer_readiness(consumer, None)
+                .map_err(VectorIndexBuildError::Consumer)?;
+            let base_epoch = consumer.canonical_vector_source_epoch()?.ok_or_else(|| {
+                invalid("incremental vector maintenance requires a fixed canonical baseline")
+            })?;
+            let definition = consumer
+                .vector_index_descriptor()?
+                .ok_or_else(|| invalid("Consumer has no vector definition"))?;
+            if definition.backend() != build.backend || definition.distance() != build.distance {
+                return Err(invalid(
+                    "incremental maintenance cannot change the bound vector algorithm",
+                )
+                .into());
+            }
+            if self.commit_epoch()? == base_epoch {
+                return Ok(VectorIndexUpdateReport {
+                    base_epoch,
+                    source_epoch: base_epoch,
+                    mapped_candidates: 0,
+                    upserted_vectors: 0,
+                    retraction_candidates: 0,
+                    feed_work: 0,
+                    feed_items: 0,
+                    feed_bytes: 0,
+                });
+            }
+            let mut input_error = None;
+            let mut producer_memory = None;
+            let mut report = None;
+            let mut admission_error = None;
+            let result = self.rebuild_consumer_with_initializer(
+                consumer,
+                build.task.clone(),
+                &mut admission_error,
+                |source, index, permit, definition| {
+                    let mapped = (|| {
+                        producer_memory = Some(
+                            permit
+                                .reserve_retained_memory(build.memory_bytes.get() as u64)
+                                .map_err(VectorIndexBuildError::Admission)?,
+                        );
+                        report = Some(build_delta(source, index, definition, base_epoch, &build)?);
+                        Ok(())
+                    })();
+                    mapped.map_err(|error| {
+                        input_error = Some(error);
+                        HawDBError::Execution("incremental canonical vector mapping failed".into())
+                    })
+                },
+            );
+            drop(producer_memory);
+            if let Some(error) = input_error {
+                return Err(error);
+            }
+            if let Some(error) = admission_error {
+                return Err(VectorIndexBuildError::Admission(error));
+            }
+            result.map_err(VectorIndexBuildError::Consumer)?;
+            report.ok_or_else(|| invalid("completed vector update has no mapping report").into())
+        })
     }
 }
 
