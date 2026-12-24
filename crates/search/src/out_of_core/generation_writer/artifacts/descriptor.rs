@@ -260,10 +260,20 @@ impl DescriptorBudget {
     fn reserve(&mut self, bytes: u64) -> Result<()> {
         let projected = self.bytes.saturating_add(bytes);
         if projected > self.max_bytes {
-            return Err(HawDBError::Storage(format!(
-                "search generation descriptor working set requires {projected} bytes, exceeding {}",
-                self.max_bytes
-            )));
+            return Err(crate::build_control::ConfiguredBudgetRefusal {
+                resource: hawdb_core::ResourceBudgetKind::MemoryBytes,
+                scope: hawdb_core::ResourceBudgetScope::Operator,
+                owner: "search generation descriptor working set",
+                requested: bytes,
+                used: self.bytes,
+                budget: self.max_bytes,
+                budget_option: "SearchOutOfCoreGenerationBuildOptions.max_descriptor_bytes",
+                message: format!(
+                    "search generation descriptor working set requires {projected} bytes, exceeding {}",
+                    self.max_bytes
+                ),
+            }
+            .into_error());
         }
         self.bytes = projected;
         Ok(())

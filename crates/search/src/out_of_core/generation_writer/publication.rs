@@ -1008,10 +1008,20 @@ pub(super) fn install_generation(
     })
     .ok_or_else(|| HawDBError::Storage("mutation generation size overflows".into()))?;
     if generation_bytes > input.max_generation_bytes {
-        return Err(HawDBError::Storage(format!(
-            "search generation requires {generation_bytes} published bytes, exceeding {}",
-            input.max_generation_bytes
-        )));
+        return Err(crate::build_control::ConfiguredBudgetRefusal {
+            resource: hawdb_core::ResourceBudgetKind::SpillBytes,
+            scope: hawdb_core::ResourceBudgetScope::Operator,
+            owner: "search generation publication",
+            requested: generation_bytes,
+            used: 0,
+            budget: input.max_generation_bytes,
+            budget_option: "SearchOutOfCoreGenerationBuildOptions.max_generation_bytes",
+            message: format!(
+                "search generation requires {generation_bytes} published bytes, exceeding {}",
+                input.max_generation_bytes
+            ),
+        }
+        .into_error());
     }
 
     let manifest_bytes = manifest.encode(memory, task)?;

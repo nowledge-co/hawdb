@@ -289,6 +289,94 @@ fn manifest_budget_recovery_never_reuses_a_generation_hidden_by_its_limit() {
 }
 
 #[test]
+fn configured_build_budgets_refuse_with_typed_non_poisoning_errors() {
+    let cases: &[(
+        &str,
+        SearchOutOfCoreGenerationBuildOptions,
+        hawdb_core::ResourceBudgetKind,
+        &str,
+    )] = &[
+        (
+            "max_spool_bytes",
+            SearchOutOfCoreGenerationBuildOptions {
+                max_spool_bytes: budget(16),
+                ..Default::default()
+            },
+            hawdb_core::ResourceBudgetKind::SpillBytes,
+            "SearchOutOfCoreGenerationBuildOptions.max_spool_bytes",
+        ),
+        (
+            "max_record_bytes",
+            SearchOutOfCoreGenerationBuildOptions {
+                max_record_bytes: budget(16),
+                ..Default::default()
+            },
+            hawdb_core::ResourceBudgetKind::MemoryBytes,
+            "SearchOutOfCoreGenerationBuildOptions.max_record_bytes",
+        ),
+        (
+            "max_logical_document_bytes",
+            SearchOutOfCoreGenerationBuildOptions {
+                max_logical_document_bytes: budget(16),
+                ..Default::default()
+            },
+            hawdb_core::ResourceBudgetKind::MemoryBytes,
+            "SearchOutOfCoreGenerationBuildOptions.max_logical_document_bytes",
+        ),
+        (
+            "max_metadata_fields",
+            SearchOutOfCoreGenerationBuildOptions {
+                max_metadata_fields: NonZeroUsize::new(required_descriptor_fields().len()).unwrap(),
+                ..Default::default()
+            },
+            hawdb_core::ResourceBudgetKind::MetadataEntries,
+            "SearchOutOfCoreGenerationBuildOptions.max_metadata_fields",
+        ),
+    ];
+    let doc = SearchDocument {
+        id: "memory:budget".into(),
+        title: "Title".into(),
+        content: "payload exceeding sixteen bytes easily".into(),
+        embedding: None,
+        metadata: BTreeMap::from([("a".into(), "1".into()), ("b".into(), "2".into())]),
+    };
+
+    for (label, options, expected_kind, expected_option) in cases {
+        let root = test_dir(&format!("typed_budget_{label}"));
+        let baseline = build(&root, "initial", DEFAULT_MAX_MANIFEST_BYTES).unwrap();
+        let reader = open(&root, baseline.lexical_manifest_bytes).unwrap();
+        let active = fs::read(root.join(OUT_OF_CORE_MANIFEST_FILE)).unwrap();
+
+        let mut writer = SearchOutOfCoreGenerationWriter::create(&root, options.clone()).unwrap();
+        let error = writer.push(doc.clone()).unwrap_err();
+        let HawDBError::ResourceBudgetExceeded(refusal) = &error else {
+            panic!("{label}: expected ResourceBudgetExceeded, got {error:?}");
+        };
+        assert_eq!(refusal.resource, *expected_kind, "{label}");
+        assert_eq!(refusal.budget_option, *expected_option, "{label}");
+        assert!(!refusal.retryable, "{label}");
+        assert!(!error.is_retryable(), "{label}");
+        assert!(
+            refusal.message.contains("exceeding"),
+            "{label}: {}",
+            refusal.message
+        );
+        drop(writer);
+
+        // Zero publication and existing reader stays healthy / non-poisoned.
+        assert_eq!(
+            fs::read(root.join(OUT_OF_CORE_MANIFEST_FILE)).unwrap(),
+            active,
+            "{label}"
+        );
+        assert_eq!(content(&reader), "initial", "{label}");
+        assert_eq!(stage_directories(&root), 0, "{label}");
+        drop(reader);
+        fs::remove_dir_all(root).unwrap();
+    }
+}
+
+#[test]
 #[ignore = "explicit local manifest budget lifecycle campaign"]
 fn manifest_budget_lifecycle_campaign() {
     for case in 0..64 {

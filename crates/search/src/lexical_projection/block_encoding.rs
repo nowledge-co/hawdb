@@ -175,9 +175,17 @@ pub(super) fn write_block_with_context(
         writer, generation, block_id, offset, max_bytes, entries, task,
     )? {
         Ok(descriptor) => Ok(descriptor),
-        Err(length) => Err(HawDBError::Storage(format!(
-            "lexical build produced a {length} byte block, exceeding {max_bytes}"
-        ))),
+        Err(length) => Err(crate::build_control::ConfiguredBudgetRefusal {
+            resource: hawdb_core::ResourceBudgetKind::SpillBytes,
+            scope: hawdb_core::ResourceBudgetScope::Operator,
+            owner: "lexical posting block",
+            requested: length,
+            used: 0,
+            budget: max_bytes,
+            budget_option: "LexicalProjectionConfig.max_block_bytes",
+            message: format!("lexical build produced a {length} byte block, exceeding {max_bytes}"),
+        }
+        .into_error()),
     }
 }
 

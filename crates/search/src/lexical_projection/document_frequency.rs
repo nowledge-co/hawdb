@@ -260,10 +260,20 @@ impl AnalyzedDocument<'_> {
 
 fn admit_document_len(length: u64, config: LexicalProjectionConfig) -> Result<u32> {
     if length > config.max_document_tokens.get() as u64 {
-        return Err(HawDBError::Storage(format!(
-            "lexical document produced at least {length} tokens, exceeding {}",
-            config.max_document_tokens
-        )));
+        return Err(crate::build_control::ConfiguredBudgetRefusal {
+            resource: hawdb_core::ResourceBudgetKind::WorkUnits,
+            scope: hawdb_core::ResourceBudgetScope::Operator,
+            owner: "lexical document tokens",
+            requested: length,
+            used: 0,
+            budget: config.max_document_tokens.get() as u64,
+            budget_option: "LexicalProjectionConfig.max_document_tokens",
+            message: format!(
+                "lexical document produced at least {length} tokens, exceeding {}",
+                config.max_document_tokens
+            ),
+        }
+        .into_error());
     }
     u32::try_from(length)
         .map_err(|_| HawDBError::Storage("lexical document length exceeds u32".into()))
