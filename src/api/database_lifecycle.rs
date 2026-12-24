@@ -486,6 +486,11 @@ impl Database {
                 .as_ref()
                 .map(|telemetry| qos_telemetry_sink(telemetry.clone())),
         );
+        self.runtime.checkpoint_control().set_telemetry_sink(
+            telemetry
+                .as_ref()
+                .map(|telemetry| runtime_telemetry_sink(telemetry.clone())),
+        );
         self.telemetry = telemetry;
     }
 
