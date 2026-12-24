@@ -411,6 +411,9 @@ pub struct ImmutableObjectStore {
     poisoned: bool,
     synchronized_kinds: BTreeSet<ObjectKind>,
     namespace_synchronized: bool,
+    batch_dir_syncs: bool,
+    pending_dir_syncs: BTreeSet<PathBuf>,
+    pending_written_stamps: Vec<(ObjectReference, published::WrittenStamp)>,
 }
 
 #[derive(Debug)]
@@ -443,6 +446,9 @@ impl ImmutableObjectStore {
             poisoned: false,
             synchronized_kinds: BTreeSet::new(),
             namespace_synchronized: false,
+            batch_dir_syncs: false,
+            pending_dir_syncs: BTreeSet::new(),
+            pending_written_stamps: Vec::new(),
         }
     }
 
@@ -492,6 +498,9 @@ impl ImmutableObjectStore {
             poisoned: false,
             synchronized_kinds: BTreeSet::new(),
             namespace_synchronized: false,
+            batch_dir_syncs: false,
+            pending_dir_syncs: BTreeSet::new(),
+            pending_written_stamps: Vec::new(),
         })
     }
 
@@ -1684,6 +1693,75 @@ impl ImmutableObjectStore {
         copied.map(|written| (path, written))
     }
 
+    pub(crate) fn begin_publication_batch(&mut self) {
+        self.batch_dir_syncs = true;
+    }
+
+    pub(crate) fn finish_publication_batch(&mut self) -> Result<(), ImmutableObjectError> {
+        self.batch_dir_syncs = false;
+        let pending_dirs = std::mem::take(&mut self.pending_dir_syncs);
+        let pending_stamps = std::mem::take(&mut self.pending_written_stamps);
+        if self.poisoned {
+            return Err(ImmutableObjectError::PublisherPoisoned);
+        }
+        for directory in pending_dirs {
+            if let Err(source) = sync_publication_directory(&directory) {
+                self.poisoned = true;
+                return Err(ImmutableObjectError::PublicationUncertain { source });
+            }
+        }
+        for (reference, stamp) in pending_stamps {
+            published::record(reference, stamp);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn abort_publication_batch(&mut self) {
+        self.batch_dir_syncs = false;
+        self.pending_written_stamps.clear();
+        let pending_dirs = std::mem::take(&mut self.pending_dir_syncs);
+        if !self.poisoned {
+            for directory in pending_dirs {
+                if sync_publication_directory(&directory).is_err() {
+                    self.poisoned = true;
+                    break;
+                }
+            }
+        }
+    }
+
+    fn sync_or_defer_publication_directories(
+        &mut self,
+        destination: &Path,
+        staging_directory: Option<&Path>,
+    ) -> io::Result<()> {
+        if !self.batch_dir_syncs {
+            return sync_publication_directories(destination, staging_directory);
+        }
+        if let Some(parent) = destination.parent() {
+            self.pending_dir_syncs.insert(parent.to_path_buf());
+        }
+        if let Some(staging_directory) = staging_directory
+            && Some(staging_directory) != destination.parent()
+        {
+            self.pending_dir_syncs
+                .insert(staging_directory.to_path_buf());
+        }
+        Ok(())
+    }
+
+    fn record_or_defer_written_stamp(
+        &mut self,
+        reference: ObjectReference,
+        stamp: published::WrittenStamp,
+    ) {
+        if self.batch_dir_syncs {
+            self.pending_written_stamps.push((reference, stamp));
+        } else {
+            published::record(reference, stamp);
+        }
+    }
+
     /// `written` is the stamp of a streamed staging file whose exact bytes
     /// were hashed while written and then synced. That file is not read back
     /// when the staging path still names that unmodified inode; it is
@@ -1726,20 +1804,31 @@ impl ImmutableObjectStore {
                     self.poisoned = true;
                     return Err(ImmutableObjectError::PublicationUncertain { source: error });
                 }
-                if let Err(error) = sync_publication_directories(destination, staging.parent()) {
+                if let Err(error) =
+                    self.sync_or_defer_publication_directories(destination, staging.parent())
+                {
                     self.poisoned = true;
                     return Err(ImmutableObjectError::PublicationUncertain { source: error });
                 }
                 if let Some(stamp) = written {
-                    published::record(reference, stamp);
+                    self.record_or_defer_written_stamp(reference, stamp);
                 }
                 Ok(PublishOutcome::Published)
             }
             Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
                 self.validate_existing(reference, payload, destination, work)?;
-                if let Err(source) = fs::remove_file(staging)
-                    .and_then(|_| crate::durability::sync_parent_directory(staging))
-                {
+                let removed = fs::remove_file(staging);
+                let synced = removed.and_then(|_| {
+                    if self.batch_dir_syncs {
+                        if let Some(parent) = staging.parent() {
+                            self.pending_dir_syncs.insert(parent.to_path_buf());
+                        }
+                        Ok(())
+                    } else {
+                        crate::durability::sync_parent_directory(staging)
+                    }
+                });
+                if let Err(source) = synced {
                     self.poisoned = true;
                     return Err(ImmutableObjectError::PublicationUncertain { source });
                 }
@@ -1774,7 +1863,7 @@ impl ImmutableObjectStore {
         )?;
         // A previous publisher may have installed complete bytes but failed its
         // final namespace barrier. Acknowledging reuse must close that window.
-        if let Err(source) = sync_publication_directories(path, None) {
+        if let Err(source) = self.sync_or_defer_publication_directories(path, None) {
             self.poisoned = true;
             return Err(ImmutableObjectError::PublicationUncertain { source });
         }
@@ -1944,6 +2033,17 @@ fn validate_file(
 
 fn map_io<T>(operation: &'static str, result: io::Result<T>) -> Result<T, ImmutableObjectError> {
     result.map_err(|source| ImmutableObjectError::Io { operation, source })
+}
+
+fn sync_publication_directory(directory: &Path) -> io::Result<()> {
+    #[cfg(test)]
+    if FAIL_NEXT_PUBLICATION_SYNC.with(|failure| failure.replace(false)) {
+        return Err(io::Error::new(
+            io::ErrorKind::Interrupted,
+            "injected immutable object directory sync failure",
+        ));
+    }
+    crate::durability::sync_directory(directory)
 }
 
 fn sync_publication_directories(
@@ -2291,6 +2391,62 @@ mod tests {
         assert_eq!(
             reopened.publish(reference, payload).unwrap(),
             PublishOutcome::Reused
+        );
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn publication_batch_poisons_without_recording_stamps() {
+        let root = test_root("batch-poison");
+        let mut store = ImmutableObjectStore::open(&root).unwrap();
+        let source_a = root.join("src-a");
+        let source_b = root.join("src-b");
+        let payload_a = b"batch artifact a";
+        let payload_b = b"batch artifact b";
+        fs::write(&source_a, payload_a).unwrap();
+        fs::write(&source_b, payload_b).unwrap();
+        let ref_a = ObjectReference::for_bytes(ObjectKind::CheckpointArtifact, 1, payload_a);
+        let ref_b = ObjectReference::for_bytes(ObjectKind::CheckpointArtifact, 1, payload_b);
+
+        store.begin_publication_batch();
+        assert_eq!(
+            store
+                .publish_file_with_work(ref_a, &source_a, BlockWork::default())
+                .unwrap(),
+            PublishOutcome::Published
+        );
+        assert_eq!(
+            store
+                .publish_file_with_work(ref_b, &source_b, BlockWork::default())
+                .unwrap(),
+            PublishOutcome::Published
+        );
+        // Nothing is recorded in the process-local publication cache before
+        // the batch directory barriers succeed.
+        assert_eq!(
+            published::published_object_skipped_rehashes(&store.object_path(ref_a)).unwrap(),
+            None
+        );
+        assert_eq!(
+            published::published_object_skipped_rehashes(&store.object_path(ref_b)).unwrap(),
+            None
+        );
+        let _guard = fail_next_publication_sync();
+        assert!(matches!(
+            store.finish_publication_batch(),
+            Err(ImmutableObjectError::PublicationUncertain { .. })
+        ));
+        assert!(matches!(
+            store.publish(ref_a, payload_a),
+            Err(ImmutableObjectError::PublisherPoisoned)
+        ));
+        assert_eq!(
+            published::published_object_skipped_rehashes(&store.object_path(ref_a)).unwrap(),
+            None
+        );
+        assert_eq!(
+            published::published_object_skipped_rehashes(&store.object_path(ref_b)).unwrap(),
+            None
         );
         fs::remove_dir_all(root).unwrap();
     }

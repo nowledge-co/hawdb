@@ -242,12 +242,12 @@ impl ImmutableObjectStore {
         // owns the inode, so the final directory flush needs no source FD.
         drop(input);
         if let Err(source) =
-            validation.and_then(|()| sync_publication_directories(destination, None))
+            validation.and_then(|()| self.sync_or_defer_publication_directories(destination, None))
         {
             self.poisoned = true;
             return Err(ImmutableObjectError::PublicationUncertain { source });
         }
-        published::record(reference, before);
+        self.record_or_defer_written_stamp(reference, before);
         Ok(Some(PublishOutcome::Published))
     }
 
