@@ -39,13 +39,16 @@ post-schema checkpoint failing after the migrations committed (injected via
 apply publishes the projection. `Database::apply_schema_migration_registries`
 keeps returning that failure as its error.
 
-Single admission (#2070): the apply admits once, before the write access and
-before any owner suspension, reserving the migration working memory, the
-checkpoint working-memory floor and the I/O slot; the post-schema checkpoint
-runs under that admission. `apply_capacity_requirement_is_the_refusal_line`
-pins `schema_migration_apply_capacity_required_bytes()` (blocking-operator
-memory + floor): one byte below, refused at once and non-retryably with
-nothing applied; at it, applied and checkpointed.
+Single admission (#2070, #2101): the apply admits once, before the write access
+and before any owner suspension, reserving the 64 KiB explicit checkpoint owner
+charge, the checkpoint working-memory floor and the I/O slot; migration
+statements run bound to the admission's incremental memory controller, and the
+post-schema checkpoint runs under that admission.
+`apply_capacity_requirement_is_the_refusal_line` pins
+`schema_migration_apply_capacity_required_bytes()` equal to
+`explicit_checkpoint_capacity_required_bytes()`: one byte below, refused at
+once and non-retryably with nothing applied; at it, applied and checkpointed
+with non-zero `explicit_last_peak_bytes`.
 `apply_under_memory_pressure_is_refused_retryably_and_applies_nothing`,
 `writable_apply_admits_exactly_once` (one governor admission, one admitted
 explicit checkpoint run),
