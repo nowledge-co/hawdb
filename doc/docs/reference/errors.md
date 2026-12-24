@@ -143,7 +143,7 @@ Source: `crates/core/src/error/transaction.rs`.
 | Variant | Stable code (`as_str`) | Description |
 | --- | --- | --- |
 | `SnapshotChanged { ... }` | — | — |
-| `Deadlock { wait_cycle: Vec<u64>, }` | — | — |
+| `Deadlock { ... }` | — | — |
 
 ## `WalLimitCause`
 
