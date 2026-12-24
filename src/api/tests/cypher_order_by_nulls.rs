@@ -266,13 +266,13 @@ fn index_served_order_and_index_backed_sorts_keep_null_placement() {
     assert_eq!(ids(output), expected);
 }
 
-fn spilling(budget: usize) -> (Database, Vec<(i64, Option<i64>)>) {
-    let directory = unique_test_dir("cypher-order-by-nulls-spill");
+fn spilling(budget: usize) -> (Database, Vec<(i64, Option<i64>)>, TestDir) {
+    let directory = TestDir::new("cypher-order-by-nulls-spill");
     let mut db = Database::new_with_config(DatabaseConfig {
         execution_memory: ExecutionMemoryConfig {
             blocking_operator_bytes: NonZeroUsize::new(budget).unwrap(),
             batch_rows: NonZeroUsize::new(16).unwrap(),
-            spill_directory: directory,
+            spill_directory: directory.path().to_path_buf(),
             min_spill_free_bytes: NonZeroU64::MIN,
             ..ExecutionMemoryConfig::default()
         },
@@ -299,7 +299,7 @@ fn spilling(budget: usize) -> (Database, Vec<(i64, Option<i64>)>) {
         &BTreeMap::from([("rows".to_string(), Value::List(values))]),
     )
     .unwrap();
-    (db, rows)
+    (db, rows, directory)
 }
 
 /// Expected ids under openCypher order: by `v` with NULL greatest, then id.
@@ -324,7 +324,7 @@ fn oracle(rows: &[(i64, Option<i64>)], descending: bool) -> Vec<Value> {
 
 #[test]
 fn spilled_sorts_and_top_k_merge_with_open_cypher_null_placement() {
-    let (mut db, rows) = spilling(16 * 1024);
+    let (mut db, rows, _dir) = spilling(16 * 1024);
     for (query, descending, limit, operator) in [
         // Property keys merge spilled runs through encoded keys.
         (

@@ -2870,7 +2870,7 @@ fn hawdb_lightning_initial_import_apply_imports_database_state_into_empty_target
     assert_eq!(export.manifest.relational_table_count, 2);
     assert_eq!(export.manifest.relational_row_count, 2);
     assert_eq!(export.manifest.relational_overflow_segment_count, 1);
-    let path = unique_test_dir("hawdb_lightning_initial_import_apply");
+    let path = TestDir::new("hawdb_lightning_initial_import_apply");
     {
         let mut target = Database::open(&path).unwrap();
         let report = target

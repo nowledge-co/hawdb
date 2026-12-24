@@ -19,12 +19,12 @@ use std::num::{NonZeroU64, NonZeroUsize};
 #[test]
 fn graph_hash_join_facade_preserves_residuals_parameters_profiles_and_snapshot() {
     for budget in [128 * 1024, 8 * 1024 * 1024] {
-        let directory = unique_test_dir("graph-hash-join-spill");
+        let directory = TestDir::new("graph-hash-join-spill");
         let mut db = Database::new_with_config(DatabaseConfig {
             execution_memory: ExecutionMemoryConfig {
                 blocking_operator_bytes: NonZeroUsize::new(budget).unwrap(),
                 batch_rows: NonZeroUsize::new(7).unwrap(),
-                spill_directory: directory.clone(),
+                spill_directory: directory.path().to_path_buf(),
                 min_spill_free_bytes: NonZeroU64::MIN,
                 ..ExecutionMemoryConfig::default()
             },
