@@ -210,12 +210,13 @@ impl Transformer<'_> {
                         }
                     });
                 }
-                self.where_comparisons(
-                    left,
-                    self.tree.required(selected, rule_id!("w_comparisons")),
-                    depth,
-                    columns,
-                )
+                let Some(comparisons) = self.tree.child(selected, rule_id!("w_comparisons")) else {
+                    return Ok(PropertyPredicate::ExpressionEq {
+                        expression: left,
+                        value: true_scalar(),
+                    });
+                };
+                self.where_comparisons(left, comparisons, depth, columns)
             }
             "w_word" | "w_scalar" | "w_parenthesized_expression" => {
                 let left = if let Some(sum) = self.tree.child(selected, rule_id!("r_sum")) {
@@ -250,9 +251,35 @@ impl Transformer<'_> {
                     return if matches!(
                         left.kind,
                         ScalarExpressionKind::Value(AstNode {
-                            kind: ValueExpressionKind::Literal(Value::Bool(_) | Value::Null),
+                            kind: ValueExpressionKind::Literal(Value::Bool(_) | Value::Null)
+                                | ValueExpressionKind::Parameter(_),
                             ..
-                        }) | ScalarExpressionKind::ListQuantifier { .. }
+                        }) | ScalarExpressionKind::Variable(_)
+                            | ScalarExpressionKind::Property { .. }
+                            | ScalarExpressionKind::PropertyAccess { .. }
+                            | ScalarExpressionKind::ListQuantifier { .. }
+                            | ScalarExpressionKind::Conversion { .. }
+                            | ScalarExpressionKind::Coalesce(_)
+                            | ScalarExpressionKind::Case { .. }
+                            | ScalarExpressionKind::ListFunction { .. }
+                            | ScalarExpressionKind::ListIndex { .. }
+                            | ScalarExpressionKind::Binary {
+                                op: ScalarBinaryOp::Eq
+                                    | ScalarBinaryOp::NotEq
+                                    | ScalarBinaryOp::Lt
+                                    | ScalarBinaryOp::Lte
+                                    | ScalarBinaryOp::Gt
+                                    | ScalarBinaryOp::Gte
+                                    | ScalarBinaryOp::Contains
+                                    | ScalarBinaryOp::ListContains
+                                    | ScalarBinaryOp::In
+                                    | ScalarBinaryOp::And
+                                    | ScalarBinaryOp::Or,
+                                ..
+                            }
+                            | ScalarExpressionKind::Not(_)
+                            | ScalarExpressionKind::IsNull { .. }
+                            | ScalarExpressionKind::PatternPredicate(_)
                     ) {
                         Ok(PropertyPredicate::ExpressionEq {
                             expression: left,

@@ -80,45 +80,171 @@ impl Transformer<'_> {
         if return_depth(&expression) > super::super::MAX_CYPHER_PARSER_DEPTH {
             return Err(self.error(node, "arithmetic expression exceeds maximum nesting depth"));
         }
-        if let Some(null) = self.tree.child(node, rule_id!("x_is_null")) {
-            let negated = self.tree.child(null, rule_id!("x_negated")).is_some();
-            let span = SourceSpan {
+        // `r_item` wraps trailing predicates inside `x_condition_tail`, while
+        // `r_order_expression` still captures a direct `x_is_null` child.
+        if let Some(tail) = self
+            .tree
+            .child(node, rule_id!("x_condition_tail"))
+            .map(|tail| self.tree.children(tail)[0])
+            .or_else(|| self.tree.child(node, rule_id!("x_is_null")))
+        {
+            let span = Some(SourceSpan {
                 start: self.tree.span(node, self.tokens).start,
-                end: self.tree.span(null, self.tokens).end,
-            };
-            expression = if expression.kind.contains_aggregate() {
-                AstNode::from_source(
-                    ReturnExpressionKind::IsNull {
-                        expression: Box::new(expression),
-                        negated,
-                    },
-                    span,
-                )
-            } else {
-                let operand = match expression.kind {
-                    ReturnExpressionKind::Value(value) => value,
-                    ReturnExpressionKind::Path(path) => AstNode {
-                        kind: ScalarExpressionKind::Path(path),
-                        span: expression.span,
-                    },
-                    _ => {
-                        return Err(self.error(
-                            node,
-                            "IS NULL in a projection requires a non-aggregate operand",
-                        ))
+                end: self.tree.span(tail, self.tokens).end,
+            });
+            expression = match self.tree.node(tail).name {
+                Some("x_is_null") => {
+                    let negated = self.tree.child(tail, rule_id!("x_negated")).is_some();
+                    if expression.kind.contains_aggregate() {
+                        AstNode {
+                            kind: ReturnExpressionKind::IsNull {
+                                expression: Box::new(expression),
+                                negated,
+                            },
+                            span,
+                        }
+                    } else {
+                        let operand = match expression.kind {
+                            ReturnExpressionKind::Value(value) => value,
+                            ReturnExpressionKind::Path(path) => AstNode {
+                                kind: ScalarExpressionKind::Path(path),
+                                span: expression.span,
+                            },
+                            _ => {
+                                return Err(self.error(
+                                    node,
+                                    "IS NULL in a projection requires a non-aggregate operand",
+                                ))
+                            }
+                        };
+                        let scalar = AstNode {
+                            kind: ScalarExpressionKind::IsNull {
+                                expression: Box::new(operand),
+                                negated,
+                            },
+                            span,
+                        };
+                        AstNode {
+                            kind: ReturnExpressionKind::Value(scalar),
+                            span,
+                        }
                     }
-                };
-                let scalar = AstNode::from_source(
-                    ScalarExpressionKind::IsNull {
-                        expression: Box::new(operand),
-                        negated,
-                    },
-                    span,
-                );
-                AstNode::from_source(ReturnExpressionKind::Value(scalar), span)
+                }
+                Some("x_contains") => {
+                    let right = self.case_scalar(
+                        self.tree.required(tail, rule_id!("x_case_scalar")),
+                        depth + 1,
+                    )?;
+                    let op = if self
+                        .text(self.tree.required(tail, rule_id!("x_contains_op")))
+                        .eq_ignore_ascii_case("IN")
+                    {
+                        ScalarBinaryOp::In
+                    } else {
+                        ScalarBinaryOp::Contains
+                    };
+                    let right_span = right.span;
+                    let right = AstNode {
+                        kind: ReturnExpressionKind::Value(right),
+                        span: right_span,
+                    };
+                    combine_return_binary(expression, op, right, span)
+                }
+                Some("x_comparisons") => {
+                    let comparisons = self.named_children(tail, rule_id!("x_comparison"));
+                    let mut links = Vec::with_capacity(comparisons.len());
+                    let mut previous = expression;
+                    for comparison in comparisons {
+                        let op = self.comparison_operator(
+                            self.tree.required(comparison, rule_id!("x_comparison_op")),
+                        );
+                        let right = self.case_scalar(
+                            self.tree.required(comparison, rule_id!("x_case_scalar")),
+                            depth + 1,
+                        )?;
+                        let right_span = right.span;
+                        let right_expr = AstNode {
+                            kind: ReturnExpressionKind::Value(right),
+                            span: right_span,
+                        };
+                        let link_span =
+                            previous.span.zip(right_expr.span).map(|(l, r)| SourceSpan {
+                                start: l.start,
+                                end: r.end,
+                            });
+                        links.push(combine_return_binary(
+                            previous,
+                            op,
+                            right_expr.clone(),
+                            link_span,
+                        ));
+                        previous = right_expr;
+                    }
+                    let mut iter = links.into_iter();
+                    let mut combined = iter.next().expect("comparison");
+                    for link in iter {
+                        let link_span = combined.span.zip(link.span).map(|(l, r)| SourceSpan {
+                            start: l.start,
+                            end: r.end,
+                        });
+                        combined =
+                            combine_return_binary(combined, ScalarBinaryOp::And, link, link_span);
+                    }
+                    combined
+                }
+                _ => unreachable!("projection condition tail"),
             };
         }
-        Ok(expression)
+        // Fold trailing `AND` / `OR` boolean connectives with standard
+        // precedence (`AND` binds tighter than `OR`).
+        let mut or_terms = Vec::new();
+        let mut current_and = expression;
+        for child in self.tree.children(node).to_vec() {
+            match self.tree.node(child).name {
+                Some("x_and_rest") => {
+                    let rhs = self.case_condition(
+                        self.tree.required(child, rule_id!("x_condition")),
+                        depth + 1,
+                    )?;
+                    let rhs_span = rhs.span;
+                    let rhs_expr = AstNode {
+                        kind: ReturnExpressionKind::Value(rhs),
+                        span: rhs_span,
+                    };
+                    let span = current_and
+                        .span
+                        .zip(rhs_expr.span)
+                        .map(|(l, r)| SourceSpan {
+                            start: l.start,
+                            end: r.end,
+                        });
+                    current_and =
+                        combine_return_binary(current_and, ScalarBinaryOp::And, rhs_expr, span);
+                }
+                Some("x_or_rest") => {
+                    or_terms.push(current_and);
+                    let rhs =
+                        self.case_and(self.tree.required(child, rule_id!("x_and")), depth + 1)?;
+                    let rhs_span = rhs.span;
+                    current_and = AstNode {
+                        kind: ReturnExpressionKind::Value(rhs),
+                        span: rhs_span,
+                    };
+                }
+                _ => {}
+            }
+        }
+        or_terms.push(current_and);
+        let mut iter = or_terms.into_iter();
+        let mut combined = iter.next().expect("projection term");
+        for term in iter {
+            let span = combined.span.zip(term.span).map(|(l, r)| SourceSpan {
+                start: l.start,
+                end: r.end,
+            });
+            combined = combine_return_binary(combined, ScalarBinaryOp::Or, term, span);
+        }
+        Ok(combined)
     }
     pub(super) fn return_expression(
         &mut self,
@@ -894,6 +1020,31 @@ impl Transformer<'_> {
             _ => unreachable!("condition suffix"),
         })
     }
+    fn return_case_branch_result(
+        &mut self,
+        node: NodeId,
+        depth: usize,
+    ) -> Result<ReturnExpression> {
+        if self.tree.child(node, rule_id!("x_or_rest")).is_none() {
+            let and = self.tree.required(node, rule_id!("x_and"));
+            if self.tree.child(and, rule_id!("x_and_rest")).is_none() {
+                let condition = self.tree.required(and, rule_id!("x_condition"));
+                if self.tree.child(condition, rule_id!("x_not")).is_none()
+                    && self
+                        .tree
+                        .child(condition, rule_id!("x_condition_tail"))
+                        .is_none()
+                {
+                    let base = self.tree.required(condition, rule_id!("x_condition_base"));
+                    let selected = self.tree.children(base)[0];
+                    if self.tree.node(selected).name == Some("x_case_scalar") {
+                        return self.return_case_scalar(selected, depth);
+                    }
+                }
+            }
+        }
+        self.return_case_boolean(node, depth)
+    }
     fn return_case_expression(
         &mut self,
         node: NodeId,
@@ -925,18 +1076,21 @@ impl Transformer<'_> {
             },
         ) {
             let (condition, result) = if simple {
-                let children = self.named_children(branch, rule_id!("x_case_scalar"));
                 (
-                    self.return_case_scalar(children[0], depth)?,
-                    self.return_case_scalar(children[1], depth)?,
-                )
-            } else {
-                (
-                    self.return_case_boolean(self.tree.required(branch, rule_id!("x_or")), depth)?,
                     self.return_case_scalar(
                         self.tree.required(branch, rule_id!("x_case_scalar")),
                         depth,
                     )?,
+                    self.return_case_branch_result(
+                        self.tree.required(branch, rule_id!("x_or")),
+                        depth,
+                    )?,
+                )
+            } else {
+                let ors = self.named_children(branch, rule_id!("x_or"));
+                (
+                    self.return_case_boolean(ors[0], depth)?,
+                    self.return_case_branch_result(ors[1], depth)?,
                 )
             };
             branches.push((condition, result));
@@ -945,7 +1099,7 @@ impl Transformer<'_> {
             .tree
             .child(inner, rule_id!("x_else"))
             .map(|id| {
-                self.return_case_scalar(self.tree.required(id, rule_id!("x_case_scalar")), depth)
+                self.return_case_branch_result(self.tree.required(id, rule_id!("x_or")), depth)
                     .map(Box::new)
             })
             .transpose()?;
@@ -954,6 +1108,60 @@ impl Transformer<'_> {
             branches,
             otherwise,
         })
+    }
+}
+fn combine_return_binary(
+    left: ReturnExpression,
+    op: ScalarBinaryOp,
+    right: ReturnExpression,
+    span: Option<SourceSpan>,
+) -> ReturnExpression {
+    if !left.kind.contains_aggregate()
+        && !right.kind.contains_aggregate()
+        && matches!(
+            left.kind,
+            ReturnExpressionKind::Value(_) | ReturnExpressionKind::Path(_)
+        )
+        && matches!(
+            right.kind,
+            ReturnExpressionKind::Value(_) | ReturnExpressionKind::Path(_)
+        )
+    {
+        let left_scalar = match left.kind {
+            ReturnExpressionKind::Value(value) => value,
+            ReturnExpressionKind::Path(path) => AstNode {
+                kind: ScalarExpressionKind::Path(path),
+                span: left.span,
+            },
+            _ => unreachable!("checked scalar/path left operand"),
+        };
+        let right_scalar = match right.kind {
+            ReturnExpressionKind::Value(value) => value,
+            ReturnExpressionKind::Path(path) => AstNode {
+                kind: ScalarExpressionKind::Path(path),
+                span: right.span,
+            },
+            _ => unreachable!("checked scalar/path right operand"),
+        };
+        return AstNode {
+            kind: ReturnExpressionKind::Value(AstNode {
+                kind: ScalarExpressionKind::Binary {
+                    left: Box::new(left_scalar),
+                    op,
+                    right: Box::new(right_scalar),
+                },
+                span,
+            }),
+            span,
+        };
+    }
+    AstNode {
+        kind: ReturnExpressionKind::Binary {
+            left: Box::new(left),
+            op,
+            right: Box::new(right),
+        },
+        span,
     }
 }
 fn return_binary(
