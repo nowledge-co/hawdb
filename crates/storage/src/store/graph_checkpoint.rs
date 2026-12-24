@@ -1878,6 +1878,9 @@ impl GraphStore {
             };
                 plan.row = Some(relational_row_report);
             }
+            // Row deltas were consumed and dropped by publication above; release
+            // their planner working-memory reservation before the next stage.
+            drop(row_plan.dirty_memory);
             let relational_row_report = plan.row.as_ref().expect("completed row publication");
             let relational_row_compaction_report = row_compaction
                 .as_ref()

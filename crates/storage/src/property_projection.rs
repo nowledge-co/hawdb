@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use crate::background::{CheckpointWorkContext, CheckpointWorkError};
+use crate::background::{CheckpointMemoryCharge, CheckpointWorkContext, CheckpointWorkError};
 use crate::canonical::{
     decode_standalone_value, encode_standalone_value, encode_standalone_value_into,
     encoded_standalone_value_len, CanonicalScanControl, CanonicalSegmentError,
@@ -1681,8 +1681,10 @@ impl PersistentPropertyProjectionWriter {
             unit.finish();
         }
         let mut runs = ProjectionSpillRuns::new(path, generation, self.config, work.clone());
-        let mut chunk = Vec::new();
-        let mut chunk_bytes = 0u64;
+        let mut chunk = ProjectionChunk::new(
+            &work,
+            usize::try_from(self.config.memory_budget_bytes.get()).unwrap_or(usize::MAX),
+        );
         let mut generated_entries = prepared_reuse
             .as_ref()
             .map_or(0u64, |prepared| prepared.total_entries);
@@ -1761,7 +1763,6 @@ impl PersistentPropertyProjectionWriter {
                                     },
                                     &mut runs,
                                     &mut chunk,
-                                    &mut chunk_bytes,
                                     &mut generated_entries,
                                     &mut peak_resident_bytes,
                                 )?;
@@ -1793,7 +1794,6 @@ impl PersistentPropertyProjectionWriter {
                                     },
                                     &mut runs,
                                     &mut chunk,
-                                    &mut chunk_bytes,
                                     &mut generated_entries,
                                     &mut peak_resident_bytes,
                                 )?;
@@ -1823,7 +1823,6 @@ impl PersistentPropertyProjectionWriter {
                                         },
                                         &mut runs,
                                         &mut chunk,
-                                        &mut chunk_bytes,
                                         &mut generated_entries,
                                         &mut peak_resident_bytes,
                                     )?;
@@ -1866,7 +1865,6 @@ impl PersistentPropertyProjectionWriter {
                                     },
                                     &mut runs,
                                     &mut chunk,
-                                    &mut chunk_bytes,
                                     &mut generated_entries,
                                     &mut peak_resident_bytes,
                                 )?;
@@ -1894,17 +1892,20 @@ impl PersistentPropertyProjectionWriter {
         let prepared = if runs.paths.is_empty() {
             // Everything fit in memory without spilling: sort and deduplicate
             // in-place and write blocks directly without temp run I/O (#2204).
-            self.write_in_memory_chunk(
+            let prepared = self.write_in_memory_chunk(
                 &tmp_path,
                 inputs,
-                &mut chunk,
+                &mut chunk.entries,
                 &runs,
                 prepared_reuse.as_ref(),
-            )?
+            )?;
+            drop(chunk);
+            prepared
         } else {
-            if !chunk.is_empty() {
-                runs.spill(&mut chunk)?;
+            if !chunk.entries.is_empty() {
+                runs.spill(&mut chunk.entries)?;
             }
+            drop(chunk);
             runs.compact()?;
             self.merge_runs(&tmp_path, inputs, &runs, prepared_reuse.as_ref())?
         };
@@ -1922,8 +1923,7 @@ impl PersistentPropertyProjectionWriter {
         &self,
         entry: EntryKey,
         runs: &mut ProjectionSpillRuns,
-        chunk: &mut Vec<EntryKey>,
-        chunk_bytes: &mut u64,
+        chunk: &mut ProjectionChunk,
         generated_entries: &mut u64,
         peak_resident_bytes: &mut u64,
     ) -> Result<(), PersistentPropertyProjectionError> {
@@ -1944,16 +1944,31 @@ impl PersistentPropertyProjectionWriter {
                 max_bytes: self.config.memory_budget_bytes.get(),
             });
         }
-        if !chunk.is_empty()
-            && chunk_bytes.saturating_add(entry_bytes) > self.config.memory_budget_bytes.get()
+        if !chunk.entries.is_empty()
+            && chunk.bytes.saturating_add(entry_bytes) > self.config.memory_budget_bytes.get()
         {
-            runs.spill(chunk)?;
-            *chunk_bytes = 0;
+            runs.spill(&mut chunk.entries)?;
+            chunk.bytes = 0;
         }
-        *chunk_bytes = chunk_bytes.saturating_add(entry_bytes);
-        *peak_resident_bytes = (*peak_resident_bytes).max(*chunk_bytes);
+        let next_chunk_bytes = chunk.bytes.saturating_add(entry_bytes);
+        let next_len = chunk.entries.len().saturating_add(1);
+        let next_cap = if next_len <= chunk.entries.capacity() {
+            chunk.entries.capacity()
+        } else {
+            next_len.max(chunk.entries.capacity().saturating_mul(2))
+        };
+        let extra_cap_bytes = next_cap
+            .saturating_sub(next_len)
+            .saturating_mul(std::mem::size_of::<EntryKey>());
+        chunk.memory.charge_to(
+            usize::try_from(next_chunk_bytes)
+                .unwrap_or(usize::MAX)
+                .saturating_add(extra_cap_bytes),
+        )?;
+        chunk.bytes = next_chunk_bytes;
+        *peak_resident_bytes = (*peak_resident_bytes).max(chunk.bytes);
         *generated_entries = required_entries;
-        chunk.push(entry);
+        chunk.entries.push(entry);
         unit.finish();
         Ok(())
     }
@@ -2052,6 +2067,15 @@ impl PersistentPropertyProjectionWriter {
         reuse: Option<&PreparedReuseDefinitions<'_>>,
     ) -> Result<PreparedPropertyProjectionArtifact, PersistentPropertyProjectionError> {
         let work = &runs.work;
+        let mut merge_memory = CheckpointMemoryCharge::new(
+            work,
+            usize::try_from(self.config.memory_budget_bytes.get()).unwrap_or(usize::MAX),
+        );
+        let merge_bytes = runs
+            .paths
+            .len()
+            .saturating_mul(8 * 1024 + std::mem::size_of::<Reverse<(EntryKey, usize)>>());
+        merge_memory.charge_to(merge_bytes)?;
         let mut readers = runs
             .paths
             .iter()
@@ -2245,6 +2269,22 @@ enum ProjectionValueSource {
     Composite(Vec<String>),
 }
 
+struct ProjectionChunk {
+    entries: Vec<EntryKey>,
+    memory: CheckpointMemoryCharge,
+    bytes: u64,
+}
+
+impl ProjectionChunk {
+    fn new(work: &CheckpointWorkContext, cap: usize) -> Self {
+        Self {
+            entries: Vec::new(),
+            memory: CheckpointMemoryCharge::new(work, cap),
+            bytes: 0,
+        }
+    }
+}
+
 struct ProjectionSpillRuns {
     work: CheckpointWorkContext,
     prefix: PathBuf,
@@ -2314,9 +2354,15 @@ impl ProjectionSpillRuns {
             writer
         };
         let mut encode_scratch = Vec::new();
+        let mut scratch_memory = CheckpointMemoryCharge::new(
+            &self.work,
+            usize::try_from(self.config.max_index_key_bytes.get()).unwrap_or(usize::MAX),
+        );
         for entry in entries.iter() {
             let unit = self.work.start_unit()?;
             let _wave = self.work.io_wave()?;
+            let encoded_len = entry.encoded_len()?;
+            scratch_memory.charge_to(usize::try_from(encoded_len).unwrap_or(usize::MAX))?;
             write_entry_key(&mut writer, entry, &mut encode_scratch)?;
             unit.finish();
         }
@@ -2531,6 +2577,7 @@ struct ProjectionArtifactBuilder {
     entry_count: u64,
     block_count: u64,
     pending: Vec<EntryKey>,
+    pending_memory: CheckpointMemoryCharge,
     pending_bytes: u64,
     pending_resident_bytes: u64,
     encode_scratch: Vec<u8>,
@@ -2569,6 +2616,10 @@ impl ProjectionArtifactBuilder {
             entry_count: 0,
             block_count: 0,
             pending: Vec::new(),
+            pending_memory: CheckpointMemoryCharge::new(
+                &work,
+                usize::try_from(config.memory_budget_bytes.get()).unwrap_or(usize::MAX),
+            ),
             pending_bytes: 0,
             pending_resident_bytes: 0,
             encode_scratch: Vec::new(),
@@ -2706,10 +2757,25 @@ impl ProjectionArtifactBuilder {
         {
             self.flush_block()?;
         }
-        self.pending_bytes = self.pending_bytes.saturating_add(entry_bytes);
-        self.pending_resident_bytes = self
+        let next_pending_resident = self
             .pending_resident_bytes
             .saturating_add(entry_resident_bytes);
+        let next_len = self.pending.len().saturating_add(1);
+        let next_cap = if next_len <= self.pending.capacity() {
+            self.pending.capacity()
+        } else {
+            next_len.max(self.pending.capacity().saturating_mul(2))
+        };
+        let extra_cap_bytes = next_cap
+            .saturating_sub(next_len)
+            .saturating_mul(std::mem::size_of::<EntryKey>());
+        self.pending_memory.charge_to(
+            usize::try_from(next_pending_resident)
+                .unwrap_or(usize::MAX)
+                .saturating_add(extra_cap_bytes),
+        )?;
+        self.pending_bytes = self.pending_bytes.saturating_add(entry_bytes);
+        self.pending_resident_bytes = next_pending_resident;
         self.pending.push(entry);
         Ok(())
     }
@@ -6912,6 +6978,76 @@ mod tests {
         )
         .unwrap();
         reused_reader.deep_scrub().unwrap();
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn writer_refuses_tight_checkpoint_memory_budget_and_releases_permits() {
+        use crate::background::checkpoint_charge_tests::BudgetController;
+        use std::sync::atomic::Ordering;
+
+        let root = checkpoint_unit_directory();
+        let path = root.join("projection.hawdb");
+        let config = PersistentPropertyProjectionConfig {
+            memory_budget_bytes: NonZeroU64::new(4096).unwrap(),
+            target_block_bytes: NonZeroU64::new(512).unwrap(),
+            max_merge_fan_in: NonZeroUsize::new(2).unwrap(),
+            ..PersistentPropertyProjectionConfig::default()
+        };
+        let definitions = vec![checkpoint_unit_definitions().remove(0)];
+        let records = (0..128u64).map(|index| {
+            Ok(PersistentPropertyProjectionRecord::Node(node(
+                index + 1,
+                index as i64,
+                "",
+            )))
+        });
+
+        let tight = BudgetController::new(64);
+        let error = PersistentPropertyProjectionWriter::new(config)
+            .with_work_context(tight.work())
+            .write_fallible(
+                &path,
+                ManifestGeneration(1),
+                1,
+                definitions.clone(),
+                records.clone(),
+                PersistentPropertyProjectionDescriptorTree::new(
+                    test_descriptor_paths(&root, "projection"),
+                    GraphDescriptorTreeBuildConfig::default(),
+                ),
+            )
+            .unwrap_err();
+        assert!(
+            matches!(
+                error,
+                PersistentPropertyProjectionError::Work(CheckpointWorkError::Memory(_))
+            ),
+            "expected typed checkpoint memory error, got {error:?}"
+        );
+        assert!(tight.denials.load(Ordering::SeqCst) >= 1);
+        assert_eq!(tight.live.load(Ordering::SeqCst), 0);
+        assert!(!path.exists());
+        assert!(!path.with_extension("hawdb.tmp").exists());
+
+        let ample = BudgetController::new(u64::MAX);
+        let output = PersistentPropertyProjectionWriter::new(config)
+            .with_work_context(ample.work())
+            .write_fallible(
+                &path,
+                ManifestGeneration(1),
+                1,
+                definitions,
+                records,
+                PersistentPropertyProjectionDescriptorTree::new(
+                    test_descriptor_paths(&root, "projection-ok"),
+                    GraphDescriptorTreeBuildConfig::default(),
+                ),
+            )
+            .unwrap();
+        assert_eq!(output.report.input_record_count, 128);
+        assert!(ample.peak.load(Ordering::SeqCst) > 0);
+        assert_eq!(ample.live.load(Ordering::SeqCst), 0);
         fs::remove_dir_all(root).unwrap();
     }
 }

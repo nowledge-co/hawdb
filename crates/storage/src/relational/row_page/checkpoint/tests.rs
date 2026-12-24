@@ -310,3 +310,35 @@ fn shared_vector_row_page_borrows_payload_and_cancellation_is_typed_and_retryabl
         1
     );
 }
+
+#[test]
+fn encode_with_charge_refuses_tight_memory_budget_and_releases_permits() {
+    use crate::background::checkpoint_charge_tests::BudgetController;
+    use std::sync::atomic::Ordering;
+
+    let sample = page(4, 4, 512);
+    let ample = BudgetController::new(u64::MAX);
+    let (encoded, charge) = encode_with_charge(&sample, limits(), &ample.work()).unwrap();
+    let live_with_encoded = ample.live.load(Ordering::SeqCst);
+    assert!(
+        live_with_encoded >= encoded.len() as u64,
+        "output permit must cover encoded page: live={live_with_encoded}, len={}",
+        encoded.len()
+    );
+    drop(charge);
+    assert_eq!(ample.live.load(Ordering::SeqCst), 0);
+    let peak = ample.peak.load(Ordering::SeqCst);
+    assert!(
+        peak > encoded.len() as u64,
+        "scratch + output must charge: {peak}"
+    );
+
+    let tight = BudgetController::new(64);
+    let error = encode_with_charge(&sample, limits(), &tight.work()).unwrap_err();
+    assert!(
+        matches!(error, RelationalRowPageError::Admission(_)),
+        "expected typed memory admission error, got {error:?}"
+    );
+    assert!(tight.denials.load(Ordering::SeqCst) >= 1);
+    assert_eq!(tight.live.load(Ordering::SeqCst), 0);
+}
