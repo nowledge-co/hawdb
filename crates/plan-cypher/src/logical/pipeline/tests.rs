@@ -928,11 +928,7 @@ fn derives_thread_repair_stats_only_for_the_complete_fixed_schema_pipeline() {
 #[test]
 fn bounded_match_rejects_unrepresentable_relationship_shapes_before_normalization() {
     for range in ["0..1", "1..2", "2..2"] {
-        for pattern in [
-            format!("(a:Node)-[r:LINK*{range}]->(b:Node)"),
-            format!("(a:Node)-[:LINK*{range} {{weight: 1}}]->(b:Node)"),
-            format!("(a:Node)-[*{range}]->(b:Node)"),
-        ] {
+        for pattern in [format!("(a:Node)-[*{range}]->(b:Node)")] {
             for prefix in ["MATCH", "OPTIONAL MATCH"] {
                 let query = format!("{prefix} {pattern} RETURN b.id");
                 hawdb_cypher::parse_pipeline(&query).unwrap();
@@ -946,6 +942,18 @@ fn bounded_match_rejects_unrepresentable_relationship_shapes_before_normalizatio
                         "{query}: {plan:?}"
                     );
                 }
+            }
+        }
+        // Finite bounded patterns with variables or property maps now plan.
+        for pattern in [
+            format!("(a:Node)-[r:LINK*{range}]->(b:Node)"),
+            format!("(a:Node)-[:LINK*{range} {{weight: 1}}]->(b:Node)"),
+        ] {
+            for prefix in ["MATCH", "OPTIONAL MATCH"] {
+                let query = format!("{prefix} {pattern} RETURN b.id");
+                hawdb_cypher::parse_pipeline(&query).unwrap();
+                plan_pipeline_query(&query, &BTreeMap::new()).unwrap();
+                plan_normalized_pipeline_query(&query, &BTreeMap::new()).unwrap();
             }
         }
     }
@@ -2039,5 +2047,137 @@ fn create_node_lists_bind_every_node_and_return_variable() {
             plan_pipeline_query(query, &BTreeMap::new()).is_err(),
             "{query}"
         );
+    }
+}
+
+#[test]
+fn inline_relationship_where_bounds_scoping_and_rejections() {
+    let params = BTreeMap::from([("t".into(), Value::Int(5))]);
+    // Finite bounds <= 256 plan; plain anonymous unbounded `*` still plans (#1489).
+    plan_pipeline_query(
+        "MATCH (a:N)-[r:RELATES_TO|EVOLVES*1..256 WHERE r.rel_start <= $t AND (r.rel_end IS NULL OR r.rel_end > $t)]->(b:N) RETURN b.id",
+        &params,
+    )
+    .unwrap();
+    plan_pipeline_query("MATCH (a:N)-[:T*]->(b:N) RETURN b.id", &BTreeMap::new()).unwrap();
+
+    // Unbounded or > 256 with var / props / inline WHERE are rejected.
+    for query in [
+        "MATCH (a:N)-[r:T*]->(b:N) RETURN b.id",
+        "MATCH (a:N)-[:T* {active: true}]->(b:N) RETURN b.id",
+        "MATCH (a:N)-[:T* WHERE true]->(b:N) RETURN b.id",
+        "MATCH (a:N)-[r:T*1..257 WHERE r.w > 0]->(b:N) RETURN b.id",
+        "MATCH (a:N)-[r:T*1..257]->(b:N) RETURN b.id",
+    ] {
+        let err = plan_pipeline_query(query, &params).unwrap_err();
+        assert!(matches!(err, HawDBError::Semantic(_)), "{query}: {err}");
+    }
+
+    // Shadowing/rebinding `r` is rejected.
+    for query in [
+        "WITH 1 AS r MATCH (a:N)-[r:T*1..2]->(b:N) RETURN b.id",
+        "MATCH (a:N)-[r:T]->(b:N)-[r:T*1..2]->(c:N) RETURN c.id",
+        "MATCH (a:N)-[r:T*1..2]->(r:N) RETURN r.id",
+    ] {
+        let err = plan_pipeline_query(query, &params).unwrap_err();
+        assert!(matches!(err, HawDBError::Semantic(_)), "{query}: {err}");
+    }
+
+    // `r.prop` and `startNode(r)` outside bracket on a RelationshipList are rejected.
+    for query in [
+        "MATCH (a:N)-[r:T*1..2]->(b:N) RETURN r.w",
+        "MATCH (a:N)-[r:T*1..2]->(b:N) RETURN startNode(r) AS s",
+        "MATCH (a:N)-[r:T*1..2]->(b:N) RETURN endNode(r) AS e",
+        "MATCH (a:N)-[r:T*1..2]->(b:N) WHERE r.w > 0 RETURN b.id",
+        "MATCH (a:N)-[r:T*1..2]->(b:N) WHERE startNode(r).id = 1 RETURN b.id",
+        "MATCH (a:N)-[r:T*1..2]->(b:N) RETURN b.id ORDER BY r.w",
+        "MATCH (a:N)-[r:T*1..2]->(b:N) WITH r RETURN r.w",
+        "MATCH (a:N)-[r:T*1..2]->(b:N) WITH r RETURN startNode(r) AS s",
+    ] {
+        let err = plan_pipeline_query(query, &params).unwrap_err();
+        assert!(matches!(err, HawDBError::Semantic(_)), "{query}: {err}");
+    }
+
+    // Inline WHERE rejected in shortestPath, ALL SHORTEST, mutations, and pattern comprehensions.
+    for query in [
+        "MATCH (a:N {id: 1}), (b:N {id: 2}) MATCH p = shortestPath((a)-[r:T*1..2 WHERE r.w > 0]->(b)) RETURN p",
+        "MATCH p = (a:N)-[:T* ALL SHORTEST 1..2 WHERE true]->(b:N) WHERE id(a) = 1 AND id(b) = 2 RETURN length(p) AS hops",
+        "MATCH (a:N)-[r:T*1..2 WHERE r.w > 0]->(b:N) SET b.flag = true",
+        "MATCH (a:N) RETURN [(a)-[r:T*1..2 WHERE r.w > 0]->(b) | b] AS x",
+    ] {
+        let err = plan_pipeline_query(query, &params).unwrap_err();
+        assert!(matches!(err, HawDBError::Semantic(_)), "{query}: {err}");
+    }
+
+    // Normalized plan keeps inline WHERE inside GraphMatch.
+    let dead = plan_normalized_pipeline_query(
+        "MATCH (a:N)-[r:T*1..3 WHERE r.x > 0]->(b:N) RETURN b.id",
+        &params,
+    )
+    .unwrap();
+    let rendered = format!("{dead:?}");
+    assert!(rendered.contains("GraphMatch"), "{rendered}");
+    assert!(rendered.contains("hop_predicate"), "{rendered}");
+
+    // Specialized optional-count and thread-repair fast paths must not drop inline WHERE.
+    let opt_count = plan_pipeline_query(
+        "MATCH (e:Entity) OPTIONAL MATCH (e)-[r:REL WHERE r.active = true]->() RETURN e.id, COUNT(r) AS c",
+        &params,
+    )
+    .unwrap();
+    let opt_count_rendered = format!("{opt_count:?}");
+    assert!(
+        !opt_count_rendered.contains("OptionalRelationshipCountSum")
+            && !opt_count_rendered.contains("OptionalDegree")
+            && opt_count_rendered.contains("hop_predicate"),
+        "{opt_count_rendered}"
+    );
+    let thread_repair = plan_pipeline_query(
+        "MATCH (s:Source) OPTIONAL MATCH (s)-[r:MENTIONS WHERE r.active = true]->(m:Memory) WITH s, COUNT(m) AS memory_count RETURN s.id, memory_count",
+        &params,
+    )
+    .unwrap();
+    let thread_repair_rendered = format!("{thread_repair:?}");
+    assert!(
+        !thread_repair_rendered.contains("ThreadRepairStats")
+            && thread_repair_rendered.contains("hop_predicate"),
+        "{thread_repair_rendered}"
+    );
+}
+
+#[test]
+fn list_quantifiers_and_opt_in_bounded_paths() {
+    let params = BTreeMap::from([("t".into(), Value::Int(5))]);
+
+    // Referenced bounded path binds path_variable and introduces `p`.
+    for query in [
+        "MATCH p = (a:N)-[:T*1..3]->(b:N) RETURN b.id, length(p) AS len",
+        "MATCH p = (a:N)-[:T*1..3]->(b:N) WHERE all(r IN relationships(p) WHERE r.rel_start <= $t) RETURN b.id",
+    ] {
+        let plan = plan_pipeline_query(query, &params).unwrap();
+        let rendered = format!("{plan:?}");
+        assert!(rendered.contains("path_variable: \"p\""), "{query}: {rendered}");
+    }
+
+    // Unreferenced bounded path stays unmaterialized (preserves probe-0024 lowering).
+    let unref =
+        plan_pipeline_query("MATCH p = (a:N)-[:T*1..3]->(b:N) RETURN b.id", &params).unwrap();
+    let unref_rendered = format!("{unref:?}");
+    assert!(
+        !unref_rendered.contains("path_variable"),
+        "{unref_rendered}"
+    );
+
+    // Non-shadowing rejections: outer variables, columns, enclosing quantifiers/comprehensions.
+    for query in [
+        "UNWIND [1] AS x RETURN all(x IN [1, 2] WHERE x > 0) AS ok",
+        "MATCH (x:N) RETURN any(x IN [1, 2] WHERE x > 0) AS ok",
+        "MATCH (a:N)-[r:T]->(b:N) RETURN none(r IN [1, 2] WHERE r > 0) AS ok",
+        "UNWIND [1] AS _ RETURN all(x IN [[1, 2]] WHERE any(x IN x WHERE x > 0)) AS ok",
+        "UNWIND [1] AS _ RETURN [x IN [1, 2] | single(x IN [1, 2] WHERE x > 0)] AS ok",
+        "MATCH (r:N), p = (a:N)-[:T*1..2]->(b:N) WHERE all(r IN relationships(p) WHERE r.w > 0) RETURN b.id",
+    ] {
+        let err = plan_pipeline_query(query, &params).unwrap_err();
+        assert!(matches!(err, HawDBError::Semantic(_)), "{query}: {err}");
     }
 }

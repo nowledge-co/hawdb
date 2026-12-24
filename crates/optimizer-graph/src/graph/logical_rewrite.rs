@@ -60,7 +60,10 @@ pub(super) fn rewrite_logical_plan_with_catalog(
     // lifted conjunct down to the expansion that binds it.
     let mut start_events = Vec::new();
     let started = super::chain_start::rewrite(plan.clone(), catalog, options, &mut start_events);
-    let mut output = rewrite_logical_plan(&started);
+    let mut quantifier_events = Vec::new();
+    let pushed = super::path_quantifier::rewrite(started, options, &mut quantifier_events);
+    let mut output = rewrite_logical_plan(&pushed);
+    output.events.splice(0..0, quantifier_events);
     output.events.splice(0..0, start_events);
     output.plan = super::proofs::rewrite(output.plan, catalog, options, &mut output.events);
     let applied = output
@@ -471,6 +474,7 @@ fn collect_projection_columns(
         | ProjectionExpression::ListFunction { .. }
         | ProjectionExpression::StringFunction { .. }
         | ProjectionExpression::ListComprehension(_)
+        | ProjectionExpression::ListQuantifier(_)
         | ProjectionExpression::List(_)
         | ProjectionExpression::ListIndex { .. }
         | ProjectionExpression::Conversion { .. }
@@ -540,6 +544,7 @@ fn projection_expression_references_column(expression: &ProjectionExpression) ->
         | ProjectionExpression::ListFunction { .. }
         | ProjectionExpression::StringFunction { .. }
         | ProjectionExpression::ListComprehension(_)
+        | ProjectionExpression::ListQuantifier(_)
         | ProjectionExpression::List(_)
         | ProjectionExpression::ListIndex { .. }
         | ProjectionExpression::Conversion { .. }

@@ -282,6 +282,17 @@ pub(super) fn scalar_expression_is_scoped(
                     .chain(projection.iter())
                     .all(|child| scalar_expression_is_scoped(child, scope, &body_columns))
         }
+        ScalarExpressionKind::ListQuantifier {
+            variable,
+            list,
+            predicate,
+            ..
+        } => {
+            let mut body_columns = column_names.clone();
+            body_columns.insert(variable.clone());
+            scalar_expression_is_scoped(list, scope, column_names)
+                && scalar_expression_is_scoped(predicate, scope, &body_columns)
+        }
         ScalarExpressionKind::Value(_) => true,
         ScalarExpressionKind::Coalesce(expressions) => expressions
             .iter()

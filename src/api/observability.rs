@@ -765,7 +765,7 @@ impl Database {
                     let statement_summaries = self.statement_summary.borrow().snapshot();
                     return {
                         let branch_runtime = self.runtime.get_read()?;
-                        system_sql::query_sql_with_params(
+                        system_sql::query_sql_with_params_context(
                             sql_text,
                             parameters,
                             max_rows,
@@ -783,6 +783,7 @@ impl Database {
                                 slow_queries: &slow_queries,
                                 statement_summaries: &statement_summaries,
                             },
+                            task_context,
                         )
                         .map(super::sql_query_result)
                     };

@@ -119,6 +119,18 @@ pub(super) fn plan_pattern_expression(
             )));
         }
         super::pipeline::validate_bounded_relationship(relationship)?;
+        if relationship.predicate.is_some() {
+            return Err(HawDBError::Semantic(format!(
+                "inline relationship WHERE predicates are not supported in {kind}"
+            )));
+        }
+        if (relationship.min_hops != 1 || relationship.max_hops != 1)
+            && (relationship.variable.is_some() || !relationship.properties.is_empty())
+        {
+            return Err(HawDBError::Semantic(format!(
+                "bounded variable-length relationship variables and property maps are not supported in {kind}"
+            )));
+        }
         if relationship.max_hops == hawdb_cypher::UNBOUNDED_MAX_HOPS {
             return Err(HawDBError::Semantic(format!(
                 "unbounded variable-length relationships are not supported in {kind}"
@@ -448,6 +460,9 @@ fn steps(
             min_hops: relationship.min_hops,
             max_hops: relationship.max_hops,
             target: node(&nodes[target], parameters)?,
+            hop_predicate: None,
+            materialize_relationships: false,
+            path_variable: None,
         })
     };
     for index in anchor..pattern.steps.len() {

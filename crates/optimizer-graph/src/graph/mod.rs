@@ -27,6 +27,7 @@ mod costing;
 mod logical_rewrite;
 mod lowering;
 mod match_reads;
+mod path_quantifier;
 mod pattern_start;
 mod properties;
 mod roots;

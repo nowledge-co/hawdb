@@ -645,6 +645,13 @@ pub enum ScalarExpressionKind {
         predicate: Option<Box<ScalarExpression>>,
         projection: Option<Box<ScalarExpression>>,
     },
+    /// `all|any|none|single(variable IN list WHERE predicate)`.
+    ListQuantifier {
+        quantifier: hawdb_core::ListQuantifier,
+        variable: String,
+        list: Box<ScalarExpression>,
+        predicate: Box<ScalarExpression>,
+    },
     /// `list[index]`; negative indexes count from the end.
     ListIndex {
         list: Box<ScalarExpression>,
@@ -957,6 +964,9 @@ impl ScalarExpressionKind {
                 .flatten()
                 .map(Box::as_ref)
                 .all(visit),
+            Self::ListQuantifier {
+                list, predicate, ..
+            } => visit(list) && visit(predicate),
             Self::ListIndex { list, index } => visit(list) && visit(index),
             Self::ListSlice { list, start, end } => [Some(list), start.as_ref(), end.as_ref()]
                 .into_iter()

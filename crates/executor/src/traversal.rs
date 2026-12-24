@@ -15,8 +15,8 @@
 //! Shortest-path and relationship traversal operators.
 
 use crate::binding::{
-    binding_memory_bytes, relationship_memory_bytes, value_memory_bytes, value_payload_bytes,
-    Binding,
+    binding_memory_bytes, node_memory_bytes, relationship_memory_bytes, value_memory_bytes,
+    value_payload_bytes, Binding,
 };
 use crate::blocking::in_memory_report;
 use crate::kernel::{push_bounded_operator_binding, OperatorMemoryTracker};
@@ -1019,6 +1019,38 @@ pub const UNBOUNDED_EXPAND_MAX_HOPS: usize = usize::MAX;
 pub(crate) type TrailConsumer<'a> =
     dyn FnMut(NodeRecord, usize, &[RelId]) -> Result<ScanControl> + 'a;
 
+/// Configuration for filtered or relationship-list-materializing bounded
+/// trail traversal.
+pub(crate) struct FilteredTrailOptions<'a> {
+    pub excluded: &'a BTreeSet<RelId>,
+    pub target_properties: Option<&'a BTreeSet<String>>,
+    pub rel_properties: &'a BTreeMap<String, Value>,
+    pub rel_projection: Option<&'a BTreeSet<String>>,
+    pub materialize_relationships: bool,
+    pub materialize_path: bool,
+    pub source_node: Option<&'a NodeRecord>,
+    pub observer: &'a dyn ExecutionObserver,
+}
+
+/// Hooks called during a filtered or materializing bounded trail search.
+pub(crate) trait FilteredTrailHooks {
+    /// Returns `Some(rel)` to accept the hop, or `None` to prune it before
+    /// target hydration and recursion.
+    fn accept_hop(&mut self, relationship: RelRecord) -> Result<Option<RelRecord>>;
+    /// Receives a matched endpoint, hop count, trail `RelId`s, (when
+    /// `materialize_relationships || materialize_path`) the trail's
+    /// `RelRecord`s, and (only when `materialize_path`) the full node sequence
+    /// including source and target.
+    fn on_match(
+        &mut self,
+        target: NodeRecord,
+        hop: usize,
+        trail: &[RelId],
+        records: &[RelRecord],
+        path_nodes: &[NodeRecord],
+    ) -> Result<ScanControl>;
+}
+
 #[derive(Clone, Copy)]
 pub struct BoundedExpandSpec<'a> {
     pub source: NodeId,
@@ -1368,6 +1400,282 @@ fn visit_bounded_expand_inner(
         task_context,
         consumer,
         relationships: Vec::with_capacity(depth_limit),
+        unbounded_depth_limit: unbounded.then_some(depth_limit),
+    }
+    .visit_depth(spec.source)
+}
+
+/// Like [`visit_bounded_expand_trails`], but reads each candidate hop record
+/// via [`visit_one_hop_relationship_records`] so inline `WHERE` predicates and
+/// `{props}` maps prune before target hydration and recursion. When
+/// `options.materialize_relationships` is `false`, accepted `RelRecord`s are
+/// dropped immediately before recursing so traversal state remains `O(depth)`.
+pub(crate) fn visit_bounded_expand_filtered_trails(
+    store: &dyn GraphExecutionRead,
+    spec: BoundedTrailSpec<'_>,
+    options: FilteredTrailOptions<'_>,
+    memory: AdjacencyReadMemory<'_>,
+    task_context: Option<&RuntimeTaskContext>,
+    hooks: &mut impl FilteredTrailHooks,
+) -> Result<ScanControl> {
+    let unbounded = spec.max_hops == UNBOUNDED_EXPAND_MAX_HOPS;
+    if !unbounded && spec.max_hops > MAX_STREAMING_EXPAND_RECURSION_DEPTH {
+        return Err(HawDBError::Execution(format!(
+            "AdjacencyExpandExec max_hops {} exceeds streaming recursion limit {MAX_STREAMING_EXPAND_RECURSION_DEPTH}",
+            spec.max_hops
+        )));
+    }
+    let depth_limit = if unbounded {
+        MAX_STREAMING_EXPAND_RECURSION_DEPTH
+    } else {
+        spec.max_hops
+    };
+    let traversal_frame_bytes = std::mem::size_of::<(NodeId, usize, RelId)>();
+    let traversal_state_bytes = depth_limit
+        .saturating_add(1)
+        .saturating_mul(traversal_frame_bytes);
+    if traversal_state_bytes > memory.budget_bytes {
+        return Err(HawDBError::Execution(format!(
+            "AdjacencyExpandExec traversal frames use {traversal_state_bytes} bytes, exceeding blocking_operator_bytes {}",
+            memory.budget_bytes
+        )));
+    }
+
+    struct FilteredTrail<'a, 'b, H: FilteredTrailHooks> {
+        store: &'a dyn GraphExecutionRead,
+        spec: BoundedTrailSpec<'a>,
+        options: FilteredTrailOptions<'a>,
+        memory: AdjacencyReadMemory<'a>,
+        task_context: Option<&'a RuntimeTaskContext>,
+        hooks: &'b mut H,
+        relationships: Vec<RelId>,
+        records: Vec<RelRecord>,
+        record_leases: Vec<crate::QueryMemoryLease>,
+        path_nodes: Vec<NodeRecord>,
+        path_node_leases: Vec<crate::QueryMemoryLease>,
+        unbounded_depth_limit: Option<usize>,
+    }
+
+    impl<H: FilteredTrailHooks> FilteredTrail<'_, '_, H> {
+        fn visit_depth(&mut self, current: NodeId) -> Result<ScanControl> {
+            runtime_checkpoint(self.task_context)?;
+            let depth = self.relationships.len();
+            if depth >= self.spec.min_hops {
+                if self.options.materialize_path {
+                    let endpoint = self
+                        .path_nodes
+                        .last()
+                        .expect("materialized path always includes current node");
+                    if crate::predicate::node_matches_label_pattern(
+                        endpoint,
+                        self.spec.target_label_ids,
+                    ) && self.hooks.on_match(
+                        endpoint.clone(),
+                        depth,
+                        &self.relationships,
+                        &self.records,
+                        &self.path_nodes,
+                    )? == ScanControl::Stop
+                    {
+                        return Ok(ScanControl::Stop);
+                    }
+                } else {
+                    let memory = self.memory;
+                    let task_context = self.task_context;
+                    if let Some(properties) = self.options.target_properties {
+                        if let Some((node, _allocation)) = projected_node_with_allocation(
+                            self.store,
+                            current,
+                            self.spec.target_label_ids,
+                            properties,
+                            &mut |bytes| {
+                                memory.admit_node(bytes, std::mem::size_of::<usize>(), task_context)
+                            },
+                            task_context,
+                        )? && self.hooks.on_match(
+                            node,
+                            depth,
+                            &self.relationships,
+                            &self.records,
+                            &[],
+                        )? == ScanControl::Stop
+                        {
+                            return Ok(ScanControl::Stop);
+                        }
+                    } else {
+                        let mut admit_node = |bytes| {
+                            memory
+                                .admit_node(bytes, std::mem::size_of::<usize>(), task_context)
+                                .map(Some)
+                        };
+                        match self.store.node_with_allocation(
+                            current,
+                            self.spec.target_label_ids,
+                            &mut hawdb_storage_contracts::read_view::ControlledGraphReadAllocator::new(
+                                &mut admit_node,
+                                task_context,
+                            ),
+                        )? {
+                            AdmittedNodeRead::Node(node) => {
+                                let (node, _allocation) = node.into_parts();
+                                if self.hooks.on_match(
+                                    node,
+                                    depth,
+                                    &self.relationships,
+                                    &self.records,
+                                    &[],
+                                )? == ScanControl::Stop
+                                {
+                                    return Ok(ScanControl::Stop);
+                                }
+                            }
+                            AdmittedNodeRead::Missing => {}
+                            AdmittedNodeRead::Stopped => return Ok(ScanControl::Stop),
+                        }
+                    }
+                }
+            }
+            if depth == self.spec.max_hops {
+                return Ok(ScanControl::Continue);
+            }
+            let rel_type_ids = self.spec.rel_type_ids;
+            for &rel_type_id in rel_type_ids {
+                if self.visit_type(current, rel_type_id)? == ScanControl::Stop {
+                    return Ok(ScanControl::Stop);
+                }
+            }
+            Ok(ScanControl::Continue)
+        }
+
+        fn visit_type(&mut self, current: NodeId, rel_type_id: RelTypeId) -> Result<ScanControl> {
+            visit_one_hop_relationship_records(
+                self.store,
+                OneHopRecordSpec {
+                    source: current,
+                    rel_type_id: Some(rel_type_id),
+                    direction: self.spec.direction,
+                    rel_properties: self.options.rel_properties,
+                    projection: self.options.rel_projection,
+                },
+                self.memory,
+                self.options.observer,
+                self.task_context,
+                &mut |relationship, neighbor_id| {
+                    if self.relationships.contains(&relationship.id)
+                        || self.options.excluded.contains(&relationship.id)
+                    {
+                        return Ok(ScanControl::Continue);
+                    }
+                    let Some(accepted) = self.hooks.accept_hop(relationship)? else {
+                        return Ok(ScanControl::Continue);
+                    };
+                    if self
+                        .unbounded_depth_limit
+                        .is_some_and(|limit| self.relationships.len() == limit)
+                    {
+                        return Err(HawDBError::Execution(format!(
+                            "unbounded variable-length pattern has a trail longer than \
+                             {MAX_STREAMING_EXPAND_RECURSION_DEPTH} relationships; give the \
+                             pattern an upper bound"
+                        )));
+                    }
+                    let pushed_node = if self.options.materialize_path {
+                        let memory = self.memory;
+                        let task_context = self.task_context;
+                        let mut admit_node = |bytes| {
+                            memory
+                                .admit_node(bytes, std::mem::size_of::<usize>(), task_context)
+                                .map(Some)
+                        };
+                        match self.store.node_with_allocation(
+                            neighbor_id,
+                            None,
+                            &mut hawdb_storage_contracts::read_view::ControlledGraphReadAllocator::new(
+                                &mut admit_node,
+                                task_context,
+                            ),
+                        )? {
+                            AdmittedNodeRead::Node(node) => {
+                                let (node, _allocation) = node.into_parts();
+                                if let Some(account) = self.memory.account {
+                                    let lease = account.reserve(node_memory_bytes(&node))?;
+                                    self.path_node_leases.push(lease);
+                                }
+                                self.path_nodes.push(node);
+                                true
+                            }
+                            AdmittedNodeRead::Missing | AdmittedNodeRead::Stopped => {
+                                return Ok(ScanControl::Continue);
+                            }
+                        }
+                    } else {
+                        false
+                    };
+                    let rel_id = accepted.id;
+                    let keep_records =
+                        self.options.materialize_relationships || self.options.materialize_path;
+                    let pushed_record = if keep_records {
+                        if let Some(account) = self.memory.account {
+                            let lease = account.reserve(relationship_memory_bytes(&accepted))?;
+                            self.record_leases.push(lease);
+                        }
+                        self.records.push(accepted);
+                        true
+                    } else {
+                        drop(accepted);
+                        false
+                    };
+                    self.relationships.push(rel_id);
+                    let control = self.visit_depth(neighbor_id);
+                    self.relationships.pop();
+                    if pushed_record {
+                        self.records.pop();
+                        if self.memory.account.is_some() {
+                            self.record_leases.pop();
+                        }
+                    }
+                    if pushed_node {
+                        self.path_nodes.pop();
+                        if self.memory.account.is_some() {
+                            self.path_node_leases.pop();
+                        }
+                    }
+                    control
+                },
+            )
+        }
+    }
+
+    let keep_records = options.materialize_relationships || options.materialize_path;
+    let record_cap = if keep_records { depth_limit } else { 0 };
+    let mut path_nodes = Vec::new();
+    let mut path_node_leases = Vec::new();
+    if options.materialize_path {
+        let source_node = options
+            .source_node
+            .ok_or_else(|| {
+                HawDBError::Execution("materialized path traversal requires a source node".into())
+            })?
+            .clone();
+        path_nodes = Vec::with_capacity(depth_limit.saturating_add(1));
+        path_node_leases = Vec::with_capacity(depth_limit.saturating_add(1));
+        if let Some(account) = memory.account {
+            path_node_leases.push(account.reserve(node_memory_bytes(&source_node))?);
+        }
+        path_nodes.push(source_node);
+    }
+    FilteredTrail {
+        store,
+        spec,
+        options,
+        memory,
+        task_context,
+        hooks,
+        relationships: Vec::with_capacity(depth_limit),
+        records: Vec::with_capacity(record_cap),
+        record_leases: Vec::with_capacity(record_cap),
+        path_nodes,
+        path_node_leases,
         unbounded_depth_limit: unbounded.then_some(depth_limit),
     }
     .visit_depth(spec.source)

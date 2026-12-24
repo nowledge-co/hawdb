@@ -14,7 +14,7 @@ HawDB exposes bounded, read-only virtual catalog views under `system`, `informat
 
 ## Virtual catalog tables
 
-Total registered virtual views: **20**.
+Total registered virtual views: **21**.
 
 | Schema | View | Unqualified alias | Description |
 | --- | --- | --- | --- |
@@ -31,6 +31,7 @@ Total registered virtual views: **20**.
 | `system` | `system.projected_graphs` | — | Active in-memory CSR/CSC projected graphs for analytics. |
 | `system` | `system.search_projection_changefeed` | — | Search projection changefeed lag and generation status. |
 | `system` | `system.search_projection_relationship_changefeed` | — | Optional v2 relationship search projection changefeed status. |
+| `system` | `system.branch_changes` | — | Read-only net changes between a branch head and its fork baseline across nodes, relationships, and relational rows. |
 | `system` | `system.plan_cache` | — | Plan cache entry counts, hits, misses, bypasses, evictions, and charged bytes. |
 | `system` | `system.slow_queries` | — | Recent queries exceeding `slow_query_log_threshold_micros`. |
 | `system` | `system.statement_summary` | — | Aggregated execution and latency summaries by normalized statement. |

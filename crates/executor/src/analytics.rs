@@ -718,6 +718,11 @@ fn bind_projected_relationship_predicate(
             .map(bind_projected_relationship_predicate)
             .collect::<Result<Vec<_>>>()
             .map(ProjectedRelationshipPredicate::And),
+        Predicate::Or(predicates) if !predicates.is_empty() => predicates
+            .iter()
+            .map(bind_projected_relationship_predicate)
+            .collect::<Result<Vec<_>>>()
+            .map(ProjectedRelationshipPredicate::Or),
         Predicate::PropertyEq {
             variable,
             property,
@@ -726,17 +731,49 @@ fn bind_projected_relationship_predicate(
             property: property.clone(),
             value: value.clone(),
         }),
-        Predicate::PropertyCompare {
+        Predicate::PropertyNotEq {
             variable,
             property,
-            op: ComparisonOp::Gte,
             value,
-        } if variable == "r" => Ok(ProjectedRelationshipPredicate::Gte {
+        } if variable == "r" => Ok(ProjectedRelationshipPredicate::Ne {
             property: property.clone(),
             value: value.clone(),
         }),
+        Predicate::PropertyCompare {
+            variable,
+            property,
+            op,
+            value,
+        } if variable == "r" => Ok(match op {
+            ComparisonOp::Lt => ProjectedRelationshipPredicate::Lt {
+                property: property.clone(),
+                value: value.clone(),
+            },
+            ComparisonOp::Lte => ProjectedRelationshipPredicate::Lte {
+                property: property.clone(),
+                value: value.clone(),
+            },
+            ComparisonOp::Gt => ProjectedRelationshipPredicate::Gt {
+                property: property.clone(),
+                value: value.clone(),
+            },
+            ComparisonOp::Gte => ProjectedRelationshipPredicate::Gte {
+                property: property.clone(),
+                value: value.clone(),
+            },
+        }),
+        Predicate::PropertyIsNull { variable, property } if variable == "r" => {
+            Ok(ProjectedRelationshipPredicate::IsNull {
+                property: property.clone(),
+            })
+        }
+        Predicate::PropertyIsNotNull { variable, property } if variable == "r" => {
+            Ok(ProjectedRelationshipPredicate::IsNotNull {
+                property: property.clone(),
+            })
+        }
         _ => Err(HawDBError::Semantic(
-            "projected relationship predicates support only literal r.property comparisons joined by AND"
+            "projected relationship predicates support only literal r.property comparisons, IS [NOT] NULL, and open-end (IS NULL OR > / >=) disjunctions joined by AND"
                 .to_string(),
         )),
     }

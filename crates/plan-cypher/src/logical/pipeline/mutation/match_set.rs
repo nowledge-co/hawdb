@@ -481,7 +481,10 @@ fn bind_rows(prefix: &[Clause], parameters: &BTreeMap<String, Value>) -> Result<
                 }
                 (ScalarExpressionKind::Id(variable.clone()), Some(*kind))
             }
-            BindingType::Scalar | BindingType::Unwound | BindingType::Path => {
+            BindingType::Scalar
+            | BindingType::Unwound
+            | BindingType::Path
+            | BindingType::RelationshipList => {
                 values.insert(variable.clone());
                 (ScalarExpressionKind::Variable(variable.clone()), None)
             }

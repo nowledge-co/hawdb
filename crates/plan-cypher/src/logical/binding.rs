@@ -1438,7 +1438,7 @@ pub(super) fn predicate_variable(predicate: &PropertyPredicate) -> Option<&str> 
     }
 }
 
-fn collect_value_variables(value: &ValueExpression, variables: &mut BTreeSet<String>) {
+pub(super) fn collect_value_variables(value: &ValueExpression, variables: &mut BTreeSet<String>) {
     match &value.kind {
         ValueExpressionKind::Binding(variable)
         | ValueExpressionKind::BindingProperty { variable, .. }
@@ -1546,6 +1546,18 @@ pub(super) fn collect_scalar_expression_variables(
             for expression in predicate.iter().chain(projection.iter()) {
                 collect_scalar_expression_variables(expression, &mut body);
             }
+            body.remove(variable);
+            variables.extend(body);
+        }
+        ScalarExpressionKind::ListQuantifier {
+            variable,
+            list,
+            predicate,
+            ..
+        } => {
+            collect_scalar_expression_variables(list, variables);
+            let mut body = BTreeSet::new();
+            collect_scalar_expression_variables(predicate, &mut body);
             body.remove(variable);
             variables.extend(body);
         }

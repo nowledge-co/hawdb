@@ -57,6 +57,9 @@ pub(super) fn write_program(output: &mut String, program: &GraphMatchProgram) {
                 min_hops,
                 max_hops,
                 target,
+                hop_predicate,
+                materialize_relationships,
+                path_variable,
             } => {
                 output.push_str("expand(");
                 write_identifier(output, source);
@@ -90,6 +93,17 @@ pub(super) fn write_program(output: &mut String, program: &GraphMatchProgram) {
                 output.push_str(&max_hops.to_string());
                 output.push(',');
                 write_node(output, target);
+                if let Some(hop_predicate) = hop_predicate {
+                    output.push_str(",hop_predicate=");
+                    write_predicate(output, hop_predicate);
+                }
+                if *materialize_relationships {
+                    output.push_str(",materialize_relationships");
+                }
+                if let Some(path_variable) = path_variable {
+                    output.push_str(",path=");
+                    write_identifier(output, path_variable);
+                }
                 output.push(')');
             }
             GraphMatchStep::ShortestPath(step) => {

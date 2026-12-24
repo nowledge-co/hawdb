@@ -257,15 +257,19 @@ pub fn range_bounds_match(
 }
 
 pub fn comparable_value_ordering(left: &Value, right: &Value) -> Option<std::cmp::Ordering> {
+    let normalize_zero = |value: f64| if value == 0.0 { 0.0 } else { value };
     match (left, right) {
         (Value::Decimal(_), Value::Decimal(_) | Value::Int(_))
         | (Value::Int(_), Value::Decimal(_)) => {
             hawdb_core::numeric::compare_numeric(left.as_ref(), right.as_ref()).ok()
         }
         (Value::Int(left), Value::Int(right)) => Some(left.cmp(right)),
-        (Value::Float(left), Value::Float(right)) => Some(left.total_cmp(right)),
-        (Value::Int(left), Value::Float(right)) => Some((*left as f64).total_cmp(right)),
-        (Value::Float(left), Value::Int(right)) => Some(left.total_cmp(&(*right as f64))),
+        (Value::Float(left), Value::Float(right)) => {
+            Some(normalize_zero(*left).total_cmp(&normalize_zero(*right)))
+        }
+        (Value::Int(_), Value::Float(_)) | (Value::Float(_), Value::Int(_)) => {
+            hawdb_core::numeric::compare_numeric(left.as_ref(), right.as_ref()).ok()
+        }
         (Value::String(left), Value::String(right)) => Some(left.cmp(right)),
         // Same-kind temporal instants; durations and mixed kinds are NULL.
         _ => hawdb_core::temporal::comparable_ordering(left, right),
@@ -305,6 +309,34 @@ mod tests {
         assert_eq!(
             comparable_value_ordering(&decimal("1.25"), &Value::Null),
             None
+        );
+        // PostgreSQL float8: -0.0 == +0.0, NaN == NaN, NaN > +inf.
+        assert_eq!(
+            comparable_value_ordering(&Value::Float(-0.0), &Value::Float(0.0)),
+            Some(Ordering::Equal)
+        );
+        assert_eq!(
+            comparable_value_ordering(&Value::Float(f64::NAN), &Value::Float(f64::NAN)),
+            Some(Ordering::Equal)
+        );
+        assert_eq!(
+            comparable_value_ordering(&Value::Float(f64::NAN), &Value::Float(f64::INFINITY)),
+            Some(Ordering::Greater)
+        );
+        // Exact Int vs Float above 2^53 (no f64 rounding).
+        assert_eq!(
+            comparable_value_ordering(
+                &Value::Int(9_007_199_254_740_993),
+                &Value::Float(9_007_199_254_740_992.0)
+            ),
+            Some(Ordering::Greater)
+        );
+        assert_eq!(
+            comparable_value_ordering(
+                &Value::Float(9_007_199_254_740_992.0),
+                &Value::Int(9_007_199_254_740_993)
+            ),
+            Some(Ordering::Less)
         );
     }
 

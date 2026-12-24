@@ -126,6 +126,8 @@ pub(crate) use database_maintenance::{
     ExplicitAdmissionRef, ExplicitCheckpointWork,
 };
 pub use hawdb_storage::background::CheckpointOversizedRecord;
+#[cfg(test)]
+mod branch_changes_tests;
 mod branch_lifecycle;
 mod canonical_snapshot;
 mod concurrent;

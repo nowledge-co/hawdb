@@ -19,6 +19,8 @@ mod build;
 mod exact;
 mod feedback;
 #[cfg(test)]
+mod in_degree_tests;
+#[cfg(test)]
 mod incremental_tests;
 #[cfg(test)]
 mod parallel_build_tests;
