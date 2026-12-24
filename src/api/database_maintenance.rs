@@ -298,8 +298,9 @@ impl Database {
     /// byte less and it is refused at once with a non-retryable
     /// [`HawDBError::RuntimeAdmissionRefused`]. Memory a checkpoint needs
     /// beyond the floor is admitted incrementally and is not part of this
-    /// requirement. Backup and the relational compactions add their own
-    /// allowances to it.
+    /// requirement. Backup and row-page compaction share the same
+    /// requirement; overflow compaction adds its unhydrated closure scan
+    /// allowance.
     pub fn explicit_checkpoint_capacity_required_bytes(&self) -> u64 {
         explicit_checkpoint_capacity_required_bytes()
     }
@@ -521,21 +522,22 @@ impl Database {
 
     /// [`Self::compact_relational_row_pages`] under the caller's admission
     /// wait, cancellation and deadline. With a runtime governor the
-    /// compaction is admitted as Foreground maintenance with a memory
-    /// controller (its configured allowance up front), with the ordering of
+    /// compaction is admitted as Foreground maintenance with the shared
+    /// 64 KiB owner charge and a memory controller, with the ordering of
     /// [`Self::checkpoint_context`]: admission first, without suspending the
     /// automatic owner, then suspension, capture and a ceiling raise if the
-    /// source grew. A refusal is the typed `RuntimeAdmissionRefused`.
+    /// source grew. A refusal is the typed `RuntimeAdmissionRefused`; an
+    /// enabled columnar shadow acquires its own builder reservation after
+    /// publication (#2099).
     ///
-    /// Working-memory floor (#2081, #2070): the admission reserves
-    /// [`crate::CHECKPOINT_WORKING_MEMORY_FLOOR_BYTES`] up front with the
-    /// owner charge, and returns the unused part once the checkpoint is
-    /// published. When the owner charge plus the floor exceed the runtime
-    /// governor's memory capacity the call is refused at once, before
-    /// planning and without waiting, with a non-retryable
-    /// [`HawDBError::RuntimeAdmissionRefused`] (`memory_saturated`), holding
-    /// nothing; hosts must not run in that state. A refusal because other
-    /// work holds the memory is retryable.
+    /// Working-memory floor (#2081, #2070, #2099): the admission reserves
+    /// [`crate::CHECKPOINT_WORKING_MEMORY_FLOOR_BYTES`] up front (owner charge
+    /// included), and returns the unused part once the checkpoint is
+    /// published. When the floor exceeds the runtime governor's memory
+    /// capacity the call is refused at once, before planning and without
+    /// waiting, with a non-retryable [`HawDBError::RuntimeAdmissionRefused`]
+    /// (`memory_saturated`), holding nothing; hosts must not run in that
+    /// state. A refusal because other work holds the memory is retryable.
     ///
     /// Invariant: while the call waits for admission it holds no runtime
     /// guard or store lock, and the automatic checkpoint is not suspended.
@@ -547,10 +549,13 @@ impl Database {
         task: &hawdb_core::RuntimeTaskContext,
     ) -> Result<crate::store::RelationalRowPageCompactionReport> {
         self.ensure_writable()?;
-        // Admit first (#2070): a caller waiting for admission must not keep
-        // the automatic owner suspended.
+        // Admit first (#2070, #2099): a caller waiting for admission must not
+        // keep the automatic owner suspended. The owner charge is the same
+        // 64 KiB as ordinary explicit checkpoints; transient buffers charge
+        // incrementally on the floor and governor.
         let mut admission = self.admit_explicit_before_suspension(task, false, |snapshot| {
-            snapshot.relational_row_page_compaction_admission_bytes(config)
+            snapshot.relational_row_page_compaction_admission_bytes(config)?;
+            Ok(hawdb_storage::background::EXPLICIT_CHECKPOINT_OWNER_MEMORY_BYTES)
         })?;
         let _suspension = self.runtime.suspend_automatic_checkpoint()?;
         let oldest_reader_epoch = self
@@ -560,6 +565,7 @@ impl Database {
             .lock()
             .expect("database reader pins lock should not be poisoned")
             .oldest_epoch();
+        let caller_admitted = admission.is_some();
         let result = {
             let mut branch_runtime_access = self.runtime.get_mut()?;
             let branch_runtime = &mut *branch_runtime_access;
@@ -572,6 +578,18 @@ impl Database {
             )
         };
         self.record_explicit_maintenance(admission.as_ref())?;
+        // Release the maintenance permit's CPU/IO slots before the columnar
+        // shadow takes its own non-waiting reservation (#2099).
+        drop(admission);
+        if caller_admitted
+            && let Ok(ref report) = result
+            && self.config.graph_columnar_shadow_checkpoint
+        {
+            self.runtime
+                .get_mut()?
+                .store
+                .record_deferred_columnar_shadow_checkpoint(report.source_commit_epoch);
+        }
         result
     }
 

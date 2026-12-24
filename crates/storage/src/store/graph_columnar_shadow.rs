@@ -200,6 +200,10 @@ pub struct ColumnarShadowAdmission {
     _permit: Option<Box<dyn hawdb_storage::background::BackgroundWorkPermit>>,
     /// `None` = unmetered; `Some` = the admitted builder-lifetime bytes.
     allowance_bytes: Option<u64>,
+    /// True when the caller still holds its own maintenance CPU/IO permit and
+    /// will run [`GraphStore::record_deferred_columnar_shadow_checkpoint`]
+    /// immediately after dropping that permit (#2099).
+    deferred: bool,
 }
 
 impl ColumnarShadowAdmission {
@@ -213,6 +217,15 @@ impl ColumnarShadowAdmission {
         Self {
             _permit: None,
             allowance_bytes: Some(allowance_bytes),
+            deferred: false,
+        }
+    }
+
+    pub(super) fn deferred() -> Self {
+        Self {
+            _permit: None,
+            allowance_bytes: None,
+            deferred: true,
         }
     }
 
@@ -223,6 +236,7 @@ impl ColumnarShadowAdmission {
         Self {
             _permit: Some(permit),
             allowance_bytes: Some(allowance_bytes),
+            deferred: false,
         }
     }
 
@@ -230,6 +244,7 @@ impl ColumnarShadowAdmission {
         Self {
             _permit: None,
             allowance_bytes: None,
+            deferred: false,
         }
     }
 
@@ -1031,12 +1046,22 @@ impl GraphStore {
     /// embedded_store typed checkpoint, which extended its own held permit);
     /// `None` acquires exactly one non-nested `try_admit` here at the
     /// checkpoint entry, before the builder exists.
+    /// Runs a columnar shadow double-write deferred during checkpoint
+    /// publication until the caller dropped its maintenance permit (#2099).
+    #[doc(hidden)]
+    pub fn record_deferred_columnar_shadow_checkpoint(&mut self, source_commit_epoch: u64) {
+        self.record_columnar_shadow_checkpoint(source_commit_epoch, None);
+    }
+
     pub(super) fn record_columnar_shadow_checkpoint(
         &mut self,
         source_commit_epoch: u64,
         admission: Option<ColumnarShadowAdmission>,
     ) {
         if !self.columnar_shadow.enabled {
+            return;
+        }
+        if admission.as_ref().is_some_and(|a| a.deferred) {
             return;
         }
         let record_failure = |report: &mut Option<ColumnarShadowCheckpointReport>,
