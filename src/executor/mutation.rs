@@ -41,6 +41,7 @@ pub(crate) fn resolve_match_set<S: ExecutionStore>(
     parameters: &BTreeMap<String, Value>,
     catalog: &Catalog,
     store: &S,
+    creation_clock: Option<hawdb_core::temporal::PlainDateTime>,
     limits: MutationLimits,
     output_limits: hawdb_executor::result_delivery::OutputLimits,
     memory: &ExecutionMemoryConfig,
@@ -97,6 +98,7 @@ pub(crate) fn resolve_match_set<S: ExecutionStore>(
         };
     let relationship_merge = Some(hawdb_executor::mutation::RelationshipMergeReturnContext {
         next_rel_id: crate::store::InternalGraphEngine::next_rel_id(store),
+        creation_clock,
         find_outgoing: &mut find_outgoing,
     });
     hawdb_executor::mutation::resolve_match_set_with_relationship_merge(
@@ -135,11 +137,13 @@ pub(crate) fn execute_match_set<S: ExecutionStore>(
     memory: &ExecutionMemoryConfig,
     task_context: Option<&RuntimeTaskContext>,
 ) -> Result<hawdb_executor::mutation::MutationExecution> {
+    let creation_clock = hawdb_core::PropertyDefault::creation_clock();
     let mut outcome = resolve_match_set(
         set,
         parameters,
         catalog,
         store,
+        Some(creation_clock),
         limits,
         output_limits,
         memory,

@@ -3079,6 +3079,14 @@ impl<F: FnMut() -> hawdb_core::temporal::PlainDateTime> MutationBatchStaging<F> 
                 for (property, value) in &request.on_create_properties {
                     properties.insert(property.clone(), value.clone());
                 }
+                if self.defaults_declared {
+                    self.working_catalog.fill_creation_defaults(
+                        TableKind::Relationship,
+                        &request.rel_type,
+                        &mut properties,
+                        &mut self.creation_clock,
+                    );
+                }
                 self.ops.push_create(
                     WalOp::CreateRelationship {
                         id: relationship,

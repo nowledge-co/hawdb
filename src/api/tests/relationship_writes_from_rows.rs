@@ -503,3 +503,66 @@ fn relationship_merge_on_match_parallel_edges_respect_affected_row_limit() {
         .collect::<Vec<_>>();
     assert_eq!(column(&stored, "n"), vec![Value::Int(0), Value::Int(10)]);
 }
+
+/// Creating a relationship of a previously unregistered type via row-evaluated
+/// `MERGE ... ON CREATE ... ON MATCH ... RETURN type(r)` must report the new
+/// type instead of falling back to an unrelated existing type id (#1808).
+#[test]
+fn relationship_merge_on_match_returns_unregistered_relationship_type() {
+    let setup = [
+        "CREATE (:A {id: 1})",
+        "CREATE (:B {id: 2})",
+        "CREATE (:C {id: 3})",
+        "CREATE (:C {id: 4})",
+        "MATCH (a:A), (b:B) CREATE (a)-[:KNOWS]->(b)",
+    ];
+    let query = "MATCH (a:A {id:$a}), (b:B {id:$b}), (c:C)         MERGE (a)-[r:NEW_REL {k: 1}]->(b)         ON CREATE SET r.n = 0         ON MATCH SET r.n = r.n + 1         RETURN type(r) AS t, r.n AS n ORDER BY n";
+    let parameters = params(&[("a", Value::Int(1)), ("b", Value::Int(2))]);
+    let read = "MATCH (:A)-[r:NEW_REL]->(:B) RETURN type(r) AS t, r.n AS n";
+    on_every_surface(&setup, query, &parameters, read, |surface, rows, stored| {
+        assert_eq!(
+            column(&rows, "t"),
+            vec![string("NEW_REL"), string("NEW_REL")],
+            "{surface}"
+        );
+        assert_eq!(
+            column(&rows, "n"),
+            vec![Value::Int(0), Value::Int(1)],
+            "{surface}"
+        );
+        assert_eq!(column(&stored, "t"), vec![string("NEW_REL")], "{surface}");
+        assert_eq!(column(&stored, "n"), vec![Value::Int(1)], "{surface}");
+    });
+}
+
+/// Relationship table property defaults must be visible to both subsequent
+/// `ON MATCH SET` rows and `RETURN` projections on the creating statement (#1808).
+#[test]
+fn relationship_merge_on_match_applies_relationship_property_defaults() {
+    let setup = [
+        "CREATE RELATIONSHIP TABLE R",
+        "CREATE PROPERTY ON RELATIONSHIP TABLE R(n) TYPE INT DEFAULT 10",
+        "CREATE PROPERTY ON RELATIONSHIP TABLE R(tag) TYPE STRING DEFAULT 'def'",
+        "CREATE (:A {id: 1})",
+        "CREATE (:B {id: 2})",
+        "CREATE (:C {id: 3})",
+        "CREATE (:C {id: 4})",
+    ];
+    let query = "MATCH (a:A {id:$a}), (b:B {id:$b}), (c:C)         MERGE (a)-[r:R {k: 1}]->(b)         ON MATCH SET r.n = r.n + 1         RETURN r.n AS n, r.tag AS tag ORDER BY n";
+    let parameters = params(&[("a", Value::Int(1)), ("b", Value::Int(2))]);
+    let read = "MATCH (:A)-[r:R]->(:B) RETURN r.n AS n, r.tag AS tag";
+    on_every_surface(&setup, query, &parameters, read, |surface, rows, stored| {
+        assert_eq!(
+            column(&rows, "n"),
+            vec![Value::Int(10), Value::Int(11)],
+            "{surface}"
+        );
+        assert_eq!(
+            column(&rows, "tag"),
+            vec![string("def"), string("def")],
+            "{surface}"
+        );
+        assert_eq!(column(&stored, "n"), vec![Value::Int(11)], "{surface}");
+        assert_eq!(column(&stored, "tag"), vec![string("def")], "{surface}");
+    });
+}

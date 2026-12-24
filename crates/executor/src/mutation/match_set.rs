@@ -121,12 +121,14 @@ pub type OutgoingRelationshipLookup<'a> =
 /// evaluation over rows (#1808).
 pub struct RelationshipMergeReturnContext<'a> {
     pub next_rel_id: u64,
+    pub creation_clock: Option<hawdb_core::temporal::PlainDateTime>,
     pub find_outgoing: &'a mut OutgoingRelationshipLookup<'a>,
 }
 
 struct MergeReturnRows {
     variable: String,
     rows: Vec<(InputRow, Arc<RelRecord>)>,
+    catalog: Option<Catalog>,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -307,6 +309,13 @@ pub fn resolve_match_set_with_relationship_merge(
                 .as_ref()
                 .map(|ctx| ctx.next_rel_id)
                 .unwrap_or(0);
+            let mut creation_instant = relationship_merge
+                .as_ref()
+                .and_then(|ctx| ctx.creation_clock);
+            let mut creation_clock = || {
+                *creation_instant.get_or_insert_with(hawdb_core::PropertyDefault::creation_clock)
+            };
+            let mut simulated_catalog: Option<Catalog> = None;
             let mut tracked = BTreeMap::<(NodeId, NodeId), Vec<Arc<RelRecord>>>::new();
             let mut expanded = Vec::with_capacity(rows.len());
             for (index, row) in rows.iter_mut().enumerate() {
@@ -374,9 +383,20 @@ pub fn resolve_match_set_with_relationship_merge(
                         for (property, value) in &request.on_create_properties {
                             properties.insert(property.clone(), value.clone());
                         }
-                        let rel_type = catalog
-                            .rel_type_id(&request.rel_type)
-                            .unwrap_or(hawdb_core::RelTypeId(0));
+                        if catalog.has_property_defaults() {
+                            catalog.fill_creation_defaults(
+                                hawdb_core::TableKind::Relationship,
+                                &request.rel_type,
+                                &mut properties,
+                                &mut creation_clock,
+                            );
+                        }
+                        let rel_type = if let Some(id) = catalog.rel_type_id(&request.rel_type) {
+                            id
+                        } else {
+                            let cloned = simulated_catalog.get_or_insert_with(|| catalog.clone());
+                            cloned.get_or_create_rel_type(&request.rel_type)
+                        };
                         let created = RelRecord {
                             id: RelId(next_rel_id),
                             source,
@@ -399,6 +419,7 @@ pub fn resolve_match_set_with_relationship_merge(
             merge_return_rows = Some(MergeReturnRows {
                 variable: rel_var,
                 rows: expanded,
+                catalog: simulated_catalog,
             });
         } else {
             for (index, row) in rows.iter_mut().enumerate() {
@@ -414,17 +435,26 @@ pub fn resolve_match_set_with_relationship_merge(
 
     let mut output = Vec::new();
     if let Some(returns) = &plan.returns {
-        let (mut return_rows, attached_rels) = if let Some(merged) = merge_return_rows {
-            let mut only_rows = Vec::with_capacity(merged.rows.len());
-            let mut only_rels = Vec::with_capacity(merged.rows.len());
-            for (row, rel) in merged.rows {
-                only_rows.push(row);
-                only_rels.push(rel);
-            }
-            (only_rows, Some((merged.variable, only_rels)))
-        } else {
-            (rows, None)
-        };
+        let (mut return_rows, attached_rels, return_catalog) =
+            if let Some(merged) = merge_return_rows {
+                let mut only_rows = Vec::with_capacity(merged.rows.len());
+                let mut only_rels = Vec::with_capacity(merged.rows.len());
+                for (row, rel) in merged.rows {
+                    only_rows.push(row);
+                    only_rels.push(rel);
+                }
+                let return_catalog = merged
+                    .catalog
+                    .map(std::borrow::Cow::Owned)
+                    .unwrap_or(std::borrow::Cow::Borrowed(catalog));
+                (
+                    only_rows,
+                    Some((merged.variable, only_rels)),
+                    return_catalog,
+                )
+            } else {
+                (rows, None, std::borrow::Cow::Borrowed(catalog))
+            };
         output = project_returns(
             returns,
             &mut return_rows,
@@ -434,7 +464,7 @@ pub fn resolve_match_set_with_relationship_merge(
             ReturnContext {
                 plan,
                 records: &records,
-                catalog,
+                catalog: return_catalog.as_ref(),
                 limits,
                 output_limits,
             },

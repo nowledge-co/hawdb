@@ -406,6 +406,7 @@ pub(super) fn execute_graph_transaction_plan(
                     parameters,
                     transaction.catalog(),
                     transaction.store(),
+                    Some(transaction.creation_clock()),
                     mutation_limits,
                     hawdb_executor::result_delivery::OutputLimits::default(),
                     &runtime.config.execution_memory,

@@ -1656,6 +1656,11 @@ impl GraphMutationTransaction {
     }
 
     #[doc(hidden)]
+    pub fn creation_clock(&self) -> hawdb_core::temporal::PlainDateTime {
+        self.creation_clock
+    }
+
+    #[doc(hidden)]
     pub fn lock_footprint_since(
         &self,
         savepoint: &GraphMutationSavepoint,
