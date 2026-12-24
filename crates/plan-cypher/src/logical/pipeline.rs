@@ -2501,6 +2501,10 @@ fn bind_predicate_unchecked(
                     expression: bind(expression)?,
                     values,
                 },
+                Value::Null => {
+                    let _ = bind(expression)?;
+                    super::binding::null_in_predicate()
+                }
                 value => {
                     return Err(HawDBError::Semantic(format!(
                         "IN predicate requires a list value, got {value:?}"

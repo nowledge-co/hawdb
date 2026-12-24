@@ -627,6 +627,83 @@ fn in_predicate_rejects_non_list_parameter() {
 }
 
 #[test]
+fn in_null_parameter_follows_three_valued_logic_and_reuses_plan_cache() {
+    let mut db = Database::new();
+    db.query("CREATE (:Memory {id: 'a', title: 'Alpha'})")
+        .unwrap();
+    db.query("CREATE (:Memory {id: 'b', title: 'Beta'})")
+        .unwrap();
+
+    let null_params = BTreeMap::from([("p".to_string(), Value::Null)]);
+    let list_a = BTreeMap::from([(
+        "p".to_string(),
+        Value::List(vec![Value::String("a".into())]),
+    )]);
+    let list_b = BTreeMap::from([(
+        "p".to_string(),
+        Value::List(vec![Value::String("b".into())]),
+    )]);
+
+    // Property, expression (label), pipeline, and node-id IN NULL all yield
+    // Unknown: filtered out under WHERE and NOT, kept under OR true.
+    for query in [
+        "MATCH (m:Memory) WHERE m.id IN $p RETURN m.id AS id",
+        "MATCH (m:Memory) WHERE NOT (m.id IN $p) RETURN m.id AS id",
+        "MATCH (m:Memory) WHERE label(m) IN $p RETURN m.id AS id",
+        "MATCH (m:Memory) WHERE NOT (label(m) IN $p) RETURN m.id AS id",
+        "MATCH (m:Memory) WITH m.id AS k WHERE k IN $p RETURN k AS id",
+        "MATCH (m:Memory) WITH m.id AS k WHERE NOT (k IN $p) RETURN k AS id",
+        "MATCH (m:Memory) WHERE id(m) IN $p RETURN m.id AS id",
+        "MATCH (m:Memory) WHERE NOT (id(m) IN $p) RETURN m.id AS id",
+    ] {
+        assert!(
+            db.query_with_params(query, &null_params)
+                .unwrap()
+                .rows
+                .is_empty(),
+            "{query}"
+        );
+    }
+
+    let kept = db
+        .query_with_params(
+            "MATCH (m:Memory) WHERE (m.id IN $p) OR true RETURN m.id AS id ORDER BY id",
+            &null_params,
+        )
+        .unwrap()
+        .rows;
+    assert_eq!(kept.len(), 2);
+
+    let returned = db
+        .query_with_params(
+            "MATCH (m:Memory) RETURN m.id AS id, m.id IN $p AS flag ORDER BY id",
+            &null_params,
+        )
+        .unwrap()
+        .rows;
+    assert_eq!(returned.len(), 2);
+    assert!(returned
+        .iter()
+        .all(|row| row.get("flag") == Some(&Value::Null)));
+
+    // Plan cache reuse across list -> NULL -> list preserves exact results.
+    let cached_query = "MATCH (m:Memory) WHERE m.id IN $p RETURN m.id AS id ORDER BY id";
+    let first = db.query_with_params(cached_query, &list_a).unwrap().rows;
+    assert_eq!(first.len(), 1);
+    assert_eq!(first[0].get("id"), Some(&Value::String("a".into())));
+
+    let second = db
+        .query_with_params(cached_query, &null_params)
+        .unwrap()
+        .rows;
+    assert!(second.is_empty());
+
+    let third = db.query_with_params(cached_query, &list_b).unwrap().rows;
+    assert_eq!(third.len(), 1);
+    assert_eq!(third[0].get("id"), Some(&Value::String("b".into())));
+}
+
+#[test]
 fn missing_parameter_fails_before_mutation() {
     let mut db = Database::new();
     let error = db
