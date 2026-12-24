@@ -2077,6 +2077,80 @@ impl EmbeddedStoreHandle {
             )
     }
 
+    /// Admits a search projection delta publication up front and returns an
+    /// opaque [`SearchMaintenancePermit`] holding the governor slot, working
+    /// memory floor, task context and admitted byte budget (#2148).
+    ///
+    /// Hosts can admit first, then take their own lock, then call
+    /// [`Self::apply_search_projection_delta_and_checkpoint_with_permit`] so
+    /// the host lock is never held while queued in the governor. Dropping the
+    /// permit releases the slot immediately. The task appears as
+    /// `"search_delta"` in `active_background_tasks()`.
+    pub fn admit_search_projection_maintenance(
+        &self,
+        input_bytes: usize,
+        admission: &SearchMaintenanceAdmission,
+    ) -> Result<SearchMaintenancePermit> {
+        let task = admission.task_context();
+        let priority = admission.priority.work_priority();
+        let maintenance = self.admit_search_projection_maintenance_labelled(
+            priority,
+            input_bytes,
+            &task,
+            "search_delta",
+        )?;
+        Ok(SearchMaintenancePermit::new(
+            &self.inner,
+            maintenance,
+            task,
+            priority,
+            input_bytes,
+            "search_delta",
+        ))
+    }
+
+    /// Applies an externally materialized projection batch under a permit
+    /// previously returned by [`Self::admit_search_projection_maintenance`]
+    /// without admitting a second time (#2148).
+    ///
+    /// Refuses (without applying anything and dropping the permit) if the
+    /// permit belongs to a different handle, was admitted for another
+    /// operation, or if `search_projection_delta_bytes(&delta)` exceeds the
+    /// permit's admitted byte budget.
+    pub fn apply_search_projection_delta_and_checkpoint_with_permit(
+        &self,
+        delta: SearchProjectionDelta,
+        permit: SearchMaintenancePermit,
+    ) -> Result<SearchProjectionDeltaReport> {
+        let delta_bytes = search_projection_delta_bytes(&delta);
+        permit.validate(&self.inner, "search_delta", delta_bytes)?;
+        let task = permit.task();
+        task.checkpoint().map_err(HawDBError::RuntimeTaskStopped)?;
+        let mut store = self.write_store_with_task(task)?;
+        if self.batch_publish_enabled {
+            let (mut report, should_flush) =
+                store.stage_incremental_search_delta(delta, permit.work_priority(), task)?;
+            if should_flush
+                && let Some(flush_report) =
+                    store.flush_incremental_search_with_permit(permit.execution_permit(), task)?
+            {
+                EmbeddedStore::merge_flush_delta_report(&mut report, flush_report);
+            }
+            return Ok(report);
+        }
+        if store.incremental_search_enabled() {
+            store.apply_incremental_search_delta_with_estimate(
+                delta,
+                permit.execution_permit(),
+                task,
+                Some(u64::try_from(delta_bytes).unwrap_or(u64::MAX)),
+            )
+        } else {
+            task.checkpoint().map_err(HawDBError::RuntimeTaskStopped)?;
+            store.apply_search_projection_delta_and_checkpoint(delta)
+        }
+    }
+
     /// Applies an externally materialized projection batch and makes it
     /// durable before returning. This is the library boundary used when Mem
     /// imports a legacy LanceDB projection without rebuilding embeddings.
@@ -2880,6 +2954,80 @@ impl EmbeddedStoreHandle {
         )
     }
 
+    /// Admits a search projection catch-up up front and returns an opaque
+    /// [`SearchMaintenancePermit`] for
+    /// [`Self::catch_up_search_projection_with_batch_hydrator_and_permit`]
+    /// (#2148). The task appears as `"search_catch_up"` in
+    /// `active_background_tasks()`.
+    pub fn admit_search_projection_catch_up(
+        &self,
+        max_change_operations_per_batch: usize,
+        max_projection_operations_per_batch: usize,
+        max_batches: usize,
+        admission: &SearchMaintenanceAdmission,
+    ) -> Result<SearchMaintenancePermit> {
+        admission.check_catch_up_batches(max_batches)?;
+        let estimated_input_bytes = max_change_operations_per_batch
+            .max(max_projection_operations_per_batch)
+            .saturating_mul(max_batches)
+            .saturating_mul(SEARCH_PROJECTION_CHANGEFEED_OPERATION_BYTES);
+        let task = admission.task_context();
+        let priority = admission.priority.work_priority();
+        let maintenance = self.admit_search_projection_maintenance_labelled(
+            priority,
+            estimated_input_bytes,
+            &task,
+            "search_catch_up",
+        )?;
+        Ok(SearchMaintenancePermit::new(
+            &self.inner,
+            maintenance,
+            task,
+            priority,
+            estimated_input_bytes,
+            "search_catch_up",
+        ))
+    }
+
+    /// [`Self::catch_up_search_projection_with_batch_hydrator`] under a permit
+    /// previously returned by [`Self::admit_search_projection_catch_up`]
+    /// without admitting a second time (#2148).
+    pub fn catch_up_search_projection_with_batch_hydrator_and_permit<F>(
+        &self,
+        max_change_operations_per_batch: usize,
+        max_projection_operations_per_batch: usize,
+        max_batches: usize,
+        permit: SearchMaintenancePermit,
+        batch_hydrator: F,
+    ) -> Result<SearchProjectionCatchUpReport>
+    where
+        F: FnMut(
+            &mut DatabaseReadTransaction,
+            &SearchProjectionChangeBatch,
+        ) -> Result<SearchProjectionRelationalDelta>,
+    {
+        let estimated_input_bytes = max_change_operations_per_batch
+            .max(max_projection_operations_per_batch)
+            .saturating_mul(max_batches)
+            .saturating_mul(SEARCH_PROJECTION_CHANGEFEED_OPERATION_BYTES);
+        permit.validate(&self.inner, "search_catch_up", estimated_input_bytes)?;
+        let task = permit.task();
+        task.checkpoint().map_err(HawDBError::RuntimeTaskStopped)?;
+        let mut store = self.write_store_with_task(task)?;
+        Self::run_catch_up_with_store(
+            &mut store,
+            (
+                max_change_operations_per_batch,
+                max_projection_operations_per_batch,
+                max_batches,
+            ),
+            None::<fn(&mut DatabaseReadTransaction) -> Result<()>>,
+            batch_hydrator,
+            permit.execution_permit(),
+            task,
+        )
+    }
+
     /// `limits` are (change operations per batch, projection operations per
     /// batch, batches). `admission` is `None` for the plain entry points,
     /// which keep their immediate admission and bounded store lock wait.
@@ -2913,6 +3061,33 @@ impl EmbeddedStoreHandle {
             task,
             "search_catch_up",
         )?;
+        Self::run_catch_up_with_store(
+            &mut store,
+            limits,
+            guard,
+            batch_hydrator,
+            maintenance.permit(),
+            task,
+        )
+    }
+
+    fn run_catch_up_with_store<G, F>(
+        store: &mut EmbeddedStoreWriteGuard<'_>,
+        limits: (usize, usize, usize),
+        guard: Option<G>,
+        batch_hydrator: F,
+        execution_permit: Arc<RuntimePermit>,
+        task: &RuntimeTaskContext,
+    ) -> Result<SearchProjectionCatchUpReport>
+    where
+        G: FnOnce(&mut DatabaseReadTransaction) -> Result<()>,
+        F: FnMut(
+            &mut DatabaseReadTransaction,
+            &SearchProjectionChangeBatch,
+        ) -> Result<SearchProjectionRelationalDelta>,
+    {
+        let (max_change_operations_per_batch, max_projection_operations_per_batch, max_batches) =
+            limits;
         if let Some(guard) = guard {
             store.store.validate(guard)?;
         }
@@ -2922,7 +3097,7 @@ impl EmbeddedStoreHandle {
                 max_projection_operations_per_batch,
                 max_batches,
                 batch_hydrator,
-                maintenance.permit(),
+                execution_permit,
                 task,
             )
         } else {
