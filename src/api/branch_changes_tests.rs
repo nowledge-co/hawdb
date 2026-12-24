@@ -939,6 +939,103 @@ fn branch_changes_aligns_with_postgresql_uuid_null_order_3vl_datetime_and_tx_rul
     );
 }
 
+#[test]
+fn branch_changes_reports_cross_label_endpoint_moves_on_pinned_snapshot() {
+    let dir = TestDir::new("cross-label-move");
+    let mut db = Database::open(dir.path()).unwrap();
+    db.query("CREATE (:Src {id: 's'}), (:Dst {id: 'd'}), (:Person {id: 'x'}), (:Team {id: 'x'})")
+        .unwrap();
+    db.query(
+        "MATCH (s:Src {id: 's'}), (p:Person {id: 'x'}) CREATE (s)-[:ASSIGNED {id: 'e_target', role: 'owner'}]->(p)",
+    )
+    .unwrap();
+    db.query(
+        "MATCH (p:Person {id: 'x'}), (d:Dst {id: 'd'}) CREATE (p)-[:OWNS {id: 'e_source', rank: 1}]->(d)",
+    )
+    .unwrap();
+
+    let child = create_child(&mut db, "child");
+    db.query_sql("USE BRANCH child").unwrap();
+
+    // Move target endpoint from (:Person {id: 'x'}) to (:Team {id: 'x'}) with
+    // identical relationship type, logical id, and properties.
+    db.query("MATCH (:Src {id: 's'})-[r:ASSIGNED {id: 'e_target'}]->(:Person {id: 'x'}) DELETE r")
+        .unwrap();
+    db.query(
+        "MATCH (s:Src {id: 's'}), (t:Team {id: 'x'}) CREATE (s)-[:ASSIGNED {id: 'e_target', role: 'owner'}]->(t)",
+    )
+    .unwrap();
+
+    // Move source endpoint from (:Person {id: 'x'}) to (:Team {id: 'x'}) with
+    // identical relationship type, logical id, and properties.
+    db.query("MATCH (:Person {id: 'x'})-[r:OWNS {id: 'e_source'}]->(:Dst {id: 'd'}) DELETE r")
+        .unwrap();
+    db.query(
+        "MATCH (t:Team {id: 'x'}), (d:Dst {id: 'd'}) CREATE (t)-[:OWNS {id: 'e_source', rank: 1}]->(d)",
+    )
+    .unwrap();
+
+    // Pin a read snapshot, then advance the branch head with another write to
+    // verify system.branch_changes reads the pinned snapshot.
+    let pinned = db.begin_read_transaction().unwrap();
+    db.query("CREATE (:Marker {id: 'after_pin'})").unwrap();
+
+    let pinned_out = pinned
+        .query_sql("SELECT * FROM system.branch_changes")
+        .unwrap();
+    let expected_moves = vec![
+        (
+            "relationship".to_string(),
+            "ASSIGNED".to_string(),
+            "e_target".to_string(),
+            "deleted".to_string(),
+            None,
+        ),
+        (
+            "relationship".to_string(),
+            "ASSIGNED".to_string(),
+            "e_target".to_string(),
+            "created".to_string(),
+            Some("[\"id\",\"role\"]".to_string()),
+        ),
+        (
+            "relationship".to_string(),
+            "OWNS".to_string(),
+            "e_source".to_string(),
+            "deleted".to_string(),
+            None,
+        ),
+        (
+            "relationship".to_string(),
+            "OWNS".to_string(),
+            "e_source".to_string(),
+            "created".to_string(),
+            Some("[\"id\",\"rank\"]".to_string()),
+        ),
+    ];
+    assert_eq!(change_tuples(&pinned_out.rows), expected_moves);
+    drop(pinned);
+
+    // Querying the live head from main via WHERE branch_id = $1 sees both the
+    // cross-label endpoint moves and the post-pin Marker node.
+    db.query_sql("USE BRANCH main").unwrap();
+    let live_out = db
+        .query_sql_with_params(
+            "SELECT * FROM system.branch_changes WHERE branch_id = $1",
+            &[Value::String(child.id.to_string())],
+        )
+        .unwrap();
+    let mut expected_live = vec![(
+        "node".to_string(),
+        "Marker".to_string(),
+        "after_pin".to_string(),
+        "created".to_string(),
+        Some("[\"id\"]".to_string()),
+    )];
+    expected_live.extend(expected_moves);
+    assert_eq!(change_tuples(&live_out.rows), expected_live);
+}
+
 fn find_file_containing(dir: &std::path::Path, needle: &str) -> Option<PathBuf> {
     for entry in std::fs::read_dir(dir).ok()? {
         let entry = entry.ok()?;

@@ -270,16 +270,12 @@ pub(crate) fn diff_stores(
         head,
     };
 
-    let (base_node_keys, head_node_keys) = diff_nodes(&inputs, &mut budget, task, &mut rows)?;
+    let endpoint_maps = diff_nodes(&inputs, &mut budget, task, &mut rows)?;
 
-    diff_relationships(
-        &inputs,
-        &base_node_keys,
-        &head_node_keys,
-        &mut budget,
-        task,
-        &mut rows,
-    )?;
+    diff_relationships(&inputs, &endpoint_maps, &mut budget, task, &mut rows)?;
+    let endpoint_maps_bytes = endpoint_maps.charged_bytes;
+    drop(endpoint_maps);
+    budget.release_working(endpoint_maps_bytes);
 
     diff_relational_rows(header, base, head, &mut budget, task, &mut rows)?;
 
@@ -366,13 +362,52 @@ fn collect_nodes(
     Ok((nodes, total_bytes))
 }
 
-type NodeDiffMap = BTreeMap<(String, LogicalDiffKey), BTreeMap<String, Value>>;
-type NodeKeyMap = BTreeMap<NodeId, LogicalDiffKey>;
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+struct EndpointId(u32);
+
+/// Canonical relationship endpoint identity preserving both the node's sorted
+/// label set (`schema_name`) and logical/physical node key without copying
+/// endpoint strings per edge.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+enum EndpointRef {
+    Interned(EndpointId),
+    Missing(NodeId),
+}
+
+/// Conservative per-entry accounting for `BTreeMap<NodeId, EndpointId>`
+/// including key, value, and B-tree node metadata overhead.
+const ENDPOINT_MAP_ENTRY_BYTES: usize =
+    std::mem::size_of::<NodeId>() + std::mem::size_of::<EndpointId>() + 32;
+
+struct EndpointMaps {
+    base_phys: BTreeMap<NodeId, EndpointId>,
+    head_phys: BTreeMap<NodeId, EndpointId>,
+    charged_bytes: usize,
+}
+
+impl EndpointMaps {
+    fn base_endpoint(&self, id: NodeId) -> EndpointRef {
+        self.base_phys
+            .get(&id)
+            .copied()
+            .map_or(EndpointRef::Missing(id), EndpointRef::Interned)
+    }
+
+    fn head_endpoint(&self, id: NodeId) -> EndpointRef {
+        self.head_phys
+            .get(&id)
+            .copied()
+            .map_or(EndpointRef::Missing(id), EndpointRef::Interned)
+    }
+}
+
+type NodeDiffMap = BTreeMap<(String, LogicalDiffKey), (NodeId, BTreeMap<String, Value>)>;
 
 fn assign_node_keys(
     base_nodes: Vec<RawNode>,
     head_nodes: Vec<RawNode>,
-) -> (NodeDiffMap, NodeKeyMap, NodeDiffMap, NodeKeyMap) {
+    budget: &mut DiffMemoryBudget,
+) -> Result<(NodeDiffMap, NodeDiffMap, EndpointMaps)> {
     let mut base_counts: BTreeMap<(&str, &LogicalDiffKey), usize> = BTreeMap::new();
     for node in &base_nodes {
         if let Some(key) = &node.id_key {
@@ -391,37 +426,108 @@ fn assign_node_keys(
             && head_counts.get(&(schema, key)).copied().unwrap_or(0) <= 1
     };
 
+    let base_unique: Vec<bool> = base_nodes
+        .iter()
+        .map(|node| {
+            node.id_key
+                .as_ref()
+                .is_some_and(|key| is_unique(&node.schema_name, key))
+        })
+        .collect();
+    let head_unique: Vec<bool> = head_nodes
+        .iter()
+        .map(|node| {
+            node.id_key
+                .as_ref()
+                .is_some_and(|key| is_unique(&node.schema_name, key))
+        })
+        .collect();
+    drop(base_counts);
+    drop(head_counts);
+
+    let endpoint_entries = base_nodes.len().saturating_add(head_nodes.len());
+    let charged_bytes = endpoint_entries
+        .checked_mul(ENDPOINT_MAP_ENTRY_BYTES)
+        .ok_or_else(|| {
+            HawDBError::Execution(
+                "system.branch_changes endpoint map accounting overflowed".to_string(),
+            )
+        })?;
+    budget.charge(charged_bytes)?;
+
     let mut base_map = BTreeMap::new();
-    let mut base_phys = BTreeMap::new();
-    for node in &base_nodes {
-        let logical_key = match &node.id_key {
-            Some(key) if is_unique(&node.schema_name, key) => key.clone(),
+    for (node, unique) in base_nodes.into_iter().zip(base_unique) {
+        let _ = node.charged_bytes;
+        let logical_key = match node.id_key {
+            Some(key) if unique => key,
             _ => LogicalDiffKey::Physical(node.physical_id.0),
         };
-        base_phys.insert(node.physical_id, logical_key);
+        base_map.insert(
+            (node.schema_name, logical_key),
+            (node.physical_id, node.properties),
+        );
     }
+
     let mut head_map = BTreeMap::new();
-    let mut head_phys = BTreeMap::new();
-    for node in &head_nodes {
-        let logical_key = match &node.id_key {
-            Some(key) if is_unique(&node.schema_name, key) => key.clone(),
+    for (node, unique) in head_nodes.into_iter().zip(head_unique) {
+        let _ = node.charged_bytes;
+        let logical_key = match node.id_key {
+            Some(key) if unique => key,
             _ => LogicalDiffKey::Physical(node.physical_id.0),
         };
-        head_phys.insert(node.physical_id, logical_key);
+        head_map.insert(
+            (node.schema_name, logical_key),
+            (node.physical_id, node.properties),
+        );
     }
 
-    for node in base_nodes {
-        let _ = node.charged_bytes;
-        let key = base_phys[&node.physical_id].clone();
-        base_map.insert((node.schema_name, key), node.properties);
-    }
-    for node in head_nodes {
-        let _ = node.charged_bytes;
-        let key = head_phys[&node.physical_id].clone();
-        head_map.insert((node.schema_name, key), node.properties);
+    // Intern `(schema_name, logical_key)` across both snapshots by borrowing
+    // directly from `base_map`/`head_map` so endpoint lookups preserve label
+    // identity with zero string retention or per-edge copies.
+    let mut base_phys = BTreeMap::new();
+    let mut head_phys = BTreeMap::new();
+    {
+        fn intern_endpoint<'a>(
+            interner: &mut BTreeMap<(&'a str, &'a LogicalDiffKey), EndpointId>,
+            next_id: &mut u32,
+            schema: &'a str,
+            key: &'a LogicalDiffKey,
+        ) -> Result<EndpointId> {
+            if let Some(&id) = interner.get(&(schema, key)) {
+                return Ok(id);
+            }
+            let id = EndpointId(*next_id);
+            *next_id = next_id.checked_add(1).ok_or_else(|| {
+                HawDBError::Execution(
+                    "system.branch_changes endpoint interner capacity exceeded".to_string(),
+                )
+            })?;
+            interner.insert((schema, key), id);
+            Ok(id)
+        }
+        let mut interner: BTreeMap<(&str, &LogicalDiffKey), EndpointId> = BTreeMap::new();
+        let mut next_id = 0u32;
+        for ((schema_name, logical_key), (physical_id, _)) in &base_map {
+            let endpoint_id =
+                intern_endpoint(&mut interner, &mut next_id, schema_name, logical_key)?;
+            base_phys.insert(*physical_id, endpoint_id);
+        }
+        for ((schema_name, logical_key), (physical_id, _)) in &head_map {
+            let endpoint_id =
+                intern_endpoint(&mut interner, &mut next_id, schema_name, logical_key)?;
+            head_phys.insert(*physical_id, endpoint_id);
+        }
     }
 
-    (base_map, base_phys, head_map, head_phys)
+    Ok((
+        base_map,
+        head_map,
+        EndpointMaps {
+            base_phys,
+            head_phys,
+            charged_bytes,
+        },
+    ))
 }
 
 fn diff_nodes(
@@ -429,12 +535,12 @@ fn diff_nodes(
     budget: &mut DiffMemoryBudget,
     task: Option<&RuntimeTaskContext>,
     out: &mut Vec<BranchChangeRow>,
-) -> Result<(NodeKeyMap, NodeKeyMap)> {
+) -> Result<EndpointMaps> {
     let (base_nodes, base_bytes) = collect_nodes(inputs.base_catalog, inputs.base, budget, task)?;
     let (head_nodes, head_bytes) = collect_nodes(inputs.head_catalog, inputs.head, budget, task)?;
-    let (base_map, base_phys, mut head_map, head_phys) = assign_node_keys(base_nodes, head_nodes);
+    let (base_map, mut head_map, endpoint_maps) = assign_node_keys(base_nodes, head_nodes, budget)?;
 
-    for ((schema_name, logical_key), base_props) in base_map {
+    for ((schema_name, logical_key), (_base_phys_id, base_props)) in base_map {
         checkpoint(task)?;
         match head_map.remove(&(schema_name.clone(), logical_key.clone())) {
             None => {
@@ -451,7 +557,7 @@ fn diff_nodes(
                     ),
                 )?;
             }
-            Some(head_props) => {
+            Some((_head_phys_id, head_props)) => {
                 let changed = diff_property_maps(&base_props, &head_props);
                 if !changed.is_empty() {
                     push_row(
@@ -471,7 +577,7 @@ fn diff_nodes(
         }
     }
 
-    for ((schema_name, logical_key), head_props) in head_map {
+    for ((schema_name, logical_key), (_head_phys_id, head_props)) in head_map {
         checkpoint(task)?;
         let changed = head_props.keys().cloned().collect::<Vec<_>>();
         push_row(
@@ -488,8 +594,10 @@ fn diff_nodes(
         )?;
     }
 
+    // Release consumed node payloads while keeping `endpoint_maps.charged_bytes`
+    // reserved until `diff_relationships` drops `endpoint_maps`.
     budget.release_working(base_bytes.saturating_add(head_bytes));
-    Ok((base_phys, head_phys))
+    Ok(endpoint_maps)
 }
 
 fn collect_relationships(
@@ -522,6 +630,7 @@ fn collect_relationships(
             _ => 0,
         };
         let charged_bytes = std::mem::size_of::<RawRel>()
+            .saturating_add(std::mem::size_of::<(EndpointRef, EndpointRef)>())
             .saturating_add(schema_name.len())
             .saturating_add(id_bytes)
             .saturating_add(estimate_props_bytes(&record.properties));
@@ -542,8 +651,7 @@ fn collect_relationships(
 
 fn diff_relationships(
     inputs: &DiffInputs<'_>,
-    base_node_keys: &NodeKeyMap,
-    head_node_keys: &NodeKeyMap,
+    endpoint_maps: &EndpointMaps,
     budget: &mut DiffMemoryBudget,
     task: Option<&RuntimeTaskContext>,
     out: &mut Vec<BranchChangeRow>,
@@ -553,59 +661,66 @@ fn diff_relationships(
     let (head_rels, head_bytes) =
         collect_relationships(inputs.head_catalog, inputs.head, budget, task)?;
 
-    let mut base_counts: BTreeMap<(String, LogicalDiffKey), usize> = BTreeMap::new();
+    let mut base_counts: BTreeMap<(&str, &LogicalDiffKey), usize> = BTreeMap::new();
     for rel in &base_rels {
         if let Some(key) = &rel.id_key {
-            *base_counts
-                .entry((rel.schema_name.clone(), key.clone()))
-                .or_default() += 1;
+            *base_counts.entry((&rel.schema_name, key)).or_default() += 1;
         }
     }
-    let mut head_counts: BTreeMap<(String, LogicalDiffKey), usize> = BTreeMap::new();
+    let mut head_counts: BTreeMap<(&str, &LogicalDiffKey), usize> = BTreeMap::new();
     for rel in &head_rels {
         if let Some(key) = &rel.id_key {
-            *head_counts
-                .entry((rel.schema_name.clone(), key.clone()))
-                .or_default() += 1;
+            *head_counts.entry((&rel.schema_name, key)).or_default() += 1;
         }
     }
     let is_unique = |schema: &str, key: &LogicalDiffKey| {
-        let lookup = (schema.to_string(), key.clone());
-        base_counts.get(&lookup).copied().unwrap_or(0) <= 1
-            && head_counts.get(&lookup).copied().unwrap_or(0) <= 1
+        base_counts.get(&(schema, key)).copied().unwrap_or(0) <= 1
+            && head_counts.get(&(schema, key)).copied().unwrap_or(0) <= 1
     };
 
-    let endpoint_key = |node_keys: &NodeKeyMap, id: NodeId| -> LogicalDiffKey {
-        node_keys
-            .get(&id)
-            .cloned()
-            .unwrap_or(LogicalDiffKey::Physical(id.0))
-    };
+    let base_unique: Vec<bool> = base_rels
+        .iter()
+        .map(|rel| {
+            rel.id_key
+                .as_ref()
+                .is_some_and(|key| is_unique(&rel.schema_name, key))
+        })
+        .collect();
+    let head_unique: Vec<bool> = head_rels
+        .iter()
+        .map(|rel| {
+            rel.id_key
+                .as_ref()
+                .is_some_and(|key| is_unique(&rel.schema_name, key))
+        })
+        .collect();
+    drop(base_counts);
+    drop(head_counts);
 
     let mut base_map = BTreeMap::new();
-    for rel in base_rels {
+    for (rel, unique) in base_rels.into_iter().zip(base_unique) {
         let _ = rel.charged_bytes;
-        let logical_key = match &rel.id_key {
-            Some(key) if is_unique(&rel.schema_name, key) => key.clone(),
+        let logical_key = match rel.id_key {
+            Some(key) if unique => key,
             _ => LogicalDiffKey::Physical(rel.physical_id.0),
         };
         let endpoints = (
-            endpoint_key(base_node_keys, rel.source),
-            endpoint_key(base_node_keys, rel.target),
+            endpoint_maps.base_endpoint(rel.source),
+            endpoint_maps.base_endpoint(rel.target),
         );
         base_map.insert((rel.schema_name, logical_key), (endpoints, rel.properties));
     }
 
     let mut head_map = BTreeMap::new();
-    for rel in head_rels {
+    for (rel, unique) in head_rels.into_iter().zip(head_unique) {
         let _ = rel.charged_bytes;
-        let logical_key = match &rel.id_key {
-            Some(key) if is_unique(&rel.schema_name, key) => key.clone(),
+        let logical_key = match rel.id_key {
+            Some(key) if unique => key,
             _ => LogicalDiffKey::Physical(rel.physical_id.0),
         };
         let endpoints = (
-            endpoint_key(head_node_keys, rel.source),
-            endpoint_key(head_node_keys, rel.target),
+            endpoint_maps.head_endpoint(rel.source),
+            endpoint_maps.head_endpoint(rel.target),
         );
         head_map.insert((rel.schema_name, logical_key), (endpoints, rel.properties));
     }
@@ -1121,5 +1236,279 @@ mod tests {
         assert_ne!(literal_fallback, physical_fallback);
         assert_eq!(physical_fallback.display("__node_id:"), "__node_id:1");
         assert_eq!(literal_fallback.display("__node_id:"), "__node_id:1");
+    }
+
+    fn test_header() -> BranchChangeHeader {
+        BranchChangeHeader {
+            branch_id: Uuid::from_bytes([1; 16]),
+            branch_name: "child".to_string(),
+            parent_branch_id: Some(Uuid::from_bytes([2; 16])),
+            source_revision: Some(1),
+            head_revision: 2,
+        }
+    }
+
+    fn props(entries: &[(&str, Value)]) -> BTreeMap<String, Value> {
+        entries
+            .iter()
+            .map(|(k, v)| ((*k).to_string(), v.clone()))
+            .collect()
+    }
+
+    #[test]
+    fn diff_stores_reports_cross_label_relationship_endpoint_move() {
+        let mut base_catalog = Catalog::default();
+        let mut base = GraphStore::in_memory();
+        let b_src = base
+            .create_node(
+                &mut base_catalog,
+                "Src",
+                props(&[("id", Value::String("s".into()))]),
+            )
+            .unwrap();
+        let b_person = base
+            .create_node(
+                &mut base_catalog,
+                "Person",
+                props(&[("id", Value::String("x".into()))]),
+            )
+            .unwrap();
+        let _b_team = base
+            .create_node(
+                &mut base_catalog,
+                "Team",
+                props(&[("id", Value::String("x".into()))]),
+            )
+            .unwrap();
+        base.create_relationship(
+            &mut base_catalog,
+            b_src,
+            b_person,
+            "ASSIGNED",
+            props(&[
+                ("id", Value::String("e1".into())),
+                ("role", Value::String("owner".into())),
+            ]),
+        )
+        .unwrap();
+
+        let mut head_catalog = Catalog::default();
+        let mut head = GraphStore::in_memory();
+        let h_src = head
+            .create_node(
+                &mut head_catalog,
+                "Src",
+                props(&[("id", Value::String("s".into()))]),
+            )
+            .unwrap();
+        let _h_person = head
+            .create_node(
+                &mut head_catalog,
+                "Person",
+                props(&[("id", Value::String("x".into()))]),
+            )
+            .unwrap();
+        let h_team = head
+            .create_node(
+                &mut head_catalog,
+                "Team",
+                props(&[("id", Value::String("x".into()))]),
+            )
+            .unwrap();
+        head.create_relationship(
+            &mut head_catalog,
+            h_src,
+            h_team,
+            "ASSIGNED",
+            props(&[
+                ("id", Value::String("e1".into())),
+                ("role", Value::String("owner".into())),
+            ]),
+        )
+        .unwrap();
+
+        let rows = diff_stores(
+            &test_header(),
+            &base_catalog,
+            &base,
+            &head_catalog,
+            &head,
+            BranchChangesLimits::default(),
+            None,
+        )
+        .unwrap();
+        assert_eq!(rows.len(), 2, "expected Deleted + Created, got {rows:?}");
+        assert_eq!(rows[0].domain_kind, BranchChangeDomainKind::Relationship);
+        assert_eq!(rows[0].schema_name, "ASSIGNED");
+        assert_eq!(rows[0].logical_key, "e1");
+        assert_eq!(rows[0].change_kind, BranchChangeKind::Deleted);
+        assert_eq!(rows[0].changed_fields, None);
+
+        assert_eq!(rows[1].domain_kind, BranchChangeDomainKind::Relationship);
+        assert_eq!(rows[1].schema_name, "ASSIGNED");
+        assert_eq!(rows[1].logical_key, "e1");
+        assert_eq!(rows[1].change_kind, BranchChangeKind::Created);
+        assert_eq!(
+            rows[1].changed_fields,
+            Some(vec!["id".to_string(), "role".to_string()])
+        );
+    }
+
+    #[test]
+    fn diff_stores_interns_long_id_hub_under_tight_budget_and_retains_endpoint_map_charge() {
+        let long_hub_id = "h".repeat(16 * 1024);
+        let spokes = 64usize;
+
+        let build_store = |flip_first_edge: bool| {
+            let mut catalog = Catalog::default();
+            let mut store = GraphStore::in_memory();
+            let hub = store
+                .create_node(
+                    &mut catalog,
+                    "Hub",
+                    props(&[("id", Value::String(long_hub_id.clone()))]),
+                )
+                .unwrap();
+            for i in 0..spokes {
+                let spoke = store
+                    .create_node(
+                        &mut catalog,
+                        "Spoke",
+                        props(&[("id", Value::String(format!("s{i}")))]),
+                    )
+                    .unwrap();
+                let weight = if flip_first_edge && i == 0 { 2 } else { 1 };
+                store
+                    .create_relationship(
+                        &mut catalog,
+                        hub,
+                        spoke,
+                        "LINK",
+                        props(&[
+                            ("id", Value::String(format!("e{i}"))),
+                            ("w", Value::Int(weight)),
+                        ]),
+                    )
+                    .unwrap();
+            }
+            (catalog, store)
+        };
+
+        let (base_catalog, base) = build_store(false);
+        let (head_catalog, head) = build_store(true);
+
+        // Un-interned per-edge endpoint cloning would duplicate the 16 KiB hub
+        // ID across 128 edges (> 2 MiB). With interning, 128 KiB suffices.
+        let rows = diff_stores(
+            &test_header(),
+            &base_catalog,
+            &base,
+            &head_catalog,
+            &head,
+            BranchChangesLimits {
+                max_working_memory_bytes: 128 * 1024,
+            },
+            None,
+        )
+        .unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].domain_kind, BranchChangeDomainKind::Relationship);
+        assert_eq!(rows[0].logical_key, "e0");
+        assert_eq!(rows[0].change_kind, BranchChangeKind::Updated);
+        assert_eq!(rows[0].changed_fields, Some(vec!["w".to_string()]));
+
+        // Verify that endpoint_maps stays charged during `diff_relationships`:
+        // build a graph with many nodes and a few relationships so node_phase
+        // fits, rels alone fit, but `endpoint_maps + rels` exceeds the limit.
+        let mut b_cat = Catalog::default();
+        let mut b_store = GraphStore::in_memory();
+        let mut h_cat = Catalog::default();
+        let mut h_store = GraphStore::in_memory();
+        let node_count = 300usize;
+        let mut b_first = None;
+        let mut h_first = None;
+        for i in 0..node_count {
+            let bn = b_store
+                .create_node(&mut b_cat, "N", props(&[("id", Value::Int(i as i64))]))
+                .unwrap();
+            let hn = h_store
+                .create_node(&mut h_cat, "N", props(&[("id", Value::Int(i as i64))]))
+                .unwrap();
+            if i == 0 {
+                b_first = Some(bn);
+                h_first = Some(hn);
+            }
+        }
+        let b_first = b_first.unwrap();
+        let h_first = h_first.unwrap();
+        // Add relationships whose payload alone is ~100 KiB.
+        let rel_payload = "p".repeat(10 * 1024);
+        for i in 0..5 {
+            b_store
+                .create_relationship(
+                    &mut b_cat,
+                    b_first,
+                    b_first,
+                    "R",
+                    props(&[
+                        ("id", Value::Int(i)),
+                        ("blob", Value::String(rel_payload.clone())),
+                    ]),
+                )
+                .unwrap();
+            h_store
+                .create_relationship(
+                    &mut h_cat,
+                    h_first,
+                    h_first,
+                    "R",
+                    props(&[
+                        ("id", Value::Int(i)),
+                        ("blob", Value::String(rel_payload.clone())),
+                    ]),
+                )
+                .unwrap();
+        }
+        // Measure exact rel-only charge and endpoint-map charge.
+        let mut probe = DiffMemoryBudget::new(usize::MAX);
+        let (_, b_rel_bytes) = collect_relationships(&b_cat, &b_store, &mut probe, None).unwrap();
+        let (_, h_rel_bytes) = collect_relationships(&h_cat, &h_store, &mut probe, None).unwrap();
+        let rel_total = b_rel_bytes + h_rel_bytes;
+        let endpoint_map_bytes = (node_count * 2) * ENDPOINT_MAP_ENTRY_BYTES;
+
+        // Limit admits node phase (which is smaller than rel_total) AND admits
+        // rel_total alone, but rejects `endpoint_map_bytes + rel_total`.
+        let tight_limit = rel_total + endpoint_map_bytes / 2;
+        let err = diff_stores(
+            &test_header(),
+            &b_cat,
+            &b_store,
+            &h_cat,
+            &h_store,
+            BranchChangesLimits {
+                max_working_memory_bytes: tight_limit,
+            },
+            None,
+        )
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("working memory exceeded limit"),
+            "expected working memory limit refusal when endpoint maps remain charged, got {err:?}"
+        );
+
+        // Raising the limit to cover `endpoint_map_bytes + rel_total` succeeds.
+        let rows = diff_stores(
+            &test_header(),
+            &b_cat,
+            &b_store,
+            &h_cat,
+            &h_store,
+            BranchChangesLimits {
+                max_working_memory_bytes: rel_total + endpoint_map_bytes + 4096,
+            },
+            None,
+        )
+        .unwrap();
+        assert!(rows.is_empty());
     }
 }
