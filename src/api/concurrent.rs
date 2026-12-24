@@ -946,6 +946,33 @@ impl ConcurrentDatabase {
         })
     }
 
+    /// Acquires the exclusive database lease like
+    /// [`Self::exclusive_database_lease_with_task`], returning `Ok(None)` if
+    /// `deadline` passes before the lease is granted (#2145).
+    pub(crate) fn exclusive_database_lease_with_deadline(
+        &self,
+        task: &hawdb_core::RuntimeTaskContext,
+        deadline: Instant,
+    ) -> Result<Option<ExclusiveDatabaseLease>> {
+        let transaction_id = self.inner.transaction_ids.allocate()?;
+        let started = Instant::now();
+        let timeout = deadline.saturating_duration_since(started);
+        match self.inner.locks.acquire_with_task(
+            transaction_id,
+            &[LockRequest::database(LockMode::Exclusive)],
+            started,
+            timeout,
+            Some(task),
+        ) {
+            Ok(()) => Ok(Some(ExclusiveDatabaseLease {
+                inner: Arc::clone(&self.inner),
+                transaction_id,
+            })),
+            Err(coordinator::LockAcquireError::Retryable(_)) => Ok(None),
+            Err(error) => Err(error.into()),
+        }
+    }
+
     pub(crate) fn exclusive_database_lease(&self) -> Result<ExclusiveDatabaseLease> {
         let transaction_id = self.inner.transaction_ids.allocate()?;
         self.inner.locks.acquire(
@@ -1291,14 +1318,18 @@ impl ConcurrentDatabaseTransaction {
             && self
                 .state
                 .graph_transaction
-                .as_ref()
+                .as_deref()
                 .is_some_and(crate::store::GraphMutationTransaction::is_read_only)
             && self.state.append_transaction.writes.is_empty()
             && self.state.relational_transaction.is_conflict_noop_only();
         let allow_stale_rebase =
             self.options.mode == ConcurrentTransactionMode::Pessimistic || retry_safe_conflict_noop;
         let inner = Arc::clone(&self.inner);
-        let mut state = self.state.take_for_commit();
+        struct PendingConcurrentCommit {
+            state: Box<DatabaseTransactionState>,
+            prepared: crate::store::PreparedGraphMutationTransaction,
+        }
+        let mut state = self.state.take_for_commit_boxed();
         super::query_runtime::query_runtime_checkpoint(self.task_context.as_ref())?;
         let graph_only = state.relational_transaction.writes.is_empty()
             && state.append_transaction.writes.is_empty();
@@ -1306,7 +1337,7 @@ impl ConcurrentDatabaseTransaction {
             .graph_transaction
             .take()
             .expect("concurrent transaction owns a graph workspace")
-            .compact_for_commit(self.runtime.config.mutation_limits)?;
+            .compact_boxed_for_commit(self.runtime.config.mutation_limits)?;
         #[cfg(test)]
         GRAPH_COMMIT_PREPARATION_HOOK.with(|hook| {
             if let Some(hook) = hook.borrow_mut().take() {
@@ -1318,9 +1349,9 @@ impl ConcurrentDatabaseTransaction {
         let committed_result = Arc::new(Mutex::new(None));
         let mut drain =
             super::automatic_checkpoint::HeadroomDrainWait::new(self.task_context.as_ref());
-        let mut pending = Some((state, prepared));
+        let mut pending = Some(Box::new(PendingConcurrentCommit { state, prepared }));
         let result = loop {
-            let Some((mut state, prepared)) = pending.take() else {
+            let Some(mut commit_state) = pending.take() else {
                 break Err(HawDBError::StorageIntegrity(
                     "concurrent commit lost its yielded transaction".into(),
                 ));
@@ -1328,9 +1359,12 @@ impl ConcurrentDatabaseTransaction {
             let result_slot = Arc::clone(&committed_result);
             let yielded = Arc::new(Mutex::new(None));
             let yield_slot = Arc::clone(&yielded);
+            let yield_flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let task_yield_flag = Arc::clone(&yield_flag);
             let task_context = self.task_context.clone();
-            let result = inner.commits.execute_grouped_with_admission(
+            let result = inner.commits.execute_grouped_with_admission_and_yield(
                 self.admission.clone(),
+                yield_flag,
                 move |database| {
                     // Cancellation before the commit boundary rejects without WAL.
                     // Never turn a durable success into cancellation afterward.
@@ -1343,8 +1377,8 @@ impl ConcurrentDatabaseTransaction {
                     });
                     let result = match commit_prepared_database_transaction_state(
                         database,
-                        &mut state,
-                        prepared,
+                        &mut commit_state.state,
+                        commit_state.prepared,
                         allow_stale_rebase,
                         task_context.as_ref(),
                     )? {
@@ -1355,12 +1389,21 @@ impl ConcurrentDatabaseTransaction {
                         } => {
                             // Nothing was applied. Hand the transaction back
                             // so it waits for the drain without holding the
-                            // sequencer other writers need (#1933).
+                            // sequencer other writers need (#1933). Mark it as
+                            // yielded so group commit metrics do not count it
+                            // as a failed task (#2106).
+                            task_yield_flag.store(true, std::sync::atomic::Ordering::Release);
                             *yield_slot.lock().map_err(|_| {
                                 HawDBError::Execution(
                                     "concurrent transaction yield slot is poisoned".to_string(),
                                 )
-                            })? = Some((state, *prepared, shortfall));
+                            })? = Some((
+                                Box::new(PendingConcurrentCommit {
+                                    state: commit_state.state,
+                                    prepared: *prepared,
+                                }),
+                                shortfall,
+                            ));
                             return Err(HawDBError::branch_busy(
                                 super::automatic_checkpoint::AUTOMATIC_CHECKPOINT_CAPACITY,
                             ));
@@ -1383,7 +1426,7 @@ impl ConcurrentDatabaseTransaction {
                     )
                 })?
                 .take();
-            let Some((state, prepared, shortfall)) = yielded else {
+            let Some((yielded_commit, shortfall)) = yielded else {
                 break result;
             };
             // Wait with no sequencer, runtime or publication barrier held;
@@ -1395,7 +1438,7 @@ impl ConcurrentDatabaseTransaction {
             {
                 break Err(error);
             }
-            pending = Some((state, prepared));
+            pending = Some(yielded_commit);
         };
         self.inner.locks.release(self.transaction_id);
         self.finished = true;

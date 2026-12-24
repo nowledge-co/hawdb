@@ -81,16 +81,14 @@ pub(super) fn normalize_ranked_input(plan: LogicalPlan) -> LogicalPlan {
 fn contains_ranked_evidence(expression: &ReturnExpression) -> bool {
     match &expression.kind {
         ReturnExpressionKind::Aggregate(AggregateExpression::CollectTop { .. }) => true,
-        ReturnExpressionKind::Arithmetic { first, rest } => {
-            contains_ranked_evidence(first)
-                || rest
-                    .iter()
-                    .any(|(_, child)| contains_ranked_evidence(child))
+        kind => {
+            let mut found = false;
+            kind.all_children(|child| {
+                found = contains_ranked_evidence(child);
+                !found
+            });
+            found
         }
-        ReturnExpressionKind::ListFunction { arguments, .. } => {
-            arguments.iter().any(contains_ranked_evidence)
-        }
-        _ => false,
     }
 }
 
@@ -1457,10 +1455,11 @@ fn collect_return_expression_variables(expr: &ReturnExpressionKind, vars: &mut B
         ReturnExpressionKind::Path(path) => {
             vars.insert(path.path_variable().to_string());
         }
-        ReturnExpressionKind::ListFunction { arguments, .. } => {
-            for arg in arguments {
-                collect_return_expression_variables(&arg.kind, vars);
-            }
+        other => {
+            other.all_children(|child| {
+                collect_return_expression_variables(&child.kind, vars);
+                true
+            });
         }
     }
 }
@@ -1779,10 +1778,18 @@ fn bind_read_clauses_scoped(
                 });
             }
             ClauseKind::With(projection) | ClauseKind::Return(projection) => {
-                let current = input
-                    .take()
-                    .unwrap_or_else(|| restore_bindings(None, &mut Scope::default()));
                 let with_clause = matches!(clause.kind, ClauseKind::With(_));
+                let current = input.take().unwrap_or_else(|| {
+                    if !with_clause && scope.0.is_empty() {
+                        // Standalone RETURN produces exactly one row (#2151).
+                        LogicalPlan::Unwind {
+                            rows: vec![Value::Null],
+                            variable: String::new(),
+                        }
+                    } else {
+                        restore_bindings(None, &mut Scope::default())
+                    }
+                });
                 let (next, next_scope) =
                     bind_projection(current, &scope, projection, parameters, with_clause)?;
                 input = Some(next);
@@ -1908,7 +1915,7 @@ fn bind_projection(
             sort_items.push(plan_aggregate_sort_item(
                 &graph,
                 &columns,
-                (&projection.items, &projected_names),
+                (&projection.items, &names, &projected_names),
                 item,
                 expression,
                 parameters,

@@ -659,7 +659,7 @@ pub(super) struct DatabaseTransactionRuntime {
 #[derive(Debug)]
 pub(super) struct DatabaseTransactionState {
     read_dependencies: Option<transaction_read_dependencies::TransactionReadDependencies>,
-    graph_transaction: Option<GraphMutationTransaction>,
+    graph_transaction: Option<Box<GraphMutationTransaction>>,
     relational_transaction: hawdb_storage::relational::RelationalTransaction,
     relational_state: hawdb_storage::relational::RelationalState,
     append_transaction: hawdb_storage::append_table::AppendTransaction,

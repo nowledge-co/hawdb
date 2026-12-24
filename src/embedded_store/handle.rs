@@ -2094,6 +2094,80 @@ impl EmbeddedStoreHandle {
             )
     }
 
+    /// Admits a search projection delta publication up front and returns an
+    /// opaque [`SearchMaintenancePermit`] holding the governor slot, working
+    /// memory floor, task context and admitted byte budget (#2148).
+    ///
+    /// Hosts can admit first, then take their own lock, then call
+    /// [`Self::apply_search_projection_delta_and_checkpoint_with_permit`] so
+    /// the host lock is never held while queued in the governor. Dropping the
+    /// permit releases the slot immediately. The task appears as
+    /// `"search_delta"` in `active_background_tasks()`.
+    pub fn admit_search_projection_maintenance(
+        &self,
+        input_bytes: usize,
+        admission: &SearchMaintenanceAdmission,
+    ) -> Result<SearchMaintenancePermit> {
+        let task = admission.task_context();
+        let priority = admission.priority.work_priority();
+        let maintenance = self.admit_search_projection_maintenance_labelled(
+            priority,
+            input_bytes,
+            &task,
+            "search_delta",
+        )?;
+        Ok(SearchMaintenancePermit::new(
+            &self.inner,
+            maintenance,
+            task,
+            priority,
+            input_bytes,
+            "search_delta",
+        ))
+    }
+
+    /// Applies an externally materialized projection batch under a permit
+    /// previously returned by [`Self::admit_search_projection_maintenance`]
+    /// without admitting a second time (#2148).
+    ///
+    /// Refuses (without applying anything and dropping the permit) if the
+    /// permit belongs to a different handle, was admitted for another
+    /// operation, or if `search_projection_delta_bytes(&delta)` exceeds the
+    /// permit's admitted byte budget.
+    pub fn apply_search_projection_delta_and_checkpoint_with_permit(
+        &self,
+        delta: SearchProjectionDelta,
+        permit: SearchMaintenancePermit,
+    ) -> Result<SearchProjectionDeltaReport> {
+        let delta_bytes = search_projection_delta_bytes(&delta);
+        permit.validate(&self.inner, "search_delta", delta_bytes)?;
+        let task = permit.task();
+        task.checkpoint().map_err(HawDBError::RuntimeTaskStopped)?;
+        let mut store = self.write_store_with_task(task)?;
+        if self.batch_publish_enabled {
+            let (mut report, should_flush) =
+                store.stage_incremental_search_delta(delta, permit.work_priority(), task)?;
+            if should_flush
+                && let Some(flush_report) =
+                    store.flush_incremental_search_with_permit(permit.execution_permit(), task)?
+            {
+                EmbeddedStore::merge_flush_delta_report(&mut report, flush_report);
+            }
+            return Ok(report);
+        }
+        if store.incremental_search_enabled() {
+            store.apply_incremental_search_delta_with_estimate(
+                delta,
+                permit.execution_permit(),
+                task,
+                Some(u64::try_from(delta_bytes).unwrap_or(u64::MAX)),
+            )
+        } else {
+            task.checkpoint().map_err(HawDBError::RuntimeTaskStopped)?;
+            store.apply_search_projection_delta_and_checkpoint(delta)
+        }
+    }
+
     /// Applies an externally materialized projection batch and makes it
     /// durable before returning. This is the library boundary used when Mem
     /// imports a legacy LanceDB projection without rebuilding embeddings.
@@ -2122,8 +2196,12 @@ impl EmbeddedStoreHandle {
     /// pool instead (see [`SearchMaintenancePriority`]).
     ///
     /// The permit is admitted before the store lock is taken, so a queued
-    /// call never blocks the writer whose capacity it waits for; once
-    /// admitted it may hold its slot while it waits for the store lock.
+    /// call never blocks the writer whose capacity it waits for. Once
+    /// admitted, it waits at most `MAINTENANCE_STORE_LOCK_WAIT` for the store
+    /// write lock before releasing the permit so queued Background work (such
+    /// as the automatic checkpoint owner) can proceed (#2145). Queued calls
+    /// re-enter the admission queue; immediate calls return a retryable
+    /// `BranchBusy`.
     pub fn apply_search_projection_delta_and_checkpoint_with_admission(
         &self,
         delta: SearchProjectionDelta,
@@ -2148,12 +2226,12 @@ impl EmbeddedStoreHandle {
             return Ok(report);
         }
         let delta_bytes = search_projection_delta_bytes(&delta);
-        let maintenance = self.admit_search_projection_maintenance_context(
+        let (maintenance, mut store) = self.admit_and_write_store_for_maintenance(
             admission.priority.work_priority(),
             delta_bytes,
             &task,
+            "search_delta",
         )?;
-        let mut store = self.write_store_with_task(&task)?;
         if store.incremental_search_enabled() {
             store.apply_incremental_search_delta_with_estimate(
                 delta,
@@ -2893,9 +2971,83 @@ impl EmbeddedStoreHandle {
         )
     }
 
+    /// Admits a search projection catch-up up front and returns an opaque
+    /// [`SearchMaintenancePermit`] for
+    /// [`Self::catch_up_search_projection_with_batch_hydrator_and_permit`]
+    /// (#2148). The task appears as `"search_catch_up"` in
+    /// `active_background_tasks()`.
+    pub fn admit_search_projection_catch_up(
+        &self,
+        max_change_operations_per_batch: usize,
+        max_projection_operations_per_batch: usize,
+        max_batches: usize,
+        admission: &SearchMaintenanceAdmission,
+    ) -> Result<SearchMaintenancePermit> {
+        admission.check_catch_up_batches(max_batches)?;
+        let estimated_input_bytes = max_change_operations_per_batch
+            .max(max_projection_operations_per_batch)
+            .saturating_mul(max_batches)
+            .saturating_mul(SEARCH_PROJECTION_CHANGEFEED_OPERATION_BYTES);
+        let task = admission.task_context();
+        let priority = admission.priority.work_priority();
+        let maintenance = self.admit_search_projection_maintenance_labelled(
+            priority,
+            estimated_input_bytes,
+            &task,
+            "search_catch_up",
+        )?;
+        Ok(SearchMaintenancePermit::new(
+            &self.inner,
+            maintenance,
+            task,
+            priority,
+            estimated_input_bytes,
+            "search_catch_up",
+        ))
+    }
+
+    /// [`Self::catch_up_search_projection_with_batch_hydrator`] under a permit
+    /// previously returned by [`Self::admit_search_projection_catch_up`]
+    /// without admitting a second time (#2148).
+    pub fn catch_up_search_projection_with_batch_hydrator_and_permit<F>(
+        &self,
+        max_change_operations_per_batch: usize,
+        max_projection_operations_per_batch: usize,
+        max_batches: usize,
+        permit: SearchMaintenancePermit,
+        batch_hydrator: F,
+    ) -> Result<SearchProjectionCatchUpReport>
+    where
+        F: FnMut(
+            &mut DatabaseReadTransaction,
+            &SearchProjectionChangeBatch,
+        ) -> Result<SearchProjectionRelationalDelta>,
+    {
+        let estimated_input_bytes = max_change_operations_per_batch
+            .max(max_projection_operations_per_batch)
+            .saturating_mul(max_batches)
+            .saturating_mul(SEARCH_PROJECTION_CHANGEFEED_OPERATION_BYTES);
+        permit.validate(&self.inner, "search_catch_up", estimated_input_bytes)?;
+        let task = permit.task();
+        task.checkpoint().map_err(HawDBError::RuntimeTaskStopped)?;
+        let mut store = self.write_store_with_task(task)?;
+        Self::run_catch_up_with_store(
+            &mut store,
+            (
+                max_change_operations_per_batch,
+                max_projection_operations_per_batch,
+                max_batches,
+            ),
+            None::<fn(&mut DatabaseReadTransaction) -> Result<()>>,
+            batch_hydrator,
+            permit.execution_permit(),
+            task,
+        )
+    }
+
     /// `limits` are (change operations per batch, projection operations per
     /// batch, batches). `admission` is `None` for the plain entry points,
-    /// which keep their immediate admission and unbounded store lock wait.
+    /// which keep their immediate admission and bounded store lock wait.
     fn catch_up_search_projection_with_batch_hydrator_admitted<G, F>(
         &self,
         priority: RuntimeWorkPriority,
@@ -2920,16 +3072,39 @@ impl EmbeddedStoreHandle {
             estimated_operations.saturating_mul(SEARCH_PROJECTION_CHANGEFEED_OPERATION_BYTES);
         let default_task = RuntimeTaskContext::default();
         let task = admission.unwrap_or(&default_task);
-        let maintenance = self.admit_search_projection_maintenance_labelled(
+        let (maintenance, mut store) = self.admit_and_write_store_for_maintenance(
             priority,
             estimated_input_bytes,
             task,
             "search_catch_up",
         )?;
-        let mut store = match admission {
-            Some(task) => self.write_store_with_task(task)?,
-            None => self.write_store()?,
-        };
+        Self::run_catch_up_with_store(
+            &mut store,
+            limits,
+            guard,
+            batch_hydrator,
+            maintenance.permit(),
+            task,
+        )
+    }
+
+    fn run_catch_up_with_store<G, F>(
+        store: &mut EmbeddedStoreWriteGuard<'_>,
+        limits: (usize, usize, usize),
+        guard: Option<G>,
+        batch_hydrator: F,
+        execution_permit: Arc<RuntimePermit>,
+        task: &RuntimeTaskContext,
+    ) -> Result<SearchProjectionCatchUpReport>
+    where
+        G: FnOnce(&mut DatabaseReadTransaction) -> Result<()>,
+        F: FnMut(
+            &mut DatabaseReadTransaction,
+            &SearchProjectionChangeBatch,
+        ) -> Result<SearchProjectionRelationalDelta>,
+    {
+        let (max_change_operations_per_batch, max_projection_operations_per_batch, max_batches) =
+            limits;
         if let Some(guard) = guard {
             store.store.validate(guard)?;
         }
@@ -2939,7 +3114,7 @@ impl EmbeddedStoreHandle {
                 max_projection_operations_per_batch,
                 max_batches,
                 batch_hydrator,
-                maintenance.permit(),
+                execution_permit,
                 task,
             )
         } else {
@@ -3452,6 +3627,95 @@ impl EmbeddedStoreHandle {
             read_publication_failed: &self.read_publication_failed,
             dirty: true,
         })
+    }
+
+    /// Acquires the exclusive lease and store write lock until `deadline`,
+    /// returning `Ok(None)` if `deadline` passes first (#2145).
+    pub(super) fn write_store_bounded_with_task(
+        &self,
+        task: &RuntimeTaskContext,
+        deadline: hawdb_core::time::Instant,
+    ) -> Result<Option<EmbeddedStoreWriteGuard<'_>>> {
+        let poisoned =
+            || HawDBError::StorageIntegrity("canonical read publication is poisoned".into());
+        if self.read_publication_failed.load(Ordering::Acquire) {
+            return Err(poisoned());
+        }
+        task.checkpoint().map_err(HawDBError::RuntimeTaskStopped)?;
+        let Some(exclusive) = self
+            .concurrent
+            .exclusive_database_lease_with_deadline(task, deadline)?
+        else {
+            return Ok(None);
+        };
+        let Some(store) = self.inner.write_with_task_and_deadline(task, deadline)? else {
+            return Ok(None);
+        };
+        if self.read_publication_failed.load(Ordering::Acquire) {
+            return Err(poisoned());
+        }
+        Ok(Some(EmbeddedStoreWriteGuard {
+            store,
+            _exclusive: Some(exclusive),
+            retired: None,
+            published: &self.published_read,
+            read_publication_failed: &self.read_publication_failed,
+            dirty: true,
+        }))
+    }
+
+    /// Admits search maintenance and acquires the store write lock in strict
+    /// admit-then-lock order (#2145). If the store write lock is not granted
+    /// within [`MAINTENANCE_STORE_LOCK_WAIT`], the permit is dropped so queued
+    /// Background work (such as the automatic checkpoint owner) can proceed:
+    /// queued callers re-enter admission, while immediate callers return a
+    /// retryable `BranchBusy`.
+    pub(super) fn admit_and_write_store_for_maintenance(
+        &self,
+        priority: RuntimeWorkPriority,
+        input_bytes: usize,
+        task: &RuntimeTaskContext,
+        label: &'static str,
+    ) -> Result<(
+        super::incremental_search::SearchProjectionMaintenanceAdmission,
+        EmbeddedStoreWriteGuard<'_>,
+    )> {
+        let started = hawdb_core::time::Instant::now();
+        let queued = !matches!(task.admission_wait(), RuntimeAdmissionWait::Refuse);
+        loop {
+            let maintenance = self.admit_search_projection_maintenance_labelled(
+                priority,
+                input_bytes,
+                task,
+                label,
+            )?;
+            let mut deadline = hawdb_core::time::Instant::now()
+                + super::incremental_search::MAINTENANCE_STORE_LOCK_WAIT;
+            if let Some(wait_deadline) = task.wait_deadline() {
+                deadline = deadline.min(wait_deadline);
+            }
+            let store = self.write_store_bounded_with_task(task, deadline)?;
+            if let Some(store) = store {
+                return Ok((maintenance, store));
+            }
+            drop(maintenance);
+            task.checkpoint().map_err(HawDBError::RuntimeTaskStopped)?;
+            if !queued
+                || matches!(
+                    task.admission_wait(),
+                    RuntimeAdmissionWait::Until(wait_deadline)
+                        if hawdb_core::time::Instant::now() >= wait_deadline
+                )
+            {
+                return Err(HawDBError::branch_busy_after(
+                    "embedded store write lock",
+                    Some(started.elapsed()),
+                ));
+            }
+            // Give other queued Background waiters a chance to take the slot
+            // before re-entering the admission queue.
+            std::thread::yield_now();
+        }
     }
 
     /// Acquires the short commit-publication write lock (`self.inner`) without

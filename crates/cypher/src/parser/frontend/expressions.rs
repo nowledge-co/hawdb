@@ -355,6 +355,12 @@ impl Transformer<'_> {
                 }
             }
             "x_case" => self.case_expression(node, depth)?,
+            "r_aggregate" => {
+                return Err(self.error(
+                    node,
+                    "aggregate functions are not supported in this expression position",
+                ));
+            }
             _ => unreachable!("scalar primary"),
         })
     }
@@ -543,6 +549,27 @@ impl Transformer<'_> {
             ),
         ))
     }
+    fn case_branch_result(&mut self, node: NodeId, depth: usize) -> Result<ScalarExpression> {
+        if self.tree.child(node, rule_id!("x_or_rest")).is_none() {
+            let and = self.tree.required(node, rule_id!("x_and"));
+            if self.tree.child(and, rule_id!("x_and_rest")).is_none() {
+                let condition = self.tree.required(and, rule_id!("x_condition"));
+                if self.tree.child(condition, rule_id!("x_not")).is_none()
+                    && self
+                        .tree
+                        .child(condition, rule_id!("x_condition_tail"))
+                        .is_none()
+                {
+                    let base = self.tree.required(condition, rule_id!("x_condition_base"));
+                    let selected = self.tree.children(base)[0];
+                    if self.tree.node(selected).name == Some("x_case_scalar") {
+                        return self.case_scalar(selected, depth);
+                    }
+                }
+            }
+        }
+        self.case_boolean(node, depth)
+    }
     pub(super) fn case_boolean(&mut self, node: NodeId, depth: usize) -> Result<ScalarExpression> {
         let ands = self.iter_named_children(node, rule_id!("x_and"));
         let mut terms = BooleanTerms::default();
@@ -558,7 +585,7 @@ impl Transformer<'_> {
         }
         Ok(join_boolean(terms, ScalarBinaryOp::Or))
     }
-    fn case_and(&mut self, node: NodeId, depth: usize) -> Result<ScalarExpression> {
+    pub(super) fn case_and(&mut self, node: NodeId, depth: usize) -> Result<ScalarExpression> {
         let mut terms = BooleanTerms::default();
         terms.push(self.case_condition(self.tree.required(node, rule_id!("x_condition")), depth)?);
         for rest in self.iter_named_children(node, rule_id!("x_and_rest")) {
@@ -571,7 +598,11 @@ impl Transformer<'_> {
         }
         Ok(join_boolean(terms, ScalarBinaryOp::And))
     }
-    fn case_condition(&mut self, node: NodeId, depth: usize) -> Result<ScalarExpression> {
+    pub(super) fn case_condition(
+        &mut self,
+        node: NodeId,
+        depth: usize,
+    ) -> Result<ScalarExpression> {
         self.expression_budget(node, depth + 1)?;
         if let Some(not) = self.tree.child(node, rule_id!("x_not")) {
             let expression = self.case_condition(
@@ -937,15 +968,15 @@ impl Transformer<'_> {
             },
         ) {
             let (condition, result) = if simple {
-                let children = self.named_children(branch, rule_id!("x_case_scalar"));
                 (
-                    self.case_scalar(children[0], depth)?,
-                    self.case_scalar(children[1], depth)?,
+                    self.case_scalar(self.tree.required(branch, rule_id!("x_case_scalar")), depth)?,
+                    self.case_branch_result(self.tree.required(branch, rule_id!("x_or")), depth)?,
                 )
             } else {
+                let ors = self.named_children(branch, rule_id!("x_or"));
                 (
-                    self.case_boolean(self.tree.required(branch, rule_id!("x_or")), depth)?,
-                    self.case_scalar(self.tree.required(branch, rule_id!("x_case_scalar")), depth)?,
+                    self.case_boolean(ors[0], depth)?,
+                    self.case_branch_result(ors[1], depth)?,
                 )
             };
             branches.push((condition, result));
@@ -954,7 +985,7 @@ impl Transformer<'_> {
             .tree
             .child(body, rule_id!("x_else"))
             .map(|id| {
-                self.case_scalar(self.tree.required(id, rule_id!("x_case_scalar")), depth)
+                self.case_branch_result(self.tree.required(id, rule_id!("x_or")), depth)
                     .map(Box::new)
             })
             .transpose()?;

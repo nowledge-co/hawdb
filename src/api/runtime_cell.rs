@@ -295,9 +295,11 @@ impl BranchRuntimeCell {
     /// ([`hawdb_core::RuntimeTaskContext::wait_deadline`]) ends a bounded
     /// automatic-checkpoint capacity wait early with the same retryable
     /// `BranchBusy { resource: "automatic checkpoint capacity", .. }` that
-    /// `CAPACITY_WAIT_TOTAL_LIMIT` (30 s) returns otherwise. With `None` it
-    /// is exactly [`Self::get_mut`]. On any error nothing is held: neither
-    /// the runtime nor the publication barrier.
+    /// `CAPACITY_WAIT_TOTAL_LIMIT` (30 s) returns otherwise. Non-capacity
+    /// publication fences are bounded by the caller's wait deadline, or
+    /// `HEADROOM_DRAIN_WAIT_LIMIT` (5 s) when none is set and the caller did
+    /// not request `RuntimeAdmissionWait::Unbounded` (#2104). On any error
+    /// nothing is held: neither the runtime nor the publication barrier.
     pub(super) fn get_mut_for_task(
         &mut self,
         task: Option<&hawdb_core::RuntimeTaskContext>,

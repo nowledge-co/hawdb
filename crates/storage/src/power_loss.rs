@@ -86,12 +86,20 @@ struct Observation {
     snapshot: Option<PowerLossSnapshot>,
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SyncCounts {
+    pub file_syncs: u64,
+    pub dir_syncs: u64,
+    pub dir_sync_paths: std::collections::BTreeMap<PathBuf, u64>,
+}
+
 #[derive(Debug)]
 pub(crate) struct ModelCore {
     root: PathBuf,
     root_anchor: crate::file_io::PowerLossRoot,
     engine: Mutex<ImageEngine>,
     observation: Mutex<Option<Observation>>,
+    sync_counts: Mutex<SyncCounts>,
 }
 
 #[derive(Debug, Clone)]
@@ -175,6 +183,7 @@ impl PowerLossModel {
             root_anchor,
             engine: Mutex::new(engine),
             observation: Mutex::new(None),
+            sync_counts: Mutex::new(SyncCounts::default()),
         });
         *slot = Arc::downgrade(&core);
         Ok(Self {
@@ -273,6 +282,20 @@ impl PowerLossModel {
         Ok(())
     }
 
+    pub fn reset_sync_counts(&self) -> io::Result<()> {
+        *self.core.sync_counts.lock().map_err(|_| poisoned())? = SyncCounts::default();
+        Ok(())
+    }
+
+    pub fn sync_counts(&self) -> io::Result<SyncCounts> {
+        Ok(self
+            .core
+            .sync_counts
+            .lock()
+            .map_err(|_| poisoned())?
+            .clone())
+    }
+
     pub fn take_observation(&self) -> io::Result<Option<PowerLossSnapshot>> {
         let _engine = self.core.lock()?;
         let mut observation = self.core.observation.lock().map_err(|_| poisoned())?;
@@ -366,6 +389,20 @@ impl ModelCore {
         self.observe_at(&engine, event, ObservationBoundary::Before)?;
         let value = native()?;
         *engine = candidate;
+        if let Some((event, path)) = event {
+            match event {
+                IoEvent::FileSync => {
+                    let mut counts = self.sync_counts.lock().map_err(|_| poisoned())?;
+                    counts.file_syncs = counts.file_syncs.saturating_add(1);
+                }
+                IoEvent::DirectorySync => {
+                    let mut counts = self.sync_counts.lock().map_err(|_| poisoned())?;
+                    counts.dir_syncs = counts.dir_syncs.saturating_add(1);
+                    *counts.dir_sync_paths.entry(path.to_path_buf()).or_insert(0) += 1;
+                }
+                _ => {}
+            }
+        }
         self.observe_at(&engine, event, ObservationBoundary::After)?;
         Ok(value)
     }

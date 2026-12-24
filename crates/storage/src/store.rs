@@ -881,7 +881,7 @@ pub struct GraphMutationTransaction {
 #[derive(Debug)]
 #[doc(hidden)]
 pub struct PreparedGraphMutationTransaction {
-    transaction: GraphMutationTransaction,
+    transaction: Box<GraphMutationTransaction>,
     wal: Option<crate::wal::binary::PreparedWalBatch>,
     had_graph_writes: bool,
 }
@@ -1616,7 +1616,15 @@ impl GraphMutationTransaction {
 
     #[doc(hidden)]
     pub fn compact_for_commit(
-        mut self,
+        self,
+        limits: MutationLimits,
+    ) -> Result<PreparedGraphMutationTransaction> {
+        Box::new(self).compact_boxed_for_commit(limits)
+    }
+
+    #[doc(hidden)]
+    pub fn compact_boxed_for_commit(
+        mut self: Box<Self>,
         limits: MutationLimits,
     ) -> Result<PreparedGraphMutationTransaction> {
         let had_graph_writes = !self.ops.is_empty();

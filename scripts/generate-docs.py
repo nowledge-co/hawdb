@@ -100,6 +100,11 @@ STRING_FUNCTION_NOTES: dict[str, str] = {
         "Supports first-match (default) or global (`g`), `\\1`..`\\9`, `\\&`, and `\\\\`. "
         "Unsupported flags or escapes fail explicitly; `NULL` propagates."
     ),
+    "Substring": (
+        "Returns a substring by 0-based Unicode scalar value offset (`substring(text, start[, length])`). "
+        "Out-of-bounds `start` or `length = 0` yields `''`; `length` clamps to the end of `text`; "
+        "negative `start`/`length` fail explicitly; `NULL` propagates."
+    ),
 }
 
 STRING_CONST_RE = re.compile(r'Self::(\w+)\s*=>\s*"([^"]+)"')

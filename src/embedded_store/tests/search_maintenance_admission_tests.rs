@@ -747,3 +747,375 @@ fn background_delta_with_wait_ages_under_continuous_foreground_reads() {
     drop(handle);
     std::fs::remove_dir_all(root).unwrap();
 }
+
+/// While another thread holds the store write lock, an admitted Background
+/// search-maintenance caller releases its slot after
+/// `MAINTENANCE_STORE_LOCK_WAIT` instead of holding the slot indefinitely:
+/// immediate callers return retryable `BranchBusy`, and queued callers let a
+/// queued `automatic_checkpoint` waiter take the slot before re-entering and
+/// completing once the lock is released (#2145).
+#[test]
+#[cfg(feature = "background-maintenance")]
+fn delta_releases_background_slot_while_store_lock_is_held_so_queued_waiter_acquires() {
+    let (root, handle, _) = four_segment_store("delta_releases_slot_on_lock_wait");
+    let governor = governor(&handle);
+    let next = BOOTSTRAP_DOCUMENTS + 4;
+    // Leave exactly one Background task slot free (mimicking <8 effective CPUs).
+    let mut held = hold_background(&governor);
+    held.pop().expect("at least one background slot");
+    assert!(governor.active_background_tasks().len() <= 1024);
+
+    // 1. Immediate (`Refuse`) caller drops the slot and returns retryable
+    //    `BranchBusy` while another caller holds the exclusive database lease.
+    {
+        let store_lock = handle.concurrent.exclusive_database_lease().unwrap();
+        let (err, elapsed) = std::thread::scope(|scope| {
+            scope
+                .spawn(|| {
+                    let started = Instant::now();
+                    let err = handle
+                        .apply_search_projection_delta_and_checkpoint(delta(next))
+                        .unwrap_err();
+                    (err, started.elapsed())
+                })
+                .join()
+                .unwrap()
+        });
+        assert!(
+            matches!(
+                err,
+                HawDBError::BranchBusy {
+                    resource: "embedded store write lock",
+                    waited: Some(_),
+                    ..
+                }
+            ),
+            "expected retryable BranchBusy, got {err:?}"
+        );
+        assert!(err.is_retryable(), "{err:?}");
+        assert!(elapsed < PROMPT, "immediate call waited {elapsed:?}");
+        assert!(
+            !governor
+                .active_background_tasks()
+                .iter()
+                .any(|task| task.label == "search_delta"),
+            "search_delta slot remained held after timeout: {:?}",
+            governor.active_background_tasks()
+        );
+        drop(store_lock);
+    }
+
+    // 1b. `write_with_task_and_deadline` also times out cleanly when `inner`
+    //     write lock is held directly.
+    {
+        let _inner_lock = handle.inner.write().unwrap();
+        let timed_out = std::thread::scope(|scope| {
+            scope
+                .spawn(|| {
+                    let task = hawdb_core::RuntimeTaskContext::default();
+                    let deadline = Instant::now() + Duration::from_millis(50);
+                    handle
+                        .inner
+                        .write_with_task_and_deadline(&task, deadline)
+                        .unwrap()
+                        .is_none()
+                })
+                .join()
+                .unwrap()
+        });
+        assert!(timed_out, "write_with_task_and_deadline did not time out");
+    }
+
+    // 2. Queued caller releases the slot on lock-wait timeout so a queued
+    //    `automatic_checkpoint` waiter acquires it while the lease stays held.
+    let store_lock = handle.concurrent.exclusive_database_lease().unwrap();
+    let (delta_done_tx, delta_done_rx) = std::sync::mpsc::channel();
+    let (owner_got_slot_tx, owner_got_slot_rx) = std::sync::mpsc::channel();
+    std::thread::scope(|scope| {
+        let delta_thread = scope.spawn(|| {
+            let result = handle.apply_search_projection_delta_and_checkpoint_with_admission(
+                delta(next),
+                &SearchMaintenanceAdmission::new().with_wait(PROMPT),
+            );
+            delta_done_tx.send(result).unwrap();
+        });
+        // Wait until the delta thread enters the Background pool once.
+        let wait_started = Instant::now();
+        while !governor
+            .active_background_tasks()
+            .iter()
+            .any(|task| task.label == "search_delta")
+        {
+            assert!(
+                wait_started.elapsed() < PROMPT,
+                "search_delta never acquired the background slot"
+            );
+            std::thread::yield_now();
+        }
+        // Now queue an `automatic_checkpoint` waiter on the same single slot.
+        let owner_gov = governor.clone();
+        let owner_thread = scope.spawn(move || {
+            let task = hawdb_core::RuntimeTaskContext::new(
+                RuntimeCancellationToken::new(),
+                Some(Instant::now() + PROMPT),
+            );
+            let permit = owner_gov
+                .admit_waiting(
+                    RuntimeWorkRequest::background_maintenance(0)
+                        .with_blocking(false)
+                        .with_cpu_slots(0)
+                        .with_label("automatic_checkpoint"),
+                    &task,
+                    Some(Instant::now() + PROMPT),
+                )
+                .expect("queued checkpoint owner must acquire the released slot");
+            owner_got_slot_tx.send(()).unwrap();
+            drop(permit);
+        });
+        owner_got_slot_rx
+            .recv_timeout(PROMPT)
+            .expect("checkpoint owner remained starved while store lock was held");
+        owner_thread.join().unwrap();
+        assert!(
+            delta_done_rx.try_recv().is_err(),
+            "queued delta should not have returned while store lock is held"
+        );
+        // Release the store write lock; the queued delta must re-admit and succeed.
+        drop(store_lock);
+        delta_done_rx
+            .recv_timeout(PROMPT)
+            .expect("queued delta did not finish after store lock release")
+            .unwrap();
+        delta_thread.join().unwrap();
+    });
+    assert!(has_document(&handle, next));
+    drop(held);
+    drop(handle);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+/// Two-step admission (#2148): a host admits while another Background holder
+/// occupies the slot (never holding its own lock while queued), then acquires
+/// its lock and applies the delta on a cloned handle under the held permit
+/// (labelled `search_delta`).
+#[test]
+#[cfg(feature = "background-maintenance")]
+fn two_step_admit_then_host_lock_then_apply_never_holds_host_lock_while_queued() {
+    let (root, handle, _) = four_segment_store("two_step_admit_host_lock");
+    let governor = governor(&handle);
+    let next = BOOTSTRAP_DOCUMENTS + 4;
+    let payload = delta(next);
+    let payload_bytes = crate::search_projection_delta_bytes(&payload);
+    let host_lock = std::sync::Mutex::new(());
+    let held = hold_background(&governor);
+    let rejections_before = governor.snapshot().retryable_admission_rejections;
+
+    std::thread::scope(|scope| {
+        let waiter = scope.spawn(|| {
+            let permit = handle
+                .admit_search_projection_maintenance(
+                    payload_bytes,
+                    &SearchMaintenanceAdmission::new().with_wait(PROMPT),
+                )
+                .unwrap();
+            assert_eq!(permit.admitted_input_bytes(), payload_bytes);
+            assert_eq!(
+                permit.priority(),
+                crate::SearchMaintenancePriority::Background
+            );
+            assert!(governor
+                .active_background_tasks()
+                .iter()
+                .any(|task| task.label == "search_delta"));
+            // Host lock is only acquired after admission succeeds.
+            let _host_guard = host_lock.lock().unwrap();
+            handle
+                .clone()
+                .apply_search_projection_delta_and_checkpoint_with_permit(payload, permit)
+                .unwrap()
+        });
+        wait_for_waiters(&governor, 1, rejections_before);
+        // While the waiter is queued in the governor, the host lock is free.
+        let probe = host_lock
+            .try_lock()
+            .expect("host lock must not be held while queued");
+        drop(probe);
+        drop(held);
+        waiter.join().unwrap();
+    });
+
+    assert!(has_document(&handle, next));
+    assert!(!governor
+        .active_background_tasks()
+        .iter()
+        .any(|task| task.label == "search_delta"));
+    drop(handle);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+/// Dropping an unused `SearchMaintenancePermit` frees its Background slot (#2148).
+#[test]
+#[cfg(feature = "background-maintenance")]
+fn two_step_dropped_permit_frees_background_slot() {
+    let (root, handle, _) = four_segment_store("two_step_drop_frees_slot");
+    let governor = governor(&handle);
+    let mut held = hold_background(&governor);
+    held.pop().expect("at least one background slot");
+
+    let permit = handle
+        .admit_search_projection_maintenance(1024, &SearchMaintenanceAdmission::default())
+        .unwrap();
+    let refused = handle
+        .admit_search_projection_maintenance(1024, &SearchMaintenanceAdmission::default())
+        .unwrap_err();
+    assert!(refused.is_retryable(), "{refused:?}");
+
+    drop(permit);
+    let next_permit = handle
+        .admit_search_projection_maintenance(1024, &SearchMaintenanceAdmission::default())
+        .unwrap();
+    drop(next_permit);
+    drop(held);
+    drop(handle);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+/// `_with_permit` refuses over-budget deltas and foreign-handle permits without
+/// applying anything, and releases the permit slot on refusal (#2148).
+#[test]
+#[cfg(feature = "background-maintenance")]
+fn two_step_refuses_over_budget_delta_and_foreign_handle_permit() {
+    let (root, handle, _) = four_segment_store("two_step_refusals");
+    let (other_root, other_handle, _) = four_segment_store("two_step_refusals_other");
+    let governor = governor(&handle);
+    let other_governor = governor_of(&other_handle);
+    let next = BOOTSTRAP_DOCUMENTS + 4;
+    let payload = delta(next);
+    let payload_bytes = crate::search_projection_delta_bytes(&payload);
+    assert!(payload_bytes > 0);
+
+    // 1. Over-budget delta is refused with non-retryable ResourceBudgetExceeded.
+    let small_permit = handle
+        .admit_search_projection_maintenance(
+            payload_bytes - 1,
+            &SearchMaintenanceAdmission::default(),
+        )
+        .unwrap();
+    let error = handle
+        .apply_search_projection_delta_and_checkpoint_with_permit(delta(next), small_permit)
+        .unwrap_err();
+    match error {
+        HawDBError::ResourceBudgetExceeded(ref budget) => {
+            assert!(!budget.retryable, "{budget:?}");
+            assert_eq!(budget.requested, payload_bytes as u64);
+            assert_eq!(budget.budget, (payload_bytes - 1) as u64);
+        }
+        other => panic!("expected ResourceBudgetExceeded, got {other:?}"),
+    }
+    assert!(!has_document(&handle, next));
+    assert!(!governor
+        .active_background_tasks()
+        .iter()
+        .any(|task| task.label == "search_delta"));
+
+    // 2. Foreign-handle permit is refused with Semantic and releases its slot.
+    let foreign_permit = other_handle
+        .admit_search_projection_maintenance(payload_bytes, &SearchMaintenanceAdmission::default())
+        .unwrap();
+    let error = handle
+        .apply_search_projection_delta_and_checkpoint_with_permit(delta(next), foreign_permit)
+        .unwrap_err();
+    assert!(matches!(error, HawDBError::Semantic(_)), "{error:?}");
+    assert!(!has_document(&handle, next));
+    assert!(!other_governor
+        .active_background_tasks()
+        .iter()
+        .any(|task| task.label == "search_delta"));
+
+    drop(other_handle);
+    drop(handle);
+    std::fs::remove_dir_all(other_root).unwrap();
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+fn governor_of(handle: &EmbeddedStoreHandle) -> RuntimeGovernor {
+    governor(handle)
+}
+
+/// Two-step catch-up keeps the `"search_catch_up"` label, rejects mismatched
+/// permits and over-budget limits, and succeeds with a matching permit (#2148).
+#[test]
+#[cfg(feature = "background-maintenance")]
+fn two_step_catch_up_checks_label_and_budget() {
+    let (root, handle, _) = four_segment_store("two_step_catch_up");
+    let governor = governor(&handle);
+    let next = BOOTSTRAP_DOCUMENTS + 4;
+    let payload_bytes = crate::search_projection_delta_bytes(&delta(next));
+
+    // A catch-up permit carries `search_catch_up` and cannot apply a delta.
+    let catch_up_permit = handle
+        .admit_search_projection_catch_up(64, 64, 2, &SearchMaintenanceAdmission::default())
+        .unwrap();
+    assert!(governor
+        .active_background_tasks()
+        .iter()
+        .any(|task| task.label == "search_catch_up"));
+    let wrong_op = handle
+        .apply_search_projection_delta_and_checkpoint_with_permit(delta(next), catch_up_permit)
+        .unwrap_err();
+    assert!(matches!(wrong_op, HawDBError::Semantic(_)), "{wrong_op:?}");
+
+    // A delta permit cannot drive catch-up.
+    let delta_permit = handle
+        .admit_search_projection_maintenance(payload_bytes, &SearchMaintenanceAdmission::default())
+        .unwrap();
+    let wrong_op = handle
+        .catch_up_search_projection_with_batch_hydrator_and_permit(
+            64,
+            64,
+            2,
+            delta_permit,
+            |_, _| Ok(SearchProjectionRelationalDelta::default()),
+        )
+        .unwrap_err();
+    assert!(matches!(wrong_op, HawDBError::Semantic(_)), "{wrong_op:?}");
+
+    // Catch-up rejects limits exceeding the admitted budget.
+    let small_catch_up = handle
+        .admit_search_projection_catch_up(64, 64, 2, &SearchMaintenanceAdmission::default())
+        .unwrap();
+    let over_budget = handle
+        .catch_up_search_projection_with_batch_hydrator_and_permit(
+            64,
+            64,
+            4,
+            small_catch_up,
+            |_, _| Ok(SearchProjectionRelationalDelta::default()),
+        )
+        .unwrap_err();
+    assert!(
+        matches!(over_budget, HawDBError::ResourceBudgetExceeded(ref b) if !b.retryable),
+        "{over_budget:?}"
+    );
+
+    // Matching catch-up permit succeeds and releases the slot.
+    let catch_up_permit = handle
+        .admit_search_projection_catch_up(64, 64, 2, &SearchMaintenanceAdmission::default())
+        .unwrap();
+    handle
+        .catch_up_search_projection_with_batch_hydrator_and_permit(
+            64,
+            64,
+            2,
+            catch_up_permit,
+            |_, _| Ok(SearchProjectionRelationalDelta::default()),
+        )
+        .unwrap();
+    assert!(!governor
+        .active_background_tasks()
+        .iter()
+        .any(|task| task.label == "search_catch_up"));
+
+    drop(handle);
+    std::fs::remove_dir_all(root).unwrap();
+}

@@ -2987,6 +2987,109 @@ fn in_memory_checkpoint_reports_no_projection_writes() {
 }
 
 #[test]
+fn apply_projection_delta_rejects_regressing_source_epoch_without_mutating_state() {
+    let path = unique_test_dir("delta_epoch_monotonic");
+    let mut index = SearchIndex::open(&path).unwrap();
+    let doc = |id: &str, body: &str| SearchProjectionRow {
+        kind: SearchProjectionKind::Memory,
+        external_id: id.into(),
+        title: "title".into(),
+        body: body.into(),
+        embedding: None,
+        source_id: None,
+        metadata: BTreeMap::new(),
+    };
+    index
+        .apply_projection_delta(SearchProjectionDelta {
+            upserts: vec![doc("a", "initial")],
+            source_graph_commit_epoch: Some(5),
+            ..Default::default()
+        })
+        .unwrap();
+    index.checkpoint_with_report().unwrap();
+    assert_eq!(
+        index
+            .projection_freshness()
+            .durable_source_graph_commit_epoch,
+        Some(5)
+    );
+
+    // Regressing Some(4) < Some(5) fails closed as a typed, non-retryable error
+    // without touching any document or epoch.
+    let err = index
+        .apply_projection_delta(SearchProjectionDelta {
+            upserts: vec![doc("b", "must not apply")],
+            deletes: vec!["memory:a".into()],
+            source_graph_commit_epoch: Some(4),
+            ..Default::default()
+        })
+        .unwrap_err();
+    assert!(
+        matches!(err, HawDBError::Semantic(ref msg) if msg.contains("4") && msg.contains("5")),
+        "{err:?}"
+    );
+    assert!(!err.is_retryable_transaction_conflict());
+    assert!(index.document("memory:a").is_some());
+    assert!(index.document("memory:b").is_none());
+    assert_eq!(
+        index.projection_freshness().source_graph_commit_epoch,
+        Some(5)
+    );
+
+    // A subsequent checkpoint preserves the durable epoch.
+    index.checkpoint_with_report().unwrap();
+    assert_eq!(
+        index
+            .projection_freshness()
+            .durable_source_graph_commit_epoch,
+        Some(5)
+    );
+
+    // Equal epoch Some(5) is accepted idempotently.
+    index
+        .apply_projection_delta(SearchProjectionDelta {
+            upserts: vec![doc("c", "same epoch")],
+            source_graph_commit_epoch: Some(5),
+            ..Default::default()
+        })
+        .unwrap();
+    assert!(index.document("memory:c").is_some());
+    assert_eq!(
+        index.projection_freshness().source_graph_commit_epoch,
+        Some(5)
+    );
+
+    // None leaves the existing epoch unchanged.
+    index
+        .apply_projection_delta(SearchProjectionDelta {
+            upserts: vec![doc("d", "no epoch")],
+            source_graph_commit_epoch: None,
+            ..Default::default()
+        })
+        .unwrap();
+    assert!(index.document("memory:d").is_some());
+    assert_eq!(
+        index.projection_freshness().source_graph_commit_epoch,
+        Some(5)
+    );
+
+    // Strictly greater epoch advances cleanly.
+    index
+        .apply_projection_delta(SearchProjectionDelta {
+            upserts: vec![doc("e", "newer epoch")],
+            source_graph_commit_epoch: Some(6),
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(
+        index.projection_freshness().source_graph_commit_epoch,
+        Some(6)
+    );
+    drop(index);
+    std::fs::remove_dir_all(path).unwrap();
+}
+
+#[test]
 fn apply_projection_delta_and_checkpoint_refuses_busy_lease_without_mutating_state() {
     let path = unique_test_dir("resident_delta_busy_lease");
     let mut index = SearchIndex::open(&path).unwrap();

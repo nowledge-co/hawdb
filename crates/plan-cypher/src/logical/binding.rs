@@ -718,7 +718,7 @@ pub(super) fn scale_epoch_integer_to_nanos(value: i64) -> i64 {
 }
 
 pub(super) fn parse_timestamp_string(input: &str) -> Result<i64> {
-    let input = input.trim().trim_end_matches('Z');
+    let input = input.trim();
     let (date, time) = input
         .split_once('T')
         .or_else(|| input.split_once(' '))
@@ -728,13 +728,23 @@ pub(super) fn parse_timestamp_string(input: &str) -> Result<i64> {
             ))
         })?;
     let (year, month, day) = parse_timestamp_date(date)?;
-    let (hour, minute, second, nanos) = parse_timestamp_time(time)?;
+    let (clock, offset) = hawdb_core::temporal::split_offset(time);
+    let offset_seconds = match offset {
+        Some(offset) => {
+            hawdb_core::temporal::parse_utc_offset_seconds(offset).map_err(|error| {
+                HawDBError::Semantic(format!("invalid timestamp offset in '{input}': {error}"))
+            })?
+        }
+        None => 0,
+    };
+    let (hour, minute, second, nanos) = parse_timestamp_time(clock)?;
     let days = days_from_civil(year, month, day);
     let seconds = days
         .checked_mul(86_400)
         .and_then(|value| value.checked_add((hour as i64) * 3_600))
         .and_then(|value| value.checked_add((minute as i64) * 60))
         .and_then(|value| value.checked_add(second as i64))
+        .and_then(|value| value.checked_sub(i64::from(offset_seconds)))
         .ok_or_else(|| {
             HawDBError::Semantic(format!("timestamp() value is out of range: '{input}'"))
         })?;

@@ -23,6 +23,34 @@ use hawdb_storage::store::{set_checkpoint_failpoint, CheckpointPublishStage};
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 
+struct TestDir(PathBuf);
+
+impl TestDir {
+    fn new(name: &str) -> Self {
+        Self(unique_test_dir(name))
+    }
+}
+
+impl std::ops::Deref for TestDir {
+    type Target = std::path::Path;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl AsRef<std::path::Path> for TestDir {
+    fn as_ref(&self) -> &std::path::Path {
+        &self.0
+    }
+}
+
+impl Drop for TestDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
 fn unique_test_dir(name: &str) -> PathBuf {
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -70,7 +98,7 @@ fn legacy_bootstrap_checkpoint_failure_after_manifest_write_fails_open_and_reope
         ManifestFailure::PublishedFailpoint,
         ManifestFailure::DirectorySyncAfterRename,
     ] {
-        let path = unique_test_dir(&format!("bootstrap_{failure:?}"));
+        let path = TestDir::new(&format!("bootstrap_{failure:?}"));
         {
             let mut catalog = hawdb_storage::schema::Catalog::default();
             let mut legacy = hawdb_storage::store::GraphStore::open(&path, &mut catalog).unwrap();

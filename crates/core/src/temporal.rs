@@ -54,6 +54,7 @@ pub use construct::{construct, from_epoch, from_epoch_millis};
 pub use format::{format_date, format_datetime, format_local_datetime, format_local_time};
 pub use parse::{
     parse_date, parse_datetime, parse_duration, parse_local_datetime, parse_local_time,
+    parse_utc_offset_seconds, split_offset,
 };
 pub use range::{Range, RangeElement};
 

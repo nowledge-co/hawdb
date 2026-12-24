@@ -417,6 +417,7 @@ pub enum RuntimeTelemetryEventKind {
     Cancelled,
     DeadlineExceeded,
     ResourcesAdjusted,
+    HeadroomDrainWait,
 }
 
 impl RuntimeTelemetryEventKind {
@@ -429,6 +430,7 @@ impl RuntimeTelemetryEventKind {
             Self::Cancelled => "cancelled",
             Self::DeadlineExceeded => "deadline_exceeded",
             Self::ResourcesAdjusted => "resources_adjusted",
+            Self::HeadroomDrainWait => "headroom_drain_wait",
         }
     }
 }
@@ -441,6 +443,13 @@ pub struct RuntimeTelemetryEvent {
     pub admission_code: Option<RuntimeAdmissionCode>,
     pub retryable: Option<bool>,
     pub elapsed_micros: u64,
+    /// Owner phase or wait state for [`RuntimeTelemetryEventKind::HeadroomDrainWait`]
+    /// (for example `"preparing"`, `"deferred_backoff"`, `"handoff"`, or `"suspended"`).
+    pub wait_target: Option<&'static str>,
+    /// Remaining microseconds until the caller's wait deadline for
+    /// [`RuntimeTelemetryEventKind::HeadroomDrainWait`], or `None` when unbounded
+    /// or not applicable.
+    pub wait_deadline_remaining_micros: Option<u64>,
 }
 
 pub trait RuntimeTelemetrySink: Debug + Send + Sync {
@@ -1428,6 +1437,8 @@ impl RuntimeGovernor {
                 admission_code: None,
                 retryable: None,
                 elapsed_micros: 0,
+                wait_target: None,
+                wait_deadline_remaining_micros: None,
             }),
             Err(error) => self.inner.record(RuntimeTelemetryEvent {
                 kind: RuntimeTelemetryEventKind::AdmissionRejected,
@@ -1436,6 +1447,8 @@ impl RuntimeGovernor {
                 admission_code: Some(error.code),
                 retryable: Some(error.retryable),
                 elapsed_micros: 0,
+                wait_target: None,
+                wait_deadline_remaining_micros: None,
             }),
         }
         Some(result)
@@ -1616,6 +1629,8 @@ impl RuntimeGovernor {
             admission_code: Some(code),
             retryable: Some(true),
             elapsed_micros,
+            wait_target: None,
+            wait_deadline_remaining_micros: None,
         });
     }
 
@@ -1647,6 +1662,8 @@ impl RuntimeGovernor {
             admission_code: None,
             retryable: None,
             elapsed_micros: 0,
+            wait_target: None,
+            wait_deadline_remaining_micros: None,
         });
     }
 
@@ -1720,6 +1737,8 @@ impl RuntimeGovernor {
                 admission_code: None,
                 retryable: None,
                 elapsed_micros: 0,
+                wait_target: None,
+                wait_deadline_remaining_micros: None,
             });
             if let Some(next) = next {
                 next.notify();
@@ -1932,6 +1951,8 @@ impl RuntimePermit {
             admission_code: None,
             retryable: None,
             elapsed_micros: 0,
+            wait_target: None,
+            wait_deadline_remaining_micros: None,
         });
         self.released = true;
     }
@@ -2256,8 +2277,7 @@ fn admission_queue_error(
         return waiter
             .map(|_| admission_error_value(RuntimeAdmissionCode::QueuedAhead, 1, 0, false));
     }
-    let Some((selected_index, aged_background)) =
-        selected_admission_waiter(&state.admission_waiters, Instant::now())
+    let Some((selected_index, aged_background)) = selected_admission_waiter(state, Instant::now())
     else {
         return waiter
             .map(|_| admission_error_value(RuntimeAdmissionCode::QueuedAhead, 1, 0, false));
@@ -2302,7 +2322,9 @@ fn admission_queue_error(
             // so a queue cannot stall unrelated work its own head depends on.
             let foreground_preempts_background = rank == RuntimeWorkPriority::Foreground
                 && selected.rank == RuntimeWorkPriority::Background
-                && (!aged_background || state.foreground_preempts_queued_background);
+                && (!aged_background
+                    || state.foreground_preempts_queued_background
+                    || waiter_blocked_on_background_pool(state, selected));
             // Once the selected waiter has aged past `BACKGROUND_ADMISSION_AGING`,
             // block non-maintenance immediate requests that would leave it short
             // of any shared resource so two complementary streams cannot alternate
@@ -2487,15 +2509,41 @@ fn selected_admission_signal_if_waiting(
     selected_admission_signal(state, Instant::now())
 }
 
+/// Whether a Background-ranked waiter is currently blocked by a
+/// Background-only pool limit (`background_task_limit` or Background
+/// task-scoped I/O). Blocking Foreground work cannot unblock such a waiter
+/// while the active Background holder keeps running (#2142).
+fn waiter_blocked_on_background_pool(
+    state: &RuntimeGovernorState,
+    waiter: &RuntimeAdmissionQueueEntry,
+) -> bool {
+    let Some(req) = waiter.last_request else {
+        return false;
+    };
+    if waiter.rank != RuntimeWorkPriority::Background
+        || req.priority != RuntimeWorkPriority::Background
+    {
+        return false;
+    }
+    let bg_task_full = state.active_background_tasks >= state.limits.background_task_limit.get();
+    let bg_io_full = req.io_reservation_scope == RuntimeIoReservationScope::Task
+        && req.io_slots > 0
+        && state
+            .active_background_io_slots
+            .saturating_add(req.io_slots)
+            > state.limits.background_io_depth.get();
+    bg_task_full || bg_io_full
+}
+
 /// Selects the waiter whose turn it is.
 ///
 /// Interactive Foreground work goes ahead of younger ordinary Foreground work.
 /// An aged ordinary waiter may pass once, then a waiting interactive request
-/// gets its turn. Aged Background work retains its existing bounded preference.
-fn selected_admission_waiter(
-    waiters: &VecDeque<RuntimeAdmissionQueueEntry>,
-    now: Instant,
-) -> Option<(usize, bool)> {
+/// gets its turn. Aged Background work retains its existing bounded preference
+/// unless a Foreground waiter is queued and the Background waiter is blocked on
+/// a Background-only pool limit (#2142).
+fn selected_admission_waiter(state: &RuntimeGovernorState, now: Instant) -> Option<(usize, bool)> {
+    let waiters = &state.admission_waiters;
     let foreground = waiters
         .iter()
         .position(|waiter| waiter.rank == RuntimeWorkPriority::Foreground);
@@ -2504,6 +2552,7 @@ fn selected_admission_waiter(
         && let Some(index) = waiters.iter().position(|waiter| {
             waiter.rank == RuntimeWorkPriority::Background
                 && now.saturating_duration_since(waiter.enqueued_at) >= BACKGROUND_ADMISSION_AGING
+                && !(foreground.is_some() && waiter_blocked_on_background_pool(state, waiter))
         })
     {
         return Some((index, true));
@@ -2553,7 +2602,7 @@ fn selected_admission_signal(
     state: &RuntimeGovernorState,
     now: Instant,
 ) -> Option<Arc<RuntimeAdmissionSignal>> {
-    selected_admission_waiter(&state.admission_waiters, now)
+    selected_admission_waiter(state, now)
         .map(|(index, _)| Arc::clone(&state.admission_waiters[index].signal))
 }
 

@@ -27,7 +27,8 @@ use crate::error::{HawDBError, Result};
 use hawdb_core::{RuntimeMemoryError, RuntimeTaskContext};
 use hawdb_qos::{
     RuntimeAdmissionCode, RuntimeAdmissionError, RuntimeAdmissionWaitError, RuntimeGovernor,
-    RuntimeMaintenanceWork, RuntimeWorkRequest,
+    RuntimeMaintenanceWork, RuntimeTelemetryEvent, RuntimeTelemetryEventKind, RuntimeTelemetrySink,
+    RuntimeWorkKind, RuntimeWorkPriority, RuntimeWorkRequest,
 };
 use hawdb_scheduler::{Priority, Scheduler, SchedulerConfig, SchedulerError, TaskKey};
 use hawdb_storage::background::{
@@ -240,7 +241,7 @@ impl OwnerProgress {
 #[derive(Debug)]
 pub(super) struct Source {
     store: Box<GraphStore>,
-    catalog: Catalog,
+    catalog: Box<Catalog>,
     planned_memory: Option<(CheckpointSourceIdentity, u64)>,
     preparing: Option<Preparing>,
     #[cfg(all(test, feature = "background-maintenance", not(target_arch = "wasm32")))]
@@ -262,7 +263,7 @@ impl Source {
     fn capture(store: &GraphStore, catalog: &Catalog) -> Self {
         Self {
             store: Box::new(store.checkpoint_source()),
-            catalog: catalog.clone(),
+            catalog: Box::new(catalog.clone()),
             planned_memory: None,
             preparing: None,
             #[cfg(all(test, feature = "background-maintenance", not(target_arch = "wasm32")))]
@@ -424,6 +425,9 @@ pub(super) struct State {
     /// Replaces `CAPACITY_WAIT_TOTAL_LIMIT` (#2163).
     #[cfg(test)]
     capacity_wait_total_for_test: Option<Duration>,
+    /// Replaces `UNBOUNDED_DRAIN_RECHECK` (#2108).
+    #[cfg(test)]
+    drain_recheck_interval_for_test: Option<Duration>,
     /// The owner admission's memory report at the latest completion.
     #[cfg(test)]
     completed_memory_report: Option<hawdb_qos::RuntimeMaintenanceMemoryReport>,
@@ -433,6 +437,7 @@ pub(super) struct State {
 pub(super) struct Control {
     #[cfg(test)]
     frontend_clock: Mutex<Option<Instant>>,
+    telemetry: Mutex<Option<Arc<dyn RuntimeTelemetrySink>>>,
     work_progress: Arc<AtomicU64>,
     /// Oversized canonical records met by this owner's checkpoints (#2081).
     oversized_records: Arc<hawdb_storage::background::CheckpointOversizedRecordLog>,
@@ -453,7 +458,9 @@ pub(super) struct Control {
 /// caller's task. Its cancellation or deadline stops any wait with its own
 /// typed `RuntimeTaskStopped`, never `BranchBusy`; its wait deadline
 /// ([`RuntimeTaskContext::wait_deadline`]) also shortens the bounded
-/// capacity waits when it is earlier than their own limit (#1933).
+/// capacity waits when it is earlier than their own limit (#1933), and
+/// bounds non-capacity publication fences alongside the default
+/// [`HEADROOM_DRAIN_WAIT_LIMIT`] (#2104).
 #[derive(Clone, Copy, Default)]
 pub(super) struct FrontendWait<'a> {
     task: Option<&'a RuntimeTaskContext>,
@@ -479,6 +486,14 @@ impl<'a> FrontendWait<'a> {
 
     fn task_deadline(&self) -> Option<hawdb_core::time::Instant> {
         self.task.and_then(RuntimeTaskContext::deadline)
+    }
+
+    fn is_unbounded(&self) -> bool {
+        matches!(
+            self.task
+                .and_then(RuntimeTaskContext::explicit_admission_wait),
+            Some(hawdb_core::RuntimeAdmissionWait::Unbounded)
+        )
     }
 
     /// Registers `control` to be woken when the caller's task is cancelled,
@@ -618,6 +633,25 @@ impl<'a> HeadroomDrainWait<'a> {
 /// notifies it.
 const UNBOUNDED_DRAIN_RECHECK: Duration = Duration::from_secs(30);
 
+fn headroom_drain_wait_target(state: &State, backoff_active: bool) -> &'static str {
+    if state.suspensions > 0 {
+        "suspended"
+    } else if backoff_active {
+        "deferred_backoff"
+    } else {
+        match state.phase {
+            Phase::Idle => "idle",
+            Phase::Preparing => "preparing",
+            Phase::Draining => "draining",
+            Phase::Finalizing => "finalizing",
+            Phase::Discarding => "discarding",
+            Phase::Handoff => "handoff",
+            Phase::Retiring => "retiring",
+            Phase::Releasing => "releasing",
+        }
+    }
+}
+
 enum SourceRefresh {
     Current,
     Captured(Option<Box<Source>>),
@@ -668,6 +702,15 @@ impl Control {
     #[cfg(all(test, feature = "background-maintenance", not(target_arch = "wasm32")))]
     pub(super) fn suspensions_for_test(&self) -> usize {
         self.lock().unwrap().suspensions
+    }
+
+    /// Attaches or clears the host telemetry sink used for drain-wait progress
+    /// events (#2108), independent of whether a `RuntimeGovernor` is set.
+    pub(super) fn set_telemetry_sink(&self, telemetry: Option<Arc<dyn RuntimeTelemetrySink>>) {
+        *self
+            .telemetry
+            .lock()
+            .unwrap_or_else(|error| error.into_inner()) = telemetry;
     }
 
     pub(super) fn attach_frontend(&self, runtime: &Arc<super::runtime_cell::SharedBranchRuntime>) {
@@ -863,6 +906,18 @@ impl Control {
             if state.attempts_started != attempts && backoff.is_none() && state.suspensions == 0 {
                 return Ok(());
             }
+            let recheck = {
+                #[cfg(test)]
+                {
+                    state
+                        .drain_recheck_interval_for_test
+                        .unwrap_or(UNBOUNDED_DRAIN_RECHECK)
+                }
+                #[cfg(not(test))]
+                {
+                    UNBOUNDED_DRAIN_RECHECK
+                }
+            };
             let remaining = match bound {
                 Some(bound) => {
                     let remaining =
@@ -870,10 +925,10 @@ impl Control {
                     if remaining.is_zero() {
                         return Err(drain.busy());
                     }
-                    remaining
+                    remaining.min(recheck)
                 }
                 // Re-check the owner's stall even when nothing notifies.
-                None => UNBOUNDED_DRAIN_RECHECK,
+                None => recheck,
             };
             #[cfg(test)]
             let backoff = if self
@@ -888,12 +943,82 @@ impl Control {
                 backoff
             };
             let timeout = backoff.map_or(remaining, |backoff| backoff.min(remaining));
-            state = self
+            let (next_state, wait_result) = self
                 .changed
                 .wait_timeout(state, timeout)
-                .map_err(|_| Self::poisoned())?
-                .0;
+                .map_err(|_| Self::poisoned())?;
+            state = next_state;
+            if wait_result.timed_out()
+                && let Some((sink, event)) =
+                    self.headroom_drain_wait_telemetry(&state, (completed, attempts), bound, drain)
+            {
+                // Never invoke host telemetry callbacks while holding the
+                // owner mutex (#2108).
+                drop(state);
+                sink.record_runtime(event);
+                state = self.lock()?;
+            }
         }
+    }
+
+    /// Builds a [`RuntimeTelemetryEventKind::HeadroomDrainWait`] event when a
+    /// recheck interval elapsed and the wait is still continuing (#2108).
+    /// Returns `None` if no sink is configured or the wait is about to exit.
+    fn headroom_drain_wait_telemetry(
+        &self,
+        state: &State,
+        (completed, attempts): (u64, u64),
+        bound: Option<hawdb_core::time::Instant>,
+        drain: &HeadroomDrainWait<'_>,
+    ) -> Option<(Arc<dyn RuntimeTelemetrySink>, RuntimeTelemetryEvent)> {
+        if drain.wait.check().is_err()
+            || self.failed.load(Ordering::Acquire)
+            || (bound.is_none() && state.memory_stall.stalled_since.is_some())
+            || !state.enabled
+            || state.stopping
+            || state.report.completed_checkpoints != completed
+        {
+            return None;
+        }
+        let now = self.frontend_now();
+        let backoff_active = state.memory_stall.retry_at.is_some_and(|at| at > now);
+        if state.attempts_started != attempts && !backoff_active && state.suspensions == 0 {
+            return None;
+        }
+        let deadline_remaining_micros = match bound {
+            Some(bound) => {
+                let remaining = bound.saturating_duration_since(hawdb_core::time::Instant::now());
+                if remaining.is_zero() {
+                    return None;
+                }
+                Some(remaining.as_micros().min(u128::from(u64::MAX)) as u64)
+            }
+            None => None,
+        };
+        let sink = self
+            .telemetry
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .clone()?;
+        let elapsed_micros = drain
+            .waited()
+            .unwrap_or_default()
+            .as_micros()
+            .min(u128::from(u64::MAX)) as u64;
+        let wait_target = headroom_drain_wait_target(state, backoff_active);
+        Some((
+            sink,
+            RuntimeTelemetryEvent {
+                kind: RuntimeTelemetryEventKind::HeadroomDrainWait,
+                priority: Some(RuntimeWorkPriority::Foreground),
+                work_kind: Some(RuntimeWorkKind::Mutation),
+                admission_code: None,
+                retryable: Some(true),
+                elapsed_micros,
+                wait_target: Some(wait_target),
+                wait_deadline_remaining_micros: deadline_remaining_micros,
+            },
+        ))
     }
 
     /// Whether a live-overlay headroom shortfall can be resolved by waiting:
@@ -956,6 +1081,15 @@ impl Control {
         // Real time, unlike the policy clock: when the bounded capacity wait
         // began, for the `waited` of its busy result.
         let mut capacity_started = None;
+        // Real time, unlike the policy clock: when a non-capacity publication
+        // fence wait began and its default bound (#2104), aligned with
+        // `HeadroomDrainWait` (caller wait deadline, unbounded only when
+        // explicitly requested without a task deadline, else
+        // `HEADROOM_DRAIN_WAIT_LIMIT`).
+        let mut fence_started = None;
+        let mut fence_deadline = None;
+        let mut fence_progress = None;
+        let mut fence_total_deadline = None;
         let caller_deadline = wait.caller_deadline();
         let task_deadline = wait.task_deadline();
         // Expires a bounded capacity wait at the caller's own earlier
@@ -1139,6 +1273,61 @@ impl Control {
                 }
                 break;
             }
+            let waits_for_fence = must_fence && !waits_for_capacity && rearm_remaining.is_none();
+            let mut fence_remaining = None;
+            let fence_limit = if waits_for_fence {
+                let started = *fence_started.get_or_insert_with(hawdb_core::time::Instant::now);
+                let limit = wait.bound.or(caller_deadline).or_else(|| {
+                    (!wait.is_unbounded()).then(|| {
+                        // A liveness bound, matching capacity fences (#2163):
+                        // while the owner advances `work_progress` during an
+                        // active drain/publication, renew the default 5 s
+                        // window up to `capacity_wait_total_limit`. A stalled
+                        // drain still exits after `HEADROOM_DRAIN_WAIT_LIMIT`.
+                        let now = hawdb_core::time::Instant::now();
+                        let progress = self.work_progress.load(Ordering::Acquire);
+                        let total = *fence_total_deadline.get_or_insert_with(|| {
+                            started
+                                .checked_add(capacity_wait_total_limit(&state))
+                                .unwrap_or(started)
+                        });
+                        let renewed_limit = || {
+                            now.checked_add(HEADROOM_DRAIN_WAIT_LIMIT)
+                                .unwrap_or(now)
+                                .min(total)
+                        };
+                        match fence_progress {
+                            Some(observed) if observed != progress => {
+                                fence_deadline = Some(renewed_limit());
+                            }
+                            _ => {}
+                        }
+                        fence_progress = Some(progress);
+                        let deadline = *fence_deadline.get_or_insert_with(renewed_limit);
+                        fence_remaining = Some(
+                            deadline
+                                .saturating_duration_since(now)
+                                .min(CAPACITY_PROGRESS_POLL),
+                        );
+                        deadline
+                    })
+                });
+                if let Some(limit) = limit
+                    && hawdb_core::time::Instant::now() >= limit
+                {
+                    self.ensure_healthy()?;
+                    // A task's own deadline reports `RuntimeTaskStopped`, not
+                    // `BranchBusy`.
+                    wait.check()?;
+                    return Err(HawDBError::branch_busy_after(
+                        AUTOMATIC_CHECKPOINT_CAPACITY,
+                        Some(started.elapsed()),
+                    ));
+                }
+                limit
+            } else {
+                None
+            };
             if !notified_owner {
                 // Entering pressure backoff requests an attempt immediately.
                 // The owner and this predicate share the mutex, so the wake
@@ -1151,7 +1340,7 @@ impl Control {
                 let _ = probe.send(state.phase);
             }
             let timeout = if must_fence {
-                capacity_remaining.or(rearm_remaining)
+                capacity_remaining.or(rearm_remaining).or(fence_remaining)
             } else {
                 preparation_remaining
             };
@@ -1170,14 +1359,18 @@ impl Control {
             };
             // The caller's deadlines are real time, even under a frozen
             // policy clock: a capacity or re-arm wait ends at its wait
-            // deadline, and every other fence at its task deadline, where the
-            // check above stops it.
-            let caller_limit =
-                if must_fence && (capacity_remaining.is_some() || rearm_remaining.is_some()) {
+            // deadline, a non-capacity publication fence ends at `fence_limit`
+            // (aligned with `HeadroomDrainWait`, #2104), and every other wait
+            // at its task deadline, where the check above stops it.
+            let caller_limit = if must_fence {
+                if capacity_remaining.is_some() || rearm_remaining.is_some() {
                     caller_deadline
                 } else {
-                    task_deadline
-                };
+                    fence_limit
+                }
+            } else {
+                task_deadline
+            };
             let caller_limit = match (caller_limit, wait.bound) {
                 (Some(limit), Some(bound)) => Some(limit.min(bound)),
                 (limit, bound) => limit.or(bound),
@@ -1334,16 +1527,20 @@ impl Control {
         // refusal path (#2124). A store refused before it is offered is
         // released here.
         let mut selected_store = selected.store;
-        let (old, reclamation) = match selected_store
-            .checkpoint_reclamation_context()
-            .inspect_err(|_| {
+        let reclamation = match selected_store.checkpoint_reclamation_context() {
+            Ok(context) => Box::new(context),
+            Err(error) => {
                 selected_store.release_decoded_checkpoint_charges();
-            })
-            .and_then(|context| {
-                store
-                    .adopt_selected_checkpoint(*selected_store, selected.expected)
-                    .map(|old| (Box::new(old), Box::new(context)))
-            }) {
+                state.phase = Phase::Idle;
+                state.stopping = true;
+                state.report.waiting_for_handoff = false;
+                state.report.failed_attempts += 1;
+                self.failed.store(true, Ordering::Release);
+                self.notify_all();
+                return Err(error);
+            }
+        };
+        let old = match store.adopt_selected_checkpoint_boxed(selected_store, selected.expected) {
             Ok(value) => value,
             Err(error) => {
                 state.phase = Phase::Idle;
@@ -1764,42 +1961,11 @@ impl Owner {
         if let Some(worker) = self.worker.take() {
             let _ = worker.join();
         }
-        let owned = {
-            let mut state = self
-                .control
-                .state
-                .lock()
-                .unwrap_or_else(|error| error.into_inner());
-            let selected = state.selected.take();
-            self.control.handoff_ready.store(false, Ordering::Release);
-            if selected.is_some() {
-                // Disk authority has moved, but the old frontend has not
-                // adopted it. Discarding this handoff must fail closed.
-                self.control.failed.store(true, Ordering::Release);
-            }
-            let owned = (
-                state.latest.take(),
-                state.pending.take(),
-                selected,
-                state.retired.take(),
-                state.task.take(),
-            );
-            state.phase = Phase::Discarding;
-            state.report.preparing = false;
-            state.report.waiting_for_handoff = false;
-            self.control.notify_all();
-            owned
-        };
+        let owned = self.take_stopped_resources();
         // Joining the worker is insufficient when observers retain Control.
         // Release COW snapshots, open locks and builders outside the gate;
         // Selected/Retired retain admission until their storage is destroyed.
-        let mut owned = owned;
-        if let Some(selected) = &mut owned.2 {
-            // A discarded handoff never serves its tail: release the decoded
-            // tail's governor charge even if a reader still shares it (#2124).
-            selected.store.release_decoded_checkpoint_charges();
-        }
-        drop(owned);
+        Self::discard_stopped_resources(owned);
         let mut state = self
             .control
             .state
@@ -1808,6 +1974,56 @@ impl Owner {
         state.phase = Phase::Idle;
         self.control.notify_all();
     }
+
+    #[inline(never)]
+    fn take_stopped_resources(&mut self) -> Box<StoppedOwnerResources> {
+        let mut state = self
+            .control
+            .state
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let selected = state.selected.take();
+        self.control.handoff_ready.store(false, Ordering::Release);
+        if selected.is_some() {
+            // Disk authority has moved, but the old frontend has not
+            // adopted it. Discarding this handoff must fail closed.
+            self.control.failed.store(true, Ordering::Release);
+        }
+        let owned = Box::new(StoppedOwnerResources {
+            latest: state.latest.take().map(Box::new),
+            pending: state.pending.take().map(Box::new),
+            selected: selected.map(Box::new),
+            retired: state.retired.take().map(Box::new),
+            task: state.task.take().map(Box::new),
+        });
+        state.phase = Phase::Discarding;
+        state.report.preparing = false;
+        state.report.waiting_for_handoff = false;
+        self.control.notify_all();
+        owned
+    }
+
+    #[inline(never)]
+    fn discard_stopped_resources(mut owned: Box<StoppedOwnerResources>) {
+        if let Some(selected) = owned.selected.as_mut() {
+            // A discarded handoff never serves its tail: release the decoded
+            // tail's governor charge even if a reader still shares it (#2124).
+            selected.store.release_decoded_checkpoint_charges();
+        }
+        drop(owned);
+    }
+}
+
+struct StoppedOwnerResources {
+    #[allow(dead_code)]
+    latest: Option<Box<Source>>,
+    #[allow(dead_code)]
+    pending: Option<Box<Pending>>,
+    selected: Option<Box<Selected>>,
+    #[allow(dead_code)]
+    retired: Option<Box<Retired>>,
+    #[allow(dead_code)]
+    task: Option<Box<RuntimeTaskContext>>,
 }
 
 impl Drop for Owner {

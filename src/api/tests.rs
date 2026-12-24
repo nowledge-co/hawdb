@@ -2846,6 +2846,63 @@ fn unique_test_dir(name: &str) -> std::path::PathBuf {
     std::env::temp_dir().join(format!("hawdb_{name}_{nanos}"))
 }
 
+/// Drop-guarded temporary directory removed on normal return and panic unwind (#2126).
+struct TestDir(std::path::PathBuf);
+
+impl TestDir {
+    fn new(name: &str) -> Self {
+        Self(unique_test_dir(name))
+    }
+
+    fn path(&self) -> &std::path::Path {
+        &self.0
+    }
+}
+
+impl std::ops::Deref for TestDir {
+    type Target = std::path::Path;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl AsRef<std::path::Path> for TestDir {
+    fn as_ref(&self) -> &std::path::Path {
+        &self.0
+    }
+}
+
+impl Drop for TestDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+#[test]
+fn test_dir_removes_directory_on_drop_and_panic() {
+    let normal_path = {
+        let dir = TestDir::new("test_dir_drop_guard");
+        std::fs::create_dir_all(dir.path()).unwrap();
+        std::fs::write(dir.join("marker"), b"ok").unwrap();
+        assert!(dir.exists());
+        dir.path().to_path_buf()
+    };
+    assert!(!normal_path.exists());
+
+    let panic_path = std::sync::Mutex::new(None);
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let dir = TestDir::new("test_dir_panic_guard");
+        std::fs::create_dir_all(dir.path()).unwrap();
+        std::fs::write(dir.join("marker"), b"panic").unwrap();
+        *panic_path.lock().unwrap() = Some(dir.path().to_path_buf());
+        panic!("simulated test failure");
+    }));
+    assert!(result.is_err());
+    let panic_path = panic_path.into_inner().unwrap().unwrap();
+    assert!(!panic_path.exists());
+}
+
 fn active_wal_path(path: impl AsRef<std::path::Path>) -> std::path::PathBuf {
     let root = path.as_ref();
     if let Some(directory) = test_main_branch_directory(root) {

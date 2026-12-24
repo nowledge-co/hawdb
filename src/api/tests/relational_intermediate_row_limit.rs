@@ -52,7 +52,8 @@ fn content_database(
     (residency, index): (StorageResidencyMode, RelationalIndexMode),
     max_read_result_rows: Option<usize>,
     max_read_intermediate_rows: Option<usize>,
-) -> Database {
+) -> (Database, TestDir) {
+    let dir = TestDir::new(name);
     let config = DatabaseConfig {
         storage_residency_mode: residency,
         relational_index_mode: index,
@@ -61,7 +62,7 @@ fn content_database(
         max_read_intermediate_rows,
         ..Default::default()
     };
-    let mut db = Database::open_with_config(unique_test_dir(name), config).unwrap();
+    let mut db = Database::open_with_config(&dir, config).unwrap();
     db.query_sql("CREATE TABLE content_rows (id BIGINT PRIMARY KEY, content TEXT NOT NULL)")
         .unwrap();
     for start in (0..ROWS).step_by(BATCH as usize) {
@@ -77,7 +78,7 @@ fn content_database(
         ))
         .unwrap();
     }
-    db
+    (db, dir)
 }
 
 fn expected_aggregate() -> Vec<Row> {
@@ -114,7 +115,8 @@ fn default_intermediate_limit_inherits_the_result_limit() {
     // The regression guard for unchanged hosts: only the result ceiling is
     // set, and a one-row aggregate over more rows is still refused.
     for mode in modes() {
-        let mut db = content_database("intermediate_default", mode, Some(RESULT_ROWS), None);
+        let (mut db, _dir) =
+            content_database("intermediate_default", mode, Some(RESULT_ROWS), None);
         assert_eq!(db.config().max_read_intermediate_rows, None);
         assert_eq!(db.config().read_intermediate_row_limit(), Some(RESULT_ROWS));
         assert_scan_refusal(&db.query_sql(AGGREGATE).unwrap_err(), RESULT_ROWS, mode);
@@ -137,7 +139,8 @@ fn default_intermediate_limit_inherits_the_result_limit() {
 #[test]
 fn raised_intermediate_limit_admits_the_aggregate_but_output_stays_capped() {
     for mode in modes() {
-        let mut db = content_database("intermediate_raised", mode, Some(RESULT_ROWS), Some(10_000));
+        let (mut db, _dir) =
+            content_database("intermediate_raised", mode, Some(RESULT_ROWS), Some(10_000));
         assert_eq!(db.query_sql(AGGREGATE).unwrap().rows, expected_aggregate());
         // A session ceiling lowers returned rows, never the scan bound.
         {
@@ -176,10 +179,11 @@ fn raised_intermediate_limit_admits_the_aggregate_but_output_stays_capped() {
 #[test]
 fn explicit_intermediate_limit_bounds_scans_without_a_result_limit() {
     for mode in modes() {
-        let mut db = content_database("intermediate_explicit", mode, None, Some(500));
+        let (mut db, _dir) = content_database("intermediate_explicit", mode, None, Some(500));
         assert_scan_refusal(&db.query_sql(AGGREGATE).unwrap_err(), 500, mode);
         // Zero removes only the intermediate ceiling.
-        let mut unbounded = content_database("intermediate_zero", mode, Some(1), Some(0));
+        let (mut unbounded, _unbounded_dir) =
+            content_database("intermediate_zero", mode, Some(1), Some(0));
         assert_eq!(unbounded.config().read_intermediate_row_limit(), None);
         assert_eq!(
             unbounded.query_sql(AGGREGATE).unwrap().rows,

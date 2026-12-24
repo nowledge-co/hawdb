@@ -86,6 +86,10 @@ impl SearchOutOfCoreGenerationUpdate {
         }
 
         let source_graph_commit_epoch_before = reader.source_graph_commit_epoch();
+        crate::validate_delta_source_epoch(
+            source_graph_commit_epoch_before,
+            delta.source_graph_commit_epoch,
+        )?;
         let source_graph_commit_epoch_after = delta
             .source_graph_commit_epoch
             .or(source_graph_commit_epoch_before);

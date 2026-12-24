@@ -621,32 +621,76 @@ pub const CATALOG_METADATA_LOCK_WAIT: std::time::Duration =
 /// it, backing off from 1 ms up to this interval.
 const CATALOG_METADATA_LOCK_POLL_MAX: std::time::Duration = std::time::Duration::from_millis(20);
 
+#[derive(Clone)]
+struct CatalogLockWaitScope {
+    task: Option<hawdb_core::RuntimeTaskContext>,
+    /// Shared across one operation so multiple lock acquisitions consume one
+    /// wait budget instead of resetting to a fresh 5 s wait each time (#2105).
+    /// Lazily initialized on the first contention when the caller set no
+    /// explicit `wait_deadline`, so uncontended work before the lock does not
+    /// burn the default wait budget.
+    deadline: std::rc::Rc<std::cell::Cell<Option<hawdb_core::time::Instant>>>,
+}
+
 thread_local! {
-    static CATALOG_LOCK_TASK: std::cell::RefCell<Option<hawdb_core::RuntimeTaskContext>> =
+    static CATALOG_LOCK_SCOPE: std::cell::RefCell<Option<CatalogLockWaitScope>> =
         const { std::cell::RefCell::new(None) };
 }
 
 /// Runs `operation` with `task` bounding every wait for the branch catalog
-/// metadata lock on this thread (#2072).
+/// metadata lock on this thread (#2072, #2105).
 ///
 /// A registry operation that finds the lock held waits for it until the
 /// task's wait deadline ([`hawdb_core::RuntimeTaskContext::wait_deadline`]),
-/// or [`CATALOG_METADATA_LOCK_WAIT`] when the caller set none, and then
-/// returns the retryable `BranchBusy { resource: "branch catalog metadata",
-/// waited }`. A task cancelled or past its deadline while waiting gets its
-/// own `RuntimeTaskStopped`. Outside such a scope the default bound applies.
+/// or [`CATALOG_METADATA_LOCK_WAIT`] from the first contended wait when the
+/// caller set none, and then returns the retryable `BranchBusy { resource:
+/// "branch catalog metadata", waited }`. Multiple lock acquisitions inside
+/// one scope share a single deadline; a nested scope can tighten the deadline
+/// but never extend it. A task cancelled or past its deadline while waiting
+/// gets its own `RuntimeTaskStopped`. Outside such a scope the default bound
+/// applies.
 pub fn with_catalog_lock_wait<T>(
     task: Option<&hawdb_core::RuntimeTaskContext>,
     operation: impl FnOnce() -> T,
 ) -> T {
-    struct Restore(Option<hawdb_core::RuntimeTaskContext>);
+    struct Restore(Option<CatalogLockWaitScope>);
     impl Drop for Restore {
         fn drop(&mut self) {
             let previous = self.0.take();
-            CATALOG_LOCK_TASK.with(|task| *task.borrow_mut() = previous);
+            CATALOG_LOCK_SCOPE.with(|scope| *scope.borrow_mut() = previous);
         }
     }
-    let _restore = Restore(CATALOG_LOCK_TASK.with(|scoped| scoped.replace(task.cloned())));
+    let previous = CATALOG_LOCK_SCOPE.with(|cell| {
+        let mut guard = cell.borrow_mut();
+        let previous = guard.clone();
+        let next = match (&previous, task) {
+            (Some(outer), None) => outer.clone(),
+            (Some(outer), Some(task)) => {
+                let deadline = match (outer.deadline.get(), task.wait_deadline()) {
+                    (Some(outer_deadline), Some(inner_deadline)) => std::rc::Rc::new(
+                        std::cell::Cell::new(Some(outer_deadline.min(inner_deadline))),
+                    ),
+                    (None, Some(inner_deadline)) => {
+                        std::rc::Rc::new(std::cell::Cell::new(Some(inner_deadline)))
+                    }
+                    (_, None) => std::rc::Rc::clone(&outer.deadline),
+                };
+                CatalogLockWaitScope {
+                    task: Some(task.clone()),
+                    deadline,
+                }
+            }
+            (None, task) => CatalogLockWaitScope {
+                task: task.cloned(),
+                deadline: std::rc::Rc::new(std::cell::Cell::new(
+                    task.and_then(hawdb_core::RuntimeTaskContext::wait_deadline),
+                )),
+            },
+        };
+        *guard = Some(next);
+        previous
+    });
+    let _restore = Restore(previous);
     operation()
 }
 
@@ -670,7 +714,8 @@ fn acquire_catalog_metadata_waiting_with<T>(
     _branches: &SourceDirectory,
     mut try_acquire: impl FnMut() -> io::Result<T>,
 ) -> Result<T> {
-    let task = CATALOG_LOCK_TASK.with(|task| task.borrow().clone());
+    let scope = CATALOG_LOCK_SCOPE.with(|scope| scope.borrow().clone());
+    let task = scope.as_ref().and_then(|scope| scope.task.clone());
     let stopped = |task: &Option<hawdb_core::RuntimeTaskContext>| {
         task.as_ref().map_or(Ok(()), |task| {
             task.checkpoint().map_err(HawDBError::RuntimeTaskStopped)
@@ -687,10 +732,14 @@ fn acquire_catalog_metadata_waiting_with<T>(
         }
         let now = hawdb_core::time::Instant::now();
         let (started, deadline) = *bound.get_or_insert_with(|| {
-            let deadline = task
-                .as_ref()
-                .and_then(hawdb_core::RuntimeTaskContext::wait_deadline)
-                .unwrap_or_else(|| now.checked_add(CATALOG_METADATA_LOCK_WAIT).unwrap_or(now));
+            let shared_deadline = scope.as_ref().and_then(|scope| scope.deadline.get());
+            let deadline = shared_deadline.unwrap_or_else(|| {
+                let deadline = now.checked_add(CATALOG_METADATA_LOCK_WAIT).unwrap_or(now);
+                if let Some(scope) = &scope {
+                    scope.deadline.set(Some(deadline));
+                }
+                deadline
+            });
             (now, deadline)
         });
         stopped(&task)?;
