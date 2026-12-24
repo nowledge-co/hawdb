@@ -75,7 +75,7 @@ fn expected_after_main_transitions(expected: &serde_json::Value) -> &serde_json:
     use std::collections::BTreeMap;
     use std::sync::OnceLock;
     type TransitionMap = BTreeMap<(String, String), serde_json::Value>;
-    static TRANSITIONS: OnceLock<[TransitionMap; 13]> = OnceLock::new();
+    static TRANSITIONS: OnceLock<[TransitionMap; 14]> = OnceLock::new();
     // Keep each earlier oracle immutable. Main #1411 changes row bindings and
     // read-only UNWIND; #1403 expands ORDER BY and changes aggregate sort ASTs.
     // #1382 adds temporal syntax and generic scalar/postfix behavior. Every
@@ -120,6 +120,9 @@ fn expected_after_main_transitions(expected: &serde_json::Value) -> &serde_json:
             ),
             include_str!(
                 "../../../fixtures/migration_main_2147_nested_aggregates_peg_baseline_v1.jsonl"
+            ),
+            include_str!(
+                "../../../fixtures/migration_main_2151_boolean_predicate_exprs_peg_baseline_v1.jsonl"
             ),
         ]
         .map(|fixture| {
