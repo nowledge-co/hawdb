@@ -86,11 +86,12 @@ pub struct RelationshipEndpoints<'a> {
 ///
 /// Fails closed when neither `properties["id"]` nor `stable_id` yields a
 /// non-empty scalar/temporal external identifier (never falls back to
-/// ephemeral physical [`RelId`]). Note: changefeed capture and
+/// ephemeral physical [`RelId`]). Changefeed capture and
 /// [`DatabaseReadTransaction::rebind_relationship_search_hits`] resolve
-/// relationships by `properties["id"]`; documents keyed solely by an
-/// external `stable_id` require host-side reverse mapping for incremental
-/// deletes and rebind.
+/// relationships by `properties["id"]` and fall back to persisted
+/// `StoreStableIdMapping` relationship `stable_id`s; documents keyed solely by
+/// an unpersisted host-only `stable_id` still require host-side reverse
+/// mapping for incremental deletes and rebind.
 pub fn build_relationship_search_document(
     rel_type: &str,
     properties: &BTreeMap<String, Value>,

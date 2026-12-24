@@ -3003,11 +3003,13 @@ impl GraphStore {
     pub fn set_max_search_projection_change_log_entries(&mut self, max_entries: Option<usize>) {
         self.max_search_projection_change_log_entries = max_entries;
         self.trim_search_projection_graph_change_log();
+        self.trim_search_projection_relationship_change_log();
     }
 
     pub fn set_max_search_projection_change_log_bytes(&mut self, max_bytes: Option<usize>) {
         self.max_search_projection_change_log_bytes = max_bytes;
         self.trim_search_projection_graph_change_log();
+        self.trim_search_projection_relationship_change_log();
     }
 
     pub fn set_search_projection_primary_key_capture_limits(

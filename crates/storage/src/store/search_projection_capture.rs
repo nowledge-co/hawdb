@@ -966,7 +966,9 @@ impl RelationshipCollector<'_> {
                         self.upsert(*id)?;
                     }
                 }
-                WalOp::SetNodeProperty { id, property, .. } if property == "id" => {
+                WalOp::SetNodeProperty { id, property, .. }
+                    if matches!(property.as_str(), "id" | "name" | "canonical_name") =>
+                {
                     self.endpoint_relationships(*id)?;
                 }
                 WalOp::Batch(ops) => self.collect(ops, depth + 1)?,

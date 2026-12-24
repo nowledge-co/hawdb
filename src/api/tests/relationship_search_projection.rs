@@ -1459,6 +1459,13 @@ fn rel_doc_from_row(row: hawdb_executor::QueryRowRef<'_>) -> Option<SearchDocume
         Value::String(s) => Some(s.as_str()),
         _ => None,
     });
+    let src_name = row
+        .get("src_name")
+        .and_then(|v| match v {
+            Value::String(s) => Some(s.as_str()),
+            _ => None,
+        })
+        .unwrap_or("");
     let dst = row.get("dst").and_then(|v| match v {
         Value::String(s) => Some(s.as_str()),
         _ => None,
@@ -1476,7 +1483,7 @@ fn rel_doc_from_row(row: hawdb_executor::QueryRowRef<'_>) -> Option<SearchDocume
         },
         format!("works {role}"),
         format!(
-            "src={} dst={} role={role}",
+            "src={} src_name={src_name} dst={} role={role}",
             src.unwrap_or(""),
             dst.unwrap_or("")
         ),
@@ -1502,6 +1509,14 @@ fn rel_consumer_init(source: &mut DatabaseReadTransaction, index: &mut SearchInd
                 Value::String(s) => Some(s.as_str()),
                 _ => None,
             });
+        let src_name = src_node
+            .as_ref()
+            .and_then(|n| n.properties.get("name"))
+            .and_then(|v| match v {
+                Value::String(s) => Some(s.as_str()),
+                _ => None,
+            })
+            .unwrap_or("");
         let dst_id = dst_node
             .as_ref()
             .and_then(|n| n.properties.get("id"))
@@ -1528,7 +1543,7 @@ fn rel_consumer_init(source: &mut DatabaseReadTransaction, index: &mut SearchInd
             },
             format!("works {role}"),
             format!(
-                "src={} dst={} role={role}",
+                "src={} src_name={src_name} dst={} role={role}",
                 src_id.unwrap_or(""),
                 dst_id.unwrap_or("")
             ),
@@ -1547,7 +1562,7 @@ fn rel_consumer_delta(
     match input {
         crate::ProjectionMappingInput::GraphRelationship { rel_id, .. } => {
             let rows = ctx.query_with_params(
-                "MATCH (s)-[r:WORKS_AT]->(t) WHERE id(r) = $id RETURN s.id AS src, t.id AS dst, r.id AS id, r.role AS role",
+                "MATCH (s)-[r:WORKS_AT]->(t) WHERE id(r) = $id RETURN s.id AS src, s.name AS src_name, t.id AS dst, r.id AS id, r.role AS role",
                 &BTreeMap::from([("id".into(), Value::Int(rel_id as i64))]),
             )?;
             if let Some(row) = rows.output.rows.first()
@@ -1572,7 +1587,7 @@ fn rel_consumer_full(
         return Ok(None);
     };
     let rows = ctx.query_with_params(
-        "MATCH (s)-[r:WORKS_AT]->(t) WHERE id(r) = $id RETURN s.id AS src, t.id AS dst, r.id AS id, r.role AS role",
+        "MATCH (s)-[r:WORKS_AT]->(t) WHERE id(r) = $id RETURN s.id AS src, s.name AS src_name, t.id AS dst, r.id AS id, r.role AS role",
         &BTreeMap::from([("id".into(), Value::Int(rel_id as i64))]),
     )?;
     Ok(rows.output.rows.first().and_then(rel_doc_from_row))
@@ -1694,7 +1709,7 @@ fn registered_consumer_replays_relationship_feed_uuid_delete_endpoint_rename_and
     {
         let mut db = Database::open(&root).unwrap();
         db.query(
-            "CREATE (:Person {id: 'alice'})-[:WORKS_AT {id: 'w1', role: 'engineer'}]->(:Org {id: 'acme'})",
+            "CREATE (:Person {id: 'alice', name: 'Alice'})-[:WORKS_AT {id: 'w1', role: 'engineer'}]->(:Org {id: 'acme'})",
         )
         .unwrap();
         // Create an edge without `properties["id"]` identified solely by its
@@ -1896,12 +1911,15 @@ fn registered_consumer_replays_relationship_feed_uuid_delete_endpoint_rename_and
         assert!(advisor_hits.hits.is_empty());
 
         // 4. Checkpoint so relationships live in the canonical base / out-of-core
-        //    adjacency, then rename an endpoint again and verify catch-up + coverage.
+        //    adjacency, then rename an endpoint (`id` and separately `name`) and verify catch-up + coverage.
         db.checkpoint().unwrap();
         db.query("MATCH (p:Person {id: 'alice-v2'}) SET p.id = 'alice-v3'")
             .unwrap();
         run_catch_up(&mut db, &mut consumer, &def);
-        let post_ckpt_hits = search_text(&consumer, "alice-v3");
+        db.query("MATCH (p:Person {id: 'alice-v3'}) SET p.name = 'Alicia'")
+            .unwrap();
+        run_catch_up(&mut db, &mut consumer, &def);
+        let post_ckpt_hits = search_text(&consumer, "Alicia");
         assert_eq!(post_ckpt_hits.hits.len(), 2);
         for hit in &post_ckpt_hits.hits {
             assert_eq!(hit.source_id.as_deref(), Some("alice-v3"));
