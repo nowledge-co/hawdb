@@ -24,7 +24,10 @@ use crate::graph_descriptor_tree::demand::{
 };
 use crate::predicate::{comparable_value_ordering, range_bounds_match};
 use crate::{
-    cache::{content_digest, ContentDigest, ManifestGeneration, SegmentCache, StoreId},
+    cache::{
+        content_digest, ContentDigest, ManifestGeneration, RepresentationKind, SegmentCache,
+        SegmentCacheKey, StoreId,
+    },
     durability::durable_replace_file,
     graph_descriptor_page::{GraphDescriptorKind, GraphDescriptorPageError},
     graph_descriptor_tree::{
@@ -3116,13 +3119,13 @@ impl PersistentPropertyProjectionReader {
         (PersistentPropertyProjectionReadReport, CanonicalScanControl),
         PersistentPropertyProjectionError,
     > {
-        self.scan_candidates(
+        self.scan_entries_controlled(
             label_id,
             property,
             PersistentPropertyProjectionKind::Equality,
-            |candidate| candidate == value,
             |block| equality_block_match(block, value),
-            &mut consumer,
+            EntryPredicate::<fn(&Value) -> bool>::Equality(value),
+            (&mut |_, id| consumer(id), &mut || Ok(())),
         )
     }
 
@@ -3215,13 +3218,13 @@ impl PersistentPropertyProjectionReader {
         (PersistentPropertyProjectionReadReport, CanonicalScanControl),
         PersistentPropertyProjectionError,
     > {
-        self.scan_candidates(
+        self.scan_entries_controlled(
             LabelId(rel_type.0),
             property,
             PersistentPropertyProjectionKind::RelationshipEquality,
-            |candidate| candidate == value,
             |block| equality_block_match(block, value),
-            &mut |id| consumer(RelId(id.0)),
+            EntryPredicate::<fn(&Value) -> bool>::Equality(value),
+            (&mut |_, id| consumer(RelId(id.0)), &mut || Ok(())),
         )
     }
 
@@ -3366,8 +3369,8 @@ impl PersistentPropertyProjectionReader {
             label_id,
             property,
             PersistentPropertyProjectionKind::Range,
-            |value| range_bounds_match(value, lower, upper),
             |block| range_block_match(block, lower, upper),
+            EntryPredicate::Filter(|value: &Value| range_bounds_match(value, lower, upper)),
             (consumer, control),
         )
     }
@@ -3392,19 +3395,19 @@ impl PersistentPropertyProjectionReader {
             label_id,
             property,
             kind,
-            value_matches,
             block_matches,
+            EntryPredicate::Filter(value_matches),
             (consumer, &mut || Ok(())),
         )
     }
 
-    fn scan_entries_controlled(
+    fn scan_entries_controlled<F: FnMut(&Value) -> bool>(
         &self,
         label_id: LabelId,
         property: &str,
         kind: PersistentPropertyProjectionKind,
-        mut value_matches: impl FnMut(&Value) -> bool,
         mut block_matches: impl FnMut(&PersistentPropertyProjectionBlockDescriptor) -> BlockMatch,
+        mut predicate: EntryPredicate<'_, F>,
         (consumer, control): (
             &mut ProjectionConsumer<'_>,
             &mut impl FnMut() -> Result<(), PersistentPropertyProjectionError>,
@@ -3472,13 +3475,22 @@ impl PersistentPropertyProjectionReader {
                                 ))
                             }
                             BlockMatch::Match => {
-                                let next = self.scan_one_block(
-                                    &block,
-                                    &mut report,
-                                    &mut value_matches,
-                                    consumer,
-                                    control,
-                                )?;
+                                let next = match &mut predicate {
+                                    EntryPredicate::Equality(target) => self.scan_equality_block(
+                                        &block,
+                                        target,
+                                        &mut report,
+                                        consumer,
+                                        control,
+                                    )?,
+                                    EntryPredicate::Filter(value_matches) => self.scan_one_block(
+                                        &block,
+                                        &mut report,
+                                        value_matches,
+                                        consumer,
+                                        control,
+                                    )?,
+                                };
                                 let tree_control = if next == CanonicalScanControl::Stop {
                                     GraphDescriptorTreeScanControl::Stop
                                 } else {
@@ -3666,6 +3678,153 @@ impl PersistentPropertyProjectionReader {
                 Ok(())
             },
         )?;
+        Ok(control)
+    }
+
+    /// Equality scan over one block using a cached sparse offset directory
+    /// for blocks with more than `PROJECTION_BLOCK_DIRECTORY_STRIDE` entries
+    /// (#2041). Cold reads perform the full structural validation pass and
+    /// populate the directory cache; warm reads binary-search the directory
+    /// and walk only the covering stride until `value > target`.
+    fn scan_equality_block(
+        &self,
+        block: &PersistentPropertyProjectionBlockDescriptor,
+        target: &Value,
+        report: &mut PersistentPropertyProjectionReadReport,
+        consumer: &mut ProjectionConsumer<'_>,
+        checkpoint: &mut impl FnMut() -> Result<(), PersistentPropertyProjectionError>,
+    ) -> Result<CanonicalScanControl, PersistentPropertyProjectionError> {
+        checkpoint()?;
+        let read = self.read_block(block)?;
+        report.blocks_read = report.blocks_read.checked_add(1).ok_or_else(|| {
+            PersistentPropertyProjectionError::Corrupt(
+                "property projection read block accounting overflow".to_string(),
+            )
+        })?;
+        report.bytes_read = report
+            .bytes_read
+            .checked_add(read.payload.len() as u64)
+            .ok_or_else(|| {
+                PersistentPropertyProjectionError::Corrupt(
+                    "property projection read byte accounting overflow".to_string(),
+                )
+            })?;
+        report.cache_hits = report
+            .cache_hits
+            .checked_add(u64::from(read.cache_hit))
+            .ok_or_else(|| {
+                PersistentPropertyProjectionError::Corrupt(
+                    "property projection cache hit accounting overflow".to_string(),
+                )
+            })?;
+        report.cache_misses = report
+            .cache_misses
+            .checked_add(u64::from(read.cache_miss))
+            .ok_or_else(|| {
+                PersistentPropertyProjectionError::Corrupt(
+                    "property projection cache miss accounting overflow".to_string(),
+                )
+            })?;
+
+        if block.entry_count <= PROJECTION_BLOCK_DIRECTORY_STRIDE
+            || read.payload.len() > u32::MAX as usize
+        {
+            let mut control = CanonicalScanControl::Continue;
+            decode_projection_block_controlled(
+                &read.payload,
+                self.manifest.generation,
+                block,
+                checkpoint,
+                |value, node_id| {
+                    report.entries_decoded =
+                        report.entries_decoded.checked_add(1).ok_or_else(|| {
+                            PersistentPropertyProjectionError::Corrupt(
+                                "property projection decoded entry accounting overflow".to_string(),
+                            )
+                        })?;
+                    if control == CanonicalScanControl::Continue && value == target {
+                        report.candidates_returned =
+                            report.candidates_returned.checked_add(1).ok_or_else(|| {
+                                PersistentPropertyProjectionError::Corrupt(
+                                    "property projection candidate accounting overflow".to_string(),
+                                )
+                            })?;
+                        control = consumer(value, node_id)?;
+                    }
+                    Ok(())
+                },
+            )?;
+            return Ok(control);
+        }
+
+        let cache_key = SegmentCacheKey {
+            store_id: self.store_id,
+            manifest_generation: self.manifest.generation,
+            segment_id: block.block_id,
+            content_digest: block.content_digest,
+            representation: RepresentationKind::PropertyProjectionBlockDirectory,
+        };
+        let tag = projection_block_directory_tag(self.manifest.generation, block);
+        if let Some(lease) = self.ordered_cache.get_verified(&cache_key, tag) {
+            let directory = lease.into_bytes();
+            return scan_block_with_directory(
+                DirectoryScan {
+                    bytes: &read.payload,
+                    directory: &directory,
+                    generation: self.manifest.generation,
+                    descriptor: block,
+                },
+                target,
+                report,
+                consumer,
+                checkpoint,
+            );
+        }
+
+        // Cold read: validate the entire block once, build the sparse offset
+        // directory, cache it if it fits, and emit matching candidates.
+        let expected_strides =
+            (block.entry_count as usize).div_ceil(PROJECTION_BLOCK_DIRECTORY_STRIDE as usize);
+        let mut offsets = Vec::with_capacity(expected_strides);
+        let mut control = CanonicalScanControl::Continue;
+        decode_projection_block_controlled_with_offsets(
+            &read.payload,
+            self.manifest.generation,
+            block,
+            checkpoint,
+            |index, offset| {
+                if index % PROJECTION_BLOCK_DIRECTORY_STRIDE == 0 {
+                    offsets.push(offset as u32);
+                }
+            },
+            |value, node_id| {
+                report.entries_decoded =
+                    report.entries_decoded.checked_add(1).ok_or_else(|| {
+                        PersistentPropertyProjectionError::Corrupt(
+                            "property projection decoded entry accounting overflow".to_string(),
+                        )
+                    })?;
+                if control == CanonicalScanControl::Continue && value == target {
+                    report.candidates_returned =
+                        report.candidates_returned.checked_add(1).ok_or_else(|| {
+                            PersistentPropertyProjectionError::Corrupt(
+                                "property projection candidate accounting overflow".to_string(),
+                            )
+                        })?;
+                    control = consumer(value, node_id)?;
+                }
+                Ok(())
+            },
+        )?;
+        let encoded_dir = encode_projection_block_directory(&offsets);
+        if let Ok(mut memory) = self.ordered_cache.reserve_read_buffer(encoded_dir.len()) {
+            let _ = self.ordered_cache.insert_verified_admitted(
+                cache_key,
+                tag,
+                encoded_dir,
+                &mut memory,
+            );
+        }
         Ok(control)
     }
 
@@ -3980,14 +4139,65 @@ fn decode_projection_block(
     )
 }
 
-fn decode_projection_block_controlled(
+const PROJECTION_BLOCK_DIRECTORY_STRIDE: u32 = 64;
+
+fn projection_block_directory_tag(
+    generation: ManifestGeneration,
+    block: &PersistentPropertyProjectionBlockDescriptor,
+) -> [u8; 32] {
+    let mut hasher = IntegrityHasher::new();
+    hasher.update(b"hawdb-proj-block-dir-v1");
+    hasher.update(&generation.0.to_le_bytes());
+    hasher.update(&block.block_id.to_le_bytes());
+    hasher.update(&[kind_tag(block.kind)]);
+    hasher.update(&block.label_id.0.to_le_bytes());
+    hasher.update(&block.entry_count.to_le_bytes());
+    hasher.update(&block.offset.to_le_bytes());
+    hasher.update(&block.length.get().to_le_bytes());
+    hasher.update(&block.content_digest.0.to_le_bytes());
+    hasher.update(&PROJECTION_BLOCK_DIRECTORY_STRIDE.to_le_bytes());
+    hasher.update(&(block.property.len() as u32).to_le_bytes());
+    hasher.update(block.property.as_bytes());
+    *hasher.finish().sha256.as_bytes()
+}
+
+fn encode_projection_block_directory(offsets: &[u32]) -> Vec<u8> {
+    let mut encoded = Vec::with_capacity(4 + offsets.len() * 4);
+    encoded.extend_from_slice(&(offsets.len() as u32).to_le_bytes());
+    for &offset in offsets {
+        encoded.extend_from_slice(&offset.to_le_bytes());
+    }
+    encoded
+}
+
+fn read_directory_offset(
+    directory: &[u8],
+    stride_index: usize,
+) -> Result<usize, PersistentPropertyProjectionError> {
+    let pos = 4usize
+        .checked_add(stride_index.checked_mul(4).ok_or_else(|| {
+            PersistentPropertyProjectionError::Corrupt(
+                "property projection directory offset overflow".to_string(),
+            )
+        })?)
+        .ok_or_else(|| {
+            PersistentPropertyProjectionError::Corrupt(
+                "property projection directory offset overflow".to_string(),
+            )
+        })?;
+    let bytes = directory.get(pos..pos + 4).ok_or_else(|| {
+        PersistentPropertyProjectionError::Corrupt(
+            "property projection directory entry out of bounds".to_string(),
+        )
+    })?;
+    Ok(u32::from_le_bytes(bytes.try_into().expect("fixed u32")) as usize)
+}
+
+fn validate_projection_block_header(
     bytes: &[u8],
     generation: ManifestGeneration,
     descriptor: &PersistentPropertyProjectionBlockDescriptor,
-    control: &mut impl FnMut() -> Result<(), PersistentPropertyProjectionError>,
-    mut consumer: impl FnMut(&Value, NodeId) -> Result<(), PersistentPropertyProjectionError>,
-) -> Result<(), PersistentPropertyProjectionError> {
-    control()?;
+) -> Result<(usize, Option<usize>), PersistentPropertyProjectionError> {
     let mut cursor = Cursor::new(bytes);
     if cursor.read_exact(8)? != BLOCK_HEADER {
         return Err(PersistentPropertyProjectionError::Corrupt(format!(
@@ -4018,9 +4228,156 @@ fn decode_projection_block_controlled(
     } else {
         None
     };
+    Ok((cursor.offset, composite_arity))
+}
+
+struct DirectoryScan<'a> {
+    bytes: &'a [u8],
+    directory: &'a [u8],
+    generation: ManifestGeneration,
+    descriptor: &'a PersistentPropertyProjectionBlockDescriptor,
+}
+
+fn scan_block_with_directory(
+    scan: DirectoryScan<'_>,
+    target: &Value,
+    report: &mut PersistentPropertyProjectionReadReport,
+    consumer: &mut ProjectionConsumer<'_>,
+    checkpoint: &mut impl FnMut() -> Result<(), PersistentPropertyProjectionError>,
+) -> Result<CanonicalScanControl, PersistentPropertyProjectionError> {
+    let DirectoryScan {
+        bytes,
+        directory,
+        generation,
+        descriptor,
+    } = scan;
+    let (data_start, _) = validate_projection_block_header(bytes, generation, descriptor)?;
+    if directory.len() < 4 {
+        return Err(PersistentPropertyProjectionError::Corrupt(
+            "property projection directory is truncated".to_string(),
+        ));
+    }
+    let stride_count = u32::from_le_bytes(directory[..4].try_into().expect("fixed u32")) as usize;
+    let expected_strides =
+        (descriptor.entry_count as usize).div_ceil(PROJECTION_BLOCK_DIRECTORY_STRIDE as usize);
+    if stride_count != expected_strides || directory.len() != 4 + stride_count * 4 {
+        return Err(PersistentPropertyProjectionError::Corrupt(
+            "property projection directory size disagrees with block descriptor".to_string(),
+        ));
+    }
+
+    let read_at = |byte_offset: usize,
+                   report: &mut PersistentPropertyProjectionReadReport|
+     -> Result<(Value, NodeId, usize), PersistentPropertyProjectionError> {
+        let slice = bytes.get(byte_offset..).ok_or_else(|| {
+            PersistentPropertyProjectionError::Corrupt(
+                "property projection directory offset out of bounds".to_string(),
+            )
+        })?;
+        let mut cursor = Cursor::new(slice);
+        let value_len = cursor.read_u32()? as usize;
+        let value = decode_standalone_value(cursor.read_exact(value_len)?)?;
+        let node_id = NodeId(cursor.read_u64()?);
+        report.entries_decoded = report.entries_decoded.checked_add(1).ok_or_else(|| {
+            PersistentPropertyProjectionError::Corrupt(
+                "property projection decoded entry accounting overflow".to_string(),
+            )
+        })?;
+        Ok((value, node_id, byte_offset + cursor.offset))
+    };
+
+    // Selection metadata remains authoritative on warm directory hits.
+    let first_offset = read_directory_offset(directory, 0)?;
+    if first_offset != data_start {
+        return Err(PersistentPropertyProjectionError::Corrupt(
+            "property projection directory start disagrees with block header".to_string(),
+        ));
+    }
+    let (first_value, _, _) = read_at(first_offset, report)?;
+    if first_value != descriptor.min_key {
+        return Err(PersistentPropertyProjectionError::Corrupt(
+            "property projection warm block bounds disagree with descriptor".to_string(),
+        ));
+    }
+
+    // Binary search for the first stride whose value is >= target, then start
+    // walking from the preceding stride so duplicate keys spanning a stride
+    // boundary are never skipped.
+    let mut low = 0usize;
+    let mut high = stride_count;
+    while low < high {
+        checkpoint()?;
+        let mid = low + (high - low) / 2;
+        let offset = read_directory_offset(directory, mid)?;
+        let (value, _, _) = read_at(offset, report)?;
+        if value < *target {
+            low = mid + 1;
+        } else {
+            high = mid;
+        }
+    }
+    let start_stride = low.saturating_sub(1);
+    let mut offset = read_directory_offset(directory, start_stride)?;
+    let start_index = start_stride.saturating_mul(PROJECTION_BLOCK_DIRECTORY_STRIDE as usize);
+    let total_entries = descriptor.entry_count as usize;
+    let mut control = CanonicalScanControl::Continue;
+    for _ in start_index..total_entries {
+        checkpoint()?;
+        let (value, node_id, next_offset) = read_at(offset, report)?;
+        offset = next_offset;
+        match value.cmp(target) {
+            std::cmp::Ordering::Less => continue,
+            std::cmp::Ordering::Greater => break,
+            std::cmp::Ordering::Equal => {
+                report.candidates_returned =
+                    report.candidates_returned.checked_add(1).ok_or_else(|| {
+                        PersistentPropertyProjectionError::Corrupt(
+                            "property projection candidate accounting overflow".to_string(),
+                        )
+                    })?;
+                control = consumer(&value, node_id)?;
+                if control == CanonicalScanControl::Stop {
+                    return Ok(CanonicalScanControl::Stop);
+                }
+            }
+        }
+    }
+    Ok(control)
+}
+
+fn decode_projection_block_controlled(
+    bytes: &[u8],
+    generation: ManifestGeneration,
+    descriptor: &PersistentPropertyProjectionBlockDescriptor,
+    control: &mut impl FnMut() -> Result<(), PersistentPropertyProjectionError>,
+    consumer: impl FnMut(&Value, NodeId) -> Result<(), PersistentPropertyProjectionError>,
+) -> Result<(), PersistentPropertyProjectionError> {
+    decode_projection_block_controlled_with_offsets(
+        bytes,
+        generation,
+        descriptor,
+        control,
+        |_, _| {},
+        consumer,
+    )
+}
+
+fn decode_projection_block_controlled_with_offsets(
+    bytes: &[u8],
+    generation: ManifestGeneration,
+    descriptor: &PersistentPropertyProjectionBlockDescriptor,
+    control: &mut impl FnMut() -> Result<(), PersistentPropertyProjectionError>,
+    mut on_entry_offset: impl FnMut(u32, usize),
+    mut consumer: impl FnMut(&Value, NodeId) -> Result<(), PersistentPropertyProjectionError>,
+) -> Result<(), PersistentPropertyProjectionError> {
+    control()?;
+    let (data_start, composite_arity) =
+        validate_projection_block_header(bytes, generation, descriptor)?;
+    let mut cursor = Cursor::new(&bytes[data_start..]);
     let mut previous: Option<(Value, NodeId)> = None;
-    for index in 0..entry_count {
+    for index in 0..descriptor.entry_count {
         control()?;
+        on_entry_offset(index, data_start + cursor.offset);
         let value_len = cursor.read_u32()? as usize;
         let value = decode_standalone_value(cursor.read_exact(value_len)?)?;
         if composite_arity.is_some_and(|arity| !composite_key_has_arity(&value, arity)) {
@@ -4157,6 +4514,11 @@ fn composite_range_key_matches(
 // Specialize the value predicate, but share the scan loop across result consumers.
 type ProjectionConsumer<'a> = dyn FnMut(&Value, NodeId) -> Result<CanonicalScanControl, PersistentPropertyProjectionError>
     + 'a;
+
+enum EntryPredicate<'a, F> {
+    Filter(F),
+    Equality(&'a Value),
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum BlockMatch {
@@ -7048,6 +7410,127 @@ mod tests {
         assert_eq!(output.report.input_record_count, 128);
         assert!(ample.peak.load(Ordering::SeqCst) > 0);
         assert_eq!(ample.live.load(Ordering::SeqCst), 0);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn equality_seek_uses_sparse_block_directory_and_handles_stride_boundary_duplicates() {
+        let root = checkpoint_unit_directory();
+        let path = root.join("projection.hawdb");
+        let desc = test_descriptor_paths(&root, "projection");
+        let definitions = vec![PersistentPropertyProjectionDefinition {
+            label_id: LabelId(1),
+            property: "k".to_string(),
+            kind: PersistentPropertyProjectionKind::Equality,
+            complete: true,
+        }];
+        let config = PersistentPropertyProjectionConfig {
+            target_block_bytes: NonZeroU64::new(1024 * 1024).unwrap(),
+            ..PersistentPropertyProjectionConfig::default()
+        };
+        // 512 entries in one block (8 strides of 64), with a duplicate run
+        // spanning stride boundary 63..=65 and a missing gap key (105).
+        let records = (0..512u64).map(|i| {
+            let key = if (62..=66).contains(&i) {
+                100
+            } else if i > 66 {
+                (i as i64) * 2
+            } else {
+                i as i64
+            };
+            Ok(PersistentPropertyProjectionRecord::Node(NodeRecord {
+                id: NodeId(i + 1),
+                labels: BTreeSet::from([LabelId(1)]),
+                properties: BTreeMap::from([("k".to_string(), Value::Int(key))]),
+            }))
+        });
+        let output = PersistentPropertyProjectionWriter::new(config)
+            .write_fallible(
+                &path,
+                ManifestGeneration(1),
+                1,
+                definitions,
+                records,
+                PersistentPropertyProjectionDescriptorTree::new(
+                    desc.clone(),
+                    GraphDescriptorTreeBuildConfig::default(),
+                ),
+            )
+            .unwrap();
+        assert_eq!(output.manifest.block_count, 1);
+        let reader = PersistentPropertyProjectionReader::open(
+            &path,
+            output.manifest,
+            PersistentPropertyProjectionDescriptorTree::new(
+                desc,
+                GraphDescriptorTreeBuildConfig::default(),
+            ),
+            Arc::new(SegmentCache::new(1024 * 1024)),
+            StoreId(2041),
+            NonZeroU64::new(1024 * 1024).unwrap(),
+        )
+        .unwrap();
+
+        // Cold read performs full validation and populates the directory cache.
+        let mut cold_hits = Vec::new();
+        let (cold_report, _) = reader
+            .scan_equality_candidates(LabelId(1), "k", &Value::Int(0), |id| {
+                cold_hits.push(id.0);
+                Ok(CanonicalScanControl::Continue)
+            })
+            .unwrap();
+        assert_eq!(cold_hits, vec![1]);
+        assert_eq!(cold_report.entries_decoded, 512);
+
+        // Warm duplicate run spanning stride boundary 63..=65.
+        let mut dup_hits = Vec::new();
+        let (dup_report, _) = reader
+            .scan_equality_candidates(LabelId(1), "k", &Value::Int(100), |id| {
+                dup_hits.push(id.0);
+                Ok(CanonicalScanControl::Continue)
+            })
+            .unwrap();
+        assert_eq!(dup_hits, vec![63, 64, 65, 66, 67]);
+        assert!(
+            dup_report.entries_decoded < 100,
+            "expected sparse directory seek, decoded {}",
+            dup_report.entries_decoded
+        );
+
+        // Warm Stop mid-duplicate-run returns only the first match and exits early.
+        let mut stop_hits = Vec::new();
+        let (stop_report, stop_control) = reader
+            .scan_equality_candidates(LabelId(1), "k", &Value::Int(100), |id| {
+                stop_hits.push(id.0);
+                Ok(CanonicalScanControl::Stop)
+            })
+            .unwrap();
+        assert_eq!(stop_control, CanonicalScanControl::Stop);
+        assert_eq!(stop_hits, vec![63]);
+        assert!(stop_report.entries_decoded < 100);
+
+        // Warm miss strictly inside [min_key, max_key].
+        let mut miss_hits = Vec::new();
+        let (miss_report, _) = reader
+            .scan_equality_candidates(LabelId(1), "k", &Value::Int(105), |id| {
+                miss_hits.push(id.0);
+                Ok(CanonicalScanControl::Continue)
+            })
+            .unwrap();
+        assert!(miss_hits.is_empty());
+        assert!(miss_report.entries_decoded < 100);
+
+        // Warm last entry.
+        let mut last_hits = Vec::new();
+        let (last_report, _) = reader
+            .scan_equality_candidates(LabelId(1), "k", &Value::Int(511 * 2), |id| {
+                last_hits.push(id.0);
+                Ok(CanonicalScanControl::Continue)
+            })
+            .unwrap();
+        assert_eq!(last_hits, vec![512]);
+        assert!(last_report.entries_decoded < 100);
+
         fs::remove_dir_all(root).unwrap();
     }
 }

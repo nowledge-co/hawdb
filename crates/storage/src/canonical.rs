@@ -1825,6 +1825,17 @@ pub struct CanonicalSegmentReader {
 static NEXT_POINT_READ_IDENTITY: std::sync::atomic::AtomicU64 =
     std::sync::atomic::AtomicU64::new(1);
 
+/// Reuses the last resolved segment descriptor, payload bytes, and sparse
+/// point directory across sequential canonical node lookups (#2041).
+#[derive(Default)]
+pub(crate) struct NodeLookupCursor {
+    segment: Option<(
+        CanonicalSegmentDescriptor,
+        crate::cache::SegmentBytes,
+        Option<crate::cache::SegmentBytes>,
+    )>,
+}
+
 impl CanonicalSegmentReader {
     pub fn open(
         path: impl Into<PathBuf>,
@@ -2271,6 +2282,54 @@ impl CanonicalSegmentReader {
 
     pub fn get_node(&self, id: NodeId) -> Result<Option<NodeRecord>, CanonicalSegmentError> {
         self.get_node_with_report(id).map(|(node, _)| node)
+    }
+
+    /// Reuses the last resolved segment descriptor, payload bytes, and sparse
+    /// point directory across sequential node lookups in ascending id order
+    /// (#2041).
+    pub(crate) fn get_node_with_cursor(
+        &self,
+        id: NodeId,
+        cursor: &mut NodeLookupCursor,
+    ) -> Result<Option<NodeRecord>, CanonicalSegmentError> {
+        self.ensure_healthy()?;
+        let result = (|| {
+            let needs_reload = !cursor.segment.as_ref().is_some_and(|(segment, _, _)| {
+                segment.min_record_id <= id.0 && id.0 <= segment.max_record_id
+            });
+            if needs_reload {
+                let (segment, _) =
+                    self.find_descriptor_for_id(CanonicalSegmentKind::Nodes, id.0)?;
+                let Some(segment) = segment else {
+                    return Ok(None);
+                };
+                let read = self.read_segment_with_report(&segment)?;
+                let directory = self.point_directory_for(&segment, &read.payload)?;
+                cursor.segment = Some((segment, read.payload, directory));
+            }
+            let (segment, payload, directory) = cursor
+                .segment
+                .as_ref()
+                .expect("reloaded cursor holds segment");
+            point_directory::locate_point_frame(
+                self.manifest.generation,
+                segment,
+                payload,
+                directory.as_deref(),
+                id.0,
+            )?
+            .map(|frame| {
+                decode_node_with_property_spills(
+                    frame.id,
+                    &payload[frame.payload_start..frame.payload_end],
+                    self.record_property_spills(),
+                    self.record_property_keys(),
+                )
+            })
+            .transpose()
+        })();
+        self.poison_on_physical_failure(&result);
+        result
     }
 
     pub fn get_node_with_report(
@@ -7025,6 +7084,43 @@ mod tests {
                 .estimated_false_positive_rate()
                 < 0.02
         }));
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn get_node_with_cursor_matches_get_node_across_segments_and_misses() {
+        let path = unique_path("node_lookup_cursor");
+        let nodes = (0..128u64)
+            .map(|id| NodeRecord {
+                id: NodeId(id * 2 + 1),
+                labels: BTreeSet::from([LabelId(1)]),
+                properties: BTreeMap::from([("v".to_string(), Value::Int(id as i64))]),
+            })
+            .collect::<Vec<_>>();
+        let config = CanonicalSegmentConfig {
+            target_segment_bytes: NonZeroU64::new(512).unwrap(),
+            ..CanonicalSegmentConfig::default()
+        };
+        let manifest = CanonicalSegmentWriter::new(config)
+            .write(&path, ManifestGeneration(12), nodes.clone(), &[])
+            .unwrap();
+        let reader = CanonicalSegmentReader::open(
+            &path,
+            manifest,
+            Arc::new(SegmentCache::new(1024 * 1024)),
+            StoreId(2041),
+            NonZeroU64::new(1024 * 1024).unwrap(),
+        )
+        .unwrap();
+        assert!(collect_descriptors(&reader, CanonicalSegmentKind::Nodes).len() > 1);
+        let mut cursor = NodeLookupCursor::default();
+        for id in (0..260u64).chain((0..260u64).rev()) {
+            let expected = reader.get_node(NodeId(id)).unwrap();
+            let actual = reader
+                .get_node_with_cursor(NodeId(id), &mut cursor)
+                .unwrap();
+            assert_eq!(actual, expected, "mismatch for node id {id}");
+        }
         std::fs::remove_file(path).unwrap();
     }
 
