@@ -280,6 +280,13 @@ fn expression_bytes(expression: &ProjectionExpression) -> Option<usize> {
                     .map_or(Some(0), expression_bytes),
             ])
         }),
+        E::ListQuantifier(quantifier) => boxed(quantifier.as_ref(), |quantifier| {
+            sum([
+                Some(quantifier.variable.capacity()),
+                expression_bytes(&quantifier.list),
+                expression_bytes(&quantifier.predicate),
+            ])
+        }),
         E::RelationshipValueEndpoint {
             relationship,
             visibility,

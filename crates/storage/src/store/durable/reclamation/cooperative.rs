@@ -41,9 +41,11 @@ pub(in crate::store) struct GenerationReclamationCursor {
     previous: u64,
     retain_unknown_previous_graph: bool,
     retain_unknown_previous_adjacency: bool,
+    retain_unknown_previous_property_projection: bool,
     retained: BTreeSet<u64>,
     graphs: BTreeSet<u64>,
     adjacencies: BTreeSet<u64>,
+    property_projections: BTreeSet<u64>,
     row_pages: BTreeSet<u64>,
     overflows: BTreeSet<u64>,
     append_segments: BTreeSet<u64>,
@@ -88,18 +90,23 @@ impl GenerationReclamationCursor {
         let mut retained = pins.checkpoint_generations().clone();
         let mut graphs = pins.graph_generations().clone();
         let mut adjacencies = pins.adjacency_generations().clone();
+        let mut property_projections = pins.property_projection_generations().clone();
         retained.insert(current);
         graphs.insert(store.graph_generation());
         adjacencies.insert(store.adjacency_generation());
+        property_projections.insert(store.property_projection_generation());
         let retain_previous =
             store.checkpoint_generation_retention.retains_previous() && previous > 0;
         let retain_unknown_previous_graph =
             retain_previous && store.previous_graph_generation.is_none();
         let retain_unknown_previous_adjacency =
             retain_previous && store.previous_adjacency_generation.is_none();
+        let retain_unknown_previous_property_projection =
+            retain_previous && store.previous_property_projection_generation.is_none();
         if store.checkpoint_generation_retention.retains_previous() {
             graphs.extend(store.previous_graph_generation);
             adjacencies.extend(store.previous_adjacency_generation);
+            property_projections.extend(store.previous_property_projection_generation);
             if previous > 0 {
                 retained.insert(previous);
             }
@@ -113,10 +120,12 @@ impl GenerationReclamationCursor {
             previous,
             retain_unknown_previous_graph,
             retain_unknown_previous_adjacency,
+            retain_unknown_previous_property_projection,
             generations: retained.iter().copied().collect(),
             retained,
             graphs,
             adjacencies,
+            property_projections,
             row_pages: BTreeSet::new(),
             overflows: BTreeSet::new(),
             append_segments: BTreeSet::new(),
@@ -394,6 +403,14 @@ impl GenerationReclamationCursor {
         if let Some(origin) = crate::artifact_files::parse_adjacency_generation_file(name) {
             if self.adjacencies.contains(&origin)
                 || (self.retain_unknown_previous_adjacency && origin <= self.previous)
+            {
+                return Ok(());
+            }
+        } else if let Some(origin) =
+            crate::artifact_files::parse_property_projection_generation_file(name)
+        {
+            if self.property_projections.contains(&origin)
+                || (self.retain_unknown_previous_property_projection && origin <= self.previous)
             {
                 return Ok(());
             }

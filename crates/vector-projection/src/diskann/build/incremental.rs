@@ -195,9 +195,24 @@ impl DiskAnnIndex {
             ));
         }
         if !base.is_empty() {
-            // Verify little-endian + 4-byte alignment once upfront so inner
-            // distance calls can read base vectors zero-copy without repeating checks.
-            base.vector_slice(0)?;
+            match base_meta.scalar_type {
+                DiskAnnScalarType::Float32 => {
+                    // Verify little-endian + 4-byte alignment once upfront so inner
+                    // distance calls can read base vectors zero-copy without repeating checks.
+                    base.vector_slice(0)?;
+                }
+                DiskAnnScalarType::Float16 => {
+                    // Verify the unmapped f16 backing file handle once upfront.
+                    let mut byte_scratch = Vec::new();
+                    let mut out = Vec::new();
+                    base.read_embedding_by_ordinal_with_scratch(
+                        0,
+                        &mut byte_scratch,
+                        &mut out,
+                        task,
+                    )?;
+                }
+            }
         }
         let mut deleted_count = 0usize;
         for (index, target) in base_target_ids.iter().enumerate() {
@@ -328,6 +343,8 @@ impl DiskAnnIndex {
                 base,
                 inserted,
                 source_ordinals,
+                cache_id: NEXT_INCREMENTAL_CACHE_ID
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             })),
             radii,
             order: Vec::with_capacity(peak_nodes),
@@ -707,7 +724,9 @@ impl DiskAnnIndex {
                 if sample as usize == ordinal {
                     continue;
                 }
-                let raw = self.distance(self.vector(ordinal as u32)?, sample, task)?;
+                let raw = self.with_vector(ordinal as u32, task, |vector| {
+                    self.distance(vector, sample, task)
+                })?;
                 let radius = match self.metric {
                     VectorDistance::Euclidean => raw,
                     VectorDistance::Cosine => (2.0 * raw).sqrt(),

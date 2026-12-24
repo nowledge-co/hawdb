@@ -715,4 +715,24 @@ fn analyzer_language_skip_parity() {
     .unwrap();
     assert_eq!(emitted, vec!["x"]);
     assert_eq!(ledger.snapshot().used_bytes, 0);
+
+    // When folded and stemmed tokens match (e.g., German "café" -> "cafe"),
+    // `visit_word_tokens` does not emit an extra duplicate stemmed event beyond
+    // `UnicodeFold`.
+    let unicode_fold = SearchAnalyzerLexicon::empty().with_unicode_folding(true);
+    let collect_word_events = |lexicon: &SearchAnalyzerLexicon| {
+        let mut events = Vec::new();
+        visit_word_tokens("café", lexicon, Control::default(), |_, token, phrase| {
+            if !phrase {
+                events.push(token.to_owned());
+            }
+            Ok(())
+        })
+        .unwrap();
+        events
+    };
+    assert_eq!(
+        collect_word_events(&german),
+        collect_word_events(&unicode_fold)
+    );
 }

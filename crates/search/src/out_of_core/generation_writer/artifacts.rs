@@ -85,6 +85,7 @@ pub(super) struct SegmentArtifactBuilder<'a> {
     vector_offset: u64,
     next_vector_ordinal: u64,
     storage_format: super::super::SearchOutOfCoreStorageFormat,
+    typed_metadata_synopsis: bool,
     id_only_vectors: bool,
     embedding_dimension: Option<usize>,
     next_document_ordinal: u64,
@@ -209,6 +210,7 @@ impl<'a> SegmentArtifactBuilder<'a> {
             vector_offset: 0,
             next_vector_ordinal: 0,
             storage_format: super::super::SearchOutOfCoreStorageFormat::default(),
+            typed_metadata_synopsis: false,
             id_only_vectors: false,
             embedding_dimension: None,
             next_document_ordinal: 0,
@@ -227,6 +229,12 @@ impl<'a> SegmentArtifactBuilder<'a> {
         storage_format: super::super::SearchOutOfCoreStorageFormat,
     ) -> Self {
         self.storage_format = storage_format;
+        self
+    }
+
+    pub(super) fn with_typed_metadata_synopsis(mut self, enabled: bool) -> Self {
+        self.typed_metadata_synopsis = enabled;
+        self.descriptor.has_typed_synopses = enabled;
         self
     }
 
@@ -267,10 +275,13 @@ impl<'a> SegmentArtifactBuilder<'a> {
             },
             descriptor_working_bytes: self.descriptor_working_bytes,
             descriptor_bytes,
-            descriptor_version: self
-                .descriptor
-                .omits_value_summaries
-                .then_some(crate::out_of_core::VALUE_SUMMARY_DESCRIPTOR_VERSION),
+            descriptor_version: if self.descriptor.has_typed_synopses {
+                Some(crate::out_of_core::TYPED_SYNOPSIS_DESCRIPTOR_VERSION)
+            } else if self.descriptor.omits_value_summaries {
+                Some(crate::out_of_core::VALUE_SUMMARY_DESCRIPTOR_VERSION)
+            } else {
+                None
+            },
             document_payload_bytes: self.document_offset,
             metadata_payload_bytes: self.metadata_offset,
             vector_payload_bytes: self.vector_offset,
@@ -390,12 +401,13 @@ impl<'a> SegmentArtifactBuilder<'a> {
         }
         grow_slots(&mut self.layouts, &mut self.layout_memory)?;
         let segment_id = self.descriptor.segment_count;
-        let (mut descriptor, projected_descriptor_bytes) = descriptor::build_with_context(
+        let (mut descriptor, projected_descriptor_bytes) = descriptor::build_with_typed_synopsis(
             segment_id,
             &self.documents,
             self.fields,
             self.descriptor_working_bytes,
             self.options.max_descriptor_working_bytes.get(),
+            self.typed_metadata_synopsis,
             descriptor::Admission {
                 memory: &self.memory,
                 task: &self.task,

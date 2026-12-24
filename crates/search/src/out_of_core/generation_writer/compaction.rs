@@ -777,6 +777,15 @@ fn stage(
     )?;
     writer.set_lexical_term_policy(reader.lexical_term_policy());
     writer.set_lexical_source_policy(reader.lexical_source_policy());
+    if reader.manifest.segments[selection.start..selection.end]
+        .iter()
+        .any(|segment| {
+            segment.descriptor_version
+                == Some(crate::out_of_core::TYPED_SYNOPSIS_DESCRIPTOR_VERSION)
+        })
+    {
+        writer.set_typed_metadata_synopsis(true);
+    }
     writer
         .stage
         .reserve_additional_disk(reader.config.max_uncompressed_segment_bytes.get())?;
@@ -1191,12 +1200,6 @@ impl VectorBuildLimit {
         if !projection.is_diskann() {
             return Ok(false);
         }
-        if let Some(base) = projection.diskann_base_source()
-            && base.metadata().scalar_type
-                != hawdb_vector_projection::diskann::DiskAnnScalarType::Float32
-        {
-            return Ok(false);
-        }
         let manifest = projection.manifest();
         if manifest.dimension != self.dimension || projection.metric() != self.metric {
             return Ok(false);
@@ -1525,6 +1528,13 @@ pub(super) fn choose(
     if let Some(window) = choose_run(facts, mutation_bytes, policy, caps, fits, skipped, task)? {
         return Ok(Some(window));
     }
+    let tiered_trigger = (policy.crisis_segment_count.get() / 2).max(policy.level_fan_in.get() + 2);
+    if facts.len() >= tiered_trigger
+        && let Some(window) =
+            choose_tiered_size_ratio_run(facts, mutation_bytes, policy, caps, fits, skipped, task)?
+    {
+        return Ok(Some(window));
+    }
     let crisis = if facts.len() >= policy.crisis_segment_count.get() {
         choose_crisis_pair(facts, mutation_bytes, policy, caps, fits, skipped, task)?
     } else {
@@ -1635,6 +1645,81 @@ fn choose_run(
         run_start = run_end;
     }
     Ok(selected.map(|(window, _)| window))
+}
+
+/// Tiered size-ratio fallback for interleaved levels when `choose_run` finds
+/// no adjacent same-level window. Merges adjacent segments across levels only
+/// when either the largest segment is bounded by `ratio * other_bytes` (so a
+/// large base segment is never rewritten for a tiny L0 burst) or the window
+/// contains a compatible incremental DiskANN base graph that can absorb the
+/// smaller neighbors without a full rebuild. Picks the window removing the most
+/// segments, breaking ties by least total input bytes.
+fn choose_tiered_size_ratio_run(
+    facts: &[SegmentFacts],
+    mutation_bytes: u64,
+    policy: SearchOutOfCoreSegmentCompactionPolicy,
+    caps: WindowCaps,
+    fits: &mut dyn FnMut(&[SegmentFacts]) -> Result<bool>,
+    skipped: &mut usize,
+    task: &RuntimeTaskContext,
+) -> Result<Option<Window>> {
+    let fan_in = policy.level_fan_in.get();
+    let ratio = u128::from(policy.level_size_ratio.get().max(2));
+    let byte_limit = policy.max_input_bytes.get().min(caps.bytes);
+    let max_len = policy
+        .max_merge_segments
+        .get()
+        .max(fan_in)
+        .min(caps.sources.max(2));
+    let mut selected: Option<Window> = None;
+    for start in 0..facts.len().saturating_sub(1) {
+        checkpoint(task)?;
+        let mut max_seg = facts[start].bytes;
+        let mut sum_seg = facts[start].bytes;
+        let mut best_for_start: Option<Window> = None;
+        let mut vector_stopped = false;
+        for len in 2..=max_len.min(facts.len() - start) {
+            let seg = facts[start + len - 1];
+            max_seg = max_seg.max(seg.bytes);
+            sum_seg = match sum_seg.checked_add(seg.bytes) {
+                Some(v) => v,
+                None => break,
+            };
+            let slice = &facts[start..start + len];
+            let bytes = window_bytes(slice, mutation_bytes)?;
+            if bytes > byte_limit {
+                break;
+            }
+            let other_bytes = sum_seg.saturating_sub(max_seg);
+            let ratio_ok =
+                other_bytes > 0 && u128::from(max_seg) <= ratio * u128::from(other_bytes);
+            let can_incremental_absorb = len >= 3
+                && slice.iter().any(|s| {
+                    s.diskann
+                        .is_some_and(|d| d.compatible_with_target && d.node_count > 0)
+                });
+            if !ratio_ok && !can_incremental_absorb {
+                continue;
+            }
+            if !fits(slice)? {
+                vector_stopped = true;
+                break;
+            }
+            best_for_start = Some(Window { start, len, bytes });
+        }
+        if vector_stopped {
+            *skipped += 1;
+        }
+        if let Some(window) = best_for_start
+            && selected.as_ref().is_none_or(|current| {
+                window.len > current.len
+                    || (window.len == current.len && window.bytes < current.bytes)
+            })
+        {
+            selected = Some(window);
+        }
+    }
+    Ok(selected)
 }
 
 /// The smallest complete adjacent pair, across levels, within the hard input
@@ -1948,5 +2033,70 @@ mod work_cap_tests {
             None
         );
         assert!(!limit.fits_window(&over_insert_cap).unwrap());
+    }
+
+    #[test]
+    fn tiered_size_ratio_selects_interleaved_levels_without_waiting_for_crisis() {
+        let policy = SearchOutOfCoreSegmentCompactionPolicy::default();
+        let make = |level: u32, bytes: u64| SegmentFacts {
+            level,
+            bytes,
+            vectors: 100,
+            has_target: false,
+            diskann: None,
+        };
+        let mb = 1024 * 1024;
+        // Interleaved levels (< crisis_segment_count=16) so `choose_run` finds no
+        // adjacent same-level window, while bounded size-ratio picks the middle run.
+        let facts = [
+            make(2, 10 * mb),
+            make(0, mb),
+            make(1, 2 * mb),
+            make(0, mb),
+            make(1, 2 * mb),
+            make(0, mb),
+            make(2, 10 * mb),
+            make(0, mb),
+        ];
+        let mut skipped = 0;
+        let window = choose(
+            &facts,
+            0,
+            policy,
+            WindowCaps::NONE,
+            &mut |_| Ok(true),
+            &mut skipped,
+            &RuntimeTaskContext::default(),
+        )
+        .unwrap()
+        .expect("tiered fallback should compact interleaved segments");
+        assert!(
+            window.len >= 4,
+            "expected wide tiered window, got {window:?}"
+        );
+
+        // A giant base next to a single tiny segment must NOT trigger a rewrite
+        // when no ratio-bounded window exists.
+        let skewed = [
+            make(3, 200 * mb),
+            make(0, 50 * 1024),
+            make(3, 200 * mb),
+            make(1, 50 * 1024),
+            make(3, 200 * mb),
+            make(0, 50 * 1024),
+            make(3, 200 * mb),
+            make(1, 50 * 1024),
+        ];
+        let skewed_window = choose(
+            &skewed,
+            0,
+            policy,
+            WindowCaps::NONE,
+            &mut |_| Ok(true),
+            &mut skipped,
+            &RuntimeTaskContext::default(),
+        )
+        .unwrap();
+        assert_eq!(skewed_window, None);
     }
 }

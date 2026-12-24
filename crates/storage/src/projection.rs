@@ -83,8 +83,37 @@ fn projected_relationship_predicate_to_value(predicate: &ProjectedRelationshipPr
                     .collect(),
             ),
         ]),
+        ProjectedRelationshipPredicate::Or(predicates) => Value::List(vec![
+            Value::String("or".to_string()),
+            Value::List(
+                predicates
+                    .iter()
+                    .map(projected_relationship_predicate_to_value)
+                    .collect(),
+            ),
+        ]),
         ProjectedRelationshipPredicate::Eq { property, value } => Value::List(vec![
             Value::String("eq".to_string()),
+            Value::String(property.clone()),
+            value.clone(),
+        ]),
+        ProjectedRelationshipPredicate::Ne { property, value } => Value::List(vec![
+            Value::String("ne".to_string()),
+            Value::String(property.clone()),
+            value.clone(),
+        ]),
+        ProjectedRelationshipPredicate::Lt { property, value } => Value::List(vec![
+            Value::String("lt".to_string()),
+            Value::String(property.clone()),
+            value.clone(),
+        ]),
+        ProjectedRelationshipPredicate::Lte { property, value } => Value::List(vec![
+            Value::String("lte".to_string()),
+            Value::String(property.clone()),
+            value.clone(),
+        ]),
+        ProjectedRelationshipPredicate::Gt { property, value } => Value::List(vec![
+            Value::String("gt".to_string()),
             Value::String(property.clone()),
             value.clone(),
         ]),
@@ -92,6 +121,14 @@ fn projected_relationship_predicate_to_value(predicate: &ProjectedRelationshipPr
             Value::String("gte".to_string()),
             Value::String(property.clone()),
             value.clone(),
+        ]),
+        ProjectedRelationshipPredicate::IsNull { property } => Value::List(vec![
+            Value::String("is_null".to_string()),
+            Value::String(property.clone()),
+        ]),
+        ProjectedRelationshipPredicate::IsNotNull { property } => Value::List(vec![
+            Value::String("is_not_null".to_string()),
+            Value::String(property.clone()),
         ]),
     }
 }

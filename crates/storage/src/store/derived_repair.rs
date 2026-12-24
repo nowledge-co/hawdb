@@ -377,7 +377,9 @@ fn validate_branch_derived_objects(store: &GraphStore, kind: DerivedArtifactKind
                 kind,
                 match kind {
                     DerivedArtifactKind::CanonicalAdjacency => durable.adjacency_generation(),
-                    DerivedArtifactKind::PersistentPropertyProjection => durable.graph_generation(),
+                    DerivedArtifactKind::PersistentPropertyProjection => {
+                        durable.property_projection_generation()
+                    }
                 },
             )
             .contains(&binding.relative_path)

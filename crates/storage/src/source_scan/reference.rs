@@ -145,6 +145,10 @@ pub(super) fn summary(segment_id: u64, rows: &[SourceScanRow]) -> SegmentSummary
             .filter_map(|(_, value)| value.as_ref().as_str())
             .filter_map(hawdb_core::temporal::parse_rfc3339_millis)
             .collect::<BTreeSet<_>>();
+        let mut temporal_zone_map = crate::scan::TemporalZoneMap::empty_complete();
+        for (_, value) in &observed {
+            temporal_zone_map.observe(value);
+        }
         let dictionary = observed
             .iter()
             .filter_map(|(_, value)| scalar(value))
@@ -184,6 +188,7 @@ pub(super) fn summary(segment_id: u64, rows: &[SourceScanRow]) -> SegmentSummary
                         max_epoch_millis,
                     },
                 ),
+                temporal_zone_map: (!temporal_zone_map.is_empty()).then_some(temporal_zone_map),
                 enum_dictionary: (!dictionary.is_empty()).then_some(EnumDictionaryStats {
                     values: dictionary,
                     complete: true,
@@ -319,6 +324,44 @@ pub(super) fn descriptor(
                         .collect::<Vec<_>>()
                         .join(",")
                 ));
+            }
+            if let Some(temporal) = &field.temporal_zone_map {
+                if let Some(range) = temporal.date {
+                    lines.push(format!(
+                        "temporal\t{}\tD\t{}\t{}",
+                        hex(name),
+                        range.min_ce_days,
+                        range.max_ce_days
+                    ));
+                }
+                if let Some(range) = temporal.local_time {
+                    lines.push(format!(
+                        "temporal\t{}\tT\t{}\t{}",
+                        hex(name),
+                        range.min_nanos,
+                        range.max_nanos
+                    ));
+                }
+                if let Some(range) = temporal.local_datetime {
+                    lines.push(format!(
+                        "temporal\t{}\tL\t{}:{}\t{}:{}",
+                        hex(name),
+                        range.min.0,
+                        range.min.1,
+                        range.max.0,
+                        range.max.1
+                    ));
+                }
+                if let Some(range) = temporal.datetime_utc {
+                    lines.push(format!(
+                        "temporal\t{}\tZ\t{}:{}\t{}:{}",
+                        hex(name),
+                        range.min_utc.0,
+                        range.min_utc.1,
+                        range.max_utc.0,
+                        range.max_utc.1
+                    ));
+                }
             }
         }
     }

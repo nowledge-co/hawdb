@@ -419,3 +419,108 @@ fn incremental_merge_deleting_slot_zero_and_pruning_base_keeps_valid_neighbors()
     drop(base_file);
     std::fs::remove_file(&base_path).unwrap();
 }
+
+#[test]
+fn incremental_merge_float16_hdann003_matches_full_rebuild_recall() {
+    let dim = 32usize;
+    let base_count = 160usize;
+    let insert_count = 40usize;
+    let deleted_count = 16usize;
+    let config = DiskAnnBuildConfig {
+        max_degree: 16,
+        build_beam: 32,
+        alpha: 1.2,
+        ..Default::default()
+    };
+    let base_vectors: Vec<Vec<f32>> = (0..base_count)
+        .map(|i| synthetic_vector(i as u64, dim))
+        .collect();
+    let base_entries: Vec<(u64, Vec<f32>)> = base_vectors
+        .iter()
+        .enumerate()
+        .map(|(i, v)| (i as u64, v.clone()))
+        .collect();
+    let base_index =
+        DiskAnnIndex::build(dim, VectorDistance::Cosine, base_entries, config, None).unwrap();
+
+    // Write base as HDANN003 (Float16 + embedded RaBitQ).
+    let rq_stage = temp_path("f16_inc_rq");
+    let rq_cfg = crate::ProjectionBuildConfig::new(dim, crate::ProjectionIdentity::new(1))
+        .with_bit_width(crate::RaBitQBitWidth::Four)
+        .with_segment_rows(64);
+    let mut rw = crate::ProjectionWriter::create_staged(&rq_stage, rq_cfg).unwrap();
+    for (i, v) in base_vectors.iter().enumerate() {
+        rw.push(i as u64, v).unwrap();
+    }
+    let (rq_path, _) = rw.finish_staged().unwrap();
+    let mut rq_file = std::fs::File::open(&rq_path).unwrap();
+    let rq_len = rq_file.metadata().unwrap().len();
+    let base_path = temp_path("f16_inc_base");
+    let base_id = DiskAnnArtifactIdentity {
+        source_digest: [7u8; 32],
+        binding_digest: [42u8; 32],
+        source_epoch: 1,
+        generation: 1,
+    };
+    {
+        let mut out = std::fs::File::create(&base_path).unwrap();
+        base_index
+            .write_f16_artifact_with_rabitq(&mut out, base_id, &mut rq_file, rq_len, None)
+            .unwrap();
+        out.sync_all().unwrap();
+    }
+    drop(rq_file);
+    let _ = std::fs::remove_file(&rq_path);
+
+    let base_file = {
+        #[cfg(feature = "storage-io")]
+        let file = hawdb_storage::file_io::File::open(&base_path).unwrap();
+        #[cfg(not(feature = "storage-io"))]
+        let file = std::fs::File::open(&base_path).unwrap();
+        FileDiskAnn::open_file(file, base_id).unwrap()
+    };
+    assert_eq!(base_file.metadata().scalar_type, DiskAnnScalarType::Float16);
+
+    // Delete first `deleted_count` slots and insert `insert_count` new vectors.
+    let mut targets = Vec::with_capacity(base_count);
+    let mut live_vectors = Vec::new();
+    for (i, v) in base_vectors.iter().enumerate() {
+        if i < deleted_count {
+            targets.push(None);
+        } else {
+            targets.push(Some(live_vectors.len() as u64));
+            live_vectors.push(v.clone());
+        }
+    }
+    let mut inserted = Vec::with_capacity(insert_count);
+    let mut full_entries: Vec<(u64, Vec<f32>)> = live_vectors
+        .iter()
+        .enumerate()
+        .map(|(i, v)| (i as u64, v.clone()))
+        .collect();
+    for j in 0..insert_count {
+        let v = synthetic_vector(10_000 + j as u64, dim);
+        let id = live_vectors.len() as u64;
+        inserted.push((id, v.clone()));
+        full_entries.push((id, v.clone()));
+        live_vectors.push(v);
+    }
+
+    let merged =
+        DiskAnnIndex::merge_incremental(base_file.base_source(), &targets, inserted, config, None)
+            .expect("HDANN003 incremental merge succeeds");
+    let rebuilt =
+        DiskAnnIndex::build(dim, VectorDistance::Cosine, full_entries, config, None).unwrap();
+
+    let queries: Vec<Vec<f32>> = (0..20).map(|q| synthetic_vector(50_000 + q, dim)).collect();
+    let inc_recall = recall_at_k(&merged, &live_vectors, &queries, 10, 48);
+    let full_recall = recall_at_k(&rebuilt, &live_vectors, &queries, 10, 48);
+    assert!(
+        inc_recall + 0.05 >= full_recall,
+        "HDANN003 incremental recall@10 {inc_recall:.4} lagged full rebuild {full_recall:.4}"
+    );
+    assert!(inc_recall >= 0.85, "inc_recall too low: {inc_recall:.4}");
+
+    drop(base_file);
+    std::fs::remove_file(&base_path).unwrap();
+}

@@ -62,6 +62,12 @@ fn plan_with_params_unpinned(
             rel_type: rel_type.clone(),
         }),
         Statement::CreateNodeTable(name) => Ok(LogicalPlan::CreateNodeTable { name: name.clone() }),
+        Statement::CreateNodeTableWithSchema(table) => Ok(LogicalPlan::CreateNodeTableWithSchema {
+            name: table.name.clone(),
+            if_not_exists: table.if_not_exists,
+            columns: table.columns.clone(),
+            primary_key: table.primary_key.clone(),
+        }),
         Statement::CreateRelationshipTable(name) => {
             Ok(LogicalPlan::CreateRelationshipTable { name: name.clone() })
         }

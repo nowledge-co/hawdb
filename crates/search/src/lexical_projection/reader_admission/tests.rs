@@ -70,6 +70,8 @@ fn admitted_lexical_manifest_refuses_compact_directory_before_record_allocation(
                 config: LexicalProjectionConfig::default(),
                 admission: &admission,
                 max_artifact_read_bytes: 32 << 20,
+                lazy_verify: false,
+                manifest_source: None,
             },
             &bytes,
         )
@@ -136,6 +138,8 @@ fn lexical_identity_mismatch_and_read_limit_release_retained_admission_without_o
                 config: LexicalProjectionConfig::default(),
                 admission: &admission,
                 max_artifact_read_bytes: body.artifact_len - 1,
+                lazy_verify: false,
+                manifest_source: None,
             },
             &bytes,
         );

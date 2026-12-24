@@ -167,6 +167,31 @@ fn scalar_columns_aggregate_without_stale_graph_bindings() {
 }
 
 #[test]
+fn nested_aggregates_evaluate_after_grouping_and_order_correctly() {
+    let rows = execute(
+        "MATCH (n:Memory) OPTIONAL MATCH (n)-[:MENTIONS]->(m:Memory) \
+         RETURN n.id AS id, \
+                CASE WHEN MAX(m.id) IS NOT NULL THEN MAX(m.id) ELSE n.id END AS latest, \
+                COALESCE(MAX(m.id), 0) AS coalesced, \
+                MAX(m.id) IS NULL AS missing, \
+                COUNT(m) + 1 AS plus_one \
+         ORDER BY COALESCE(MAX(m.id), 0) DESC",
+    )
+    .unwrap();
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0].values["id"], Value::Int(1));
+    assert_eq!(rows[0].values["latest"], Value::Int(2));
+    assert_eq!(rows[0].values["coalesced"], Value::Int(2));
+    assert_eq!(rows[0].values["missing"], Value::Bool(false));
+    assert_eq!(rows[0].values["plus_one"], Value::Int(2));
+    assert_eq!(rows[1].values["id"], Value::Int(2));
+    assert_eq!(rows[1].values["latest"], Value::Int(2));
+    assert_eq!(rows[1].values["coalesced"], Value::Int(0));
+    assert_eq!(rows[1].values["missing"], Value::Bool(true));
+    assert_eq!(rows[1].values["plus_one"], Value::Int(1));
+}
+
+#[test]
 fn relationship_aliases_are_restored_after_grouping() {
     let rows = execute("MATCH (n:Memory)-[r:MENTIONS]->(m:Memory) WITH r AS edge, COUNT(m) AS seen RETURN id(edge) AS id, type(edge) AS kind, seen").unwrap();
     assert_eq!(rows[0].values["id"], Value::Int(0));
@@ -183,6 +208,7 @@ fn optional_null_import_never_matches_real_node_zero() {
 }
 
 fn unsupported_bounded_match_is_independent_of_input_and_relationship_type(
+    expected_message: &str,
     configure: impl Fn(&mut GraphMatchStep),
 ) {
     for rel_type in ["ABSENT", "MENTIONS"] {
@@ -220,7 +246,7 @@ fn unsupported_bounded_match_is_independent_of_input_and_relationship_type(
                     );
                     assert!(
                         matches!(result, Err(HawDBError::Execution(ref message))
-                            if message.contains("bounded MATCH expansion requires a typed pattern without relationship bindings")),
+                            if message.contains(expected_message)),
                         "graph={graph}, query={query}: {result:?}"
                     );
                 }
@@ -231,32 +257,53 @@ fn unsupported_bounded_match_is_independent_of_input_and_relationship_type(
 
 #[test]
 fn bounded_match_property_rejection_is_independent_of_relationship_type() {
-    unsupported_bounded_match_is_independent_of_input_and_relationship_type(|step| {
-        let GraphMatchStep::Expand { properties, .. } = step else {
-            panic!("expected expansion");
-        };
-        properties.insert("weight".into(), Value::Int(10));
-    });
+    unsupported_bounded_match_is_independent_of_input_and_relationship_type(
+        "requires a finite max_hops <=",
+        |step| {
+            let GraphMatchStep::Expand {
+                properties,
+                max_hops,
+                ..
+            } = step
+            else {
+                panic!("expected expansion");
+            };
+            properties.insert("weight".into(), Value::Int(10));
+            *max_hops = crate::traversal::UNBOUNDED_EXPAND_MAX_HOPS;
+        },
+    );
 }
 
 #[test]
 fn bounded_match_relationship_binding_rejection_is_independent_of_relationship_type() {
-    unsupported_bounded_match_is_independent_of_input_and_relationship_type(|step| {
-        let GraphMatchStep::Expand { relationship, .. } = step else {
-            panic!("expected expansion");
-        };
-        *relationship = Some("edge".into());
-    });
+    unsupported_bounded_match_is_independent_of_input_and_relationship_type(
+        "requires a finite max_hops <=",
+        |step| {
+            let GraphMatchStep::Expand {
+                relationship,
+                max_hops,
+                ..
+            } = step
+            else {
+                panic!("expected expansion");
+            };
+            *relationship = Some("edge".into());
+            *max_hops = 257;
+        },
+    );
 }
 
 #[test]
 fn bounded_match_untyped_rejection_is_independent_of_input() {
-    unsupported_bounded_match_is_independent_of_input_and_relationship_type(|step| {
-        let GraphMatchStep::Expand { rel_type, .. } = step else {
-            panic!("expected expansion");
-        };
-        rel_type.clear();
-    });
+    unsupported_bounded_match_is_independent_of_input_and_relationship_type(
+        "bounded MATCH expansion requires a typed pattern",
+        |step| {
+            let GraphMatchStep::Expand { rel_type, .. } = step else {
+                panic!("expected expansion");
+            };
+            rel_type.clear();
+        },
+    );
 }
 
 #[test]

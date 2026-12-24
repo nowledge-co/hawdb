@@ -568,6 +568,54 @@ fn folded_predicate_parameters(statement: &cypher::Statement) -> BTreeSet<String
             | cypher::ValueExpressionKind::CurrentTimestamp => {}
         }
     }
+    fn collect_temporal_scalar(scalar: &cypher::ScalarExpression, exact: &mut BTreeSet<String>) {
+        use cypher::ScalarExpressionKind as S;
+        match &scalar.kind {
+            S::TemporalFunction { arguments, .. } => {
+                for argument in arguments {
+                    collect_scalar_params(argument, exact);
+                }
+            }
+            S::PropertyAccess { expression, .. } => collect_temporal_scalar(expression, exact),
+            S::Binary { left, right, .. } => {
+                collect_temporal_scalar(left, exact);
+                collect_temporal_scalar(right, exact);
+            }
+            S::MapLiteral(entries) => {
+                for (_, value) in entries {
+                    collect_temporal_scalar(value, exact);
+                }
+            }
+            _ => {}
+        }
+    }
+    fn collect_scalar_params(scalar: &cypher::ScalarExpression, exact: &mut BTreeSet<String>) {
+        use cypher::ScalarExpressionKind as S;
+        match &scalar.kind {
+            S::Value(value) => collect_value(value, exact),
+            S::TemporalFunction { arguments, .. } => {
+                for argument in arguments {
+                    collect_scalar_params(argument, exact);
+                }
+            }
+            S::PropertyAccess { expression, .. } => collect_scalar_params(expression, exact),
+            S::Binary { left, right, .. } => {
+                collect_scalar_params(left, exact);
+                collect_scalar_params(right, exact);
+            }
+            S::MapLiteral(entries) => {
+                for (_, value) in entries {
+                    collect_scalar_params(value, exact);
+                }
+            }
+            S::List(items) => {
+                for item in items {
+                    collect_scalar_params(item, exact);
+                }
+            }
+            _ => {}
+        }
+    }
     fn collect_predicate(predicate: &cypher::PropertyPredicate, exact: &mut BTreeSet<String>) {
         use cypher::PropertyPredicate as P;
         match predicate {
@@ -584,6 +632,13 @@ fn folded_predicate_parameters(statement: &cypher::Statement) -> BTreeSet<String
             P::ExpressionRegexMatch { pattern, .. } | P::RegexMatch { pattern, .. } => {
                 collect_value(pattern, exact);
             }
+            P::ExpressionEq { expression, value }
+            | P::ExpressionCompare {
+                expression, value, ..
+            } => {
+                collect_temporal_scalar(expression, exact);
+                collect_temporal_scalar(value, exact);
+            }
             P::RelationshipExists { .. }
             | P::BoundRelationshipExists { .. }
             | P::IdEq { .. }
@@ -593,9 +648,7 @@ fn folded_predicate_parameters(statement: &cypher::Statement) -> BTreeSet<String
             | P::Eq { .. }
             | P::NotEq { .. }
             | P::Compare { .. }
-            | P::ExpressionEq { .. }
             | P::ExpressionNotEq { .. }
-            | P::ExpressionCompare { .. }
             | P::ExpressionContains { .. }
             | P::ExpressionIn { .. }
             | P::ListContains { .. }
@@ -613,6 +666,15 @@ fn folded_predicate_parameters(statement: &cypher::Statement) -> BTreeSet<String
     }
     fn pipeline(query: &cypher::QueryPipeline, exact: &mut BTreeSet<String>) {
         for clause in &query.clauses {
+            if let cypher::ClauseKind::Match { patterns, .. } = &clause.kind {
+                for pattern in patterns {
+                    for step in &pattern.steps {
+                        if let Some(hop_predicate) = &step.relationship.predicate {
+                            collect_predicate(&hop_predicate.kind, exact);
+                        }
+                    }
+                }
+            }
             let condition = match &clause.kind {
                 cypher::ClauseKind::Match { predicate, .. } => predicate.as_ref(),
                 cypher::ClauseKind::With(projection) | cypher::ClauseKind::Return(projection) => {
@@ -907,9 +969,15 @@ fn marker_use_in_program(program: &hawdb_plan_cypher::GraphMatchProgram, name: &
         let node = match step {
             GraphMatchStep::Node(node) => node,
             GraphMatchStep::Expand {
-                target, properties, ..
+                target,
+                properties,
+                hop_predicate,
+                ..
             } => {
                 marker_use = marker_use.combine(values_marker_use(properties.values(), name));
+                if let Some(hop_predicate) = hop_predicate {
+                    marker_use = marker_use.combine(marker_use_in_predicate(hop_predicate, name));
+                }
                 target
             }
             // Hop bounds and types are literals; endpoints are Node steps.
@@ -1193,6 +1261,7 @@ fn marker_use_in_projection_expression(
         | ProjectionExpression::ListFunction { .. }
         | ProjectionExpression::StringFunction { .. }
         | ProjectionExpression::ListComprehension(_)
+        | ProjectionExpression::ListQuantifier(_)
         | ProjectionExpression::List(_)
         | ProjectionExpression::ListIndex { .. }
         | ProjectionExpression::Conversion { .. }
@@ -1499,6 +1568,7 @@ fn bind_physical_plan(plan: &mut PhysicalPlan, parameters: BindingAction<'_>) ->
         PhysicalPlan::CreateNodeLabel { .. }
         | PhysicalPlan::CreateRelationshipType { .. }
         | PhysicalPlan::CreateNodeTable { .. }
+        | PhysicalPlan::CreateNodeTableWithSchema { .. }
         | PhysicalPlan::CreateRelationshipTable { .. }
         | PhysicalPlan::CreateProperty { .. }
         | PhysicalPlan::AlterTableState { .. }
@@ -1866,6 +1936,7 @@ fn bind_projection_expression(
         | ProjectionExpression::IsNull { .. }
         | ProjectionExpression::ListFunction { .. }
         | ProjectionExpression::ListComprehension(_)
+        | ProjectionExpression::ListQuantifier(_)
         | ProjectionExpression::List(_)
         | ProjectionExpression::ListIndex { .. }
         | ProjectionExpression::Conversion { .. }
@@ -1982,9 +2053,15 @@ fn bind_program(
         let node = match step {
             GraphMatchStep::Node(node) => node,
             GraphMatchStep::Expand {
-                target, properties, ..
+                target,
+                properties,
+                hop_predicate,
+                ..
             } => {
                 bind_value_map(properties, parameters)?;
+                if let Some(hop_predicate) = hop_predicate {
+                    bind_predicate(hop_predicate, parameters)?;
+                }
                 target
             }
             GraphMatchStep::ShortestPath(_) => continue,

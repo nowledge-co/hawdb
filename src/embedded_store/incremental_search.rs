@@ -939,9 +939,12 @@ impl EmbeddedStoreHandle {
         let Some(estimated_bytes) = self.pending_search_overlay_bytes()? else {
             return Ok(None);
         };
-        let maintenance =
-            self.admit_search_projection_maintenance_context(priority, estimated_bytes, task)?;
-        let mut store = self.write_store_with_task(task)?;
+        let (maintenance, mut store) = self.admit_and_write_store_for_maintenance(
+            priority,
+            estimated_bytes,
+            task,
+            "search_delta",
+        )?;
         store.flush_incremental_search_with_permit(maintenance.permit(), task)
     }
 
@@ -1225,11 +1228,21 @@ impl EmbeddedStoreHandle {
             }))
     }
 
-    /// The generation the search projection serves now. Every publication
+    /// The generation the search projection serves now. Every on-disk publication
     /// (delta, catch-up batch, compaction) that has returned is covered by it,
-    /// so a host that reads it after its own publication returns holds a
+    /// so a host that reads it after its own on-disk publication returns holds a
     /// serial at or above that publication's (a concurrent publication can
     /// only raise it, which only delays whatever is gated on it).
+    ///
+    /// Note: when [`SearchProjectionBatchPublishOptions`] (`batch_publish`) is
+    /// enabled, writes staged in the in-memory pending overlay do not advance
+    /// this on-disk generation until the batch is flushed, and an observed
+    /// generation captured while a batch is pending remains at the pre-flush
+    /// generation even after the batch flushes to a newer unsynced generation.
+    /// Hosts retiring durability repair entries must gate retirement on
+    /// [`Self::search_projection_can_retire_generation`] rather than comparing
+    /// `search_projection_synced_generation()` against a previously captured
+    /// `search_projection_generation()` alone.
     ///
     /// Generations are only comparable within one open of the store: after a
     /// power loss the projection falls back to a durable generation and the next
@@ -1243,6 +1256,53 @@ impl EmbeddedStoreHandle {
         Ok(store
             .out_of_core_search_projection()
             .map(|projection| projection.reader.generation()))
+    }
+
+    /// Returns `true` when `batch_publish` currently holds unflushed search
+    /// projection deltas in volatile RAM that have not yet been published to
+    /// an on-disk generation.
+    pub fn search_projection_has_unflushed_batch(&self) -> Result<bool> {
+        let store = self.read_store()?;
+        Ok(store.has_pending_search_delta_batch())
+    }
+
+    /// Returns `true` when every write up through `observed_generation` is
+    /// power-loss durable and no volatile `batch_publish` overlay delta remains
+    /// unflushed. When `batch_publish` is enabled, an `observed_generation`
+    /// captured while a batch was pending remains at the pre-flush generation
+    /// even after flush advances the on-disk generation, so retirement also
+    /// requires the current on-disk generation to be synced before returning
+    /// `true`. Hosts using `AtCheckpoint` (with or without `batch_publish`)
+    /// should gate external repair-entry retirement on this check.
+    pub fn search_projection_can_retire_generation(
+        &self,
+        observed_generation: u64,
+    ) -> Result<bool> {
+        let store = self.read_store()?;
+        let Some(projection) = store.out_of_core_search_projection() else {
+            return Ok(false);
+        };
+        if projection.has_pending_batch() {
+            return Ok(false);
+        }
+        let current_generation = projection.reader.generation();
+        let synced = match projection.deferred_sync.as_ref() {
+            None => Some(current_generation),
+            Some(sync) => sync
+                .synced_generation_plus_one
+                .load(std::sync::atomic::Ordering::Acquire)
+                .checked_sub(1),
+        };
+        let required_generation = if projection
+            .maintenance
+            .as_ref()
+            .is_some_and(|(_, opts)| opts.batch_publish.is_some())
+        {
+            observed_generation.max(current_generation)
+        } else {
+            observed_generation
+        };
+        Ok(synced.is_some_and(|generation| generation >= required_generation))
     }
 
     /// The newest generation that survives a power loss: with
@@ -1408,6 +1468,10 @@ impl EmbeddedStoreHandle {
         drop(reader);
         controller.clear_slot();
         drop(controller);
+        if result.as_ref().is_ok_and(|r| r.compaction().is_some()) {
+            // Return freed glibc arena pages after compaction completes (#2579).
+            hawdb_qos::maybe_trim_process_heap(true);
+        }
         // Publication may have completed even if its response was lost. Refresh
         // on execution errors too; never infer rollback from an error alone.
         match self.write_store_with_task(&lock_task) {
@@ -1537,24 +1601,9 @@ impl EmbeddedStoreHandle {
     }
 
     /// Admits search projection maintenance under the caller's admission
-    /// policy. The store guard is released before admission, so a waiting
-    /// caller never blocks the writer whose permit it waits for.
-    pub(super) fn admit_search_projection_maintenance_context(
-        &self,
-        priority: RuntimeWorkPriority,
-        input_bytes: usize,
-        task_context: &RuntimeTaskContext,
-    ) -> Result<SearchProjectionMaintenanceAdmission> {
-        self.admit_search_projection_maintenance_labelled(
-            priority,
-            input_bytes,
-            task_context,
-            "search_delta",
-        )
-    }
-
-    /// [`Self::admit_search_projection_maintenance_context`] labelled for
-    /// `active_background_tasks`.
+    /// policy, labelled for `active_background_tasks`. The store guard is
+    /// released before admission, so a waiting caller never blocks the writer
+    /// whose permit it waits for.
     pub(super) fn admit_search_projection_maintenance_labelled(
         &self,
         priority: RuntimeWorkPriority,
@@ -1580,6 +1629,7 @@ impl EmbeddedStoreHandle {
 /// floor memory owner. Keeping `_work` alive for the full operation lets
 /// post-admission working/retained charges draw on the reserved floor rather
 /// than failing behind concurrent readers.
+#[derive(Debug)]
 pub(super) struct SearchProjectionMaintenanceAdmission {
     // Drop the execution permit before closing the maintenance work owner.
     permit: Option<std::sync::Arc<RuntimePermit>>,
@@ -1597,6 +1647,105 @@ impl SearchProjectionMaintenanceAdmission {
     fn into_work(mut self) -> hawdb_qos::RuntimeMaintenanceWork {
         self.permit.take();
         self.work
+    }
+}
+
+/// Opaque, `#[must_use]` token owning a pre-admitted search maintenance
+/// governor permit, its task context (deadline/cancellation), the handle it
+/// was admitted against, and the admitted input byte budget (#2148).
+///
+/// Dropping the permit releases the governor slot and working-memory floor
+/// without applying any delta or catch-up.
+#[must_use = "dropping a SearchMaintenancePermit releases the admitted slot"]
+#[derive(Debug)]
+pub struct SearchMaintenancePermit {
+    owner: std::sync::Weak<crate::DatabasePublicationOwner<EmbeddedStore>>,
+    maintenance: SearchProjectionMaintenanceAdmission,
+    task: RuntimeTaskContext,
+    priority: RuntimeWorkPriority,
+    admitted_input_bytes: usize,
+    label: &'static str,
+}
+
+impl SearchMaintenancePermit {
+    pub(super) fn new(
+        owner: &Arc<crate::DatabasePublicationOwner<EmbeddedStore>>,
+        maintenance: SearchProjectionMaintenanceAdmission,
+        task: RuntimeTaskContext,
+        priority: RuntimeWorkPriority,
+        admitted_input_bytes: usize,
+        label: &'static str,
+    ) -> Self {
+        Self {
+            owner: Arc::downgrade(owner),
+            maintenance,
+            task,
+            priority,
+            admitted_input_bytes,
+            label,
+        }
+    }
+
+    /// Input byte budget admitted when this permit was issued.
+    pub fn admitted_input_bytes(&self) -> usize {
+        self.admitted_input_bytes
+    }
+
+    /// Admission pool priority this permit holds.
+    pub fn priority(&self) -> SearchMaintenancePriority {
+        match self.priority {
+            RuntimeWorkPriority::Foreground => SearchMaintenancePriority::Foreground,
+            RuntimeWorkPriority::Background => SearchMaintenancePriority::Background,
+        }
+    }
+
+    pub(super) fn task(&self) -> &RuntimeTaskContext {
+        &self.task
+    }
+
+    pub(super) fn work_priority(&self) -> RuntimeWorkPriority {
+        self.priority
+    }
+
+    pub(super) fn execution_permit(&self) -> Arc<RuntimePermit> {
+        self.maintenance.permit()
+    }
+
+    pub(super) fn validate(
+        &self,
+        owner: &Arc<crate::DatabasePublicationOwner<EmbeddedStore>>,
+        expected_label: &'static str,
+        input_bytes: usize,
+    ) -> Result<()> {
+        if !std::sync::Weak::ptr_eq(&self.owner, &Arc::downgrade(owner)) {
+            return Err(HawDBError::Semantic(
+                "search maintenance permit belongs to a different EmbeddedStoreHandle".into(),
+            ));
+        }
+        if self.label != expected_label {
+            return Err(HawDBError::Semantic(format!(
+                "search maintenance permit was admitted for '{}' and cannot be used for '{expected_label}'",
+                self.label
+            )));
+        }
+        if input_bytes > self.admitted_input_bytes {
+            return Err(HawDBError::from(hawdb_core::ResourceBudgetError {
+                resource: hawdb_core::ResourceBudgetKind::MemoryBytes,
+                scope: hawdb_core::ResourceBudgetScope::Operator,
+                owner: "search_maintenance_permit".into(),
+                memory_class: None,
+                requested: u64::try_from(input_bytes).unwrap_or(u64::MAX),
+                used: 0,
+                budget: u64::try_from(self.admitted_input_bytes).unwrap_or(u64::MAX),
+                budget_option: "admit_search_projection_maintenance(input_bytes)",
+                message: format!(
+                    "search maintenance input ({input_bytes} bytes) exceeds admitted permit budget ({} bytes)",
+                    self.admitted_input_bytes
+                ),
+                retryable: false,
+            }));
+        }
+        Ok(())
     }
 }
 
@@ -1679,6 +1828,12 @@ impl hawdb_core::RuntimeYieldController for CompactionYieldController {
         self.yields.load(std::sync::atomic::Ordering::Relaxed)
     }
 }
+
+/// How long a search-maintenance caller holding a permit waits for the store
+/// write lock before releasing the permit so queued Background work (such as
+/// the automatic checkpoint owner) can proceed (#2145).
+pub(super) const MAINTENANCE_STORE_LOCK_WAIT: std::time::Duration =
+    std::time::Duration::from_millis(75);
 
 fn admit_search_projection_maintenance_request(
     governor: &RuntimeGovernor,
@@ -2128,6 +2283,8 @@ impl EmbeddedStore {
                     if micro_compact {
                         self.maybe_micro_compact_incremental_search(permit, caller);
                     }
+                    // Release transient flush/mutation arena pages back to the OS (#2579).
+                    hawdb_qos::maybe_trim_process_heap(false);
                     return Ok(report);
                 }
                 Err(HawDBError::TransactionConflict { ref key, .. })
@@ -2225,7 +2382,9 @@ impl EmbeddedStore {
             // best-effort so the served reader stays aligned with disk.
             let _ = self.refresh_incremental_search_reader();
             match compacted {
-                Ok(Some(_)) => {}
+                Ok(Some(_)) => {
+                    hawdb_qos::maybe_trim_process_heap(true);
+                }
                 Ok(None) | Err(_) => return,
             }
         }

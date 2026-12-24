@@ -1110,6 +1110,194 @@ fn incremental_compaction_works_for_compatible_and_compact_deduplicated_layouts(
     }
 }
 
+#[test]
+fn incremental_compaction_float16_hdann003_preserves_bm25_and_vector_recall() {
+    use crate::out_of_core::{SearchOutOfCoreStorageFormat, SearchVectorQuantizationMode};
+    const DIM: usize = 16;
+    const BASE_ROWS: usize = 300;
+    let mut state = 0xfeed_face_cafe_babeu64;
+    let mut next_vec = move || -> Vec<f32> {
+        let mut out = Vec::with_capacity(DIM);
+        for _ in 0..DIM {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            out.push(((state >> 40) as f32 / (1u64 << 23) as f32) * 2.0 - 1.0);
+        }
+        out
+    };
+    let make_row = |id_num: usize, vec: Vec<f32>| SearchProjectionRow {
+        kind: SearchProjectionKind::Memory,
+        external_id: format!("f16-doc-{id_num:06}"),
+        title: format!("alpha title {id_num}"),
+        body: format!(
+            "beta {} gamma {} delta common token {id_num}",
+            if id_num.is_multiple_of(3) {
+                "graph"
+            } else {
+                "table"
+            },
+            if id_num.is_multiple_of(5) {
+                "index"
+            } else {
+                "wal"
+            }
+        ),
+        embedding: Some(vec),
+        source_id: None,
+        metadata: BTreeMap::from([(
+            "group".into(),
+            if id_num.is_multiple_of(2) {
+                "even"
+            } else {
+                "odd"
+            }
+            .into(),
+        )]),
+    };
+
+    let build_opts = SearchOutOfCoreGenerationBuildOptions {
+        max_content_documents: std::num::NonZeroUsize::new(BASE_ROWS).unwrap(),
+        vector_quantization: SearchVectorQuantizationMode::Float16DiskAnnRaBitQ,
+        ..Default::default()
+    };
+    let root = Directory(test_dir("diskann_f16_incremental_compaction"));
+    let mut writer = SearchOutOfCoreGenerationWriter::create(&root.0, build_opts.clone())
+        .unwrap()
+        .with_storage_format(SearchOutOfCoreStorageFormat::CompactDeduplicated);
+    for i in 0..BASE_ROWS {
+        writer
+            .push(make_row(i * 2, next_vec()).into_document())
+            .unwrap();
+    }
+    writer.finish().unwrap();
+
+    let reader = SearchOutOfCoreReader::open(&root.0).unwrap();
+    assert_eq!(reader.segments.len(), 1);
+    assert_eq!(
+        reader.segments[0]
+            .rabitq_projection
+            .as_ref()
+            .unwrap()
+            .diskann_base_source()
+            .unwrap()
+            .metadata()
+            .scalar_type,
+        hawdb_vector_projection::diskann::DiskAnnScalarType::Float16
+    );
+
+    // Delete 20 base docs, update 10, insert 30 interleaved odd docs.
+    let mut upserts = Vec::new();
+    for i in 0..10 {
+        upserts.push(make_row(i * 4, next_vec()));
+    }
+    for i in 0..30 {
+        upserts.push(make_row(i * 2 + 1, next_vec()));
+    }
+    let deletes: Vec<String> = (0..20)
+        .map(|i| format!("f16-doc-{:06}", (i * 10 + 2).min((BASE_ROWS - 1) * 2)))
+        .collect();
+    SearchOutOfCoreGenerationWriter::prepare_delta(
+        &reader,
+        SearchProjectionDelta {
+            upserts,
+            deletes,
+            ..Default::default()
+        },
+        build_opts.clone(),
+    )
+    .unwrap()
+    .finish()
+    .unwrap();
+
+    let before_compact = SearchOutOfCoreReader::open(&root.0).unwrap();
+    assert_eq!(before_compact.segments.len(), 2);
+
+    #[cfg(feature = "full-text-search")]
+    let text_opts = SearchQueryOptions {
+        limit: 50,
+        offset: 0,
+        rank_window: Some(50),
+        fusion_weights: Default::default(),
+        metadata_filters: BTreeMap::new(),
+        policy_epoch: None,
+    };
+    #[cfg(feature = "full-text-search")]
+    let bm25_before = before_compact
+        .search_with_options(
+            "graph index common",
+            None,
+            SearchMode::Text,
+            text_opts.clone(),
+        )
+        .unwrap();
+
+    let policy = crate::SearchOutOfCoreSegmentCompactionPolicy::new(
+        std::num::NonZeroUsize::new(2).unwrap(),
+        std::num::NonZeroU64::new(64 << 20).unwrap(),
+    )
+    .unwrap()
+    .with_crisis_segment_count(std::num::NonZeroUsize::new(2).unwrap());
+    let report =
+        SearchOutOfCoreGenerationWriter::compact_segments(&before_compact, policy, build_opts)
+            .unwrap()
+            .expect("HDANN003 incremental compaction should run");
+    assert_eq!(report.source_segment_count(), 2);
+
+    let after_compact = SearchOutOfCoreReader::open(&root.0).unwrap();
+    assert_eq!(after_compact.segments.len(), 1);
+    assert!(after_compact.manifest.mutation_runs.is_empty());
+    assert_eq!(
+        after_compact.segments[0]
+            .rabitq_projection
+            .as_ref()
+            .unwrap()
+            .diskann_base_source()
+            .unwrap()
+            .metadata()
+            .scalar_type,
+        hawdb_vector_projection::diskann::DiskAnnScalarType::Float16
+    );
+
+    // 1. Exact BM25 parity (ov@50 = 1.0000, nDCG@10 = 1.0000).
+    #[cfg(feature = "full-text-search")]
+    {
+        let bm25_after = after_compact
+            .search_with_options("graph index common", None, SearchMode::Text, text_opts)
+            .unwrap();
+        assert_eq!(ids(&bm25_after), ids(&bm25_before), "BM25 top-50 mismatch");
+    }
+
+    // 2. Vector recall@10 matches exact search after HDANN003 incremental merge.
+    let q = next_vec();
+    for filter in [None, Some("even")] {
+        let options = SearchQueryOptions {
+            limit: 10,
+            offset: 0,
+            rank_window: None,
+            fusion_weights: Default::default(),
+            metadata_filters: filter
+                .map(|v| BTreeMap::from([("group".into(), v.into())]))
+                .unwrap_or_default(),
+            policy_epoch: None,
+        };
+        let approx = after_compact
+            .search_with_options("", Some(&q), SearchMode::Vector, options.clone())
+            .unwrap();
+        let exact = after_compact
+            .search_with_options_exact("", Some(&q), SearchMode::Vector, options)
+            .unwrap();
+        assert_eq!(approx.result.hits.len(), 10);
+        let approx_ids: std::collections::BTreeSet<_> = ids(&approx).into_iter().collect();
+        let exact_ids: std::collections::BTreeSet<_> = ids(&exact).into_iter().collect();
+        let overlap = approx_ids.intersection(&exact_ids).count();
+        assert!(
+            overlap >= 9,
+            "HDANN003 incremental vector recall@10 too low ({overlap}/10) filter={filter:?}"
+        );
+    }
+}
+
 #[cfg(unix)]
 #[test]
 fn incremental_compaction_missing_spill_returns_search_projection_integrity_without_publishing() {

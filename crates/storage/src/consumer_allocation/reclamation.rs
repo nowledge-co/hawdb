@@ -190,7 +190,10 @@ impl ConsumerCleanupRequest {
                     });
             match result {
                 Ok(()) => {}
-                Err(HawDBError::ProjectionBusy) => report.busy_generations += 1,
+                Err(HawDBError::ProjectionBusy | HawDBError::BranchBusy { .. }) => {
+                    report.busy_generations += 1
+                }
+                Err(error @ HawDBError::RuntimeTaskStopped(_)) => return Err(error),
                 Err(_) => report.failed_generations += 1,
             }
         }

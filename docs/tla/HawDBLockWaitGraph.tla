@@ -91,7 +91,14 @@ Update(t,q,h,action) ==
                        \E a \in change: a[1] = w /\ a[3] = "F"}
         crossing == (Len(queue) > Limit) # (Len(q) > Limit)
         notify == IF q = queue /\ h = held THEN {}
+                  \* Match scheduler.rs: immediate unqueued grant (!waiting && !blocked)
+                  \* and enqueue strictly above MAX_INDIRECT_WAITERS + 1 emit no wakes.
+                  ELSE IF action = "TryImmediateGrant" THEN {}
+                  ELSE IF action = "TryEnqueue" /\ Len(q) > Limit + 1 THEN {}
                   ELSE IF drop \/ scanning \/ crossing THEN Members(q)
+                  ELSE IF action = "Release" THEN
+                      Pred(Hard(Current), {t}) \union
+                      (IF t \in Waiting THEN (IF Len(queue) > Limit THEN Pred(Current, {t}) ELSE affected) ELSE {})
                   ELSE IF t \in Done THEN Pred(Hard(Current),{t})
                   ELSE IF Len(queue) > Limit THEN Pred(Current,{t})
                   ELSE affected
@@ -115,7 +122,10 @@ Try(t) ==
           /\ fair' = (fair /\ (grant = (Expected(q,held,t,Len(queue)) = {})))
           /\ exact' = (exact /\ (abort = (~grant /\ RealCycle(q,held,t))))
           /\ Update(t, IF grant \/ abort THEN Remove(q,t) ELSE q,
-                    IF grant THEN held \union {Want(t)} ELSE held, "Try")
+                    IF grant THEN held \union {Want(t)} ELSE held,
+                    IF t \in ready /\ grant THEN "TryImmediateGrant"
+                    ELSE IF t \in ready /\ ~grant /\ ~abort THEN "TryEnqueue"
+                    ELSE "Try")
 
 Cancel(t) ==
     /\ t \in Waiting
@@ -123,9 +133,10 @@ Cancel(t) ==
     /\ Update(t,Remove(queue,t),held,"Cancel")
     /\ UNCHANGED <<ready,fair,exact>>
 Release(t) ==
-    /\ t \in Done /\ \E g \in held: g[1] = t
-    /\ Update(t,queue,{g \in held: g[1] # t},"Release")
-    /\ UNCHANGED <<ready,fair,exact,withdrawn>>
+    /\ t \in Done \union Waiting /\ \E g \in held: g[1] = t
+    /\ withdrawn' = IF t \in Waiting THEN withdrawn \union {t} ELSE withdrawn
+    /\ Update(t, Remove(queue,t), {g \in held: g[1] # t}, "Release")
+    /\ UNCHANGED <<ready,fair,exact>>
 Restore(t) ==
     /\ t \in Done /\ Want(t) \in held
     /\ Update(t,queue,held \ {Want(t)},"Restore")

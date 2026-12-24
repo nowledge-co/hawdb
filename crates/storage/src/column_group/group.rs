@@ -31,7 +31,7 @@
 
 use super::deletion::DeletionVector;
 use super::encoding::{
-    bits_for, decode_byte_chunk, decode_chunk, encode_byte_chunk_with_encoder,
+    bits_for, decode_byte_chunk_with, decode_chunk, encode_byte_chunk_auto_with_encoder,
     encode_chunk_auto_with_encoder, pack_values, unpack_values, validate_writable_decoded_bytes,
     value_decoded_footprint_bytes, ChunkEncoding, Cursor, MAX_CHUNK_DECODED_BYTES,
 };
@@ -618,7 +618,7 @@ impl ColumnGroupWriter {
                         })
                         .collect::<Vec<_>>();
                     (
-                        encode_byte_chunk_with_encoder(
+                        encode_byte_chunk_auto_with_encoder(
                             rows,
                             self.config.compress,
                             Some(&mut frame_encoder),
@@ -1220,7 +1220,10 @@ impl<S: ColumnGroupByteSource> ColumnGroupReader<S> {
             .directory
             .column(property_id)
             .ok_or(ColumnGroupError::PropertyMissing(property_id))?;
-        if column.encoding != ChunkEncoding::ByteTable {
+        if !matches!(
+            column.encoding,
+            ChunkEncoding::ByteTable | ChunkEncoding::ByteTableSplit
+        ) {
             return Err(unsupported(format!(
                 "column {} is not a byte-table column",
                 property_id.0
@@ -1233,7 +1236,7 @@ impl<S: ColumnGroupByteSource> ColumnGroupReader<S> {
                 column.property_id.0
             )));
         }
-        let rows = decode_byte_chunk(&bytes, column.compressed)?;
+        let rows = decode_byte_chunk_with(&bytes, column.encoding, column.compressed)?;
         if rows.len() != self.directory.row_count as usize {
             return Err(corrupt(format!(
                 "column chunk {} decodes {} rows in a {} row group",
@@ -2388,6 +2391,215 @@ mod tests {
             }
             assert_eq!(row_offset, rows);
             assert_eq!(recovered_ids, ids);
+        }
+    }
+
+    #[test]
+    fn split_stream_codecs_persist_reopen_and_reject_corruption() {
+        let rows = 512usize;
+        let ids: Vec<u64> = (1..=rows as u64).collect();
+        let floats: Vec<Value> = (0..rows)
+            .map(|i| {
+                if i == 0 {
+                    Value::Float(-0.0)
+                } else if i % 17 == 0 {
+                    Value::Null
+                } else {
+                    let x = i as f64 * 0.02;
+                    Value::Float(x.sin() * 0.5 + 1.0)
+                }
+            })
+            .collect();
+        let mut ts = 1_700_000_000_000i64;
+        let timestamps: Vec<Value> = (0..rows)
+            .map(|i| {
+                if i % 19 == 0 {
+                    Value::Null
+                } else {
+                    ts += 1_000 + ((i * 7) % 11) as i64;
+                    Value::Int(ts)
+                }
+            })
+            .collect();
+        let topics = ["alpha", "beta", "gamma", "delta", "epsilon"];
+        let strings: Vec<Value> = (0..rows)
+            .map(|i| {
+                if i % 23 == 0 {
+                    Value::Null
+                } else {
+                    Value::String(format!(
+                        "{}://{}/entry-{i:04}-payload",
+                        topics[i % topics.len()],
+                        i % 13
+                    ))
+                }
+            })
+            .collect();
+        let binaries: Vec<Value> = (0..rows)
+            .map(|i| {
+                if i % 29 == 0 {
+                    Value::Null
+                } else {
+                    Value::Binary(
+                        format!("{{\"seq\":{i},\"tag\":\"{}\"}}", topics[i % topics.len()])
+                            .into_bytes(),
+                    )
+                }
+            })
+            .collect();
+        let residual_blobs: Vec<Option<Vec<u8>>> = (0..rows)
+            .map(|i| {
+                if i % 31 == 0 {
+                    None
+                } else {
+                    Some(
+                        format!("residual-row-{i:04}-kind-{}", topics[i % topics.len()])
+                            .into_bytes(),
+                    )
+                }
+            })
+            .collect();
+
+        let value_columns = vec![
+            (PropertyId(10), floats.clone()),
+            (PropertyId(11), timestamps.clone()),
+            (PropertyId(12), strings.clone()),
+            (PropertyId(13), binaries.clone()),
+        ];
+        let byte_columns = vec![(PropertyId(14), residual_blobs.clone())];
+
+        for compress in [false, true] {
+            let path = unique_path(if compress {
+                "split_stream_compressed"
+            } else {
+                "split_stream_uncompressed"
+            });
+            let writer = ColumnGroupWriter::new(ColumnGroupConfig {
+                row_capacity: 512,
+                compress,
+            });
+            writer
+                .write_with_byte_columns(
+                    &path,
+                    7,
+                    ManifestGeneration(4),
+                    &ids,
+                    &value_columns,
+                    &byte_columns,
+                )
+                .unwrap();
+
+            let reader = ColumnGroupReader::open_path(&path).unwrap();
+            assert_eq!(reader.read_ids().unwrap(), ids);
+
+            let expected_encodings = if compress {
+                [
+                    (PropertyId(10), ChunkEncoding::FloatByteSplit, true),
+                    (PropertyId(11), ChunkEncoding::DeltaIntByteSplit, true),
+                    (PropertyId(12), ChunkEncoding::StringTableSplit, true),
+                    (PropertyId(13), ChunkEncoding::ByteTableSplit, true),
+                    (PropertyId(14), ChunkEncoding::ByteTableSplit, true),
+                ]
+            } else {
+                [
+                    (PropertyId(10), ChunkEncoding::PlainFloat, false),
+                    (PropertyId(11), ChunkEncoding::BitPackedInt, false),
+                    (PropertyId(12), ChunkEncoding::StringTable, false),
+                    (PropertyId(13), ChunkEncoding::ByteTable, false),
+                    (PropertyId(14), ChunkEncoding::ByteTable, false),
+                ]
+            };
+            for (prop, expected_enc, expected_compressed) in expected_encodings {
+                let desc = reader.directory().column(prop).unwrap();
+                assert_eq!(
+                    desc.encoding, expected_enc,
+                    "prop={prop:?} compress={compress}"
+                );
+                assert_eq!(
+                    desc.compressed, expected_compressed,
+                    "prop={prop:?} compress={compress}"
+                );
+            }
+
+            // Full column reads (including bit-exact -0.0) and byte-column reads match.
+            for (prop, expected) in &value_columns {
+                let actual = reader.read_column(*prop, None).unwrap();
+                assert_eq!(actual.len(), expected.len());
+                for (a, e) in actual.iter().zip(expected) {
+                    match (a, e) {
+                        (Value::Float(af), Value::Float(ef)) => {
+                            assert_eq!(af.to_bits(), ef.to_bits());
+                        }
+                        _ => assert_eq!(a, e),
+                    }
+                }
+            }
+            assert_eq!(
+                reader.read_byte_column(PropertyId(14)).unwrap(),
+                residual_blobs
+            );
+
+            // Zone-map pruning still works unchanged over split-stream columns.
+            assert_eq!(
+                reader.prune(&ColumnPredicate::Equals {
+                    property_id: PropertyId(11),
+                    value: Value::Int(100),
+                }),
+                ColumnGroupPruneDecision::SkipChunk(ColumnGroupPruneReason::ZoneMapExcluded)
+            );
+            assert_eq!(
+                reader.prune(&ColumnPredicate::Equals {
+                    property_id: PropertyId(11),
+                    value: timestamps[1].clone(),
+                }),
+                ColumnGroupPruneDecision::Open
+            );
+
+            // Point reads match across NULL and non-NULL rows.
+            let props = [
+                PropertyId(10),
+                PropertyId(11),
+                PropertyId(12),
+                PropertyId(13),
+            ];
+            for row_idx in [0usize, 1, 17, 29, rows - 1] {
+                let row = reader.read_row(row_idx as u32, &props).unwrap();
+                for (col_idx, (_, expected)) in value_columns.iter().enumerate() {
+                    match (&row[col_idx], &expected[row_idx]) {
+                        (Value::Float(af), Value::Float(ef)) => {
+                            assert_eq!(af.to_bits(), ef.to_bits());
+                        }
+                        (a, e) => assert_eq!(a, e),
+                    }
+                }
+            }
+
+            // Corrupting a persisted split-stream chunk fails closed.
+            let original_bytes = fs::read(&path).unwrap();
+            for (prop, _, _) in expected_encodings {
+                let desc = reader.directory().column(prop).unwrap();
+                let mut corrupted = original_bytes.clone();
+                let flip_at = (desc.offset + desc.length / 2) as usize;
+                corrupted[flip_at] ^= 0x5a;
+                let corrupt_path = unique_path(&format!("split_corrupt_{compress}_{}", prop.0));
+                fs::write(&corrupt_path, &corrupted).unwrap();
+                let reopen = ColumnGroupReader::open_path(&corrupt_path).unwrap();
+                let is_corrupt = if prop == PropertyId(14) {
+                    matches!(
+                        reopen.read_byte_column(prop),
+                        Err(ColumnGroupError::Corrupt(_))
+                    )
+                } else {
+                    matches!(
+                        reopen.read_column(prop, None),
+                        Err(ColumnGroupError::Corrupt(_))
+                    )
+                };
+                assert!(is_corrupt, "expected Corrupt for prop={prop:?}");
+                fs::remove_file(&corrupt_path).unwrap();
+            }
+
+            fs::remove_file(&path).unwrap();
         }
     }
 }

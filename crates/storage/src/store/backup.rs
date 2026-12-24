@@ -482,17 +482,21 @@ pub(super) fn validate_backup_files(
         manifest.property_projection_manifest_encoded_len,
         manifest.property_projection_manifest_encoded_checksum,
     ) {
+        let projection_generation = manifest
+            .property_projection_generation()
+            .unwrap_or(graph_generation);
+        let projection_source_epoch = manifest.property_projection_source_commit_epoch();
         let projection_manifest_name =
-            property_projection_manifest_generation_file(graph_generation);
+            property_projection_manifest_generation_file(projection_generation);
         let projection_artifact_name =
-            property_projection_artifact_generation_file(graph_generation);
+            property_projection_artifact_generation_file(projection_generation);
         let descriptor_page_name =
             hawdb_storage::property_projection::property_projection_descriptor_page_file(
-                graph_generation,
+                projection_generation,
             );
         let descriptor_root_name =
             hawdb_storage::property_projection::property_projection_descriptor_root_file(
-                graph_generation,
+                projection_generation,
             );
         for required in [
             projection_manifest_name.as_str(),
@@ -533,8 +537,8 @@ pub(super) fn validate_backup_files(
             .iter()
             .find(|file| file.name == projection_artifact_name)
             .expect("required property projection artifact must exist");
-        if projection_manifest.generation != ManifestGeneration(graph_generation)
-            || projection_manifest.source_commit_epoch != manifest.graph_source_commit_epoch()
+        if projection_manifest.generation != ManifestGeneration(projection_generation)
+            || projection_manifest.source_commit_epoch != projection_source_epoch
             || projection_manifest.artifact_len != projection_artifact.encoded_len
             || projection_manifest.artifact_digest.0 != projection_artifact.encoded_checksum
             || projection_manifest.artifact_sha256 != projection_artifact.sha256
@@ -555,8 +559,8 @@ pub(super) fn validate_backup_files(
         )
         .map_err(|error| HawDBError::StorageIntegrity(error.to_string()))?;
         if descriptor_root.root().kind != GraphDescriptorKind::PropertyProjection
-            || descriptor_root.root().generation != graph_generation
-            || descriptor_root.root().source_commit_epoch != manifest.graph_source_commit_epoch()
+            || descriptor_root.root().generation != projection_generation
+            || descriptor_root.root().source_commit_epoch != projection_source_epoch
             || descriptor_root.root().descriptor_count != projection_manifest.block_count
         {
             return Err(HawDBError::Storage(

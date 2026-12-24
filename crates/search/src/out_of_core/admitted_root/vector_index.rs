@@ -202,6 +202,7 @@ impl OpenedRoot {
             let candidates = self.reader.build_candidate_set(
                 crate::out_of_core::candidate_set::CandidateFilter {
                     predicates: &predicates.predicates,
+                    typed_predicates: None,
                     eligible: request.eligible,
                     overlay: None,
                 },

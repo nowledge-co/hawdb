@@ -67,6 +67,8 @@ SQL timestamps have their own PostgreSQL range; see
 | `duration.between(a, b)` | Months, then days, then the exact remainder. |
 | `duration.inMonths/inDays/inSeconds(a, b)` | Whole months, whole days, exact time. |
 | `date/localtime/localdatetime/datetime.truncate(unit, x)` | Units `millennium`, `century`, `decade`, `year`, `weekYear`, `quarter`, `month`, `week`, `day`, `hour`, `minute`, `second`, `millisecond`, `microsecond`. |
+| `date.bounds(x)` | Half-open `{start, end, precision}` map of `DATE` values for `YYYY`, `YYYY-Q[1-4]`, `YYYYQ[1-4]`, `YYYY-MM`, `YYYY-Www`, `YYYYWww`, or full date inputs (rejects sub-day and overflow). |
+| `datetime.bounds(x[, timezone])` | Half-open `{start, end, precision}` map of `ZONED DATETIME` values (defaults to UTC offset unless `x` carries an offset or `timezone` is given; rejects named zones and overflow). |
 
 Accepted strings: dates `YYYY-MM-DD`, `YYYYMMDD`, `YYYY-MM`, `YYYY`,
 `YYYY-Www-D`, `YYYY-DDD` (signed for years outside 0000–9999); times
@@ -137,8 +139,50 @@ persistent range projections use. Such folded plans are cached per exact
 parameter value: each distinct `$start` plans again and takes a new cache
 entry. For a hot query, bind the temporal value itself as the parameter
 (`m.creationDate < $end` with a `{"$datetime": …}` or native datetime
-parameter); that plan is cached by parameter shape and rebound per execution. Range projections index dates, local times, local datetimes
-and zoned datetimes (not durations). Zone maps never prune temporal values.
+parameter); that plan is cached by parameter shape and rebound per execution.
+Constant `date.bounds(x).start` / `.end` and `datetime.bounds(x[, tz]).start` /
+`.end` expressions fold into native `PropertyCompare` bounds the same way.
+Range projections index dates, local times, local datetimes and zoned datetimes
+(not durations). Persistent `Source` segment zone maps track `Date`,
+`LocalTime`, `LocalDateTime`, and UTC `DateTime` bounds per tag (never
+cross-pruning across tags and never indexing `Duration`); `DateTime` zone maps
+store UTC instants only and never prune equal-UTC boundary blocks where offsets
+break ties. Legacy V1 `source_scan_segments.hawdb` descriptors without optional
+`temporal` lines decode with no temporal zone map and never skip temporal
+reads. Columnar shadow chunk zone maps still leave temporal columns in residual
+rows.
+
+## Temporal ranges in the Rust core
+
+The Rust parsers expose the same finite half-open window through
+`TemporalBounds::range()`. For example, `parse_date_bounds("2024-02")?.range()?`
+contains February 29 and excludes March 1. Converting a window to a range
+drops the precision label. Keep the original bounds when precision matters.
+
+`hawdb_core::temporal::Range::new` accepts two `std::ops::Bound` values.
+It rejects reversed endpoints and distinguishes `Range::empty()` from
+two unbounded ends. Predicates include `contains`, `contains_range`,
+`overlaps`, and `adjacent`. Every range contains the empty
+range. Empty ranges never overlap or adjoin another range.
+
+For fuzzy windows, `intersection` returns their shared portion. As with
+PostgreSQL single ranges, `union` (+) and `difference` (-) return an error
+if two separate pieces would be needed. Only `merge` (range_merge) fills
+gaps. For example, the union of January and March 2024 fails, while their
+merge spans Q1 including February. Subtracting February from Q1 fails,
+but subtracting March returns January through February.
+
+| Endpoint | PostgreSQL analogue | Boundary behavior |
+| --- | --- | --- |
+| `Date` | `daterange` | Canonicalize to `[start, end)` by advancing excluded lower and included upper dates one day. Reject overflow. |
+| `PlainDateTime` | `tsrange` | Preserve both inclusion flags, even for neighboring timestamps. |
+| `OffsetDateTime` | `tstzrange` | Preserve inclusion flags and compare UTC instants. Equal instants with different offsets compare equal. |
+
+These operations are Rust helpers. Cypher bounds still return maps, and
+Cypher scalar comparisons still use the offset to break ties. For example,
+`08:00+08:00` and `00:00Z` on the same date are one instant for range
+membership but distinct Cypher scalar values. The Rust helpers add no SQL
+range syntax, persisted range type, or new index format.
 
 ## Persistence and format compatibility
 

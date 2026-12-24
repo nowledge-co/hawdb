@@ -126,6 +126,8 @@ pub(crate) use database_maintenance::{
     ExplicitAdmissionRef, ExplicitCheckpointWork,
 };
 pub use hawdb_storage::background::CheckpointOversizedRecord;
+#[cfg(test)]
+mod branch_changes_tests;
 mod branch_lifecycle;
 mod canonical_snapshot;
 mod concurrent;
@@ -228,8 +230,8 @@ pub use branch_lifecycle::{
     BranchLifecycleState, BranchReclamationLimits, BranchReclamationReport, BranchSelector,
 };
 pub use hawdb_core::graph_rag::{
-    MissingScoringFeature, ScoringCombination, ScoringProgram, ScoringProgramError,
-    ScoringProgramShape,
+    MissingScoringFeature, ScoringCombination, ScoringProgram, ScoringProgramBuildError,
+    ScoringProgramError, ScoringProgramShape, StabilityModulator, TermTransform, TimestampIntUnit,
 };
 pub(crate) use hawdb_executor::runtime_admission::runtime_planning_request;
 #[cfg(feature = "tokio-runtime")]
@@ -655,7 +657,7 @@ pub(super) struct DatabaseTransactionRuntime {
 #[derive(Debug)]
 pub(super) struct DatabaseTransactionState {
     read_dependencies: Option<transaction_read_dependencies::TransactionReadDependencies>,
-    graph_transaction: Option<GraphMutationTransaction>,
+    graph_transaction: Option<Box<GraphMutationTransaction>>,
     relational_transaction: hawdb_storage::relational::RelationalTransaction,
     relational_state: hawdb_storage::relational::RelationalState,
     append_transaction: hawdb_storage::append_table::AppendTransaction,
@@ -923,12 +925,7 @@ impl Database {
         let runtime = self.runtime.get()?;
         runtime.store.ensure_usable()?;
         runtime.store.ensure_writes_allowed()?;
-        if self.config.read_only {
-            return Err(HawDBError::Execution(
-                "database is opened in read-only mode".to_string(),
-            ));
-        }
-        Ok(())
+        self.config.ensure_write_mode()
     }
 
     pub fn project_graph(&self, rel_type: Option<&str>) -> Result<ProjectedGraph> {
@@ -1204,7 +1201,9 @@ pub(crate) fn statement_kind(statement: &cypher::Statement) -> &'static str {
         cypher::Statement::CreateNodePropertyExistsConstraint(_) => {
             "create_node_property_exists_constraint"
         }
-        cypher::Statement::CreateNodeTable(_) => "create_node_table",
+        cypher::Statement::CreateNodeTable(_) | cypher::Statement::CreateNodeTableWithSchema(_) => {
+            "create_node_table"
+        }
         cypher::Statement::CreateProperty(_) => "create_property",
         cypher::Statement::CreateRangeIndex(_) => "create_range_index",
         cypher::Statement::CreateRelationship(_) => "create_relationship",

@@ -1336,14 +1336,32 @@ fn program_demand(program: &GraphMatchProgram) -> Demand {
                 source,
                 relationship,
                 properties,
+                min_hops,
+                max_hops,
                 target,
+                hop_predicate,
                 ..
             } => {
                 demand.identity(source);
-                if let Some(relationship) = relationship {
-                    demand.identity(relationship);
-                    for property in properties.keys() {
-                        demand.property(relationship, property);
+                let bounded = *min_hops != 1 || *max_hops != 1;
+                if bounded {
+                    if let Some(hp) = hop_predicate {
+                        let mut hop_demand = Demand::default();
+                        predicate_demand(hp, &mut hop_demand);
+                        if let Some(relationship) = relationship {
+                            hop_demand.0.remove(relationship);
+                        }
+                        demand.merge(&hop_demand);
+                    }
+                } else {
+                    if let Some(relationship) = relationship {
+                        demand.identity(relationship);
+                        for property in properties.keys() {
+                            demand.property(relationship, property);
+                        }
+                    }
+                    if let Some(hp) = hop_predicate {
+                        predicate_demand(hp, &mut demand);
                     }
                 }
                 node(target, &mut demand);
@@ -1545,6 +1563,7 @@ fn expression_demand(expression: &ProjectionExpression, demand: &mut Demand) {
         | ProjectionExpression::ListFunction { .. }
         | ProjectionExpression::StringFunction { .. }
         | ProjectionExpression::ListComprehension(_)
+        | ProjectionExpression::ListQuantifier(_)
         | ProjectionExpression::ListIndex { .. }
         | ProjectionExpression::ListSlice { .. }
         | ProjectionExpression::Conversion { .. }

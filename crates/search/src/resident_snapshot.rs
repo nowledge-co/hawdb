@@ -555,6 +555,17 @@ impl SearchIndexReadSnapshot {
             .index
             .try_search_candidates_with_report_context(request, execution)
     }
+
+    /// Retrieve candidate evidence with typed predicates from this retained generation under admission.
+    pub fn try_search_typed_candidates_with_report_context(
+        &self,
+        request: &crate::candidate_evidence::TypedSearchCandidateRequest,
+        execution: VectorSearchExecutionOptions<'_>,
+    ) -> Result<crate::candidate_evidence::SearchCandidateOutput> {
+        self.generation
+            .index
+            .try_search_typed_candidates_with_report_context(request, execution)
+    }
 }
 
 #[cfg(test)]

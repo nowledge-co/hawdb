@@ -58,16 +58,16 @@ pub use capability::{RuntimeCapabilities, RuntimeCapability};
 pub use conversion_function::ConversionFunction;
 pub use decimal::{Decimal, DecimalError, DecimalType};
 pub use error::{
-    CheckpointCaptureLimit, CheckpointCaptureLimitError, HawDBError, LiveOverlayKind,
-    LiveOverlayLimitError, OutOfCoreDeltaLimitCause, OutOfCoreDeltaLimitError, ReadBudgetError,
-    ReadBudgetResource, RelationalErrorKind, RelationalErrorSurface, ResourceBudgetError,
-    ResourceBudgetKind, ResourceBudgetScope, Result, RuntimeAdmissionCode, RuntimeAdmissionError,
-    RuntimeAdmissionRefusal, SearchProjectionArtifact, SearchProjectionBatchBudget,
-    SearchProjectionEpochAdvanceRefusal, SearchProjectionRebuildReason,
-    SearchProjectionRebuildRefusal, StorageFormatError, StoragePermissionReason,
-    StorageWritesFencedReason, TransactionRetryError, TransactionRetryReason, WalLimitCause,
-    WalLimitError, WalRecordLimit, WalRecordLimitError, APPEND_WAL_FORMAT,
-    CANONICAL_ADJACENCY_FORMAT, CANONICAL_SEGMENT_FORMAT, LOGICAL_DUMP_FORMAT,
+    CheckpointCaptureLimit, CheckpointCaptureLimitError, DeadlockWaitEdge, HawDBError,
+    LiveOverlayKind, LiveOverlayLimitError, OutOfCoreDeltaLimitCause, OutOfCoreDeltaLimitError,
+    ReadBudgetError, ReadBudgetResource, RelationalErrorKind, RelationalErrorSurface,
+    ResourceBudgetError, ResourceBudgetKind, ResourceBudgetScope, Result, RuntimeAdmissionCode,
+    RuntimeAdmissionError, RuntimeAdmissionRefusal, SearchProjectionArtifact,
+    SearchProjectionBatchBudget, SearchProjectionEpochAdvanceRefusal,
+    SearchProjectionRebuildReason, SearchProjectionRebuildRefusal, StorageFormatError,
+    StoragePermissionReason, StorageWritesFencedReason, TransactionRetryError,
+    TransactionRetryReason, WalLimitCause, WalLimitError, WalRecordLimit, WalRecordLimitError,
+    APPEND_WAL_FORMAT, CANONICAL_ADJACENCY_FORMAT, CANONICAL_SEGMENT_FORMAT, LOGICAL_DUMP_FORMAT,
     RELATIONAL_CHECKPOINT_LAYOUT_FORMAT, RELATIONAL_DURABLE_CODEC_FORMAT,
     RELATIONAL_ROW_PAGE_FORMAT, RELATIONAL_SCHEMA_FORMAT, SEARCH_PROJECTION_MANIFEST_FORMAT,
     STORAGE_MANIFEST_FORMAT, WAL_FILE_FORMAT,
@@ -78,7 +78,8 @@ pub use histogram::{
     PropertyEstimateSource,
 };
 pub use list_function::{
-    ListFunction, MAX_LIST_EXPRESSION_WORK, MAX_RANGE_LENGTH, MAX_UNACCOUNTED_LIST_BYTES,
+    ListFunction, ListQuantifier, MAX_LIST_EXPRESSION_WORK, MAX_RANGE_LENGTH,
+    MAX_UNACCOUNTED_LIST_BYTES,
 };
 pub use logical_type::{LogicalType, VectorDimension};
 pub use numeric_function::NumericFunction;

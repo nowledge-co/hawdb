@@ -9,21 +9,22 @@ EXTENDS Integers, Naturals, FiniteSets
 (*                                                                          *)
 (* The binary WAL frames each record as a fragment chain (FULL, or          *)
 (* FIRST..MIDDLE*..LAST) inside fixed-size blocks; every fragment carries   *)
-(* a type-masked, generation-bound checksum. The durable tail is one of:    *)
-(* tornTail, an incomplete fragment chain at end of file and the only       *)
-(* doctor-repairable state; diskStatus "corrupt", a checksum- or            *)
-(* sequence-invalid complete chain that fails closed wherever it sits;      *)
-(* or staleTail, a fragment carrying a stale WAL generation past the        *)
-(* logical tail, which recyclable-log discipline reads as end of log,       *)
-(* equivalent to clean EOF. Block-aligned resynchronization locates         *)
-(* damage but never skips it.                                               *)
+(* a type-masked, generation-bound checksum. Any incomplete chain at EOF    *)
+(* (tornTail) or stale-generation/zero suffix (staleTail) fails closed      *)
+(* under Strict open, and may only be quarantined and truncated past the    *)
+(* durable WalRecoveryFence (fenceEpoch) via DatabaseDoctor or writable     *)
+(* AutoRepairTornTail open. Initial WAL headers are published atomically so *)
+(* ENOSPC or power loss never exposes a torn header. Post-rename manifest   *)
+(* directory-sync uncertainty fences writes while preserving reads.         *)
 (***************************************************************************)
 
-CONSTANT Owners, MaxCommit, MaxGeneration
+CONSTANT Owners, MaxCommit, MaxGeneration,
+         AllowStaleTailAsCleanEof, SkipWalHeaderAtomicPublish, AllowWriteWhileFenced
 
 ASSUME /\ Owners # {}
        /\ MaxCommit \in Nat
        /\ MaxGeneration \in Nat
+       /\ {AllowStaleTailAsCleanEof, SkipWalHeaderAtomicPublish, AllowWriteWhileFenced} \subseteq BOOLEAN
 
 Modes == {"closed", "running", "poisoned", "crashed", "failed"}
 PendingPhases == {"none", "appended", "durable", "applied"}
@@ -52,7 +53,10 @@ VARIABLES
     pendingEpoch,
     checkpointPhase,
     buildGeneration,
-    buildEpoch
+    buildEpoch,
+    fenceEpoch,
+    writesFenced,
+    walHeaderTorn
 
 vars == <<
     mode,
@@ -73,7 +77,10 @@ vars == <<
     pendingEpoch,
     checkpointPhase,
     buildGeneration,
-    buildEpoch
+    buildEpoch,
+    fenceEpoch,
+    writesFenced,
+    walHeaderTorn
 >>
 
 WalRecord(generation, epoch) == [generation |-> generation, epoch |-> epoch]
@@ -104,16 +111,21 @@ Init ==
     /\ checkpointPhase = "idle"
     /\ buildGeneration = 0
     /\ buildEpoch = 0
+    /\ fenceEpoch = 0
+    /\ writesFenced = FALSE
+    /\ walHeaderTorn = FALSE
 
 Open(owner) ==
     /\ mode = "closed"
     /\ leases = {}
     /\ diskStatus = "valid"
+    /\ ~walHeaderTorn
     /\ tornTail = {}
+    /\ (~staleTail \/ AllowStaleTailAsCleanEof)
     /\ leases' = {owner}
     /\ mode' = "running"
     /\ volatileEpoch' = durableEpoch
-    /\ tornTail' = {}
+    /\ writesFenced' = FALSE
     /\ UNCHANGED <<
         durableEpoch,
         acknowledgedEpoch,
@@ -123,13 +135,16 @@ Open(owner) ==
         checkpointByGeneration,
         walStartByGeneration,
         walRecords,
+        tornTail,
         staleTail,
         diskStatus,
         pendingPhase,
         pendingEpoch,
         checkpointPhase,
         buildGeneration,
-        buildEpoch
+        buildEpoch,
+        fenceEpoch,
+        walHeaderTorn
         >>
 
 Close ==
@@ -138,6 +153,7 @@ Close ==
     /\ checkpointPhase = "idle"
     /\ mode' = "closed"
     /\ leases' = {}
+    /\ writesFenced' = FALSE
     /\ UNCHANGED <<
         volatileEpoch,
         durableEpoch,
@@ -155,11 +171,14 @@ Close ==
         pendingEpoch,
         checkpointPhase,
         buildGeneration,
-        buildEpoch
+        buildEpoch,
+        fenceEpoch,
+        walHeaderTorn
         >>
 
 BeginCommit ==
     /\ mode = "running"
+    /\ (~writesFenced \/ AllowWriteWhileFenced)
     /\ pendingPhase = "none"
     /\ checkpointPhase = "idle"
     /\ volatileEpoch < MaxCommit
@@ -182,7 +201,10 @@ BeginCommit ==
         diskStatus,
         checkpointPhase,
         buildGeneration,
-        buildEpoch
+        buildEpoch,
+        fenceEpoch,
+        writesFenced,
+        walHeaderTorn
         >>
 
 SyncWal ==
@@ -192,6 +214,7 @@ SyncWal ==
     /\ tornTail = {WalRecord(activeGeneration, pendingEpoch)}
     /\ walRecords' = walRecords \cup {WalRecord(activeGeneration, pendingEpoch)}
     /\ durableEpoch' = pendingEpoch
+    /\ fenceEpoch' = pendingEpoch
     /\ tornTail' = {}
     /\ pendingPhase' = "durable"
     /\ UNCHANGED <<
@@ -209,7 +232,9 @@ SyncWal ==
         pendingEpoch,
         checkpointPhase,
         buildGeneration,
-        buildEpoch
+        buildEpoch,
+        writesFenced,
+        walHeaderTorn
         >>
 
 ApplyWal ==
@@ -235,7 +260,10 @@ ApplyWal ==
         pendingEpoch,
         checkpointPhase,
         buildGeneration,
-        buildEpoch
+        buildEpoch,
+        fenceEpoch,
+        writesFenced,
+        walHeaderTorn
         >>
 
 ApplyWalFails ==
@@ -260,7 +288,10 @@ ApplyWalFails ==
         diskStatus,
         checkpointPhase,
         buildGeneration,
-        buildEpoch
+        buildEpoch,
+        fenceEpoch,
+        writesFenced,
+        walHeaderTorn
         >>
 
 AcknowledgeCommit ==
@@ -285,11 +316,15 @@ AcknowledgeCommit ==
         diskStatus,
         checkpointPhase,
         buildGeneration,
-        buildEpoch
+        buildEpoch,
+        fenceEpoch,
+        writesFenced,
+        walHeaderTorn
         >>
 
 BeginCheckpoint ==
     /\ mode = "running"
+    /\ (~writesFenced \/ AllowWriteWhileFenced)
     /\ pendingPhase = "none"
     /\ checkpointPhase = "idle"
     /\ activeGeneration < MaxGeneration
@@ -312,7 +347,10 @@ BeginCheckpoint ==
         staleTail,
         diskStatus,
         pendingPhase,
-        pendingEpoch
+        pendingEpoch,
+        fenceEpoch,
+        writesFenced,
+        walHeaderTorn
         >>
 
 PersistCheckpoint ==
@@ -338,7 +376,10 @@ PersistCheckpoint ==
         pendingPhase,
         pendingEpoch,
         buildGeneration,
-        buildEpoch
+        buildEpoch,
+        fenceEpoch,
+        writesFenced,
+        walHeaderTorn
         >>
 
 PrepareWalGeneration ==
@@ -348,6 +389,7 @@ PrepareWalGeneration ==
     /\ walStartByGeneration' =
         [walStartByGeneration EXCEPT ![buildGeneration] = buildEpoch + 1]
     /\ checkpointPhase' = "wal_durable"
+    /\ walHeaderTorn' = (walHeaderTorn \/ SkipWalHeaderAtomicPublish)
     /\ UNCHANGED <<
         mode,
         leases,
@@ -365,7 +407,9 @@ PrepareWalGeneration ==
         pendingPhase,
         pendingEpoch,
         buildGeneration,
-        buildEpoch
+        buildEpoch,
+        fenceEpoch,
+        writesFenced
         >>
 
 PublishManifest ==
@@ -392,66 +436,19 @@ PublishManifest ==
         staleTail,
         diskStatus,
         pendingPhase,
-        pendingEpoch
+        pendingEpoch,
+        fenceEpoch,
+        writesFenced,
+        walHeaderTorn
         >>
 
-Crash ==
-    /\ mode \in {"running", "poisoned"}
-    /\ mode' = "crashed"
-    /\ leases' = {}
-    /\ volatileEpoch' = 0
-    /\ pendingPhase' = "none"
-    /\ pendingEpoch' = 0
+PublishManifestUncertain ==
+    /\ mode = "running"
+    /\ checkpointPhase = "wal_durable"
+    /\ writesFenced' = TRUE
     /\ checkpointPhase' = "idle"
     /\ buildGeneration' = 0
     /\ buildEpoch' = 0
-    /\ UNCHANGED <<
-        durableEpoch,
-        acknowledgedEpoch,
-        activeGeneration,
-        manifestCheckpointEpoch,
-        manifestReplayLsn,
-        checkpointByGeneration,
-        walStartByGeneration,
-        walRecords,
-        tornTail,
-        staleTail,
-        diskStatus
-        >>
-
-Recover(owner) ==
-    /\ mode = "crashed"
-    /\ leases = {}
-    /\ diskStatus = "valid"
-    /\ tornTail = {}
-    /\ mode' = "running"
-    /\ leases' = {owner}
-    /\ volatileEpoch' = durableEpoch
-    /\ tornTail' = {}
-    /\ UNCHANGED <<
-        durableEpoch,
-        acknowledgedEpoch,
-        activeGeneration,
-        manifestCheckpointEpoch,
-        manifestReplayLsn,
-        checkpointByGeneration,
-        walStartByGeneration,
-        walRecords,
-        staleTail,
-        diskStatus,
-        pendingPhase,
-        pendingEpoch,
-        checkpointPhase,
-        buildGeneration,
-        buildEpoch
-        >>
-
-DoctorRepairTornTail ==
-    /\ mode \in {"closed", "crashed"}
-    /\ leases = {}
-    /\ diskStatus = "valid"
-    /\ tornTail # {}
-    /\ tornTail' = {}
     /\ UNCHANGED <<
         mode,
         leases,
@@ -464,13 +461,135 @@ DoctorRepairTornTail ==
         checkpointByGeneration,
         walStartByGeneration,
         walRecords,
+        tornTail,
+        staleTail,
+        diskStatus,
+        pendingPhase,
+        pendingEpoch,
+        fenceEpoch,
+        walHeaderTorn
+        >>
+
+Crash ==
+    /\ mode \in {"running", "poisoned"}
+    /\ mode' = "crashed"
+    /\ leases' = {}
+    /\ volatileEpoch' = 0
+    /\ pendingPhase' = "none"
+    /\ pendingEpoch' = 0
+    /\ checkpointPhase' = "idle"
+    /\ buildGeneration' = 0
+    /\ buildEpoch' = 0
+    /\ writesFenced' = FALSE
+    /\ UNCHANGED <<
+        durableEpoch,
+        acknowledgedEpoch,
+        activeGeneration,
+        manifestCheckpointEpoch,
+        manifestReplayLsn,
+        checkpointByGeneration,
+        walStartByGeneration,
+        walRecords,
+        tornTail,
+        staleTail,
+        diskStatus,
+        fenceEpoch,
+        walHeaderTorn
+        >>
+
+Recover(owner) ==
+    /\ mode = "crashed"
+    /\ leases = {}
+    /\ diskStatus = "valid"
+    /\ ~walHeaderTorn
+    /\ tornTail = {}
+    /\ (~staleTail \/ AllowStaleTailAsCleanEof)
+    /\ mode' = "running"
+    /\ leases' = {owner}
+    /\ volatileEpoch' = durableEpoch
+    /\ writesFenced' = FALSE
+    /\ UNCHANGED <<
+        durableEpoch,
+        acknowledgedEpoch,
+        activeGeneration,
+        manifestCheckpointEpoch,
+        manifestReplayLsn,
+        checkpointByGeneration,
+        walStartByGeneration,
+        walRecords,
+        tornTail,
         staleTail,
         diskStatus,
         pendingPhase,
         pendingEpoch,
         checkpointPhase,
         buildGeneration,
-        buildEpoch
+        buildEpoch,
+        fenceEpoch,
+        walHeaderTorn
+        >>
+
+AutoRepairOpen(owner) ==
+    /\ mode \in {"closed", "crashed"}
+    /\ leases = {}
+    /\ diskStatus = "valid"
+    /\ ~walHeaderTorn
+    /\ (tornTail # {} \/ staleTail)
+    /\ durableEpoch >= fenceEpoch
+    /\ mode' = "running"
+    /\ leases' = {owner}
+    /\ volatileEpoch' = durableEpoch
+    /\ tornTail' = {}
+    /\ staleTail' = FALSE
+    /\ writesFenced' = FALSE
+    /\ UNCHANGED <<
+        durableEpoch,
+        acknowledgedEpoch,
+        activeGeneration,
+        manifestCheckpointEpoch,
+        manifestReplayLsn,
+        checkpointByGeneration,
+        walStartByGeneration,
+        walRecords,
+        diskStatus,
+        pendingPhase,
+        pendingEpoch,
+        checkpointPhase,
+        buildGeneration,
+        buildEpoch,
+        fenceEpoch,
+        walHeaderTorn
+        >>
+
+DoctorRepairTornTail ==
+    /\ mode \in {"closed", "crashed"}
+    /\ leases = {}
+    /\ diskStatus = "valid"
+    /\ (tornTail # {} \/ staleTail)
+    /\ durableEpoch >= fenceEpoch
+    /\ tornTail' = {}
+    /\ staleTail' = FALSE
+    /\ UNCHANGED <<
+        mode,
+        leases,
+        volatileEpoch,
+        durableEpoch,
+        acknowledgedEpoch,
+        activeGeneration,
+        manifestCheckpointEpoch,
+        manifestReplayLsn,
+        checkpointByGeneration,
+        walStartByGeneration,
+        walRecords,
+        diskStatus,
+        pendingPhase,
+        pendingEpoch,
+        checkpointPhase,
+        buildGeneration,
+        buildEpoch,
+        fenceEpoch,
+        writesFenced,
+        walHeaderTorn
         >>
 
 ExposeStaleGenerationFragment ==
@@ -498,7 +617,10 @@ ExposeStaleGenerationFragment ==
         pendingEpoch,
         checkpointPhase,
         buildGeneration,
-        buildEpoch
+        buildEpoch,
+        fenceEpoch,
+        writesFenced,
+        walHeaderTorn
         >>
 
 InjectCompleteChainCorruption ==
@@ -524,7 +646,10 @@ InjectCompleteChainCorruption ==
         pendingEpoch,
         checkpointPhase,
         buildGeneration,
-        buildEpoch
+        buildEpoch,
+        fenceEpoch,
+        writesFenced,
+        walHeaderTorn
         >>
 
 RejectCorruptOpen ==
@@ -533,7 +658,6 @@ RejectCorruptOpen ==
     /\ diskStatus = "corrupt"
     /\ mode' = "failed"
     /\ volatileEpoch' = 0
-    /\ tornTail' = {}
     /\ UNCHANGED <<
         leases,
         durableEpoch,
@@ -544,13 +668,17 @@ RejectCorruptOpen ==
         checkpointByGeneration,
         walStartByGeneration,
         walRecords,
+        tornTail,
         staleTail,
         diskStatus,
         pendingPhase,
         pendingEpoch,
         checkpointPhase,
         buildGeneration,
-        buildEpoch
+        buildEpoch,
+        fenceEpoch,
+        writesFenced,
+        walHeaderTorn
         >>
 
 Next ==
@@ -565,8 +693,10 @@ Next ==
     \/ PersistCheckpoint
     \/ PrepareWalGeneration
     \/ PublishManifest
+    \/ PublishManifestUncertain
     \/ Crash
     \/ \E owner \in Owners: Recover(owner)
+    \/ \E owner \in Owners: AutoRepairOpen(owner)
     \/ DoctorRepairTornTail
     \/ ExposeStaleGenerationFragment
     \/ InjectCompleteChainCorruption
@@ -593,6 +723,9 @@ TypeOK ==
     /\ checkpointPhase \in CheckpointPhases
     /\ buildGeneration \in Generations
     /\ buildEpoch \in Epochs
+    /\ fenceEpoch \in Epochs
+    /\ writesFenced \in BOOLEAN
+    /\ walHeaderTorn \in BOOLEAN
 
 SingleDirectoryOwner == Cardinality(leases) <= 1
 
@@ -637,8 +770,14 @@ TornTailIsUnsyncedActiveAppend ==
         /\ record.epoch = durableEpoch + 1
         /\ record \notin walRecords
 
-StaleFragmentReadsAsEndOfLog ==
-    staleTail => tornTail = {}
+StaleFragmentFailsClosedWithoutRepair ==
+    staleTail => mode \in {"closed", "crashed", "failed"}
+
+FencedHandleRefusesWrites ==
+    writesFenced => pendingPhase = "none" /\ checkpointPhase = "idle"
+
+NoTornWalHeader ==
+    ~walHeaderTorn
 
 CorruptCompleteChainNeverServes ==
     diskStatus = "corrupt" => mode \in {"closed", "crashed", "failed"}

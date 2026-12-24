@@ -849,17 +849,11 @@ fn resize(governor: &RuntimeGovernor, cpus: usize, capacity: u64) {
     assert_eq!(governor.snapshot().limits.memory_capacity_bytes, capacity);
 }
 
-/// The apply's requirement on a default configuration: the blocking-operator
-/// memory of the migration batch plus the checkpoint working-memory floor.
+/// The apply's requirement on a default configuration: the checkpoint
+/// working-memory floor alone (no fixed `blocking_operator_bytes` migration
+/// share, #2101).
 fn apply_requirement() -> u64 {
-    u64::try_from(
-        DatabaseConfig::default()
-            .execution_memory
-            .blocking_operator_bytes
-            .get(),
-    )
-    .unwrap()
-        + crate::CHECKPOINT_WORKING_MEMORY_FLOOR_BYTES
+    crate::CHECKPOINT_WORKING_MEMORY_FLOOR_BYTES
 }
 
 fn commit_epoch(handle: &EmbeddedStoreHandle) -> u64 {
@@ -903,8 +897,11 @@ fn apply_capacity_requirement_is_the_refusal_line() {
             .unwrap(),
         required
     );
-    // More than a plain explicit checkpoint, by the migration share.
-    assert!(required > handle.explicit_checkpoint_capacity_required_bytes());
+    // Matches a plain explicit checkpoint: no fixed migration share (#2101).
+    assert_eq!(
+        required,
+        handle.explicit_checkpoint_capacity_required_bytes()
+    );
     let epoch = commit_epoch(&handle);
     let started = Instant::now();
     let refusal = admission_refusal(
@@ -929,6 +926,16 @@ fn apply_capacity_requirement_is_the_refusal_line() {
     let report = apply(&handle, &RuntimeTaskContext::default()).unwrap();
     assert_eq!(applied(&report), [1, 2]);
     assert!(report.checkpointed, "{report:?}");
+    let memory_report = handle
+        .read_store()
+        .unwrap()
+        .graph
+        .database()
+        .synchronous_schema_checkpoint_memory_report();
+    assert!(
+        memory_report.explicit_last_peak_bytes > 0,
+        "expected incremental working-memory charge during apply: {memory_report:?}"
+    );
     assert_eq!(unserved(&handle), Vec::new());
     assert!(uses_key_index(&handle));
 }
@@ -985,6 +992,16 @@ fn apply_under_memory_pressure_is_refused_retryably_and_applies_nothing() {
     let report = apply(&handle, &RuntimeTaskContext::default()).unwrap();
     assert_eq!(applied(&report), [1, 2]);
     assert!(report.checkpointed, "{report:?}");
+    let memory_report = handle
+        .read_store()
+        .unwrap()
+        .graph
+        .database()
+        .synchronous_schema_checkpoint_memory_report();
+    assert!(
+        memory_report.explicit_last_peak_bytes > 0,
+        "expected incremental working-memory charge during apply: {memory_report:?}"
+    );
     assert_eq!(unserved(&handle), Vec::new());
     assert!(uses_key_index(&handle));
 }

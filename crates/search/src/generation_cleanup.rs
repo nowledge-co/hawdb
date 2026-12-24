@@ -582,10 +582,20 @@ impl<S: AsRef<str>> CleanupCandidate<S> {
 fn quarantined_artifact_name(name: &str) -> Option<&str> {
     let (artifact_name, quarantine_id) = name.split_once(".corrupt.")?;
     let mut parts = quarantine_id.split('.');
-    parts.next()?.parse::<u32>().ok()?;
-    parts.next()?.parse::<u64>().ok()?;
-    if parts.next().is_some() {
-        return None;
+    let first = parts.next()?;
+    match parts.next() {
+        Some(second) => {
+            first.parse::<u32>().ok()?;
+            second.parse::<u64>().ok()?;
+            if parts.next().is_some() {
+                return None;
+            }
+        }
+        None => {
+            // Accept legacy single-stamp `.corrupt.<unix_millis>` files from
+            // earlier recovery quarantines so they can still be reclaimed.
+            first.parse::<u128>().ok()?;
+        }
     }
     Some(artifact_name)
 }

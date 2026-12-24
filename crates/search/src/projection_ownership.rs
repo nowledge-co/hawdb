@@ -331,6 +331,23 @@ pub fn read_graph_binding(projection: &Path) -> Result<Option<String>> {
     let Some(text) = read_bounded(projection, GRAPH_BINDING_MARKER)? else {
         return Ok(None);
     };
+    parse_graph_binding(projection, &text).map(Some)
+}
+
+/// Reads the owning graph database identity through a captured
+/// [`hawdb_storage::file_io::SourceDirectory`] handle without re-resolving
+/// `projection` by pathname, or `Ok(None)` when absent.
+pub fn read_graph_binding_in_directory(
+    directory: &hawdb_storage::file_io::SourceDirectory,
+    projection: &Path,
+) -> Result<Option<String>> {
+    let Some(text) = read_bounded_in_directory(directory, projection, GRAPH_BINDING_MARKER)? else {
+        return Ok(None);
+    };
+    parse_graph_binding(projection, &text).map(Some)
+}
+
+fn parse_graph_binding(projection: &Path, text: &str) -> Result<String> {
     let bad = |problem| malformed(projection, GRAPH_BINDING_MARKER, problem);
     let mut lines = text.lines();
     if lines.next() != Some(GRAPH_BINDING_HEADER) {
@@ -344,7 +361,7 @@ pub fn read_graph_binding(projection: &Path) -> Result<Option<String>> {
     if lines.any(|line| !line.is_empty()) {
         return Err(bad("has unexpected trailing lines"));
     }
-    Ok(Some(owner.to_string()))
+    Ok(owner.to_string())
 }
 
 /// Outcome of attempting to durably record `.search_projection.graph_binding`
@@ -374,7 +391,30 @@ fn unrelated_graph_binding_error(
 /// targeting projection B) and unverified legacy external projections with no
 /// recorded graph binding.
 pub fn require_verified_graph_binding(projection: &Path, expected_owner: &str) -> Result<()> {
-    match read_graph_binding(projection)? {
+    verify_graph_binding(projection, expected_owner, read_graph_binding(projection)?)
+}
+
+/// Requires that the captured directory `directory` has a durable graph
+/// binding matching `expected_owner`, pinning verification to the locked
+/// directory inode rather than re-resolving `projection` by pathname (#2386).
+pub fn require_verified_graph_binding_in_directory(
+    directory: &hawdb_storage::file_io::SourceDirectory,
+    projection: &Path,
+    expected_owner: &str,
+) -> Result<()> {
+    verify_graph_binding(
+        projection,
+        expected_owner,
+        read_graph_binding_in_directory(directory, projection)?,
+    )
+}
+
+fn verify_graph_binding(
+    projection: &Path,
+    expected_owner: &str,
+    recorded: Option<String>,
+) -> Result<()> {
+    match recorded {
         Some(recorded) if recorded == expected_owner => Ok(()),
         Some(recorded) => Err(unrelated_graph_binding_error(
             projection,
@@ -458,6 +498,27 @@ fn read_bounded(projection: &Path, name: &str) -> Result<Option<String>> {
         Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(error.into()),
     };
+    read_bounded_file(file, projection, name)
+}
+
+fn read_bounded_in_directory(
+    directory: &hawdb_storage::file_io::SourceDirectory,
+    projection: &Path,
+    name: &str,
+) -> Result<Option<String>> {
+    let file = match directory.open_child(&directory.operation_context(), name) {
+        Ok(file) => file,
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error.into()),
+    };
+    read_bounded_file(file, projection, name)
+}
+
+fn read_bounded_file(
+    file: hawdb_storage::file_io::File,
+    projection: &Path,
+    name: &str,
+) -> Result<Option<String>> {
     let mut text = String::new();
     file.take(MAX_MARKER_BYTES + 1).read_to_string(&mut text)?;
     if text.len() as u64 > MAX_MARKER_BYTES {

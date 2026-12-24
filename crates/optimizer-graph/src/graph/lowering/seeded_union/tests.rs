@@ -318,6 +318,9 @@ fn a_seeded_path_keeps_named_variable_length_lists_and_conflicting_patterns() {
                 min_hops: 1,
                 max_hops,
                 target: node("b", b),
+                hop_predicate: None,
+                materialize_relationships: false,
+                path_variable: None,
             },
         ]
     };

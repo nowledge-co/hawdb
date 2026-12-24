@@ -3,7 +3,7 @@
 #     python3 scripts/check-persistent-format.py --update
 # after deciding whether the change makes existing databases unreadable; if
 # it does, bump PERSISTENT_FORMAT_VERSION in crates/storage/src/persistent_format.rs first.
-persistent_format_version 10
+persistent_format_version 11
 crates/storage/src/append_table/codec.rs const APPEND_WAL_MAGIC: &[u8; 8] = b"SKAPWAL1";
 crates/storage/src/append_table/codec.rs const APPEND_CODEC_VERSION: u16 = 3;
 crates/storage/src/append_table/publication.rs const MANIFEST_MAGIC: &[u8; 8] = b"SKAPMAN1";
@@ -49,7 +49,7 @@ crates/storage/src/column_group/mod.rs pub const DELETION_VECTOR_MAGIC: &[u8; 9]
 crates/storage/src/column_group/shadow_metadata.rs const SHADOW_KEY_DICTIONARY_MAGIC: &[u8; 9] = b"SKNSHKEY1";
 crates/storage/src/column_group/shadow_metadata.rs const SHADOW_KEY_DICTIONARY_VERSION: u32 = 1;
 crates/storage/src/durable_manifest.rs pub const STORAGE_VERSION: &str = "hawdb-storage-v1";
-crates/storage/src/durable_manifest.rs pub const MANIFEST_STORAGE_VERSION: &str = "hawdb-storage-v3";
+crates/storage/src/durable_manifest.rs pub const MANIFEST_STORAGE_VERSION: &str = "hawdb-storage-v4";
 crates/storage/src/durable_manifest.rs pub const STORAGE_VERSION_REVISION: u16 = 1;
 crates/storage/src/durable_manifest.rs const STORAGE_VERSION_PREFIX: &str = "hawdb-storage-v";
 crates/storage/src/file_io/source_directory/windows.rs const FILE_FS_FULL_SIZE_INFORMATION: i32 = 7;
@@ -60,8 +60,8 @@ crates/storage/src/graph_descriptor_tree.rs const ROOT_MAGIC: &[u8; 8] = b"SKGDR
 crates/storage/src/graph_descriptor_tree.rs const ROOT_VERSION: u16 = 1;
 crates/storage/src/index_page.rs const PAGE_MAGIC: &[u8; 8] = b"SKINIDX1";
 crates/storage/src/index_page.rs const PAGE_VERSION: u16 = 1;
-crates/storage/src/persistent_format.rs pub const PERSISTENT_FORMAT_VERSION: u32 = 10;
-crates/storage/src/projection/artifact.rs const PROJECTED_GRAPH_ARTIFACT_VERSION: u64 = 2;
+crates/storage/src/persistent_format.rs pub const PERSISTENT_FORMAT_VERSION: u32 = 11;
+crates/storage/src/projection/artifact.rs const PROJECTED_GRAPH_ARTIFACT_VERSION: u64 = 3;
 crates/storage/src/projection_generation.rs const DATA_MAGIC: &[u8; 8] = b"SKPRGD01";
 crates/storage/src/projection_generation.rs const MANIFEST_MAGIC: &[u8; 8] = b"SKPRGM01";
 crates/storage/src/projection_generation.rs const HEAD_MAGIC: &[u8; 8] = b"SKPRGH01";
@@ -120,7 +120,8 @@ crates/search/src/out_of_core/manifest_version.rs pub(super) const COMPACT_VECTO
 crates/search/src/out_of_core/manifest_version.rs pub(super) const QUANTIZED_F16_DISKANN_RABITQ_VERSION: u16 = 7;
 crates/search/src/out_of_core/manifest_version.rs pub(super) const QUANTIZED_RABITQ_4BIT_ONLY_VERSION: u16 = 8;
 crates/search/src/out_of_core/manifest_version.rs pub(crate) const UNICODE_FOLD_ANALYZER_VERSION: u16 = 9;
-crates/search/src/out_of_core/manifest_version.rs pub(crate) const LANGUAGE_ANALYZER_VERSION: u16 = 10;
+crates/search/src/out_of_core/manifest_version.rs pub(crate) const TYPED_METADATA_SYNOPSIS_VERSION: u16 = 10;
+crates/search/src/out_of_core/manifest_version.rs pub(crate) const LANGUAGE_ANALYZER_VERSION: u16 = 11;
 crates/search/src/out_of_core/manifest_version.rs pub(super) const READER_VERSION: u16 = LANGUAGE_ANALYZER_VERSION;
 crates/search/src/out_of_core/metadata_blocks.rs pub(super) const MAGIC: &[u8; 8] = b"HDMBLK01";
 crates/search/src/out_of_core/metadata_blocks.rs pub(super) const LAYOUT_VERSION: u16 = 1;
@@ -136,6 +137,7 @@ crates/search/src/out_of_core.rs const LEGACY_POSTINGS_OUT_OF_CORE_LAYOUT_FORMAT
 crates/search/src/out_of_core.rs const POSTINGLESS_OUT_OF_CORE_LAYOUT_FORMAT: &str = "HAWDB_SEARCH_OUT_OF_CORE_LAYOUT_V2";
 crates/search/src/out_of_core.rs const SUPERSEDED_OUT_OF_CORE_LAYOUT_FORMATS: &[&str] = &["HAWDB_SEARCH_OUT_OF_CORE_LAYOUT_V1"];
 crates/search/src/out_of_core.rs pub(crate) const VALUE_SUMMARY_DESCRIPTOR_VERSION: u16 = 4;
+crates/search/src/out_of_core.rs pub(crate) const TYPED_SYNOPSIS_DESCRIPTOR_VERSION: u16 = 5;
 crates/vector-projection/src/artifact.rs const FOOTER_MAGIC: &[u8; 8] = b"SKRQBF01";
 crates/vector-projection/src/diskann/artifact.rs const MAGIC: &[u8; 8] = b"HDANN002";
 crates/vector-projection/src/diskann/artifact.rs const MAGIC_V3: &[u8; 8] = b"HDANN003";

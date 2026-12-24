@@ -129,6 +129,11 @@ impl DurableStore {
             .retains_previous()
             .then_some(self.previous_adjacency_generation)
             .flatten();
+        let previous_property_projection = self
+            .checkpoint_generation_retention
+            .retains_previous()
+            .then_some(self.previous_property_projection_generation)
+            .flatten();
         let retain_unknown_previous_graph = self.checkpoint_generation_retention.retains_previous()
             && self.checkpoint_epoch > 1
             && self.previous_graph_generation.is_none();
@@ -136,6 +141,10 @@ impl DurableStore {
             self.checkpoint_generation_retention.retains_previous()
                 && self.checkpoint_epoch > 1
                 && self.previous_adjacency_generation.is_none();
+        let retain_unknown_previous_property_projection =
+            self.checkpoint_generation_retention.retains_previous()
+                && self.checkpoint_epoch > 1
+                && self.previous_property_projection_generation.is_none();
         fs::read_dir(&self.root_path)
             .into_iter()
             .flatten()
@@ -150,6 +159,13 @@ impl DurableStore {
                     adjacency == self.adjacency_generation()
                         || Some(adjacency) == previous_adjacency
                         || (retain_unknown_previous_adjacency && adjacency <= retain_from)
+                } else if let Some(projection) =
+                    crate::artifact_files::parse_property_projection_generation_file(name)
+                {
+                    projection == self.property_projection_generation()
+                        || Some(projection) == previous_property_projection
+                        || (retain_unknown_previous_property_projection
+                            && projection <= retain_from)
                 } else {
                     crate::artifact_files::parse_graph_generation_file(name).is_some_and(|graph| {
                         graph == self.graph_generation()
@@ -450,21 +466,28 @@ impl DurableStore {
             .map(|pins| pins.adjacency_generations().clone())
             .unwrap_or_default();
         retained_adjacencies.insert(self.adjacency_generation());
+        let mut retained_property_projections = pinned_reader_generations
+            .map(|pins| pins.property_projection_generations().clone())
+            .unwrap_or_default();
+        retained_property_projections.insert(self.property_projection_generation());
         retained_generations.insert(current_generation);
         let retain_previous = self.checkpoint_generation_retention.retains_previous()
             && previous_checkpoint_generation > 0;
         // After reopen, `previous_graph_generation` / `previous_adjacency_generation`
-        // are unknown until the next checkpoint adoption. Conservatively retain
-        // older graph/adjacency artifacts at or below the rollback checkpoint so
-        // carried bundles (and independently carried adjacency) survive until
-        // the rollback checkpoint ages out.
+        // / `previous_property_projection_generation` are unknown until the next
+        // checkpoint adoption. Conservatively retain older artifacts at or below
+        // the rollback checkpoint so carried bundles and independently carried
+        // families survive until the rollback checkpoint ages out.
         let retain_unknown_previous_graph =
             retain_previous && self.previous_graph_generation.is_none();
         let retain_unknown_previous_adjacency =
             retain_previous && self.previous_adjacency_generation.is_none();
+        let retain_unknown_previous_property_projection =
+            retain_previous && self.previous_property_projection_generation.is_none();
         if self.checkpoint_generation_retention.retains_previous() {
             retained_graph_generations.extend(self.previous_graph_generation);
             retained_adjacencies.extend(self.previous_adjacency_generation);
+            retained_property_projections.extend(self.previous_property_projection_generation);
             // WAL rotations share the namespace and may leave gaps between
             // checkpoints. Preserve the actual preceding recovery generation.
             if previous_checkpoint_generation > 0 {
@@ -511,6 +534,15 @@ impl DurableStore {
                 if retained_adjacencies.contains(&adjacency)
                     || (retain_unknown_previous_adjacency
                         && adjacency <= previous_checkpoint_generation)
+                {
+                    continue;
+                }
+            } else if let Some(projection) =
+                crate::artifact_files::parse_property_projection_generation_file(name)
+            {
+                if retained_property_projections.contains(&projection)
+                    || (retain_unknown_previous_property_projection
+                        && projection <= previous_checkpoint_generation)
                 {
                     continue;
                 }

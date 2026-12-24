@@ -105,7 +105,6 @@ jobs:
   build:
     permissions:
       contents: read
-      id-token: write
     name: Node and Electron (${{ matrix.host.platform }})
     needs: source
     runs-on: ${{ matrix.host.os }}
@@ -131,12 +130,9 @@ jobs:
           node-version: "24"
           cache: npm
           cache-dependency-path: bindings/node/package-lock.json
-      - name: Configure cached native Bazel
+      - name: Configure native Bazel
         if: runner.os != 'Windows'
         uses: ./.github/actions/native-bazel
-        with:
-          workload-identity-provider: ${{ vars.HAWDB_CACHE_WORKLOAD_IDENTITY_PROVIDER }}
-          scope: node
       - name: Configure cached Windows Bazel
         id: windows-bazel
         if: runner.os == 'Windows'

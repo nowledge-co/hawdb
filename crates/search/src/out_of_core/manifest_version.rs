@@ -65,10 +65,15 @@ pub(super) const QUANTIZED_RABITQ_4BIT_ONLY_VERSION: u16 = 8;
 /// manifest, selecting the v4 Unicode diacritic/ligature folding analyzer.
 pub(crate) const UNICODE_FOLD_ANALYZER_VERSION: u16 = 9;
 
-/// Version 10 adds `analyzer_language` on the selector manifest, selecting an
+/// Version 10 adds optional V5 segment descriptors (`HAWDB_SEARCH_SEGMENTS_V5`,
+/// `descriptor_version: 5`) carrying exact `i64` / timestamp-millis typed
+/// metadata synopses for opt-in interval and bitemporal segment pruning.
+pub(crate) const TYPED_METADATA_SYNOPSIS_VERSION: u16 = 10;
+
+/// Version 11 adds `analyzer_language` on the selector manifest, selecting an
 /// opt-in per-language Snowball analyzer (v5 digest prefix; requires
 /// `lexical_analyzer_mode: "unicode_fold"`).
-pub(crate) const LANGUAGE_ANALYZER_VERSION: u16 = 10;
+pub(crate) const LANGUAGE_ANALYZER_VERSION: u16 = 11;
 
 /// The highest selector version this reader decodes. It is also the
 /// `format_version` this writer stamps on a selector above the base version.
@@ -100,7 +105,7 @@ struct VersionProbe {
 /// decoded. The refusal is reported only for an intact envelope whose
 /// checksum matches; anything else is left to the strict decode, which keeps
 /// reporting malformed or damaged selectors as storage failures.
-pub(super) fn check_reader_version(bytes: &[u8], supported: u16) -> Result<()> {
+pub(crate) fn check_reader_version(bytes: &[u8], supported: u16) -> Result<()> {
     check_reader_version_with_context(bytes, supported, None)
 }
 

@@ -713,6 +713,19 @@ impl SegmentVectorIndex {
         Ok(Some(ordinal))
     }
 
+    /// Returns the logical `f32` embedding byte length for `id` from the
+    /// in-memory ID directory without reading or decoding vector payload rows.
+    pub(super) fn embedding_bytes_for_id(&self, id: &str) -> Result<Option<usize>> {
+        if self.lookup_row(id).is_none() {
+            return Ok(None);
+        }
+        self.head
+            .dimension
+            .checked_mul(size_of::<f32>())
+            .map(Some)
+            .ok_or_else(|| invalid(self.segment_id, "embedding size overflow"))
+    }
+
     /// Resolves a single document's embedding on demand with bounded, admitted
     /// scratch memory (`dimension * 4` bytes).
     pub(super) fn lookup_embedding(

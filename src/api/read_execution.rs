@@ -79,6 +79,7 @@ impl<S: executor::ExecutionStore> DatabaseReadTransaction<S> {
         let body = statement_body(&statement);
         if matches!(body, cypher::Statement::Checkpoint) {
             reject_transaction_control_parameters("CHECKPOINT", parameters)?;
+            self.config.ensure_write_mode()?;
             return Err(HawDBError::Execution(
                 "CHECKPOINT is not allowed inside a read transaction".into(),
             ));
@@ -102,6 +103,7 @@ impl<S: executor::ExecutionStore> DatabaseReadTransaction<S> {
             )?,
         };
         if executor::is_mutation_plan(&optimized.physical_plan)? {
+            self.config.ensure_write_mode()?;
             return Err(HawDBError::Execution(
                 "read transaction query must not be a mutation".into(),
             ));

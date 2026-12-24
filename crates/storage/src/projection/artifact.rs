@@ -27,7 +27,7 @@ use std::collections::BTreeMap;
 mod encoded;
 pub use encoded::CheckpointProjectedGraphText;
 
-const PROJECTED_GRAPH_ARTIFACT_VERSION: u64 = 2;
+const PROJECTED_GRAPH_ARTIFACT_VERSION: u64 = 3;
 
 /// Consume one projection at a time without materializing another graph map.
 pub fn encode_projected_graph_artifacts<'a>(

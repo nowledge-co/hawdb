@@ -30,7 +30,7 @@ use super::super::pattern_start::{self, PathEdge, PathNode, StartDecision};
 use super::super::OptimizerCatalog;
 use crate::{OptimizerQualificationOptions, OptionalOptimizerRule, RuleEvent};
 use hawdb_core::{RelationshipDirection, Value};
-use hawdb_plan_cypher::{GraphMatchNode, GraphMatchProgram, GraphMatchStep};
+use hawdb_plan_cypher::{GraphMatchNode, GraphMatchProgram, GraphMatchStep, Predicate};
 use std::collections::{BTreeMap, BTreeSet};
 
 /// Why a node may start a path. Lower ranks are preferred.
@@ -88,6 +88,9 @@ struct PathRelationship {
     direction: RelationshipDirection,
     min_hops: usize,
     max_hops: usize,
+    hop_predicate: Option<Box<Predicate>>,
+    materialize_relationships: bool,
+    path_variable: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -254,8 +257,10 @@ fn estimate_view<'p>(
             direction: relationship.direction,
             min_hops: relationship.min_hops,
             max_hops: relationship.max_hops,
-            reversible: relationship.relationship.is_none()
-                || (relationship.min_hops == 1 && relationship.max_hops == 1),
+            reversible: (relationship.relationship.is_none()
+                || (relationship.min_hops == 1 && relationship.max_hops == 1))
+                && relationship.hop_predicate.is_none()
+                && relationship.path_variable.is_none(),
         })
         .collect::<Vec<_>>();
     (nodes, edges)
@@ -325,10 +330,11 @@ pub(super) fn seeded_path_steps(
         .nodes
         .iter()
         .position(|node| node.variable == variable)?;
-    if path.relationships[..start]
-        .iter()
-        .any(|relationship| relationship.relationship.is_some() && !relationship.single_hop())
-    {
+    if path.relationships[..start].iter().any(|relationship| {
+        (relationship.relationship.is_some() && !relationship.single_hop())
+            || relationship.hop_predicate.is_some()
+            || relationship.path_variable.is_some()
+    }) {
         return None;
     }
     let properties = &mut path.nodes[start].properties;
@@ -369,6 +375,9 @@ fn split_paths(steps: &[GraphMatchStep]) -> Option<Vec<PatternPath>> {
                 min_hops,
                 max_hops,
                 target,
+                hop_predicate,
+                materialize_relationships,
+                path_variable,
             } => {
                 let path = paths.last_mut()?;
                 if path.nodes.last()?.variable != *source {
@@ -382,6 +391,9 @@ fn split_paths(steps: &[GraphMatchStep]) -> Option<Vec<PatternPath>> {
                     direction: *direction,
                     min_hops: *min_hops,
                     max_hops: *max_hops,
+                    hop_predicate: hop_predicate.clone(),
+                    materialize_relationships: *materialize_relationships,
+                    path_variable: path_variable.clone(),
                 });
                 path.nodes.push(target.clone());
             }
@@ -430,6 +442,9 @@ fn expand(
         min_hops: relationship.min_hops,
         max_hops: relationship.max_hops,
         target: target.clone(),
+        hop_predicate: relationship.hop_predicate.clone(),
+        materialize_relationships: relationship.materialize_relationships,
+        path_variable: relationship.path_variable.clone(),
     }
 }
 
@@ -467,6 +482,9 @@ mod tests {
             min_hops: 1,
             max_hops: 1,
             target,
+            hop_predicate: None,
+            materialize_relationships: false,
+            path_variable: None,
         }
     }
 
@@ -580,6 +598,9 @@ mod tests {
                     min_hops: 1,
                     max_hops: 1,
                     target: m.clone(),
+                    hop_predicate: None,
+                    materialize_relationships: false,
+                    path_variable: None,
                 },
                 hop("m", "S", Undirected, node("c", "")),
             ],
@@ -601,6 +622,9 @@ mod tests {
                     min_hops: 1,
                     max_hops: 1,
                     target: a,
+                    hop_predicate: None,
+                    materialize_relationships: false,
+                    path_variable: None,
                 },
             ]
         );
@@ -621,6 +645,9 @@ mod tests {
                     min_hops: 0,
                     max_hops: 3,
                     target: node("b", "Person"),
+                    hop_predicate: None,
+                    materialize_relationships: false,
+                    path_variable: None,
                 },
             ],
             &["b"],
@@ -640,6 +667,9 @@ mod tests {
                     min_hops: 0,
                     max_hops: 3,
                     target: node("a", "Person"),
+                    hop_predicate: None,
+                    materialize_relationships: false,
+                    path_variable: None,
                 },
             ]
         );

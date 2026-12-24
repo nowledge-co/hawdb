@@ -119,12 +119,29 @@ impl SearchCandidateOutput {
         result: SearchResultSet,
         out_of_core_metrics: Option<SearchOutOfCoreMetrics>,
     ) -> crate::Result<Self> {
+        Self::from_search_result_with_typed_report(
+            request,
+            compression,
+            result,
+            out_of_core_metrics,
+            None,
+        )
+    }
+
+    pub(super) fn from_search_result_with_typed_report(
+        request: &SearchCandidateRequest,
+        compression: CompressedVectorSearchMode,
+        result: SearchResultSet,
+        out_of_core_metrics: Option<SearchOutOfCoreMetrics>,
+        typed_predicate_report: Option<crate::TypedSearchPredicateReport>,
+    ) -> crate::Result<Self> {
         let report = search_candidate_report(request, compression, &result);
         report.ensure_requested_exact_vector_search()?;
         Ok(Self {
             result,
             report,
             out_of_core_metrics,
+            typed_predicate_report,
         })
     }
 

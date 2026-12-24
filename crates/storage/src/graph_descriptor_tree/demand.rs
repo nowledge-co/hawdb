@@ -41,6 +41,11 @@ mod leaf_scope;
 use leaf_scope::RetainedLeaf;
 pub use leaf_scope::{descriptor_retained_leaf_hits_for_test, DescriptorLeafScope};
 
+// Borrow the callback at the traversal boundary so all callers share the
+// recursive page walker, including retained-leaf scans and exhaustive scrubs.
+type ScanConsumer<'a> = dyn FnMut(&[u8], &[u8]) -> Result<GraphDescriptorTreeScanControl, GraphDescriptorTreeError>
+    + 'a;
+
 const DEFAULT_MAX_READ_PAGES: u64 = 4_096;
 const DEFAULT_MAX_READ_BYTES: u64 = 64 * 1024 * 1024;
 const DEFAULT_MAX_READ_DESCRIPTORS: u64 = 1_048_576;
@@ -170,7 +175,7 @@ impl GraphDescriptorTreeDemandReader {
         &self,
         prefix: &[u8],
         limits: GraphDescriptorTreeReadLimits,
-        consumer: impl FnMut(
+        mut consumer: impl FnMut(
             &[u8],
             &[u8],
         )
@@ -186,7 +191,7 @@ impl GraphDescriptorTreeDemandReader {
             GraphDescriptorTreeScanStart::Prefix(prefix),
             limits,
             None,
-            consumer,
+            &mut consumer,
         )
     }
 
@@ -200,7 +205,7 @@ impl GraphDescriptorTreeDemandReader {
         &self,
         prefix: &[u8],
         limits: GraphDescriptorTreeReadLimits,
-        consumer: impl FnMut(
+        mut consumer: impl FnMut(
             &[u8],
             &[u8],
         )
@@ -216,7 +221,7 @@ impl GraphDescriptorTreeDemandReader {
             GraphDescriptorTreeScanStart::Prefix(prefix),
             limits,
             Some(prefix),
-            consumer,
+            &mut consumer,
         )
     }
 
@@ -224,7 +229,7 @@ impl GraphDescriptorTreeDemandReader {
         &self,
         lower_bound: &[u8],
         limits: GraphDescriptorTreeReadLimits,
-        consumer: impl FnMut(
+        mut consumer: impl FnMut(
             &[u8],
             &[u8],
         )
@@ -240,7 +245,7 @@ impl GraphDescriptorTreeDemandReader {
             GraphDescriptorTreeScanStart::LowerBound(lower_bound),
             limits,
             None,
-            consumer,
+            &mut consumer,
         )
     }
 
@@ -254,7 +259,7 @@ impl GraphDescriptorTreeDemandReader {
         lower_bound: &[u8],
         upper_bound: &[u8],
         limits: GraphDescriptorTreeReadLimits,
-        consumer: impl FnMut(
+        mut consumer: impl FnMut(
             &[u8],
             &[u8],
         )
@@ -270,7 +275,7 @@ impl GraphDescriptorTreeDemandReader {
             GraphDescriptorTreeScanStart::LowerBound(lower_bound),
             limits,
             Some(upper_bound),
-            consumer,
+            &mut consumer,
         )
     }
 
@@ -279,7 +284,7 @@ impl GraphDescriptorTreeDemandReader {
         &self,
         upper_bound: &[u8],
         limits: GraphDescriptorTreeReadLimits,
-        consumer: impl FnMut(
+        mut consumer: impl FnMut(
             &[u8],
             &[u8],
         )
@@ -295,7 +300,7 @@ impl GraphDescriptorTreeDemandReader {
             GraphDescriptorTreeScanStart::UpperBound(upper_bound),
             limits,
             None,
-            consumer,
+            &mut consumer,
         )
     }
 
@@ -304,11 +309,7 @@ impl GraphDescriptorTreeDemandReader {
         start: GraphDescriptorTreeScanStart<'_>,
         limits: GraphDescriptorTreeReadLimits,
         retain_upper: Option<&[u8]>,
-        mut consumer: impl FnMut(
-            &[u8],
-            &[u8],
-        )
-            -> Result<GraphDescriptorTreeScanControl, GraphDescriptorTreeError>,
+        consumer: &mut ScanConsumer<'_>,
     ) -> Result<
         (
             GraphDescriptorTreeReadReport,
@@ -359,17 +360,10 @@ impl GraphDescriptorTreeDemandReader {
             None
         };
         let result = match (&retained, &self.root.root) {
-            (Some(leaf), _) => self.scan_retained_leaf(leaf, start, &mut state, &mut consumer),
+            (Some(leaf), _) => self.scan_retained_leaf(leaf, start, &mut state, consumer),
             (None, Some(root)) if start.range_may_match(root) => {
                 state.capture_leaf = retain_active;
-                self.scan_page(
-                    root,
-                    self.root.height,
-                    start,
-                    true,
-                    &mut state,
-                    &mut consumer,
-                )
+                self.scan_page(root, self.root.height, start, true, &mut state, consumer)
             }
             (None, Some(_) | None) => Ok(GraphDescriptorTreeScanControl::Continue),
         };
@@ -403,11 +397,7 @@ impl GraphDescriptorTreeDemandReader {
 
     fn deep_visit_inner(
         &self,
-        consumer: &mut impl FnMut(
-            &[u8],
-            &[u8],
-        )
-            -> Result<GraphDescriptorTreeScanControl, GraphDescriptorTreeError>,
+        consumer: &mut ScanConsumer<'_>,
     ) -> Result<GraphDescriptorTreeScrubReport, GraphDescriptorTreeError> {
         let artifact_bytes_hashed = self.verify_whole_artifact()?;
         let limits = GraphDescriptorTreeReadLimits {
@@ -498,11 +488,7 @@ impl GraphDescriptorTreeDemandReader {
         start: GraphDescriptorTreeScanStart<'_>,
         use_cache: bool,
         state: &mut TraversalState,
-        consumer: &mut impl FnMut(
-            &[u8],
-            &[u8],
-        )
-            -> Result<GraphDescriptorTreeScanControl, GraphDescriptorTreeError>,
+        consumer: &mut ScanConsumer<'_>,
     ) -> Result<GraphDescriptorTreeScanControl, GraphDescriptorTreeError> {
         state.admit_page(reference)?;
         let page = self.read_page(reference, use_cache, &mut state.report)?;
@@ -528,11 +514,7 @@ impl GraphDescriptorTreeDemandReader {
         leaf: &RetainedLeaf,
         start: GraphDescriptorTreeScanStart<'_>,
         state: &mut TraversalState,
-        consumer: &mut impl FnMut(
-            &[u8],
-            &[u8],
-        )
-            -> Result<GraphDescriptorTreeScanControl, GraphDescriptorTreeError>,
+        consumer: &mut ScanConsumer<'_>,
     ) -> Result<GraphDescriptorTreeScanControl, GraphDescriptorTreeError> {
         state.admit_page(&leaf.reference)?;
         state.report.retained_leaf_hits = 1;
@@ -555,11 +537,7 @@ impl GraphDescriptorTreeDemandReader {
         start: GraphDescriptorTreeScanStart<'_>,
         use_cache: bool,
         state: &mut TraversalState,
-        consumer: &mut impl FnMut(
-            &[u8],
-            &[u8],
-        )
-            -> Result<GraphDescriptorTreeScanControl, GraphDescriptorTreeError>,
+        consumer: &mut ScanConsumer<'_>,
     ) -> Result<GraphDescriptorTreeScanControl, GraphDescriptorTreeError> {
         let (first, last, reverse, comparisons) = match start {
             GraphDescriptorTreeScanStart::All => (0, page.len(), false, 0),

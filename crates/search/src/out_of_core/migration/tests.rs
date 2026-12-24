@@ -129,18 +129,41 @@ fn open_migrated_with_policy(
     options: &SearchStorageMigrationOptions,
     policy: crate::SearchLexicalSourcePolicy,
 ) -> Result<(SearchOutOfCoreReader, SearchStorageMigrationReport)> {
+    open_with_compaction_policy(root, options, policy, false)
+}
+
+fn compact_migrated(
+    root: &Path,
+    options: &SearchStorageMigrationOptions,
+) -> Result<(SearchOutOfCoreReader, SearchStorageMigrationReport)> {
+    open_with_compaction_policy(
+        root,
+        options,
+        crate::SearchLexicalSourcePolicy::default(),
+        true,
+    )
+}
+
+fn open_with_compaction_policy(
+    root: &Path,
+    options: &SearchStorageMigrationOptions,
+    policy: crate::SearchLexicalSourcePolicy,
+    compact: bool,
+) -> Result<(SearchOutOfCoreReader, SearchStorageMigrationReport)> {
     let graph_dir = paired_graph_dir(root);
     let graph_lease = hawdb_storage::ownership::DatabaseDirectoryLease::acquire(&graph_dir)
         .map_err(|error| HawDBError::Execution(format!("test graph lease failed: {error}")))?;
     let ownership =
         StartupMigrationOwnership::from_database_lease(&std::sync::Arc::new(graph_lease))?;
-    let preflighted = preflight_startup_storage_migration(
+    let preflighted = preflight_storage_migration(
         root,
         SearchOutOfCoreConfig::default(),
         crate::SearchAnalyzerLexicon::default(),
+        crate::SearchLexicalTermPolicy::default(),
         policy,
         options,
         ownership,
+        compact,
     )?;
     preflighted.execute()
 }
@@ -961,7 +984,7 @@ fn migration_rejects_format_downgrades_with_and_without_mutations() {
         // Same-format migration with pending mutation runs must still succeed
         // (compacting away the mutation run while keeping the format version).
         if add_mutation {
-            let (reopened, report) = open_migrated(
+            let (reopened, report) = compact_migrated(
                 &dir.0,
                 &SearchStorageMigrationOptions::new(source_format, true),
             )
@@ -1091,7 +1114,7 @@ fn v4_compatible_migration_follows_value_summary_contract_without_downgrade_refu
     let mutated = SearchOutOfCoreReader::open(&dir.0).unwrap();
     assert!(!mutated.manifest.mutation_runs.is_empty());
     drop(mutated);
-    let (reopened, migrated_v4) = open_migrated(
+    let (reopened, migrated_v4) = compact_migrated(
         &dir.0,
         &SearchStorageMigrationOptions::new(SearchOutOfCoreStorageFormat::Compatible, false),
     )
@@ -1229,7 +1252,7 @@ fn v4_compatible_migration_follows_value_summary_contract_without_downgrade_refu
         manifest_version::VALUE_SUMMARY_VERSION
     );
     drop(deleted_reader);
-    let (reopened_deleted, compacted) = open_migrated(
+    let (reopened_deleted, compacted) = compact_migrated(
         &dir_deleted.0,
         &SearchStorageMigrationOptions::new(SearchOutOfCoreStorageFormat::Compatible, false),
     )
@@ -1343,8 +1366,13 @@ fn startup_migration_enforces_exclusive_publish_lease_and_rejects_future_selecto
             .err()
             .expect("read-only database lease must be rejected");
         assert!(
-            matches!(ro_err, HawDBError::Semantic(_)),
-            "expected Semantic refusal for read-only lease, got {ro_err:?}"
+            matches!(
+                ro_err,
+                HawDBError::ReadOnly {
+                    operation: "migrate_search_storage_format"
+                }
+            ),
+            "expected typed refusal for read-only lease, got {ro_err:?}"
         );
 
         let empty_dir = std::env::temp_dir().join(format!(
@@ -4510,7 +4538,7 @@ fn lexical_analyzer_mode_v3_with_mutation_run_migration_and_guards() {
     let compact_same_compatible =
         SearchStorageMigrationOptions::new(SearchOutOfCoreStorageFormat::Compatible, false);
     let (compacted_compatible, compacted_compatible_report) =
-        open_migrated(&dir.0, &compact_same_compatible).unwrap();
+        compact_migrated(&dir.0, &compact_same_compatible).unwrap();
     assert!(compacted_compatible_report.migrated);
     assert_eq!(
         compacted_compatible_report.new_min_reader_version,
@@ -4652,7 +4680,7 @@ fn lexical_analyzer_mode_v3_with_mutation_run_migration_and_guards() {
         SearchOutOfCoreStorageFormat::CompactDeduplicated,
         false,
     );
-    let (compacted_v9, compacted_v9_report) = open_migrated(&dir.0, &compact_same_opts).unwrap();
+    let (compacted_v9, compacted_v9_report) = compact_migrated(&dir.0, &compact_same_opts).unwrap();
     assert!(compacted_v9_report.migrated);
     assert!(compacted_v9.manifest.mutation_runs.is_empty());
     assert_eq!(
@@ -4768,10 +4796,10 @@ fn lexical_analyzer_mode_v3_with_mutation_run_migration_and_guards() {
 }
 
 #[test]
-fn analyzer_language_v10_migration_lateral_switch_and_guards() {
+fn analyzer_language_v11_migration_lateral_switch_and_guards() {
     use crate::{SearchAnalyzerLexicon, SearchLanguage, SearchLexicalAnalyzerMode};
 
-    let dir = TempDir::new("v3-to-v10-lang");
+    let dir = TempDir::new("v3-to-v11-lang");
     let docs = vec![
         SearchDocument {
             id: "doc:0".into(),
@@ -4878,7 +4906,7 @@ fn analyzer_language_v10_migration_lateral_switch_and_guards() {
         assert!(matches!(err, HawDBError::Semantic(_)), "{err:?}");
     }
 
-    // 4. Unauthorized v3 -> v10 German migration fails closed.
+    // 4. Unauthorized v3 -> v11 German migration fails closed.
     let unauth_de =
         SearchStorageMigrationOptions::new(SearchOutOfCoreStorageFormat::Compatible, false)
             .with_analyzer_language(SearchLanguage::German);
@@ -4892,7 +4920,7 @@ fn analyzer_language_v10_migration_lateral_switch_and_guards() {
         v3_selector
     );
 
-    // 5. Pre-publish failure leaves v3 intact; retry succeeds and stamps v10.
+    // 5. Pre-publish failure leaves v3 intact; retry succeeds and stamps v11.
     let auth_de =
         SearchStorageMigrationOptions::new(SearchOutOfCoreStorageFormat::Compatible, true)
             .with_analyzer_language(SearchLanguage::German);
@@ -4920,22 +4948,28 @@ fn analyzer_language_v10_migration_lateral_switch_and_guards() {
     assert_eq!(de_reader.analyzer_language(), Some(SearchLanguage::German));
     assert_eq!(de_reader.document_count(), 3);
 
-    // Simulated v9 reader refuses the v10 selector with UnsupportedStorageFormat.
-    let v10_selector = std::fs::read(dir.0.join(OUT_OF_CORE_MANIFEST_FILE)).unwrap();
-    let older_err = SearchOutOfCoreManifestBody::decode_for_reader_version(
-        &v10_selector,
-        None,
+    // Simulated v9 and typed-only v10 readers refuse the v11 selector with
+    // UnsupportedStorageFormat.
+    let v11_selector = std::fs::read(dir.0.join(OUT_OF_CORE_MANIFEST_FILE)).unwrap();
+    for older_supported in [
         manifest_version::UNICODE_FOLD_ANALYZER_VERSION,
-    )
-    .unwrap_err();
-    assert_eq!(
-        older_err,
-        HawDBError::UnsupportedStorageFormat(StorageFormatError::UnsupportedVersion {
-            format: hawdb_core::SEARCH_PROJECTION_MANIFEST_FORMAT,
-            found: manifest_version::LANGUAGE_ANALYZER_VERSION,
-            supported: manifest_version::UNICODE_FOLD_ANALYZER_VERSION,
-        })
-    );
+        manifest_version::TYPED_METADATA_SYNOPSIS_VERSION,
+    ] {
+        let older_err = SearchOutOfCoreManifestBody::decode_for_reader_version(
+            &v11_selector,
+            None,
+            older_supported,
+        )
+        .unwrap_err();
+        assert_eq!(
+            older_err,
+            HawDBError::UnsupportedStorageFormat(StorageFormatError::UnsupportedVersion {
+                format: hawdb_core::SEARCH_PROJECTION_MANIFEST_FORMAT,
+                found: manifest_version::LANGUAGE_ANALYZER_VERSION,
+                supported: older_supported,
+            })
+        );
+    }
     #[cfg(feature = "full-text-search")]
     for (query, expected_ids) in [
         ("Rechnung", vec!["doc:0"]),
@@ -4970,7 +5004,7 @@ fn analyzer_language_v10_migration_lateral_switch_and_guards() {
     assert_eq!(preserved.analyzer_language(), Some(SearchLanguage::German));
     drop(preserved);
 
-    // 7. v10 must not mask unauthorized Compatible -> CompactDeduplicated upgrade.
+    // 7. v11 must not mask unauthorized Compatible -> CompactDeduplicated upgrade.
     let unauth_compact = SearchStorageMigrationOptions::new(
         SearchOutOfCoreStorageFormat::CompactDeduplicated,
         false,
@@ -4997,7 +5031,7 @@ fn analyzer_language_v10_migration_lateral_switch_and_guards() {
     assert_eq!(compact_de.analyzer_language(), Some(SearchLanguage::German));
     drop(compact_de);
 
-    // 8. v10 must not mask unauthorized Float32 -> Float16DiskAnnRaBitQ upgrade.
+    // 8. v11 must not mask unauthorized Float32 -> Float16DiskAnnRaBitQ upgrade.
     let unauth_quant = SearchStorageMigrationOptions::new(
         SearchOutOfCoreStorageFormat::CompactDeduplicated,
         false,
@@ -5022,8 +5056,8 @@ fn analyzer_language_v10_migration_lateral_switch_and_guards() {
     assert_eq!(quant_de.analyzer_language(), Some(SearchLanguage::German));
     drop(quant_de);
 
-    // 9. Lateral German -> English switch at v10 rewrites without requiring
-    //    authorize_one_way_upgrade=true and preserves v10 + quantization.
+    // 9. Lateral German -> English switch at v11 rewrites without requiring
+    //    authorize_one_way_upgrade=true and preserves v11 + quantization.
     let switch_en = SearchStorageMigrationOptions::new(
         SearchOutOfCoreStorageFormat::CompactDeduplicated,
         false,
@@ -5075,4 +5109,507 @@ fn analyzer_language_v10_migration_lateral_switch_and_guards() {
     )
     .unwrap();
     assert_eq!(ok_en.analyzer_language(), Some(SearchLanguage::English));
+}
+
+#[test]
+fn typed_synopsis_v10_migration_preserves_v5_and_upgrades_to_v11_combined() {
+    use crate::{
+        IntervalBoundMode, MissingStartPolicy, SearchLanguage, SearchLexicalAnalyzerMode,
+        TypedSearchPredicate, TypedSearchPredicateSet,
+    };
+
+    let dir = TempDir::new("v10-typed-to-v11-combined");
+    let mut writer = SearchOutOfCoreGenerationWriter::create(
+        &dir.0,
+        SearchOutOfCoreGenerationBuildOptions::default(),
+    )
+    .unwrap()
+    .with_storage_format(SearchOutOfCoreStorageFormat::Compatible)
+    .with_typed_metadata_synopsis(true);
+    writer
+        .push(SearchDocument {
+            id: "doc:0".into(),
+            title: "Rechnungen verlängern".into(),
+            content: "Berliner Straße".into(),
+            embedding: None,
+            metadata: BTreeMap::from([
+                ("kind".into(), "memory".into()),
+                ("valid_from".into(), "100".into()),
+                ("valid_to".into(), "200".into()),
+            ]),
+        })
+        .unwrap();
+    writer.finish().unwrap();
+
+    // Typed-only selector stays at v10: v10 reads it, v9 refuses it.
+    let v10_selector = std::fs::read(dir.0.join(OUT_OF_CORE_MANIFEST_FILE)).unwrap();
+    let v10_manifest = SearchOutOfCoreManifestBody::decode_for_reader_version(
+        &v10_selector,
+        None,
+        manifest_version::TYPED_METADATA_SYNOPSIS_VERSION,
+    )
+    .unwrap();
+    assert_eq!(
+        v10_manifest.min_reader_version,
+        manifest_version::TYPED_METADATA_SYNOPSIS_VERSION
+    );
+    assert_eq!(v10_manifest.analyzer_language, None);
+    assert!(v10_manifest
+        .segments
+        .iter()
+        .all(|s| s.descriptor_version == Some(TYPED_SYNOPSIS_DESCRIPTOR_VERSION)));
+    assert_eq!(
+        SearchOutOfCoreManifestBody::decode_for_reader_version(
+            &v10_selector,
+            None,
+            manifest_version::UNICODE_FOLD_ANALYZER_VERSION,
+        )
+        .unwrap_err(),
+        HawDBError::UnsupportedStorageFormat(StorageFormatError::UnsupportedVersion {
+            format: hawdb_core::SEARCH_PROJECTION_MANIFEST_FORMAT,
+            found: manifest_version::TYPED_METADATA_SYNOPSIS_VERSION,
+            supported: manifest_version::UNICODE_FOLD_ANALYZER_VERSION,
+        })
+    );
+
+    // 1. Migrating typed-only v10 -> CompactDeduplicated preserves V5 descriptors
+    //    and never regresses min_reader_version below v10.
+    let unauth_compact = SearchStorageMigrationOptions::new(
+        SearchOutOfCoreStorageFormat::CompactDeduplicated,
+        false,
+    );
+    assert!(open_migrated(&dir.0, &unauth_compact)
+        .unwrap_err()
+        .to_string()
+        .contains("authorize_one_way_upgrade"));
+    let auth_compact =
+        SearchStorageMigrationOptions::new(SearchOutOfCoreStorageFormat::CompactDeduplicated, true);
+    let (compact_v10, compact_report) = open_migrated(&dir.0, &auth_compact).unwrap();
+    assert!(compact_report.migrated);
+    assert_eq!(
+        compact_report.new_min_reader_version,
+        manifest_version::TYPED_METADATA_SYNOPSIS_VERSION
+    );
+    assert_eq!(compact_v10.analyzer_language(), None);
+    assert!(compact_v10
+        .manifest
+        .segments
+        .iter()
+        .all(|s| s.descriptor_version == Some(TYPED_SYNOPSIS_DESCRIPTOR_VERSION)));
+    drop(compact_v10);
+
+    // 2. Upgrading typed-only v10 -> German language requires authorization and
+    //    produces a combined v11 selector preserving V5 typed synopses.
+    let unauth_de = SearchStorageMigrationOptions::new(
+        SearchOutOfCoreStorageFormat::CompactDeduplicated,
+        false,
+    )
+    .with_analyzer_language(SearchLanguage::German);
+    assert!(open_migrated(&dir.0, &unauth_de)
+        .unwrap_err()
+        .to_string()
+        .contains("authorize_one_way_upgrade"));
+
+    let auth_de =
+        SearchStorageMigrationOptions::new(SearchOutOfCoreStorageFormat::CompactDeduplicated, true)
+            .with_analyzer_language(SearchLanguage::German);
+    let (combined_reader, combined_report) = open_migrated(&dir.0, &auth_de).unwrap();
+    assert!(combined_report.migrated);
+    assert_eq!(
+        combined_report.new_min_reader_version,
+        manifest_version::LANGUAGE_ANALYZER_VERSION
+    );
+    assert_eq!(
+        combined_reader.lexical_analyzer_mode(),
+        SearchLexicalAnalyzerMode::UnicodeFold
+    );
+    assert_eq!(
+        combined_reader.analyzer_language(),
+        Some(SearchLanguage::German)
+    );
+    assert!(combined_reader
+        .manifest
+        .segments
+        .iter()
+        .all(|s| s.descriptor_version == Some(TYPED_SYNOPSIS_DESCRIPTOR_VERSION)));
+
+    // Combined v11 selector is refused by both v9 and typed-only v10 readers.
+    let v11_selector = std::fs::read(dir.0.join(OUT_OF_CORE_MANIFEST_FILE)).unwrap();
+    for older_supported in [
+        manifest_version::UNICODE_FOLD_ANALYZER_VERSION,
+        manifest_version::TYPED_METADATA_SYNOPSIS_VERSION,
+    ] {
+        assert_eq!(
+            SearchOutOfCoreManifestBody::decode_for_reader_version(
+                &v11_selector,
+                None,
+                older_supported,
+            )
+            .unwrap_err(),
+            HawDBError::UnsupportedStorageFormat(StorageFormatError::UnsupportedVersion {
+                format: hawdb_core::SEARCH_PROJECTION_MANIFEST_FORMAT,
+                found: manifest_version::LANGUAGE_ANALYZER_VERSION,
+                supported: older_supported,
+            })
+        );
+    }
+
+    // Both German stemming and V5 typed synopsis pruning remain active.
+    #[cfg(feature = "full-text-search")]
+    {
+        let matched = combined_reader
+            .search_with_typed_options_detailed(
+                "Rechnung",
+                None,
+                SearchMode::Text,
+                query_options(10, BTreeMap::new()).with_typed_predicates(
+                    TypedSearchPredicateSet::new(vec![TypedSearchPredicate::interval_overlaps(
+                        "valid_from",
+                        "valid_to",
+                        Some(150),
+                        Some(250),
+                        IntervalBoundMode::HalfOpen,
+                        MissingStartPolicy::Exclude,
+                    )]),
+                ),
+            )
+            .unwrap();
+        assert_eq!(
+            matched
+                .output()
+                .result
+                .hits
+                .iter()
+                .map(|h| h.id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["doc:0"]
+        );
+        assert!(matched.typed_predicate_report().typed_synopsis_used);
+
+        let pruned = combined_reader
+            .search_with_typed_options_detailed(
+                "Rechnung",
+                None,
+                SearchMode::Text,
+                query_options(10, BTreeMap::new()).with_typed_predicates(
+                    TypedSearchPredicateSet::new(vec![TypedSearchPredicate::interval_overlaps(
+                        "valid_from",
+                        "valid_to",
+                        Some(200),
+                        Some(300),
+                        IntervalBoundMode::HalfOpen,
+                        MissingStartPolicy::Exclude,
+                    )]),
+                ),
+            )
+            .unwrap();
+        assert!(pruned.output().result.hits.is_empty());
+        assert!(pruned.typed_predicate_report().typed_synopsis_used);
+        assert_eq!(
+            pruned.typed_predicate_report().typed_pruned_segment_count,
+            1
+        );
+    }
+}
+
+#[test]
+fn compact_deduplicated_with_pending_mutation_runs_skips_rewrite_by_default() {
+    let dir = TempDir::new("compact-pending-mutation-runs-noop");
+    let docs = (0..3)
+        .map(|i| SearchDocument {
+            id: format!("doc:{i}"),
+            title: format!("Title {i}"),
+            content: format!("original body {i}"),
+            embedding: None,
+            metadata: BTreeMap::from([("kind".into(), "memory".into())]),
+        })
+        .collect::<Vec<_>>();
+    build_projection(
+        &dir.0,
+        &docs,
+        SearchOutOfCoreStorageFormat::CompactDeduplicated,
+        None,
+    );
+    let base = SearchOutOfCoreReader::open(&dir.0).unwrap();
+    {
+        let mut mutator = SearchOutOfCoreGenerationWriter::prepare_streamed_delta(
+            &base,
+            SearchOutOfCoreGenerationBuildOptions::default(),
+        )
+        .unwrap();
+        upsert_document(
+            &mut mutator,
+            SearchDocument {
+                id: "doc:0".into(),
+                title: "Title 0".into(),
+                content: "updated body 0".into(),
+                embedding: None,
+                metadata: BTreeMap::from([("kind".into(), "memory".into())]),
+            },
+        )
+        .unwrap();
+        mutator.delete("doc:1").unwrap();
+        upsert_document(
+            &mut mutator,
+            SearchDocument {
+                id: "doc:3".into(),
+                title: "Title 3".into(),
+                content: "inserted body 3".into(),
+                embedding: None,
+                metadata: BTreeMap::from([("kind".into(), "memory".into())]),
+            },
+        )
+        .unwrap();
+        mutator.finish().unwrap();
+    }
+    drop(base);
+
+    let mutated = SearchOutOfCoreReader::open(&dir.0).unwrap();
+    assert!(!mutated.manifest.mutation_runs.is_empty());
+    let mutated_generation = mutated.manifest.generation;
+    drop(mutated);
+    let before_selector = std::fs::read(dir.0.join(OUT_OF_CORE_MANIFEST_FILE)).unwrap();
+
+    // Default migration options (used by EmbeddedStore::open on startup/recovery)
+    // must be a no-op when format, selector floor, quantization, analyzer, and
+    // resident-snapshot cleanup already match target.
+    let default_opts =
+        SearchStorageMigrationOptions::new(SearchOutOfCoreStorageFormat::CompactDeduplicated, true);
+    let (reopened, report) = {
+        let lease =
+            hawdb_storage::ownership::DatabaseDirectoryLease::acquire(&paired_graph_dir(&dir.0))
+                .unwrap();
+        let ownership =
+            StartupMigrationOwnership::from_database_lease(&std::sync::Arc::new(lease)).unwrap();
+        preflight_startup_storage_migration(
+            &dir.0,
+            SearchOutOfCoreConfig::default(),
+            crate::SearchAnalyzerLexicon::default(),
+            crate::SearchLexicalSourcePolicy::default(),
+            &default_opts,
+            ownership,
+        )
+        .unwrap()
+        .execute()
+        .unwrap()
+    };
+    assert!(!report.migrated);
+    assert_eq!(report.previous_generation, mutated_generation);
+    assert_eq!(report.new_generation, mutated_generation);
+    assert_eq!(reopened.manifest.generation, mutated_generation);
+    assert!(!reopened.manifest.mutation_runs.is_empty());
+    assert_eq!(reopened.document_count(), 3);
+    assert_eq!(
+        std::fs::read(dir.0.join(OUT_OF_CORE_MANIFEST_FILE)).unwrap(),
+        before_selector
+    );
+    let missing_err = reopened.hydrate_documents(&["doc:1".into()]).unwrap_err();
+    assert!(
+        matches!(missing_err, HawDBError::Semantic(_)) && missing_err.to_string().contains("doc:1"),
+        "{missing_err:?}"
+    );
+    let hydrated = reopened
+        .hydrate_documents(&["doc:0".into(), "doc:2".into(), "doc:3".into()])
+        .unwrap()
+        .documents;
+    let by_id = hydrated
+        .into_iter()
+        .map(|doc| (doc.id, doc.content))
+        .collect::<BTreeMap<_, _>>();
+    assert_eq!(
+        by_id.get("doc:0").map(String::as_str),
+        Some("updated body 0")
+    );
+    assert!(!by_id.contains_key("doc:1"));
+    assert_eq!(
+        by_id.get("doc:2").map(String::as_str),
+        Some("original body 2")
+    );
+    assert_eq!(
+        by_id.get("doc:3").map(String::as_str),
+        Some("inserted body 3")
+    );
+    drop(reopened);
+
+    // Explicit opt-in same-format compaction still absorbs pending mutation runs.
+    let compact_opts = SearchStorageMigrationOptions::new(
+        SearchOutOfCoreStorageFormat::CompactDeduplicated,
+        false,
+    );
+    let (compacted, compacted_report) = compact_migrated(&dir.0, &compact_opts).unwrap();
+    assert!(compacted_report.migrated);
+    assert!(compacted_report.new_generation > mutated_generation);
+    assert!(compacted.manifest.mutation_runs.is_empty());
+    assert_eq!(compacted.document_count(), 3);
+    let compacted_by_id = compacted
+        .hydrate_documents(&["doc:0".into(), "doc:2".into(), "doc:3".into()])
+        .unwrap()
+        .documents
+        .into_iter()
+        .map(|doc| (doc.id, doc.content))
+        .collect::<BTreeMap<_, _>>();
+    assert_eq!(compacted_by_id, by_id);
+}
+
+#[cfg(unix)]
+#[test]
+fn graph_binding_verification_pins_captured_directory_inode_against_path_swap_and_symlinks() {
+    use crate::projection_ownership::{
+        read_graph_binding_in_directory, require_verified_graph_binding_in_directory,
+        GRAPH_BINDING_MARKER,
+    };
+    use hawdb_storage::file_descriptors::ProjectFileDescriptors;
+    use hawdb_storage::file_io::SourceDirectory;
+
+    let dir = TempDir::new("captured-graph-binding-swap");
+    let options = SearchOutOfCoreGenerationBuildOptions::default();
+    let mut writer = SearchOutOfCoreGenerationWriter::create(&dir.0, options)
+        .unwrap()
+        .with_storage_format(SearchOutOfCoreStorageFormat::CompactDeduplicated);
+    writer
+        .push(SearchDocument {
+            id: "doc:1".into(),
+            title: "t".into(),
+            content: "body".into(),
+            embedding: None,
+            metadata: BTreeMap::new(),
+        })
+        .unwrap();
+    writer.finish().unwrap();
+
+    let graph_dir = paired_graph_dir(&dir.0);
+    let graph_lease = std::sync::Arc::new(
+        hawdb_storage::ownership::DatabaseDirectoryLease::acquire(&graph_dir).unwrap(),
+    );
+    let ownership = StartupMigrationOwnership::from_database_lease(&graph_lease).unwrap();
+    let expected_owner = ownership.binding_identity().to_string();
+    crate::projection_ownership::record_graph_binding_if_absent(&dir.0, &expected_owner).unwrap();
+
+    // 1. Captured SourceDirectory rejects a symlink binding instead of following it.
+    let symlink_root = TempDir::new("captured-graph-binding-symlink");
+    let _ = std::fs::remove_file(symlink_root.0.join(GRAPH_BINDING_MARKER));
+    let real_binding = symlink_root.0.join("real_binding");
+    std::fs::write(
+        &real_binding,
+        format!("hawdb search projection graph binding v1\nowner {expected_owner}\n"),
+    )
+    .unwrap();
+    std::os::unix::fs::symlink(&real_binding, symlink_root.0.join(GRAPH_BINDING_MARKER)).unwrap();
+    let project_fds = ProjectFileDescriptors::acquire_component(&symlink_root.0, false).unwrap();
+    let captured = SourceDirectory::capture(&symlink_root.0, &project_fds.io_context()).unwrap();
+    assert!(read_graph_binding_in_directory(&captured, &symlink_root.0).is_err());
+    assert!(require_verified_graph_binding_in_directory(
+        &captured,
+        &symlink_root.0,
+        &expected_owner
+    )
+    .is_err());
+    drop(captured);
+    drop(project_fds);
+
+    // 2. Missing / corrupt / mismatched checks through captured SourceDirectory keep typed errors.
+    let edge_root = TempDir::new("captured-graph-binding-edges");
+    let _ = std::fs::remove_file(edge_root.0.join(GRAPH_BINDING_MARKER));
+    let edge_fds = ProjectFileDescriptors::acquire_component(&edge_root.0, false).unwrap();
+    let edge_dir = SourceDirectory::capture(&edge_root.0, &edge_fds.io_context()).unwrap();
+    assert_eq!(
+        read_graph_binding_in_directory(&edge_dir, &edge_root.0).unwrap(),
+        None
+    );
+    assert!(matches!(
+        require_verified_graph_binding_in_directory(&edge_dir, &edge_root.0, &expected_owner),
+        Err(HawDBError::Execution(_))
+    ));
+    std::fs::write(edge_root.0.join(GRAPH_BINDING_MARKER), "bad header\n").unwrap();
+    assert!(matches!(
+        require_verified_graph_binding_in_directory(&edge_dir, &edge_root.0, &expected_owner),
+        Err(HawDBError::SearchProjectionOwnershipMarkerCorrupt { ref marker, .. })
+            if marker == GRAPH_BINDING_MARKER
+    ));
+    std::fs::write(
+        edge_root.0.join(GRAPH_BINDING_MARKER),
+        "hawdb search projection graph binding v1\nowner branch:other:other\n",
+    )
+    .unwrap();
+    let mismatch =
+        require_verified_graph_binding_in_directory(&edge_dir, &edge_root.0, &expected_owner)
+            .unwrap_err();
+    assert!(
+        matches!(mismatch, HawDBError::Execution(ref msg) if msg.contains("branch:other:other")),
+        "{mismatch:?}"
+    );
+    drop(edge_dir);
+    drop(edge_fds);
+
+    // 3. Path swap after preflight: `execute` checks the locked captured inode,
+    //    NOT the newly substituted directory at the original pathname.
+    let migrate_opts =
+        SearchStorageMigrationOptions::new(SearchOutOfCoreStorageFormat::CompactDeduplicated, true);
+    let moved = dir.0.with_file_name(format!(
+        "{}-moved",
+        dir.0.file_name().unwrap().to_string_lossy()
+    ));
+    let plan = preflight_startup_storage_migration(
+        &dir.0,
+        SearchOutOfCoreConfig::default(),
+        crate::SearchAnalyzerLexicon::default(),
+        crate::SearchLexicalSourcePolicy::default(),
+        &migrate_opts,
+        StartupMigrationOwnership::from_database_lease(&graph_lease).unwrap(),
+    )
+    .unwrap();
+    assert!(!plan.needs_rewrite());
+
+    std::fs::rename(&dir.0, &moved).unwrap();
+    std::fs::create_dir(&dir.0).unwrap();
+    // Put a valid matching binding at the swapped path, while mutating the
+    // real captured inode to belong to an unrelated owner.
+    std::fs::write(
+        dir.0.join(GRAPH_BINDING_MARKER),
+        format!("hawdb search projection graph binding v1\nowner {expected_owner}\n"),
+    )
+    .unwrap();
+    std::fs::write(
+        moved.join(GRAPH_BINDING_MARKER),
+        "hawdb search projection graph binding v1\nowner branch:foreign:owner\n",
+    )
+    .unwrap();
+    let err = plan.execute().unwrap_err();
+    assert!(
+        matches!(err, HawDBError::Execution(ref msg) if msg.contains("branch:foreign:owner")),
+        "expected execute() to inspect captured inode instead of swapped path, got: {err:?}"
+    );
+
+    // Restore original directory at `dir.0` so TempDir drops cleanly.
+    std::fs::remove_dir_all(&dir.0).unwrap();
+    std::fs::rename(&moved, &dir.0).unwrap();
+    // Converse: swapped path carries a foreign binding while the captured inode
+    // stays bound to `expected_owner`; no-op execute succeeds on the locked inode.
+    std::fs::write(
+        dir.0.join(GRAPH_BINDING_MARKER),
+        format!("hawdb search projection graph binding v1\nowner {expected_owner}\n"),
+    )
+    .unwrap();
+    let plan2 = preflight_startup_storage_migration(
+        &dir.0,
+        SearchOutOfCoreConfig::default(),
+        crate::SearchAnalyzerLexicon::default(),
+        crate::SearchLexicalSourcePolicy::default(),
+        &migrate_opts,
+        StartupMigrationOwnership::from_database_lease(&graph_lease).unwrap(),
+    )
+    .unwrap();
+    assert!(!plan2.needs_rewrite());
+    std::fs::rename(&dir.0, &moved).unwrap();
+    std::fs::create_dir(&dir.0).unwrap();
+    std::fs::write(
+        dir.0.join(GRAPH_BINDING_MARKER),
+        "hawdb search projection graph binding v1\nowner branch:decoy:path\n",
+    )
+    .unwrap();
+    let (reopened, report) = plan2.execute().unwrap();
+    assert!(!report.migrated);
+    drop(reopened);
+    std::fs::remove_dir_all(&dir.0).unwrap();
+    std::fs::rename(&moved, &dir.0).unwrap();
 }

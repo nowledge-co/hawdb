@@ -105,6 +105,8 @@ fn manifest_text_for_revision(revision: u32) -> String {
                     rewritten.push_str("version\thawdb-storage-v1\n");
                 } else if line.starts_with("graph_artifact_generation\t")
                     || line.starts_with("graph_artifact_source_commit_epoch\t")
+                    || line.starts_with("property_projection_generation\t")
+                    || line.starts_with("property_projection_source_commit_epoch\t")
                 {
                     continue;
                 } else {
@@ -118,15 +120,42 @@ fn manifest_text_for_revision(revision: u32) -> String {
         2 => {
             let encoded = DurableManifest::initial_generation().encode();
             let (body, _) = encoded.rsplit_once("checksum\t").unwrap();
-            let rewritten = body.replacen(
-                "version\thawdb-storage-v3\n",
-                "version\thawdb-storage-v2\n",
-                1,
-            );
+            let mut rewritten = String::new();
+            for line in body.lines() {
+                if line.starts_with("version\t") {
+                    rewritten.push_str("version\thawdb-storage-v2\n");
+                } else if line.starts_with("property_projection_generation\t")
+                    || line.starts_with("property_projection_source_commit_epoch\t")
+                {
+                    continue;
+                } else {
+                    rewritten.push_str(line);
+                    rewritten.push('\n');
+                }
+            }
             let checksum = checksum_u64(rewritten.as_bytes());
             format!("{rewritten}checksum\t{checksum}\n")
         }
-        3 => DurableManifest::initial_generation().encode(),
+        3 => {
+            let encoded = DurableManifest::initial_generation().encode();
+            let (body, _) = encoded.rsplit_once("checksum\t").unwrap();
+            let mut rewritten = String::new();
+            for line in body.lines() {
+                if line.starts_with("version\t") {
+                    rewritten.push_str("version\thawdb-storage-v3\n");
+                } else if line.starts_with("property_projection_generation\t")
+                    || line.starts_with("property_projection_source_commit_epoch\t")
+                {
+                    continue;
+                } else {
+                    rewritten.push_str(line);
+                    rewritten.push('\n');
+                }
+            }
+            let checksum = checksum_u64(rewritten.as_bytes());
+            format!("{rewritten}checksum\t{checksum}\n")
+        }
+        4 => DurableManifest::initial_generation().encode(),
         other => {
             // Intact future/older envelope with an unknown future field to ensure
             // probing classifies it as Unsupported without failing on new fields.
@@ -294,24 +323,25 @@ fn legacy_layout_classifies_v0_v1_v2_v3_and_future_v4_without_mutating() {
             0u32,
             StorageCompatibility::Unsupported {
                 found: 0,
-                supported: 3,
+                supported: 4,
             },
         ),
-        (1, StorageCompatibility::WouldUpgrade { from: 1, to: 3 }),
-        (2, StorageCompatibility::WouldUpgrade { from: 2, to: 3 }),
-        (3, StorageCompatibility::Current),
+        (1, StorageCompatibility::WouldUpgrade { from: 1, to: 4 }),
+        (2, StorageCompatibility::WouldUpgrade { from: 2, to: 4 }),
+        (3, StorageCompatibility::WouldUpgrade { from: 3, to: 4 }),
+        (4, StorageCompatibility::Current),
         (
-            4,
+            5,
             StorageCompatibility::Unsupported {
-                found: 4,
-                supported: 3,
+                found: 5,
+                supported: 4,
             },
         ),
         (
             99,
             StorageCompatibility::Unsupported {
                 found: 99,
-                supported: 3,
+                supported: 4,
             },
         ),
     ];
@@ -337,10 +367,10 @@ fn legacy_layout_classifies_v0_v1_v2_v3_and_future_v4_without_mutating() {
 fn branch_project_classifies_revisions_and_ignores_unreferenced_manifests() {
     let project = write_synthetic_branch_project("unreferenced-newer", 1);
 
-    // Leave unreferenced v2, v3, and v4 durable-manifest objects in objects/durable-manifest/.
+    // Leave unreferenced v2, v3, v4, and v5 durable-manifest objects in objects/durable-manifest/.
     let mut objects =
         ImmutableObjectStore::open(project.dir.path().join("branches/objects")).unwrap();
-    for unreferenced_rev in [2u32, 3, 4] {
+    for unreferenced_rev in [2u32, 3, 4, 5] {
         let text = manifest_text_for_revision(unreferenced_rev);
         let reference = ObjectReference::for_bytes(
             ObjectKind::DurableManifest,
@@ -356,7 +386,7 @@ fn branch_project_classifies_revisions_and_ignores_unreferenced_manifests() {
     assert_eq!(probe.manifest_revision, Some(1));
     assert_eq!(
         probe.compatibility,
-        StorageCompatibility::WouldUpgrade { from: 1, to: 3 }
+        StorageCompatibility::WouldUpgrade { from: 1, to: 4 }
     );
     assert_eq!(probe.branches.len(), 1);
     let main = probe.main_branch().unwrap();
@@ -366,16 +396,16 @@ fn branch_project_classifies_revisions_and_ignores_unreferenced_manifests() {
     assert_eq!(main.manifest_revision, 1);
     assert_eq!(
         main.compatibility,
-        StorageCompatibility::WouldUpgrade { from: 1, to: 3 }
+        StorageCompatibility::WouldUpgrade { from: 1, to: 4 }
     );
     assert_eq!(before, directory_snapshot(project.dir.path()));
 
-    // Counterpart: branch head points to v3 while older v1 and v2 durable-manifest
+    // Counterpart: branch head points to v4 while older v1, v2, and v3 durable-manifest
     // objects remain on disk in objects/durable-manifest/.
-    let current = write_synthetic_branch_project("unreferenced-older", 3);
+    let current = write_synthetic_branch_project("unreferenced-older", 4);
     let mut objects =
         ImmutableObjectStore::open(current.dir.path().join("branches/objects")).unwrap();
-    for older_rev in [1u32, 2] {
+    for older_rev in [1u32, 2, 3] {
         let text = manifest_text_for_revision(older_rev);
         let reference = ObjectReference::for_bytes(
             ObjectKind::DurableManifest,
@@ -387,15 +417,15 @@ fn branch_project_classifies_revisions_and_ignores_unreferenced_manifests() {
     let before = directory_snapshot(current.dir.path());
     let probe = probe_storage(current.dir.path()).unwrap();
     assert_eq!(probe.layout, StorageLayout::BranchProject);
-    assert_eq!(probe.manifest_revision, Some(3));
+    assert_eq!(probe.manifest_revision, Some(4));
     assert_eq!(probe.compatibility, StorageCompatibility::Current);
-    assert_eq!(probe.main_branch().unwrap().manifest_revision, 3);
+    assert_eq!(probe.main_branch().unwrap().manifest_revision, 4);
     assert_eq!(before, directory_snapshot(current.dir.path()));
 }
 
 #[test]
 fn multi_branch_project_aggregates_ready_branches_and_skips_deleted_branches() {
-    let project = write_synthetic_branch_project("multi-branch", 3);
+    let project = write_synthetic_branch_project("multi-branch", 4);
     let child_id =
         BranchId::new(Uuid::from_u128(0x3000_0000_0000_0000_0000_0000_0000_0003)).unwrap();
     let deleted_id =
@@ -466,13 +496,13 @@ fn multi_branch_project_aggregates_ready_branches_and_skips_deleted_branches() {
     let before = directory_snapshot(project.dir.path());
     let probe = probe_storage(project.dir.path()).unwrap();
     assert_eq!(probe.layout, StorageLayout::BranchProject);
-    assert_eq!(probe.manifest_revision, Some(3));
+    assert_eq!(probe.manifest_revision, Some(4));
     assert_eq!(
         probe.compatibility,
-        StorageCompatibility::WouldUpgrade { from: 1, to: 3 }
+        StorageCompatibility::WouldUpgrade { from: 1, to: 4 }
     );
     assert_eq!(probe.branches.len(), 2);
-    assert_eq!(probe.main_branch().unwrap().manifest_revision, 3);
+    assert_eq!(probe.main_branch().unwrap().manifest_revision, 4);
     assert_eq!(
         probe.main_branch().unwrap().compatibility,
         StorageCompatibility::Current
@@ -483,7 +513,7 @@ fn multi_branch_project_aggregates_ready_branches_and_skips_deleted_branches() {
     assert_eq!(child.manifest_revision, 1);
     assert_eq!(
         child.compatibility,
-        StorageCompatibility::WouldUpgrade { from: 1, to: 3 }
+        StorageCompatibility::WouldUpgrade { from: 1, to: 4 }
     );
     assert_eq!(probe.branch_by_id(child_id.as_uuid()), Some(child));
     assert!(probe.branch("reclaimed-deleted").is_none());
@@ -617,8 +647,8 @@ fn torn_corrupt_or_missing_reachable_objects_return_typed_error_without_writing(
         "HAWDB_MANIFEST_V1\nversion\thawdb-storage-v01\n",
         "HAWDB_MANIFEST_V1\nversion\thawdb-storage-v1\nversion\thawdb-storage-v1\n",
         "HAWDB_MANIFEST_V1\ncheckpoint_epoch\t0\n",
-        // Supported v3 version but missing required fields.
-        "HAWDB_MANIFEST_V1\nversion\thawdb-storage-v3\n",
+        // Supported v4 version but missing required fields.
+        "HAWDB_MANIFEST_V1\nversion\thawdb-storage-v4\n",
     ] {
         let dir = TestDir::new("bad-legacy");
         let checksum = checksum_u64(bad_body.as_bytes());
@@ -746,7 +776,7 @@ fn concurrent_head_advance_and_reclamation_retries_to_consistent_observation() {
                 if attempt == 0 {
                     advance_main_head_to_revision(
                         &project,
-                        3,
+                        4,
                         2,
                         Some(project.main_root),
                         Some(project.main_manifest),
@@ -759,9 +789,9 @@ fn concurrent_head_advance_and_reclamation_retries_to_consistent_observation() {
 
         assert_eq!(observed_attempts, vec![0, 1]);
         assert_eq!(probe.layout, StorageLayout::BranchProject);
-        assert_eq!(probe.manifest_revision, Some(3));
+        assert_eq!(probe.manifest_revision, Some(4));
         assert_eq!(probe.compatibility, StorageCompatibility::Current);
-        assert_eq!(probe.main_branch().unwrap().manifest_revision, 3);
+        assert_eq!(probe.main_branch().unwrap().manifest_revision, 4);
         assert_eq!(
             after_writer_snapshot.unwrap(),
             directory_snapshot(project.dir.path()),
@@ -769,7 +799,7 @@ fn concurrent_head_advance_and_reclamation_retries_to_consistent_observation() {
         );
     }
 
-    // 2. Writer advances main head from v1 -> v3 and reclaims old durable_manifest
+    // 2. Writer advances main head from v1 -> v4 and reclaims old durable_manifest
     //    after sealed_root has already been read.
     {
         let project = write_synthetic_branch_project("concurrent-reclaim-manifest", 1);
@@ -782,14 +812,14 @@ fn concurrent_head_advance_and_reclamation_retries_to_consistent_observation() {
                 && attempt == 0
             {
                 retries += 1;
-                advance_main_head_to_revision(&project, 3, 2, None, Some(project.main_manifest));
+                advance_main_head_to_revision(&project, 4, 2, None, Some(project.main_manifest));
                 after_writer_snapshot = Some(directory_snapshot(project.dir.path()));
             }
         })
         .expect("probe must retry after concurrent durable_manifest reclamation");
 
         assert_eq!(retries, 1);
-        assert_eq!(probe.manifest_revision, Some(3));
+        assert_eq!(probe.manifest_revision, Some(4));
         assert_eq!(probe.compatibility, StorageCompatibility::Current);
         assert_eq!(
             after_writer_snapshot.unwrap(),
@@ -797,7 +827,7 @@ fn concurrent_head_advance_and_reclamation_retries_to_consistent_observation() {
         );
     }
 
-    // 3. Writer advances main head from v1 -> v3 without deleting old objects after
+    // 3. Writer advances main head from v1 -> v4 without deleting old objects after
     //    manifest bytes are read; stability recheck detects the change and retries.
     {
         let project = write_synthetic_branch_project("concurrent-advance-no-reclaim", 1);
@@ -809,20 +839,20 @@ fn concurrent_head_advance_and_reclamation_retries_to_consistent_observation() {
             {
                 observed_attempts.push(attempt);
                 if attempt == 0 {
-                    advance_main_head_to_revision(&project, 3, 2, None, None);
+                    advance_main_head_to_revision(&project, 4, 2, None, None);
                 }
             }
         })
         .expect("probe must retry when stability recheck sees an advanced head");
 
         assert_eq!(observed_attempts, vec![0, 1]);
-        assert_eq!(probe.manifest_revision, Some(3));
+        assert_eq!(probe.manifest_revision, Some(4));
         assert_eq!(probe.compatibility, StorageCompatibility::Current);
     }
 
     // 4. Concurrent non-main branch deletion + directory removal after reading catalog.
     {
-        let project = write_synthetic_branch_project("concurrent-branch-delete", 3);
+        let project = write_synthetic_branch_project("concurrent-branch-delete", 4);
         let ephemeral_id =
             BranchId::new(Uuid::from_u128(0x5000_0000_0000_0000_0000_0000_0000_0005)).unwrap();
         let mut objects =

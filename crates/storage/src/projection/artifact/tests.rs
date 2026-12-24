@@ -231,7 +231,7 @@ fn reference_body(
     // list helpers to derive the expected bytes.
     let mut rows = vec![
         vec!["HAWDB_PROJECTED_GRAPHS_V1".into()],
-        vec!["artifact_version".into(), "2".into()],
+        vec!["artifact_version".into(), "3".into()],
         vec!["projection_epoch".into(), projection_epoch.to_string()],
         vec!["commit_epoch".into(), commit_epoch.to_string()],
         vec![
@@ -315,7 +315,12 @@ fn replace_graph_field(body: &str, field: usize, value: &str) -> String {
 #[test]
 fn frozen_v1_reads_and_v2_writes_roundtrip() {
     let data = edge_bag_data(vec![NodeId(4), NodeId(9)], &[(0, 1), (1, 1)]);
-    assert_eq!(encode_one("G", &definition(), &data), V2_FIXTURE);
+    let v3_encoded = V2_FIXTURE.replace("artifact_version\t2", "artifact_version\t3");
+    assert_eq!(encode_one("G", &definition(), &data), v3_encoded);
+    assert_eq!(
+        decode_projected_graph_artifacts(&v3_encoded).unwrap(),
+        decode_projected_graph_artifacts(V2_FIXTURE).unwrap()
+    );
     assert_eq!(
         decode_projected_graph_artifacts(V2_FIXTURE).unwrap(),
         (
@@ -337,7 +342,7 @@ fn frozen_v1_reads_and_v2_writes_roundtrip() {
     );
     assert_eq!(
         encode_projected_graph_artifacts(0, u64::MAX, []),
-        "HAWDB_PROJECTED_GRAPHS_V1\nartifact_version\t2\nprojection_epoch\t0\ncommit_epoch\t18446744073709551615\n",
+        "HAWDB_PROJECTED_GRAPHS_V1\nartifact_version\t3\nprojection_epoch\t0\ncommit_epoch\t18446744073709551615\n",
     );
     for count in [0, 1, 4096] {
         let data = edge_bag_data((0..count).map(NodeId).collect(), &[]);
@@ -484,8 +489,8 @@ fn malformed_headers_fields_and_structure_report_original_errors() {
     for (index, raw, expected) in [
         (
             1,
-            "artifact_version\t3",
-            "unsupported projected graph artifact version: 3",
+            "artifact_version\t4",
+            "unsupported projected graph artifact version: 4",
         ),
         (
             1,
@@ -654,7 +659,7 @@ fn run_campaign(seeds: u64, steps: usize) -> usize {
             checks += 1;
             let mutations = [
                 replace_line(&expected, 0, "HAWDB_PROJECTED_GRAPHS_V0"),
-                replace_line(&expected, 1, "artifact_version\t3"),
+                replace_line(&expected, 1, "artifact_version\t4"),
                 replace_line(&expected, 2, "projection_epoch\t-1"),
                 replace_line(&expected, 3, "commit_epoch\t18446744073709551616"),
                 replace_graph_field(&expected, 5, &(count + 1).to_string()),

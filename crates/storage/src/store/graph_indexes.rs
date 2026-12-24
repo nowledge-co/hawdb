@@ -1003,6 +1003,89 @@ impl GraphStore {
         remove_node_composite_entries(&mut self.composite_property_index, catalog, node, None);
     }
 
+    /// Estimates the working memory required to backfill a property index over
+    /// the nodes currently held in `self.nodes` (#2101). Returns `0` when the
+    /// index already exists in `catalog`.
+    #[doc(hidden)]
+    pub fn estimate_property_index_build_bytes(
+        &self,
+        catalog: &Catalog,
+        label: &str,
+        properties: &[String],
+        kind: IndexKind,
+    ) -> u64 {
+        let Some(label_id) = catalog.label_id(label) else {
+            return 0;
+        };
+        let exists = match kind {
+            IndexKind::Equality if properties.len() > 1 => catalog
+                .composite_property_index_id(label_id, properties)
+                .is_some(),
+            _ => properties.first().is_some_and(|property| {
+                catalog
+                    .property_index_id_with_kind(label_id, property, kind)
+                    .is_some()
+            }),
+        };
+        if exists || self.nodes.is_empty() {
+            return 0;
+        }
+        // `backfill_property_index` / `rebuild_*_projection` first collect a
+        // cloned `Vec<NodeRecord>` of `self.nodes`.
+        let mut bytes =
+            (self.nodes.len() as u64).saturating_mul(std::mem::size_of::<NodeRecord>() as u64);
+        let property_name_bytes: u64 = properties.iter().map(|name| name.len() as u64).sum();
+        for node in self.nodes.values() {
+            bytes = bytes.saturating_add(estimated_node_record_bytes(node));
+            if !node.labels.contains(&label_id) {
+                continue;
+            }
+            match kind {
+                IndexKind::Equality if properties.len() > 1 => {
+                    if properties
+                        .iter()
+                        .all(|property| node.properties.contains_key(property))
+                    {
+                        let values_bytes: u64 = properties
+                            .iter()
+                            .filter_map(|property| node.properties.get(property))
+                            .map(|value| crate::mutation::estimated_value_bytes(value) as u64)
+                            .sum();
+                        bytes = bytes
+                            .saturating_add(property_name_bytes)
+                            .saturating_add(values_bytes)
+                            .saturating_add(64);
+                    }
+                }
+                IndexKind::Equality | IndexKind::Range => {
+                    if let Some(value) = properties
+                        .first()
+                        .and_then(|property| node.properties.get(property))
+                    {
+                        bytes = bytes
+                            .saturating_add(property_name_bytes)
+                            .saturating_add(crate::mutation::estimated_value_bytes(value) as u64)
+                            .saturating_add(64);
+                    }
+                }
+                IndexKind::FullText => {
+                    if let Some(Value::String(text)) = properties
+                        .first()
+                        .and_then(|property| node.properties.get(property))
+                    {
+                        for token in full_text_index_tokens(text) {
+                            bytes = bytes
+                                .saturating_add(property_name_bytes)
+                                .saturating_add(token.len() as u64)
+                                .saturating_add(64);
+                        }
+                    }
+                }
+            }
+        }
+        bytes
+    }
+
     /// Indexes the nodes that already carry `property` under `label_id`.
     ///
     /// Only declared properties are indexed on write, so a newly declared
@@ -1336,6 +1419,9 @@ impl GraphStore {
                     let Some(value) = node.properties.get(&constraint.property) else {
                         continue;
                     };
+                    if value == &Value::Null {
+                        continue;
+                    }
                     if let Some(touched_id) = touched_values.get(value) {
                         let label = catalog.label_name(label_id).unwrap_or("<unknown>");
                         return Err(HawDBError::Storage(format!(

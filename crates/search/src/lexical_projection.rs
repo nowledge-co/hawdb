@@ -75,9 +75,12 @@ mod spill_memory;
 use spill_memory::{PendingPostings, RunPosting};
 mod manifest_encoding;
 mod posting_cache;
+mod posting_directory;
 mod posting_merge;
 mod posting_ranges;
-pub(crate) use posting_cache::PostingBlockCache;
+pub(crate) use posting_cache::{PostingBlockCache, SharedPostingBlockCache};
+pub(crate) use posting_directory::ManifestDirectorySource;
+use posting_directory::{PostingBlockDirectory, ResolvedPostingBlocks};
 mod reader_admission;
 pub(super) use reader_admission::{Identity as ReaderIdentity, OpenContext as ReaderOpenContext};
 mod posting_codec;
@@ -1450,6 +1453,7 @@ impl VerifiedTermRuns {
 #[derive(Debug)]
 pub(super) struct LexicalProjectionReader {
     manifest: ManifestBody,
+    posting_directory: PostingBlockDirectory,
     file: Arc<File>,
     config: LexicalProjectionConfig,
     runtime_max_query_terms: AtomicUsize,
@@ -1482,6 +1486,9 @@ struct ManifestLoadContext<'a> {
     build: Option<(&'a BuildMemory, &'a RuntimeTaskContext)>,
     build_memory: Option<QueryMemoryLease>,
     captured_object: Option<hawdb_storage::immutable_object::ObjectReference>,
+    lazy_verify: bool,
+    raw_manifest_bytes: Option<&'a [u8]>,
+    manifest_source: Option<ManifestDirectorySource<'a>>,
 }
 
 #[derive(Clone, Copy)]
@@ -1522,6 +1529,7 @@ impl LexicalProjectionReader {
                         .capacity()
                         .saturating_mul(std::mem::size_of::<BlockDescriptor>()),
                 )
+                .saturating_add(self.posting_directory.retained_capacity_bytes())
                 .saturating_add(crate::build_memory::ACCOUNT_METADATA_BYTES),
             |bytes, block| {
                 bytes
@@ -1645,6 +1653,9 @@ impl LexicalProjectionReader {
                 build: None,
                 build_memory: None,
                 captured_object: None,
+                lazy_verify: false,
+                raw_manifest_bytes: Some(&bytes),
+                manifest_source: None,
             },
         )
     }
@@ -1671,16 +1682,24 @@ impl LexicalProjectionReader {
             return Ok(None);
         }
         let bytes = read_bounded_file(&manifest_path, config.max_manifest_bytes.get())?;
-        Self::load_manifest_bytes(
+        let manifest_source = ManifestDirectorySource::Path {
+            len: bytes.len() as u64,
+            path: &manifest_path,
+        };
+        Self::load_manifest_bytes_with_source(
             root,
             &bytes,
             expected_source_epoch,
             expected_analyzer_digest,
             expected_documents_digest,
             config,
+            None,
+            false,
+            Some(manifest_source),
         )
     }
 
+    #[cfg(test)]
     pub(super) fn load_manifest_bytes(
         root: &Path,
         bytes: &[u8],
@@ -1689,7 +1708,7 @@ impl LexicalProjectionReader {
         expected_documents_digest: u64,
         config: LexicalProjectionConfig,
     ) -> Result<Option<Arc<Self>>> {
-        Self::load_manifest_bytes_with_pool(
+        Self::load_manifest_bytes_with_source(
             root,
             bytes,
             expected_source_epoch,
@@ -1697,10 +1716,13 @@ impl LexicalProjectionReader {
             expected_documents_digest,
             config,
             None,
+            false,
+            None,
         )
     }
 
-    pub(super) fn load_manifest_bytes_with_pool(
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn load_manifest_bytes_with_source(
         root: &Path,
         bytes: &[u8],
         expected_source_epoch: Option<u64>,
@@ -1711,6 +1733,8 @@ impl LexicalProjectionReader {
             &hawdb_storage::file_io::ReadOnlyFilePool,
             Option<hawdb_storage::file_io::PooledEvictionPinFactory>,
         )>,
+        lazy_verify: bool,
+        manifest_source: Option<ManifestDirectorySource<'_>>,
     ) -> Result<Option<Arc<Self>>> {
         if bytes.len() as u64 > config.max_manifest_bytes.get() {
             return Err(HawDBError::Storage(
@@ -1741,6 +1765,9 @@ impl LexicalProjectionReader {
                 build: None,
                 build_memory: None,
                 captured_object: None,
+                lazy_verify,
+                raw_manifest_bytes: Some(bytes),
+                manifest_source,
             },
         )
     }
@@ -1780,6 +1807,9 @@ impl LexicalProjectionReader {
                 build: None,
                 build_memory: None,
                 captured_object,
+                lazy_verify: false,
+                raw_manifest_bytes: None,
+                manifest_source: None,
             },
         )
     }
@@ -1795,9 +1825,12 @@ impl LexicalProjectionReader {
             build: context,
             build_memory,
             captured_object,
+            lazy_verify,
+            raw_manifest_bytes,
+            manifest_source,
         } = load;
         // Bind after the lease so the decoded payload drops first on every early return.
-        let manifest = decoded;
+        let mut manifest = decoded;
         let task = context.map(|(_, task)| task);
         task.map_or(Ok(()), checkpoint)?;
         if manifest.source_graph_commit_epoch != identity.source_graph_commit_epoch
@@ -1826,11 +1859,12 @@ impl LexicalProjectionReader {
                 "lexical projection artifact length mismatch".to_string(),
             ));
         }
-        let skip_full_digest = captured_object.is_some_and(|reference| {
-            reader_admission::known_verified_lexical_checksum(reference)
-                == Some(manifest.artifact_checksum)
-                && hawdb_storage::immutable_object::verified_file_unchanged(reference, &file)
-        });
+        let skip_full_digest = lazy_verify
+            || captured_object.is_some_and(|reference| {
+                reader_admission::known_verified_lexical_checksum(reference)
+                    == Some(manifest.artifact_checksum)
+                    && hawdb_storage::immutable_object::verified_file_unchanged(reference, &file)
+            });
         if !skip_full_digest {
             let (length, digest) = match context {
                 Some((memory, task)) => build_manifest::file_digest(&file, memory, task)?,
@@ -1862,8 +1896,15 @@ impl LexicalProjectionReader {
                 "lexical projection artifact header mismatch".to_string(),
             ));
         }
+        let posting_directory = PostingBlockDirectory::build(
+            &mut manifest.blocks,
+            raw_manifest_bytes,
+            manifest_source,
+            config.max_block_bytes.get(),
+        )?;
         Ok(Some(Arc::new(Self {
             manifest,
+            posting_directory,
             file: Arc::new(file),
             config,
             runtime_max_query_terms: AtomicUsize::new(config.max_query_terms.get()),
@@ -1885,6 +1926,36 @@ impl LexicalProjectionReader {
 
     pub(super) fn artifact_len(&self) -> u64 {
         self.manifest.artifact_len
+    }
+
+    #[cfg(test)]
+    pub(crate) fn diag_block_stats(
+        &self,
+    ) -> (u64, u64, usize, usize, usize, usize, usize, bool, usize) {
+        let mut doc_blocks = 0usize;
+        let mut inline_bytes = 0usize;
+        let mut str_cap_bytes = 0usize;
+        let mut str_len_bytes = 0usize;
+        for b in &self.manifest.blocks {
+            inline_bytes += std::mem::size_of_val(b);
+            str_cap_bytes += b.min_key.capacity() + b.max_key.capacity();
+            str_len_bytes += b.min_key.len() + b.max_key.len();
+            if b.kind == BlockKind::Documents {
+                doc_blocks += 1;
+            }
+        }
+        (
+            self.manifest.posting_count,
+            self.manifest.posting_bytes,
+            doc_blocks,
+            self.posting_directory
+                .posting_block_count(&self.manifest.blocks),
+            inline_bytes,
+            str_cap_bytes,
+            str_len_bytes,
+            self.posting_directory.is_paged(),
+            self.posting_directory.anchor_count(),
+        )
     }
 
     pub(super) fn validate_term_limit(&self, max_term_bytes: NonZeroU64) -> Result<()> {
@@ -2016,20 +2087,8 @@ impl LexicalProjectionReader {
         max_term_bytes: NonZeroU64,
         context: Option<QueryContext<'_>>,
     ) -> Result<LexicalCorpusStatistics> {
-        let ranges = self.posting_block_ranges(query_terms);
-        self.query_statistics_in_ranges(query_terms, &ranges, max_term_bytes, context)
-    }
-
-    /// Sums per-term document frequencies over the posting blocks in `ranges`,
-    /// one range per query term in set order, reading each block once.
-    fn query_statistics_in_ranges<T: Borrow<str> + Ord>(
-        &self,
-        query_terms: &BTreeSet<T>,
-        ranges: &[std::ops::Range<usize>],
-        max_term_bytes: NonZeroU64,
-        context: Option<QueryContext<'_>>,
-    ) -> Result<LexicalCorpusStatistics> {
-        self.query_statistics_in_ranges_cached(query_terms, ranges, max_term_bytes, context, None)
+        let resolved = self.resolve_posting_blocks(query_terms, context)?;
+        self.query_statistics_in_resolved(query_terms, &resolved, max_term_bytes, context, None)
     }
 
     pub(crate) fn query_statistics_cached<T: Borrow<str> + Ord>(
@@ -2039,18 +2098,19 @@ impl LexicalProjectionReader {
         context: Option<QueryContext<'_>>,
         cache: Option<&PostingBlockCache>,
     ) -> Result<LexicalCorpusStatistics> {
-        let ranges = self.posting_block_ranges(query_terms);
-        self.query_statistics_in_ranges_cached(query_terms, &ranges, max_term_bytes, context, cache)
+        let resolved = self.resolve_posting_blocks(query_terms, context)?;
+        self.query_statistics_in_resolved(query_terms, &resolved, max_term_bytes, context, cache)
     }
 
-    fn query_statistics_in_ranges_cached<T: Borrow<str> + Ord>(
+    fn query_statistics_in_resolved<T: Borrow<str> + Ord>(
         &self,
         query_terms: &BTreeSet<T>,
-        ranges: &[std::ops::Range<usize>],
+        resolved: &ResolvedPostingBlocks<'_>,
         max_term_bytes: NonZeroU64,
         context: Option<QueryContext<'_>>,
         cache: Option<&PostingBlockCache>,
     ) -> Result<LexicalCorpusStatistics> {
+        let ranges = resolved.ranges();
         debug_assert_eq!(ranges.len(), query_terms.len());
         query_context::check(context)?;
         self.validate_term_limit(max_term_bytes)?;
@@ -2060,7 +2120,7 @@ impl LexicalProjectionReader {
         for term in query_terms.iter().map(query_term) {
             admit_term_bytes(term.len() as u64, max_term_bytes)?;
         }
-        let relevant_block_bytes = self.statistics_block_bytes(ranges);
+        let relevant_block_bytes = resolved.statistics_block_bytes();
         if relevant_block_bytes > self.config.query_memory_bytes.get() {
             return Err(self.query_memory_error(
                 "lexical query statistics",
@@ -2086,7 +2146,7 @@ impl LexicalProjectionReader {
         for (first_term, range) in ranges.iter().enumerate() {
             for index in range.start.max(visited)..range.end {
                 query_context::check(context)?;
-                let block = &self.manifest.blocks[index];
+                let block = resolved.block(index);
                 let (dictionary, read) = buffer.read_cached(
                     self,
                     block,
@@ -2339,18 +2399,19 @@ impl LexicalProjectionReader {
             .unwrap_or(0);
         // Resolve each term's posting blocks once; statistics, admission and
         // streams all reuse these ranges instead of rescanning the manifest.
-        let ranges = self.posting_block_ranges(query_terms);
+        let resolved = self.resolve_posting_blocks(query_terms, context)?;
+        let ranges = resolved.ranges();
         // Encoded bytes are shared by every term cursor. Decoded postings stay
         // private because cursors can advance through different frames.
-        let encoded_block_bytes = self.statistics_block_bytes(&ranges);
+        let encoded_block_bytes = resolved.statistics_block_bytes();
         // Bound simultaneous decoded postings across active streams by the tighter
         // of (a) per-term single-block/df caps and (b) the total postings across
         // all distinct physical blocks covered by the query, avoiding O(terms * block_entries)
         // over-reservation when many query terms share one ~1 MiB posting block.
         let mut per_term_cap = 0u64;
         let mut per_term_overhead = 0u64;
-        for (term, range) in query_terms.iter().map(query_term).zip(&ranges) {
-            let (max_entries, references) = self.posting_blocks_in(range.clone()).iter().fold(
+        for (term, range) in query_terms.iter().map(query_term).zip(ranges) {
+            let (max_entries, references) = resolved.blocks_in(range.clone()).iter().fold(
                 (0u64, 0u64),
                 |(entries, count), block| {
                     (
@@ -2382,7 +2443,7 @@ impl LexicalProjectionReader {
             let from = start.max(visited_block);
             if from < end {
                 distinct_blocks = distinct_blocks.saturating_add(end - from);
-                for block in &self.manifest.blocks[from..end] {
+                for block in resolved.blocks_in(from..end) {
                     distinct_block_entries =
                         distinct_block_entries.saturating_add(u64::from(block.entry_count));
                     distinct_block_bytes = distinct_block_bytes
@@ -2436,9 +2497,9 @@ impl LexicalProjectionReader {
         let local_statistics = global_statistics
             .is_none()
             .then(|| {
-                self.query_statistics_in_ranges_cached(
+                self.query_statistics_in_resolved(
                     query_terms,
-                    &ranges,
+                    &resolved,
                     max_term_bytes,
                     context,
                     posting_cache,
@@ -2521,7 +2582,7 @@ impl LexicalProjectionReader {
         let allow_cached_lazy = prune
             || posting_cache
                 .is_some_and(|cache| cache.can_hold_distinct_blocks(self, distinct_block_bytes));
-        for (term, range) in query_terms.iter().map(query_term).zip(&ranges) {
+        for (term, range) in query_terms.iter().map(query_term).zip(ranges) {
             let df = document_frequency.get(term).copied().unwrap_or(0);
             if df > 0 {
                 let term_idf = idf(document_count, df);
@@ -2529,7 +2590,7 @@ impl LexicalProjectionReader {
                     TermPostingStream::with_context(
                         self,
                         term,
-                        self.posting_blocks_in(range.clone()),
+                        resolved.blocks_in(range.clone()),
                         context,
                         &encoded,
                     )

@@ -651,13 +651,18 @@ impl<'text, 'control, F: FnMut(Text<'text>) -> Result<()>> TokenEmitter<'text, '
 
     fn analyzed(&mut self, token: Text<'text>) -> Result<()> {
         self.emit_with_expansions(token.clone())?;
+        let mut folded_text = None;
         if self.analyzer.unicode_folding()
             && let Some(folded) = token.fold_diacritics(self.control)?
         {
-            self.emit_with_expansions(folded)?;
+            self.emit_with_expansions(folded.clone())?;
+            folded_text = Some(folded);
         }
         if let Some(language) = self.analyzer.analyzer_language()
             && let Some(stemmed) = token.stem_language(language, self.control)?
+            && folded_text
+                .as_ref()
+                .is_none_or(|folded| stemmed.as_str() != folded.as_str())
         {
             self.emit_with_expansions(stemmed)?;
         }

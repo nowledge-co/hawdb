@@ -84,12 +84,7 @@ impl DatabaseTransactionRuntime {
     pub(super) fn ensure_writable(&self, store: &GraphStore) -> Result<()> {
         store.ensure_usable()?;
         store.ensure_writes_allowed()?;
-        if self.config.read_only {
-            return Err(HawDBError::Execution(
-                "database is opened in read-only mode".to_string(),
-            ));
-        }
-        Ok(())
+        self.config.ensure_write_mode()
     }
 }
 
@@ -100,7 +95,9 @@ impl DatabaseTransactionState {
         Ok(Self {
             snapshot_pin: Some(pin),
             read_dependencies: None,
-            graph_transaction: Some(runtime.store.begin_mutation_transaction(&runtime.catalog)),
+            graph_transaction: Some(Box::new(
+                runtime.store.begin_mutation_transaction(&runtime.catalog),
+            )),
             relational_transaction: hawdb_storage::relational::RelationalTransaction::default(),
             relational_state: runtime.store.relational_state().clone(),
             append_transaction: hawdb_storage::append_table::AppendTransaction::default(),
@@ -155,6 +152,10 @@ impl DatabaseTransactionState {
             .as_mut()
             .expect("database transaction must own a graph workspace")
             .restore(savepoint);
+    }
+
+    pub(super) fn take_for_commit_boxed(&mut self) -> Box<Self> {
+        Box::new(self.take_for_commit())
     }
 
     pub(super) fn take_for_commit(&mut self) -> Self {
@@ -406,12 +407,14 @@ pub(super) fn execute_graph_transaction_plan(
                     parameters,
                     transaction.catalog(),
                     transaction.store(),
+                    Some(transaction.creation_clock()),
                     mutation_limits,
                     hawdb_executor::result_delivery::OutputLimits::default(),
                     &runtime.config.execution_memory,
                     task_context,
                 )?;
                 let mut committed = executor::QueryCounters::default();
+                let mut returned_rows = std::mem::take(&mut outcome.rows);
                 let mutations = std::mem::take(&mut outcome.mutations);
                 if !mutations.is_empty() {
                     let summary = if is_mutation_return {
@@ -422,12 +425,15 @@ pub(super) fn execute_graph_transaction_plan(
                         transaction
                             .stage_mutations_without_commit_rows(mutations, staging_limits)?
                     } else {
-                        transaction.stage_mutations_with_limits(mutations, mutation_limits)?
+                        let summary =
+                            transaction.stage_mutations_with_limits(mutations, mutation_limits)?;
+                        returned_rows = summary.rows.clone();
+                        summary
                     };
                     committed = summary.counters;
                 }
                 let counters = outcome.counters(committed);
-                return finish(transaction, outcome.rows, counters);
+                return finish(transaction, returned_rows, counters);
             }
             let staged = executor::stage_row_mutations(
                 &optimized.physical_plan,
@@ -1178,12 +1184,21 @@ fn execute_database_transaction_prepared_sql_at_clock(
         crate::sql::SqlStatement::Select(select)
             if system_sql::is_virtual_catalog_select(select)
     ) {
+        if let crate::sql::SqlStatement::Select(select) = prepared.statement()
+            && select.from_table().schema.as_deref() == Some("system")
+            && select.from_table().name == "branch_changes"
+        {
+            return Err(HawDBError::Semantic(
+                "system.branch_changes cannot be queried inside an uncommitted write transaction; commit or use a read snapshot"
+                    .to_string(),
+            ));
+        }
         let graph_transaction = state
             .graph_transaction
             .as_ref()
             .expect("database transaction must own a graph workspace");
         let plan_cache_stats = runtime.plan_cache.borrow().stats();
-        return system_sql::query_sql_with_params(
+        return system_sql::query_sql_with_params_context(
             sql_text,
             parameters,
             max_rows,
@@ -1201,6 +1216,7 @@ fn execute_database_transaction_prepared_sql_at_clock(
                 slow_queries: &[],
                 statement_summaries: &[],
             },
+            options.task_context,
         )
         .map(sql_query_result);
     }
@@ -1749,15 +1765,15 @@ pub(crate) fn commit_database_transaction_state_with_context(
     task_context: Option<&hawdb_core::RuntimeTaskContext>,
 ) -> Result<TransactionCommitResult> {
     let result = (|| {
-        let prepared = state
+        let mut prepared = state
             .graph_transaction
             .take()
             .expect("database transaction must own a graph workspace")
-            .prepare_commit(
-                db.config.mutation_limits,
-                state.relational_transaction.writes.is_empty()
-                    && state.append_transaction.writes.is_empty(),
-            )?;
+            .compact_boxed_for_commit(db.config.mutation_limits)?;
+        prepared.encode_graph_wal(
+            state.relational_transaction.writes.is_empty()
+                && state.append_transaction.writes.is_empty(),
+        )?;
         commit_database_transaction_state_inner(
             db,
             state,

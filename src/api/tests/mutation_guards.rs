@@ -351,6 +351,21 @@ fn wal_record_byte_limit_rejects_mutation_before_append() {
     std::fs::remove_dir_all(path).unwrap();
 }
 
+fn assert_read_only_write(error: HawDBError) {
+    assert!(matches!(
+        error,
+        HawDBError::ReadOnly {
+            operation: "database_write"
+        }
+    ));
+    assert_eq!(error.code(), "read_only");
+    assert!(!error.is_retryable());
+    assert_eq!(
+        error.to_string(),
+        "execution error: database is opened in read-only mode"
+    );
+}
+
 #[test]
 fn read_only_database_rejects_match_set_return() {
     let mut db = Database::new_with_config(DatabaseConfig {
@@ -362,7 +377,7 @@ fn read_only_database_rejects_match_set_return() {
     let error = db
         .query("MATCH (t:Thread) SET t.space_id = 'archive' RETURN t.thread_id")
         .unwrap_err();
-    assert!(error.to_string().contains("read-only mode"));
+    assert_read_only_write(error);
 }
 
 #[test]
@@ -373,12 +388,22 @@ fn read_only_database_rejects_transaction_mutations() {
         ..DatabaseConfig::default()
     });
 
+    let mut reader = db.begin_read_transaction().unwrap();
+    for statement in ["CREATE (:Memory {id: 1})", "CHECKPOINT"] {
+        assert_read_only_write(reader.query(statement).unwrap_err());
+        assert_read_only_write(
+            reader
+                .query_streaming(statement, Default::default(), |_| Ok(()))
+                .unwrap_err(),
+        );
+    }
+    drop(reader);
     let mut tx = db.begin_transaction().unwrap();
     let error = tx.query("CREATE (:Memory {id: 1})").unwrap_err();
-    assert!(error.to_string().contains("read-only mode"));
+    assert_read_only_write(error);
 
     let commit = tx.commit().unwrap_err();
-    assert!(commit.to_string().contains("read-only mode"));
+    assert_read_only_write(commit);
 }
 
 #[test]
@@ -389,19 +414,23 @@ fn read_only_database_rejects_owned_maintenance_writes() {
         ..DatabaseConfig::default()
     });
 
+    assert_read_only_write(
+        db.query_sql("CREATE TABLE blocked (id BIGINT PRIMARY KEY)")
+            .unwrap_err(),
+    );
     let checkpoint = db.checkpoint().unwrap_err();
-    assert!(checkpoint.to_string().contains("read-only mode"));
+    assert_read_only_write(checkpoint);
 
     let maintenance = db.run_schema_maintenance().unwrap_err();
-    assert!(maintenance.to_string().contains("read-only mode"));
+    assert_read_only_write(maintenance);
 
     let rebuild = db.rebuild_projected_graph_artifacts().unwrap_err();
-    assert!(rebuild.to_string().contains("read-only mode"));
+    assert_read_only_write(rebuild);
 
     let job = db.schedule_derived_artifact_rebuild();
     assert_eq!(job.status, DerivedArtifactJobStatus::Pending);
     let run = db.run_next_derived_artifact_job().unwrap_err();
-    assert!(run.to_string().contains("read-only mode"));
+    assert_read_only_write(run);
     assert_eq!(
         db.derived_artifact_jobs()[0].status,
         DerivedArtifactJobStatus::Pending

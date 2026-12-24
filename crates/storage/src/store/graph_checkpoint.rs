@@ -495,9 +495,9 @@ impl GraphStore {
             )
         })?;
         if durable.read_only {
-            return Err(HawDBError::Storage(
-                "read-only database cannot compact relational row pages".to_string(),
-            ));
+            return Err(HawDBError::ReadOnly {
+                operation: "compact_relational_row_pages",
+            });
         }
         let materialized_sidecars = !self.canonical_base_out_of_core
             || !self.relational_state.canonical_row_metadata_only();
@@ -680,9 +680,9 @@ impl GraphStore {
             )
         })?;
         if durable.read_only {
-            return Err(HawDBError::Storage(
-                "read-only database cannot compact relational overflow".to_string(),
-            ));
+            return Err(HawDBError::ReadOnly {
+                operation: "compact_relational_overflow",
+            });
         }
         let admitted_memory_bytes = config.admission_bytes()?;
         // Explicit maintenance admission (#2070): a typed, non-poisoning
@@ -1095,8 +1095,14 @@ impl GraphStore {
         let charge_stage = crate::background::CheckpointChargeScope::enter(
             crate::background::CheckpointChargeSource::Projection,
         );
-        let reused_graph =
-            durable.reusable_graph_bundle(catalog, self.graph_change_commit_epoch, build_config);
+        let reused_graph = durable.reusable_graph_bundle(
+            catalog,
+            self.property_projection_change_commit_epoch,
+            build_config,
+        );
+        let reused_graph_data = reused_graph.map(|bundle| bundle.data).or_else(|| {
+            durable.reusable_graph_data(catalog, self.graph_data_change_commit_epoch, build_config)
+        });
         let reused_adjacency = reused_graph.map(|bundle| bundle.adjacency).or_else(|| {
             durable.reusable_adjacency(catalog, self.adjacency_change_commit_epoch, build_config)
         });
@@ -1447,19 +1453,20 @@ impl GraphStore {
             #[cfg(test)]
             eprintln!("bounded-preparation-stage canonical-start");
             charge_stage.switch(crate::background::CheckpointChargeSource::CanonicalWriter);
-            let mut checkpoint_block_manifest = reused_graph
-                .and_then(|bundle| bundle.checkpoint_block_manifest);
-            let (canonical_manifest_artifact, property_spill_manifest_artifact) = if let Some(bundle) = reused_graph {
-                (bundle.canonical_manifest, bundle.property_spill_manifest)
-            } else {
-                if plan.canonical.is_none() {
-                    plan.canonical = Some(CanonicalPreparationState::new(self, durable, generation));
-                }
-                let canonical = plan.canonical.as_mut().expect("created canonical preparation");
-                let advance = canonical.advance(durable, work)?;
-                checkpoint_block_manifest = canonical.block_manifest();
-                advance
-            };
+            let mut checkpoint_block_manifest = reused_graph_data
+                .and_then(|data| data.checkpoint_block_manifest);
+            let (canonical_manifest_artifact, property_spill_manifest_artifact) =
+                if let Some(data) = reused_graph_data {
+                    (data.canonical_manifest, data.property_spill_manifest)
+                } else {
+                    if plan.canonical.is_none() {
+                        plan.canonical = Some(CanonicalPreparationState::new(self, durable, generation));
+                    }
+                    let canonical = plan.canonical.as_mut().expect("created canonical preparation");
+                    let advance = canonical.advance(durable, work)?;
+                    checkpoint_block_manifest = canonical.block_manifest();
+                    advance
+                };
             #[cfg(test)]
             eprintln!("bounded-preparation-stage adjacency-start");
             charge_stage.switch(crate::background::CheckpointChargeSource::Artifacts);
@@ -1958,8 +1965,16 @@ impl GraphStore {
                 relational_overflow_compaction_report,
                 relational_row_compaction_report,
                 manifest_artifacts: CheckpointManifestArtifacts {
-                    graph_generation: reused_graph.map_or(generation, |_| durable.graph_generation()),
-                    graph_source_commit_epoch: reused_graph.map_or(commit_epoch, |_| durable.graph_artifact_source_commit_epoch),
+                    graph_generation: reused_graph_data
+                        .map_or(generation, |_| durable.graph_generation()),
+                    graph_source_commit_epoch: reused_graph_data
+                        .map_or(commit_epoch, |_| durable.graph_artifact_source_commit_epoch),
+                    property_projection_generation: reused_graph
+                        .map_or(generation, |_| durable.property_projection_generation()),
+                    property_projection_source_commit_epoch: reused_graph.map_or(
+                        commit_epoch,
+                        |_| durable.property_projection_source_commit_epoch(),
+                    ),
                     checkpoint: checkpoint_artifact,
                     relational_checkpoint: relational_checkpoint_artifact,
                     canonical_manifest: canonical_manifest_artifact,

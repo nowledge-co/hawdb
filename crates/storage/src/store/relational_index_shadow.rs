@@ -683,6 +683,12 @@ impl GraphStore {
         if std::mem::take(&mut self.pending_commit_changes_graph) {
             self.graph_change_commit_epoch = next_commit_epoch;
         }
+        if std::mem::take(&mut self.pending_commit_changes_graph_data) {
+            self.graph_data_change_commit_epoch = next_commit_epoch;
+        }
+        if std::mem::take(&mut self.pending_commit_changes_property_projection) {
+            self.property_projection_change_commit_epoch = next_commit_epoch;
+        }
         if std::mem::take(&mut self.pending_commit_changes_adjacency) {
             self.adjacency_change_commit_epoch = next_commit_epoch;
         }

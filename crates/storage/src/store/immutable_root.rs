@@ -478,9 +478,9 @@ impl GraphStore {
             HawDBError::Storage("branch reclamation requires persistent storage".into())
         })?;
         if durable.read_only {
-            return Err(HawDBError::Storage(
-                "read-only storage cannot reclaim branch objects".into(),
-            ));
+            return Err(HawDBError::ReadOnly {
+                operation: "reclaim_branch_storage",
+            });
         }
         let branch = durable.branch_runtime.as_ref().ok_or_else(|| {
             HawDBError::Storage("branch reclamation requires an admitted project".into())
@@ -609,9 +609,9 @@ impl GraphStore {
             .as_ref()
             .is_some_and(|durable| durable.read_only)
         {
-            return Err(HawDBError::Storage(
-                "read-only allocation is forbidden".into(),
-            ));
+            return Err(HawDBError::ReadOnly {
+                operation: "reserve_search_consumer_allocation",
+            });
         }
         let database = self.search_projection_database_identity().ok_or_else(|| {
             HawDBError::StorageIntegrity("allocation requires source database identity".into())
@@ -714,9 +714,9 @@ impl GraphStore {
             .as_ref()
             .is_some_and(|durable| durable.read_only)
         {
-            return Err(HawDBError::Storage(
-                "Consumer reopen requires writable control barriers".into(),
-            ));
+            return Err(HawDBError::ReadOnly {
+                operation: "prepare_search_consumer_reopen",
+            });
         }
         let database = self.search_projection_database_identity().ok_or_else(|| {
             HawDBError::StorageIntegrity("Consumer reopen requires source database identity".into())
@@ -741,9 +741,9 @@ impl GraphStore {
             .as_ref()
             .is_some_and(|durable| durable.read_only)
         {
-            return Err(HawDBError::Storage(
-                "Consumer cleanup requires writable ownership".into(),
-            ));
+            return Err(HawDBError::ReadOnly {
+                operation: "prepare_search_consumer_cleanup",
+            });
         }
         let database = self.search_projection_database_identity().ok_or_else(|| {
             HawDBError::StorageIntegrity("Consumer cleanup requires source identity".into())
@@ -824,7 +824,12 @@ impl GraphStore {
         let durable = self.durable.as_ref().ok_or_else(|| {
             HawDBError::Storage("project publication requires durable storage".into())
         })?;
-        if durable.read_only || durable.branch_runtime.is_some() {
+        if durable.read_only {
+            return Err(HawDBError::ReadOnly {
+                operation: "publish_branch_project_selector",
+            });
+        }
+        if durable.branch_runtime.is_some() {
             return Err(HawDBError::Storage(
                 "project publication requires the writable legacy directory lease".into(),
             ));
@@ -1562,10 +1567,17 @@ impl GraphStore {
             // A read-only admission never touches the disposable runtime
             // directory: it reads the sealed manifest in memory and treats the
             // empty WAL anchor as virtual (#2029).
+            let lazy_out_of_core_mount = request.replay_config.residency_mode
+                == crate::config::StorageResidencyMode::OutOfCore
+                && !derived_repair;
             let durable = if read_only && !derived_repair {
-                let manifest =
-                    read_only_branch_runtime_manifest(&objects, &root, &artifact_directory)
-                        .map_err(BranchAdmissionError::Recovery)?;
+                let manifest = read_only_branch_runtime_manifest(
+                    &objects,
+                    &root,
+                    &artifact_directory,
+                    lazy_out_of_core_mount,
+                )
+                .map_err(BranchAdmissionError::Recovery)?;
                 super::durable::DurableStore::open_branch_runtime_read_only(
                     &runtime_directory,
                     &artifact_directory,
@@ -1585,6 +1597,7 @@ impl GraphStore {
                     &runtime_directory,
                     &artifact_directory,
                     derived_repair,
+                    lazy_out_of_core_mount,
                 )
                 .map_err(BranchAdmissionError::Recovery)?;
                 super::durable::DurableStore::open_branch_runtime(
@@ -1894,9 +1907,9 @@ impl GraphStore {
             HawDBError::Storage("immutable root handoff requires durable storage".to_string())
         })?;
         if durable.read_only {
-            return Err(HawDBError::Storage(
-                "read-only storage cannot prepare an immutable root handoff".to_string(),
-            ));
+            return Err(HawDBError::ReadOnly {
+                operation: "prepare_immutable_root_handoff",
+            });
         }
         if let Some(branch) = &durable.branch_runtime
             && branch.checkpoint_generation == durable.checkpoint_epoch
@@ -2429,9 +2442,9 @@ impl GraphStore {
             )
         })?;
         if durable.read_only {
-            return Err(HawDBError::Storage(
-                "read-only storage cannot initialize a branch".to_string(),
-            ));
+            return Err(HawDBError::ReadOnly {
+                operation: "initialize_immutable_root_head",
+            });
         }
         let max_active_wal_bytes = durable.max_wal_bytes.unwrap_or(u64::MAX);
         let mut objects = ImmutableObjectStore::open(immutable_store_root.as_ref())
@@ -3099,6 +3112,7 @@ fn read_only_branch_runtime_manifest(
     objects: &ImmutableObjectStore,
     root: &SealedRoot,
     artifact_directory: &Path,
+    lazy_out_of_core_mount: bool,
 ) -> Result<DurableManifest> {
     root.validate().map_err(HawDBError::from_storage_error)?;
     let bytes = objects
@@ -3120,6 +3134,7 @@ fn read_only_branch_runtime_manifest(
         &root.checkpoint_bindings,
         None,
         false,
+        lazy_out_of_core_mount,
     )?;
     Ok(manifest)
 }
@@ -3130,6 +3145,7 @@ fn mount_branch_runtime(
     runtime_directory: &Path,
     artifact_directory: &Path,
     derived_repair: bool,
+    lazy_out_of_core_mount: bool,
 ) -> Result<()> {
     root.validate().map_err(HawDBError::from_storage_error)?;
     if runtime_directory.exists() {
@@ -3158,6 +3174,7 @@ fn mount_branch_runtime(
         artifact_directory,
         &root.checkpoint_bindings,
         derived_repair.then_some(manifest),
+        lazy_out_of_core_mount,
     )?;
     // The manifest names the checkpoint's original WAL generation. A seal
     // can omit that empty generation and begin at a newer private generation.
@@ -3174,11 +3191,22 @@ fn mount_branch_runtime(
     Ok(())
 }
 
+fn is_page_checksummed_checkpoint_artifact(relative_path: &str) -> bool {
+    let name = Path::new(relative_path)
+        .file_name()
+        .and_then(|value| value.to_str())
+        .unwrap_or(relative_path);
+    (name.starts_with("relational-row-pages-") && name.ends_with(".pages.hawdb"))
+        || (name.starts_with("relational-index-shadow-") && name.ends_with(".pages.hawdb"))
+        || (name.starts_with("relational-overflow-") && name.ends_with(".extents.hawdb"))
+}
+
 fn mount_checkpoint_bindings(
     objects: &ImmutableObjectStore,
     destination: &Path,
     bindings: &[CheckpointArtifactBinding],
     derived_repair_generation: Option<DurableManifest>,
+    lazy_out_of_core_mount: bool,
 ) -> Result<()> {
     mount_checkpoint_bindings_with_directories(
         objects,
@@ -3186,6 +3214,7 @@ fn mount_checkpoint_bindings(
         bindings,
         derived_repair_generation,
         true,
+        lazy_out_of_core_mount,
     )
 }
 
@@ -3197,6 +3226,7 @@ fn mount_checkpoint_bindings_with_directories(
     bindings: &[CheckpointArtifactBinding],
     derived_repair_generation: Option<DurableManifest>,
     writable: bool,
+    lazy_out_of_core_mount: bool,
 ) -> Result<()> {
     let project = crate::file_descriptors::ProjectFileDescriptors::registered(destination)?;
     let context = crate::file_descriptors::context_for_path(destination)?;
@@ -3209,14 +3239,25 @@ fn mount_checkpoint_bindings_with_directories(
             reference: binding.reference,
             object_path: objects.object_path(binding.reference),
         };
-        let mounted = if writable {
-            project
+        let lazy_verify = lazy_out_of_core_mount
+            && is_page_checksummed_checkpoint_artifact(&binding.relative_path);
+        let mounted = match (writable, lazy_verify) {
+            (true, true) => project
                 .immutable_handles
-                .mount(&path, file_binding, &context)
-        } else {
-            project
+                .mount_lazy(&path, file_binding, &context),
+            (true, false) => project
                 .immutable_handles
-                .mount_read_only(&path, file_binding, &context)
+                .mount(&path, file_binding, &context),
+            (false, true) => {
+                project
+                    .immutable_handles
+                    .mount_lazy_read_only(&path, file_binding, &context)
+            }
+            (false, false) => {
+                project
+                    .immutable_handles
+                    .mount_read_only(&path, file_binding, &context)
+            }
         };
         if let Err(error) = mounted {
             let rebuildable = derived_repair_generation.is_some_and(|manifest| {
@@ -3357,6 +3398,338 @@ fn copy_recovery_container(source: &Path, destination: &Path) -> Result<()> {
         }
     }
     Ok(())
+}
+
+pub(crate) struct EphemeralBranchSnapshot {
+    store: Option<GraphStore>,
+    catalog: crate::schema::Catalog,
+    _project_files: Option<crate::file_descriptors::ProjectFileDescriptors>,
+    dir: PathBuf,
+}
+
+impl Drop for EphemeralBranchSnapshot {
+    fn drop(&mut self) {
+        // Release store file handles and descriptor domain before deleting the
+        // ephemeral staging directory.
+        drop(self.store.take());
+        drop(self._project_files.take());
+        let _ = fs::remove_dir_all(&self.dir);
+    }
+}
+
+impl GraphStore {
+    /// Opens a sealed root strictly read-only inside a disposable temporary
+    /// staging directory with its own isolated lease and descriptor domain.
+    pub(crate) fn open_sealed_root_read_only_ephemeral(
+        immutable_store_root: &Path,
+        base_root_digest: [u8; 32],
+        expected_source_commit_epoch: u64,
+        replay_config: WalReplayConfig,
+    ) -> Result<EphemeralBranchSnapshot> {
+        struct TempDirGuard(Option<PathBuf>);
+        impl Drop for TempDirGuard {
+            fn drop(&mut self) {
+                if let Some(dir) = self.0.take() {
+                    let _ = fs::remove_dir_all(dir);
+                }
+            }
+        }
+
+        // Read-only diff opens only published objects; never create object or
+        // staging directories (#2029).
+        let objects = ImmutableObjectStore::open_existing(
+            immutable_store_root.to_path_buf(),
+            crate::immutable_object::DEFAULT_MAX_OBJECT_BYTES,
+        );
+        let digest = hawdb_integrity::Sha256Digest::from_bytes(base_root_digest);
+        let root_ref = objects.sealed_root_by_digest(digest)?.ok_or_else(|| {
+            HawDBError::StorageIntegrity(
+                "branch creation baseline sealed root is missing from immutable object store"
+                    .to_string(),
+            )
+        })?;
+        let root_bytes = objects
+            .read(root_ref)
+            .map_err(HawDBError::from_storage_error)?;
+        let root = SealedRoot::decode(&root_bytes).map_err(HawDBError::from_storage_error)?;
+        root.validate().map_err(HawDBError::from_storage_error)?;
+        if root.sealed_wals.len() > replay_config.max_branch_sealed_wal_intervals {
+            return Err(HawDBError::StorageIntegrity(format!(
+                "sealed root has {} sealed WAL intervals, exceeding limit {}",
+                root.sealed_wals.len(),
+                replay_config.max_branch_sealed_wal_intervals
+            )));
+        }
+        if root.commit_epoch != expected_source_commit_epoch {
+            return Err(HawDBError::StorageIntegrity(format!(
+                "branch creation baseline sealed root epoch {} differs from catalog source_commit_epoch {expected_source_commit_epoch}",
+                root.commit_epoch
+            )));
+        }
+
+        let dir = std::env::temp_dir().join(format!(
+            "hawdb_branch_diff_{}_{}",
+            std::process::id(),
+            hawdb_core::generate_uuidv7()?
+        ));
+        fs::create_dir(&dir)?;
+        let mut dir_guard = TempDirGuard(Some(dir.clone()));
+
+        let project_files = crate::file_descriptors::ProjectFileDescriptors::acquire(
+            &dir,
+            replay_config.max_open_files,
+        )?;
+        let setup = (|| -> Result<(GraphStore, crate::schema::Catalog)> {
+            let mut format_limits = replay_config;
+            let manifest_bytes = objects
+                .read(root.durable_manifest)
+                .map_err(HawDBError::from_storage_error)?;
+            let manifest_text = std::str::from_utf8(&manifest_bytes).map_err(|_| {
+                HawDBError::StorageIntegrity("sealed durable manifest is not UTF-8".into())
+            })?;
+            let manifest_for_check = super::DurableManifest::decode(manifest_text)?;
+            manifest_for_check.validate()?;
+            super::format_admission::validate_sealed_formats(
+                &objects,
+                &root,
+                manifest_for_check,
+                &mut format_limits,
+            )?;
+
+            let runtime_directory = dir.join("runtime");
+            let artifact_directory = dir.join("data");
+            let branch_lease = Arc::new(
+                DatabaseDirectoryLease::acquire(&dir).map_err(HawDBError::from_storage_error)?,
+            );
+            let lazy_out_of_core_mount =
+                replay_config.residency_mode == crate::config::StorageResidencyMode::OutOfCore;
+            let manifest = read_only_branch_runtime_manifest(
+                &objects,
+                &root,
+                &artifact_directory,
+                lazy_out_of_core_mount,
+            )?;
+            let durable = super::durable::DurableStore::open_branch_runtime_read_only(
+                &runtime_directory,
+                &artifact_directory,
+                immutable_store_root,
+                DurabilityPolicy::SyncOnCheckpoint,
+                replay_config,
+                false,
+                super::durable::ReadOnlyBranchMount {
+                    manifest,
+                    branch_lease,
+                },
+            )?;
+            let mut catalog = crate::schema::Catalog::default();
+            let started = std::time::Instant::now();
+            let (mut store, _) = GraphStore::finish_open_with_replay(
+                durable,
+                &mut catalog,
+                replay_config,
+                super::elapsed_micros(started),
+                |store, catalog, replay_config| {
+                    let durable = store.durable.as_ref().expect("opened durable store");
+                    let mut source = RelationalRecoverySourceBuilder::new(
+                        durable.wal_generation,
+                        durable.wal_replay_start_lsn,
+                    );
+                    store.storage_recovery_report =
+                        store.replay_virtual_empty_wal_anchor(replay_config)?;
+                    store.replay_sealed_wals(
+                        catalog,
+                        &root,
+                        &objects,
+                        &runtime_directory,
+                        replay_config,
+                        &mut source,
+                    )?;
+                    store.finish_wal_recovery(
+                        source,
+                        store.storage_recovery_report.replayed_wal_entries,
+                    )?;
+                    Ok(std::mem::take(&mut store.storage_recovery_report))
+                },
+            )?;
+            store.activate_out_of_core_relational_rows()?;
+            if store.commit_epoch() != expected_source_commit_epoch {
+                return Err(HawDBError::StorageIntegrity(format!(
+                    "replayed baseline epoch {} differs from catalog source_commit_epoch {expected_source_commit_epoch}",
+                    store.commit_epoch()
+                )));
+            }
+            Ok((store, catalog))
+        })();
+
+        match setup {
+            Ok((store, catalog)) => {
+                let dir = dir_guard.0.take().expect("staging dir guard armed");
+                Ok(EphemeralBranchSnapshot {
+                    store: Some(store),
+                    catalog,
+                    _project_files: Some(project_files),
+                    dir,
+                })
+            }
+            Err(error) => {
+                drop(project_files);
+                drop(dir_guard);
+                Err(error)
+            }
+        }
+    }
+}
+
+/// Filesystem and branch identity context for computing `system.branch_changes`
+/// against either a live durable store or a pinned MVCC read snapshot.
+pub struct BranchChangesContext<'a> {
+    pub catalog_path: &'a Path,
+    pub immutable_store_root: &'a Path,
+    pub active_branch_id: branch_catalog::BranchId,
+    pub replay_config: WalReplayConfig,
+}
+
+impl GraphStore {
+    /// Computes read-only net deltas between a branch head and its fork
+    /// baseline sealed root using explicit branch metadata context (required
+    /// for pinned MVCC read transactions whose snapshot store has no durable
+    /// binding). Refuses bootstrap `main` (`parent_id == None`).
+    pub fn branch_changes_with_context(
+        &self,
+        head_catalog: &crate::schema::Catalog,
+        context: BranchChangesContext<'_>,
+        target_branch_id: Option<branch_catalog::BranchId>,
+        limits: crate::branch_changes::BranchChangesLimits,
+        task: Option<&hawdb_core::RuntimeTaskContext>,
+    ) -> Result<Vec<crate::branch_changes::BranchChangeRow>> {
+        let catalog = branch_catalog::read_catalog(context.catalog_path)
+            .map_err(HawDBError::from_storage_error)?;
+        let active_id = context.active_branch_id;
+        let desired_id = target_branch_id.unwrap_or(active_id);
+        let record = catalog
+            .branches
+            .iter()
+            .find(|branch| branch.id == desired_id)
+            .ok_or_else(|| HawDBError::Semantic("branch does not exist".to_string()))?;
+        if record.state != branch_catalog::BranchState::Ready {
+            return Err(HawDBError::Semantic("branch is not ready".to_string()));
+        }
+        let Some(parent_id) = record.parent_id else {
+            return Err(HawDBError::Semantic(
+                "system.branch_changes is not supported on main (parent_branch_id is NULL)"
+                    .to_string(),
+            ));
+        };
+        let base_root_digest = record.base_root_digest.ok_or_else(|| {
+            HawDBError::StorageIntegrity(
+                "branch creation baseline digest is missing from catalog".to_string(),
+            )
+        })?;
+        let mut replay_config = context.replay_config;
+        replay_config.recovery_mode = RecoveryMode::Strict;
+        let base_snapshot = Self::open_sealed_root_read_only_ephemeral(
+            context.immutable_store_root,
+            base_root_digest,
+            record.source_commit_epoch,
+            replay_config,
+        )?;
+        let base_store = base_snapshot
+            .store
+            .as_ref()
+            .expect("ephemeral snapshot owns store");
+
+        let external_head = if desired_id != active_id {
+            let branches_dir = context
+                .catalog_path
+                .parent()
+                .ok_or_else(|| HawDBError::StorageIntegrity("catalog has no directory".into()))?;
+            let head_path = branches_dir
+                .join(record.id.as_uuid().to_string())
+                .join("branch.head");
+            Some(
+                Self::admit_read_only_branch_from_head(BranchAdmissionRequest {
+                    catalog_path: context.catalog_path,
+                    branch_id: record.id,
+                    expected_metadata_revision: record.metadata_revision,
+                    head_path: &head_path,
+                    immutable_store_root: context.immutable_store_root,
+                    durability: DurabilityPolicy::SyncOnCheckpoint,
+                    replay_config,
+                })
+                .map_err(|error| match error {
+                    BranchAdmissionError::Busy(resource) => HawDBError::branch_busy(resource),
+                    BranchAdmissionError::Lease(DatabaseDirectoryLeaseError::AlreadyOpen) => {
+                        HawDBError::branch_busy("target branch")
+                    }
+                    BranchAdmissionError::Recovery(error) => error,
+                    other => HawDBError::from_storage_error(other),
+                })?,
+            )
+        } else {
+            None
+        };
+
+        let (active_head_catalog, active_head_store) = match external_head.as_ref() {
+            Some(admitted) => (admitted.catalog(), admitted.store()),
+            None => (head_catalog, self),
+        };
+        let header = crate::branch_changes::BranchChangeHeader {
+            branch_id: record.id.as_uuid(),
+            branch_name: record.name.as_str().to_string(),
+            parent_branch_id: Some(parent_id.as_uuid()),
+            source_revision: Some(record.source_commit_epoch),
+            head_revision: active_head_store.commit_epoch(),
+        };
+        crate::branch_changes::diff_stores(
+            &header,
+            &base_snapshot.catalog,
+            base_store,
+            active_head_catalog,
+            active_head_store,
+            limits,
+            task,
+        )
+    }
+
+    /// Computes read-only net deltas between a branch head and its fork
+    /// baseline sealed root. Refuses bootstrap `main` (`parent_id == None`).
+    pub fn branch_changes(
+        &self,
+        head_catalog: &crate::schema::Catalog,
+        target_branch_id: Option<branch_catalog::BranchId>,
+        limits: crate::branch_changes::BranchChangesLimits,
+        task: Option<&hawdb_core::RuntimeTaskContext>,
+    ) -> Result<Vec<crate::branch_changes::BranchChangeRow>> {
+        let binding = self
+            .durable
+            .as_ref()
+            .and_then(|durable| durable.branch_runtime.as_ref())
+            .ok_or_else(|| {
+                HawDBError::Execution(
+                    "system.branch_changes requires a durable branched database".to_string(),
+                )
+            })?;
+        let active_branch_id =
+            branch_catalog::BranchId::new(hawdb_core::Uuid::from_bytes(binding.head.branch_id))
+                .map_err(HawDBError::from_storage_error)?;
+        self.branch_changes_with_context(
+            head_catalog,
+            BranchChangesContext {
+                catalog_path: binding.catalog_path(),
+                immutable_store_root: binding.immutable_store_root(),
+                active_branch_id,
+                replay_config: WalReplayConfig {
+                    recovery_mode: RecoveryMode::Strict,
+                    max_branch_sealed_wal_intervals: binding.max_sealed_wal_intervals,
+                    residency_mode: self.residency_mode,
+                    ..WalReplayConfig::default()
+                },
+            },
+            target_branch_id,
+            limits,
+            task,
+        )
+    }
 }
 
 #[cfg(test)]

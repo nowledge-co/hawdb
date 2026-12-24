@@ -40,15 +40,17 @@ Both are omitted when `min_reader_version` is 1, and an absent field reads as
 | 7 | `vector_quantization: "float16_diskann_rabitq"` (#2493): requires `CompactDeduplicated`; writes `HDANN003` separating DiskANN graph adjacency and an embedded 4-bit `SKRQBF01` section (mapped prefix) from IEEE-754 `f16` raw vectors (unmapped, read on demand via `pread`). |
 | 8 | `vector_quantization: "rabitq_4bit_only"` (#2493): requires `CompactDeduplicated`; stores only 4-bit `SKRQBF01` with ID-only `HDVSEG03` and drops all raw `f32`/`f16` vectors. |
 | 9 | `lexical_analyzer_mode: "unicode_fold"` (#2532): opts into the v4 Unicode diacritic/ligature folding and NFD combining-mark continuation analyzer. Absent means `legacy` (v3). |
-| 10 | `analyzer_language` (#2532): opts into a per-language Snowball analyzer (`"english"`, `"german"`, `"french"`, `"spanish"`, `"italian"`, `"portuguese"`, `"dutch"`, `"swedish"`) with v5 digest prefix; requires `lexical_analyzer_mode: "unicode_fold"`. Absent preserves v3/v4 digests and selectors. |
+| 10 | Opt-in V5 segment descriptors (`HAWDB_SEARCH_SEGMENTS_V5`, `descriptor_version: 5`) carrying exact `i64` and timestamp-millis typed metadata synopses (`typed\t` lines) for interval-overlap and bitemporal segment pruning (#2564). Default writers omit `typed\t` lines and stay at V3/V4 (`min_reader_version <= 9`). |
+| 11 | `analyzer_language` (#2532): opts into a per-language Snowball analyzer (`"english"`, `"german"`, `"french"`, `"spanish"`, `"italian"`, `"portuguese"`, `"dutch"`, `"swedish"`) with v5 digest prefix; requires `lexical_analyzer_mode: "unicode_fold"`. Absent preserves v3/v4 digests and selectors (and keeps typed-only V5 synopsis selectors at v10). |
 
-This reader supports version 10. New out-of-core content artifacts use
+This reader supports version 11. New out-of-core content artifacts use
 `blocks1`, `HDMBLK01`, and `CompactDeduplicated` (`Float32` precision at
 minimum reader version 6 unless upgraded to v7/v8 via explicit quantization
-mode, v9 via opt-in `unicode_fold` lexical analyzer mode/migration, or v10 via
-opt-in `analyzer_language`).
+mode, v9 via opt-in `unicode_fold` lexical analyzer mode/migration, v10 via
+opt-in `with_typed_metadata_synopsis(true)`, or v11 via opt-in
+`analyzer_language`).
 Selectors with only legacy artifacts retain minimum reader version 1..5. The
-writer stamps `format_version: 10` on every selector above the base version;
+writer stamps `format_version: 11` on every selector above the base version;
 the minimum reader version controls compatibility.
 
 ## Reading
@@ -271,3 +273,24 @@ Local replay:
 and
 `cargo test --locked -p hawdb-search --lib value_summar -- --test-threads=4`, plus
 `cargo test --locked -p hawdb-search --lib descriptor -- --test-threads=4`.
+
+## Typed metadata synopses (version 10 / V5 descriptors)
+
+Opting into `SearchOutOfCoreGenerationWriter::with_typed_metadata_synopsis(true)`
+or `SearchIndex::with_typed_metadata_synopsis(true)` writes segment descriptor
+header `HAWDB_SEARCH_SEGMENTS_V5` and stamps `descriptor_version: 5` on each
+segment manifest entry. Because `descriptor_version: 5` requires V5 `typed\t`
+line decoding, `required_reader_version()` returns `10`.
+
+Each `typed\t` line carries nine tab-separated columns:
+`typed\t<hex_field>\t<I|T>\t<non_null_count>\t<has_null>\t<has_malformed>\t<valid_count>\t<min_or_empty>\t<max_or_empty>`.
+Readers reject unknown kinds, duplicate `(field, kind)` entries within a
+segment, `typed\t` lines before V5, invalid `0|1` flags, inconsistent
+`non_null_count`/`valid_count`/`has_null`/`has_malformed` invariants, non-empty
+bounds when `valid_count == 0`, `min > max`, checksum mismatches, and any
+mismatch between `manifest.descriptor_version` and the descriptor header.
+
+Default writers keep `typed_metadata_synopsis = false`, emit V3/V4
+descriptors, and keep `min_reader_version <= 9`. Existing V1-V4 segments remain
+readable without migration and evaluate typed predicates by scanning metadata
+directly without synopsis pruning.

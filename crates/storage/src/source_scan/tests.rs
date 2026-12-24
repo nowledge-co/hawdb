@@ -1080,6 +1080,147 @@ fn sidecar_round_trips_payload_ranges_and_exact_cursors() {
     assert_eq!(plan.segments[0].candidates.as_ref().unwrap().remaining(), 1);
 }
 
+#[test]
+fn temporal_zone_map_descriptor_round_trips_falls_back_on_v1_and_rejects_corruption() {
+    use hawdb_core::temporal::{
+        parse_date, parse_datetime, parse_local_datetime, parse_local_time,
+    };
+
+    let directory = TestDir::new();
+    let path = directory.path();
+    let source_label = LabelId(7);
+    let nodes = [
+        NodeRecord {
+            id: NodeId(1),
+            labels: BTreeSet::from([source_label]),
+            properties: BTreeMap::from([
+                ("id".to_string(), Value::String("t-1".into())),
+                (
+                    "d".to_string(),
+                    Value::Date(parse_date("2024-06-10").unwrap()),
+                ),
+                (
+                    "t".to_string(),
+                    Value::LocalTime(parse_local_time("08:00:00").unwrap()),
+                ),
+                (
+                    "l".to_string(),
+                    Value::LocalDateTime(parse_local_datetime("2024-06-10T08:00:00").unwrap()),
+                ),
+                (
+                    "z".to_string(),
+                    Value::DateTime(parse_datetime("2024-06-10T02:00:00+02:00").unwrap()),
+                ),
+            ]),
+        },
+        NodeRecord {
+            id: NodeId(2),
+            labels: BTreeSet::from([source_label]),
+            properties: BTreeMap::from([
+                ("id".to_string(), Value::String("t-2".into())),
+                (
+                    "d".to_string(),
+                    Value::Date(parse_date("2024-06-12").unwrap()),
+                ),
+                (
+                    "z".to_string(),
+                    Value::DateTime(parse_datetime("2024-06-10T00:00:00-02:00").unwrap()),
+                ),
+            ]),
+        },
+    ];
+    let mut projection = build(9, Some(source_label), nodes.iter());
+    let publication = write(path, &mut projection).unwrap();
+    let manifest = load(path, 9, publication.descriptor_checksum())
+        .unwrap()
+        .unwrap();
+
+    // Disjoint Date skips segment; equal-UTC DateTime boundary reads segment.
+    let disjoint = manifest.plan_scan(
+        9,
+        &crate::scan::ScanPredicate::Eq {
+            property: "d".into(),
+            value: Value::Date(parse_date("2024-06-13").unwrap()),
+        },
+    );
+    assert!(matches!(
+        disjoint,
+        crate::scan::ScanSegmentAccessPlan::Read(plan) if plan.segments.is_empty()
+    ));
+    let boundary = manifest.plan_scan(
+        9,
+        &crate::scan::ScanPredicate::Range {
+            property: "z".into(),
+            lower: Some(crate::scan::RangeBound::exclusive(Value::DateTime(
+                parse_datetime("2024-06-10T02:00:00Z").unwrap(),
+            ))),
+            upper: None,
+        },
+    );
+    assert!(matches!(
+        boundary,
+        crate::scan::ScanSegmentAccessPlan::Read(plan) if plan.segments.len() == 1
+    ));
+
+    // Legacy V1 descriptor without `temporal\t` lines loads and never skips temporal reads.
+    let full = fs::read_to_string(path.join(SOURCE_SCAN_DESCRIPTOR_FILE)).unwrap();
+    let (body, _) = full.rsplit_once("checksum\t").unwrap();
+    let legacy_body = body
+        .lines()
+        .filter(|line| !line.starts_with("temporal\t"))
+        .collect::<Vec<_>>()
+        .join("\n")
+        + "\n";
+    let (legacy_file, legacy_crc) = reference::descriptor_file(&legacy_body);
+    fs::write(path.join(SOURCE_SCAN_DESCRIPTOR_FILE), legacy_file).unwrap();
+    let legacy = load(path, 9, legacy_crc).unwrap().unwrap();
+    let legacy_plan = legacy.plan_scan(
+        9,
+        &crate::scan::ScanPredicate::Eq {
+            property: "d".into(),
+            value: Value::Date(parse_date("2024-06-13").unwrap()),
+        },
+    );
+    assert!(matches!(
+        legacy_plan,
+        crate::scan::ScanSegmentAccessPlan::Read(plan) if plan.segments.len() == 1
+    ));
+
+    // Corrupt temporal lines fail closed.
+    let d_hex = reference::hex("d");
+    let l_hex = reference::hex("l");
+    let z_hex = reference::hex("z");
+    for bad_line in [
+        format!("temporal\t{d_hex}\tX\t1\t2\n"),
+        format!("temporal\t{d_hex}\tD\t10\t5\n"),
+        format!("temporal\t{d_hex}\tD\t2147483648\t2147483649\n"),
+        format!("temporal\t{d_hex}\tT\t0\t86400000000000\n"),
+        format!("temporal\t{d_hex}\tT\t-1\t5\n"),
+        format!("temporal\t{l_hex}\tL\t100\t200\n"),
+        format!("temporal\t{l_hex}\tL\t10:86400000000000\t11:0\n"),
+        format!("temporal\t{l_hex}\tL\t11:0\t10:0\n"),
+        format!("temporal\t{z_hex}\tZ\t100\t200\n"),
+        format!("temporal\t{z_hex}\tZ\t10:86400000000000\t11:0\n"),
+        format!("temporal\t{z_hex}\tZ\t11:0\t10:0\n"),
+        format!("temporal\t{d_hex}\tD\t1\t2\ntemporal\t{d_hex}\tD\t1\t2\n"),
+        format!("temporal\t{d_hex}\tD\t1\n"),
+        format!("temporal\t{}\tD\t1\t2\n", reference::hex("missing")),
+    ] {
+        let bad_body = format!("{legacy_body}{bad_line}");
+        let (bad_file, bad_crc) = reference::descriptor_file(&bad_body);
+        fs::write(path.join(SOURCE_SCAN_DESCRIPTOR_FILE), bad_file).unwrap();
+        assert!(
+            load(path, 9, bad_crc).is_err(),
+            "expected corruption error for {bad_line:?}"
+        );
+    }
+    let before_segment =
+        format!("HAWDB_SOURCE_SCAN_SEGMENTS_V1\ngraph_epoch\t9\ntemporal\t{d_hex}\tD\t1\t2\n");
+    let (bad_file, bad_crc) = reference::descriptor_file(&before_segment);
+    fs::write(path.join(SOURCE_SCAN_DESCRIPTOR_FILE), bad_file).unwrap();
+    assert!(load(path, 9, bad_crc).is_err());
+}
+
 struct TestDir(std::path::PathBuf);
 impl TestDir {
     fn new() -> Self {

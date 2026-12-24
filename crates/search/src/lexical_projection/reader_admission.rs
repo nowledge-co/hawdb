@@ -92,6 +92,11 @@ pub(crate) struct OpenContext<'a, 'execution> {
     // Explicit per-artifact work boundary. A complete root constructor must
     // additionally account for cumulative physical work across its closure.
     pub(crate) max_artifact_read_bytes: u64,
+    /// When true, validate only file length + 24-byte header at open time; block
+    /// checksums and FST dictionary checksums are verified on demand reads.
+    pub(crate) lazy_verify: bool,
+    /// Immutable manifest source backing a bounded sparse posting directory (#1775).
+    pub(crate) manifest_source: Option<super::ManifestDirectorySource<'a>>,
 }
 
 impl LexicalProjectionReader {
@@ -110,6 +115,8 @@ impl LexicalProjectionReader {
             config,
             admission,
             max_artifact_read_bytes,
+            lazy_verify,
+            manifest_source,
         } = context;
         if admission.is_synchronous() && captured_file.is_none() {
             return Err(HawDBError::Execution(
@@ -135,7 +142,7 @@ impl LexicalProjectionReader {
             admission.retained(add(add(decode, build_manifest::reader_bytes())?, native)?)?;
         let decoded = ManifestBody::decode_with_context(bytes, Some(admission.task));
         checkpoint(admission.task)?;
-        let manifest = decoded?;
+        let mut manifest = decoded?;
         if manifest.source_graph_commit_epoch != identity.source_epoch
             || manifest.analyzer_digest != identity.analyzer_digest
             || manifest.documents_digest != identity.documents_digest
@@ -211,6 +218,30 @@ impl LexicalProjectionReader {
                     verified
                 }
             }
+            None if lazy_verify => {
+                let mut file = admission.open_bound_length(
+                    &path,
+                    manifest.artifact_len,
+                    max_artifact_read_bytes,
+                )?;
+                file.seek(SeekFrom::Start(0))?;
+                admission.with_read_scope(
+                    &file,
+                    manifest.artifact_len,
+                    max_artifact_read_bytes,
+                    |reader| {
+                        reader.read_exact(&mut header).map_err(|error| {
+                            HawDBError::or_stop(&error, || {
+                                HawDBError::Storage(format!(
+                                    "lexical projection artifact header read failed: {error}"
+                                ))
+                            })
+                        })
+                    },
+                )?;
+                prefix = header.len();
+                file
+            }
             None => admission.visit_bound(
                 &path,
                 manifest.artifact_len,
@@ -228,8 +259,15 @@ impl LexicalProjectionReader {
                 "lexical projection artifact header mismatch".into(),
             ));
         }
-        Ok(Some(Self {
+        let posting_directory = super::PostingBlockDirectory::build(
+            &mut manifest.blocks,
+            Some(bytes),
+            manifest_source,
+            config.max_block_bytes.get(),
+        )?;
+        let reader = Self {
             manifest,
+            posting_directory,
             file: Arc::new(file),
             config,
             runtime_max_query_terms: std::sync::atomic::AtomicUsize::new(
@@ -245,8 +283,22 @@ impl LexicalProjectionReader {
             producer_references: None,
             verified_term_runs: super::VerifiedTermRuns::new(),
             _build_memory: None,
-            _reader_memory: Some(retained),
-        }))
+            _reader_memory: None,
+        };
+        let retained = if reader.posting_directory.is_paged() {
+            let final_bytes = add(reader.retained_capacity_bytes(), native)?;
+            if (final_bytes as u64) < hawdb_core::RuntimeMemoryPermit::bytes(&retained) {
+                drop(retained);
+                admission.retained(final_bytes)?
+            } else {
+                retained
+            }
+        } else {
+            retained
+        };
+        let mut reader = reader;
+        reader._reader_memory = Some(retained);
+        Ok(Some(reader))
     }
 }
 

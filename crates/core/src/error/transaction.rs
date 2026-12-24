@@ -21,6 +21,22 @@ use std::fmt::{Display, Formatter};
 /// `HawDBError::is_graph_change_conflict`) instead of a hard-coded string.
 pub const GRAPH_CHANGE_COMMIT_EPOCH_CONFLICT_KEY: &str = "graph_change_commit_epoch";
 
+/// One directed edge in a deadlock wait cycle, naming the contended lock mode
+/// and redacted target that `waiter` was waiting for `blocker` to release.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeadlockWaitEdge {
+    pub waiter: u64,
+    pub waiter_label: Option<String>,
+    pub blocker: u64,
+    pub blocker_label: Option<String>,
+    /// Lock mode requested by `waiter` (e.g. `"Shared"`, `"Exclusive"`,
+    /// `"OptimisticCommit"`).
+    pub mode: String,
+    /// Redacted summary of the contended lock target. Relational key boundary
+    /// values are never included verbatim.
+    pub target: String,
+}
+
 /// A condition that requires retrying the complete transaction with a fresh snapshot.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TransactionRetryReason {
@@ -30,6 +46,10 @@ pub enum TransactionRetryReason {
     },
     Deadlock {
         wait_cycle: Vec<u64>,
+        /// Per-edge details matching consecutive `(waiter, blocker)` pairs in
+        /// `wait_cycle`. Empty when constructed without lock context (for
+        /// example by the standalone `WaitForGraph`).
+        wait_edges: Vec<DeadlockWaitEdge>,
     },
 }
 
@@ -40,6 +60,13 @@ pub struct TransactionRetryError {
     pub reason: TransactionRetryReason,
     /// This call encountered a transaction that had already aborted.
     pub already_aborted: bool,
+}
+
+fn format_tx(f: &mut Formatter<'_>, id: u64, label: Option<&str>) -> std::fmt::Result {
+    match label {
+        Some(label) => write!(f, "{id}({label})"),
+        None => write!(f, "{id}"),
+    }
 }
 
 impl Display for TransactionRetryError {
@@ -53,13 +80,28 @@ impl Display for TransactionRetryError {
                 f,
                 "pessimistic transaction {transaction_id} cannot acquire a new lock after its snapshot changed from commit epoch {read_epoch} to {committed_epoch}; retry the transaction"
             ),
-            TransactionRetryReason::Deadlock { wait_cycle } => {
+            TransactionRetryReason::Deadlock {
+                wait_cycle,
+                wait_edges,
+            } => {
                 write!(f, "deadlock detected; transaction {transaction_id} selected as victim; wait cycle: ")?;
                 for (index, transaction) in wait_cycle.iter().enumerate() {
                     if index != 0 {
                         write!(f, " -> ")?;
                     }
                     write!(f, "{transaction}")?;
+                }
+                if !wait_edges.is_empty() {
+                    write!(f, "; edges: ")?;
+                    for (index, edge) in wait_edges.iter().enumerate() {
+                        if index != 0 {
+                            write!(f, ", ")?;
+                        }
+                        format_tx(f, edge.waiter, edge.waiter_label.as_deref())?;
+                        write!(f, " waits for ")?;
+                        format_tx(f, edge.blocker, edge.blocker_label.as_deref())?;
+                        write!(f, " on {} {}", edge.mode, edge.target)?;
+                    }
                 }
                 Ok(())
             }
@@ -83,6 +125,7 @@ mod tests {
             },
             TransactionRetryReason::Deadlock {
                 wait_cycle: vec![1, 2, 1],
+                wait_edges: Vec::new(),
             },
         ] {
             for already_aborted in [false, true] {

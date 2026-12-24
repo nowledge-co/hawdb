@@ -225,8 +225,9 @@ pub use hawdb_readiness::slow_query::{
 pub use hawdb_readiness::{ReadinessAreaMap, ReadinessAreaSummary};
 
 pub use incremental_search::{
-    IncrementalSearchMaintenanceOptions, SearchMaintenanceAdmission, SearchMaintenancePriority,
-    SearchProjectionBatchPublishOptions, SearchProjectionCheckpoint, SearchProjectionDurability,
+    IncrementalSearchMaintenanceOptions, SearchMaintenanceAdmission, SearchMaintenancePermit,
+    SearchMaintenancePriority, SearchProjectionBatchPublishOptions, SearchProjectionCheckpoint,
+    SearchProjectionDurability,
 };
 pub use registered_search::{
     DefinedSearchProjectionConsumer, PreparedSearchProjectionConsumerUpdate,
@@ -301,7 +302,7 @@ pub use hawdb_search::candidate_evidence::{
     SearchCandidateFieldSummary, SearchCandidateFilterPushdownEvidence, SearchCandidateOutput,
     SearchCandidateReadinessOptions, SearchCandidateReadinessReport, SearchCandidateReport,
     SearchCandidateRequest, SearchCandidateShadowAccumulator, SearchCandidateShadowEvidence,
-    SEARCH_CANDIDATE_EVIDENCE_ROUTE, SEARCH_CANDIDATE_EVIDENCE_SOURCE,
+    TypedSearchCandidateRequest, SEARCH_CANDIDATE_EVIDENCE_ROUTE, SEARCH_CANDIDATE_EVIDENCE_SOURCE,
     SEARCH_CANDIDATE_PRIMARY_ENGINE, SEARCH_CANDIDATE_READINESS_PROTOCOL,
     SEARCH_CANDIDATE_REPORT_PROTOCOL, SEARCH_CANDIDATE_SHADOW_ENGINE,
     SEARCH_CANDIDATE_SHADOW_EVIDENCE_PROTOCOL, SEARCH_CANDIDATE_TRACE_EVIDENCE_SOURCE,
@@ -337,6 +338,8 @@ mod out_of_core_working_memory_tests;
 mod projection_id_page_tests;
 #[cfg(test)]
 mod read_limits_tests;
+#[cfg(test)]
+mod typed_candidate_tests;
 
 #[cfg(test)]
 mod runtime_status_facade_tests {
@@ -597,6 +600,11 @@ impl EmbeddedStore {
         let may_record_ownership = options.may_record_externally_owned_search_kinds();
         let search_projection_path = options.search_projection_path.clone();
         let reset_ownership = options.externally_owned_search_kinds_reset;
+        if reset_ownership && matches!(options.mode, GraphMode::ShadowReadOnly) {
+            return Err(HawDBError::ReadOnly {
+                operation: "reset_externally_owned_search_kinds",
+            });
+        }
         if reset_ownership && (!may_record_ownership || search_projection_path.is_none()) {
             return Err(HawDBError::Semantic(
                 "resetting externally owned search kinds requires a writable maintenance search projection".into(),
@@ -703,9 +711,9 @@ impl EmbeddedStore {
         token: ExternallyOwnedRowsToken,
     ) -> Result<bool> {
         if self.graph.database().config().read_only {
-            return Err(HawDBError::Semantic(
-                "acknowledging externally owned rows requires a writable store".into(),
-            ));
+            return Err(HawDBError::ReadOnly {
+                operation: "acknowledge_externally_owned_rows_restored",
+            });
         }
         let Some(path) = &self.search_projection_path else {
             return Ok(false);
@@ -1028,9 +1036,9 @@ impl EmbeddedStore {
     /// relying on the binding. A successful retry can return `Ok(false)`.
     pub fn adopt_legacy_search_projection_binding(&self) -> Result<bool> {
         if matches!(self.graph.mode(), GraphMode::ShadowReadOnly) {
-            return Err(HawDBError::Semantic(
-                "legacy search projection binding adoption requires a writable graph mode".into(),
-            ));
+            return Err(HawDBError::ReadOnly {
+                operation: "adopt_legacy_search_projection_binding",
+            });
         }
         let projection_path = self
             .out_of_core_search_projection()
@@ -1053,8 +1061,11 @@ impl EmbeddedStore {
     }
 
     /// Applies a projection delta and checkpoints it before acknowledging
-    /// success to the host. A checkpoint failure is returned to the caller,
-    /// leaving the host free to retry its idempotent batch.
+    /// success to the host. On a resident projection, the publication lease is
+    /// acquired before mutating in-memory state so [`HawDBError::ProjectionBusy`]
+    /// leaves search results, freshness, and disk state unchanged (#2150).
+    /// Other checkpoint failures are returned to the caller, leaving the host
+    /// free to retry its idempotent batch.
     ///
     /// A resident checkpoint rewrites the whole projection even for an empty
     /// delta. To move only the source epoch past graph commits the projection
@@ -1081,12 +1092,9 @@ impl EmbeddedStore {
             u64::try_from(search_projection_delta_bytes(&delta)).unwrap_or(u64::MAX)
         })?;
         let projection = require_search_projection_mut(&mut self.active_search_projection)?;
-        let mut report = projection.index_mut().apply_projection_delta(delta)?;
-        report.projection_cleanup = projection
-            .index()
-            .checkpoint_with_report()?
-            .projection_cleanup;
-        Ok(report)
+        projection
+            .index_mut()
+            .apply_projection_delta_and_checkpoint(delta)
     }
 
     /// Runs one search-projection generation cleanup pass with explicit
@@ -1794,6 +1802,25 @@ impl EmbeddedStore {
             Some(ActiveSearchProjection::OutOfCore(projection)) => {
                 projection.search_candidates_with_report(request)
             }
+            None => Err(missing_search_projection_error()),
+        }
+    }
+
+    pub fn search_typed_candidates(
+        &self,
+        request: &TypedSearchCandidateRequest,
+    ) -> Result<SearchCandidateOutput> {
+        match self.active_search_projection.as_ref() {
+            Some(ActiveSearchProjection::Resident(projection)) => projection
+                .try_search_typed_candidates_with_report_context(
+                    request,
+                    VectorSearchExecutionOptions::default(),
+                ),
+            Some(ActiveSearchProjection::OutOfCore(projection)) => projection
+                .search_typed_candidates_with_report_context(
+                    request,
+                    VectorSearchExecutionOptions::default(),
+                ),
             None => Err(missing_search_projection_error()),
         }
     }

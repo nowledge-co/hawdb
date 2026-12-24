@@ -341,9 +341,9 @@ impl GraphStore {
             HawDBError::Execution("source synchronization requires persistent storage".into())
         })?;
         if durable.read_only {
-            return Err(HawDBError::Execution(
-                "source synchronization requires writable storage".into(),
-            ));
+            return Err(HawDBError::ReadOnly {
+                operation: "synchronize_source_prefix",
+            });
         }
         match durable.synchronize_source_prefix() {
             Ok(epoch) => Ok(epoch),

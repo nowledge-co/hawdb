@@ -7,7 +7,14 @@ package(default_visibility = ["//visibility:public"])
 # without depending on any TLC action or its generated evidence.
 filegroup(
     name = "storage_model_inventory",
-    srcs = ["storage_models.bzl"] + glob(["*.tla", "*.cfg"]),
+    srcs = [
+        "mutants/mutants.txt",
+        "storage_models.bzl",
+    ] + glob([
+        "*.tla",
+        "*.cfg",
+        "mutants/*.cfg",
+    ]),
 )
 
 tla_library(
@@ -71,7 +78,7 @@ alias(
         timeout_seconds = 1800,
         tlc_args = ["-cleanup", "-workers", "auto"],
     )
-    for control in ["ExtractOr", "DropAbsent"]
+    for control in ["ExtractOr", "ExtractNotIn", "DropAbsent"]
 ]
 
 [
@@ -84,7 +91,51 @@ alias(
         timeout_seconds = 1800,
         tlc_args = ["-cleanup", "-workers", "auto"],
     )
-    for control in ["RemoveLiveBlock", "DropPreviousGeneration"]
+    for control in ["RemoveLiveBlock", "DropPreviousGeneration", "ContinueStaleSweep"]
+]
+
+[
+    tla_check(
+        name = "HawDBGenerationReclamation" + control + "_check",
+        module = "HawDBGenerationReclamation.tla",
+        config = "mutants/HawDBGenerationReclamation" + control + ".cfg",
+        expect = "invariant_violation",
+        tags = ["manual"],
+        timeout_seconds = 1800,
+        tlc_args = ["-cleanup", "-workers", "auto"],
+    )
+    for control in ["ReclaimPinned", "DropPrevious", "ReclaimWithUnknownPins"]
+]
+
+[
+    tla_check(
+        name = "HawDBStorageDurability" + control + "_check",
+        module = "HawDBStorageDurability.tla",
+        config = "mutants/HawDBStorageDurability" + control + ".cfg",
+        expect = "invariant_violation",
+        tags = ["manual"],
+        timeout_seconds = 1800,
+        tlc_args = ["-cleanup", "-workers", "auto"],
+    )
+    for control in ["AllowStaleTailAsCleanEof", "SkipWalHeaderAtomicPublish", "AllowWriteWhileFenced"]
+]
+
+[
+    tla_check(
+        name = "HawDBRuntimeAdmission" + control + "_check",
+        module = "HawDBRuntimeAdmission.tla",
+        config = "mutants/HawDBRuntimeAdmission" + control + ".cfg",
+        expect = "invariant_violation",
+        tags = ["manual"],
+        timeout_seconds = 1800,
+        tlc_args = ["-cleanup", "-workers", "auto"],
+    )
+    for control in [
+        "SkipStaticCapacityCheck",
+        "FloorWithoutIdleCheck",
+        "GrowFloorWithoutSoleOwner",
+        "FloorIgnoresRetained",
+    ]
 ]
 
 [
@@ -129,6 +180,7 @@ alias(
 # Small lifecycle counterexamples are independently runnable during integration.
 _LARGE_DOCUMENT_CONTROLS = [
     "CleanupRetryWitness",
+    "DeliverBeforePublish",
     "DeliverEarly",
     "IgnoreQuota",
     "LostReplyWitness",

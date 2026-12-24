@@ -1155,6 +1155,31 @@ the real database path, separate from in-memory compatibility fixtures. The
 `wal_replay_bounded` readiness flag is true only when the open used an explicit
 WAL replay entry bound.
 
+## Opening a published branch project
+
+`Database::open` and `Database::open_with_config` open project metadata
+before admitting data. A handle can inspect the catalog or run
+`USE BRANCH child` while another process owns `main`. The first handle to
+access data on `main` acquires its exclusive lease. Even a later read-only
+opener can win this race by querying first. Its lease keeps the head and
+sealed root stable without writing a persistent root pin. The earlier
+writer then gets `HawDBError::BranchBusy` on its first data access and can
+retry after the competing handle releases the branch.
+
+Hosts that need writable `main` before serving requests can follow
+`EmbeddedStore` and explicitly admit it during startup:
+
+```rust,ignore
+let db = Database::open(path)?;
+db.commit_epoch()?;
+```
+
+Only report readiness after both calls succeed. Another process may acquire
+the lease between the calls. Once admitted, the handle holds the lease
+while it retains that branch runtime. A competing metadata open can still
+succeed, but its attempt to access the same branch's data returns
+`BranchBusy`.
+
 ## Out-of-Core Residency
 
 `DatabaseConfig::storage_residency_mode` selects materialized, out-of-core, or

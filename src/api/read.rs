@@ -506,6 +506,7 @@ impl<S: crate::executor::ExecutionStore> DatabaseReadTransaction<S> {
             ));
         }
         if matches!(body, cypher::Statement::Checkpoint) {
+            self.config.ensure_write_mode()?;
             return Err(HawDBError::Execution(
                 "CHECKPOINT is not allowed inside a read transaction".to_string(),
             ));
@@ -528,6 +529,7 @@ impl<S: crate::executor::ExecutionStore> DatabaseReadTransaction<S> {
             )?,
         };
         if executor::is_mutation_plan(&optimized.physical_plan)? {
+            self.config.ensure_write_mode()?;
             return Err(HawDBError::Execution(
                 "read transaction query must not be a mutation".to_string(),
             ));
@@ -1121,6 +1123,16 @@ where
             join_planning,
         } = options;
         reject_locking_select_without_manager(prepared.statement(), false)?;
+        // SQL sessions on read-only handles use a pinned reader even for
+        // attempted writes. Classify them before the SELECT-only planner.
+        if self.config.read_only {
+            use crate::sql::SqlStatement;
+            match prepared.statement() {
+                SqlStatement::Select(_) | SqlStatement::Explain(_) | SqlStatement::Branch(_) => {}
+                SqlStatement::Query(query) if !query.contains_data_modifying_cte() => {}
+                _ => self.config.ensure_write_mode()?,
+            }
+        }
         if let crate::sql::SqlStatement::Branch(statement) = prepared.statement() {
             return observability::execute_branch_sql_at_path(
                 self.branch_catalog_path.as_deref(),
@@ -1137,14 +1149,20 @@ where
             crate::sql::SqlStatement::Select(select)
                 if system_sql::is_virtual_catalog_select(select)
         ) {
-            let output = system_sql::query_sql_with_params(
+            let store_view = ReadTransactionSystemSqlStore {
+                store: &self.store,
+                branch_catalog_path: self.branch_catalog_path.as_deref(),
+                active_branch_id: self.current_branch.as_ref().map(|branch| branch.info.id),
+                replay_config: self.config.wal_replay_config(),
+            };
+            let output = system_sql::query_sql_with_params_context(
                 sql_text,
                 parameters,
                 max_rows,
                 max_payload_bytes,
                 &system_sql::SystemSqlContext {
                     catalog: &self.catalog,
-                    store: &self.store,
+                    store: &store_view,
                     relational_state: self.store.relational_state(),
                     append_state: self.store.append_state(),
                     runtime: system_runtime_snapshot(
@@ -1155,6 +1173,7 @@ where
                     slow_queries: &self.slow_query_snapshot,
                     statement_summaries: &self.statement_summary_snapshot,
                 },
+                Some(task_context),
             )?;
             query_runtime::query_runtime_checkpoint(Some(task_context))?;
             return Ok(output);
@@ -1514,6 +1533,77 @@ impl DatabaseReadTransaction {
 
 fn rebuild_scan_checkpoint(task: &hawdb_core::RuntimeTaskContext) -> Result<()> {
     task.checkpoint().map_err(HawDBError::RuntimeTaskStopped)
+}
+
+struct ReadTransactionSystemSqlStore<'a, S> {
+    store: &'a S,
+    branch_catalog_path: Option<&'a std::path::Path>,
+    active_branch_id: Option<hawdb_core::Uuid>,
+    replay_config: hawdb_storage::config::WalReplayConfig,
+}
+
+impl<S: system_sql::SystemSqlStore> system_sql::SystemSqlStore
+    for ReadTransactionSystemSqlStore<'_, S>
+{
+    fn commit_epoch(&self) -> u64 {
+        self.store.commit_epoch()
+    }
+
+    fn append_storage_residency_report(
+        &self,
+    ) -> hawdb_storage::append_table::AppendStorageResidencyReport {
+        self.store.append_storage_residency_report()
+    }
+
+    fn statistics(&self, catalog: &crate::schema::Catalog) -> crate::schema::GraphStatistics {
+        self.store.statistics(catalog)
+    }
+
+    fn projected_graph_statuses(&self) -> Vec<hawdb_storage::projection::ProjectedGraphStatus> {
+        self.store.projected_graph_statuses()
+    }
+
+    fn search_projection_changefeed_status(
+        &self,
+    ) -> hawdb_storage::projection::SearchProjectionChangefeedStatus {
+        self.store.search_projection_changefeed_status()
+    }
+
+    fn branch_changes(
+        &self,
+        catalog: &crate::schema::Catalog,
+        target_branch_id: Option<hawdb_core::Uuid>,
+        task_context: Option<&hawdb_core::RuntimeTaskContext>,
+    ) -> Result<Vec<hawdb_storage::branch_changes::BranchChangeRow>> {
+        let (Some(catalog_path), Some(active_uuid)) =
+            (self.branch_catalog_path, self.active_branch_id)
+        else {
+            return self
+                .store
+                .branch_changes(catalog, target_branch_id, task_context);
+        };
+        let immutable_store_root = catalog_path
+            .parent()
+            .ok_or_else(|| {
+                HawDBError::StorageIntegrity(
+                    "branch catalog path has no parent directory".to_string(),
+                )
+            })?
+            .join("objects");
+        let active_branch_id = hawdb_storage::branch_catalog::BranchId::new(active_uuid)
+            .map_err(|error| HawDBError::Semantic(error.to_string()))?;
+        self.store.branch_changes_with_context(
+            catalog,
+            hawdb_storage::store::BranchChangesContext {
+                catalog_path,
+                immutable_store_root: &immutable_store_root,
+                active_branch_id,
+                replay_config: self.replay_config,
+            },
+            target_branch_id,
+            task_context,
+        )
+    }
 }
 
 impl<S: crate::executor::ExecutionStore> DatabaseReadTransaction<S> {

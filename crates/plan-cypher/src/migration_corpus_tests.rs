@@ -122,6 +122,10 @@ fn frozen_lookup_text(case: &Value) -> String {
 /// parser corpus test of the same name.
 const MAIN_1489_UNBOUNDED_TRANSITIONS: [&str; 1] = ["owner-0094"];
 
+/// Corpus cases #1796/#2013 move from parser rejection to acceptance; see the
+/// parser corpus test of the same name.
+const MAIN_2013_CREATE_NODE_TABLE_TRANSITIONS: [&str; 2] = ["mem-0140", "mem-0467"];
+
 #[test]
 fn migration_corpus_preserves_bindings_and_logical_plans() {
     let manifest: Value = serde_json::from_str(MANIFEST).unwrap();
@@ -146,6 +150,24 @@ fn migration_corpus_preserves_bindings_and_logical_plans() {
                 assert!(
                     text.contains(&format!("max_hops: {}", usize::MAX)),
                     "{id}: {text}"
+                );
+                continue;
+            }
+            // #1796/#2013 admit Kuzu-style CREATE NODE TABLE with column
+            // declarations and PRIMARY KEY.
+            if MAIN_2013_CREATE_NODE_TABLE_TRANSITIONS.contains(&id) {
+                let statement = statement.unwrap_or_else(|error| panic!("{id}: {error}"));
+                let plan = crate::plan_with_params(&statement, &parameters(&case["parameters"]))
+                    .unwrap_or_else(|error| panic!("{id}: {error}"));
+                assert!(
+                    matches!(
+                        plan,
+                        crate::LogicalPlan::CreateNodeTableWithSchema {
+                            primary_key: Some(ref pk),
+                            ..
+                        } if pk == "id"
+                    ),
+                    "{id}: unexpected plan {plan:?}"
                 );
                 continue;
             }

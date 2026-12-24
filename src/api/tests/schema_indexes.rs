@@ -3043,3 +3043,296 @@ fn index_declared_after_writes_backfills_existing_nodes() {
         "nodes written before the index was declared must be backfilled"
     );
 }
+
+#[test]
+fn create_node_table_with_primary_key_enforces_uniqueness_not_null_and_index_seek() {
+    let path = unique_test_dir("create_node_table_pk_full");
+    {
+        let mut db = Database::open(&path).unwrap();
+        let res = db
+            .query("CREATE NODE TABLE Person(id STRING, name STRING, age INT64, score DOUBLE DEFAULT 1.5, PRIMARY KEY(id))")
+            .unwrap();
+        assert_eq!(res.rows[0].get("created"), Some(&Value::Bool(true)));
+
+        // Idempotent IF NOT EXISTS with matching schema succeeds.
+        let again = db
+            .query("CREATE NODE TABLE IF NOT EXISTS Person(id STRING, name STRING, age INT64, score DOUBLE DEFAULT 1.5, PRIMARY KEY(id))")
+            .unwrap();
+        assert_eq!(again.rows[0].get("created"), Some(&Value::Bool(false)));
+
+        // Duplicate CREATE NODE TABLE without IF NOT EXISTS is rejected.
+        assert!(db
+            .query("CREATE NODE TABLE Person(id STRING, PRIMARY KEY(id))")
+            .is_err());
+
+        // Conflicting PK with IF NOT EXISTS is rejected.
+        assert!(db
+            .query(
+                "CREATE NODE TABLE IF NOT EXISTS Person(id STRING, name STRING, PRIMARY KEY(name))"
+            )
+            .is_err());
+
+        // Catalog has table, NOT NULL PK column, equality index, unique and exists constraints.
+        assert!(db
+            .property_indexes()
+            .unwrap()
+            .iter()
+            .any(|idx| idx.property == "id"));
+        assert!(db
+            .unique_constraints()
+            .unwrap()
+            .iter()
+            .any(|c| c.property == "id"));
+        assert!(db
+            .node_property_exists_constraints()
+            .unwrap()
+            .iter()
+            .any(|c| c.property == "id"));
+        assert!(db
+            .property_descriptors()
+            .unwrap()
+            .iter()
+            .any(|p| p.name == "id" && !p.nullable && p.value_type == PropertyType::String));
+
+        // CREATE succeeds for distinct PK, fills DEFAULT, rejects duplicate, NULL and missing PK.
+        db.query("CREATE (:Person {id: 'p1', name: 'Alice', age: 30})")
+            .unwrap();
+        let dup_err = db
+            .query("CREATE (:Person {id: 'p1', name: 'Alice2', age: 31})")
+            .unwrap_err();
+        assert!(
+            dup_err.to_string().contains("unique constraint violation"),
+            "{dup_err}"
+        );
+
+        let null_err = db
+            .query("CREATE (:Person {id: NULL, name: 'NullPerson'})")
+            .unwrap_err();
+        assert!(
+            null_err.to_string().contains("not nullable")
+                || null_err.to_string().contains("exists constraint"),
+            "{null_err}"
+        );
+
+        let missing_err = db
+            .query("CREATE (:Person {name: 'MissingPk'})")
+            .unwrap_err();
+        assert!(
+            missing_err.to_string().contains("not nullable")
+                || missing_err.to_string().contains("exists constraint"),
+            "{missing_err}"
+        );
+
+        // MERGE is idempotent on PK and never creates duplicates.
+        db.query("MERGE (p:Person {id: 'p2'}) ON CREATE SET p.name = 'Bob'")
+            .unwrap();
+        db.query("MERGE (p:Person {id: 'p2'}) ON CREATE SET p.name = 'Bob2'")
+            .unwrap();
+        let count = db.query("MATCH (p:Person) RETURN count(p) AS c").unwrap();
+        assert_eq!(count.rows[0].get("c"), Some(&Value::Int(2)));
+
+        // SET cannot collide with another node's PK or set PK to NULL.
+        let set_dup = db
+            .query("MATCH (p:Person {id: 'p2'}) SET p.id = 'p1'")
+            .unwrap_err();
+        assert!(
+            set_dup.to_string().contains("unique constraint violation"),
+            "{set_dup}"
+        );
+        let set_null = db
+            .query("MATCH (p:Person {id: 'p2'}) SET p.id = NULL")
+            .unwrap_err();
+        assert!(
+            set_null.to_string().contains("not nullable")
+                || set_null.to_string().contains("exists constraint"),
+            "{set_null}"
+        );
+
+        // Populate past NODE_INDEX_SMALL_LABEL_SCAN_THRESHOLD (8) so the
+        // cost-based optimizer prefers IndexNodeSeek over SeqNodeScan.
+        for i in 3..=16 {
+            db.query_with_params(
+                "CREATE (:Person {id: $id, name: $name})",
+                &BTreeMap::from([
+                    ("id".to_string(), Value::String(format!("p{i}"))),
+                    ("name".to_string(), Value::String(format!("User{i}"))),
+                ]),
+            )
+            .unwrap();
+        }
+
+        // EXPLAIN uses IndexNodeSeek (not SeqNodeScan).
+        let explain = db
+            .query_with_params(
+                "EXPLAIN MATCH (p:Person {id: $id}) RETURN p",
+                &BTreeMap::from([("id".to_string(), Value::String("p1".to_string()))]),
+            )
+            .unwrap();
+        let plan_text = format!("{:?}", explain.rows);
+        assert!(
+            plan_text.contains("IndexNodeSeek"),
+            "expected IndexNodeSeek, got: {plan_text}"
+        );
+        assert!(
+            !plan_text.contains("SeqNodeScan"),
+            "unexpected SeqNodeScan in: {plan_text}"
+        );
+
+        // Default value was populated on creation.
+        let score = db
+            .query("MATCH (p:Person {id: 'p1'}) RETURN p.score AS score")
+            .unwrap();
+        assert_eq!(score.rows[0].get("score"), Some(&Value::Float(1.5)));
+    }
+    // Reopen recovery preserves table schema, PK constraints, index, and uniqueness enforcement.
+    {
+        let mut db = Database::open(&path).unwrap();
+        assert!(db
+            .unique_constraints()
+            .unwrap()
+            .iter()
+            .any(|c| c.property == "id"));
+        assert!(db
+            .node_property_exists_constraints()
+            .unwrap()
+            .iter()
+            .any(|c| c.property == "id"));
+        assert!(db
+            .property_indexes()
+            .unwrap()
+            .iter()
+            .any(|idx| idx.property == "id"));
+        let dup_err = db
+            .query("CREATE (:Person {id: 'p1', name: 'AfterRestart'})")
+            .unwrap_err();
+        assert!(
+            dup_err.to_string().contains("unique constraint violation"),
+            "{dup_err}"
+        );
+    }
+    std::fs::remove_dir_all(path).unwrap();
+}
+
+#[test]
+fn create_node_table_with_pk_rejects_existing_duplicates_and_backfills_index() {
+    let mut db = Database::new();
+    db.query("CREATE (:Dup {id: 'x'})").unwrap();
+    db.query("CREATE (:Dup {id: 'x'})").unwrap();
+    let err = db
+        .query("CREATE NODE TABLE IF NOT EXISTS Dup(id STRING, PRIMARY KEY(id))")
+        .unwrap_err();
+    assert!(
+        err.to_string().contains("Dup") && err.to_string().contains("id"),
+        "{err}"
+    );
+    // Atomic refusal: no table, index, or constraint leaked.
+    assert!(db.unique_constraints().unwrap().is_empty());
+    assert!(db.node_property_exists_constraints().unwrap().is_empty());
+    assert!(db.property_indexes().unwrap().is_empty());
+
+    // Valid existing rows are backfilled into the PK index.
+    let mut ok_db = Database::new();
+    ok_db.query("CREATE (:Item {id: 'i1', v: 1})").unwrap();
+    ok_db.query("CREATE (:Item {id: 'i2', v: 2})").unwrap();
+    ok_db
+        .query("CREATE NODE TABLE IF NOT EXISTS Item(id STRING, v INT64, PRIMARY KEY(id))")
+        .unwrap();
+    let found = ok_db
+        .query("MATCH (i:Item {id: 'i1'}) RETURN i.v AS v")
+        .unwrap();
+    assert_eq!(found.rows.len(), 1);
+    assert_eq!(found.rows[0].get("v"), Some(&Value::Int(1)));
+}
+
+#[test]
+fn create_node_table_pk_concurrent_merge_batch_and_out_of_core_ddl() {
+    // 1. Concurrent optimistic MERGE on the same PK never produces duplicate nodes.
+    let db = Database::new().into_concurrent();
+    db.query("CREATE NODE TABLE Person(id STRING, name STRING, PRIMARY KEY(id))")
+        .unwrap();
+    let barrier = std::sync::Arc::new(std::sync::Barrier::new(2));
+    let mut handles = Vec::new();
+    for worker in 0..2 {
+        let db = db.clone();
+        let barrier = barrier.clone();
+        handles.push(std::thread::spawn(move || {
+            barrier.wait();
+            db.query_with_params(
+                "MERGE (p:Person {id: $id}) ON CREATE SET p.name = $name",
+                &BTreeMap::from([
+                    ("id".to_string(), Value::String("same-pk".to_string())),
+                    (
+                        "name".to_string(),
+                        Value::String(format!("worker-{worker}")),
+                    ),
+                ]),
+            )
+        }));
+    }
+    let mut successes = 0;
+    for handle in handles {
+        if handle.join().unwrap().is_ok() {
+            successes += 1;
+        }
+    }
+    assert!(successes >= 1, "at least one concurrent MERGE must succeed");
+    let rows = db
+        .query("MATCH (p:Person {id: 'same-pk'}) RETURN p.id AS id")
+        .unwrap();
+    assert_eq!(rows.rows.len(), 1, "concurrent MERGE must not duplicate PK");
+
+    // 2. Batch UNWIND CREATE with duplicate PK fails atomically without partial rows.
+    let err = db
+        .query_with_params(
+            "UNWIND $rows AS r CREATE (:Person {id: r.id, name: 'batch'})",
+            &BTreeMap::from([(
+                "rows".to_string(),
+                Value::List(vec![
+                    Value::Map(BTreeMap::from([(
+                        "id".to_string(),
+                        Value::String("b1".to_string()),
+                    )])),
+                    Value::Map(BTreeMap::from([(
+                        "id".to_string(),
+                        Value::String("b1".to_string()),
+                    )])),
+                ]),
+            )]),
+        )
+        .unwrap_err();
+    assert!(
+        err.to_string().contains("unique constraint violation"),
+        "{err}"
+    );
+    let after_batch = db
+        .query("MATCH (p:Person {id: 'b1'}) RETURN p.id AS id")
+        .unwrap();
+    assert_eq!(after_batch.rows.len(), 0);
+
+    // 3. Out-of-core same-transaction duplicate write + CREATE UNIQUE CONSTRAINT is rejected.
+    let path = unique_test_dir("ooc_same_tx_unique_ddl");
+    let ooc_config = DatabaseConfig {
+        storage_residency_mode: crate::store::StorageResidencyMode::OutOfCore,
+        ..DatabaseConfig::default()
+    };
+    {
+        let mut db = Database::open_with_config(&path, ooc_config.clone()).unwrap();
+        db.query("CREATE (:OocItem {id: 'dup'})").unwrap();
+        db.checkpoint().unwrap();
+    }
+    {
+        let mut db = Database::open_with_config(&path, ooc_config).unwrap();
+        let mut tx = db.begin_transaction().unwrap();
+        tx.query("CREATE (:OocItem {id: 'dup'})").unwrap();
+        let err = tx
+            .query("CREATE CONSTRAINT ON :OocItem(id) ASSERT UNIQUE")
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("unique constraint violation"),
+            "{err}"
+        );
+        tx.rollback();
+        assert!(db.unique_constraints().unwrap().is_empty());
+    }
+    std::fs::remove_dir_all(path).unwrap();
+}

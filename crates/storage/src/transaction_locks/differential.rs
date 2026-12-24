@@ -602,6 +602,7 @@ fn wait_campaign(seed: u64) -> usize {
                     assert!(!cause.already_aborted);
                     let hawdb_core::TransactionRetryReason::Deadlock {
                         wait_cycle: witness,
+                        ..
                     } = cause.reason
                     else {
                         panic!("expected a deadlock retry cause");

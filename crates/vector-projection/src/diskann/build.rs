@@ -178,6 +178,120 @@ struct IncrementalVectors {
     /// Maps each graph slot to its vector source: `< base.len()` reads
     /// zero-copy from `base`, otherwise `inserted[slot - base.len()]`.
     source_ordinals: Vec<u32>,
+    /// Monotonic per-instance id keying the thread-local decoded-f16 cache so
+    /// unrelated merges never alias after allocator reuse.
+    cache_id: u64,
+}
+
+const F16_DECODE_CACHE_MAX_BYTES: usize = 4 * 1024 * 1024;
+static NEXT_INCREMENTAL_CACHE_ID: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(1);
+
+struct F16DecodeCache {
+    cache_id: u64,
+    dim: usize,
+    mask: usize,
+    tags: Vec<u32>,
+    data: Vec<f32>,
+}
+
+impl F16DecodeCache {
+    const fn empty() -> Self {
+        Self {
+            cache_id: 0,
+            dim: 0,
+            mask: 0,
+            tags: Vec::new(),
+            data: Vec::new(),
+        }
+    }
+
+    fn reset(&mut self, cache_id: u64, base_len: usize, dim: usize) {
+        let vec_bytes = dim.saturating_mul(std::mem::size_of::<f32>());
+        let max_slots = F16_DECODE_CACHE_MAX_BYTES
+            .checked_div(vec_bytes)
+            .unwrap_or(0);
+        let desired = base_len.min(max_slots);
+        let slots = if desired == 0 {
+            0
+        } else {
+            let pow = desired.next_power_of_two();
+            if pow > max_slots {
+                pow / 2
+            } else {
+                pow
+            }
+        };
+        self.cache_id = cache_id;
+        self.dim = dim;
+        self.mask = slots.saturating_sub(1);
+        self.tags.clear();
+        self.tags.resize(slots, u32::MAX);
+        self.data.clear();
+        self.data.resize(slots.saturating_mul(dim), 0.0);
+    }
+
+    fn clear_if_matches(&mut self, cache_id: u64) {
+        if self.cache_id == cache_id {
+            self.cache_id = 0;
+            self.dim = 0;
+            self.mask = 0;
+            self.tags = Vec::new();
+            self.data = Vec::new();
+        }
+    }
+
+    fn fetch_into(
+        &mut self,
+        inc: &IncrementalVectors,
+        source: u32,
+        byte_scratch: &mut Vec<u8>,
+        out: &mut Vec<f32>,
+        task: Option<&RuntimeTaskContext>,
+    ) -> Result<()> {
+        let dim = inc.base.metadata().dimension;
+        if self.cache_id != inc.cache_id || self.dim != dim {
+            self.reset(inc.cache_id, inc.base.len(), dim);
+        }
+        if self.tags.is_empty() {
+            return inc.base.read_embedding_by_ordinal_with_scratch(
+                source,
+                byte_scratch,
+                out,
+                task,
+            );
+        }
+        let slot = (source as usize) & self.mask;
+        let start = slot * dim;
+        if self.tags[slot] == source {
+            out.clear();
+            out.extend_from_slice(&self.data[start..start + dim]);
+            return Ok(());
+        }
+        inc.base
+            .read_embedding_by_ordinal_with_scratch(source, byte_scratch, out, task)?;
+        if out.len() == dim {
+            self.data[start..start + dim].copy_from_slice(out);
+            self.tags[slot] = source;
+        }
+        Ok(())
+    }
+}
+
+std::thread_local! {
+    static F16_DECODE_CACHE: std::cell::RefCell<F16DecodeCache> =
+        const { std::cell::RefCell::new(F16DecodeCache::empty()) };
+}
+
+impl Drop for IncrementalVectors {
+    fn drop(&mut self) {
+        let id = self.cache_id;
+        let _ = F16_DECODE_CACHE.try_with(|cell| {
+            if let Ok(mut cache) = cell.try_borrow_mut() {
+                cache.clear_if_matches(id);
+            }
+        });
+    }
 }
 
 #[derive(Debug)]
@@ -457,6 +571,7 @@ impl DiskAnnIndex {
         let threads = build_threads(count, config, task, required)?;
         if threads == 1 {
             index.insert_sequentially(config, task)?;
+            index.enforce_in_degree_floor(config, task)?;
             return Ok(index);
         }
         let mut scratches = (0..threads)
@@ -547,11 +662,65 @@ impl DiskAnnIndex {
                 yield_checkpoint(task)?;
             }
         }
+        drop(scratches);
+        index.enforce_in_degree_floor(config, task)?;
         Ok(index)
     }
 
     pub fn config(&self) -> DiskAnnBuildConfig {
         self.config
+    }
+
+    pub(super) fn with_vector<T>(
+        &self,
+        ordinal: u32,
+        task: Option<&RuntimeTaskContext>,
+        f: impl FnOnce(&[f32]) -> Result<T>,
+    ) -> Result<T> {
+        match &self.vectors {
+            Vectors::Incremental(inc)
+                if inc.base.metadata().scalar_type == DiskAnnScalarType::Float16 =>
+            {
+                let &source = inc
+                    .source_ordinals
+                    .get(ordinal as usize)
+                    .ok_or_else(|| corrupt("DiskANN ordinal is outside its pinned graph"))?;
+                let base_len = inc.base.len();
+                if (source as usize) < base_len {
+                    std::thread_local! {
+                        static F16_SCRATCH_A: std::cell::RefCell<(Vec<u8>, Vec<f32>)> =
+                            const { std::cell::RefCell::new((Vec::new(), Vec::new())) };
+                        static F16_SCRATCH_B: std::cell::RefCell<(Vec<u8>, Vec<f32>)> =
+                            const { std::cell::RefCell::new((Vec::new(), Vec::new())) };
+                    }
+                    // Allow nested `with_vector` calls (e.g. `construction_distance`
+                    // comparing two base f16 ordinals) without RefCell panics.
+                    let run = |cell: &std::cell::RefCell<(Vec<u8>, Vec<f32>)>| {
+                        let mut scratch = cell.borrow_mut();
+                        let (byte_scratch, vec_scratch) = &mut *scratch;
+                        F16_DECODE_CACHE.with(|cache_cell| {
+                            let mut cache = cache_cell.borrow_mut();
+                            cache.fetch_into(inc, source, byte_scratch, vec_scratch, task)
+                        })?;
+                        f(vec_scratch.as_slice())
+                    };
+                    F16_SCRATCH_A.with(|a| {
+                        if a.try_borrow_mut().is_ok() {
+                            run(a)
+                        } else {
+                            F16_SCRATCH_B.with(run)
+                        }
+                    })
+                } else {
+                    let vector = inc
+                        .inserted
+                        .get(source as usize - base_len)
+                        .ok_or_else(|| corrupt("DiskANN ordinal is outside its pinned graph"))?;
+                    f(vector)
+                }
+            }
+            _ => f(self.vector(ordinal)?),
+        }
     }
 
     pub(super) fn vector(&self, ordinal: u32) -> Result<&[f32]> {
@@ -706,7 +875,7 @@ impl DiskAnnIndex {
         right: u32,
         task: Option<&RuntimeTaskContext>,
     ) -> Result<f64> {
-        let raw = self.distance(self.vector(left)?, right, task)?;
+        let raw = self.with_vector(left, task, |vector| self.distance(vector, right, task))?;
         let squared = match self.metric {
             VectorDistance::Euclidean => raw * raw,
             // Squared Euclidean distance after unit normalization.
@@ -777,6 +946,117 @@ impl DiskAnnIndex {
         Ok(selected)
     }
 
+    /// Ensures low in-degree vertices (occluded out of neighbors' lists during
+    /// reverse-edge pruning, #1971) receive reverse links from their nearest
+    /// out-neighbors without exceeding `max_degree`, breaking the Hamiltonian
+    /// backbone ring, or pushing any donor target below the floor.
+    fn enforce_in_degree_floor(
+        &mut self,
+        config: DiskAnnBuildConfig,
+        task: Option<&RuntimeTaskContext>,
+    ) -> Result<()> {
+        let count = self.nodes.len();
+        if count <= 2 || config.max_degree <= 2 {
+            return Ok(());
+        }
+        let target_in_degree = (config.max_degree / 4)
+            .clamp(1, 8)
+            .min(count - 1)
+            .min(config.max_degree - 1);
+        if target_in_degree <= 1 {
+            // The Hamiltonian backbone ring already guarantees in-degree >= 1.
+            return Ok(());
+        }
+        let mut in_degree = vec![0u32; count];
+        for ordinal in 0..count {
+            checkpoint(task)?;
+            for &neighbor in &self.nodes[ordinal].neighbors {
+                in_degree[neighbor as usize] += 1;
+            }
+        }
+        let mut ranked_out: Vec<Neighbor> = Vec::with_capacity(config.max_degree);
+        for v in 0..count {
+            if (in_degree[v] as usize) >= target_in_degree {
+                continue;
+            }
+            yield_checkpoint(task)?;
+            ranked_out.clear();
+            for &u in &self.nodes[v].neighbors {
+                if u as usize == v {
+                    continue;
+                }
+                ranked_out.push(Neighbor {
+                    ordinal: u,
+                    id: self.id(u)?,
+                    distance: self.construction_distance(v as u32, u, task)?,
+                    expanded: false,
+                });
+            }
+            ranked_out.sort_unstable_by(Neighbor::compare);
+
+            let v_u32 = v as u32;
+            for candidate in &ranked_out {
+                if (in_degree[v] as usize) >= target_in_degree {
+                    break;
+                }
+                let u = candidate.ordinal;
+                let u_idx = u as usize;
+                if self.nodes[u_idx].neighbors.contains(&v_u32) {
+                    continue;
+                }
+                if self.nodes[u_idx].neighbors.len() < config.max_degree {
+                    self.nodes[u_idx].neighbors.push(v_u32);
+                    self.nodes[u_idx].neighbors.sort_unstable();
+                    in_degree[v] += 1;
+                    continue;
+                }
+                let backbone = self.successor[u_idx];
+                let mut best_victim: Option<(usize, u32, f64, u32, u64)> = None;
+                for pos in 0..self.nodes[u_idx].neighbors.len() {
+                    let w = self.nodes[u_idx].neighbors[pos];
+                    let w_deg = in_degree[w as usize];
+                    if w == backbone || (w_deg as usize) <= target_in_degree {
+                        continue;
+                    }
+                    let dist = self.construction_distance(u, w, task)?;
+                    let wid = self.id(w)?;
+                    let replace = match best_victim {
+                        None => true,
+                        Some((_, _, best_dist, best_deg, best_id)) => dist
+                            .total_cmp(&best_dist)
+                            .then_with(|| w_deg.cmp(&best_deg))
+                            .then_with(|| wid.cmp(&best_id))
+                            .is_gt(),
+                    };
+                    if replace {
+                        best_victim = Some((pos, w, dist, w_deg, wid));
+                    }
+                }
+                if let Some((pos, w, _, _, _)) = best_victim {
+                    self.nodes[u_idx].neighbors[pos] = v_u32;
+                    self.nodes[u_idx].neighbors.sort_unstable();
+                    in_degree[w as usize] -= 1;
+                    in_degree[v] += 1;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[cfg(test)]
+    pub(super) fn successor_for_test(&self, ordinal: u32) -> u32 {
+        self.successor[ordinal as usize]
+    }
+
+    #[cfg(test)]
+    pub(super) fn strip_non_backbone_incoming_for_test(&mut self, target_ordinal: u32) {
+        for u in 0..self.nodes.len() {
+            if self.successor[u] != target_ordinal {
+                self.nodes[u].neighbors.retain(|&n| n != target_ordinal);
+            }
+        }
+    }
+
     fn compute_radii(
         &mut self,
         lsg: LsgBuildConfig,
@@ -792,7 +1072,9 @@ impl DiskAnnIndex {
                 if sample as usize == ordinal {
                     continue;
                 }
-                let raw = self.distance(self.vector(ordinal as u32)?, sample, task)?;
+                let raw = self.with_vector(ordinal as u32, task, |vector| {
+                    self.distance(vector, sample, task)
+                })?;
                 let radius = match self.metric {
                     VectorDistance::Euclidean => raw,
                     VectorDistance::Cosine => (2.0 * raw).sqrt(),
@@ -862,8 +1144,9 @@ impl DiskAnnRead for DiskAnnIndex {
         ordinal: u32,
         task: Option<&RuntimeTaskContext>,
     ) -> Result<f64> {
-        let vector = self.vector(ordinal)?;
-        distance(self.metric, query, vector, task)
+        self.with_vector(ordinal, task, |vector| {
+            distance(self.metric, query, vector, task)
+        })
     }
     fn distance_prepared(
         &self,
@@ -871,9 +1154,10 @@ impl DiskAnnRead for DiskAnnIndex {
         ordinal: u32,
         task: Option<&RuntimeTaskContext>,
     ) -> Result<f64> {
-        let vector = self.vector(ordinal)?;
-        with_distance_work(task, |checkpoint| {
-            query.distance_slices_with_work(self.metric, vector, checkpoint)
+        self.with_vector(ordinal, task, |vector| {
+            with_distance_work(task, |checkpoint| {
+                query.distance_slices_with_work(self.metric, vector, checkpoint)
+            })
         })
     }
 }

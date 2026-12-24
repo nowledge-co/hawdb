@@ -407,5 +407,5 @@ impl FromStr for KnowledgeFanoutReasonCode {
 // host-facing surface unchanged.
 pub use hawdb_core::graph_rag::{
     DecayTerm, ScoreFeature, ScoringEvaluation, ScoringFeatureSource, ScoringSpec,
-    ScoringSpecError, ScoringTerm,
+    ScoringSpecError, ScoringTerm, TimestampIntUnit,
 };

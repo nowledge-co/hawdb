@@ -104,6 +104,12 @@ pub enum PhysicalPlan {
     CreateNodeTable {
         name: String,
     },
+    CreateNodeTableWithSchema {
+        name: String,
+        if_not_exists: bool,
+        columns: Vec<hawdb_cypher::NodeTableColumn>,
+        primary_key: Option<String>,
+    },
     CreateRelationshipTable {
         name: String,
     },

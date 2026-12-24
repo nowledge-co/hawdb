@@ -66,16 +66,49 @@ pub(super) fn resolve(plan: &mut LogicalPlan) -> Result<()> {
             if let Some(input) = input {
                 resolve(input)?;
             }
-            let Some(mut predicate) = program.predicate.take() else {
-                return Ok(());
-            };
-            let result = predicate_expressions(&mut predicate, &mut |expression| {
-                bind_with(expression, &|relationship| {
-                    program_endpoints(program, relationship)
-                        .or_else(|| input.as_deref().and_then(|input| find(input, relationship)))
-                })
-            });
-            program.predicate = Some(predicate);
+            let input_ref = input.as_deref();
+            let mut step_predicates: Vec<(Option<String>, Box<Predicate>)> = Vec::new();
+            let mut step_slots: Vec<usize> = Vec::new();
+            for (index, step) in program.steps.iter_mut().enumerate() {
+                if let GraphMatchStep::Expand {
+                    relationship,
+                    hop_predicate,
+                    ..
+                } = step
+                    && let Some(pred) = hop_predicate.take()
+                {
+                    step_slots.push(index);
+                    step_predicates.push((relationship.clone(), pred));
+                }
+            }
+            let mut outer_predicate = program.predicate.take();
+            let result = (|| -> Result<()> {
+                for (rel_var, hop_pred) in &mut step_predicates {
+                    predicate_expressions(hop_pred, &mut |expression| {
+                        bind_hop_predicate(expression, rel_var.as_deref(), &|relationship| {
+                            program_endpoints(program, relationship)
+                                .or_else(|| input_ref.and_then(|input| find(input, relationship)))
+                        })
+                    })?;
+                }
+                if let Some(predicate) = &mut outer_predicate {
+                    predicate_expressions(predicate, &mut |expression| {
+                        bind_with(expression, &|relationship| {
+                            program_endpoints(program, relationship)
+                                .or_else(|| input_ref.and_then(|input| find(input, relationship)))
+                        })
+                    })?;
+                }
+                Ok(())
+            })();
+            program.predicate = outer_predicate;
+            for (slot, (_, hop_pred)) in step_slots.into_iter().zip(step_predicates) {
+                if let Some(GraphMatchStep::Expand { hop_predicate, .. }) =
+                    program.steps.get_mut(slot)
+                {
+                    *hop_predicate = Some(hop_pred);
+                }
+            }
             result
         }
         LogicalPlan::Distinct { input }
@@ -93,6 +126,33 @@ pub(super) fn resolve(plan: &mut LogicalPlan) -> Result<()> {
 
 fn bind(expression: &mut ProjectionExpression, input: &LogicalPlan) -> Result<()> {
     bind_with(expression, &|relationship| find(input, relationship))
+}
+
+/// Resolves `startNode(r)`/`endNode(r)` inside an inline per-hop `WHERE`
+/// predicate. When `r` is the step's own candidate edge, leave `endpoints` as
+/// `None` so execution reads the stored source/target by id regardless of
+/// traversal direction (and visibility attaches node policies automatically).
+fn bind_hop_predicate(
+    expression: &mut ProjectionExpression,
+    own_relationship: Option<&str>,
+    lookup: &dyn Fn(&str) -> Option<[String; 2]>,
+) -> Result<()> {
+    if let ProjectionExpression::RelationshipEndpoint {
+        variable,
+        endpoints: None,
+        ..
+    } = expression
+        && own_relationship == Some(variable.as_str())
+    {
+        return Ok(());
+    }
+    if matches!(
+        expression,
+        ProjectionExpression::RelationshipEndpoint { .. } | ProjectionExpression::Pattern(_)
+    ) {
+        return bind_with(expression, lookup);
+    }
+    expression.try_for_each_child_mut(|child| bind_hop_predicate(child, own_relationship, lookup))
 }
 
 fn bind_with(

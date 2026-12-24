@@ -222,6 +222,7 @@ fn candidates(
     let set = reader.build_candidate_set(
         CandidateFilter {
             predicates: &predicates,
+            typed_predicates: None,
             eligible: None,
             overlay: None,
         },

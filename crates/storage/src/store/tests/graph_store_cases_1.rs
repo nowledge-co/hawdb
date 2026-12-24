@@ -5957,6 +5957,16 @@ fn checkpoint_wal_tail_preserves_every_post_snapshot_transaction() {
     }
     let captured = store.checkpoint_source();
     let before = std::fs::read(&authoritative).unwrap();
+    // Change only the access mode on a matching source.
+    let mut read_only = store.checkpoint_source();
+    read_only.durable.as_mut().unwrap().read_only = true;
+    assert!(matches!(
+        read_only.prepare_checkpoint_wal_tail(&prepared),
+        Err(HawDBError::ReadOnly {
+            operation: "prepare_checkpoint_wal_tail"
+        })
+    ));
+    drop(read_only);
     let receipt = captured.prepare_checkpoint_wal_tail(&prepared).unwrap();
     assert_eq!(receipt.entries, 4);
     assert_eq!(receipt.captured_commit_epoch, 5);
@@ -6454,6 +6464,16 @@ fn checkpoint_candidate_advances_across_captured_suffixes_without_rebuilding() {
             .prepare_checkpoint_candidate(&catalog)
             .unwrap()
             .unwrap();
+        // Change only the access mode on a matching source.
+        let mut read_only = store.checkpoint_source();
+        read_only.durable.as_mut().unwrap().read_only = true;
+        assert!(matches!(
+            candidate.remaining_catch_up_bytes(&read_only),
+            Err(HawDBError::ReadOnly {
+                operation: "checkpoint_candidate_source"
+            })
+        ));
+        drop(read_only);
         drop(source);
         let before = std::fs::read(path.join(super::MANIFEST_FILE)).unwrap();
         for id in 4..=5 {

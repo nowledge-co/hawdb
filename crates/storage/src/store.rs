@@ -147,7 +147,7 @@ mod graph_recovery;
 mod immutable_root;
 #[doc(hidden)]
 pub use immutable_root::{
-    AdmittedBranchStore, BranchAdmissionError, BranchAdmissionRequest,
+    AdmittedBranchStore, BranchAdmissionError, BranchAdmissionRequest, BranchChangesContext,
     CapturedBranchAdmissionRequest, PreparedImmutableRootHandoff, SealedBranchSource,
 };
 #[path = "store/pending_nodes.rs"]
@@ -875,7 +875,7 @@ pub struct GraphMutationTransaction {
 #[derive(Debug)]
 #[doc(hidden)]
 pub struct PreparedGraphMutationTransaction {
-    transaction: GraphMutationTransaction,
+    transaction: Box<GraphMutationTransaction>,
     wal: Option<crate::wal::binary::PreparedWalBatch>,
     had_graph_writes: bool,
 }
@@ -1118,6 +1118,13 @@ pub struct GraphStore {
     /// Commit epoch of the newest commit that changed graph data or graph
     /// schema; relational-only and append-only commits leave it unchanged.
     graph_change_commit_epoch: u64,
+    /// Commit epoch of the newest commit that changed canonical graph data,
+    /// property spill, or structural graph schema (excluding index-only and
+    /// constraint-only DDL).
+    graph_data_change_commit_epoch: u64,
+    /// Commit epoch of the newest commit that can change persistent property
+    /// projection contents (excluding constraint-only DDL).
+    property_projection_change_commit_epoch: u64,
     // Latest committed operation that can invalidate inline relationship data
     // or adjacency topology; compared with checkpoint coverage, not build epoch.
     adjacency_change_commit_epoch: u64,
@@ -1125,6 +1132,8 @@ pub struct GraphStore {
     /// changes the graph. `finish_non_relational_commit` consumes it so live
     /// commits classify exactly like WAL replay.
     pending_commit_changes_graph: bool,
+    pending_commit_changes_graph_data: bool,
+    pending_commit_changes_property_projection: bool,
     pending_commit_changes_adjacency: bool,
     // A maintenance capture's monotonic floor for any post-snapshot debt.
     // Live writers normally have no capture clock; handoff restores that fact.
@@ -1322,6 +1331,8 @@ pub trait InternalGraphEngine {
 
     fn relationship_owned(&self, id: RelId) -> Result<Option<RelRecord>>;
 
+    fn next_rel_id(&self) -> u64;
+
     fn adjacency_group_stats(
         &self,
         node_id: NodeId,
@@ -1375,6 +1386,10 @@ impl InternalGraphEngine for GraphStore {
 
     fn relationship_owned(&self, id: RelId) -> Result<Option<RelRecord>> {
         GraphStore::relationship_owned(self, id)
+    }
+
+    fn next_rel_id(&self) -> u64 {
+        self.next_rel_id
     }
 
     fn adjacency_group_stats(
@@ -1589,7 +1604,15 @@ impl GraphMutationTransaction {
 
     #[doc(hidden)]
     pub fn compact_for_commit(
-        mut self,
+        self,
+        limits: MutationLimits,
+    ) -> Result<PreparedGraphMutationTransaction> {
+        Box::new(self).compact_boxed_for_commit(limits)
+    }
+
+    #[doc(hidden)]
+    pub fn compact_boxed_for_commit(
+        mut self: Box<Self>,
         limits: MutationLimits,
     ) -> Result<PreparedGraphMutationTransaction> {
         let had_graph_writes = !self.ops.is_empty();
@@ -1638,6 +1661,11 @@ impl GraphMutationTransaction {
         self.store = savepoint.store;
         self.ops.truncate(savepoint.op_len);
         self.rows.truncate(savepoint.row_len);
+    }
+
+    #[doc(hidden)]
+    pub fn creation_clock(&self) -> hawdb_core::temporal::PlainDateTime {
+        self.creation_clock
     }
 
     #[doc(hidden)]
@@ -2185,6 +2213,12 @@ impl GraphStore {
     }
 
     #[doc(hidden)]
+    pub fn mark_post_wal_apply_poisoned(&self) {
+        self.post_wal_apply_poisoned
+            .store(true, AtomicOrdering::Release);
+    }
+
+    #[doc(hidden)]
     pub fn projection_generation_store(
         &self,
     ) -> Result<hawdb_storage::projection_generation::ProjectionGenerationStore> {
@@ -2520,8 +2554,12 @@ impl GraphStore {
             next_rel_id: 0,
             commit_epoch: 0,
             graph_change_commit_epoch: 0,
+            graph_data_change_commit_epoch: 0,
+            property_projection_change_commit_epoch: 0,
             adjacency_change_commit_epoch: 0,
             pending_commit_changes_graph: false,
+            pending_commit_changes_graph_data: false,
+            pending_commit_changes_property_projection: false,
             pending_commit_changes_adjacency: false,
             checkpoint_capture_started: None,
             version_index: hawdb_storage::version::VersionIndex::default(),
@@ -2817,6 +2855,9 @@ impl GraphStore {
         .with_adjacency_generation(
             checkpoint.map(|durable| ManifestGeneration(durable.adjacency_generation())),
         )
+        .with_property_projection_generation(
+            checkpoint.map(|durable| ManifestGeneration(durable.property_projection_generation())),
+        )
     }
 
     #[doc(hidden)]
@@ -3061,9 +3102,9 @@ impl GraphStore {
             return Ok(0);
         };
         if durable.read_only {
-            return Err(HawDBError::Storage(
-                "read-only storage cannot reclaim obsolete generations".into(),
-            ));
+            return Err(HawDBError::ReadOnly {
+                operation: "reclaim_obsolete_generations",
+            });
         }
         Ok(durable.reclaim_old_generations_zero_wal(pinned_reader_generations))
     }
@@ -3131,9 +3172,9 @@ impl GraphStore {
             .as_ref()
             .is_some_and(|durable| durable.read_only)
         {
-            return Err(HawDBError::Storage(
-                "stable id mapping persistence is not allowed in read-only mode".to_string(),
-            ));
+            return Err(HawDBError::ReadOnly {
+                operation: "persist_stable_id_mapping",
+            });
         }
         if let Some(durable) = &mut self.durable {
             durable.write_stable_id_mapping(&mapping, covered_commit_epoch)?;
@@ -3154,9 +3195,9 @@ impl GraphStore {
             .as_ref()
             .is_some_and(|durable| durable.read_only)
         {
-            return Err(HawDBError::Storage(
-                "stable id mapping persistence is not allowed in read-only mode".to_string(),
-            ));
+            return Err(HawDBError::ReadOnly {
+                operation: "persist_stable_id_mapping",
+            });
         }
         let existing = self.stable_id_mapping()?;
         let mapping = StoreStableIdMapping {
@@ -3225,8 +3266,13 @@ impl GraphStore {
             next_rel_id: self.next_rel_id,
             commit_epoch: self.commit_epoch,
             graph_change_commit_epoch: self.graph_change_commit_epoch,
+            graph_data_change_commit_epoch: self.graph_data_change_commit_epoch,
+            property_projection_change_commit_epoch: self.property_projection_change_commit_epoch,
             adjacency_change_commit_epoch: self.adjacency_change_commit_epoch,
             pending_commit_changes_graph: self.pending_commit_changes_graph,
+            pending_commit_changes_graph_data: self.pending_commit_changes_graph_data,
+            pending_commit_changes_property_projection: self
+                .pending_commit_changes_property_projection,
             pending_commit_changes_adjacency: self.pending_commit_changes_adjacency,
             checkpoint_capture_started: self.checkpoint_capture_started,
             version_index: self.version_index.clone(),
@@ -3977,6 +4023,7 @@ fn validate_changed_node_uniqueness(
                     return GraphScanControl::Continue;
                 }
                 if let Some(value) = node.properties.get(&constraint.property)
+                    && value != &Value::Null
                     && let Some(changed_id) = changed_values.get(value)
                 {
                     violation = Some((node.id, *changed_id));
@@ -4116,6 +4163,7 @@ fn validate_changed_relationship_uniqueness(
                     return GraphScanControl::Continue;
                 }
                 if let Some(value) = relationship.properties.get(&constraint.property)
+                    && value != &Value::Null
                     && let Some(changed_id) = changed_values.get(value)
                 {
                     violation = Some((relationship.id, *changed_id));
@@ -4222,6 +4270,136 @@ fn validate_unique_relationship_property_streaming(
         }
     })?;
     validation_error.map_or(Ok(()), Err)
+}
+
+fn validate_unique_property_streaming_with_changes(
+    store: &GraphStore,
+    catalog: &Catalog,
+    label_id: LabelId,
+    property: &str,
+    changes: &BTreeMap<NodeId, Option<NodeRecord>>,
+) -> Result<()> {
+    let mut seen = BTreeMap::<Value, NodeId>::new();
+    let mut validation_error = None;
+    store.visit_nodes_owned(Some(label_id), |node| {
+        let effective = match changes.get(&node.id) {
+            Some(Some(updated)) => updated,
+            Some(None) => return GraphScanControl::Continue,
+            None => &node,
+        };
+        if !effective.labels.contains(&label_id) {
+            return GraphScanControl::Continue;
+        }
+        let Some(value) = effective.properties.get(property) else {
+            return GraphScanControl::Continue;
+        };
+        if value == &Value::Null {
+            return GraphScanControl::Continue;
+        }
+        if let Some(previous) = seen.insert(value.clone(), effective.id) {
+            let label = catalog.label_name(label_id).unwrap_or("<unknown>");
+            validation_error = Some(HawDBError::Storage(format!(
+                "unique constraint violation on :{label}({property}) for nodes {} and {}",
+                previous.0, effective.id.0
+            )));
+            GraphScanControl::Stop
+        } else {
+            GraphScanControl::Continue
+        }
+    })?;
+    if let Some(error) = validation_error {
+        return Err(error);
+    }
+    for (id, change) in changes {
+        let Some(node) = change else {
+            continue;
+        };
+        if !node.labels.contains(&label_id) {
+            continue;
+        }
+        let Some(value) = node.properties.get(property) else {
+            continue;
+        };
+        if value == &Value::Null {
+            continue;
+        }
+        if let Some(previous) = seen.get(value)
+            && previous != id
+        {
+            let label = catalog.label_name(label_id).unwrap_or("<unknown>");
+            return Err(HawDBError::Storage(format!(
+                "unique constraint violation on :{label}({property}) for nodes {} and {}",
+                previous.0, id.0
+            )));
+        }
+        seen.insert(value.clone(), *id);
+    }
+    Ok(())
+}
+
+fn validate_unique_relationship_property_streaming_with_changes(
+    store: &GraphStore,
+    catalog: &Catalog,
+    rel_type_id: RelTypeId,
+    property: &str,
+    changes: &BTreeMap<RelId, Option<RelRecord>>,
+) -> Result<()> {
+    let mut seen = BTreeMap::<Value, RelId>::new();
+    let mut validation_error = None;
+    store.visit_relationships_owned(Some(rel_type_id), |rel| {
+        let effective = match changes.get(&rel.id) {
+            Some(Some(updated)) => updated,
+            Some(None) => return GraphScanControl::Continue,
+            None => &rel,
+        };
+        if effective.rel_type != rel_type_id {
+            return GraphScanControl::Continue;
+        }
+        let Some(value) = effective.properties.get(property) else {
+            return GraphScanControl::Continue;
+        };
+        if value == &Value::Null {
+            return GraphScanControl::Continue;
+        }
+        if let Some(previous) = seen.insert(value.clone(), effective.id) {
+            let rel_type = catalog.rel_type_name(rel_type_id).unwrap_or("<unknown>");
+            validation_error = Some(HawDBError::Storage(format!(
+                "relationship unique constraint violation on :{rel_type}({property}) for relationships {} and {}",
+                previous.0, effective.id.0
+            )));
+            GraphScanControl::Stop
+        } else {
+            GraphScanControl::Continue
+        }
+    })?;
+    if let Some(error) = validation_error {
+        return Err(error);
+    }
+    for (id, change) in changes {
+        let Some(rel) = change else {
+            continue;
+        };
+        if rel.rel_type != rel_type_id {
+            continue;
+        }
+        let Some(value) = rel.properties.get(property) else {
+            continue;
+        };
+        if value == &Value::Null {
+            continue;
+        }
+        if let Some(previous) = seen.get(value)
+            && previous != id
+        {
+            let rel_type = catalog.rel_type_name(rel_type_id).unwrap_or("<unknown>");
+            return Err(HawDBError::Storage(format!(
+                "relationship unique constraint violation on :{rel_type}({property}) for relationships {} and {}",
+                previous.0, id.0
+            )));
+        }
+        seen.insert(value.clone(), *id);
+    }
+    Ok(())
 }
 
 fn generated_stable_id(kind: &str, physical_id: u64) -> Value {

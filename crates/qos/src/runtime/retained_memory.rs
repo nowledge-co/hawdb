@@ -225,6 +225,27 @@ impl RuntimeGovernor {
 }
 
 impl RuntimePermit {
+    /// Detaches this fixed-reservation permit's entire memory charge into a
+    /// standalone [`RuntimeRetainedMemory`] token while keeping its CPU, task
+    /// and I/O slots active.
+    ///
+    /// The transfer does not release and reacquire memory, so another owner
+    /// cannot consume the capacity in between. Returns `None` if this permit
+    /// uses a dynamic memory controller or has already been released.
+    pub fn take_retained_memory(&mut self) -> Option<RuntimeRetainedMemory> {
+        if self.released || self.memory_controller.is_some() || self.maintenance_memory.is_some() {
+            return None;
+        }
+        let retained = RuntimeRetainedMemory {
+            governor: Arc::clone(&self.governor),
+            bytes: self.request.reserved_memory_bytes(),
+            process_memory: self.process_memory_reservation.take(),
+        };
+        self.request.memory_bytes = 0;
+        self.request.result_bytes = 0;
+        Some(retained)
+    }
+
     /// Completes fixed-reservation work while preserving its entire memory charge.
     ///
     /// The transfer does not release and reacquire memory, so another owner cannot

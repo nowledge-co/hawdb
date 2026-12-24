@@ -183,7 +183,7 @@ pub struct SearchStorageMigrationOptions {
     /// `UnicodeFold` when `analyzer_language` is `Some`).
     pub lexical_analyzer_mode: Option<crate::SearchLexicalAnalyzerMode>,
     /// Optional target Snowball language analyzer for the rewritten generation
-    /// (requires `UnicodeFold`, selector v10). `None` preserves the opened
+    /// (requires `UnicodeFold`, selector v11). `None` preserves the opened
     /// source generation's language.
     pub analyzer_language: Option<crate::SearchLanguage>,
     /// Optional build options override; manifest metadata (epochs, embedding
@@ -396,10 +396,9 @@ impl StartupMigrationOwnership {
         graph_lease: &std::sync::Arc<hawdb_storage::ownership::DatabaseDirectoryLease>,
     ) -> Result<Self> {
         if !graph_lease.is_writable() {
-            return Err(HawDBError::Semantic(
-                "startup search storage migration requires a writable exclusive database directory lease"
-                    .to_string(),
-            ));
+            return Err(HawDBError::ReadOnly {
+                operation: "migrate_search_storage_format",
+            });
         }
         let binding_identity = graph_lease.graph_binding_identity()?.ok_or_else(|| {
             HawDBError::Semantic(
@@ -490,10 +489,13 @@ impl StartupSearchStorageMigration {
     /// and reports representative [`SearchStorageMigrationReport::peak_working_memory_bytes`].
     #[doc(hidden)]
     pub fn execute(mut self) -> Result<(SearchOutOfCoreReader, SearchStorageMigrationReport)> {
-        crate::projection_ownership::require_verified_graph_binding(
-            &self.root,
-            self._ownership.binding_identity(),
-        )?;
+        self.lease.with_captured_directory(|directory| {
+            crate::projection_ownership::require_verified_graph_binding_in_directory(
+                directory,
+                &self.root,
+                self._ownership.binding_identity(),
+            )
+        })?;
         if !self.needs_rewrite {
             let report = SearchStorageMigrationReport {
                 previous_min_reader_version: self.previous_min_reader_version,
@@ -607,6 +609,31 @@ pub fn preflight_startup_storage_migration_with_term_policy(
     options: &SearchStorageMigrationOptions,
     ownership: StartupMigrationOwnership,
 ) -> Result<StartupSearchStorageMigration> {
+    preflight_storage_migration(
+        path,
+        config,
+        analyzer_lexicon,
+        lexical_term_policy,
+        lexical_source_policy,
+        options,
+        ownership,
+        false,
+    )
+}
+
+// Runtime deltas alone do not require a format upgrade. Only an explicit
+// compaction request should fold them into an otherwise matching generation.
+#[allow(clippy::too_many_arguments)]
+fn preflight_storage_migration(
+    path: impl AsRef<Path>,
+    config: SearchOutOfCoreConfig,
+    analyzer_lexicon: crate::SearchAnalyzerLexicon,
+    lexical_term_policy: crate::SearchLexicalTermPolicy,
+    lexical_source_policy: crate::SearchLexicalSourcePolicy,
+    options: &SearchStorageMigrationOptions,
+    ownership: StartupMigrationOwnership,
+    compact_pending_mutations: bool,
+) -> Result<StartupSearchStorageMigration> {
     let root = path.as_ref().to_path_buf();
     crate::projection_ownership::require_verified_graph_binding(
         &root,
@@ -625,11 +652,15 @@ pub fn preflight_startup_storage_migration_with_term_policy(
     }
     let exclusive_guard =
         lease.with_captured_directory(super::root_registry::ExclusiveMigrationGuard::acquire)?;
-    // Re-check durable graph binding under exclusive projection ownership.
-    crate::projection_ownership::require_verified_graph_binding(
-        &root,
-        ownership.binding_identity(),
-    )?;
+    // Re-check durable graph binding on the captured locked directory inode
+    // so a concurrent rename/symlink swap cannot redirect migration (#2386).
+    lease.with_captured_directory(|directory| {
+        crate::projection_ownership::require_verified_graph_binding_in_directory(
+            directory,
+            &root,
+            ownership.binding_identity(),
+        )
+    })?;
     let active_bytes = read_bounded_file(
         &root.join(OUT_OF_CORE_MANIFEST_FILE),
         MAX_OUT_OF_CORE_MANIFEST_BYTES,
@@ -756,7 +787,7 @@ pub fn preflight_startup_storage_migration_with_term_policy(
         && quantization_matches
         && analyzer_matches
         && resident_snapshot_cleaned
-        && reader.manifest.mutation_runs.is_empty()
+        && (!compact_pending_mutations || reader.manifest.mutation_runs.is_empty())
         && reader.manifest.segments.iter().all(|segment| {
             segment.metadata_encoding == target.metadata_encoding()
                 && segment.vector_storage == target.vector_storage_mode()
@@ -838,6 +869,13 @@ impl SearchOutOfCoreReader {
         )?
         .with_storage_format(target);
         writer.set_lexical_term_policy(self.lexical_term_policy());
+        let preserve_typed_synopsis =
+            self.manifest.segments.iter().any(|segment| {
+                segment.descriptor_version == Some(TYPED_SYNOPSIS_DESCRIPTOR_VERSION)
+            });
+        if preserve_typed_synopsis {
+            writer.set_typed_metadata_synopsis(true);
+        }
         if target == SearchOutOfCoreStorageFormat::CompactDeduplicated {
             writer.set_drop_resident_snapshot(true);
         }
@@ -848,8 +886,9 @@ impl SearchOutOfCoreReader {
         // Pin the upgraded storage profile's minimum reader version (`v5` for
         // `MetadataBlocks`, `v6` for `CompactDeduplicated`, `v7` for
         // `Float16DiskAnnRaBitQ`, `v8` for `RaBitQ4BitOnly`, `v9` for
-        // `UnicodeFold`, `v10` for `analyzer_language`). For `Compatible`
-        // (`<= v4`, `Float32`), `min_reader_version` follows `#1763`/`#1746`.
+        // `UnicodeFold`, `v10` for V5 typed metadata synopses, `v11` for
+        // `analyzer_language`). For `Compatible` (`<= v4`, `Float32`),
+        // `min_reader_version` follows `#1763`/`#1746`.
         let floor_version = target
             .min_reader_version()
             .max(
@@ -859,6 +898,11 @@ impl SearchOutOfCoreReader {
                     .unwrap_or(0),
             )
             .max(target_analyzer.min_reader_version().unwrap_or(0))
+            .max(if preserve_typed_synopsis {
+                manifest_version::TYPED_METADATA_SYNOPSIS_VERSION
+            } else {
+                0
+            })
             .max(
                 target_language
                     .map(|_| manifest_version::LANGUAGE_ANALYZER_VERSION)
@@ -867,6 +911,7 @@ impl SearchOutOfCoreReader {
         if target != SearchOutOfCoreStorageFormat::Compatible
             || options.vector_quantization != SearchVectorQuantizationMode::Float32
             || target_analyzer != crate::SearchLexicalAnalyzerMode::Legacy
+            || preserve_typed_synopsis
             || target_language.is_some()
         {
             writer.set_min_reader_version_floor(floor_version);

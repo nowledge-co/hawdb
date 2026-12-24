@@ -433,6 +433,9 @@ fn evaluate_scoped<'a>(
         ProjectionExpression::Conversion { function, argument } => {
             conversion(*function, evaluate(argument)?.as_ref(), account, work)
         }
+        ProjectionExpression::ListQuantifier(quantifier) => {
+            evaluate_list_quantifier(quantifier, catalog, binding, locals, account, work, graph)
+        }
         ProjectionExpression::ListComprehension(comprehension) => {
             let list = evaluate(&comprehension.list)?;
             let values = match list.as_ref() {
@@ -577,7 +580,7 @@ fn evaluate_scoped<'a>(
         ProjectionExpression::TemporalFunction {
             function,
             arguments,
-        } => temporal::function(*function, arguments, evaluate),
+        } => temporal::function(*function, arguments, evaluate, account, work),
         ProjectionExpression::PropertyAccess { expression, key } => {
             temporal::property(evaluate(expression)?, key, account)
         }
@@ -1286,6 +1289,115 @@ fn own_first_projected(
 /// to right. Each step owns its accumulator under the working-memory account
 /// (or the unaccounted-bytes limit), so a growing string or list stays
 /// charged; every element is one list work unit, as for comprehensions.
+fn evaluate_list_quantifier<'a>(
+    quantifier: &'a hawdb_plan_cypher::ListQuantifierProjection,
+    catalog: &'a Catalog,
+    binding: &'a Binding,
+    locals: Option<&'a ListLocals<'a>>,
+    account: Option<&QueryMemoryAccount>,
+    work: &ListWork,
+    graph: Option<&ExpressionGraph<'_>>,
+) -> Result<ProjectedValue<'a>> {
+    use hawdb_core::ListQuantifier;
+
+    let list = evaluate_scoped(
+        &quantifier.list,
+        catalog,
+        binding,
+        locals,
+        account,
+        work,
+        graph,
+    )?;
+    let values = match list.as_ref() {
+        Value::Null => return Ok(ProjectedValue::scalar(Value::Null)),
+        Value::List(values) => values,
+        value => {
+            return Err(HawDBError::Execution(format!(
+                "{}() requires a list, got {:?}",
+                quantifier.quantifier.function_name(),
+                description(value, account)
+            )))
+        }
+    };
+    let mut seen_null = false;
+    let mut true_count = 0usize;
+    for value in values {
+        if let Some(graph) = graph {
+            crate::pipeline::runtime_checkpoint(graph.context.task_context)?;
+        }
+        work.charge(1)?;
+        let frame = ListLocals {
+            name: &quantifier.variable,
+            value,
+            parent: locals,
+        };
+        let result = evaluate_scoped(
+            &quantifier.predicate,
+            catalog,
+            binding,
+            Some(&frame),
+            account,
+            work,
+            graph,
+        )?;
+        let matched = match result.as_ref() {
+            Value::Bool(value) => Some(*value),
+            Value::Null => None,
+            value => {
+                return Err(HawDBError::Execution(format!(
+                    "{}() predicate requires a boolean value, got {:?}",
+                    quantifier.quantifier.function_name(),
+                    description(value, account)
+                )))
+            }
+        };
+        match (quantifier.quantifier, matched) {
+            (ListQuantifier::All, Some(false)) => {
+                return Ok(ProjectedValue::scalar(Value::Bool(false)));
+            }
+            (ListQuantifier::Any, Some(true)) => {
+                return Ok(ProjectedValue::scalar(Value::Bool(true)));
+            }
+            (ListQuantifier::None, Some(true)) => {
+                return Ok(ProjectedValue::scalar(Value::Bool(false)));
+            }
+            (ListQuantifier::Single, Some(true)) => {
+                true_count += 1;
+                if true_count >= 2 {
+                    return Ok(ProjectedValue::scalar(Value::Bool(false)));
+                }
+            }
+            (_, None) => seen_null = true,
+            _ => {}
+        }
+    }
+    let outcome = match quantifier.quantifier {
+        ListQuantifier::All | ListQuantifier::None => {
+            if seen_null {
+                Value::Null
+            } else {
+                Value::Bool(true)
+            }
+        }
+        ListQuantifier::Any => {
+            if seen_null {
+                Value::Null
+            } else {
+                Value::Bool(false)
+            }
+        }
+        ListQuantifier::Single => {
+            if seen_null {
+                Value::Null
+            } else {
+                Value::Bool(true_count == 1)
+            }
+        }
+    };
+    Ok(ProjectedValue::scalar(outcome))
+}
+
 fn evaluate_reduce<'a>(
     reduce: &'a hawdb_plan_cypher::ReduceProjection,
     catalog: &'a Catalog,

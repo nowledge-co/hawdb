@@ -362,7 +362,9 @@ fn startup_migration_refuses_unauthorized_downgrades_and_invalid_modes() {
     ));
     assert!(matches!(
         EmbeddedStoreHandle::open_with_options(ro_options),
-        Err(HawDBError::Semantic(_))
+        Err(HawDBError::ReadOnly {
+            operation: "migrate_search_storage_format"
+        })
     ));
 
     let resident_options = EmbeddedStoreOpenOptions::with_search_projection(
@@ -2434,10 +2436,10 @@ fn startup_v3_to_v4_unicode_fold_migration_and_side_by_side_rebuild() {
 }
 
 #[test]
-fn startup_v3_to_v10_german_language_migration_and_side_by_side_rebuild() {
+fn startup_v3_to_v11_german_language_migration_and_side_by_side_rebuild() {
     use crate::{SearchAnalyzerLexicon, SearchLanguage, SearchLexicalAnalyzerMode};
 
-    let fixture = StartupFixture::new("startup_v3_to_v10_de");
+    let fixture = StartupFixture::new("startup_v3_to_v11_de");
     let docs = vec![
         SearchDocument {
             id: "memory:0001".into(),
@@ -2463,8 +2465,8 @@ fn startup_v3_to_v10_german_language_migration_and_side_by_side_rebuild() {
     seed_bound_fixture(&fixture, &docs);
     let v3_selector = std::fs::read(fixture.search.join(SELECTOR_FILE)).unwrap();
 
-    // Side-by-side rebuild into a v10 German directory leaves v3 untouched.
-    let rebuild_target = fixture.root.join("search_v10_rebuild");
+    // Side-by-side rebuild into a v11 German directory leaves v3 untouched.
+    let rebuild_target = fixture.root.join("search_v11_rebuild");
     {
         let mut cfg = DatabaseConfig::default();
         cfg.runtime_capabilities.background_maintenance = false;
@@ -2524,7 +2526,7 @@ fn startup_v3_to_v10_german_language_migration_and_side_by_side_rebuild() {
         Err(crate::HawDBError::Semantic(_))
     ));
 
-    // Authorized v3 -> v10 German migration succeeds and preserves stemming on writes.
+    // Authorized v3 -> v11 German migration succeeds and preserves stemming on writes.
     let mut de_maintenance = IncrementalSearchMaintenanceOptions::default();
     de_maintenance.build_options.analyzer_lexicon =
         SearchAnalyzerLexicon::default().with_analyzer_language(SearchLanguage::German);

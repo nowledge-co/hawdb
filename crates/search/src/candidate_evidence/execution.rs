@@ -3,7 +3,10 @@
 
 //! Bind candidate evidence to the request used by the actual retriever.
 
-use super::{effective_search_candidate_mode, SearchCandidateOutput, SearchCandidateRequest};
+use super::{
+    effective_search_candidate_mode, SearchCandidateOutput, SearchCandidateRequest,
+    TypedSearchCandidateRequest,
+};
 use crate::{
     AdaptiveVectorSearchOptions, Result, SearchIndex, SearchOutOfCoreExecutionContext,
     SearchOutOfCoreReader, SearchQueryOptions, VectorSearchExecutionOptions,
@@ -69,6 +72,35 @@ impl SearchIndex {
             execution,
         )?;
         SearchCandidateOutput::from_search_result(request, adaptive.compression_mode, result, None)
+    }
+
+    /// Retrieve resident candidates with typed predicates under caller execution limits.
+    pub fn try_search_typed_candidates_with_report_context(
+        &self,
+        request: &TypedSearchCandidateRequest,
+        execution: VectorSearchExecutionOptions<'_>,
+    ) -> Result<SearchCandidateOutput> {
+        let inner = request.request();
+        let execution = inner.vector_execution_options(execution)?;
+        let compression = effective_search_candidate_mode(inner);
+        let typed = self.try_search_with_typed_options_context(
+            &inner.query_text,
+            inner.query_embedding.as_deref(),
+            inner.mode,
+            crate::TypedSearchQueryOptions::new(
+                query_options(inner),
+                request.typed_predicates().clone(),
+            ),
+            execution,
+        )?;
+        let report = typed.typed_predicate_report().clone();
+        SearchCandidateOutput::from_search_result_with_typed_report(
+            inner,
+            compression,
+            typed.into_result(),
+            None,
+            Some(report),
+        )
     }
 }
 
@@ -154,6 +186,100 @@ impl SearchOutOfCoreReader {
             compression,
             output.result,
             Some(output.metrics),
+        )
+    }
+
+    /// Bind out-of-core typed-predicate candidate evidence under caller execution options.
+    pub fn search_typed_candidates_with_report_context(
+        &self,
+        request: &TypedSearchCandidateRequest,
+        execution: VectorSearchExecutionOptions<'_>,
+    ) -> Result<SearchCandidateOutput> {
+        self.search_typed_candidates_with_report_execution(None, request, execution, None)
+    }
+
+    /// Bind out-of-core typed-predicate candidate evidence under caller runtime admission.
+    pub fn search_typed_candidates_with_report_admitted(
+        &self,
+        request: &TypedSearchCandidateRequest,
+        execution: VectorSearchExecutionOptions<'_>,
+        permit: &hawdb_qos::RuntimePermit,
+    ) -> Result<SearchCandidateOutput> {
+        self.search_typed_candidates_with_report_execution(None, request, execution, Some(permit))
+    }
+
+    #[doc(hidden)]
+    pub fn search_typed_candidates_with_overlay_report_context(
+        &self,
+        overlay: Option<&crate::SearchOutOfCoreDeltaOverlay>,
+        request: &TypedSearchCandidateRequest,
+        execution: VectorSearchExecutionOptions<'_>,
+    ) -> Result<SearchCandidateOutput> {
+        self.search_typed_candidates_with_report_execution(overlay, request, execution, None)
+    }
+
+    #[doc(hidden)]
+    pub fn search_typed_candidates_with_overlay_report_admitted(
+        &self,
+        overlay: Option<&crate::SearchOutOfCoreDeltaOverlay>,
+        request: &TypedSearchCandidateRequest,
+        execution: VectorSearchExecutionOptions<'_>,
+        permit: &hawdb_qos::RuntimePermit,
+    ) -> Result<SearchCandidateOutput> {
+        self.search_typed_candidates_with_report_execution(
+            overlay,
+            request,
+            execution,
+            Some(permit),
+        )
+    }
+
+    fn search_typed_candidates_with_report_execution(
+        &self,
+        overlay: Option<&crate::SearchOutOfCoreDeltaOverlay>,
+        request: &TypedSearchCandidateRequest,
+        execution: VectorSearchExecutionOptions<'_>,
+        permit: Option<&hawdb_qos::RuntimePermit>,
+    ) -> Result<SearchCandidateOutput> {
+        let inner = request.request();
+        let compression = effective_search_candidate_mode(inner);
+        let execution = inner.vector_execution_options(execution)?;
+        let typed_options = crate::TypedSearchQueryOptions::new(
+            query_options(inner),
+            request.typed_predicates().clone(),
+        );
+        let typed = match permit {
+            Some(permit) => self.search_with_typed_options_admitted(
+                overlay,
+                &inner.query_text,
+                inner.query_embedding.as_deref(),
+                inner.mode,
+                typed_options,
+                SearchOutOfCoreExecutionContext {
+                    access_control: None,
+                    compressed_vector_search_mode: compression,
+                    vector_execution_options: execution,
+                },
+                permit,
+            )?,
+            None => self.search_with_typed_options_execution_options(
+                overlay,
+                &inner.query_text,
+                inner.query_embedding.as_deref(),
+                inner.mode,
+                typed_options,
+                compression,
+                execution,
+            )?,
+        };
+        let report = typed.typed_predicate_report().clone();
+        let output = typed.into_output();
+        SearchCandidateOutput::from_search_result_with_typed_report(
+            inner,
+            compression,
+            output.result,
+            Some(output.metrics),
+            Some(report),
         )
     }
 }

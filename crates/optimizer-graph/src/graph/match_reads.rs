@@ -248,7 +248,7 @@ fn project(
         },
         PhysicalPlan::GraphMatchExec { program, input } => {
             let (program, mut input_demand) =
-                project_program(program, &demand, &mut walk.projected);
+                project_program(program, &demand, compared, &mut walk.projected);
             // Imports read their columns from the input row.
             for import in &program.imports {
                 input_demand.identity(&import.column);
@@ -294,6 +294,7 @@ fn project(
 fn project_program(
     mut program: GraphMatchProgram,
     demand: &Demand,
+    compared: bool,
     projected: &mut Vec<String>,
 ) -> (GraphMatchProgram, Demand) {
     let own = program_demand(&program);
@@ -339,6 +340,61 @@ fn project_program(
     }
     let mut total = demand.clone();
     total.merge(&own);
+    let mut projected_relationships = BTreeMap::new();
+    for step in &mut program.steps {
+        if let GraphMatchStep::Expand {
+            source,
+            relationship,
+            properties,
+            min_hops,
+            max_hops,
+            target,
+            hop_predicate,
+            materialize_relationships,
+            path_variable,
+            ..
+        } = step
+        {
+            let path_live = if let Some(path_var) = path_variable.clone() {
+                if !compared && !total.0.contains_key(&path_var) {
+                    *path_variable = None;
+                    projected.push(format!("demoted path {path_var}"));
+                    false
+                } else {
+                    total.whole(source);
+                    total.whole(&target.variable);
+                    true
+                }
+            } else {
+                false
+            };
+            if let Some(rel_var) = relationship.as_ref()
+                && (*min_hops != 1 || *max_hops != 1)
+                && !path_live
+                && !compared
+                && !total.0.contains_key(rel_var)
+            {
+                *materialize_relationships = false;
+                if hop_predicate.is_some() || !properties.is_empty() {
+                    let mut hop_demand = Demand::default();
+                    hop_demand.identity(rel_var);
+                    for property in properties.keys() {
+                        hop_demand.property(rel_var, property);
+                    }
+                    if let Some(hp) = hop_predicate {
+                        self::predicate(hp, &mut hop_demand);
+                    }
+                    if let Some(props) = hop_demand.projection(rel_var) {
+                        projected.push(format!(
+                            "relationship {rel_var}[{}]",
+                            props.iter().cloned().collect::<Vec<_>>().join(",")
+                        ));
+                        projected_relationships.insert(rel_var.clone(), props);
+                    }
+                }
+            }
+        }
+    }
     let mut projected_nodes = BTreeMap::new();
     for variable in nodes.iter().filter(|variable| bound.contains(*variable)) {
         if let Some(properties) = total.projection(variable) {
@@ -350,7 +406,6 @@ fn project_program(
         }
     }
     program.projected_nodes = projected_nodes;
-    let mut projected_relationships = BTreeMap::new();
     for variable in relationships
         .iter()
         .filter(|variable| bound.contains(*variable))
@@ -398,15 +453,33 @@ fn program_demand(program: &GraphMatchProgram) -> Demand {
                 source,
                 relationship,
                 properties,
+                min_hops,
+                max_hops,
                 target,
+                hop_predicate,
                 ..
             } => {
                 demand.identity(source);
-                if let Some(relationship) = relationship {
-                    // The step tests its pattern properties on the record.
-                    demand.identity(relationship);
-                    for property in properties.keys() {
-                        demand.property(relationship, property);
+                let bounded = *min_hops != 1 || *max_hops != 1;
+                if bounded {
+                    if let Some(hp) = hop_predicate {
+                        let mut hop_demand = Demand::default();
+                        self::predicate(hp, &mut hop_demand);
+                        if let Some(relationship) = relationship {
+                            hop_demand.0.remove(relationship);
+                        }
+                        demand.merge(&hop_demand);
+                    }
+                } else {
+                    if let Some(relationship) = relationship {
+                        // The step tests its pattern properties on the record.
+                        demand.identity(relationship);
+                        for property in properties.keys() {
+                            demand.property(relationship, property);
+                        }
+                    }
+                    if let Some(hp) = hop_predicate {
+                        self::predicate(hp, &mut demand);
                     }
                 }
                 node(target, &mut demand);
@@ -621,6 +694,7 @@ fn expression(expression: &ProjectionExpression, demand: &mut Demand) {
         | ProjectionExpression::ListFunction { .. }
         | ProjectionExpression::StringFunction { .. }
         | ProjectionExpression::ListComprehension(_)
+        | ProjectionExpression::ListQuantifier(_)
         | ProjectionExpression::ListIndex { .. }
         | ProjectionExpression::ListSlice { .. }
         | ProjectionExpression::Conversion { .. }

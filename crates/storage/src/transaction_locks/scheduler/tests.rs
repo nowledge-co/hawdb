@@ -37,7 +37,7 @@ fn verify(s: &LockScheduler) {
         expected.extend(s.queue.blockers_for_holder(id, &r.request, &s.locks));
         assert_eq!(graph.blockers(id, deps), expected);
         assert_eq!(
-            graph.check(id).err().map(|e| e.to_string()),
+            graph.check(id, &s.queue).err().map(|e| e.to_string()),
             s.queue
                 .check_deadlock(id, &s.locks)
                 .err()
@@ -175,7 +175,7 @@ fn measure_wait_queue_index() {
             for _ in 0..101 {
                 let t = std::time::Instant::now();
                 if indexed {
-                    g.check(1).unwrap();
+                    g.check(1, &s.queue).unwrap();
                 } else {
                     s.queue.check_deadlock(1, &s.locks).unwrap();
                 }
@@ -445,10 +445,13 @@ fn wait_queue_direct_scan_preserves_shortest_cycle_and_fifo() {
     }
     s.queue.enqueue(1, &node(2)).unwrap();
     let cycle = s.queue.check_deadlock(1, &s.locks).unwrap_err();
-    assert_eq!(
-        cycle.to_string(),
-        super::super::deadlock_error(1, &[1, 2, 1]).to_string()
+    let cycle_text = cycle.to_string();
+    assert!(
+        cycle_text.starts_with(&super::super::deadlock_error(1, &[1, 2, 1]).to_string()),
+        "{cycle_text}"
     );
+    assert!(cycle_text.contains("graph_node(2)"), "{cycle_text}");
+    assert!(cycle_text.contains("graph_node(1)"), "{cycle_text}");
     s.queue.remove(1);
     s.queue.remove(2);
     s.queue
@@ -457,10 +460,13 @@ fn wait_queue_direct_scan_preserves_shortest_cycle_and_fifo() {
     s.queue.enqueue(71, &node(80)).unwrap();
     s.queue.enqueue(1, &node(80)).unwrap();
     let cycle = s.queue.check_deadlock(1, &s.locks).unwrap_err();
-    assert_eq!(
-        cycle.to_string(),
-        super::super::deadlock_error(1, &[1, 71, 70, 1]).to_string()
+    let cycle_text = cycle.to_string();
+    assert!(
+        cycle_text.starts_with(&super::super::deadlock_error(1, &[1, 71, 70, 1]).to_string()),
+        "{cycle_text}"
     );
+    assert!(cycle_text.contains("graph_node(80)"), "{cycle_text}");
+    assert!(cycle_text.contains("database"), "{cycle_text}");
 }
 
 #[test]

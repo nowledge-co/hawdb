@@ -191,6 +191,25 @@ impl AdmittedSearchRead<'_> {
         }
     }
 
+    pub(super) fn search_typed_candidates(
+        &self,
+        request: &TypedSearchCandidateRequest,
+    ) -> Result<SearchCandidateOutput> {
+        match self.projection.as_ref() {
+            Some(RetainedSearchProjection::Resident(lease)) => {
+                ResidentProjectionRef::Snapshot(lease.snapshot())
+                    .try_search_typed_candidates_with_report_context(request, self.execution())
+            }
+            Some(RetainedSearchProjection::OutOfCore(projection)) => projection
+                .search_typed_candidates_with_report_admitted(
+                    request,
+                    self.out_of_core_execution(),
+                    self.permit,
+                ),
+            None => Err(missing_search_projection_error()),
+        }
+    }
+
     pub(super) fn hydrate(&self, document_ids: &[String]) -> Result<SearchHydrationOutput> {
         let max_payload_bytes = self
             .view

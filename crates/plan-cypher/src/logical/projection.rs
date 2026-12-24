@@ -103,50 +103,48 @@ pub(super) fn plan_sort_items(
 }
 
 /// Resolves an aggregate `ORDER BY` key to the column its projection already
-/// computes: the alias of an equal projected item, else the key's default
-/// name. Ordering never introduces an aggregate of its own.
+/// computes by matching the AST expression against the projected items and
+/// returning that item's deduplicated output name. Ordering never introduces
+/// an aggregate of its own and never collides on shared default names such as
+/// `"case"`.
 pub(super) fn plan_aggregate_sort_item(
     scope: &BTreeSet<String>,
     columns: &BTreeSet<String>,
-    projection: (&[ReturnItem], &BTreeSet<String>),
+    projection: (&[ReturnItem], &[String], &BTreeSet<String>),
     item: &OrderItem,
     expression: &ReturnExpression,
     parameters: &BTreeMap<String, Value>,
 ) -> Result<SortItem> {
-    let (items, projection_names) = projection;
-    let alias = items
+    let (items, output_names, projection_names) = projection;
+    if let Some(index) = items
         .iter()
-        .find(|projected| &projected.expression == expression)
-        .and_then(|projected| projected.alias.clone());
-    let name = match alias {
-        Some(alias) => alias,
-        None => {
-            let returned = AstNode::synthetic(ReturnItemKind {
-                expression: expression.clone(),
-                alias: None,
-            });
-            plan_return_items_with_columns(
-                scope,
-                columns,
-                std::slice::from_ref(&returned),
-                parameters,
-            )?
-            .names()
-            .swap_remove(0)
-        }
-    };
-    if !projection_names.contains(&name) {
-        return Err(HawDBError::Semantic(format!(
-            "aggregate ORDER BY key '{name}' must also be projected by the RETURN or WITH"
-        )));
+        .position(|projected| &projected.expression == expression)
+        && let Some(name) = output_names.get(index)
+        && projection_names.contains(name)
+    {
+        return Ok(SortItem {
+            key: SortKey::Column(name.clone()),
+            direction: match item.direction {
+                CypherOrderDirection::Asc => SortDirection::Asc,
+                CypherOrderDirection::Desc => SortDirection::Desc,
+            },
+        });
     }
-    Ok(SortItem {
-        key: SortKey::Column(name),
-        direction: match item.direction {
-            CypherOrderDirection::Asc => SortDirection::Asc,
-            CypherOrderDirection::Desc => SortDirection::Desc,
-        },
-    })
+    let returned = AstNode::synthetic(ReturnItemKind {
+        expression: expression.clone(),
+        alias: None,
+    });
+    let name = plan_return_items_with_columns(
+        scope,
+        columns,
+        std::slice::from_ref(&returned),
+        parameters,
+    )?
+    .names()
+    .swap_remove(0);
+    Err(HawDBError::Semantic(format!(
+        "aggregate ORDER BY key '{name}' must also be projected by the RETURN or WITH"
+    )))
 }
 
 pub(super) fn plan_order_value_expression(
@@ -301,6 +299,37 @@ impl PlannedReturns {
 }
 
 impl PlannedReturns {
+    pub(super) fn expressions(&self) -> Vec<&ProjectionExpression> {
+        let mut expressions = Vec::new();
+        match self {
+            PlannedReturns::Projections(items) => {
+                expressions.extend(items.iter().map(|item| &item.expression));
+            }
+            PlannedReturns::Aggregations { group_keys, items } => {
+                expressions.extend(group_keys.iter().map(|item| &item.expression));
+                for item in items {
+                    if let AggregateTarget::Expression(expr) = &item.target {
+                        expressions.push(expr);
+                    }
+                }
+            }
+            PlannedReturns::AggregateProjection {
+                group_keys,
+                items,
+                projections,
+            } => {
+                expressions.extend(group_keys.iter().map(|item| &item.expression));
+                for item in items {
+                    if let AggregateTarget::Expression(expr) = &item.target {
+                        expressions.push(expr);
+                    }
+                }
+                expressions.extend(projections.iter().map(|item| &item.expression));
+            }
+        }
+        expressions
+    }
+
     pub(super) fn names(&self) -> Vec<String> {
         match self {
             PlannedReturns::Projections(items) => {
@@ -408,9 +437,11 @@ pub(super) fn plan_return_items_with_columns(
     parameters: &BTreeMap<String, Value>,
 ) -> Result<PlannedReturns> {
     if items.iter().any(|item| {
-        matches!(
+        !matches!(
             item.expression.kind,
-            ReturnExpressionKind::Arithmetic { .. } | ReturnExpressionKind::ListFunction { .. }
+            ReturnExpressionKind::Value(_)
+                | ReturnExpressionKind::Path(_)
+                | ReturnExpressionKind::Aggregate(_)
         )
     }) {
         return super::arithmetic::plan_composed_returns(scope, column_scope, items, parameters);
@@ -429,17 +460,6 @@ pub(super) fn plan_return_items_with_columns(
         let mut aggregations = Vec::new();
         for item in items {
             match &item.expression.kind {
-                ReturnExpressionKind::Value(_)
-                | ReturnExpressionKind::Path(_)
-                | ReturnExpressionKind::Arithmetic { .. }
-                | ReturnExpressionKind::ListFunction { .. } => {
-                    group_keys.push(plan_projection_with_columns(
-                        scope,
-                        column_scope,
-                        item,
-                        parameters,
-                    )?);
-                }
                 ReturnExpressionKind::Aggregate(_) => {
                     aggregations.push(plan_aggregation_with_columns(
                         scope,
@@ -448,6 +468,15 @@ pub(super) fn plan_return_items_with_columns(
                         parameters,
                     )?);
                 }
+                ReturnExpressionKind::Value(_) | ReturnExpressionKind::Path(_) => {
+                    group_keys.push(plan_projection_with_columns(
+                        scope,
+                        column_scope,
+                        item,
+                        parameters,
+                    )?);
+                }
+                _ => unreachable!("composed return items handled above"),
             }
         }
         Ok(PlannedReturns::Aggregations {
@@ -830,6 +859,10 @@ pub(super) fn plan_projection_with_columns(
         ScalarExpressionKind::ListComprehension { .. } => (
             plan_scalar_expression_with_columns(scope, column_scope, value, parameters)?,
             "list_comprehension".to_string(),
+        ),
+        ScalarExpressionKind::ListQuantifier { quantifier, .. } => (
+            plan_scalar_expression_with_columns(scope, column_scope, value, parameters)?,
+            quantifier.function_name().to_string(),
         ),
         ScalarExpressionKind::NumericFunction { function, .. } => (
             plan_scalar_expression_with_columns(scope, column_scope, value, parameters)?,
@@ -1676,6 +1709,20 @@ pub(super) fn plan_scalar_expression_with_columns(
             },
             parameters,
         ),
+        ScalarExpressionKind::ListQuantifier {
+            quantifier,
+            variable,
+            list,
+            predicate,
+        } => plan_list_quantifier(
+            scope,
+            column_scope,
+            *quantifier,
+            variable,
+            list,
+            predicate,
+            parameters,
+        ),
         ScalarExpressionKind::NumericFunction { function, argument } => {
             Ok(ProjectionExpression::NumericFunction {
                 function: *function,
@@ -1928,6 +1975,37 @@ fn plan_list_comprehension(
             list,
             predicate: parts.predicate.map(bind_body).transpose()?,
             projection: parts.projection.map(bind_body).transpose()?,
+        },
+    )))
+}
+
+fn plan_list_quantifier(
+    scope: &BTreeSet<String>,
+    column_scope: &BTreeSet<String>,
+    quantifier: hawdb_core::ListQuantifier,
+    variable: &str,
+    list: &ScalarExpression,
+    predicate: &ScalarExpression,
+    parameters: &BTreeMap<String, Value>,
+) -> Result<ProjectionExpression> {
+    if scope.contains(variable) || column_scope.contains(variable) {
+        return Err(HawDBError::Semantic(format!(
+            "{}() variable '{variable}' shadows a variable that is already in scope; use a different name",
+            quantifier.function_name()
+        )));
+    }
+    let list = plan_scalar_expression_with_columns(scope, column_scope, list, parameters)?;
+    let mut body_columns = column_scope.clone();
+    body_columns.insert(variable.to_string());
+    let mut planned_predicate =
+        plan_scalar_expression_with_columns(scope, &body_columns, predicate, parameters)?;
+    bind_list_local(&mut planned_predicate, variable)?;
+    Ok(ProjectionExpression::ListQuantifier(Box::new(
+        ListQuantifierProjection {
+            quantifier,
+            variable: variable.to_string(),
+            list,
+            predicate: planned_predicate,
         },
     )))
 }

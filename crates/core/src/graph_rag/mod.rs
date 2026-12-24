@@ -17,9 +17,9 @@ mod scoring_program;
 
 pub use scoring::{
     DecayTerm, ScoreFeature, ScoringEvaluation, ScoringFeatureSource, ScoringSpec,
-    ScoringSpecError, ScoringTerm,
+    ScoringSpecError, ScoringTerm, TimestampIntUnit,
 };
 pub use scoring_program::{
-    MissingScoringFeature, ScoringCombination, ScoringProgram, ScoringProgramError,
-    ScoringProgramShape,
+    MissingScoringFeature, ScoringCombination, ScoringProgram, ScoringProgramBuildError,
+    ScoringProgramError, ScoringProgramShape, StabilityModulator, TermTransform,
 };

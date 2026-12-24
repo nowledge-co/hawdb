@@ -64,13 +64,13 @@ def test_probe_storage_succeeds_while_writer_is_open_and_leaves_tree_unchanged(
         report = hawdb.probe_storage(db_path)
         assert _snapshot_tree(db_path) == before
         assert report["layout"] == "branch_project"
-        assert report["manifest_revision"] == 3
+        assert report["manifest_revision"] == 4
         assert report["compatibility"] == {"status": "current"}
         assert len(report["branches"]) == 1
         main = report["branches"][0]
         assert main["name"] == "main"
         assert main["is_main"] is True
-        assert main["manifest_revision"] == 3
+        assert main["manifest_revision"] == 4
         assert main["compatibility"] == {"status": "current"}
         assert isinstance(main["id"], str) and len(main["id"]) == 36
     finally:

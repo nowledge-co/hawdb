@@ -57,12 +57,33 @@ pub(super) fn build<T: HeaderSource>(
     )
 }
 
+#[cfg(test)]
 pub(super) fn build_with_context<T: HeaderSource>(
     segment_id: u64,
     documents: &[T],
     fields: &BTreeSet<String>,
     retained_bytes: u64,
     max_bytes: u64,
+    admission: Admission<'_>,
+) -> Result<(SearchSegmentDescriptorEntry, u64)> {
+    build_with_typed_synopsis(
+        segment_id,
+        documents,
+        fields,
+        retained_bytes,
+        max_bytes,
+        false,
+        admission,
+    )
+}
+
+pub(super) fn build_with_typed_synopsis<T: HeaderSource>(
+    segment_id: u64,
+    documents: &[T],
+    fields: &BTreeSet<String>,
+    retained_bytes: u64,
+    max_bytes: u64,
+    has_typed_synopsis: bool,
     admission: Admission<'_>,
 ) -> Result<(SearchSegmentDescriptorEntry, u64)> {
     let Admission {
@@ -92,6 +113,8 @@ pub(super) fn build_with_context<T: HeaderSource>(
         document_count: documents.len(),
         payload_range: None,
         metadata: BTreeMap::new(),
+        has_typed_synopsis,
+        typed_synopsis: BTreeMap::new(),
     };
     for field in fields {
         checkpoint(task)?;
@@ -167,6 +190,40 @@ pub(super) fn build_with_context<T: HeaderSource>(
                 Ok(())
             })?;
             summary.present_count += usize::from(present);
+        }
+        if has_typed_synopsis {
+            for field in descriptor.metadata.keys() {
+                if matches!(field.as_str(), crate::SEARCH_DOCUMENT_ID_FIELD | "space_id") {
+                    continue;
+                }
+                if let Some(raw) = document.metadata.get(field) {
+                    if !descriptor.typed_synopsis.contains_key(field) {
+                        let syn_bytes = checked_add(
+                            MAP_ENTRY_BYTES,
+                            checked_add(
+                                field.len(),
+                                std::mem::size_of::<crate::typed_predicates::TypedFieldSynopsis>(),
+                            )?,
+                        )?;
+                        retained.grow(syn_bytes)?;
+                        budget.reserve(syn_bytes as u64)?;
+                        descriptor.typed_synopsis.insert(
+                            field.clone(),
+                            crate::typed_predicates::TypedFieldSynopsis::default(),
+                        );
+                    }
+                    descriptor
+                        .typed_synopsis
+                        .get_mut(field)
+                        .expect("inserted typed synopsis")
+                        .observe_raw(raw);
+                }
+            }
+        }
+    }
+    if has_typed_synopsis {
+        for synopsis in descriptor.typed_synopsis.values_mut() {
+            synopsis.finalize_document_count(documents.len());
         }
     }
     Ok((descriptor, budget.bytes))

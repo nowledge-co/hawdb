@@ -100,6 +100,11 @@ STRING_FUNCTION_NOTES: dict[str, str] = {
         "Supports first-match (default) or global (`g`), `\\1`..`\\9`, `\\&`, and `\\\\`. "
         "Unsupported flags or escapes fail explicitly; `NULL` propagates."
     ),
+    "Substring": (
+        "Returns a substring by 0-based Unicode scalar value offset (`substring(text, start[, length])`). "
+        "Out-of-bounds `start` or `length = 0` yields `''`; `length` clamps to the end of `text`; "
+        "negative `start`/`length` fail explicitly; `NULL` propagates."
+    ),
 }
 
 STRING_CONST_RE = re.compile(r'Self::(\w+)\s*=>\s*"([^"]+)"')
@@ -754,6 +759,7 @@ SYSTEM_TABLE_NOTES: dict[str, str] = {
     "system.graph_statistics": "Stored graph label and relationship count statistics.",
     "system.projected_graphs": "Active in-memory CSR/CSC projected graphs for analytics.",
     "system.search_projection_changefeed": "Search projection changefeed lag and generation status.",
+    "system.branch_changes": "Read-only net changes between a branch head and its fork baseline across nodes, relationships, and relational rows.",
     "system.plan_cache": "Plan cache entry counts, hits, misses, bypasses, evictions, and charged bytes.",
     "system.slow_queries": "Recent queries exceeding `slow_query_log_threshold_micros`.",
     "system.statement_summary": "Aggregated execution and latency summaries by normalized statement.",

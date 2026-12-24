@@ -110,6 +110,12 @@ pub fn parse_canonical_adjacency_descriptor_generation_file(name: &str) -> Optio
         .or_else(|| parse_hyphenated_generation_file(name, "adjacency-descriptors-", ".root.hawdb"))
 }
 
+pub fn parse_property_projection_generation_file(name: &str) -> Option<u64> {
+    parse_generation_file(name, "property-index.")
+        .or_else(|| parse_property_projection_manifest_generation_file(name))
+        .or_else(|| parse_property_projection_descriptor_generation_file(name))
+}
+
 pub fn parse_property_spill_manifest_generation_file(name: &str) -> Option<u64> {
     name.strip_prefix("properties.")?
         .strip_suffix(".manifest.hawdb")?

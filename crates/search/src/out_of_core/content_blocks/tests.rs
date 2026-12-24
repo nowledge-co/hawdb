@@ -584,6 +584,118 @@ impl SegmentSource for Bytes<'_> {
     }
 }
 
+// Layout 2, independently packed in little-endian order with two level-3
+// zstd frames. See docs/SEARCH_CONTENT_BLOCKS.md for the annotated prefix.
+#[test]
+fn blocks1_two_block_golden_vector() {
+    const SEGMENT: &[u8; 206] = b"\x48\x44\x43\x42\x4c\x4b\x30\x31\x02\x00\x01\x00\x00\x00\x00\x00\
+        \x02\x00\x00\x00\x02\x00\x00\x00\x3c\x00\x00\x00\x44\x00\x00\x00\
+        \x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\
+        \x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\
+        \x1e\x00\x00\x00\x19\x00\x00\x00\x15\x30\xb6\x9b\x88\x39\x59\xf6\
+        \x01\x00\x00\x00\x01\x00\x00\x00\x01\x00\x00\x00\x61\x61\
+        \x34\x00\x00\x00\x2b\x00\x00\x00\xb5\x86\x84\x05\x21\x99\x05\xd0\
+        \x01\x00\x00\x00\x01\x00\x00\x00\x01\x00\x00\x00\x62\x62\
+        \x28\xb5\x2f\xfd\x20\x19\xad\x00\x00\x78\x01\x00\x00\x00\x01\x00\
+        \x00\x00\x03\x00\x61\x41\x6f\x6e\x65\x01\x00\x1b\x40\x02\x28\xb5\
+        \x2f\xfd\x20\x2b\x59\x01\x00\x01\x00\x00\x00\x01\x00\x00\x00\x03\
+        \x00\x00\x00\x02\x00\x00\x00\x01\x00\x00\x00\x62\x42\x74\x77\x6f\
+        \x00\x00\x80\x3f\x00\x00\x00\xbf\x01\x00\x00\x00\x01\x00\x00\x00\
+        \x6b\x76";
+    const PREFIX: usize = 124;
+    const DESCRIPTOR_CRC: u64 = 0x58b6_a80c;
+    let blocks = [
+        WrittenBlock {
+            compressed_len: 30,
+            uncompressed_len: 25,
+            compressed_crc: 0x9bb6_3015,
+            uncompressed_crc: 0xf659_3988,
+            document_count: 1,
+            first: "a",
+            last: "a",
+        },
+        WrittenBlock {
+            compressed_len: 52,
+            uncompressed_len: 43,
+            compressed_crc: 0x0584_86b5,
+            uncompressed_crc: 0xd005_9921,
+            document_count: 1,
+            first: "b",
+            last: "b",
+        },
+    ];
+
+    // Encode only the framing. The compressor may choose different frames.
+    let header = Header {
+        block_count: 2,
+        document_count: 2,
+        index_len: 60,
+        uncompressed_len: 68,
+    };
+    let mut encoded = header.encode().to_vec();
+    for block in &blocks {
+        encode_entry(&mut encoded, block).unwrap();
+    }
+    assert_eq!(encoded, &SEGMENT[..PREFIX]);
+
+    let index = Index::parse(
+        &SEGMENT[..PREFIX],
+        Expect {
+            length: SEGMENT.len() as u64,
+            checksum: DESCRIPTOR_CRC,
+            max_uncompressed_bytes: 68,
+            descriptor: Some((2, "a", "b")),
+        },
+        None,
+    )
+    .unwrap();
+    let mut decoder = crate::build_memory::decoder::BlockDecoder::new(None, None).unwrap();
+    let mut documents = Vec::new();
+    assert_eq!(index.entries().len(), blocks.len());
+    for (entry, block) in index.entries().iter().zip(blocks) {
+        assert_eq!(entry.compressed_crc, block.compressed_crc);
+        assert_eq!(entry.uncompressed_crc, block.uncompressed_crc);
+        let body = load_block(
+            &Bytes(SEGMENT),
+            None,
+            0,
+            entry,
+            &mut decoder,
+            None,
+            &mut Reads::default(),
+        )
+        .unwrap();
+        records::scan(
+            &body,
+            crate::out_of_core::hydration::Bounds::of_block(&index, entry),
+            |record| {
+                documents.push(record.decode(true)?);
+                Ok(())
+            },
+        )
+        .unwrap();
+    }
+    assert_eq!(
+        documents,
+        [
+            SearchDocument {
+                id: "a".into(),
+                title: "A".into(),
+                content: "one".into(),
+                embedding: None,
+                metadata: BTreeMap::new(),
+            },
+            SearchDocument {
+                id: "b".into(),
+                title: "B".into(),
+                content: "two".into(),
+                embedding: Some(vec![1.0, -0.5]),
+                metadata: BTreeMap::from([("k".into(), "v".into())]),
+            },
+        ]
+    );
+}
+
 #[test]
 fn streamed_runs_and_single_block_reads_agree_on_frame_boundaries() {
     let root = build(false);

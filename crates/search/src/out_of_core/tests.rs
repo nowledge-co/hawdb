@@ -205,6 +205,8 @@ mod candidate_budget;
 #[cfg(all(feature = "full-text-search", feature = "vector-search"))]
 mod delta_overlay;
 #[cfg(feature = "full-text-search")]
+mod lexical_dir_diag;
+#[cfg(feature = "full-text-search")]
 mod long_query;
 mod reader_admission;
 #[cfg(feature = "full-text-search")]
@@ -3484,4 +3486,126 @@ fn corrupt_first_byte(path: &Path) {
     file.seek(SeekFrom::Start(0)).unwrap();
     file.write_all(b"X").unwrap();
     file.sync_all().unwrap();
+}
+
+#[cfg(feature = "full-text-search")]
+#[test]
+fn lazy_out_of_core_open_defers_lexical_block_checksum_until_query() {
+    let path = test_dir("lazy-lexical-block-fail-closed");
+    let mut index = SearchIndex::open(&path).unwrap();
+    index.upsert(document(0, "team")).unwrap();
+    index.checkpoint().unwrap();
+
+    // Locate the published lexical artifact and corrupt its last byte (inside a
+    // block/payload, keeping the 24-byte header intact).
+    let reader = SearchOutOfCoreReader::open(&path).unwrap();
+    let seg = reader
+        .manifest
+        .segments
+        .first()
+        .expect("manifest has a segment");
+    let lexical_manifest_bytes = fs::read(path.join(&seg.lexical_manifest_file)).unwrap();
+    let lexical_artifact = path.join(crate::lexical_projection::artifact_file(
+        seg.objects.lexical_generation,
+    ));
+    let source_epoch = seg.source_graph_commit_epoch;
+    let documents_digest = seg.documents_digest;
+    drop(reader);
+
+    let mut bytes = fs::read(&lexical_artifact).unwrap();
+    assert!(bytes.len() > 64);
+    let last = bytes.len() - 1;
+    bytes[last] ^= 0xff;
+    fs::write(&lexical_artifact, &bytes).unwrap();
+
+    // Strict open rejects the corrupted lexical artifact immediately.
+    let strict_err = crate::lexical_projection::LexicalProjectionReader::load_manifest_bytes(
+        &path,
+        &lexical_manifest_bytes,
+        source_epoch,
+        crate::lexical_projection::analyzer_digest(&SearchAnalyzerLexicon::default()),
+        documents_digest,
+        crate::lexical_projection::LexicalProjectionConfig::default(),
+    )
+    .unwrap_err();
+    assert!(
+        strict_err.to_string().contains("checksum mismatch"),
+        "unexpected strict error: {strict_err}"
+    );
+
+    // Lazy OutOfCore open succeeds (header+length only), and the first query
+    // touching the corrupted lexical block fails closed with a checksum error.
+    let lazy_reader =
+        SearchOutOfCoreReader::open(&path).expect("lazy OutOfCore open skips full lexical digest");
+    let query_err = lazy_reader
+        .search_with_options("graph", None, SearchMode::Text, options(1, None))
+        .unwrap_err();
+    assert!(
+        query_err.to_string().contains("checksum"),
+        "unexpected query error: {query_err}"
+    );
+    assert_eq!(lazy_reader.posting_cache.snapshot().used_bytes, 0);
+    drop(lazy_reader);
+    fs::remove_dir_all(path).unwrap();
+}
+
+#[cfg(feature = "full-text-search")]
+#[test]
+fn shared_posting_cache_zero_open_io_reuses_across_queries_and_resets_on_refresh() {
+    let path = test_dir("shared_posting_cache_refresh");
+    let mut index = SearchIndex::open(&path).unwrap();
+    for i in 0..12 {
+        index.upsert(document(i, "graph cache doc")).unwrap();
+    }
+    index.checkpoint().unwrap();
+
+    let mut reader = SearchOutOfCoreReader::open(&path).unwrap();
+    // Zero population during cold open().
+    let open_snap = reader.posting_cache.snapshot();
+    assert_eq!(open_snap.entry_count, 0);
+    assert_eq!(open_snap.used_bytes, 0);
+    assert_eq!(open_snap.hits, 0);
+    assert_eq!(open_snap.misses, 0);
+    assert!(
+        open_snap.limit_bytes > 0 && open_snap.limit_bytes <= DEFAULT_SHARED_POSTING_CACHE_BYTES
+    );
+
+    // Query 1 populates the shared cache.
+    let q1 = reader
+        .search_with_options("graph", None, SearchMode::Text, options(5, None))
+        .unwrap();
+    assert!(!q1.result.hits.is_empty());
+    let after_q1 = reader.posting_cache.snapshot();
+    assert!(after_q1.entry_count > 0);
+    assert!(after_q1.used_bytes > 0 && after_q1.used_bytes <= after_q1.limit_bytes);
+    assert!(after_q1.misses > 0);
+
+    // Query 2 reuses verified posting/dictionary blocks across queries.
+    let q2 = reader
+        .search_with_options("graph", None, SearchMode::Text, options(5, None))
+        .unwrap();
+    assert_eq!(
+        q1.result.hits.iter().map(|h| &h.id).collect::<Vec<_>>(),
+        q2.result.hits.iter().map(|h| &h.id).collect::<Vec<_>>()
+    );
+    let after_q2 = reader.posting_cache.snapshot();
+    assert!(
+        after_q2.hits > after_q1.hits,
+        "expected shared cache hit on second query: before={after_q1:?}, after={after_q2:?}"
+    );
+
+    // Publishing a new generation and refreshing resets the generation-scoped cache.
+    index.upsert(document(12, "graph cache refreshed")).unwrap();
+    index.upsert(document(13, "graph cache refreshed")).unwrap();
+    index.checkpoint().unwrap();
+    let refresh = reader.refresh().unwrap();
+    assert!(refresh.generation_changed);
+    let after_refresh = reader.posting_cache.snapshot();
+    assert_eq!(after_refresh.entry_count, 0);
+    assert_eq!(after_refresh.used_bytes, 0);
+    assert_eq!(after_refresh.hits, 0);
+    assert_eq!(after_refresh.misses, 0);
+
+    drop(reader);
+    fs::remove_dir_all(path).unwrap();
 }
