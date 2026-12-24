@@ -1272,11 +1272,13 @@ impl GraphStore {
     ) -> Result<()> {
         let mut node_changes = BTreeMap::<NodeId, Option<NodeRecord>>::new();
         let mut relationship_changes = BTreeMap::<RelId, Option<RelRecord>>::new();
+        let mut unique_hints = OutOfCoreUniqueChangeHints::default();
         self.collect_out_of_core_record_changes(
             catalog,
             ops,
             &mut node_changes,
             &mut relationship_changes,
+            &mut unique_hints,
         )?;
 
         for node in node_changes.values().flatten() {
@@ -1291,9 +1293,16 @@ impl GraphStore {
                 &node_changes,
                 &relationship_changes,
             )?;
+            Ok(())
+        } else {
+            validate_changed_node_uniqueness(self, catalog, &node_changes, &unique_hints)?;
+            validate_changed_relationship_uniqueness(
+                self,
+                catalog,
+                &relationship_changes,
+                &unique_hints,
+            )
         }
-        validate_changed_node_uniqueness(self, catalog, &node_changes)?;
-        validate_changed_relationship_uniqueness(self, catalog, &relationship_changes)
     }
 
     fn validate_out_of_core_ddl_constraints(
@@ -1477,6 +1486,7 @@ impl GraphStore {
         ops: &[WalOp],
         nodes: &mut BTreeMap<NodeId, Option<NodeRecord>>,
         relationships: &mut BTreeMap<RelId, Option<RelRecord>>,
+        unique_hints: &mut OutOfCoreUniqueChangeHints,
     ) -> Result<()> {
         for op in ops {
             match op {
@@ -1490,6 +1500,7 @@ impl GraphStore {
                             "node label '{label}' is missing during out-of-core validation"
                         ))
                     })?;
+                    unique_hints.created_nodes.insert(*id);
                     nodes.insert(
                         *id,
                         Some(NodeRecord {
@@ -1508,6 +1519,18 @@ impl GraphStore {
                         nodes.insert(*id, self.node_owned(*id)?);
                     }
                     if let Some(node) = nodes.get_mut(id).and_then(Option::as_mut) {
+                        if !unique_hints.created_nodes.contains(id)
+                            && catalog
+                                .unique_constraints()
+                                .any(|constraint| constraint.property == *property)
+                        {
+                            unique_hints
+                                .before_node_properties
+                                .entry(*id)
+                                .or_default()
+                                .entry(property.clone())
+                                .or_insert_with(|| node.properties.get(property).cloned());
+                        }
                         node.properties.insert(property.clone(), value.clone());
                     }
                 }
@@ -1526,6 +1549,7 @@ impl GraphStore {
                             "relationship type '{rel_type}' is missing during out-of-core validation"
                         ))
                     })?;
+                    unique_hints.created_relationships.insert(*id);
                     relationships.insert(
                         *id,
                         Some(RelRecord {
@@ -1546,6 +1570,18 @@ impl GraphStore {
                         relationships.insert(*id, self.relationship_owned(*id)?);
                     }
                     if let Some(relationship) = relationships.get_mut(id).and_then(Option::as_mut) {
+                        if !unique_hints.created_relationships.contains(id)
+                            && catalog
+                                .relationship_unique_constraints()
+                                .any(|constraint| constraint.property == *property)
+                        {
+                            unique_hints
+                                .before_relationship_properties
+                                .entry(*id)
+                                .or_default()
+                                .entry(property.clone())
+                                .or_insert_with(|| relationship.properties.get(property).cloned());
+                        }
                         relationship
                             .properties
                             .insert(property.clone(), value.clone());
@@ -1554,9 +1590,13 @@ impl GraphStore {
                 WalOp::DeleteRelationship { id } => {
                     relationships.insert(*id, None);
                 }
-                WalOp::Batch(ops) => {
-                    self.collect_out_of_core_record_changes(catalog, ops, nodes, relationships)?
-                }
+                WalOp::Batch(ops) => self.collect_out_of_core_record_changes(
+                    catalog,
+                    ops,
+                    nodes,
+                    relationships,
+                    unique_hints,
+                )?,
                 _ => {}
             }
         }
