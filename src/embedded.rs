@@ -192,6 +192,12 @@ pub(crate) fn admit_query(
     governor: &RuntimeGovernor,
     request: hawdb_qos::RuntimeWorkRequest,
 ) -> std::result::Result<hawdb_qos::RuntimePermit, EmbeddedQueryError> {
+    // Fit requests exceeding governor capacity (e.g., 200-700 MiB cgroup
+    // limits under default per-request reservations) so HawDBEmbedded and
+    // EmbeddedConcurrent admit idle work and refuse busy work retryably
+    // instead of returning non-retryable `memory_saturated` (#2003).
+    let request =
+        request.fitted_to_memory_capacity(governor.snapshot().limits.memory_capacity_bytes);
     match governor.try_admit(request) {
         Ok(permit) => Ok(permit),
         Err(error) => {
