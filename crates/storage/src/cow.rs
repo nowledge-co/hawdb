@@ -201,7 +201,11 @@ pub trait CowPageWeight {
     fn cow_page_bytes(&self) -> usize;
 
     /// The existing storage-pressure estimate for a graph delta value.
-    /// This is scheduling metadata, not an allocation-capacity bound.
+    /// This is scheduling metadata, not an allocation-capacity bound: for
+    /// graph nodes with non-empty property maps it omits the fixed
+    /// `BTreeMap<String, Value>` leaf-node allocation (632 B on Rust 1.99.1,
+    /// `B = 6`) and `CowMapPage` entry overhead (~872–887 B/node measured in
+    /// #2131 across `64 × 4 KiB`, `64 × tiny`, and `4,096 × tiny`).
     /// Implementations must not panic and must return the same weight until
     /// the value changes through an exclusive mutable borrow. Map mutations
     /// cache this weight; interior changes through a shared borrow are unsupported.

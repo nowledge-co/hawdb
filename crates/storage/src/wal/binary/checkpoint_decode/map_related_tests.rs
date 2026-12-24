@@ -87,7 +87,7 @@ fn entries() -> [WalEntry; 2] {
 #[test]
 fn checkpoint_units_wal_decode_map_memory_one_byte_denial_and_full_same_reservation_retry() {
     let overhead = permit_overhead();
-    let node_bytes = 2 * map_memory::MapMemory::node_bytes() as u64;
+    let node_bytes = map_memory::MapMemory::leaf_node_bytes() as u64;
     let required = node_bytes + CheckpointAllocationOwner::METADATA_BYTES as u64 + 2 * overhead;
     for entry in entries() {
         let bytes = encode_binary_wal_record(&entry, 19).unwrap();

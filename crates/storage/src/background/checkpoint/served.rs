@@ -46,12 +46,25 @@
 //! inventory keeps admitted conservatively after their transient backing was
 //! replaced. None is a round's own buffer or base-building memory: those are
 //! reserved in other stages and stay charged. The release is therefore not
-//! bounded by the delta estimate (`delta_bytes`): with 4 KiB values it was
-//! about 1.9x the estimate, and about 56x for a tail of 4,096 tiny nodes
-//! (19,064,656 B against 339,968 B), the page copies and conservative cells
-//! dominating. That is the charge the tail had before #2124 too; it then
-//! never ended. Open-time WAL recovery replays without a work context, so its
-//! decoded values never enter a decode inventory or this tracker.
+//! bounded by the delta estimate (`delta_bytes`): `delta_bytes` omits the
+//! fixed per-node `BTreeMap<String, Value>` leaf node (`632 B` on Rust 1.99.1,
+//! `B = 6`) and `CowMapPage` entry overhead (`~872–887 B/node` measured across
+//! `64 × 4 KiB`, `64 × tiny`, and `4,096 × tiny`). After #2131 narrowed
+//! `MapMemory` to a single leaf node for `<= 11` properties (`656 B` vs
+//! `2 × 780 = 1,560 B`), `CheckpointAllocationOwner` coalesces to 1 cell
+//! (0 zombies), and measured catch-up charges are:
+//! - `64 × 4 KiB`: `524,432 B` (`2 × 256 KiB` pool chunks) vs `324,144 B`
+//!   post-adopt heap and `267,392 B` `delta_bytes` (`1.96x` delta, `1.62x` heap;
+//!   `buf_B` `362,752 -> 304,896 B`).
+//! - `64 × tiny`: `262,216 B` (`1 × 256 KiB` pool chunk floor) vs `60,256 B`
+//!   post-adopt heap and `3,968 B` `delta_bytes` (`buf_B` `100,352 -> 42,496 B`).
+//! - `4,096 × tiny`: `3,671,024 B` (down from `7,342,048 B` on `ea4561d86` and
+//!   `19,064,656 B` in #2128) vs `3,826,384 B` post-adopt heap and `253,952 B`
+//!   `delta_bytes` (`14.46x` delta, `0.96x` heap; `buf_B`
+//!   `6,422,528 -> 2,719,744 B`).
+//!
+//! Open-time WAL recovery replays without a work context, so its decoded
+//! values never enter a decode inventory or this tracker.
 
 use super::attribution::CheckpointChargeSource;
 use hawdb_core::time::{Duration, Instant};
