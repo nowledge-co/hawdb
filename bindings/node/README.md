@@ -172,4 +172,4 @@ repository release profile for published artifacts), then runs the same installe
 npm, Node 22/24 and Electron/ASAR checks against that artifact. The N-API build
 script and its platform link flags are shared with the Cargo developer path.
 Cargo strict Clippy retains download caching; it is not a second addon producer.
-Native action outputs use the isolated [GCS cache](../../docs/NATIVE_BUILD_CACHE.md).
+Native builds follow the [local execution and dependency cache policy](../../docs/NATIVE_BUILD_CACHE.md).
