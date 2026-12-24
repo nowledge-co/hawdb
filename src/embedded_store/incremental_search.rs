@@ -939,9 +939,12 @@ impl EmbeddedStoreHandle {
         let Some(estimated_bytes) = self.pending_search_overlay_bytes()? else {
             return Ok(None);
         };
-        let maintenance =
-            self.admit_search_projection_maintenance_context(priority, estimated_bytes, task)?;
-        let mut store = self.write_store_with_task(task)?;
+        let (maintenance, mut store) = self.admit_and_write_store_for_maintenance(
+            priority,
+            estimated_bytes,
+            task,
+            "search_delta",
+        )?;
         store.flush_incremental_search_with_permit(maintenance.permit(), task)
     }
 
@@ -1594,24 +1597,9 @@ impl EmbeddedStoreHandle {
     }
 
     /// Admits search projection maintenance under the caller's admission
-    /// policy. The store guard is released before admission, so a waiting
-    /// caller never blocks the writer whose permit it waits for.
-    pub(super) fn admit_search_projection_maintenance_context(
-        &self,
-        priority: RuntimeWorkPriority,
-        input_bytes: usize,
-        task_context: &RuntimeTaskContext,
-    ) -> Result<SearchProjectionMaintenanceAdmission> {
-        self.admit_search_projection_maintenance_labelled(
-            priority,
-            input_bytes,
-            task_context,
-            "search_delta",
-        )
-    }
-
-    /// [`Self::admit_search_projection_maintenance_context`] labelled for
-    /// `active_background_tasks`.
+    /// policy, labelled for `active_background_tasks`. The store guard is
+    /// released before admission, so a waiting caller never blocks the writer
+    /// whose permit it waits for.
     pub(super) fn admit_search_projection_maintenance_labelled(
         &self,
         priority: RuntimeWorkPriority,
@@ -1736,6 +1724,12 @@ impl hawdb_core::RuntimeYieldController for CompactionYieldController {
         self.yields.load(std::sync::atomic::Ordering::Relaxed)
     }
 }
+
+/// How long a search-maintenance caller holding a permit waits for the store
+/// write lock before releasing the permit so queued Background work (such as
+/// the automatic checkpoint owner) can proceed (#2145).
+pub(super) const MAINTENANCE_STORE_LOCK_WAIT: std::time::Duration =
+    std::time::Duration::from_millis(75);
 
 fn admit_search_projection_maintenance_request(
     governor: &RuntimeGovernor,
