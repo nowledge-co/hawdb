@@ -1778,10 +1778,18 @@ fn bind_read_clauses_scoped(
                 });
             }
             ClauseKind::With(projection) | ClauseKind::Return(projection) => {
-                let current = input
-                    .take()
-                    .unwrap_or_else(|| restore_bindings(None, &mut Scope::default()));
                 let with_clause = matches!(clause.kind, ClauseKind::With(_));
+                let current = input.take().unwrap_or_else(|| {
+                    if !with_clause && scope.0.is_empty() {
+                        // Standalone RETURN produces exactly one row (#2151).
+                        LogicalPlan::Unwind {
+                            rows: vec![Value::Null],
+                            variable: String::new(),
+                        }
+                    } else {
+                        restore_bindings(None, &mut Scope::default())
+                    }
+                });
                 let (next, next_scope) =
                     bind_projection(current, &scope, projection, parameters, with_clause)?;
                 input = Some(next);

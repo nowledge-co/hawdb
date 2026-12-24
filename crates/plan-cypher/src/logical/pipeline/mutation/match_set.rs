@@ -218,14 +218,40 @@ pub(super) fn bind_relationship_pipeline(
     {
         return None;
     }
-    let (write, returns) = match tail {
-        [write] => (write, None),
+    let (write, sets, returns) = match tail {
+        [write] => (write, &[][..], None),
         [write, Clause {
             kind: ClauseKind::Return(projection),
             ..
-        }] => (write, Some(projection)),
+        }] => (write, &[][..], Some(projection)),
+        [write, rest @ ..] if matches!(write.kind, ClauseKind::Create(_)) => {
+            let (after_create, returns) = match rest.split_last() {
+                Some((
+                    Clause {
+                        kind: ClauseKind::Return(projection),
+                        ..
+                    },
+                    preceding,
+                )) => (preceding, Some(projection)),
+                _ => (rest, None),
+            };
+            if after_create
+                .iter()
+                .all(|clause| matches!(clause.kind, ClauseKind::Set(_)))
+            {
+                (write, after_create, returns)
+            } else {
+                return None;
+            }
+        }
         _ => return None,
     };
+    let mut post_sets = Vec::new();
+    for clause in sets {
+        if let ClauseKind::Set(items) = &clause.kind {
+            post_sets.extend(items.iter().cloned());
+        }
+    }
     let (pattern, merge, on_create, on_match) = match &write.kind {
         ClauseKind::Create(patterns) => match patterns.as_slice() {
             [pattern] => (pattern, false, &[][..], &[][..]),
@@ -276,6 +302,7 @@ pub(super) fn bind_relationship_pipeline(
             pattern: relationship,
             on_create,
             on_match,
+            post_sets: &post_sets,
         },
         returns,
         parameters,
@@ -314,6 +341,43 @@ struct RelationshipWrite<'a> {
     pattern: &'a hawdb_cypher::RelationshipPattern,
     on_create: &'a [SetProperty],
     on_match: &'a [SetProperty],
+    post_sets: &'a [SetProperty],
+}
+
+/// Binds `MATCH ... CREATE (a)-[r:REL {...}]->(b) SET ... [RETURN ...]` (#2151)
+/// into a single atomic `MatchSet` where the relationship write observes
+/// pre-SET state and post-CREATE assignments run in order afterwards.
+pub(super) fn bind_create_relationship_with_sets(
+    prefix: &[Clause],
+    input: &MutationInput<'_>,
+    pattern: &MatchPattern,
+    post_sets: &[SetProperty],
+    returns: Option<&ProjectionClause>,
+    parameters: &BTreeMap<String, Value>,
+) -> Result<LogicalPlan> {
+    let (relationship, target) = one_hop(pattern, "CREATE")?;
+    let (source, target) = relationship::bound_endpoints(input, &pattern.first, target)?;
+    if relationship
+        .variable
+        .as_deref()
+        .is_some_and(|variable| variable == source.variable || variable == target.variable)
+    {
+        return Err(unsupported("CREATE relationship variable is already bound"));
+    }
+    bind_relationship(
+        prefix,
+        RelationshipWrite {
+            merge: false,
+            source: &source.variable,
+            target: &target.variable,
+            pattern: relationship,
+            on_create: &[],
+            on_match: &[],
+            post_sets,
+        },
+        returns,
+        parameters,
+    )
 }
 
 fn bind_relationship(
@@ -351,12 +415,85 @@ fn bind_relationship(
             parameters,
         )
     };
-    let properties = write
+    let mut properties = write
         .pattern
         .properties
         .iter()
         .map(|(property, value)| Ok((property.clone(), plan_value(value)?)))
         .collect::<Result<Vec<_>>>()?;
+    let mut assignments = Vec::with_capacity(write.post_sets.len());
+    for set in write.post_sets {
+        if !write.merge && write.pattern.variable.as_deref() == Some(set.variable.as_str()) {
+            // Fold SET assignments targeting the newly created relationship into
+            // its creation property map (#2151). Refuse row/graph reads after
+            // an earlier SET so we never silently observe stale pre-SET values.
+            let reads_row_or_graph = match &set.value {
+                SetValueExpression::Value(value) => value.kind.reads_row_binding(),
+                _ => true,
+            };
+            if !assignments.is_empty() && reads_row_or_graph {
+                return Err(unsupported(
+                    "SET on a newly created relationship after another SET cannot read row or graph bindings",
+                ));
+            }
+            let expression = match &set.value {
+                SetValueExpression::Value(value) => row_value_expression(value.clone())?,
+                SetValueExpression::Expression(expression) => expression.clone(),
+                value => fixed_form_expression(value).ok_or_else(|| {
+                    unsupported(
+                        "SET on a newly created relationship cannot read its own properties",
+                    )
+                })?,
+            };
+            let planned =
+                plan_scalar_expression_with_columns(&graph, &values, &expression, parameters)?;
+            if let Some(entry) = properties
+                .iter_mut()
+                .find(|(name, _)| name == &set.property)
+            {
+                entry.1 = planned;
+            } else {
+                properties.push((set.property.clone(), planned));
+            }
+            continue;
+        }
+        if !graph.contains(&set.variable) {
+            return Err(HawDBError::Semantic(format!(
+                "unknown variable '{}' in set item: SET requires a bound node or relationship",
+                set.variable
+            )));
+        }
+        let value = match &set.value {
+            SetValueExpression::Expression(expression) => MatchSetValue::Expression(
+                plan_scalar_expression_with_columns(&graph, &values, expression, parameters)?,
+            ),
+            SetValueExpression::Value(value) if value.kind.reads_row_binding() => {
+                MatchSetValue::Expression(plan_scalar_expression_with_columns(
+                    &graph,
+                    &values,
+                    &row_value_expression(value.clone())?,
+                    parameters,
+                )?)
+            }
+            value => match plan_set_value(set, parameters) {
+                Ok(value) => MatchSetValue::Local(value),
+                Err(error) => {
+                    let expression = fixed_form_expression(value).ok_or(error)?;
+                    MatchSetValue::Expression(plan_scalar_expression_with_columns(
+                        &graph,
+                        &values,
+                        &expression,
+                        parameters,
+                    )?)
+                }
+            },
+        };
+        assignments.push(MatchSetAssignment {
+            variable: set.variable.clone(),
+            property: set.property.clone(),
+            value,
+        });
+    }
     let mut on_create = Vec::with_capacity(write.on_create.len());
     for set in write.on_create {
         if write.pattern.variable.as_deref() != Some(set.variable.as_str()) {
@@ -406,7 +543,7 @@ fn bind_relationship(
     Ok(LogicalPlan::MatchSet(Box::new(MatchSet {
         input,
         bindings,
-        assignments: Vec::new(),
+        assignments,
         relationship: Some(MatchSetRelationship {
             merge: write.merge,
             variable: write.pattern.variable.clone(),

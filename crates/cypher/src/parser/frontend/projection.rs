@@ -340,6 +340,13 @@ impl Transformer<'_> {
                     rest: vec![(ArithmeticOp::Multiply, operand)],
                 }
             }
+            "x_timestamp_value" => {
+                let value =
+                    self.value(self.tree.required(selected, rule_id!("v_value")), depth + 1)?;
+                ReturnExpressionKind::Value(
+                    self.source(selected, ScalarExpressionKind::Value(value)),
+                )
+            }
             "x_scalar" => {
                 if self.subtree_has_aggregate(selected) {
                     return self.return_scalar(selected, depth + 1);

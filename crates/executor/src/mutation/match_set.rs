@@ -237,6 +237,34 @@ pub fn resolve_match_set_with_relationship_merge(
             .find(|(position, _)| plan.bindings[*position].variable == variable)
             .and_then(|(_, entity)| *entity)
     };
+    // When `CREATE ... SET` carries both a relationship write and post-CREATE
+    // assignments (#2151), evaluate the relationship write against pre-SET
+    // state first so clause order and read-your-writes match openCypher.
+    let mut mutations = Vec::new();
+    let mut merge_return_rows: Option<MergeReturnRows> = None;
+    let relationship_first = plan.relationship.is_some() && !plan.assignments.is_empty();
+    let run_relationship = |rows: &mut [InputRow],
+                            records: &BTreeMap<MutationEntity, Loaded>,
+                            charge: &mut QueryMemoryLease,
+                            mutations: &mut Vec<GraphMutation>|
+     -> Result<()> {
+        let Some(relationship) = &plan.relationship else {
+            return Ok(());
+        };
+        for (index, row) in rows.iter_mut().enumerate() {
+            checkpoint(index, task_context)?;
+            if let Some((_, _, mutation)) =
+                relationship_mutation(relationship, row, plan, records, catalog, charge)?
+            {
+                mutations.push(mutation);
+            }
+        }
+        Ok(())
+    };
+    if relationship_first {
+        run_relationship(&mut rows, &records, charge, &mut mutations)?;
+    }
+
     // Entities in first-write order, with their written properties.
     let mut written = Vec::<(MutationEntity, Vec<String>)>::new();
     let mut positions = BTreeMap::<MutationEntity, usize>::new();
@@ -293,9 +321,7 @@ pub fn resolve_match_set_with_relationship_merge(
         }
     }
 
-    let mut mutations = Vec::new();
-    let mut merge_return_rows: Option<MergeReturnRows> = None;
-    if let Some(relationship) = &plan.relationship {
+    if !relationship_first && let Some(relationship) = &plan.relationship {
         let project_merged_rel = plan.returns.is_some()
             && relationship.merge
             && !relationship.on_match.is_empty()
@@ -502,7 +528,11 @@ pub fn resolve_match_set_with_relationship_merge(
         });
     }
     if !updates.is_empty() {
-        mutations.insert(0, GraphMutation::SetEntityProperties(updates));
+        if relationship_first {
+            mutations.push(GraphMutation::SetEntityProperties(updates));
+        } else {
+            mutations.insert(0, GraphMutation::SetEntityProperties(updates));
+        }
     }
     Ok(MatchSetOutcome {
         mutations,
