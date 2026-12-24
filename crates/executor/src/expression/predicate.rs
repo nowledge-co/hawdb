@@ -428,10 +428,11 @@ pub(super) fn predicate_comparison_truth(
     }
 }
 
-/// `<`, `<=`, `>` and `>=`: NULL for a NULL operand and for a pair without
-/// an order (two durations), otherwise HawDB's comparison. Every comparison
-/// form (property, parameter, folded literal or general expression) uses this,
-/// so `NOT` sees the same truth whether or not planning folded the operand.
+/// `<`, `<=`, `>` and `>=`: `NULL` for a `NULL` operand, two durations, or any
+/// cross-type temporal comparison (for example `Int` vs `DateTime` or `Date` vs
+/// `LocalDateTime`), otherwise HawDB's comparison. Every comparison form
+/// (property, parameter, folded literal or general expression) uses this, so
+/// `NOT` sees the same truth whether or not planning folded the operand.
 fn predicate_ordering_truth(
     actual: Option<&Value>,
     op: ComparisonOp,

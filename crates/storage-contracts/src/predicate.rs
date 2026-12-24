@@ -389,6 +389,18 @@ mod tests {
             7,
             &properties
         ));
+        // Cross-type temporal ordering is NULL (and its negation is NULL too).
+        let jan1 = Value::Date(hawdb_core::temporal::parse_date("2026-01-01").unwrap());
+        assert_eq!(truth(&below("n", jan1.clone())), None);
+        assert_eq!(truth(&not(below("n", jan1.clone()))), None);
+        assert_eq!(truth(&below("s", jan1.clone())), None);
+        assert_eq!(
+            truth(&not(PropertyFilter::And(vec![
+                below("n", jan1),
+                below("n", Value::Int(0)),
+            ]))),
+            Some(true)
+        );
         // A missing property or a NULL bound is NULL as well.
         assert_eq!(truth(&not(below("missing", Value::Int(2)))), None);
         assert_eq!(truth(&not(below("n", Value::Null))), None);

@@ -459,11 +459,23 @@ pub fn is_clock_reading_map(value: &Value) -> bool {
         if map.keys().all(|key| key.eq_ignore_ascii_case("timezone")))
 }
 
-/// Whether `<`, `<=`, `>` and `>=` are undefined (NULL) for this pair:
-/// openCypher durations have no order because months and days have no
-/// fixed length. Other incomparable pairs keep HawDB's `false` result.
+/// Whether `<`, `<=`, `>` and `>=` are undefined (`NULL`) for this pair:
+/// openCypher leaves durations and cross-type temporal comparisons (such as
+/// `Int` vs `DateTime`, `Date` vs `LocalDateTime`, or `Date` vs `String`)
+/// unordered, so ordering returns `NULL`. Equality (`=` / `<>`) keeps
+/// openCypher cross-type `false` / `true`. Other non-temporal incomparable
+/// pairs keep HawDB's `false` result.
 pub const fn ordering_is_null(left: &Value, right: &Value) -> bool {
-    matches!((left, right), (Value::Duration(_), Value::Duration(_)))
+    if !is_temporal(left) && !is_temporal(right) {
+        return false;
+    }
+    !matches!(
+        (left, right),
+        (Value::Date(_), Value::Date(_))
+            | (Value::LocalTime(_), Value::LocalTime(_))
+            | (Value::LocalDateTime(_), Value::LocalDateTime(_))
+            | (Value::DateTime(_), Value::DateTime(_))
+    )
 }
 
 /// Orders zoned datetimes by UTC instant, then by offset (east of UTC last),
