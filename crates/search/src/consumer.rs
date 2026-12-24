@@ -736,10 +736,20 @@ impl ConsumerCandidateOutput<'_, '_> {
                 ));
             }
             if length > self.remaining_bytes {
-                return Err(HawDBError::Storage(format!(
-                    "consumer candidate artifact requires {length} bytes, exceeding remaining {}",
-                    self.remaining_bytes
-                )));
+                return Err(crate::build_control::ConfiguredBudgetRefusal {
+                    resource: hawdb_core::ResourceBudgetKind::SpillBytes,
+                    scope: hawdb_core::ResourceBudgetScope::Operator,
+                    owner: "consumer candidate artifact",
+                    requested: length,
+                    used: 0,
+                    budget: self.remaining_bytes,
+                    budget_option: "ConsumerCandidateSession.remaining_bytes",
+                    message: format!(
+                        "consumer candidate artifact requires {length} bytes, exceeding remaining {}",
+                        self.remaining_bytes
+                    ),
+                }
+                .into_error());
             }
             let mut hasher = ObjectReferenceWriter::new(ObjectKind::CheckpointArtifact, 1, length)
                 .map_err(|error| HawDBError::StorageIntegrity(error.to_string()))?;
@@ -840,10 +850,20 @@ impl ConsumerCandidateOutput<'_, '_> {
         let length = input.encoded_len(limits, &self.task)?;
         let length_u64 = length as u64;
         if length_u64 > self.remaining_bytes {
-            return Err(HawDBError::Storage(format!(
-                "consumer generation metadata requires {length_u64} bytes, exceeding remaining {}",
-                self.remaining_bytes
-            )));
+            return Err(crate::build_control::ConfiguredBudgetRefusal {
+                resource: hawdb_core::ResourceBudgetKind::SpillBytes,
+                scope: hawdb_core::ResourceBudgetScope::Operator,
+                owner: "consumer generation metadata",
+                requested: length_u64,
+                used: 0,
+                budget: self.remaining_bytes,
+                budget_option: "ConsumerCandidateSession.remaining_bytes",
+                message: format!(
+                    "consumer generation metadata requires {length_u64} bytes, exceeding remaining {}",
+                    self.remaining_bytes
+                ),
+            }
+            .into_error());
         }
         let _frame = self.memory.spool.reserve(length)?;
         let _scratch = self.memory.spool.reserve(SPOOL_BUFFER_BYTES)?;

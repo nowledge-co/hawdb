@@ -87,9 +87,17 @@ pub(crate) fn prepare<'a, T: Serialize>(
     task.map_or(Ok(()), checkpoint)?;
     let length = measure.length;
     if length > max_bytes {
-        return Err(HawDBError::Storage(format!(
-            "{name} requires {length} bytes, exceeding {max_bytes}"
-        )));
+        return Err(crate::build_control::ConfiguredBudgetRefusal {
+            resource: hawdb_core::ResourceBudgetKind::MemoryBytes,
+            scope: hawdb_core::ResourceBudgetScope::Operator,
+            owner: name,
+            requested: length,
+            used: 0,
+            budget: max_bytes,
+            budget_option: "max_manifest_bytes",
+            message: format!("{name} requires {length} bytes, exceeding {max_bytes}"),
+        }
+        .into_error());
     }
     let length = usize::try_from(length)
         .map_err(|_| HawDBError::Storage(format!("{name} length exceeds usize")))?;
