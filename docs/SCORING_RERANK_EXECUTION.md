@@ -75,13 +75,42 @@ Programs validate the legacy specification and explicitly declare composition:
   `Neutral` uses zero for missing sum terms and one for missing product terms
   or decay factors. These are explicit request choices, with distinct shapes.
 
-Timestamp properties accept only a nonnegative `Value::Int` representing epoch
-milliseconds. Floats, strings, negative integers and NULL count as missing.
-Future timestamps have age zero. Under `Neutral`, a missing or invalid timestamp
-has decay factor one and may outrank a valid recent timestamp; hosts must choose
-this policy deliberately. `Reject` fails the entire scored request when any
-candidate lacks a declared signal, including an OPTIONAL NULL candidate. It
-does not discard that row, rank it last, or publish a partial ranking.
+Timestamp properties accept native `Value::DateTime` (UTC instant),
+`Value::LocalDateTime` (assumed UTC), and `Value::Date` (`00:00:00Z`), plus
+`Value::Int` epoch values. Without an explicit unit override, `Value::Int`
+keeps the legacy nonnegative epoch-millisecond contract (negative integers
+count as missing). Configuring
+`ScoringProgram::with_int_timestamp_unit(property, TimestampIntUnit)` accepts
+signed `Millis`, `Seconds` (checked multiply), or `Nanos` (Euclidean floor to
+milliseconds); pre-1970 instants decay monotonically using widened `i128` age
+arithmetic. Floats, strings, `LocalTime`, `Duration`, overflow, and NULL count
+as missing. Future timestamps have age zero. Under `Neutral`, a missing or
+invalid timestamp has decay factor one and may outrank a valid recent
+timestamp; hosts must choose this policy deliberately. `Reject` fails the
+entire scored request when any candidate lacks a declared signal, including
+an OPTIONAL NULL candidate. It does not discard that row, rank it last, or
+publish a partial ranking.
+
+`ScoringProgram` also supports additive read-time extensions validated with
+`ScoringProgramBuildError`:
+
+- `with_term_transform(term_index, TermTransform)` applies `Identity`, `Log1p`
+  (`ln_1p`, failing with `NonFiniteScore` on negative/non-finite inputs),
+  `Saturating { pivot }` (`x / (x + pivot)` with overflow rejection), or
+  `Clamp { min, max }` before term weighting/exponentiation. Explicit
+  non-`Identity` transforms distinguish absent values from present non-finite
+  inputs (failing with `NonFiniteScore` under both `Neutral` and `Reject`,
+  while keeping `Reject`'s `MissingFeature`-before-`NonFiniteScore` precedence
+  for independent missing features); untransformed terms (including `Identity`)
+  preserve legacy missing handling for non-finite inputs.
+- `with_decay_stability(decay_index, StabilityModulator)` modulates a decay
+  term's half-life via
+  `base_half_life * (1.0 + gain * transform(prop)).clamp(min_scale, max_scale)`.
+  A missing stability property fails under `Reject` and falls back to scale
+  `1.0` (while reporting the missing feature) under `Neutral`. Non-finite
+  stability values, domain errors from `transform`, overflow in
+  `1.0 + gain * transform(prop)`, and non-positive or non-finite
+  `effective_half_life` fail closed with `NonFiniteScore`.
 
 Equal combined scores retain candidate arrival order in resident and spilled
 execution. Reproducibility across executions requires a total upstream
@@ -107,8 +136,12 @@ anchor captured before parsing/planning, or the host's explicit
 `with_reference_time_millis` input. Zero K retains its no-source-read behavior.
 
 The real plan-cache key includes the typed ordered program shape, composition,
-missing policy, input score-column name, final K and candidate-window policy.
-Coefficients, half-lives, floors and reference time are execution values.
+missing policy, input score-column name, final K, candidate-window policy,
+per-property `TimestampIntUnit` overrides, `TermTransform` kinds, and
+stability-modulator `(decay_index, stability_property, transform_kind)` entries.
+Transform/modulator coefficients (`pivot`, `min`, `max`, `gain`, `min_scale`,
+`max_scale`), term weights, half-lives, floors and reference time are execution
+values excluded from `ScoringProgramShape`.
 Cached physical templates hold neutral coefficients and a zero time anchor;
 both hits and misses validate the structure and rebind the current program
 and anchor. Query parameter and access-scope binding descend through scoring.

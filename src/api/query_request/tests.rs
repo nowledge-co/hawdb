@@ -597,3 +597,270 @@ fn session_explain_analyze_zero_row_setting_is_unlimited() {
 fn session_explain_analyze_respects_final_report_payload() {
     assert_session_explain_report_limit(true, true);
 }
+
+#[test]
+fn ordinary_scoring_supports_native_temporals_transforms_stability_and_cache_rebind() {
+    use crate::{StabilityModulator, TermTransform, TimestampIntUnit};
+
+    let mut database = Database::new();
+    for statement in [
+        "CREATE (:Memory {id: 'stable', seed: 1.0, hits: 100, created: datetime('2026-01-01T00:00:00Z'), created_sec: 1767225600, created_ns: 1767225600000000000})",
+        "CREATE (:Memory {id: 'volatile', seed: 1.0, hits: 0, created: datetime('2026-01-01T00:00:00Z'), created_sec: 1767225600, created_ns: 1767225600000000000})",
+        "CREATE (:Memory {id: 'local_dt', seed: 1.0, hits: 0, created: localdatetime('2026-01-01T00:00:00'), created_sec: 1767225600, created_ns: 1767225600000000000})",
+        "CREATE (:Memory {id: 'date_only', seed: 1.0, hits: 0, created: date('2026-01-01'), created_sec: 1767225600, created_ns: 1767225600000000000})",
+    ] {
+        database.query(statement).unwrap();
+    }
+    let ref_dt = hawdb_core::temporal::parse_datetime("2026-01-02T00:00:00Z").unwrap();
+    let ref_ms = (ref_dt.unix_timestamp_nanos().div_euclid(1_000_000)) as u64;
+    let query = "MATCH (m:Memory) RETURN m.id AS id, m.seed AS score, m.hits AS hits, m.created AS created, m.created_sec AS created_sec, m.created_ns AS created_ns ORDER BY id";
+
+    let build = |pivot: f64, gain: f64, min_scale: f64, max_scale: f64| {
+        ScoringRequest::new(
+            ScoringProgram::new(
+                ScoringCombination::WeightedSum,
+                MissingScoringFeature::Reject,
+                ScoringSpec {
+                    terms: vec![ScoringTerm {
+                        weight: 1.0,
+                        feature: ScoreFeature::SearchScore,
+                    }],
+                    decay: vec![DecayTerm {
+                        feature: ScoreFeature::TimestampProperty("created".into()),
+                        half_life: 86_400.0,
+                        min_factor: 0.0,
+                    }],
+                },
+            )
+            .unwrap()
+            .with_term_transform(0, TermTransform::Saturating { pivot })
+            .unwrap()
+            .with_decay_stability(
+                0,
+                StabilityModulator {
+                    stability_property: "hits".into(),
+                    transform: TermTransform::Log1p,
+                    gain,
+                    min_scale,
+                    max_scale,
+                },
+            )
+            .unwrap(),
+            "score",
+            4,
+        )
+        .unwrap()
+        .with_reference_time_millis(ref_ms)
+    };
+
+    let score_of = |row: &crate::QueryRow| match row.get(SCORING_RERANK_SCORE_COLUMN) {
+        Some(Value::Float(score)) => *score,
+        other => panic!("expected float score, got {other:?}"),
+    };
+    let expected_first_stable =
+        (1.0 / (1.0 + 1.0)) * 0.5_f64.powf(1.0 / (1.0 + 1.0 * 100.0_f64.ln_1p()).clamp(0.5, 4.0));
+    let expected_first_unboosted = 0.5 * 0.5_f64;
+
+    let first = build(1.0, 1.0, 0.5, 4.0);
+    let before = database.plan_cache_stats().unwrap();
+    let output = database
+        .query_request(QueryRequest::new(query).with_scoring(&first))
+        .unwrap();
+    assert_eq!(output.rows.len(), 4);
+    assert_eq!(
+        output.rows[0].get("id"),
+        Some(&Value::String("stable".into()))
+    );
+    assert_eq!(
+        score_of(&output.rows[0]).to_bits(),
+        expected_first_stable.to_bits()
+    );
+    // DateTime, LocalDateTime, and Date at 2026-01-01T00:00:00Z with hits=0 all age by exactly 1 day.
+    for row_index in 1..output.rows.len() {
+        assert_eq!(
+            score_of(&output.rows[row_index]).to_bits(),
+            expected_first_unboosted.to_bits()
+        );
+    }
+    let after_first = database.plan_cache_stats().unwrap();
+    assert_eq!(after_first.misses, before.misses + 1);
+
+    // Changing only coefficients hits the Database plan cache and updates EXPLAIN output.
+    let rebound = build(3.0, 2.0, 0.25, 8.0);
+    let expected_rebound_stable =
+        (1.0 / (1.0 + 3.0)) * 0.5_f64.powf(1.0 / (1.0 + 2.0 * 100.0_f64.ln_1p()).clamp(0.25, 8.0));
+    let db_rebound = database
+        .query_request(QueryRequest::new(query).with_scoring(&rebound))
+        .unwrap();
+    assert_eq!(
+        db_rebound.rows[0].get("id"),
+        Some(&Value::String("stable".into()))
+    );
+    assert_eq!(
+        score_of(&db_rebound.rows[0]).to_bits(),
+        expected_rebound_stable.to_bits()
+    );
+    let after_rebound = database.plan_cache_stats().unwrap();
+    assert_eq!(after_rebound.hits, after_first.hits + 1);
+
+    // Snapshot uses its own plan cache and produces bit-identical rebound scores.
+    let mut snapshot = database.begin_read_transaction().unwrap();
+    let snap_before = snapshot.plan_cache_stats();
+    let snap_out = snapshot
+        .query_request(QueryRequest::new(query).with_scoring(&rebound))
+        .unwrap();
+    assert_eq!(
+        score_of(&snap_out.rows[0]).to_bits(),
+        expected_rebound_stable.to_bits()
+    );
+    assert_eq!(snapshot.plan_cache_stats().misses, snap_before.misses + 1);
+    drop(snapshot);
+
+    let explain = database
+        .query_request(QueryRequest::new(&format!("EXPLAIN {query}")).with_scoring(&rebound))
+        .unwrap();
+    let rendered = format!("{:?}", explain.rows[0]);
+    assert!(rendered.contains("pivot: 3.0"), "{rendered}");
+    assert!(rendered.contains("gain: 2.0"), "{rendered}");
+
+    // Changing transform kind misses the plan cache and changes the exact score.
+    let log_kind = ScoringRequest::new(
+        ScoringProgram::new(
+            ScoringCombination::WeightedSum,
+            MissingScoringFeature::Reject,
+            ScoringSpec {
+                terms: vec![ScoringTerm {
+                    weight: 1.0,
+                    feature: ScoreFeature::SearchScore,
+                }],
+                decay: vec![DecayTerm {
+                    feature: ScoreFeature::TimestampProperty("created".into()),
+                    half_life: 86_400.0,
+                    min_factor: 0.0,
+                }],
+            },
+        )
+        .unwrap()
+        .with_term_transform(0, TermTransform::Log1p)
+        .unwrap()
+        .with_decay_stability(
+            0,
+            StabilityModulator {
+                stability_property: "hits".into(),
+                transform: TermTransform::Log1p,
+                gain: 1.0,
+                min_scale: 0.5,
+                max_scale: 4.0,
+            },
+        )
+        .unwrap(),
+        "score",
+        4,
+    )
+    .unwrap()
+    .with_reference_time_millis(ref_ms);
+    let before_kind = database.plan_cache_stats().unwrap();
+    let log_out = database
+        .query_request(QueryRequest::new(query).with_scoring(&log_kind))
+        .unwrap();
+    let expected_log_stable =
+        1.0_f64.ln_1p() * 0.5_f64.powf(1.0 / (1.0 + 1.0 * 100.0_f64.ln_1p()).clamp(0.5, 4.0));
+    assert_eq!(
+        score_of(&log_out.rows[0]).to_bits(),
+        expected_log_stable.to_bits()
+    );
+    let after_kind = database.plan_cache_stats().unwrap();
+    assert_eq!(after_kind.misses, before_kind.misses + 1);
+
+    let unit_sec = ScoringRequest::new(
+        ScoringProgram::new(
+            ScoringCombination::WeightedSum,
+            MissingScoringFeature::Reject,
+            ScoringSpec {
+                terms: vec![ScoringTerm {
+                    weight: 1.0,
+                    feature: ScoreFeature::SearchScore,
+                }],
+                decay: vec![DecayTerm {
+                    feature: ScoreFeature::TimestampProperty("created_sec".into()),
+                    half_life: 86_400.0,
+                    min_factor: 0.0,
+                }],
+            },
+        )
+        .unwrap()
+        .with_int_timestamp_unit("created_sec", TimestampIntUnit::Seconds)
+        .unwrap(),
+        "score",
+        4,
+    )
+    .unwrap()
+    .with_reference_time_millis(ref_ms);
+    let sec_out = database
+        .query_request(QueryRequest::new(query).with_scoring(&unit_sec))
+        .unwrap();
+    let after_sec = database.plan_cache_stats().unwrap();
+    assert_eq!(after_sec.misses, after_kind.misses + 1);
+    assert_eq!(score_of(&sec_out.rows[0]).to_bits(), 0.5_f64.to_bits());
+
+    // Changing only the integer unit on the same property must miss the plan cache.
+    let same_prop_millis = ScoringRequest::new(
+        ScoringProgram::new(
+            ScoringCombination::WeightedSum,
+            MissingScoringFeature::Reject,
+            ScoringSpec {
+                terms: vec![ScoringTerm {
+                    weight: 1.0,
+                    feature: ScoreFeature::SearchScore,
+                }],
+                decay: vec![DecayTerm {
+                    feature: ScoreFeature::TimestampProperty("created_sec".into()),
+                    half_life: 86_400.0,
+                    min_factor: 0.0,
+                }],
+            },
+        )
+        .unwrap()
+        .with_int_timestamp_unit("created_sec", TimestampIntUnit::Millis)
+        .unwrap(),
+        "score",
+        4,
+    )
+    .unwrap()
+    .with_reference_time_millis(ref_ms);
+    let millis_out = database
+        .query_request(QueryRequest::new(query).with_scoring(&same_prop_millis))
+        .unwrap();
+    let after_millis = database.plan_cache_stats().unwrap();
+    assert_eq!(after_millis.misses, after_sec.misses + 1);
+    assert!(score_of(&millis_out.rows[0]) < 0.01);
+
+    let unit_ns = ScoringRequest::new(
+        ScoringProgram::new(
+            ScoringCombination::WeightedSum,
+            MissingScoringFeature::Reject,
+            ScoringSpec {
+                terms: vec![ScoringTerm {
+                    weight: 1.0,
+                    feature: ScoreFeature::SearchScore,
+                }],
+                decay: vec![DecayTerm {
+                    feature: ScoreFeature::TimestampProperty("created_ns".into()),
+                    half_life: 86_400.0,
+                    min_factor: 0.0,
+                }],
+            },
+        )
+        .unwrap()
+        .with_int_timestamp_unit("created_ns", TimestampIntUnit::Nanos)
+        .unwrap(),
+        "score",
+        4,
+    )
+    .unwrap()
+    .with_reference_time_millis(ref_ms);
+    let ns_out = database
+        .query_request(QueryRequest::new(query).with_scoring(&unit_ns))
+        .unwrap();
+    assert_eq!(score_of(&ns_out.rows[0]).to_bits(), 0.5_f64.to_bits());
+}

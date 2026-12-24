@@ -7,7 +7,7 @@ use super::*;
 use crate::api::query_request::ScoringRequest;
 use hawdb_core::graph_rag::{
     DecayTerm, MissingScoringFeature, ScoreFeature, ScoringCombination, ScoringProgram,
-    ScoringSpec, ScoringTerm,
+    ScoringSpec, ScoringTerm, StabilityModulator, TermTransform, TimestampIntUnit,
 };
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
@@ -144,6 +144,53 @@ fn cached(
     trace.warnings.reserve(32);
     trace.warnings.push("retention probe".repeat(32));
     trace.decisions.reserve(128);
+    let scoring_request = ScoringRequest::new(
+        ScoringProgram::new(
+            ScoringCombination::WeightedSum,
+            MissingScoringFeature::Reject,
+            ScoringSpec {
+                terms: vec![ScoringTerm {
+                    weight: 1.0,
+                    feature: ScoreFeature::NodeProperty("importance".repeat(32)),
+                }],
+                decay: vec![DecayTerm {
+                    feature: ScoreFeature::TimestampProperty("updated_at".repeat(32)),
+                    half_life: 1000.0,
+                    min_factor: 0.1,
+                }],
+            },
+        )
+        .unwrap()
+        .with_int_timestamp_unit("updated_at".repeat(32), TimestampIntUnit::Seconds)
+        .unwrap()
+        .with_term_transform(0, TermTransform::Saturating { pivot: 2.0 })
+        .unwrap()
+        .with_decay_stability(
+            0,
+            StabilityModulator {
+                stability_property: "stability".repeat(32),
+                transform: TermTransform::Log1p,
+                gain: 1.5,
+                min_scale: 0.5,
+                max_scale: 4.0,
+            },
+        )
+        .unwrap(),
+        "score".repeat(32),
+        20,
+    )
+    .unwrap()
+    .with_graph_seed_input("seed".repeat(16), "candidate".repeat(16))
+    .unwrap()
+    .with_reference_time_millis(0);
+    let physical_template = hawdb_plan_cypher::PhysicalPlan::ScoringProgramExec {
+        score_column: "score".repeat(32),
+        seed_graph_input: None,
+        program: scoring_request.program().neutral_template(),
+        reference_time_millis: 0,
+        limit: 20,
+        input: Box::new(physical_template),
+    };
     let key = PlanCacheKey {
         normalized_query: query.to_owned(),
         statistics_values: BTreeMap::from([(
@@ -179,34 +226,7 @@ fn cached(
             visibility_property: "visibility".repeat(16),
             visibility_value_count: 4,
         }),
-        scoring: Some(
-            ScoringRequest::new(
-                ScoringProgram::new(
-                    ScoringCombination::WeightedSum,
-                    MissingScoringFeature::Reject,
-                    ScoringSpec {
-                        terms: vec![ScoringTerm {
-                            weight: 1.0,
-                            feature: ScoreFeature::NodeProperty("importance".repeat(32)),
-                        }],
-                        decay: vec![DecayTerm {
-                            feature: ScoreFeature::TimestampProperty("updated_at".repeat(32)),
-                            half_life: 1000.0,
-                            min_factor: 0.1,
-                        }],
-                    },
-                )
-                .unwrap(),
-                "score".repeat(32),
-                20,
-            )
-            .unwrap()
-            .with_graph_seed_input("seed".repeat(16), "candidate".repeat(16))
-            .unwrap()
-            .with_reference_time_millis(0)
-            .bind()
-            .cache_key(),
-        ),
+        scoring: Some(scoring_request.bind().cache_key()),
         point_statistics: Some(PointStatisticsKey {
             label: "Memory".into(),
             property: "id".repeat(32),
