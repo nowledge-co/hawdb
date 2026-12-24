@@ -383,7 +383,7 @@ impl<'a> CheckpointBlockPayload<'a> {
         let frames = &payload[..frames_end];
         let index_trailer = &payload[frames_end..];
         let mut offset = 0usize;
-        let mut previous_key = None;
+        let mut previous_key: Option<u64> = None;
         for record_index in 0..declared_record_count {
             if record_index > 0 && record_index.is_multiple_of(SEGMENT_OFFSET_INDEX_STRIDE) {
                 let slot = ((record_index / SEGMENT_OFFSET_INDEX_STRIDE) - 1) as usize;
