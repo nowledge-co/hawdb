@@ -1415,6 +1415,7 @@ struct MutationBatchStaging<F> {
     // stay stable. Mixed writes may update/delete them and keep the scan.
     index_pending_merges: bool,
     pending_merge_index: std::collections::HashMap<(NodeId, NodeId, RelTypeId), Vec<usize>>,
+    committed_relationship_properties: BTreeMap<RelId, BTreeMap<String, Value>>,
     limits: MutationLimits,
 }
 
@@ -1444,6 +1445,7 @@ impl<F: FnMut() -> hawdb_core::temporal::PlainDateTime> MutationBatchStaging<F> 
             defaults_declared,
             index_pending_merges,
             pending_merge_index: std::collections::HashMap::new(),
+            committed_relationship_properties: BTreeMap::new(),
             limits,
         }
     }
@@ -3008,50 +3010,67 @@ impl<F: FnMut() -> hawdb_core::temporal::PlainDateTime> MutationBatchStaging<F> 
         )?;
         for source in sources {
             for target in &targets {
-                let current = store.find_relationship_by_property_subset(
+                let current = store.find_relationships_by_property_subset(
                     source,
                     *target,
                     rel_type_id,
                     &request.rel_match_properties,
+                    &self.committed_relationship_properties,
                 )?;
-                let pending = if current.is_some() {
-                    None
-                } else if self.index_pending_merges {
+                let pending = if self.index_pending_merges {
                     self.pending_merge_index
                         .get(&(source, *target, rel_type_id))
-                        .and_then(|indices| {
-                            indices.iter().find_map(|index| {
-                                let (id, _, _, _, properties) = &self.pending_relationships[*index];
-                                properties_contain_all(properties, &request.rel_match_properties)
+                        .map(|indices| {
+                            indices
+                                .iter()
+                                .filter_map(|index| {
+                                    let (id, _, _, _, properties) =
+                                        &self.pending_relationships[*index];
+                                    properties_contain_all(
+                                        properties,
+                                        &request.rel_match_properties,
+                                    )
                                     .then_some(*id)
-                            })
+                                })
+                                .collect::<Vec<_>>()
                         })
+                        .unwrap_or_default()
                 } else {
-                    self.find_pending_relationship_subset(
+                    self.find_pending_relationships_subset(
                         source,
                         *target,
                         rel_type_id,
                         &request.rel_match_properties,
                     )
                 };
-                if let Some(relationship) = current.or(pending) {
-                    if !request.on_match_assignments.is_empty() {
-                        apply_relationship_on_match_assignments(
-                            store,
-                            &mut self.ops,
-                            &mut self.pending_relationships,
-                            relationship,
-                            current.is_some(),
-                            &request.on_match_assignments,
+                if !current.is_empty() || !pending.is_empty() {
+                    let matched = current
+                        .into_iter()
+                        .map(|id| (id, true))
+                        .chain(pending.into_iter().map(|id| (id, false)));
+                    for (relationship, committed) in matched {
+                        ensure_additional_mutation_limits(
+                            self.ops.len(),
+                            self.rows.len(),
+                            request.on_match_assignments.len(),
+                            1,
                             self.limits,
                         )?;
+                        if !request.on_match_assignments.is_empty() {
+                            self.apply_relationship_on_match_assignments(
+                                store,
+                                relationship,
+                                committed,
+                                &request.on_match_assignments,
+                            )?;
+                        }
+                        self.rows.push(BTreeMap::from([
+                            ("source_node_id".to_string(), Value::Int(source.0 as i64)),
+                            ("target_node_id".to_string(), Value::Int(target.0 as i64)),
+                            ("rel_id".to_string(), Value::Int(relationship.0 as i64)),
+                            ("created".to_string(), Value::Bool(false)),
+                        ]));
                     }
-                    self.rows.push(BTreeMap::from([
-                        ("source_node_id".to_string(), Value::Int(source.0 as i64)),
-                        ("target_node_id".to_string(), Value::Int(target.0 as i64)),
-                        ("rel_id".to_string(), Value::Int(relationship.0 as i64)),
-                        ("created".to_string(), Value::Bool(false)),
-                    ]));
                     continue;
                 }
                 let relationship = RelId(self.next_rel_id);
@@ -3059,6 +3078,14 @@ impl<F: FnMut() -> hawdb_core::temporal::PlainDateTime> MutationBatchStaging<F> 
                 let mut properties = request.rel_match_properties.clone();
                 for (property, value) in &request.on_create_properties {
                     properties.insert(property.clone(), value.clone());
+                }
+                if self.defaults_declared {
+                    self.working_catalog.fill_creation_defaults(
+                        TableKind::Relationship,
+                        &request.rel_type,
+                        &mut properties,
+                        &mut self.creation_clock,
+                    );
                 }
                 self.ops.push_create(
                     WalOp::CreateRelationship {
@@ -3460,54 +3487,88 @@ impl<F: FnMut() -> hawdb_core::temporal::PlainDateTime> MutationBatchStaging<F> 
             )
             .map(|(id, _, _, _, _)| *id)
     }
-}
 
-/// Applies relationship `ON MATCH SET` items, in order, to a relationship a
-/// MERGE found: committed relationships receive property operations,
-/// relationships created earlier in this batch are updated in place.
-fn apply_relationship_on_match_assignments(
-    store: &GraphStore,
-    ops: &mut CountedOps,
-    pending_relationships: &mut [PendingRelationship],
-    relationship: RelId,
-    committed: bool,
-    assignments: &[NodeSetAssignment],
-    limits: MutationLimits,
-) -> Result<()> {
-    ensure_additional_mutation_limits(ops.len(), 0, assignments.len(), 0, limits)?;
-    if committed {
-        let mut properties = store
-            .relationship_owned(relationship)?
-            .ok_or_else(|| {
-                HawDBError::Storage(format!("merged relationship {} is missing", relationship.0))
-            })?
-            .properties;
-        for assignment in assignments {
-            let value = evaluate_node_set_value(&properties, assignment)?;
-            properties.insert(assignment.property.clone(), value.clone());
-            ops.push(WalOp::SetRelationshipProperty {
-                id: relationship,
-                property: assignment.property.clone(),
-                value,
-            });
+    fn find_pending_relationships_subset(
+        &self,
+        source: NodeId,
+        target: NodeId,
+        rel_type_id: RelTypeId,
+        match_properties: &BTreeMap<String, Value>,
+    ) -> Vec<RelId> {
+        self.pending_relationships
+            .iter()
+            .filter_map(
+                |(id, pending_source, pending_target, pending_type, properties)| {
+                    (*pending_source == source
+                        && *pending_target == target
+                        && *pending_type == rel_type_id
+                        && properties_contain_all(properties, match_properties))
+                    .then_some(*id)
+                },
+            )
+            .collect()
+    }
+
+    /// Applies relationship `ON MATCH SET` items, in order, to a relationship a
+    /// MERGE found: committed relationships receive property operations,
+    /// relationships created earlier in this batch are updated in place.
+    fn apply_relationship_on_match_assignments(
+        &mut self,
+        store: &GraphStore,
+        relationship: RelId,
+        committed: bool,
+        assignments: &[NodeSetAssignment],
+    ) -> Result<()> {
+        ensure_additional_mutation_limits(self.ops.len(), 0, assignments.len(), 0, self.limits)?;
+        if committed {
+            let properties = match self.committed_relationship_properties.entry(relationship) {
+                std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
+                std::collections::btree_map::Entry::Vacant(entry) => {
+                    let properties = store
+                        .relationship_owned(relationship)?
+                        .ok_or_else(|| {
+                            HawDBError::Storage(format!(
+                                "merged relationship {} is missing",
+                                relationship.0
+                            ))
+                        })?
+                        .properties;
+                    entry.insert(properties)
+                }
+            };
+            for assignment in assignments {
+                let value = evaluate_node_set_value(properties, assignment)?;
+                properties.insert(assignment.property.clone(), value.clone());
+                self.ops.push(WalOp::SetRelationshipProperty {
+                    id: relationship,
+                    property: assignment.property.clone(),
+                    value,
+                });
+            }
+            return Ok(());
         }
-        return Ok(());
+        let (_, _, _, _, properties) = self
+            .pending_relationships
+            .iter_mut()
+            .find(|(id, ..)| *id == relationship)
+            .ok_or_else(|| {
+                HawDBError::Storage(format!(
+                    "pending merged relationship {} is missing",
+                    relationship.0
+                ))
+            })?;
+        for assignment in assignments {
+            let value = evaluate_node_set_value(properties, assignment)?;
+            properties.insert(assignment.property.clone(), value.clone());
+            apply_pending_relationship_property(
+                &mut self.ops,
+                relationship,
+                &assignment.property,
+                value,
+            );
+        }
+        Ok(())
     }
-    let (_, _, _, _, properties) = pending_relationships
-        .iter_mut()
-        .find(|(id, ..)| *id == relationship)
-        .ok_or_else(|| {
-            HawDBError::Storage(format!(
-                "pending merged relationship {} is missing",
-                relationship.0
-            ))
-        })?;
-    for assignment in assignments {
-        let value = evaluate_node_set_value(properties, assignment)?;
-        properties.insert(assignment.property.clone(), value.clone());
-        apply_pending_relationship_property(ops, relationship, &assignment.property, value);
-    }
-    Ok(())
 }
 
 fn transaction_conflict_error(read_epoch: u64, conflict: VersionConflict) -> HawDBError {

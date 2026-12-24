@@ -1331,6 +1331,8 @@ pub trait InternalGraphEngine {
 
     fn relationship_owned(&self, id: RelId) -> Result<Option<RelRecord>>;
 
+    fn next_rel_id(&self) -> u64;
+
     fn adjacency_group_stats(
         &self,
         node_id: NodeId,
@@ -1384,6 +1386,10 @@ impl InternalGraphEngine for GraphStore {
 
     fn relationship_owned(&self, id: RelId) -> Result<Option<RelRecord>> {
         GraphStore::relationship_owned(self, id)
+    }
+
+    fn next_rel_id(&self) -> u64 {
+        self.next_rel_id
     }
 
     fn adjacency_group_stats(
@@ -1647,6 +1653,11 @@ impl GraphMutationTransaction {
         self.store = savepoint.store;
         self.ops.truncate(savepoint.op_len);
         self.rows.truncate(savepoint.row_len);
+    }
+
+    #[doc(hidden)]
+    pub fn creation_clock(&self) -> hawdb_core::temporal::PlainDateTime {
+        self.creation_clock
     }
 
     #[doc(hidden)]

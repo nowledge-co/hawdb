@@ -401,12 +401,14 @@ pub(super) fn execute_graph_transaction_plan(
                     parameters,
                     transaction.catalog(),
                     transaction.store(),
+                    Some(transaction.creation_clock()),
                     mutation_limits,
                     hawdb_executor::result_delivery::OutputLimits::default(),
                     &runtime.config.execution_memory,
                     task_context,
                 )?;
                 let mut committed = executor::QueryCounters::default();
+                let mut returned_rows = std::mem::take(&mut outcome.rows);
                 let mutations = std::mem::take(&mut outcome.mutations);
                 if !mutations.is_empty() {
                     let summary = if is_mutation_return {
@@ -417,12 +419,15 @@ pub(super) fn execute_graph_transaction_plan(
                         transaction
                             .stage_mutations_without_commit_rows(mutations, staging_limits)?
                     } else {
-                        transaction.stage_mutations_with_limits(mutations, mutation_limits)?
+                        let summary =
+                            transaction.stage_mutations_with_limits(mutations, mutation_limits)?;
+                        returned_rows = summary.rows.clone();
+                        summary
                     };
                     committed = summary.counters;
                 }
                 let counters = outcome.counters(committed);
-                return finish(transaction, outcome.rows, counters);
+                return finish(transaction, returned_rows, counters);
             }
             let staged = executor::stage_row_mutations(
                 &optimized.physical_plan,

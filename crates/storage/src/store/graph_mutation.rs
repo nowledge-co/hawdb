@@ -1565,6 +1565,40 @@ impl GraphStore {
         Ok(found)
     }
 
+    pub(super) fn find_relationships_by_property_subset(
+        &self,
+        source: NodeId,
+        target: NodeId,
+        rel_type_id: RelTypeId,
+        properties: &BTreeMap<String, Value>,
+        overrides: &BTreeMap<RelId, BTreeMap<String, Value>>,
+    ) -> Result<Vec<RelId>> {
+        let mut found = Vec::new();
+        self.visit_adjacent_relationship_refs(
+            source,
+            Some(rel_type_id),
+            AdjacencyDirection::Outgoing,
+            |relationship| {
+                if relationship.target == target {
+                    let matches = if properties.is_empty() {
+                        true
+                    } else if let Some(updated) = overrides.get(&relationship.id) {
+                        properties_contain_all(updated, properties)
+                    } else {
+                        relationship.with_record(|record| {
+                            properties_contain_all(&record.properties, properties)
+                        })?
+                    };
+                    if matches {
+                        found.push(relationship.id);
+                    }
+                }
+                Ok(GraphScanControl::Continue)
+            },
+        )?;
+        Ok(found)
+    }
+
     fn merge_connected_node_ops(
         &self,
         request: &ConnectedNodesCreate,

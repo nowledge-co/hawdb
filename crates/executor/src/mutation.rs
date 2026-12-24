@@ -38,7 +38,8 @@ mod returns;
 mod staged;
 pub use match_set::{
     affected_rows_exceeded, match_set_account, match_set_row_bytes, resolve_match_set,
-    MatchSetOutcome, MatchSetRecord,
+    resolve_match_set_with_relationship_merge, MatchSetOutcome, MatchSetRecord,
+    RelationshipMergeReturnContext,
 };
 pub use preflight::{
     commit_staged_mutations, commit_staged_mutations_counted, commit_staged_mutations_with_output,
