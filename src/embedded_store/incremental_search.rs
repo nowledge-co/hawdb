@@ -1231,14 +1231,15 @@ impl EmbeddedStoreHandle {
     /// serial at or above that publication's (a concurrent publication can
     /// only raise it, which only delays whatever is gated on it).
     ///
-    /// Note: when [`SearchProjectionBatchPublishConfig`] (`batch_publish`) is
+    /// Note: when [`SearchProjectionBatchPublishOptions`] (`batch_publish`) is
     /// enabled, writes staged in the in-memory pending overlay do not advance
-    /// this on-disk generation until the batch is flushed. Hosts retiring
-    /// durability repair entries must check
-    /// [`Self::search_projection_can_retire_generation`] (or verify
-    /// `!handle.search_projection_has_unflushed_batch()?`) rather than comparing
-    /// `search_projection_synced_generation() >= search_projection_generation()`
-    /// alone while an in-memory batch is pending.
+    /// this on-disk generation until the batch is flushed, and an observed
+    /// generation captured while a batch is pending remains at the pre-flush
+    /// generation even after the batch flushes to a newer unsynced generation.
+    /// Hosts retiring durability repair entries must gate retirement on
+    /// [`Self::search_projection_can_retire_generation`] rather than comparing
+    /// `search_projection_synced_generation()` against a previously captured
+    /// `search_projection_generation()` alone.
     ///
     /// Generations are only comparable within one open of the store: after a
     /// power loss the projection falls back to a durable generation and the next
@@ -1264,7 +1265,11 @@ impl EmbeddedStoreHandle {
 
     /// Returns `true` when every write up through `observed_generation` is
     /// power-loss durable and no volatile `batch_publish` overlay delta remains
-    /// unflushed. Hosts using `AtCheckpoint` (with or without `batch_publish`)
+    /// unflushed. When `batch_publish` is enabled, an `observed_generation`
+    /// captured while a batch was pending remains at the pre-flush generation
+    /// even after flush advances the on-disk generation, so retirement also
+    /// requires the current on-disk generation to be synced before returning
+    /// `true`. Hosts using `AtCheckpoint` (with or without `batch_publish`)
     /// should gate external repair-entry retirement on this check.
     pub fn search_projection_can_retire_generation(
         &self,
@@ -1277,14 +1282,24 @@ impl EmbeddedStoreHandle {
         if projection.has_pending_batch() {
             return Ok(false);
         }
+        let current_generation = projection.reader.generation();
         let synced = match projection.deferred_sync.as_ref() {
-            None => Some(projection.reader.generation()),
+            None => Some(current_generation),
             Some(sync) => sync
                 .synced_generation_plus_one
                 .load(std::sync::atomic::Ordering::Acquire)
                 .checked_sub(1),
         };
-        Ok(synced.is_some_and(|generation| generation >= observed_generation))
+        let required_generation = if projection
+            .maintenance
+            .as_ref()
+            .is_some_and(|(_, opts)| opts.batch_publish.is_some())
+        {
+            observed_generation.max(current_generation)
+        } else {
+            observed_generation
+        };
+        Ok(synced.is_some_and(|generation| generation >= required_generation))
     }
 
     /// The newest generation that survives a power loss: with
