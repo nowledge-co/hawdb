@@ -11,8 +11,6 @@ pub use metrics::PublicationLockDurationSnapshot;
 pub use metrics::PublicationLockMetricsSnapshot;
 #[cfg(any(test, feature = "qualification"))]
 use metrics::{LockTiming, PublicationLockMetrics};
-#[cfg(any(test, feature = "qualification"))]
-use std::time::Instant;
 
 use super::{Database, DatabaseReadTransaction};
 use crate::{HawDBError, Result};
@@ -21,7 +19,7 @@ use std::ops::{Deref, DerefMut};
 use std::sync::{
     Condvar, Mutex, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard, TryLockError,
 };
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 const TASK_WAIT_SLICE: Duration = Duration::from_millis(10);
 

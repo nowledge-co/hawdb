@@ -2882,7 +2882,7 @@ impl EmbeddedStoreHandle {
 
     /// `limits` are (change operations per batch, projection operations per
     /// batch, batches). `admission` is `None` for the plain entry points,
-    /// which keep their immediate admission and unbounded store lock wait.
+    /// which keep their immediate admission and bounded store lock wait.
     fn catch_up_search_projection_with_batch_hydrator_admitted<G, F>(
         &self,
         priority: RuntimeWorkPriority,
