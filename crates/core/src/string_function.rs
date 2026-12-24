@@ -10,11 +10,12 @@ use crate::{HawDBError, Result, ValidatedRegex, Value};
 pub enum StringFunction {
     Trim,
     RegexpReplace,
+    Substring,
 }
 
 impl StringFunction {
     pub fn from_function_name(name: &str) -> Option<Self> {
-        [Self::Trim, Self::RegexpReplace]
+        [Self::Trim, Self::RegexpReplace, Self::Substring]
             .into_iter()
             .find(|f| name.eq_ignore_ascii_case(f.function_name()))
     }
@@ -23,6 +24,7 @@ impl StringFunction {
         match self {
             Self::Trim => "trim",
             Self::RegexpReplace => "regexp_replace",
+            Self::Substring => "substring",
         }
     }
 
@@ -30,6 +32,7 @@ impl StringFunction {
         match self {
             Self::Trim => (1, 1),
             Self::RegexpReplace => (3, 4),
+            Self::Substring => (2, 3),
         }
     }
 
@@ -57,6 +60,59 @@ impl StringFunction {
         }
         if values.iter().any(|v| matches!(v, Value::Null)) {
             return Ok(Value::Null);
+        }
+        if self == Self::Substring {
+            let Value::String(text) = values[0] else {
+                return Err(HawDBError::Execution(
+                    "substring() requires a string first argument".into(),
+                ));
+            };
+            let Value::Int(start) = *values[1] else {
+                return Err(HawDBError::Execution(
+                    "substring() requires an integer start index".into(),
+                ));
+            };
+            if start < 0 {
+                return Err(HawDBError::Execution(
+                    "substring() start index must be non-negative".into(),
+                ));
+            }
+            let length = match values.get(2) {
+                Some(Value::Int(length)) => {
+                    if *length < 0 {
+                        return Err(HawDBError::Execution(
+                            "substring() length must be non-negative".into(),
+                        ));
+                    }
+                    Some(*length)
+                }
+                Some(_) => {
+                    return Err(HawDBError::Execution(
+                        "substring() requires an integer length".into(),
+                    ))
+                }
+                None => None,
+            };
+            if length == Some(0) {
+                return Ok(Value::String(String::new()));
+            }
+            let start_usize = usize::try_from(start).unwrap_or(usize::MAX);
+            let Some((start_byte, _)) = text.char_indices().nth(start_usize) else {
+                return Ok(Value::String(String::new()));
+            };
+            let rest = &text[start_byte..];
+            let slice = match length {
+                None => rest,
+                Some(len) => {
+                    let len_usize = usize::try_from(len).unwrap_or(usize::MAX);
+                    match rest.char_indices().nth(len_usize) {
+                        Some((end_rel, _)) => &rest[..end_rel],
+                        None => rest,
+                    }
+                }
+            };
+            admit(slice.len())?;
+            return Ok(Value::String(slice.to_owned()));
         }
         let values = values
             .iter()
@@ -233,6 +289,149 @@ mod tests {
             .to_string()
             .contains("test output budget exhausted"));
         assert_eq!(admitted, 16);
+    }
+
+    #[test]
+    fn substring_uses_unicode_char_offsets_propagates_null_and_rejects_invalid_args() {
+        let call = |args: Vec<Value>| -> Result<Value> {
+            let refs = args.iter().collect::<Vec<_>>();
+            StringFunction::Substring.apply(&refs, |_| Ok(()))
+        };
+        assert_eq!(
+            call(vec![
+                Value::String("hello".into()),
+                Value::Int(1),
+                Value::Int(3)
+            ])
+            .unwrap(),
+            Value::String("ell".into())
+        );
+        assert_eq!(
+            call(vec![Value::String("hello".into()), Value::Int(2)]).unwrap(),
+            Value::String("llo".into())
+        );
+        // Multi-byte Unicode scalar values (CJK, Greek, 4-byte emoji).
+        assert_eq!(
+            call(vec![
+                Value::String("你好世界".into()),
+                Value::Int(1),
+                Value::Int(2)
+            ])
+            .unwrap(),
+            Value::String("好世".into())
+        );
+        assert_eq!(
+            call(vec![
+                Value::String("αβγδ".into()),
+                Value::Int(1),
+                Value::Int(2)
+            ])
+            .unwrap(),
+            Value::String("βγ".into())
+        );
+        assert_eq!(
+            call(vec![
+                Value::String("a🚀b🎉c".into()),
+                Value::Int(1),
+                Value::Int(3)
+            ])
+            .unwrap(),
+            Value::String("🚀b🎉".into())
+        );
+        assert_eq!(
+            call(vec![Value::String("a🚀b".into()), Value::Int(2)]).unwrap(),
+            Value::String("b".into())
+        );
+        // Out-of-bounds, clamped length, zero length, empty input.
+        assert_eq!(
+            call(vec![Value::String("hello".into()), Value::Int(5)]).unwrap(),
+            Value::String(String::new())
+        );
+        assert_eq!(
+            call(vec![
+                Value::String("hello".into()),
+                Value::Int(99),
+                Value::Int(5)
+            ])
+            .unwrap(),
+            Value::String(String::new())
+        );
+        assert_eq!(
+            call(vec![
+                Value::String("hello".into()),
+                Value::Int(3),
+                Value::Int(99)
+            ])
+            .unwrap(),
+            Value::String("lo".into())
+        );
+        assert_eq!(
+            call(vec![
+                Value::String("hello".into()),
+                Value::Int(99),
+                Value::Int(0)
+            ])
+            .unwrap(),
+            Value::String(String::new())
+        );
+        assert_eq!(
+            call(vec![Value::String(String::new()), Value::Int(0)]).unwrap(),
+            Value::String(String::new())
+        );
+        // NULL propagation in every argument slot.
+        assert_eq!(call(vec![Value::Null, Value::Int(0)]).unwrap(), Value::Null);
+        assert_eq!(
+            call(vec![Value::String("abc".into()), Value::Null]).unwrap(),
+            Value::Null
+        );
+        assert_eq!(
+            call(vec![
+                Value::String("abc".into()),
+                Value::Int(0),
+                Value::Null
+            ])
+            .unwrap(),
+            Value::Null
+        );
+        // Negative indices/lengths, wrong types, and wrong arity fail explicitly.
+        assert!(call(vec![Value::String("abc".into()), Value::Int(-1)]).is_err());
+        assert!(call(vec![
+            Value::String("abc".into()),
+            Value::Int(0),
+            Value::Int(-1)
+        ])
+        .is_err());
+        assert!(call(vec![Value::Int(123), Value::Int(0)]).is_err());
+        assert!(call(vec![Value::String("abc".into()), Value::String("0".into())]).is_err());
+        assert!(call(vec![
+            Value::String("abc".into()),
+            Value::Int(0),
+            Value::String("1".into())
+        ])
+        .is_err());
+        assert!(call(vec![Value::String("abc".into())]).is_err());
+        assert!(call(vec![
+            Value::String("abc".into()),
+            Value::Int(0),
+            Value::Int(1),
+            Value::Int(2)
+        ])
+        .is_err());
+        // Output budget admission runs before allocation.
+        let args = [
+            Value::String("你好世界".into()),
+            Value::Int(0),
+            Value::Int(2),
+        ];
+        let refs = args.iter().collect::<Vec<_>>();
+        let mut admitted = 0;
+        assert!(StringFunction::Substring
+            .apply(&refs, |bytes| {
+                admitted += bytes;
+                Err(HawDBError::Execution("budget".into()))
+            })
+            .is_err());
+        assert_eq!(admitted, "你好".len());
     }
 }
 
