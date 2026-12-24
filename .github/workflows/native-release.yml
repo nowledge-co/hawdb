@@ -94,7 +94,6 @@ jobs:
   build:
     permissions:
       contents: read
-      id-token: write
     name: C ABI (${{ matrix.host.target }})
     needs: source
     if: needs.source.outputs.mode == 'release' || needs.source.outputs.mode == 'pull-request'
@@ -127,9 +126,6 @@ jobs:
       - name: Install Bazel
         if: runner.os != 'Windows'
         uses: ./.github/actions/native-bazel
-        with:
-          workload-identity-provider: ${{ vars.HAWDB_CACHE_WORKLOAD_IDENTITY_PROVIDER }}
-          scope: native-release
       - name: Restore native Windows Bazel toolchain and caches
         id: windows-bazel
         if: runner.os == 'Windows'

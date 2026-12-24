@@ -5693,17 +5693,14 @@ output artifacts distinguish first-build costs and cached actions; no test,
 profile, timeout or architecture was removed to obtain cache hits.
 
 `Native Cache Main` is a manually dispatched Intel `--config=prebuilt` compilation
-owner that checks the release profile with read-only GCS access; it does not publish
+owner that checks the release profile without a remote action cache; it does not publish
 artifacts, run an extra test family, or replace downstream link acceptance.
 It uses the existing 150-minute native-build ceiling, cancellation of superseded
 main builds, one runner and no added retries. Its BEP records the added first-build
-cost separately from PR execution and cache reuse. Native action outputs use the GCS bucket described in
-[NATIVE_BUILD_CACHE.md](NATIVE_BUILD_CACHE.md). Every authenticated native job
-checks the marker read and verifies its IAM write boundary; main push may write,
-PR/release/manual identities must receive HTTP 403 on writes. Fork PRs retain
-full local build/runtime acceptance without requesting Google credentials.
-Dependency caches remain separate; large action and Cargo target archives are
-not added to GitHub's 10 GiB quota.
+cost separately from PR execution and cache reuse. See the
+[native cache policy](NATIVE_BUILD_CACHE.md). All branches use the same local
+execution path without Google credentials or cache probes. Dependency caches
+remain separate.
 
 ## Executor storage decoupling and real spill descriptor admission (#2313)
 
