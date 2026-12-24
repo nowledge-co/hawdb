@@ -19,7 +19,7 @@ use super::*;
 #[doc(hidden)]
 #[derive(Debug)]
 pub struct CheckpointReclamationContext {
-    durable: DurableStore,
+    durable: Box<DurableStore>,
     job_id: u64,
     generation_files_reclaimed: bool,
     generation_cursor: Option<crate::store::durable::GenerationReclamationCursor>,
@@ -114,7 +114,7 @@ impl GraphStore {
         durable.wal_append_file = None;
         static NEXT_JOB: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
         Ok(CheckpointReclamationContext {
-            durable,
+            durable: Box::new(durable),
             job_id: NEXT_JOB.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             generation_files_reclaimed: false,
             generation_cursor: None,

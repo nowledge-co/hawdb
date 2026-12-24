@@ -240,7 +240,7 @@ impl OwnerProgress {
 #[derive(Debug)]
 pub(super) struct Source {
     store: Box<GraphStore>,
-    catalog: Catalog,
+    catalog: Box<Catalog>,
     planned_memory: Option<(CheckpointSourceIdentity, u64)>,
     preparing: Option<Preparing>,
     #[cfg(all(test, feature = "background-maintenance", not(target_arch = "wasm32")))]
@@ -262,7 +262,7 @@ impl Source {
     fn capture(store: &GraphStore, catalog: &Catalog) -> Self {
         Self {
             store: Box::new(store.checkpoint_source()),
-            catalog: catalog.clone(),
+            catalog: Box::new(catalog.clone()),
             planned_memory: None,
             preparing: None,
             #[cfg(all(test, feature = "background-maintenance", not(target_arch = "wasm32")))]
@@ -1334,16 +1334,20 @@ impl Control {
         // refusal path (#2124). A store refused before it is offered is
         // released here.
         let mut selected_store = selected.store;
-        let (old, reclamation) = match selected_store
-            .checkpoint_reclamation_context()
-            .inspect_err(|_| {
+        let reclamation = match selected_store.checkpoint_reclamation_context() {
+            Ok(context) => Box::new(context),
+            Err(error) => {
                 selected_store.release_decoded_checkpoint_charges();
-            })
-            .and_then(|context| {
-                store
-                    .adopt_selected_checkpoint(*selected_store, selected.expected)
-                    .map(|old| (Box::new(old), Box::new(context)))
-            }) {
+                state.phase = Phase::Idle;
+                state.stopping = true;
+                state.report.waiting_for_handoff = false;
+                state.report.failed_attempts += 1;
+                self.failed.store(true, Ordering::Release);
+                self.notify_all();
+                return Err(error);
+            }
+        };
+        let old = match store.adopt_selected_checkpoint_boxed(selected_store, selected.expected) {
             Ok(value) => value,
             Err(error) => {
                 state.phase = Phase::Idle;
@@ -1764,42 +1768,11 @@ impl Owner {
         if let Some(worker) = self.worker.take() {
             let _ = worker.join();
         }
-        let owned = {
-            let mut state = self
-                .control
-                .state
-                .lock()
-                .unwrap_or_else(|error| error.into_inner());
-            let selected = state.selected.take();
-            self.control.handoff_ready.store(false, Ordering::Release);
-            if selected.is_some() {
-                // Disk authority has moved, but the old frontend has not
-                // adopted it. Discarding this handoff must fail closed.
-                self.control.failed.store(true, Ordering::Release);
-            }
-            let owned = (
-                state.latest.take(),
-                state.pending.take(),
-                selected,
-                state.retired.take(),
-                state.task.take(),
-            );
-            state.phase = Phase::Discarding;
-            state.report.preparing = false;
-            state.report.waiting_for_handoff = false;
-            self.control.notify_all();
-            owned
-        };
+        let owned = self.take_stopped_resources();
         // Joining the worker is insufficient when observers retain Control.
         // Release COW snapshots, open locks and builders outside the gate;
         // Selected/Retired retain admission until their storage is destroyed.
-        let mut owned = owned;
-        if let Some(selected) = &mut owned.2 {
-            // A discarded handoff never serves its tail: release the decoded
-            // tail's governor charge even if a reader still shares it (#2124).
-            selected.store.release_decoded_checkpoint_charges();
-        }
-        drop(owned);
+        Self::discard_stopped_resources(owned);
         let mut state = self
             .control
             .state
@@ -1808,6 +1781,56 @@ impl Owner {
         state.phase = Phase::Idle;
         self.control.notify_all();
     }
+
+    #[inline(never)]
+    fn take_stopped_resources(&mut self) -> Box<StoppedOwnerResources> {
+        let mut state = self
+            .control
+            .state
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let selected = state.selected.take();
+        self.control.handoff_ready.store(false, Ordering::Release);
+        if selected.is_some() {
+            // Disk authority has moved, but the old frontend has not
+            // adopted it. Discarding this handoff must fail closed.
+            self.control.failed.store(true, Ordering::Release);
+        }
+        let owned = Box::new(StoppedOwnerResources {
+            latest: state.latest.take().map(Box::new),
+            pending: state.pending.take().map(Box::new),
+            selected: selected.map(Box::new),
+            retired: state.retired.take().map(Box::new),
+            task: state.task.take().map(Box::new),
+        });
+        state.phase = Phase::Discarding;
+        state.report.preparing = false;
+        state.report.waiting_for_handoff = false;
+        self.control.notify_all();
+        owned
+    }
+
+    #[inline(never)]
+    fn discard_stopped_resources(mut owned: Box<StoppedOwnerResources>) {
+        if let Some(selected) = owned.selected.as_mut() {
+            // A discarded handoff never serves its tail: release the decoded
+            // tail's governor charge even if a reader still shares it (#2124).
+            selected.store.release_decoded_checkpoint_charges();
+        }
+        drop(owned);
+    }
+}
+
+struct StoppedOwnerResources {
+    #[allow(dead_code)]
+    latest: Option<Box<Source>>,
+    #[allow(dead_code)]
+    pending: Option<Box<Pending>>,
+    selected: Option<Box<Selected>>,
+    #[allow(dead_code)]
+    retired: Option<Box<Retired>>,
+    #[allow(dead_code)]
+    task: Option<Box<RuntimeTaskContext>>,
 }
 
 impl Drop for Owner {

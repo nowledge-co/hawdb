@@ -1291,14 +1291,18 @@ impl ConcurrentDatabaseTransaction {
             && self
                 .state
                 .graph_transaction
-                .as_ref()
+                .as_deref()
                 .is_some_and(crate::store::GraphMutationTransaction::is_read_only)
             && self.state.append_transaction.writes.is_empty()
             && self.state.relational_transaction.is_conflict_noop_only();
         let allow_stale_rebase =
             self.options.mode == ConcurrentTransactionMode::Pessimistic || retry_safe_conflict_noop;
         let inner = Arc::clone(&self.inner);
-        let mut state = self.state.take_for_commit();
+        struct PendingConcurrentCommit {
+            state: Box<DatabaseTransactionState>,
+            prepared: crate::store::PreparedGraphMutationTransaction,
+        }
+        let mut state = self.state.take_for_commit_boxed();
         super::query_runtime::query_runtime_checkpoint(self.task_context.as_ref())?;
         let graph_only = state.relational_transaction.writes.is_empty()
             && state.append_transaction.writes.is_empty();
@@ -1306,7 +1310,7 @@ impl ConcurrentDatabaseTransaction {
             .graph_transaction
             .take()
             .expect("concurrent transaction owns a graph workspace")
-            .compact_for_commit(self.runtime.config.mutation_limits)?;
+            .compact_boxed_for_commit(self.runtime.config.mutation_limits)?;
         #[cfg(test)]
         GRAPH_COMMIT_PREPARATION_HOOK.with(|hook| {
             if let Some(hook) = hook.borrow_mut().take() {
@@ -1318,9 +1322,9 @@ impl ConcurrentDatabaseTransaction {
         let committed_result = Arc::new(Mutex::new(None));
         let mut drain =
             super::automatic_checkpoint::HeadroomDrainWait::new(self.task_context.as_ref());
-        let mut pending = Some((state, prepared));
+        let mut pending = Some(Box::new(PendingConcurrentCommit { state, prepared }));
         let result = loop {
-            let Some((mut state, prepared)) = pending.take() else {
+            let Some(mut commit_state) = pending.take() else {
                 break Err(HawDBError::StorageIntegrity(
                     "concurrent commit lost its yielded transaction".into(),
                 ));
@@ -1343,8 +1347,8 @@ impl ConcurrentDatabaseTransaction {
                     });
                     let result = match commit_prepared_database_transaction_state(
                         database,
-                        &mut state,
-                        prepared,
+                        &mut commit_state.state,
+                        commit_state.prepared,
                         allow_stale_rebase,
                         task_context.as_ref(),
                     )? {
@@ -1360,7 +1364,13 @@ impl ConcurrentDatabaseTransaction {
                                 HawDBError::Execution(
                                     "concurrent transaction yield slot is poisoned".to_string(),
                                 )
-                            })? = Some((state, *prepared, shortfall));
+                            })? = Some((
+                                Box::new(PendingConcurrentCommit {
+                                    state: commit_state.state,
+                                    prepared: *prepared,
+                                }),
+                                shortfall,
+                            ));
                             return Err(HawDBError::branch_busy(
                                 super::automatic_checkpoint::AUTOMATIC_CHECKPOINT_CAPACITY,
                             ));
@@ -1383,7 +1393,7 @@ impl ConcurrentDatabaseTransaction {
                     )
                 })?
                 .take();
-            let Some((state, prepared, shortfall)) = yielded else {
+            let Some((yielded_commit, shortfall)) = yielded else {
                 break result;
             };
             // Wait with no sequencer, runtime or publication barrier held;
@@ -1395,7 +1405,7 @@ impl ConcurrentDatabaseTransaction {
             {
                 break Err(error);
             }
-            pending = Some((state, prepared));
+            pending = Some(yielded_commit);
         };
         self.inner.locks.release(self.transaction_id);
         self.finished = true;
