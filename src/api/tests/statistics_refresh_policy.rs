@@ -457,6 +457,127 @@ fn default_policy_refreshes_an_out_of_core_store_above_the_per_task_cap() {
 }
 
 #[test]
+fn snapshot_statistics_refresh_rejects_stale_epoch_and_keeps_live_stats_intact() {
+    for out_of_core in [false, true] {
+        let path = unique_test_dir(&format!("statistics_refresh_snapshot_ooc_{out_of_core}"));
+        let spill_root = path.join("statistics-spill");
+        let config = if out_of_core {
+            DatabaseConfig {
+                storage_residency_mode: crate::StorageResidencyMode::OutOfCore,
+                segment_cache_capacity_bytes: 1024 * 1024,
+                ..DatabaseConfig::default()
+            }
+        } else {
+            DatabaseConfig::default()
+        };
+        let mut db = Database::open_with_config(&path, config).unwrap();
+        create_nodes(&mut db, "S", 0, 1_500);
+        if out_of_core {
+            db.checkpoint().unwrap();
+            assert!(db.storage_residency_report().unwrap().out_of_core);
+        }
+        let before = report(&db);
+        let before_stats = db.statistics().unwrap();
+        let options = refresh_options(spill_root.clone());
+
+        // Take a read snapshot and compute statistics off-lock while the live
+        // database remains free for reads and concurrent writes.
+        let (snapshot_store, catalog) = {
+            let runtime = db.runtime.get().unwrap();
+            (runtime.store.snapshot(), runtime.catalog.clone())
+        };
+        let (stale_stats, stale_report) = std::thread::scope(|scope| {
+            let worker = scope.spawn(|| {
+                snapshot_store
+                    .compute_optimizer_statistics_external(&catalog, &options)
+                    .unwrap()
+            });
+            // Concurrent read on the live database succeeds while computing.
+            let rows = db.query("MATCH (s:S) RETURN count(s) AS c").unwrap();
+            assert_eq!(rows.rows[0].get("c"), Some(&Value::Int(1_500)));
+            // Concurrent commit advances the live epoch.
+            db.query("CREATE (:S {id: 99999, v: 99999})").unwrap();
+            worker.join().unwrap()
+        });
+        assert!(stale_report.node_records_read >= 1_500);
+        let live_epoch = db.runtime.get().unwrap().store.commit_epoch();
+        assert!(live_epoch > stale_report.source_commit_epoch);
+
+        // Swapping in stale statistics must fail without clobbering live state.
+        let err = db
+            .runtime
+            .get_mut()
+            .unwrap()
+            .store
+            .install_refreshed_statistics(stale_stats, stale_report.source_commit_epoch)
+            .unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("source epoch changed before publication"),
+            "{err}"
+        );
+        assert_eq!(
+            db.statistics().unwrap().computed_at_commit_epoch,
+            before_stats.computed_at_commit_epoch
+        );
+        assert!(report(&db).commit_lag >= before.commit_lag);
+
+        // A snapshot taken at the current epoch installs cleanly and guards
+        // against overwriting newer complete statistics.
+        let (fresh_snapshot, fresh_catalog) = {
+            let runtime = db.runtime.get().unwrap();
+            (runtime.store.snapshot(), runtime.catalog.clone())
+        };
+        let (fresh_stats, fresh_report) = fresh_snapshot
+            .compute_optimizer_statistics_external(&fresh_catalog, &options)
+            .unwrap();
+        assert_eq!(fresh_report.source_commit_epoch, live_epoch);
+        db.runtime
+            .get_mut()
+            .unwrap()
+            .store
+            .install_refreshed_statistics(fresh_stats.clone(), fresh_report.source_commit_epoch)
+            .unwrap();
+        assert_eq!(
+            db.statistics().unwrap().computed_at_commit_epoch,
+            live_epoch
+        );
+        assert_eq!(report(&db).commit_lag, 0);
+        assert_eq!(report(&db).dirty_mutation_operations, 0);
+
+        // Simulate a newer complete stats publication and verify an older
+        // epoch cannot overwrite it even if commit_epoch were equal.
+        let mut newer_stats = fresh_stats.clone();
+        newer_stats.computed_at_commit_epoch = live_epoch + 10;
+        newer_stats.advanced_statistics_complete = true;
+        {
+            let mut runtime = db.runtime.get_mut().unwrap();
+            runtime
+                .store
+                .restore_checkpoint_statistics(newer_stats, Default::default());
+            let err = runtime
+                .store
+                .install_refreshed_statistics(fresh_stats, live_epoch)
+                .unwrap_err();
+            assert!(
+                err.to_string().contains("overwrite newer statistics"),
+                "{err}"
+            );
+            assert_eq!(
+                runtime
+                    .store
+                    .checkpoint_statistics_snapshot()
+                    .computed_at_commit_epoch,
+                live_epoch + 10
+            );
+        }
+
+        drop(db);
+        std::fs::remove_dir_all(path).unwrap();
+    }
+}
+
+#[test]
 fn unavailable_memory_admission_skips_the_refresh_without_waiting() {
     let path = unique_test_dir("statistics_refresh_policy_memory_skip");
     let spill_root = path.join("statistics-spill");

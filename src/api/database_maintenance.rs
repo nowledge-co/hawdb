@@ -1620,26 +1620,43 @@ impl Database {
         Ok(report)
     }
 
-    /// Runs the store refresh under the database write guard and records how
-    /// long the guard was held, including its release.
+    /// Computes refreshed optimizer statistics from a read snapshot without
+    /// holding the database write guard, then swaps them in under a short
+    /// write guard that rejects stale epochs (#2033). Records how long the
+    /// swap write guard was held, including its release.
     fn refresh_store_optimizer_statistics(
         &mut self,
         options: &crate::store::OptimizerStatisticsRefreshOptions,
     ) -> Result<crate::store::OptimizerStatisticsRefreshReport> {
+        options.validate()?;
+        let (snapshot_store, catalog) = {
+            let branch_runtime = self.runtime.get()?;
+            if !branch_runtime.store.has_durable_storage() {
+                return Err(HawDBError::Execution(
+                    "external optimizer statistics refresh requires durable storage".to_string(),
+                ));
+            }
+            (
+                branch_runtime.store.snapshot(),
+                branch_runtime.catalog.clone(),
+            )
+        };
+        let (statistics, report) =
+            snapshot_store.compute_optimizer_statistics_external(&catalog, options)?;
         let started;
-        let report = {
+        let swap_result = {
             let mut branch_runtime_access = self.runtime.get_mut()?;
             started = std::time::Instant::now();
-            let branch_runtime = &mut *branch_runtime_access;
-            branch_runtime
+            branch_runtime_access
                 .store
-                .refresh_optimizer_statistics_external(&branch_runtime.catalog, options)
+                .install_refreshed_statistics(statistics, report.source_commit_epoch)
         };
         self.runtime
             .get()?
             .store
             .record_optimizer_statistics_refresh_write_guard_hold(started.elapsed());
-        report
+        swap_result?;
+        Ok(report)
     }
 
     fn invalidate_optimizer_plans_after_statistics_refresh(&self) -> Result<()> {
