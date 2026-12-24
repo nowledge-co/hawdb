@@ -22,9 +22,8 @@
 //! two partition points find them in `O(log n)` key comparisons instead of a
 //! linear manifest scan per term.
 
-use super::{query_term, BlockDescriptor, BlockKind, LexicalProjectionReader};
-use std::borrow::Borrow;
-use std::collections::BTreeSet;
+use super::{BlockDescriptor, BlockKind, LexicalProjectionReader};
+#[cfg(test)]
 use std::ops::Range;
 
 #[cfg(test)]
@@ -35,7 +34,7 @@ thread_local! {
 }
 
 #[inline]
-fn counted_key_comparison(result: bool) -> bool {
+pub(super) fn counted_key_comparison(result: bool) -> bool {
     #[cfg(test)]
     MANIFEST_KEY_COMPARISONS.with(|count| count.set(count.get() + 1));
     result
@@ -55,6 +54,7 @@ impl LexicalProjectionReader {
     }
 
     /// Manifest indices of the posting blocks whose key range covers `term`.
+    #[cfg(test)]
     pub(super) fn posting_block_range(&self, term: &str) -> Range<usize> {
         let start = self.posting_blocks_start();
         let postings = &self.manifest.blocks[start..];
@@ -65,29 +65,8 @@ impl LexicalProjectionReader {
         start + first..start + end
     }
 
-    /// One range per query term, in the set's iteration order. Because terms
-    /// and blocks are both ordered, both range bounds are non-decreasing.
-    pub(super) fn posting_block_ranges<T: Borrow<str> + Ord>(
-        &self,
-        query_terms: &BTreeSet<T>,
-    ) -> Vec<Range<usize>> {
-        query_terms
-            .iter()
-            .map(|term| self.posting_block_range(query_term(term)))
-            .collect()
-    }
-
+    #[cfg(test)]
     pub(super) fn posting_blocks_in(&self, range: Range<usize>) -> &[BlockDescriptor] {
         &self.manifest.blocks[range]
-    }
-
-    /// Largest encoded posting block any query term will read.
-    pub(super) fn statistics_block_bytes(&self, ranges: &[Range<usize>]) -> u64 {
-        ranges
-            .iter()
-            .flat_map(|range| self.posting_blocks_in(range.clone()))
-            .map(|block| block.length)
-            .max()
-            .unwrap_or_default()
     }
 }

@@ -2398,6 +2398,40 @@ impl SearchOutOfCoreSegmentReader {
             ..LexicalProjectionConfig::default()
         };
         let lazy_open_verify = !verify_vector_only && capture.is_none() && cleanup_source.is_none();
+        let unadmitted_manifest_path = (lazy_open_verify && admission.is_none())
+            .then(|| root.join(&manifest.lexical_manifest_file));
+        let make_manifest_source = || {
+            if !lazy_open_verify {
+                return None;
+            }
+            let manifest_path = match lexical_path.as_ref() {
+                Some(path) => path.as_ref(),
+                None => unadmitted_manifest_path
+                    .as_deref()
+                    .expect("unadmitted lexical manifest path"),
+            };
+            Some(match fd_pool {
+                Some((pool, identity)) => {
+                    crate::lexical_projection::ManifestDirectorySource::Pooled {
+                        path: manifest_path,
+                        len: manifest.lexical_manifest_len,
+                        fd_pool: pool.clone(),
+                        pin_factory: identity.map(|id| {
+                            root_registry::OrdinaryReaderPin::eviction_pin_factory(
+                                id,
+                                artifact_key::ArtifactKey::Lexical(
+                                    manifest.objects.lexical_generation,
+                                ),
+                            )
+                        }),
+                    }
+                }
+                None => crate::lexical_projection::ManifestDirectorySource::Path {
+                    path: manifest_path,
+                    len: manifest.lexical_manifest_len,
+                },
+            })
+        };
         let lexical_projection = match admission {
             Some(context) => LexicalProjectionReader::load_admitted_manifest_bytes(
                 crate::lexical_projection::ReaderOpenContext {
@@ -2451,6 +2485,7 @@ impl SearchOutOfCoreSegmentReader {
                     admission: context,
                     max_artifact_read_bytes,
                     lazy_verify: lazy_open_verify,
+                    manifest_source: make_manifest_source(),
                 },
                 &lexical_manifest_bytes,
             )?,
@@ -2477,7 +2512,7 @@ impl SearchOutOfCoreSegmentReader {
                 })
                 .transpose()?
             }
-            None => LexicalProjectionReader::load_manifest_bytes_with_pool_mode(
+            None => LexicalProjectionReader::load_manifest_bytes_with_source(
                 root,
                 &lexical_manifest_bytes,
                 manifest.source_graph_commit_epoch,
@@ -2498,6 +2533,7 @@ impl SearchOutOfCoreSegmentReader {
                     )
                 }),
                 lazy_open_verify,
+                make_manifest_source(),
             )?
             .map(|reader| {
                 Arc::into_inner(reader).ok_or_else(|| {
