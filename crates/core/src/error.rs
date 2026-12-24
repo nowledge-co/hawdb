@@ -21,7 +21,8 @@ mod resource;
 pub use resource::{ResourceBudgetError, ResourceBudgetKind, ResourceBudgetScope};
 mod transaction;
 pub use transaction::{
-    TransactionRetryError, TransactionRetryReason, GRAPH_CHANGE_COMMIT_EPOCH_CONFLICT_KEY,
+    DeadlockWaitEdge, TransactionRetryError, TransactionRetryReason,
+    GRAPH_CHANGE_COMMIT_EPOCH_CONFLICT_KEY,
 };
 mod storage_format;
 pub use storage_format::{
@@ -2468,6 +2469,7 @@ pub fn every_variant_sample() -> Vec<HawDBError> {
             transaction_id: 1,
             reason: TransactionRetryReason::Deadlock {
                 wait_cycle: vec![1, 2],
+                wait_edges: Vec::new(),
             },
             already_aborted: false,
         })),

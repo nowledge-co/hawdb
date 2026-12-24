@@ -102,7 +102,7 @@ impl WaitIndex {
         result
     }
 
-    fn check(&self, id: u64) -> Result<()> {
+    fn check(&self, id: u64, queue: &LockWaitQueue) -> Result<()> {
         // A BFS can query many FIFO exceptions in one immutable snapshot.
         // Build reverse masks once, lazily, only for small mixed queues.
         let mut reach = None;
@@ -125,6 +125,7 @@ impl WaitIndex {
                 );
                 result
             },
+            |waiter, blocker| queue.wait_edge(waiter, blocker),
         )
     }
 }
@@ -195,6 +196,15 @@ impl Default for LockScheduler {
 }
 
 impl LockScheduler {
+    pub fn set_transaction_label(&mut self, id: u64, label: impl Into<String>) {
+        self.queue.set_label(id, label);
+    }
+
+    #[cfg(test)]
+    pub(super) fn has_transaction_label(&self, id: u64) -> bool {
+        self.queue.labels.contains_key(&id)
+    }
+
     pub fn table(&self) -> &LockTable {
         &self.locks
     }
@@ -392,7 +402,7 @@ impl LockScheduler {
         }
         let check = self.index.as_ref().map_or_else(
             || self.queue.check_deadlock(id, &self.locks),
-            |g| g.check(id),
+            |g| g.check(id, &self.queue),
         );
         if let Err(error) = check {
             self.cancel(id, &mut wake);
@@ -420,6 +430,7 @@ impl LockScheduler {
     }
 
     pub fn release(&mut self, id: u64, mut wake: impl FnMut(u64)) {
+        self.queue.clear_label(id);
         self.locks.release_transaction(id);
         if !self.queue.requests.is_empty() {
             self.cancel(id, &mut wake);

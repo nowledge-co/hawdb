@@ -620,11 +620,40 @@ pub const MAX_INDIRECT_WAITERS: usize = 64;
 #[derive(Debug, Default)]
 pub struct LockWaitQueue {
     requests: VecDeque<HeldLock>,
+    labels: BTreeMap<u64, String>,
     estimated_bytes: usize,
     limits: LockTableLimits,
 }
 
 impl LockWaitQueue {
+    /// Associates a diagnostic label with `transaction_id` for deadlock error
+    /// formatting (#2157). Cleared when [`Self::clear_label`] is called.
+    pub fn set_label(&mut self, transaction_id: u64, label: impl Into<String>) {
+        self.labels.insert(transaction_id, label.into());
+    }
+
+    pub fn clear_label(&mut self, transaction_id: u64) {
+        self.labels.remove(&transaction_id);
+    }
+
+    pub(crate) fn wait_edge(
+        &self,
+        waiter: u64,
+        blocker: u64,
+    ) -> Option<hawdb_core::DeadlockWaitEdge> {
+        let held = self
+            .requests
+            .iter()
+            .find(|entry| entry.transaction_id == waiter)?;
+        Some(hawdb_core::DeadlockWaitEdge {
+            waiter,
+            waiter_label: self.labels.get(&waiter).cloned(),
+            blocker,
+            blocker_label: self.labels.get(&blocker).cloned(),
+            mode: lock_mode_label(held.request.mode).to_string(),
+            target: redacted_lock_target(&held.request.target),
+        })
+    }
     pub fn enqueue(&mut self, transaction_id: u64, request: &LockRequest) -> Result<()> {
         if let Some(existing) = self
             .requests
@@ -841,6 +870,7 @@ impl LockWaitQueue {
                 });
                 blockers
             },
+            |waiter, blocker| self.wait_edge(waiter, blocker),
         )
     }
 }
@@ -851,6 +881,7 @@ fn check_cycle(
     transaction_id: u64,
     waiting: impl Fn(u64) -> bool,
     mut blockers_for: impl FnMut(u64) -> BTreeSet<u64>,
+    mut edge_for: impl FnMut(u64, u64) -> Option<hawdb_core::DeadlockWaitEdge>,
 ) -> Result<()> {
     if !waiting(transaction_id) {
         return Ok(());
@@ -868,7 +899,11 @@ fn check_cycle(
                 }
                 path.reverse();
                 path.push(transaction_id);
-                return Err(deadlock_error(transaction_id, &path));
+                let edges = path
+                    .windows(2)
+                    .filter_map(|pair| edge_for(pair[0], pair[1]))
+                    .collect();
+                return Err(deadlock_error_with_edges(transaction_id, &path, edges));
             }
             if waiting(blocker)
                 && let std::collections::btree_map::Entry::Vacant(entry) = parents.entry(blocker)
@@ -1344,11 +1379,96 @@ fn upper_is_before_lower(upper: &Bound<RelationalKey>, lower: &Bound<RelationalK
     }
 }
 
+fn lock_mode_label(mode: LockMode) -> &'static str {
+    match mode {
+        LockMode::Shared => "Shared",
+        LockMode::Exclusive => "Exclusive",
+        LockMode::OptimisticCommit => "OptimisticCommit",
+    }
+}
+
+fn bound_kind(bound: &Bound<RelationalKey>) -> &'static str {
+    match bound {
+        Bound::Unbounded => "unbounded",
+        Bound::Included(_) => "incl",
+        Bound::Excluded(_) => "excl",
+    }
+}
+
+/// Returns a human-readable, redacted description of `target` suitable for
+/// deadlock errors (#2157). Relational key boundary values are never included
+/// verbatim so user data cannot leak into logs or error messages.
+pub fn redacted_lock_target(target: &LockTarget) -> String {
+    match target {
+        LockTarget::Database => "database".to_string(),
+        LockTarget::RelationalTable { table } => format!("relational_table({table})"),
+        LockTarget::RelationalRange {
+            namespace: LockNamespace::RelationalIndex { table, columns },
+            lower,
+            upper,
+        } => {
+            let shape = if lower == upper && matches!(lower, Bound::Included(_)) {
+                "point".to_string()
+            } else {
+                format!("{}:{}", bound_kind(lower), bound_kind(upper))
+            };
+            format!("relational_range({table}[{}], {shape})", columns.join(","))
+        }
+        LockTarget::GraphAllocation { kind } => match kind {
+            GraphAllocationKind::Node => "graph_allocation(node)".to_string(),
+            GraphAllocationKind::Relationship => "graph_allocation(relationship)".to_string(),
+        },
+        LockTarget::GraphLabel { label } => format!("graph_label({label})"),
+        LockTarget::GraphRelationshipType { rel_type } => {
+            format!("graph_relationship_type({rel_type})")
+        }
+        LockTarget::GraphAllNodes => "graph_all_nodes".to_string(),
+        LockTarget::GraphNode { node_id } => format!("graph_node({node_id})"),
+        LockTarget::GraphAllRelationships => "graph_all_relationships".to_string(),
+        LockTarget::GraphRelationship { relationship_id } => {
+            format!("graph_relationship({relationship_id})")
+        }
+        LockTarget::GraphAllNodeDeleteGuards => "graph_all_node_delete_guards".to_string(),
+        LockTarget::GraphNodeDeleteGuard { node_id } => {
+            format!("graph_node_delete_guard({node_id})")
+        }
+        LockTarget::GraphAllAdjacency { direction } => match direction {
+            GraphAdjacencyDirection::Outgoing => "graph_all_adjacency(outgoing)".to_string(),
+            GraphAdjacencyDirection::Incoming => "graph_all_adjacency(incoming)".to_string(),
+        },
+        LockTarget::GraphAdjacency {
+            node_id,
+            rel_type,
+            direction,
+        } => {
+            let dir = match direction {
+                GraphAdjacencyDirection::Outgoing => "outgoing",
+                GraphAdjacencyDirection::Incoming => "incoming",
+            };
+            match rel_type {
+                Some(rel_type) => {
+                    format!("graph_adjacency(node={node_id}, rel_type={rel_type}, dir={dir})")
+                }
+                None => format!("graph_adjacency(node={node_id}, dir={dir})"),
+            }
+        }
+    }
+}
+
 fn deadlock_error(victim: u64, cycle: &[u64]) -> HawDBError {
+    deadlock_error_with_edges(victim, cycle, Vec::new())
+}
+
+fn deadlock_error_with_edges(
+    victim: u64,
+    cycle: &[u64],
+    wait_edges: Vec<hawdb_core::DeadlockWaitEdge>,
+) -> HawDBError {
     HawDBError::TransactionRetryRequired(Box::new(hawdb_core::TransactionRetryError {
         transaction_id: victim,
         reason: hawdb_core::TransactionRetryReason::Deadlock {
             wait_cycle: cycle.to_vec(),
+            wait_edges,
         },
         already_aborted: false,
     }))
@@ -1369,6 +1489,91 @@ mod tests {
         upper: Bound<RelationalKey>,
     ) -> LockRequest {
         LockRequest::relational_range(mode, "messages", vec!["id".to_string()], lower, upper)
+    }
+
+    #[test]
+    fn deadlock_error_names_contended_lock_targets_labels_and_redacts_relational_keys() {
+        let mut scheduler = LockScheduler::default();
+        scheduler.set_transaction_label(1, "tx-writer-a");
+        scheduler.set_transaction_label(2, "tx-writer-b");
+        let secret = "SUPER_SECRET_VALUE_DO_NOT_LEAK";
+        let secret_key = RelationalKey(vec![RelationalValue::Text(secret.to_string())]);
+        let secret_lock = LockRequest::relational_point(
+            LockMode::Exclusive,
+            "secrets",
+            vec!["token".to_string()],
+            secret_key,
+        );
+        let node_lock = LockRequest::graph_node(LockMode::Exclusive, 10);
+
+        assert!(scheduler
+            .acquire_or_wait(1, node_lock.clone(), |_| {})
+            .unwrap()
+            .is_none());
+        assert!(scheduler
+            .acquire_or_wait(2, secret_lock.clone(), |_| {})
+            .unwrap()
+            .is_none());
+        assert!(scheduler
+            .acquire_or_wait(2, node_lock, |_| {})
+            .unwrap()
+            .is_some());
+        let error = scheduler
+            .acquire_or_wait(1, secret_lock, |_| {})
+            .unwrap_err();
+        let display = error.to_string();
+        let debug = format!("{error:?}");
+        assert!(
+            display.starts_with(
+                "deadlock detected; transaction 1 selected as victim; wait cycle: 1 -> 2 -> 1; edges: "
+            ),
+            "{display}"
+        );
+        assert!(
+            !display.contains(secret) && !debug.contains(secret),
+            "relational key value leaked into deadlock error: {display}"
+        );
+        let HawDBError::TransactionRetryRequired(retry) = error else {
+            panic!("expected TransactionRetryRequired, got {error:?}");
+        };
+        let hawdb_core::TransactionRetryReason::Deadlock {
+            wait_cycle,
+            wait_edges,
+        } = retry.reason
+        else {
+            panic!("expected Deadlock reason");
+        };
+        assert_eq!(wait_cycle, vec![1, 2, 1]);
+        assert_eq!(
+            wait_edges,
+            vec![
+                hawdb_core::DeadlockWaitEdge {
+                    waiter: 1,
+                    waiter_label: Some("tx-writer-a".to_string()),
+                    blocker: 2,
+                    blocker_label: Some("tx-writer-b".to_string()),
+                    mode: "Exclusive".to_string(),
+                    target: "relational_range(secrets[token], point)".to_string(),
+                },
+                hawdb_core::DeadlockWaitEdge {
+                    waiter: 2,
+                    waiter_label: Some("tx-writer-b".to_string()),
+                    blocker: 1,
+                    blocker_label: Some("tx-writer-a".to_string()),
+                    mode: "Exclusive".to_string(),
+                    target: "graph_node(10)".to_string(),
+                },
+            ]
+        );
+        assert!(display.contains("1(tx-writer-a) waits for 2(tx-writer-b) on Exclusive relational_range(secrets[token], point)"));
+        assert!(
+            display.contains("2(tx-writer-b) waits for 1(tx-writer-a) on Exclusive graph_node(10)")
+        );
+
+        // Release clears labels so reused transaction IDs never inherit stale labels.
+        scheduler.release(1, |_| {});
+        scheduler.release(2, |_| {});
+        assert!(!scheduler.has_transaction_label(1) && !scheduler.has_transaction_label(2));
     }
 
     #[test]
