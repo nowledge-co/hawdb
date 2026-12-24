@@ -216,12 +216,14 @@ fn link_hash(graph: &DiskAnnIndex) -> u64 {
 /// The single-worker graph is pinned link for link. The pins moved when the
 /// prune pool was capped at `build_beam` (at least `max_degree`) and reverse
 /// links were appended without pruning while a list has room; the earlier pins
-/// were the sequential builder's graph from `072699aa2`.
+/// were the sequential builder's graph from `072699aa2`. The `lsg=false` pin
+/// moved again when `enforce_in_degree_floor` (#1971) repaired low in-degree
+/// vertices; `lsg=true` already satisfied the floor on this fixture.
 #[test]
 fn one_worker_reproduces_the_previous_sequential_graph() {
     let entries = entries(600, 8);
     for (lsg, expected) in [
-        (None, 0xee34_a5fd_7f94_87b7u64),
+        (None, 0x175c_9def_d3ff_cb70u64),
         (Some(LsgBuildConfig::default()), 0x37d2_3e1b_cce6_10a1),
     ] {
         let config = DiskAnnBuildConfig {
