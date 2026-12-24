@@ -667,6 +667,147 @@ fn compressed_preferred_and_required_succeed_with_active_overlay() {
     fs::remove_dir_all(root).unwrap();
 }
 
+#[test]
+fn overlay_and_prepare_delta_reject_regressing_source_epoch() {
+    let (root, reader) = build_base_reader(
+        "delta_epoch_regress_ooc",
+        vec![row(
+            SearchProjectionKind::Memory,
+            "m01",
+            "t1",
+            "body",
+            None,
+            "s1",
+        )],
+    );
+    let build_options = SearchOutOfCoreGenerationBuildOptions::default();
+    let task = hawdb_core::RuntimeTaskContext::default();
+
+    // Advance base generation to source epoch 10.
+    SearchOutOfCoreGenerationWriter::prepare_delta(
+        &reader,
+        SearchProjectionDelta {
+            upserts: vec![row(
+                SearchProjectionKind::Memory,
+                "m02",
+                "t2",
+                "body2",
+                None,
+                "s1",
+            )],
+            source_graph_commit_epoch: Some(10),
+            ..Default::default()
+        },
+        build_options.clone(),
+    )
+    .unwrap()
+    .finish()
+    .unwrap();
+    drop(reader);
+    let reader = SearchOutOfCoreReader::open(&root).unwrap();
+    assert_eq!(reader.source_graph_commit_epoch(), Some(10));
+
+    // 1. Out-of-core prepare_delta rejects Some(9) < Some(10) as non-retryable Semantic error.
+    let err = match SearchOutOfCoreGenerationWriter::prepare_delta(
+        &reader,
+        SearchProjectionDelta {
+            upserts: vec![row(
+                SearchProjectionKind::Memory,
+                "m03",
+                "t3",
+                "body3",
+                None,
+                "s1",
+            )],
+            source_graph_commit_epoch: Some(9),
+            ..Default::default()
+        },
+        build_options.clone(),
+    ) {
+        Ok(_) => panic!("regressing prepare_delta epoch must be refused"),
+        Err(err) => err,
+    };
+    assert!(
+        matches!(err, HawDBError::Semantic(ref msg) if msg.contains("9") && msg.contains("10")),
+        "{err:?}"
+    );
+    assert!(!err.is_retryable_transaction_conflict());
+
+    // 2. Delta overlay rejects Some(9) < Some(10) without mutating overlay,
+    //    accepts equal Some(10), and preserves epoch on None.
+    let mut overlay = SearchOutOfCoreDeltaOverlay::default();
+    let err = overlay
+        .validate_and_apply(
+            SearchProjectionDelta {
+                upserts: vec![row(
+                    SearchProjectionKind::Memory,
+                    "m04",
+                    "t4",
+                    "body4",
+                    None,
+                    "s1",
+                )],
+                source_graph_commit_epoch: Some(9),
+                ..Default::default()
+            },
+            &reader,
+            &build_options,
+            &task,
+        )
+        .unwrap_err();
+    assert!(
+        matches!(err, HawDBError::Semantic(ref msg) if msg.contains("9") && msg.contains("10")),
+        "{err:?}"
+    );
+    assert!(overlay.is_empty());
+    assert_eq!(overlay.source_graph_commit_epoch(), None);
+
+    overlay
+        .validate_and_apply(
+            SearchProjectionDelta {
+                upserts: vec![row(
+                    SearchProjectionKind::Memory,
+                    "m05",
+                    "t5",
+                    "body5",
+                    None,
+                    "s1",
+                )],
+                source_graph_commit_epoch: Some(10),
+                ..Default::default()
+            },
+            &reader,
+            &build_options,
+            &task,
+        )
+        .unwrap();
+    assert_eq!(overlay.source_graph_commit_epoch(), Some(10));
+
+    overlay
+        .validate_and_apply(
+            SearchProjectionDelta {
+                upserts: vec![row(
+                    SearchProjectionKind::Memory,
+                    "m06",
+                    "t6",
+                    "body6",
+                    None,
+                    "s1",
+                )],
+                source_graph_commit_epoch: None,
+                ..Default::default()
+            },
+            &reader,
+            &build_options,
+            &task,
+        )
+        .unwrap();
+    assert_eq!(overlay.source_graph_commit_epoch(), Some(10));
+
+    drop(reader);
+    fs::remove_dir_all(root).unwrap();
+}
+
 fn copy_dir_all(src: &Path, dst: &Path) {
     fs::create_dir_all(dst).unwrap();
     for entry in fs::read_dir(src).unwrap() {

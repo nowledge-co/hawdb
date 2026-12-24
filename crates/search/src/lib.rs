@@ -1917,6 +1917,23 @@ pub struct SearchIndex {
     typed_metadata_synopsis: bool,
 }
 
+/// Rejects delta requests that would move a projection's
+/// `source_graph_commit_epoch` backwards (#2138). Equal epochs are accepted
+/// idempotently, and `None` leaves the existing epoch unchanged.
+pub(crate) fn validate_delta_source_epoch(
+    current: Option<u64>,
+    requested: Option<u64>,
+) -> Result<()> {
+    if let (Some(current), Some(target)) = (current, requested)
+        && target < current
+    {
+        return Err(HawDBError::Semantic(format!(
+            "search projection delta source_graph_commit_epoch {target} is below current source epoch {current}"
+        )));
+    }
+    Ok(())
+}
+
 impl SearchIndex {
     pub fn in_memory() -> Self {
         Self::default()
@@ -2607,6 +2624,10 @@ impl SearchIndex {
                 limit,
             });
         }
+        validate_delta_source_epoch(
+            self.source_graph_commit_epoch,
+            delta.source_graph_commit_epoch,
+        )?;
 
         let mut next_embedding_dimension = self.embedding_dimension;
         for row in &delta.upserts {
