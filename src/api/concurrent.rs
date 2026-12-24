@@ -1714,7 +1714,7 @@ fn reject_optimistic_locking_select(
     Ok(())
 }
 
-pub(super) fn sql_statement_uses_snapshot(statement: &SqlStatement) -> bool {
+pub(crate) fn sql_statement_uses_snapshot(statement: &SqlStatement) -> bool {
     match statement {
         SqlStatement::Select(select) => select.lock_strength.is_none(),
         SqlStatement::Query(query) => !query.contains_locking_clause(),

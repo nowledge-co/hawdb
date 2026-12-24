@@ -5599,12 +5599,13 @@ fn encoded_value_allocation_bytes(
             }
             5 => {
                 let count = cursor.read_varint_u32()?;
-                let mut bytes = 32usize;
+                let mut bytes = hawdb_core::ids::list_container_allocation_bytes(count as usize);
                 for _ in 0..count {
-                    bytes = bytes.saturating_add(
-                        encoded_value_allocation_bytes(cursor, depth.saturating_add(1), spills)?
-                            .saturating_mul(2),
-                    );
+                    bytes = bytes.saturating_add(encoded_value_allocation_bytes(
+                        cursor,
+                        depth.saturating_add(1),
+                        spills,
+                    )?);
                 }
                 bytes
             }

@@ -30,6 +30,7 @@ pub const CONTROL_STATEMENT_MEMORY_BYTES: u64 = 1024 * 1024;
 pub struct RuntimeAdmissionPlan {
     pub work_request: WorkRequest,
     pub is_mutation: bool,
+    pub reserves_result_memory: bool,
     pub estimated_memory_bytes: u64,
     pub streaming_eligible: bool,
     pub required_io_slots: usize,
@@ -80,10 +81,19 @@ impl RuntimeAdmissionPlan {
         available_memory_bytes: u64,
     ) -> RuntimeWorkRequest {
         if self.is_mutation {
-            return RuntimeWorkRequest::mutation(
-                self.runtime_priority(),
-                self.estimated_memory_bytes,
-            );
+            let mut request =
+                RuntimeWorkRequest::mutation(self.runtime_priority(), self.estimated_memory_bytes);
+            // Mutations that run an internal read plan (e.g. `MatchSetExec`
+            // via `execute_with_request_consumer`) or return rows still bind
+            // their permit's `RuntimeMemoryReservation` to
+            // `enforced_result_memory_budget_with_option`, which rejects
+            // `result_bytes == 0` (#1892). Attach `result_bytes` separately
+            // without deducting it from `memory_bytes` so CHECKPOINT's exact
+            // 64 MiB floor and mutation `query_memory_bytes` stay intact.
+            if self.reserves_result_memory && result_budget_bytes > 0 {
+                request = request.with_result_bytes(result_budget_bytes);
+            }
+            return request;
         }
         let cpu_slots = self.admitted_cpu_slots(
             result_budget_bytes,
@@ -199,6 +209,7 @@ mod tests {
         RuntimeAdmissionPlan {
             work_request: WorkRequest::foreground(WorkClass::Query, 1),
             is_mutation: false,
+            reserves_result_memory: true,
             estimated_memory_bytes: 1024,
             streaming_eligible: true,
             required_io_slots: 0,
@@ -311,6 +322,30 @@ mod tests {
         assert_eq!(memory_limited.cpu_slots, 1);
         assert_eq!(load_limited.cpu_slots, 2);
         assert_eq!(load_limited.memory_bytes, 2 * 1024);
+    }
+
+    #[test]
+    fn mutation_keeps_full_memory_bytes_and_attaches_result_bytes_only_when_reserved() {
+        let mut plan = admission(false);
+        plan.is_mutation = true;
+        plan.estimated_memory_bytes = 32 * 1024 * 1024;
+        plan.reserves_result_memory = true;
+
+        let request = plan.runtime_work_request(64 * 1024 * 1024, limits(8, 256 * 1024 * 1024));
+        assert_eq!(request.memory_bytes, 32 * 1024 * 1024);
+        assert_eq!(request.result_bytes, 64 * 1024 * 1024);
+
+        let zero_budget = plan.runtime_work_request(0, limits(8, 256 * 1024 * 1024));
+        assert_eq!(zero_budget.memory_bytes, 32 * 1024 * 1024);
+        assert_eq!(zero_budget.result_bytes, 0);
+
+        // Control/maintenance statements (e.g. CHECKPOINT) keep their exact
+        // memory floor with zero result reservation.
+        plan.estimated_memory_bytes = 64 * 1024 * 1024;
+        plan.reserves_result_memory = false;
+        let checkpoint = plan.runtime_work_request(64 * 1024 * 1024, limits(8, 64 * 1024 * 1024));
+        assert_eq!(checkpoint.memory_bytes, 64 * 1024 * 1024);
+        assert_eq!(checkpoint.result_bytes, 0);
     }
 
     #[test]
