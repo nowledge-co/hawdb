@@ -2496,15 +2496,41 @@ fn readonly_branch_mutations_leave_catalog_unchanged() {
         },
     )
     .unwrap();
-    assert!(database
-        .create_branch(create_request(&database, &main))
-        .is_err());
-    assert!(database
-        .initialize_main_branch(Uuid::from_u128(11), main.id)
-        .is_err());
-    assert!(database
-        .delete_branch(BranchSelector::Id(child.id))
-        .is_err());
+    assert!(matches!(
+        database.exclusive_directory_lease(),
+        Err(HawDBError::ReadOnly {
+            operation: "exclusive_directory_lease"
+        })
+    ));
+    for error in [
+        database
+            .create_branch(create_request(&database, &main))
+            .unwrap_err(),
+        database
+            .initialize_main_branch(Uuid::from_u128(11), main.id)
+            .unwrap_err(),
+        database
+            .initialize_branch_catalog(Uuid::from_u128(11), main.id)
+            .unwrap_err(),
+        database
+            .delete_branch(BranchSelector::Id(child.id))
+            .unwrap_err(),
+    ] {
+        assert!(matches!(
+            HawDBError::from(error),
+            HawDBError::ReadOnly {
+                operation: "change_branch_metadata"
+            }
+        ));
+    }
+    assert!(matches!(
+        database.reclaim_branch_storage(Default::default()),
+        Err(HawDBError::ReadOnly { .. })
+    ));
+    assert!(matches!(
+        database.recover_pending_branch_creates(Default::default()),
+        Err(HawDBError::ReadOnly { .. })
+    ));
     assert_eq!(std::fs::read(catalog_path).unwrap(), before);
     drop(database);
     std::fs::remove_dir_all(path).unwrap();

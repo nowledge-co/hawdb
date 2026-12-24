@@ -384,10 +384,9 @@ impl StartupMigrationOwnership {
         graph_lease: &std::sync::Arc<hawdb_storage::ownership::DatabaseDirectoryLease>,
     ) -> Result<Self> {
         if !graph_lease.is_writable() {
-            return Err(HawDBError::Semantic(
-                "startup search storage migration requires a writable exclusive database directory lease"
-                    .to_string(),
-            ));
+            return Err(HawDBError::ReadOnly {
+                operation: "migrate_search_storage_format",
+            });
         }
         let binding_identity = graph_lease.graph_binding_identity()?.ok_or_else(|| {
             HawDBError::Semantic(

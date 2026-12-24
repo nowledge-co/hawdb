@@ -923,12 +923,7 @@ impl Database {
         let runtime = self.runtime.get()?;
         runtime.store.ensure_usable()?;
         runtime.store.ensure_writes_allowed()?;
-        if self.config.read_only {
-            return Err(HawDBError::Execution(
-                "database is opened in read-only mode".to_string(),
-            ));
-        }
-        Ok(())
+        self.config.ensure_write_mode()
     }
 
     pub fn project_graph(&self, rel_type: Option<&str>) -> Result<ProjectedGraph> {

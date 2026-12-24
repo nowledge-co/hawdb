@@ -113,6 +113,12 @@ fn resident_projection_markers_are_durable_idempotent_and_validated() {
             GraphMode::ShadowReadOnly,
         );
         let (handle, _) = EmbeddedStoreHandle::open_with_options(read_only).unwrap();
+        assert!(matches!(
+            handle.adopt_legacy_search_projection_binding(),
+            Err(HawDBError::ReadOnly {
+                operation: "adopt_legacy_search_projection_binding"
+            })
+        ));
         assert_marked(&handle);
         for error in [
             handle

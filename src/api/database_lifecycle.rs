@@ -92,6 +92,11 @@ impl Database {
     pub(crate) fn exclusive_directory_lease(
         &self,
     ) -> Result<Arc<hawdb_storage::ownership::DatabaseDirectoryLease>> {
+        if self.config.read_only {
+            return Err(HawDBError::ReadOnly {
+                operation: "exclusive_directory_lease",
+            });
+        }
         self.runtime
             .get()?
             .store

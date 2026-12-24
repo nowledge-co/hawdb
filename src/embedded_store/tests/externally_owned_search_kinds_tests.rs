@@ -369,7 +369,9 @@ fn reopen_refuses_a_different_set_and_restores_a_missing_record() {
         );
         assert!(matches!(
             reader.acknowledge_externally_owned_rows_restored(second),
-            Err(HawDBError::Semantic(_))
+            Err(HawDBError::ReadOnly {
+                operation: "acknowledge_externally_owned_rows_restored"
+            })
         ));
         drop(reader);
 
@@ -871,7 +873,15 @@ fn corrupt_ownership_records_are_typed_and_reset_by_an_explicit_open() {
         ) else {
             panic!("a read-only open cannot reset");
         };
-        assert!(matches!(error, HawDBError::Semantic(_)), "{error}");
+        assert!(
+            matches!(
+                error,
+                HawDBError::ReadOnly {
+                    operation: "reset_externally_owned_search_kinds"
+                }
+            ),
+            "{error}"
+        );
         let (handle, _) = EmbeddedStoreHandle::open_with_options(
             options(&root, layout, owned()).with_externally_owned_search_kinds_reset(),
         )
