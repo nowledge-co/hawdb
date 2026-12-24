@@ -265,7 +265,7 @@ mod tests {
             ")".repeat(MAX_CYPHER_PARSER_DEPTH)
         );
         assert!(parse_pipeline(&deep).is_err());
-        assert!(parse_pipeline("MATCH (n:Item) RETURN lower(COUNT(n))").is_err());
+        assert!(parse_pipeline("MATCH (n:Item) RETURN lower(COUNT(n))").is_ok());
     }
 
     #[test]

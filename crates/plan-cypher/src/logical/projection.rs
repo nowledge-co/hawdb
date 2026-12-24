@@ -439,9 +439,11 @@ pub(super) fn plan_return_items_with_columns(
     parameters: &BTreeMap<String, Value>,
 ) -> Result<PlannedReturns> {
     if items.iter().any(|item| {
-        matches!(
+        !matches!(
             item.expression.kind,
-            ReturnExpressionKind::Arithmetic { .. } | ReturnExpressionKind::ListFunction { .. }
+            ReturnExpressionKind::Value(_)
+                | ReturnExpressionKind::Path(_)
+                | ReturnExpressionKind::Aggregate(_)
         )
     }) {
         return super::arithmetic::plan_composed_returns(scope, column_scope, items, parameters);
@@ -460,17 +462,6 @@ pub(super) fn plan_return_items_with_columns(
         let mut aggregations = Vec::new();
         for item in items {
             match &item.expression.kind {
-                ReturnExpressionKind::Value(_)
-                | ReturnExpressionKind::Path(_)
-                | ReturnExpressionKind::Arithmetic { .. }
-                | ReturnExpressionKind::ListFunction { .. } => {
-                    group_keys.push(plan_projection_with_columns(
-                        scope,
-                        column_scope,
-                        item,
-                        parameters,
-                    )?);
-                }
                 ReturnExpressionKind::Aggregate(_) => {
                     aggregations.push(plan_aggregation_with_columns(
                         scope,
@@ -479,6 +470,15 @@ pub(super) fn plan_return_items_with_columns(
                         parameters,
                     )?);
                 }
+                ReturnExpressionKind::Value(_) | ReturnExpressionKind::Path(_) => {
+                    group_keys.push(plan_projection_with_columns(
+                        scope,
+                        column_scope,
+                        item,
+                        parameters,
+                    )?);
+                }
+                _ => unreachable!("composed return items handled above"),
             }
         }
         Ok(PlannedReturns::Aggregations {

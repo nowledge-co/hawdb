@@ -199,15 +199,33 @@ fn scalar_contexts_reject_nested_aggregates() {
         "max(m.id)",
         "avg(m.id)",
     ] {
+        // Projection and ORDER BY expressions may now nest aggregates (#2147).
         for query in [
             format!("MATCH (m:Memory) RETURN coalesce({aggregate}, 0)"),
             format!("MATCH (m:Memory) RETURN lower({aggregate})"),
+            format!("MATCH (m:Memory) RETURN CASE WHEN {aggregate} IS NOT NULL THEN {aggregate} ELSE 0 END"),
             format!("MATCH (m:Memory) RETURN m.id ORDER BY coalesce({aggregate}, 0)"),
         ] {
-            assert!(parse(&query).is_err(), "accepted nested aggregate: {query}");
+            assert!(parse(&query).is_ok(), "rejected nested aggregate: {query}");
+        }
+        // Non-projection scalar contexts continue to reject aggregates.
+        for query in [
+            format!("MATCH (m:Memory) WHERE {aggregate} > 0 RETURN m"),
+            format!("MATCH (m:Memory) WHERE coalesce({aggregate}, 0) > 0 RETURN m"),
+            format!("MATCH (m:Memory) SET m.x = {aggregate}"),
+            format!("MATCH (m:Memory) SET m.x = coalesce({aggregate}, 0)"),
+        ] {
+            assert!(
+                parse(&query).is_err(),
+                "accepted aggregate in non-projection context: {query}"
+            );
         }
         assert!(parse(&format!("MATCH (m:Memory) RETURN {aggregate}")).is_ok());
     }
+    // Aggregates nested inside another aggregate parse so the planner emits a
+    // typed HawDBError::Semantic instead of a Parse error.
+    assert!(parse("MATCH (m:Memory) RETURN max(count(m.id))").is_ok());
+    assert!(parse("MATCH (m:Memory) RETURN max(coalesce(count(m.id), 0))").is_ok());
 }
 
 #[test]

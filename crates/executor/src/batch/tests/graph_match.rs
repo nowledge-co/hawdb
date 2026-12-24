@@ -167,6 +167,31 @@ fn scalar_columns_aggregate_without_stale_graph_bindings() {
 }
 
 #[test]
+fn nested_aggregates_evaluate_after_grouping_and_order_correctly() {
+    let rows = execute(
+        "MATCH (n:Memory) OPTIONAL MATCH (n)-[:MENTIONS]->(m:Memory) \
+         RETURN n.id AS id, \
+                CASE WHEN MAX(m.id) IS NOT NULL THEN MAX(m.id) ELSE n.id END AS latest, \
+                COALESCE(MAX(m.id), 0) AS coalesced, \
+                MAX(m.id) IS NULL AS missing, \
+                COUNT(m) + 1 AS plus_one \
+         ORDER BY COALESCE(MAX(m.id), 0) DESC",
+    )
+    .unwrap();
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0].values["id"], Value::Int(1));
+    assert_eq!(rows[0].values["latest"], Value::Int(2));
+    assert_eq!(rows[0].values["coalesced"], Value::Int(2));
+    assert_eq!(rows[0].values["missing"], Value::Bool(false));
+    assert_eq!(rows[0].values["plus_one"], Value::Int(2));
+    assert_eq!(rows[1].values["id"], Value::Int(2));
+    assert_eq!(rows[1].values["latest"], Value::Int(2));
+    assert_eq!(rows[1].values["coalesced"], Value::Int(0));
+    assert_eq!(rows[1].values["missing"], Value::Bool(true));
+    assert_eq!(rows[1].values["plus_one"], Value::Int(1));
+}
+
+#[test]
 fn relationship_aliases_are_restored_after_grouping() {
     let rows = execute("MATCH (n:Memory)-[r:MENTIONS]->(m:Memory) WITH r AS edge, COUNT(m) AS seen RETURN id(edge) AS id, type(edge) AS kind, seen").unwrap();
     assert_eq!(rows[0].values["id"], Value::Int(0));
