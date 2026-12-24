@@ -75,6 +75,30 @@ impl RetainedHeapBytes for PhysicalPlan {
             Self::CreateNodeTable { name } => {
                 checked_retained_heap_sum([name.retained_heap_bytes()])
             }
+            Self::CreateNodeTableWithSchema {
+                name,
+                if_not_exists,
+                columns,
+                primary_key,
+            } => {
+                let mut total = name.retained_heap_bytes()?;
+                total = total.checked_add(if_not_exists.retained_heap_bytes()?)?;
+                for col in columns {
+                    total = total.checked_add(col.name.retained_heap_bytes()?)?;
+                    total = total.checked_add(col.value_type.retained_heap_bytes()?)?;
+                    total = total.checked_add(col.nullable.retained_heap_bytes()?)?;
+                    total = total.checked_add(match &col.default {
+                        Some(hawdb_core::PropertyDefault::Value(value)) => {
+                            value.retained_heap_bytes()?
+                        }
+                        _ => 0,
+                    })?;
+                }
+                if let Some(pk) = primary_key {
+                    total = total.checked_add(pk.retained_heap_bytes()?)?;
+                }
+                Some(total)
+            }
             Self::CreateRelationshipTable { name } => {
                 checked_retained_heap_sum([name.retained_heap_bytes()])
             }

@@ -3998,6 +3998,7 @@ fn validate_changed_node_uniqueness(
                     return GraphScanControl::Continue;
                 }
                 if let Some(value) = node.properties.get(&constraint.property)
+                    && value != &Value::Null
                     && let Some(changed_id) = changed_values.get(value)
                 {
                     violation = Some((node.id, *changed_id));
@@ -4137,6 +4138,7 @@ fn validate_changed_relationship_uniqueness(
                     return GraphScanControl::Continue;
                 }
                 if let Some(value) = relationship.properties.get(&constraint.property)
+                    && value != &Value::Null
                     && let Some(changed_id) = changed_values.get(value)
                 {
                     violation = Some((relationship.id, *changed_id));
@@ -4243,6 +4245,136 @@ fn validate_unique_relationship_property_streaming(
         }
     })?;
     validation_error.map_or(Ok(()), Err)
+}
+
+fn validate_unique_property_streaming_with_changes(
+    store: &GraphStore,
+    catalog: &Catalog,
+    label_id: LabelId,
+    property: &str,
+    changes: &BTreeMap<NodeId, Option<NodeRecord>>,
+) -> Result<()> {
+    let mut seen = BTreeMap::<Value, NodeId>::new();
+    let mut validation_error = None;
+    store.visit_nodes_owned(Some(label_id), |node| {
+        let effective = match changes.get(&node.id) {
+            Some(Some(updated)) => updated,
+            Some(None) => return GraphScanControl::Continue,
+            None => &node,
+        };
+        if !effective.labels.contains(&label_id) {
+            return GraphScanControl::Continue;
+        }
+        let Some(value) = effective.properties.get(property) else {
+            return GraphScanControl::Continue;
+        };
+        if value == &Value::Null {
+            return GraphScanControl::Continue;
+        }
+        if let Some(previous) = seen.insert(value.clone(), effective.id) {
+            let label = catalog.label_name(label_id).unwrap_or("<unknown>");
+            validation_error = Some(HawDBError::Storage(format!(
+                "unique constraint violation on :{label}({property}) for nodes {} and {}",
+                previous.0, effective.id.0
+            )));
+            GraphScanControl::Stop
+        } else {
+            GraphScanControl::Continue
+        }
+    })?;
+    if let Some(error) = validation_error {
+        return Err(error);
+    }
+    for (id, change) in changes {
+        let Some(node) = change else {
+            continue;
+        };
+        if !node.labels.contains(&label_id) {
+            continue;
+        }
+        let Some(value) = node.properties.get(property) else {
+            continue;
+        };
+        if value == &Value::Null {
+            continue;
+        }
+        if let Some(previous) = seen.get(value)
+            && previous != id
+        {
+            let label = catalog.label_name(label_id).unwrap_or("<unknown>");
+            return Err(HawDBError::Storage(format!(
+                "unique constraint violation on :{label}({property}) for nodes {} and {}",
+                previous.0, id.0
+            )));
+        }
+        seen.insert(value.clone(), *id);
+    }
+    Ok(())
+}
+
+fn validate_unique_relationship_property_streaming_with_changes(
+    store: &GraphStore,
+    catalog: &Catalog,
+    rel_type_id: RelTypeId,
+    property: &str,
+    changes: &BTreeMap<RelId, Option<RelRecord>>,
+) -> Result<()> {
+    let mut seen = BTreeMap::<Value, RelId>::new();
+    let mut validation_error = None;
+    store.visit_relationships_owned(Some(rel_type_id), |rel| {
+        let effective = match changes.get(&rel.id) {
+            Some(Some(updated)) => updated,
+            Some(None) => return GraphScanControl::Continue,
+            None => &rel,
+        };
+        if effective.rel_type != rel_type_id {
+            return GraphScanControl::Continue;
+        }
+        let Some(value) = effective.properties.get(property) else {
+            return GraphScanControl::Continue;
+        };
+        if value == &Value::Null {
+            return GraphScanControl::Continue;
+        }
+        if let Some(previous) = seen.insert(value.clone(), effective.id) {
+            let rel_type = catalog.rel_type_name(rel_type_id).unwrap_or("<unknown>");
+            validation_error = Some(HawDBError::Storage(format!(
+                "relationship unique constraint violation on :{rel_type}({property}) for relationships {} and {}",
+                previous.0, effective.id.0
+            )));
+            GraphScanControl::Stop
+        } else {
+            GraphScanControl::Continue
+        }
+    })?;
+    if let Some(error) = validation_error {
+        return Err(error);
+    }
+    for (id, change) in changes {
+        let Some(rel) = change else {
+            continue;
+        };
+        if rel.rel_type != rel_type_id {
+            continue;
+        }
+        let Some(value) = rel.properties.get(property) else {
+            continue;
+        };
+        if value == &Value::Null {
+            continue;
+        }
+        if let Some(previous) = seen.get(value)
+            && previous != id
+        {
+            let rel_type = catalog.rel_type_name(rel_type_id).unwrap_or("<unknown>");
+            return Err(HawDBError::Storage(format!(
+                "relationship unique constraint violation on :{rel_type}({property}) for relationships {} and {}",
+                previous.0, id.0
+            )));
+        }
+        seen.insert(value.clone(), *id);
+    }
+    Ok(())
 }
 
 fn generated_stable_id(kind: &str, physical_id: u64) -> Value {

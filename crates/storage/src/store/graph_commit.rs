@@ -1268,8 +1268,190 @@ impl GraphStore {
         for relationship in relationship_changes.values().flatten() {
             validate_relationship_record_constraints(catalog, relationship)?;
         }
+        if wal_ops_touched_records(ops).is_none() {
+            self.validate_out_of_core_ddl_constraints(
+                catalog,
+                &node_changes,
+                &relationship_changes,
+            )?;
+        }
         validate_changed_node_uniqueness(self, catalog, &node_changes)?;
         validate_changed_relationship_uniqueness(self, catalog, &relationship_changes)
+    }
+
+    fn validate_out_of_core_ddl_constraints(
+        &self,
+        catalog: &Catalog,
+        node_changes: &BTreeMap<NodeId, Option<NodeRecord>>,
+        relationship_changes: &BTreeMap<RelId, Option<RelRecord>>,
+    ) -> Result<()> {
+        // When a batch introduces constraints or property descriptors in the
+        // same commit as data writes, validate all existing (overlaid with
+        // batch changes) records against every active constraint in `catalog`.
+        for constraint in catalog.unique_constraints() {
+            let crate::schema::ConstraintSubject::Node(label_id) = constraint.subject else {
+                continue;
+            };
+            validate_unique_property_streaming_with_changes(
+                self,
+                catalog,
+                label_id,
+                &constraint.property,
+                node_changes,
+            )?;
+        }
+        for constraint in catalog.relationship_unique_constraints() {
+            let crate::schema::ConstraintSubject::Relationship(rel_type_id) = constraint.subject
+            else {
+                continue;
+            };
+            validate_unique_relationship_property_streaming_with_changes(
+                self,
+                catalog,
+                rel_type_id,
+                &constraint.property,
+                relationship_changes,
+            )?;
+        }
+        for constraint in catalog.node_property_exists_constraints() {
+            let crate::schema::ConstraintSubject::Node(label_id) = constraint.subject else {
+                continue;
+            };
+            let mut violation = None;
+            self.visit_nodes_owned(Some(label_id), |node| {
+                let effective = match node_changes.get(&node.id) {
+                    Some(Some(updated)) => updated,
+                    Some(None) => return GraphScanControl::Continue,
+                    None => &node,
+                };
+                if effective.labels.contains(&label_id)
+                    && !effective
+                        .properties
+                        .get(&constraint.property)
+                        .is_some_and(|value| value != &Value::Null)
+                {
+                    violation = Some(effective.id);
+                    GraphScanControl::Stop
+                } else {
+                    GraphScanControl::Continue
+                }
+            })?;
+            if let Some(id) = violation {
+                let label = catalog.label_name(label_id).unwrap_or("<unknown>");
+                return Err(HawDBError::Storage(format!(
+                    "node property exists constraint violation on :{label}({}) for node {}",
+                    constraint.property, id.0
+                )));
+            }
+        }
+        for constraint in catalog.relationship_property_exists_constraints() {
+            let crate::schema::ConstraintSubject::Relationship(rel_type_id) = constraint.subject
+            else {
+                continue;
+            };
+            let mut violation = None;
+            self.visit_relationships_owned(Some(rel_type_id), |rel| {
+                let effective = match relationship_changes.get(&rel.id) {
+                    Some(Some(updated)) => updated,
+                    Some(None) => return GraphScanControl::Continue,
+                    None => &rel,
+                };
+                if effective.rel_type == rel_type_id
+                    && !effective
+                        .properties
+                        .get(&constraint.property)
+                        .is_some_and(|value| value != &Value::Null)
+                {
+                    violation = Some(effective.id);
+                    GraphScanControl::Stop
+                } else {
+                    GraphScanControl::Continue
+                }
+            })?;
+            if let Some(id) = violation {
+                let rel_type = catalog.rel_type_name(rel_type_id).unwrap_or("<unknown>");
+                return Err(HawDBError::Storage(format!(
+                    "relationship property exists constraint violation on :{rel_type}({}) for relationship {}",
+                    constraint.property, id.0
+                )));
+            }
+        }
+        for property in catalog.property_descriptors() {
+            if property.state != SchemaObjectState::Public {
+                continue;
+            }
+            let Some(table) = catalog.table_descriptor(property.table_id) else {
+                continue;
+            };
+            if table.state != SchemaObjectState::Public {
+                continue;
+            }
+            match table.kind {
+                TableKind::Node => {
+                    let Some(label_id) = catalog.label_id(&table.name) else {
+                        continue;
+                    };
+                    let mut violation: Option<HawDBError> = None;
+                    self.visit_nodes_owned(Some(label_id), |node| {
+                        let effective = match node_changes.get(&node.id) {
+                            Some(Some(updated)) => updated,
+                            Some(None) => return GraphScanControl::Continue,
+                            None => &node,
+                        };
+                        if effective.labels.contains(&label_id)
+                            && let Err(error) = validate_property_schema_value(
+                                &table.name,
+                                &property.name,
+                                property.value_type,
+                                property.nullable,
+                                effective.properties.get(&property.name),
+                                &format!("node {}", effective.id.0),
+                            )
+                        {
+                            violation = Some(error);
+                            GraphScanControl::Stop
+                        } else {
+                            GraphScanControl::Continue
+                        }
+                    })?;
+                    if let Some(error) = violation {
+                        return Err(error);
+                    }
+                }
+                TableKind::Relationship => {
+                    let Some(rel_type_id) = catalog.rel_type_id(&table.name) else {
+                        continue;
+                    };
+                    let mut violation: Option<HawDBError> = None;
+                    self.visit_relationships_owned(Some(rel_type_id), |rel| {
+                        let effective = match relationship_changes.get(&rel.id) {
+                            Some(Some(updated)) => updated,
+                            Some(None) => return GraphScanControl::Continue,
+                            None => &rel,
+                        };
+                        if effective.rel_type == rel_type_id
+                            && let Err(error) = validate_property_schema_value(
+                                &table.name,
+                                &property.name,
+                                property.value_type,
+                                property.nullable,
+                                effective.properties.get(&property.name),
+                                &format!("relationship {}", effective.id.0),
+                            )
+                        {
+                            violation = Some(error);
+                            GraphScanControl::Stop
+                        } else {
+                            GraphScanControl::Continue
+                        }
+                    })?;
+                    if let Some(error) = violation {
+                        return Err(error);
+                    }
+                }
+            }
+        }
+        Ok(())
     }
 
     fn collect_out_of_core_record_changes(
@@ -1485,6 +1667,18 @@ impl<F: FnMut() -> hawdb_core::temporal::PlainDateTime> MutationBatchStaging<F> 
                 self.stage_create_node_table(name);
                 Ok(())
             }
+            GraphMutation::CreateNodeTableWithSchema {
+                name,
+                if_not_exists,
+                columns,
+                primary_key,
+            } => self.stage_create_node_table_with_schema(
+                store,
+                name,
+                if_not_exists,
+                columns,
+                primary_key,
+            ),
             GraphMutation::CreateRelationshipTable { name } => {
                 self.stage_create_relationship_table(name);
                 Ok(())
@@ -1754,6 +1948,174 @@ impl<F: FnMut() -> hawdb_core::temporal::PlainDateTime> MutationBatchStaging<F> 
                 ("created".to_string(), Value::Bool(true)),
             ]));
         }
+    }
+
+    fn stage_create_node_table_with_schema(
+        &mut self,
+        store: &GraphStore,
+        name: String,
+        if_not_exists: bool,
+        columns: Vec<hawdb_storage_contracts::mutation::NodeTableColumnSpec>,
+        primary_key: Option<String>,
+    ) -> Result<()> {
+        let existing_table = self.working_catalog.table_id(TableKind::Node, &name);
+        if existing_table.is_some() && !if_not_exists {
+            return Err(HawDBError::Schema {
+                surface: hawdb_core::RelationalErrorSurface::Storage,
+                message: format!("node table '{name}' already exists"),
+            });
+        }
+        // If the table already exists with IF NOT EXISTS, verify that any
+        // declared PK and column definitions do not conflict with existing ones.
+        if let Some(table_id) = existing_table {
+            let label_id = self.working_catalog.label_id(&name);
+            if let Some(ref pk) = primary_key
+                && let Some(label_id) = label_id
+            {
+                let existing_pks: Vec<String> = self
+                    .working_catalog
+                    .unique_constraints()
+                    .filter(|c| c.subject == crate::schema::ConstraintSubject::Node(label_id))
+                    .map(|c| c.property.clone())
+                    .collect();
+                if !existing_pks.is_empty() && !existing_pks.iter().any(|p| p == pk) {
+                    return Err(HawDBError::Schema {
+                        surface: hawdb_core::RelationalErrorSurface::Storage,
+                        message: format!(
+                            "node table '{name}' already has unique/primary key constraint(s) {:?}, conflicting with PRIMARY KEY({pk})",
+                            existing_pks
+                        ),
+                    });
+                }
+            }
+            for col in &columns {
+                if let Some(prop_id) = self
+                    .working_catalog
+                    .property_descriptor_id(table_id, &col.name)
+                    && let Some(existing) = self.working_catalog.property_descriptor(prop_id)
+                {
+                    let existing_default = existing.default.as_ref().map(|d| &d.value);
+                    if existing.value_type != col.value_type
+                        || existing.nullable != col.nullable
+                        || existing_default != col.default.as_ref()
+                    {
+                        return Err(HawDBError::Schema {
+                            surface: hawdb_core::RelationalErrorSurface::Storage,
+                            message: format!(
+                                "property '{name}.{}' is already declared as {:?}{}{}; CREATE NODE TABLE IF NOT EXISTS cannot change an existing descriptor",
+                                col.name,
+                                existing.value_type,
+                                if existing.nullable { "" } else { " NOT NULL" },
+                                existing_default
+                                    .map(|value| format!(" DEFAULT {value}"))
+                                    .unwrap_or_default(),
+                            ),
+                        });
+                    }
+                }
+            }
+        }
+
+        let created = existing_table.is_none();
+        let table_id = if let Some(id) = existing_table {
+            id
+        } else {
+            self.ops.push(WalOp::CreateNodeTable { name: name.clone() });
+            self.working_catalog.get_or_create_label(&name);
+            self.working_catalog
+                .get_or_create_table(TableKind::Node, &name)
+        };
+        let label_id = self.working_catalog.get_or_create_label(&name);
+
+        // Register all declared columns using the same validation/default model
+        // as CREATE PROPERTY. PK columns have already been marked nullable=false.
+        for col in columns {
+            if self
+                .working_catalog
+                .property_descriptor_id(table_id, &col.name)
+                .is_some()
+            {
+                continue;
+            }
+            let (declaration, declared, state) = property_declaration_ops(
+                &self.working_catalog,
+                store,
+                &PropertyDeclaration {
+                    table_kind: TableKind::Node,
+                    table: &name,
+                    table_id,
+                    property: &col.name,
+                    value_type: col.value_type,
+                    nullable: col.nullable,
+                    default: col.default,
+                },
+            )?;
+            self.defaults_declared |= declared.is_some();
+            self.ops.extend(declaration);
+            self.working_catalog.get_or_create_property_with_default(
+                table_id,
+                &col.name,
+                col.value_type,
+                col.nullable,
+                declared,
+                state,
+            );
+        }
+
+        // For PRIMARY KEY(pk), atomically ensure:
+        //   1. NodePropertyUnique constraint (rejects duplicates, incl. existing data)
+        //   2. NodePropertyExists constraint (rejects NULL/missing PK)
+        //   3. Equality index on (label, pk) (gives IndexNodeSeek + fast uniqueness checks)
+        if let Some(pk) = primary_key {
+            if self
+                .working_catalog
+                .unique_constraint_id(label_id, &pk)
+                .is_none()
+            {
+                store.validate_unique_constraint(&self.working_catalog, label_id, &pk)?;
+                self.ops.push(WalOp::CreateUniqueConstraint {
+                    label: name.clone(),
+                    property: pk.clone(),
+                });
+                self.working_catalog
+                    .get_or_create_unique_constraint(label_id, &pk);
+            }
+            if self
+                .working_catalog
+                .node_property_exists_constraint_id(label_id, &pk)
+                .is_none()
+            {
+                store.validate_node_property_exists_constraint(
+                    &self.working_catalog,
+                    label_id,
+                    &pk,
+                )?;
+                self.ops.push(WalOp::CreateNodePropertyExistsConstraint {
+                    label: name.clone(),
+                    property: pk.clone(),
+                });
+                self.working_catalog
+                    .get_or_create_node_property_exists_constraint(label_id, &pk);
+            }
+            if self
+                .working_catalog
+                .property_index_id(label_id, &pk)
+                .is_none()
+            {
+                self.ops.push(WalOp::CreateIndex {
+                    label: name.clone(),
+                    property: pk.clone(),
+                });
+                self.working_catalog
+                    .get_or_create_property_index(label_id, &pk);
+            }
+        }
+
+        self.rows.push(BTreeMap::from([
+            ("table_id".to_string(), Value::Int(table_id.0 as i64)),
+            ("created".to_string(), Value::Bool(created)),
+        ]));
+        Ok(())
     }
 
     fn stage_create_relationship_table(&mut self, name: String) {

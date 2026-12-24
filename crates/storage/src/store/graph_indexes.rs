@@ -1336,6 +1336,9 @@ impl GraphStore {
                     let Some(value) = node.properties.get(&constraint.property) else {
                         continue;
                     };
+                    if value == &Value::Null {
+                        continue;
+                    }
                     if let Some(touched_id) = touched_values.get(value) {
                         let label = catalog.label_name(label_id).unwrap_or("<unknown>");
                         return Err(HawDBError::Storage(format!(

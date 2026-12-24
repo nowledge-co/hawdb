@@ -23,7 +23,7 @@ use hawdb_plan_cypher::{PhysicalPlan, RelationshipOnCreateValue, SetValue};
 use hawdb_storage_contracts::mutation::{
     ConnectedNodesCreate, GraphMutation, MatchedRelationshipCopyMerge, MatchedRelationshipCreate,
     MatchedRelationshipMerge, MatchedRelationshipRetargetMerge,
-    MatchedRelationshipSourceRetargetMerge, NodeSetAssignment, NodeSetValue,
+    MatchedRelationshipSourceRetargetMerge, NodeSetAssignment, NodeSetValue, NodeTableColumnSpec,
     RelationshipOnCreatePropertyValue, RelationshipSetAssignment, RelationshipTargetNodeDelete,
 };
 
@@ -85,6 +85,25 @@ pub fn mutation_command(plan: &PhysicalPlan) -> Result<Option<GraphMutation>> {
         PhysicalPlan::CreateNodeTable { name } => {
             Ok(Some(GraphMutation::CreateNodeTable { name: name.clone() }))
         }
+        PhysicalPlan::CreateNodeTableWithSchema {
+            name,
+            if_not_exists,
+            columns,
+            primary_key,
+        } => Ok(Some(GraphMutation::CreateNodeTableWithSchema {
+            name: name.clone(),
+            if_not_exists: *if_not_exists,
+            columns: columns
+                .iter()
+                .map(|col| NodeTableColumnSpec {
+                    name: col.name.clone(),
+                    value_type: property_type_to_core(col.value_type),
+                    nullable: col.nullable,
+                    default: col.default.clone(),
+                })
+                .collect(),
+            primary_key: primary_key.clone(),
+        })),
         PhysicalPlan::CreateRelationshipTable { name } => {
             Ok(Some(GraphMutation::CreateRelationshipTable {
                 name: name.clone(),

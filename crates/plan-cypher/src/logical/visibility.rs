@@ -463,6 +463,7 @@ pub fn validate_node_visibility_predicates(
         LogicalPlan::CreateNodeLabel { .. }
         | LogicalPlan::CreateRelationshipType { .. }
         | LogicalPlan::CreateNodeTable { .. }
+        | LogicalPlan::CreateNodeTableWithSchema { .. }
         | LogicalPlan::CreateRelationshipTable { .. }
         | LogicalPlan::CreateProperty { .. }
         | LogicalPlan::AlterTableState { .. }
