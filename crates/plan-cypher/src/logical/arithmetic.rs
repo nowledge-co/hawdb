@@ -239,6 +239,12 @@ impl ComposedReturnBinder<'_> {
                     hawdb_cypher::ScalarBinaryOp::Contains => {
                         (ScalarBinaryOp::Contains, "CONTAINS")
                     }
+                    hawdb_cypher::ScalarBinaryOp::StartsWith => {
+                        (ScalarBinaryOp::StartsWith, "STARTS WITH")
+                    }
+                    hawdb_cypher::ScalarBinaryOp::EndsWith => {
+                        (ScalarBinaryOp::EndsWith, "ENDS WITH")
+                    }
                     hawdb_cypher::ScalarBinaryOp::ListContains => {
                         (ScalarBinaryOp::ListContains, "LIST_CONTAINS")
                     }

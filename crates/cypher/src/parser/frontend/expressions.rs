@@ -675,14 +675,8 @@ impl Transformer<'_> {
                     self.tree.required(tail, rule_id!("x_case_scalar")),
                     depth + 1,
                 )?;
-                let op = if self
-                    .text(self.tree.required(tail, rule_id!("x_contains_op")))
-                    .eq_ignore_ascii_case("IN")
-                {
-                    ScalarBinaryOp::In
-                } else {
-                    ScalarBinaryOp::Contains
-                };
+                let op =
+                    self.contains_binary_op(self.tree.required(tail, rule_id!("x_contains_op")));
                 self.source(
                     node,
                     ScalarExpressionKind::Binary {
@@ -730,6 +724,18 @@ impl Transformer<'_> {
         depth: usize,
     ) -> Result<MatchPattern> {
         self.pattern(node, depth, &mut 0)
+    }
+    pub(super) fn contains_binary_op(&self, node: NodeId) -> ScalarBinaryOp {
+        let first = self.tokens[self.tree.node(node).start];
+        if first.is_keyword(self.input, "IN") {
+            ScalarBinaryOp::In
+        } else if first.is_keyword(self.input, "STARTS") {
+            ScalarBinaryOp::StartsWith
+        } else if first.is_keyword(self.input, "ENDS") {
+            ScalarBinaryOp::EndsWith
+        } else {
+            ScalarBinaryOp::Contains
+        }
     }
     pub(super) fn comparison_operator(&self, node: NodeId) -> ScalarBinaryOp {
         match self.text(node) {

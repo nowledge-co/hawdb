@@ -607,6 +607,8 @@ pub enum ScalarBinaryOp {
     Gt,
     Gte,
     Contains,
+    StartsWith,
+    EndsWith,
     ListContains,
     /// `element IN list` with openCypher three-valued semantics.
     In,

@@ -135,14 +135,8 @@ impl Transformer<'_> {
                         self.tree.required(tail, rule_id!("x_case_scalar")),
                         depth + 1,
                     )?;
-                    let op = if self
-                        .text(self.tree.required(tail, rule_id!("x_contains_op")))
-                        .eq_ignore_ascii_case("IN")
-                    {
-                        ScalarBinaryOp::In
-                    } else {
-                        ScalarBinaryOp::Contains
-                    };
+                    let op = self
+                        .contains_binary_op(self.tree.required(tail, rule_id!("x_contains_op")));
                     let right_span = right.span;
                     let right = AstNode {
                         kind: ReturnExpressionKind::Value(right),
@@ -980,14 +974,8 @@ impl Transformer<'_> {
                     self.tree.required(tail, rule_id!("x_case_scalar")),
                     depth + 1,
                 )?;
-                let op = if self
-                    .text(self.tree.required(tail, rule_id!("x_contains_op")))
-                    .eq_ignore_ascii_case("IN")
-                {
-                    ScalarBinaryOp::In
-                } else {
-                    ScalarBinaryOp::Contains
-                };
+                let op =
+                    self.contains_binary_op(self.tree.required(tail, rule_id!("x_contains_op")));
                 self.source(
                     node,
                     ReturnExpressionKind::Binary {

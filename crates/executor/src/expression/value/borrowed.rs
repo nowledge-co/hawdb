@@ -1063,6 +1063,8 @@ fn expr_cannot_fail_boolean(
                 | ScalarBinaryOp::Gt
                 | ScalarBinaryOp::Gte
                 | ScalarBinaryOp::Contains
+                | ScalarBinaryOp::StartsWith
+                | ScalarBinaryOp::EndsWith
                 | ScalarBinaryOp::ListContains,
             right,
         } => {
@@ -1819,6 +1821,12 @@ fn binary<'a>(
                 ScalarBinaryOp::Gte => compare_property_values(left, ComparisonOp::Gte, right),
                 ScalarBinaryOp::Contains => {
                     matches!((left, right), (Value::String(left), Value::String(right)) if left.contains(right))
+                }
+                ScalarBinaryOp::StartsWith => {
+                    matches!((left, right), (Value::String(left), Value::String(right)) if left.starts_with(right))
+                }
+                ScalarBinaryOp::EndsWith => {
+                    matches!((left, right), (Value::String(left), Value::String(right)) if left.ends_with(right))
                 }
                 _ => unreachable!("handled before comparison"),
             },

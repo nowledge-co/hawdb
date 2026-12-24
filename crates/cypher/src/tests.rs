@@ -4044,6 +4044,110 @@ fn parses_string_prefix_and_suffix_predicates() {
 }
 
 #[test]
+fn parses_expression_string_prefix_suffix_and_contains_predicates() {
+    for (query, expected_op) in [
+        (
+            "MATCH (b:Memory) WHERE lower(b.title) STARTS WITH 'a' RETURN b",
+            ScalarBinaryOp::StartsWith,
+        ),
+        (
+            "MATCH (b:Memory) WHERE b.title STARTS WITH lower($p) RETURN b",
+            ScalarBinaryOp::StartsWith,
+        ),
+        (
+            "MATCH (b:Memory) WHERE b.title STARTS WITH 'a' + 'b' RETURN b",
+            ScalarBinaryOp::StartsWith,
+        ),
+        (
+            "MATCH (b:Memory) WHERE b.title + b.kind ENDS WITH lower($s) RETURN b",
+            ScalarBinaryOp::EndsWith,
+        ),
+        (
+            "MATCH (b:Memory) WHERE $p ENDS WITH 'db' RETURN b",
+            ScalarBinaryOp::EndsWith,
+        ),
+        (
+            "MATCH (b:Memory) WHERE (lower(b.title)) ENDS WITH $s RETURN b",
+            ScalarBinaryOp::EndsWith,
+        ),
+    ] {
+        let Statement::Pipeline(query_ast) = parse(query).unwrap() else {
+            panic!("expected pipeline for {query}");
+        };
+        assert!(
+            matches!(
+                pipeline_predicate(&query_ast, 0),
+                Some(PropertyPredicate::ExpressionEq {
+                    expression: AstNode {
+                        kind: ScalarExpressionKind::Binary { op, .. },
+                        ..
+                    },
+                    value: AstNode {
+                        kind: ScalarExpressionKind::Value(AstNode {
+                            kind: ValueExpressionKind::Literal(Value::Bool(true)),
+                            ..
+                        }),
+                        ..
+                    },
+                }) if op == expected_op
+            ),
+            "unexpected predicate for {query}: {:?}",
+            pipeline_predicate(&query_ast, 0)
+        );
+    }
+
+    let Statement::Pipeline(contains_query) =
+        parse("MATCH (b:Memory) WHERE b.title CONTAINS 'a' + 'b' RETURN b").unwrap()
+    else {
+        panic!("expected pipeline");
+    };
+    assert!(matches!(
+        pipeline_predicate(&contains_query, 0),
+        Some(PropertyPredicate::ExpressionContains { .. })
+    ));
+
+    let Statement::Pipeline(return_query) = parse(
+        "MATCH (b:Memory) RETURN lower(b.title) STARTS WITH 'a' AS p, lower(b.title) ENDS WITH $s AS e",
+    )
+    .unwrap() else {
+        panic!("expected pipeline");
+    };
+    let returns = &pipeline_return(&return_query).items;
+    assert!(
+        matches!(
+            &returns[0].expression.kind,
+            ReturnExpressionKind::Value(AstNode {
+                kind: ScalarExpressionKind::Binary {
+                    op: ScalarBinaryOp::StartsWith,
+                    ..
+                },
+                ..
+            })
+        ),
+        "unexpected return[0]: {:?}",
+        returns[0].expression.kind
+    );
+    assert!(
+        matches!(
+            &returns[1].expression.kind,
+            ReturnExpressionKind::Value(AstNode {
+                kind: ScalarExpressionKind::Binary {
+                    op: ScalarBinaryOp::EndsWith,
+                    ..
+                },
+                ..
+            })
+        ),
+        "unexpected return[1]: {:?}",
+        returns[1].expression.kind
+    );
+
+    // Invalid missing WITH must still fail to parse.
+    assert!(parse("MATCH (b:Memory) WHERE lower(b.title) STARTS 'a' RETURN b").is_err());
+    assert!(parse("MATCH (b:Memory) WHERE b.title ENDS 'a' RETURN b").is_err());
+}
+
+#[test]
 fn parses_regex_match_predicate() {
     let statement =
         parse("MATCH (m:Memory)-[:HAS_LABEL]->(l:Label) WHERE l.name =~ $pattern RETURN m")
