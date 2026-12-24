@@ -38,11 +38,12 @@ use super::{
     QueryContext,
 };
 use crate::error::{HawDBError, Result};
+use hawdb_executor::QueryMemoryLease;
 use hawdb_storage::file_io::{File, PooledEvictionPinFactory, ReadOnlyFilePool};
 use std::borrow::Borrow;
 use std::collections::BTreeSet;
 use std::ops::Range;
-use std::path::PathBuf;
+use std::path::Path;
 
 /// Segments with at most this many posting blocks keep them inline in
 /// `manifest.blocks` (zero extra I/O on small test fixtures).
@@ -69,20 +70,20 @@ impl DirectoryAnchor {
 }
 
 #[derive(Clone)]
-pub(crate) enum ManifestDirectorySource {
+pub(crate) enum ManifestDirectorySource<'a> {
     Pooled {
-        path: PathBuf,
+        path: &'a Path,
         len: u64,
         fd_pool: ReadOnlyFilePool,
         pin_factory: Option<PooledEvictionPinFactory>,
     },
     Path {
-        path: PathBuf,
+        path: &'a Path,
         len: u64,
     },
 }
 
-impl std::fmt::Debug for ManifestDirectorySource {
+impl std::fmt::Debug for ManifestDirectorySource<'_> {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Pooled { path, len, .. } => formatter
@@ -99,16 +100,10 @@ impl std::fmt::Debug for ManifestDirectorySource {
     }
 }
 
-impl ManifestDirectorySource {
+impl ManifestDirectorySource<'_> {
     fn expected_len(&self) -> u64 {
         match self {
             Self::Pooled { len, .. } | Self::Path { len, .. } => *len,
-        }
-    }
-
-    fn path_capacity(&self) -> usize {
-        match self {
-            Self::Pooled { path, .. } | Self::Path { path, .. } => path.as_os_str().len(),
         }
     }
 
@@ -138,7 +133,7 @@ impl ManifestDirectorySource {
 #[derive(Debug)]
 pub(super) struct PagedPostingDirectory {
     anchors: Box<[DirectoryAnchor]>,
-    source: ManifestDirectorySource,
+    file: File,
     max_block_bytes: u64,
     retained_bytes: usize,
     #[cfg(test)]
@@ -160,7 +155,7 @@ impl PostingBlockDirectory {
     pub(super) fn build(
         blocks: &mut Vec<BlockDescriptor>,
         raw_manifest_bytes: Option<&[u8]>,
-        source: Option<ManifestDirectorySource>,
+        source: Option<ManifestDirectorySource<'_>>,
         max_block_bytes: u64,
     ) -> Result<Self> {
         let posting_start = blocks.partition_point(|block| block.kind == BlockKind::Documents);
@@ -207,17 +202,17 @@ impl PostingBlockDirectory {
             anchor_heap_bytes = anchor_heap_bytes.saturating_add(anchor.heap_bytes());
             anchors.push(anchor);
         }
+        let file = source.open_file()?;
         let anchors = anchors.into_boxed_slice();
         let retained_bytes = anchors
             .len()
             .saturating_mul(std::mem::size_of::<DirectoryAnchor>())
-            .saturating_add(anchor_heap_bytes)
-            .saturating_add(source.path_capacity());
+            .saturating_add(anchor_heap_bytes);
         blocks.truncate(posting_start);
         blocks.shrink_to_fit();
         Ok(Self::Paged(PagedPostingDirectory {
             anchors,
-            source,
+            file,
             max_block_bytes,
             retained_bytes,
             #[cfg(test)]
@@ -273,6 +268,9 @@ impl PostingBlocksView<'_> {
 pub(super) struct ResolvedPostingBlocks<'a> {
     blocks: PostingBlocksView<'a>,
     ranges: Vec<Range<usize>>,
+    // Declared after `blocks` and `ranges` so decoded descriptors are freed
+    // before releasing their query-memory leases.
+    _memory: Vec<QueryMemoryLease>,
 }
 
 impl ResolvedPostingBlocks<'_> {
@@ -310,9 +308,10 @@ impl PagedPostingDirectory {
 
     fn read_bucket(
         &self,
-        file: &File,
         anchor: &DirectoryAnchor,
         out: &mut Vec<BlockDescriptor>,
+        context: Option<QueryContext<'_>>,
+        leases: &mut Vec<QueryMemoryLease>,
     ) -> Result<()> {
         let byte_len = anchor
             .byte_end
@@ -321,8 +320,12 @@ impl PagedPostingDirectory {
         let byte_len = usize::try_from(byte_len).map_err(|_| {
             HawDBError::Storage("lexical directory bucket exceeds address space".into())
         })?;
+        let _buffer_lease = context
+            .map(|ctx| ctx.memory.reserve(byte_len))
+            .transpose()?;
         let mut buffer = vec![0u8; byte_len];
-        file.read_exact_at(&mut buffer, anchor.byte_start)
+        self.file
+            .read_exact_at(&mut buffer, anchor.byte_start)
             .map_err(|error| {
                 HawDBError::or_stop(&error, || {
                     HawDBError::Storage(format!("lexical directory bucket read failed: {error}"))
@@ -353,6 +356,15 @@ impl PagedPostingDirectory {
                 "lexical directory bucket bounds mismatch".into(),
             ));
         }
+        if let Some(ctx) = context {
+            let key_bytes = out[before..].iter().fold(0usize, |sum, block| {
+                sum.saturating_add(block.min_key.capacity())
+                    .saturating_add(block.max_key.capacity())
+            });
+            if key_bytes > 0 {
+                leases.push(ctx.memory.reserve(key_bytes)?);
+            }
+        }
         Ok(())
     }
 
@@ -381,20 +393,30 @@ impl PagedPostingDirectory {
             return Ok(ResolvedPostingBlocks {
                 blocks: PostingBlocksView::Owned(Vec::new()),
                 ranges,
+                _memory: Vec::new(),
             });
         }
-        let file = self.source.open_file()?;
-        let mut blocks = Vec::with_capacity(
-            needed
-                .iter()
-                .map(|&idx| self.anchors[idx].block_count)
-                .sum(),
-        );
+        let total_blocks: usize = needed
+            .iter()
+            .map(|&idx| self.anchors[idx].block_count)
+            .sum();
+        let mut leases = Vec::new();
+        if let Some(ctx) = context {
+            let block_struct_bytes = total_blocks
+                .checked_mul(std::mem::size_of::<BlockDescriptor>())
+                .ok_or_else(|| {
+                    HawDBError::Execution("lexical directory blocks exceed address space".into())
+                })?;
+            if block_struct_bytes > 0 {
+                leases.push(ctx.memory.reserve(block_struct_bytes)?);
+            }
+        }
+        let mut blocks = Vec::with_capacity(total_blocks);
         let mut offsets = Vec::with_capacity(needed.len());
         for &anchor_idx in &needed {
             query_context::check(context)?;
             let start = blocks.len();
-            self.read_bucket(&file, &self.anchors[anchor_idx], &mut blocks)?;
+            self.read_bucket(&self.anchors[anchor_idx], &mut blocks, context, &mut leases)?;
             offsets.push((anchor_idx, start..blocks.len()));
         }
         let mut ranges = Vec::with_capacity(anchor_ranges.len());
@@ -421,6 +443,7 @@ impl PagedPostingDirectory {
         Ok(ResolvedPostingBlocks {
             blocks: PostingBlocksView::Owned(blocks),
             ranges,
+            _memory: leases,
         })
     }
 }
@@ -450,6 +473,7 @@ impl LexicalProjectionReader {
                 Ok(ResolvedPostingBlocks {
                     blocks: PostingBlocksView::Borrowed(postings),
                     ranges,
+                    _memory: Vec::new(),
                 })
             }
             PostingBlockDirectory::Paged(paged) => paged.resolve(query_terms, context),
@@ -476,9 +500,11 @@ impl LexicalProjectionReader {
     pub(super) fn all_blocks_for_test(&self) -> Vec<BlockDescriptor> {
         let mut all = self.manifest.blocks.clone();
         if let PostingBlockDirectory::Paged(paged) = &self.posting_directory {
-            let file = paged.source.open_file().unwrap();
+            let mut leases = Vec::new();
             for anchor in &*paged.anchors {
-                paged.read_bucket(&file, anchor, &mut all).unwrap();
+                paged
+                    .read_bucket(anchor, &mut all, None, &mut leases)
+                    .unwrap();
             }
         }
         all

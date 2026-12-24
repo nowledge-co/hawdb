@@ -2398,11 +2398,18 @@ impl SearchOutOfCoreSegmentReader {
             ..LexicalProjectionConfig::default()
         };
         let lazy_open_verify = !verify_vector_only && capture.is_none() && cleanup_source.is_none();
+        let unadmitted_manifest_path = (lazy_open_verify && admission.is_none())
+            .then(|| root.join(&manifest.lexical_manifest_file));
         let make_manifest_source = || {
             if !lazy_open_verify {
                 return None;
             }
-            let manifest_path = root.join(&manifest.lexical_manifest_file);
+            let manifest_path = match lexical_path.as_ref() {
+                Some(path) => path.as_ref(),
+                None => unadmitted_manifest_path
+                    .as_deref()
+                    .expect("unadmitted lexical manifest path"),
+            };
             Some(match fd_pool {
                 Some((pool, identity)) => {
                     crate::lexical_projection::ManifestDirectorySource::Pooled {

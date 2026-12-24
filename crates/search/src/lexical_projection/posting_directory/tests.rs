@@ -20,7 +20,7 @@ use crate::{SearchAnalyzerLexicon, SearchDocument};
 use std::collections::BTreeMap;
 use std::fs;
 use std::num::NonZeroU64;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 static SEQ: AtomicU64 = AtomicU64::new(0);
@@ -176,6 +176,173 @@ fn paged_directory_detects_manifest_corruption_fail_closed() {
         matches!(err, HawDBError::Storage(ref msg) if msg.contains("checksum mismatch")),
         "{err:?}"
     );
+    drop(paged);
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn paged_directory_survives_manifest_unlink_for_path_and_evicted_pooled_sources() {
+    use hawdb_storage::file_io::ReadOnlyFilePool;
+
+    // 1. Path source: open reader, unlink manifest, queries continue succeeding.
+    let path_root = projection_root("posting-dir-unlink-path");
+    let (bytes, config) = build_many_block_manifest(&path_root);
+    let inline =
+        LexicalProjectionReader::load_manifest_bytes(&path_root, &bytes, Some(7), 11, 13, config)
+            .unwrap()
+            .unwrap();
+    let paged = LexicalProjectionReader::load(&path_root, Some(7), 11, 13, config)
+        .unwrap()
+        .unwrap();
+    assert!(paged.posting_directory.is_paged());
+    fs::remove_file(path_root.join(MANIFEST_FILE)).unwrap();
+    assert!(!path_root.join(MANIFEST_FILE).exists());
+    let terms = BTreeSet::from(["rareterm".to_owned(), "sharedterm".to_owned()]);
+    assert_eq!(
+        paged
+            .query_statistics(&terms, config.max_term_bytes)
+            .unwrap(),
+        inline
+            .query_statistics(&terms, config.max_term_bytes)
+            .unwrap()
+    );
+    assert_eq!(
+        paged
+            .score(&terms, &LexicalMiniDelta::default(), Some(10), |_| Ok(true))
+            .unwrap()
+            .scores,
+        inline
+            .score(&terms, &LexicalMiniDelta::default(), Some(10), |_| Ok(true))
+            .unwrap()
+            .scores
+    );
+    drop(inline);
+    drop(paged);
+    fs::remove_dir_all(path_root).unwrap();
+
+    // 2. Pooled source: open with tight FD pool, unlink manifest, force eviction,
+    //    then verify queries still read from the preserved unlinked handle.
+    let pool_root = projection_root("posting-dir-unlink-pool");
+    let (bytes, config) = build_many_block_manifest(&pool_root);
+    let manifest_path = pool_root.join(MANIFEST_FILE);
+    let pool = ReadOnlyFilePool::new(1);
+    let source = ManifestDirectorySource::Pooled {
+        path: &manifest_path,
+        len: bytes.len() as u64,
+        fd_pool: pool.clone(),
+        pin_factory: None,
+    };
+    let inline =
+        LexicalProjectionReader::load_manifest_bytes(&pool_root, &bytes, Some(7), 11, 13, config)
+            .unwrap()
+            .unwrap();
+    let paged = LexicalProjectionReader::load_manifest_bytes_with_source(
+        &pool_root,
+        &bytes,
+        Some(7),
+        11,
+        13,
+        config,
+        Some((&pool, None)),
+        true,
+        Some(source),
+    )
+    .unwrap()
+    .unwrap();
+    assert!(paged.posting_directory.is_paged());
+
+    // Force pool eviction while manifest is still live, and also after unlink.
+    let filler_path = pool_root.join("filler.bin");
+    fs::write(&filler_path, b"evict").unwrap();
+    fs::remove_file(&manifest_path).unwrap();
+    assert!(!manifest_path.exists());
+    let _evictor = File::open_pooled_read_only(&pool, &filler_path, 5).unwrap();
+    assert_eq!(
+        paged
+            .query_statistics(&terms, config.max_term_bytes)
+            .unwrap(),
+        inline
+            .query_statistics(&terms, config.max_term_bytes)
+            .unwrap()
+    );
+    assert_eq!(
+        paged
+            .score(&terms, &LexicalMiniDelta::default(), Some(10), |_| Ok(true))
+            .unwrap()
+            .scores,
+        inline
+            .score(&terms, &LexicalMiniDelta::default(), Some(10), |_| Ok(true))
+            .unwrap()
+            .scores
+    );
+    drop(_evictor);
+    drop(inline);
+    drop(paged);
+    fs::remove_dir_all(pool_root).unwrap();
+}
+
+#[test]
+fn paged_directory_accounts_bucket_read_and_decoded_blocks_in_query_context() {
+    use hawdb_core::RuntimeTaskContext;
+    use hawdb_executor::{QueryMemoryClass, QueryMemoryLedger};
+    use std::num::NonZeroUsize;
+
+    let root = projection_root("posting-dir-memory-acct");
+    let (_, config) = build_many_block_manifest(&root);
+    let paged = LexicalProjectionReader::load(&root, Some(7), 11, 13, config)
+        .unwrap()
+        .unwrap();
+    assert!(paged.posting_directory.is_paged());
+    let (target_term, bucket_bytes) = match &paged.posting_directory {
+        PostingBlockDirectory::Paged(dir) => {
+            let anchor = &dir.anchors[dir.anchors.len() / 2];
+            (
+                anchor.min_key.to_string(),
+                (anchor.byte_end - anchor.byte_start) as usize,
+            )
+        }
+        PostingBlockDirectory::Inline { .. } => panic!("expected paged directory"),
+    };
+    let terms = BTreeSet::from([target_term]);
+    let task = RuntimeTaskContext::default();
+
+    // Budget smaller than a single bucket read buffer fails closed.
+    let tiny = NonZeroUsize::new((bucket_bytes / 2).max(1)).unwrap();
+    let tiny_ledger = QueryMemoryLedger::new(tiny);
+    let tiny_account = tiny_ledger.account(QueryMemoryClass::ExternalRead, "posting dir", tiny);
+    let tiny_ctx = QueryContext {
+        memory: &tiny_account,
+        task: &task,
+        execution: None,
+        io_scope: None,
+    };
+    let err = paged
+        .resolve_posting_blocks(&terms, Some(tiny_ctx))
+        .err()
+        .expect("tiny budget must refuse bucket read");
+    assert!(
+        matches!(err, HawDBError::ResourceBudgetExceeded(_)),
+        "{err:?}"
+    );
+    assert_eq!(tiny_ledger.snapshot().used_bytes, 0);
+
+    // Sufficient budget charges decoded blocks while held and releases all on drop.
+    let ample = NonZeroUsize::new(1024 * 1024).unwrap();
+    let ample_ledger = QueryMemoryLedger::new(ample);
+    let ample_account = ample_ledger.account(QueryMemoryClass::ExternalRead, "posting dir", ample);
+    let ample_ctx = QueryContext {
+        memory: &ample_account,
+        task: &task,
+        execution: None,
+        io_scope: None,
+    };
+    let resolved = paged
+        .resolve_posting_blocks(&terms, Some(ample_ctx))
+        .unwrap();
+    assert!(ample_ledger.snapshot().used_bytes > 0);
+    drop(resolved);
+    assert_eq!(ample_ledger.snapshot().used_bytes, 0);
+
     drop(paged);
     fs::remove_dir_all(root).unwrap();
 }

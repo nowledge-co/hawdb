@@ -96,7 +96,7 @@ pub(crate) struct OpenContext<'a, 'execution> {
     /// checksums and FST dictionary checksums are verified on demand reads.
     pub(crate) lazy_verify: bool,
     /// Immutable manifest source backing a bounded sparse posting directory (#1775).
-    pub(crate) manifest_source: Option<super::ManifestDirectorySource>,
+    pub(crate) manifest_source: Option<super::ManifestDirectorySource<'a>>,
 }
 
 impl LexicalProjectionReader {

@@ -1476,7 +1476,7 @@ struct ManifestLoadContext<'a> {
     captured_object: Option<hawdb_storage::immutable_object::ObjectReference>,
     lazy_verify: bool,
     raw_manifest_bytes: Option<&'a [u8]>,
-    manifest_source: Option<ManifestDirectorySource>,
+    manifest_source: Option<ManifestDirectorySource<'a>>,
 }
 
 #[derive(Clone, Copy)]
@@ -1672,7 +1672,7 @@ impl LexicalProjectionReader {
         let bytes = read_bounded_file(&manifest_path, config.max_manifest_bytes.get())?;
         let manifest_source = ManifestDirectorySource::Path {
             len: bytes.len() as u64,
-            path: manifest_path,
+            path: &manifest_path,
         };
         Self::load_manifest_bytes_with_source(
             root,
@@ -1722,7 +1722,7 @@ impl LexicalProjectionReader {
             Option<hawdb_storage::file_io::PooledEvictionPinFactory>,
         )>,
         lazy_verify: bool,
-        manifest_source: Option<ManifestDirectorySource>,
+        manifest_source: Option<ManifestDirectorySource<'_>>,
     ) -> Result<Option<Arc<Self>>> {
         if bytes.len() as u64 > config.max_manifest_bytes.get() {
             return Err(HawDBError::Storage(
