@@ -780,42 +780,6 @@ pub(crate) fn execute_concurrent_graph_transaction_request(
     PreparedGraphTransactionRequest::prepare(runtime, state, request)?.execute(runtime, state)
 }
 
-pub(crate) fn execute_database_transaction_sql_request(
-    runtime: &DatabaseTransactionRuntime,
-    state: &mut DatabaseTransactionState,
-    request: SqlQueryRequest<'_>,
-    parent_context: Option<&hawdb_core::RuntimeTaskContext>,
-) -> Result<SqlStatementResult> {
-    let result = (|| {
-        let task = query_request::bind_request_context(parent_context, request.task_context)?;
-        query_runtime::query_runtime_checkpoint(task.as_ref())?;
-        if let Some(dependencies) = &mut state.read_dependencies {
-            dependencies.admit_sql(request.sql, request.parameters)?;
-        }
-        let prepared = runtime
-            .relational_plan_template_cache
-            .prepare(request.sql)?;
-        execute_database_transaction_prepared_sql(
-            runtime,
-            state,
-            request.sql,
-            prepared,
-            request.parameters,
-            DatabaseTransactionSqlOptions {
-                allow_system_schema_registry_write: false,
-                allow_locking_select: false,
-                task_context: task.as_ref(),
-                output_limits: request.output_limits,
-                join_planning: request.join_planning,
-            },
-        )
-    })();
-    if result.is_err() {
-        state.fail_read_dependencies();
-    }
-    result
-}
-
 /// Runs one SQL statement of an explicit transaction that `db` owns, with
 /// the fail-closed checks and statement recording of an autocommit statement.
 ///
@@ -890,36 +854,6 @@ pub(crate) fn execute_recorded_database_transaction_sql_request(
         state.fail_read_dependencies();
     }
     result
-}
-
-pub(super) fn execute_database_transaction_sql(
-    runtime: &DatabaseTransactionRuntime,
-    state: &mut DatabaseTransactionState,
-    sql_text: &str,
-    parameters: &[Value],
-    allow_system_schema_registry_write: bool,
-    allow_locking_select: bool,
-    task_context: Option<&hawdb_core::RuntimeTaskContext>,
-) -> Result<SqlStatementResult> {
-    if let Some(dependencies) = &mut state.read_dependencies {
-        query_runtime::query_runtime_checkpoint(task_context)?;
-        dependencies.admit_sql(sql_text, parameters)?;
-    }
-    let prepared = runtime.relational_plan_template_cache.prepare(sql_text)?;
-    execute_database_transaction_prepared_sql(
-        runtime,
-        state,
-        sql_text,
-        prepared,
-        parameters,
-        DatabaseTransactionSqlOptions {
-            allow_system_schema_registry_write,
-            allow_locking_select,
-            task_context,
-            output_limits: QueryStreamOptions::default(),
-            join_planning: RelationalJoinPlanningDirective::Auto,
-        },
-    )
 }
 
 pub(super) fn transaction_relational_read_modes<'a>(
@@ -2019,12 +1953,27 @@ impl DatabaseTransaction<'_> {
         &mut self,
         request: SqlQueryRequest<'_>,
     ) -> Result<SqlStatementResult> {
-        execute_database_transaction_sql_request(
+        let task =
+            query_request::bind_request_context(self.task_context.as_ref(), request.task_context)?;
+        let request = SqlQueryRequest {
+            task_context: task.as_ref(),
+            ..request
+        };
+        execute_recorded_database_transaction_sql_request(
+            self.db,
             &self.runtime,
             &mut self.state,
             request,
-            self.task_context.as_ref(),
+            None,
         )
+    }
+
+    /// Executes an internal SQL statement (for example an application-owner
+    /// schema migration) without recording it in user-facing statement summary
+    /// or slow-query observability. Fail-closed usability and read integrity
+    /// poisoning still apply.
+    pub(super) fn query_internal_sql(&mut self, sql_text: &str) -> Result<QueryOutput> {
+        self.query_unrecorded_sql_with_params(sql_text, &[], false)
     }
 
     pub(super) fn query_system_schema_sql(&mut self, sql_text: &str) -> Result<QueryOutput> {
@@ -2036,16 +1985,52 @@ impl DatabaseTransaction<'_> {
         sql_text: &str,
         parameters: &[Value],
     ) -> Result<QueryOutput> {
-        execute_database_transaction_sql(
+        self.query_unrecorded_sql_with_params(sql_text, parameters, true)
+    }
+
+    fn query_unrecorded_sql_with_params(
+        &mut self,
+        sql_text: &str,
+        parameters: &[Value],
+        allow_system_schema_registry_write: bool,
+    ) -> Result<QueryOutput> {
+        query_runtime::query_runtime_checkpoint(self.task_context.as_ref())?;
+        self.db.runtime.get()?.store.ensure_usable()?;
+        if let Some(dependencies) = &mut self.state.read_dependencies {
+            query_runtime::query_runtime_checkpoint(self.task_context.as_ref())?;
+            dependencies.admit_sql(sql_text, parameters)?;
+        }
+        let prepared = self
+            .runtime
+            .relational_plan_template_cache
+            .prepare(sql_text)?;
+        let reads = matches!(
+            prepared.statement(),
+            crate::sql::SqlStatement::Select(_)
+                | crate::sql::SqlStatement::Query(_)
+                | crate::sql::SqlStatement::Explain(_)
+        );
+        let result = execute_database_transaction_prepared_sql(
             &self.runtime,
             &mut self.state,
             sql_text,
+            prepared,
             parameters,
-            true,
-            false,
-            self.task_context.as_ref(),
-        )
-        .map(|result| result.output)
+            DatabaseTransactionSqlOptions {
+                allow_system_schema_registry_write,
+                allow_locking_select: false,
+                task_context: self.task_context.as_ref(),
+                output_limits: QueryStreamOptions::default(),
+                join_planning: RelationalJoinPlanningDirective::Auto,
+            },
+        );
+        if reads && let Ok(branch_runtime) = self.db.runtime.get() {
+            branch_runtime.store.poison_on_storage_error(&result);
+        }
+        if result.is_err() {
+            self.state.fail_read_dependencies();
+        }
+        result.map(|result| result.output)
     }
 
     /// Commits the transaction.
