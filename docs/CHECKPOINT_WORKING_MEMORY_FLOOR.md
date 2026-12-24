@@ -167,36 +167,41 @@ bytes; 4 KiB nodes, 1 KiB rows; 1x = 6,686 nodes and 2,048 changed rows):
 
 | Source | Scaling | 1x peak | 8x peak |
 |---|---|---|---|
-| Writer records | fixed | 6,374,088 | 6,374,088 |
-| Writer keys | fixed | 25,648 | 25,648 |
-| Writer metadata (flush, descriptor, bloom, manifest) | fixed | 2,920 | 2,920 |
-| Other writer state (dictionary, spill) | fixed | 33,056 | 33,056 |
-| Projection, artifacts, row publication, bootstrap | fixed | 17,661 | 1,019 |
+| Writer records | fixed | 6,329,682 | 6,329,682 |
+| Writer keys | fixed | 26,104 | 26,104 |
+| Writer metadata (flush, descriptor, bloom, manifest) | fixed | 2,968 | 2,968 |
+| Other writer state (dictionary, spill) | fixed | 33,088 | 33,088 |
+| Row publication (encoding scratch + output buffers) | fixed | 524,288 | 524,288 |
+| Projection, artifacts, bootstrap | fixed | 3,696,289 | 3,696,289 |
 | Row capture | proportional to rows | 786,432 | 4,227,172 |
-| Row planner | proportional to rows | 262,144 | 2,097,152 |
-| Governor-charged peak (owner + controller) | | 6,493,720 | 6,493,528 |
+| Row planner (includes retained deltas across publication) | proportional to rows | 2,228,886 | 17,830,298 |
+| Governor-charged peak (owner + controller) | | 6,450,410 | 22,125,844 |
 
 The row sources are bounded by the #2065 capture envelope instead of the
 floor: each `CheckpointMemoryCharge` is capped at
 `checkpoint_capture_limits(..).max_bytes` (128 MiB by default), so their sum
 stays within twice it. The relational stage runs after the canonical writer
 released its buffers, so the governor peak is the larger of the two stages.
+Row publication holds `CheckpointMemoryCharge` permits for its per-page
+encoding scratch and output buffers (`ChargedWork` / `encode_with_charge`),
+which stay bounded by `max_page_bytes` (`524,288` B across 1x-8x).
 
 ## Uncharged heap (measured)
 
 `measure_uncharged_checkpoint_heap` (ignored; run alone) counts the process
 heap allocated during one automatic checkpoint against the live governor
-charges at every allocation, per stage:
+charges at every allocation, per stage (re-measured on Linux x64 for #2092;
+same-host baseline before #2092 in parentheses for the changed stages):
 
 | Stage | Max uncharged at 1x | Max uncharged at 8x | Why it is not charged |
 |---|---|---|---|
-| Row publication (row pages, overflow) | 348,902 | 1,873,101 | row-page encoding buffers; within the row-page dirty-byte budget; follow-up |
-| Artifacts (adjacency, property projection, append) | 237,698 | 1,234,910 | builders sort within their own `memory_budget_bytes` (32 MiB) outside the governor; follow-up |
-| Writer metadata | 101,534 | 487,469 | file write buffers and per-segment descriptor bookkeeping |
-| Projection | 449,540 | 12,689 | in-memory graph projection of a materialized store |
-| Writer records/keys/other | 62,472 | 163,701 | per-segment descriptor list growing with segment count |
-| Bootstrap (mount) | 167,557 | 141,892 | mount bookkeeping |
-| Whole checkpoint | heap 6,487,072 vs charged 6,493,720 | heap 6,588,173 vs charged 6,493,528 | uncharged stages run while the writer buffers are released |
+| Row publication (row pages, overflow) | 0 (was 293,918) | 0 (was 1,846,554) | charged via `ChargedWork` (`encode_with_charge`) + retained `RowPlanner` `dirty_memory` (#2092) |
+| Artifacts (adjacency, property projection, append) | 356,935 | 2,440,712 | `canonical_adjacency` and `property_projection` builders are now charged (#2092); this 0-relationship, 0-property-index sweep still measures `prepare_relational_index_candidate` and `durable.write_checkpoint` running inside the `Artifacts` scope (follow-up) |
+| Writer metadata | 178,820 | 1,520,532 | file write buffers and per-segment descriptor bookkeeping |
+| Projection | 0 | 0 | no projection work in this sweep |
+| Writer records/keys/other | 41,242–41,538 | 403,272–403,496 | per-segment descriptor list growing with segment count |
+| Bootstrap (mount) | 120,228 | 120,042 | mount bookkeeping |
+| Whole checkpoint | heap 6,420,207 vs charged 6,450,410 | heap 6,783,938 vs charged 22,125,844 | retained row-page deltas charge `page.encoded_len`, while values loaded prior to heap counting are Arc-shared |
 
 ## Admission
 

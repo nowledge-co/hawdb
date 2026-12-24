@@ -310,3 +310,66 @@ fn shared_vector_row_page_borrows_payload_and_cancellation_is_typed_and_retryabl
         1
     );
 }
+
+#[test]
+fn encode_with_charge_refuses_tight_memory_budget_and_releases_permits() {
+    use crate::background::checkpoint_charge_tests::BudgetController;
+    use std::sync::atomic::Ordering;
+
+    let sample = page(4, 4, 512);
+    let ample = BudgetController::new(u64::MAX);
+    let (encoded, charge) = encode_with_charge(&sample, limits(), &ample.work()).unwrap();
+    let live_with_encoded = ample.live.load(Ordering::SeqCst);
+    assert!(
+        live_with_encoded >= encoded.len() as u64,
+        "output permit must cover encoded page: live={live_with_encoded}, len={}",
+        encoded.len()
+    );
+    drop(charge);
+    assert_eq!(ample.live.load(Ordering::SeqCst), 0);
+    let peak = ample.peak.load(Ordering::SeqCst);
+    assert!(
+        peak > encoded.len() as u64,
+        "scratch + output must charge: {peak}"
+    );
+
+    let tight = BudgetController::new(64);
+    let error = encode_with_charge(&sample, limits(), &tight.work()).unwrap_err();
+    assert!(
+        matches!(error, RelationalRowPageError::Admission(_)),
+        "expected typed memory admission error, got {error:?}"
+    );
+    assert!(tight.denials.load(Ordering::SeqCst) >= 1);
+    assert_eq!(tight.live.load(Ordering::SeqCst), 0);
+}
+
+#[test]
+fn encode_with_charge_bounds_multi_row_page_scratch_without_accumulating() {
+    use crate::background::checkpoint_charge_tests::BudgetController;
+    use std::sync::atomic::Ordering;
+
+    // 32 rows x ~28 KiB payload (~917 KiB encoded page): accumulating dropped
+    // per-row buffers across rows would exceed 4 MiB total charge; tracking
+    // transient per-row scratch separately stays strictly below 3x encoded size.
+    let multi_row = page(32, 6, 4096);
+    let page_limits = limits();
+    let ample = BudgetController::new(u64::MAX);
+    let (encoded, charge) = encode_with_charge(&multi_row, page_limits, &ample.work()).unwrap();
+    drop(charge);
+    assert_eq!(ample.live.load(Ordering::SeqCst), 0);
+    let peak = ample.peak.load(Ordering::SeqCst);
+    let bound = (encoded.len() as u64).saturating_mul(3);
+    assert!(
+        peak <= bound,
+        "multi-row page peak {peak} exceeded 3x encoded size {bound} (encoded={})",
+        encoded.len()
+    );
+
+    let bounded = BudgetController::new(bound);
+    let (retry_encoded, retry_charge) =
+        encode_with_charge(&multi_row, page_limits, &bounded.work()).unwrap();
+    assert_eq!(retry_encoded, encoded);
+    drop(retry_charge);
+    assert_eq!(bounded.live.load(Ordering::SeqCst), 0);
+    assert_eq!(bounded.denials.load(Ordering::SeqCst), 0);
+}
