@@ -597,10 +597,9 @@ impl GraphStore {
             // view could not follow this commit (#2029).
             self.relational_row_pages.read_only_replay_view = None;
             if batch.transaction.changes_schema() {
-                return Err(HawDBError::Storage(
-                    "read-only sparse relational recovery rejects schema-changing WAL until a new canonical checkpoint is published"
-                        .to_string(),
-                ));
+                return Err(HawDBError::ReadOnly {
+                    operation: "replaying schema-changing relational WAL on a read-only out-of-core handle (needs a writable open or checkpoint to publish a new canonical generation)",
+                });
             }
             if batch.replay_access.is_none() {
                 return Err(HawDBError::Storage(
