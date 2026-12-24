@@ -206,6 +206,10 @@ impl SearchOutOfCoreDeltaOverlay {
         let source_graph_commit_epoch_before = self
             .source_graph_commit_epoch
             .or_else(|| reader.source_graph_commit_epoch());
+        crate::validate_delta_source_epoch(
+            source_graph_commit_epoch_before,
+            delta.source_graph_commit_epoch,
+        )?;
         let epoch_updated = delta.source_graph_commit_epoch.is_some();
         let source_graph_commit_epoch_after = delta
             .source_graph_commit_epoch
