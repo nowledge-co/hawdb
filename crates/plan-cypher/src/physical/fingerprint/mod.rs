@@ -104,6 +104,40 @@ impl PhysicalPlan {
                 write_identifier(output, name);
                 output.push(')');
             }
+            PhysicalPlan::CreateNodeTableWithSchema {
+                name,
+                if_not_exists,
+                columns,
+                primary_key,
+            } => {
+                output.push_str("CreateNodeTable(");
+                if *if_not_exists {
+                    output.push_str("if_not_exists:");
+                }
+                write_identifier(output, name);
+                output.push('(');
+                for (idx, col) in columns.iter().enumerate() {
+                    if idx > 0 {
+                        output.push(',');
+                    }
+                    write_identifier(output, &col.name);
+                    output.push_str(&col.value_type.fingerprint_suffix());
+                    output.push_str(if col.nullable {
+                        ":nullable"
+                    } else {
+                        ":not_null"
+                    });
+                    if let Some(default) = &col.default {
+                        output.push_str(":default=");
+                        write_identifier(output, &default.to_string());
+                    }
+                }
+                if let Some(pk) = primary_key {
+                    output.push_str(";pk=");
+                    write_identifier(output, pk);
+                }
+                output.push_str("))");
+            }
             PhysicalPlan::CreateRelationshipTable { name } => {
                 output.push_str("CreateRelationshipTable(");
                 write_identifier(output, name);
@@ -745,6 +779,15 @@ impl PhysicalPlan {
                             projection::write_projection_expression(output, expression);
                         }
                         output.push('}');
+                    }
+                    if !relationship.on_match.is_empty() {
+                        output.push_str(",var=");
+                        if let Some(variable) = &relationship.variable {
+                            write_identifier(output, variable);
+                        }
+                        output.push_str(",on_match=[");
+                        write_set_assignments(output, &relationship.on_match);
+                        output.push(']');
                     }
                     output.push(')');
                 }

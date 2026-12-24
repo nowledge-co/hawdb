@@ -14,7 +14,6 @@ jobs:
   ios:
     permissions:
       contents: read
-      id-token: write
     name: iOS XCFramework and simulator
     runs-on: macos-26
     timeout-minutes: 150
@@ -29,9 +28,6 @@ jobs:
         with:
           python-version: "3.12"
       - uses: ./.github/actions/native-bazel
-        with:
-          workload-identity-provider: ${{ vars.HAWDB_CACHE_WORKLOAD_IDENTITY_PROVIDER }}
-          scope: ios-release
       - uses: ./.github/actions/native-cargo-cache
         with:
           scope: ios-clippy

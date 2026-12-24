@@ -179,8 +179,12 @@ export TLA_RESULTS_DIR="$fixture/standalone-failure"
 expect_failure "$fixture/standalone-failure.log" bash "$checker"
 test ! -e "$TLA_RESULTS_DIR/manifest.json"
 
-# Both lock and whole-writer progress evidence require complete-graph checks.
-for model in HawDBLockWaitFairness HawDBLockWaitGraph HawDBGovernedWriterProgress HawDBAgedWriterProgress HawDBGovernedConflictRetry; do
+# All liveness models require complete-graph temporal verification evidence.
+for model in HawDBAgedWriterProgress HawDBAutomaticHandoffWake HawDBBoundedMorselMerge \
+  HawDBCrdtReplication HawDBGossipDelivery HawDBGovernedConflictRetry \
+  HawDBGovernedWriterProgress HawDBLockWaitFairness HawDBLockWaitGraph \
+  HawDBOverflowPublication HawDBPageCacheAdmission HawDBStatisticsEligibility \
+  HawDBWalDoctor HawDBWalGroupCommit; do
   fair_repo="$fixture/repo-$model"
   cp -R "$fixture/repo" "$fair_repo"
   rm "$fair_repo/docs/tla/Alpha.tla" "$fair_repo/docs/tla/Alpha.cfg" \
@@ -205,6 +209,24 @@ for model in HawDBLockWaitFairness HawDBLockWaitGraph HawDBGovernedWriterProgres
       --collect-bazel-results "$fixture/$model-valid" "$fixture/$model-$invalid-results" "$revision"
   done
 
+done
+
+# Mutant inventory validation must reject undeclared, missing, or duplicate configs.
+for mutation in undeclared_mutant duplicate_mutant missing_mutant_cfg; do
+  mrepo="$fixture/repo-$mutation"
+  cp -R "$fixture/repo" "$mrepo"
+  mkdir -p "$mrepo/docs/tla/mutants"
+  printf 'SPECIFICATION Spec\n' > "$mrepo/docs/tla/mutants/AlphaBroken.cfg"
+  printf 'Alpha AlphaBroken BrokenInv\n' > "$mrepo/docs/tla/mutants/mutants.txt"
+  case "$mutation" in
+    undeclared_mutant)
+      printf 'SPECIFICATION Spec\n' > "$mrepo/docs/tla/mutants/AlphaUnlisted.cfg" ;;
+    duplicate_mutant)
+      printf 'Alpha AlphaBroken BrokenInv\n' >> "$mrepo/docs/tla/mutants/mutants.txt" ;;
+    missing_mutant_cfg)
+      printf 'Alpha AlphaMissing BrokenInv\n' >> "$mrepo/docs/tla/mutants/mutants.txt" ;;
+  esac
+  expect_failure "$fixture/$mutation.log" bash "$mrepo/scripts/check-storage-tla.sh" --manifest-json "$revision"
 done
 
 printf 'TLA evidence collection contract checks passed\n'

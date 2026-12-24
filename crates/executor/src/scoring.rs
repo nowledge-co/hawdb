@@ -402,6 +402,26 @@ impl ScoringFeatureSource for BindingScoreFeatures<'_> {
             _ => None,
         }
     }
+
+    fn timestamp_instant_millis(
+        &self,
+        property: &str,
+        int_unit: Option<hawdb_core::graph_rag::TimestampIntUnit>,
+    ) -> Option<i64> {
+        use hawdb_core::graph_rag::TimestampIntUnit;
+
+        let value = self.property(property)?;
+        if let Some(millis) = hawdb_core::temporal::instant_epoch_millis(value) {
+            return Some(millis);
+        }
+        match (value, int_unit) {
+            (Value::Int(millis), None) => (*millis >= 0).then_some(*millis),
+            (Value::Int(millis), Some(TimestampIntUnit::Millis)) => Some(*millis),
+            (Value::Int(seconds), Some(TimestampIntUnit::Seconds)) => seconds.checked_mul(1_000),
+            (Value::Int(nanos), Some(TimestampIntUnit::Nanos)) => Some(nanos.div_euclid(1_000_000)),
+            _ => None,
+        }
+    }
 }
 
 /// Wall clock the specification ages timestamp features against, in epoch
@@ -592,6 +612,152 @@ mod tests {
             );
             assert_eq!(retained.len(), limit);
             assert_eq!(ledger.snapshot().used_bytes, 0);
+        }
+    }
+
+    #[test]
+    fn timestamp_instant_millis_resolves_native_temporals_and_int_units() {
+        use hawdb_core::graph_rag::TimestampIntUnit;
+        use hawdb_core::temporal::{
+            parse_date, parse_datetime, parse_duration, parse_local_datetime, parse_local_time,
+        };
+
+        let dt_utc = parse_datetime("2024-06-15T12:00:00Z").unwrap();
+        let dt_plus2 = parse_datetime("2024-06-15T14:00:00+02:00").unwrap();
+        let ldt = parse_local_datetime("2024-06-15T12:00:00").unwrap();
+        let pre_1970 = parse_date("1969-07-20").unwrap();
+        let pre_1970_dt = parse_datetime("1969-07-20T00:00:00Z").unwrap();
+        let pre_1970_ldt = parse_local_datetime("1969-07-20T00:00:00").unwrap();
+        let row = binding([
+            ("dt_utc", Value::DateTime(dt_utc)),
+            ("dt_plus2", Value::DateTime(dt_plus2)),
+            ("ldt", Value::LocalDateTime(ldt)),
+            ("pre_1970", Value::Date(pre_1970)),
+            ("pre_1970_dt", Value::DateTime(pre_1970_dt)),
+            ("pre_1970_ldt", Value::LocalDateTime(pre_1970_ldt)),
+            ("neg_int", Value::Int(-5)),
+            ("secs", Value::Int(42)),
+            ("secs_overflow", Value::Int(i64::MAX)),
+            ("secs_underflow", Value::Int(i64::MIN)),
+            ("nanos", Value::Int(-1)),
+            (
+                "local_time",
+                Value::LocalTime(parse_local_time("12:00:00").unwrap()),
+            ),
+            (
+                "duration",
+                Value::Duration(Box::new(parse_duration("PT5S").unwrap())),
+            ),
+            ("text", Value::String("2024-06-15T12:00:00Z".into())),
+            ("float", Value::Float(123.0)),
+            ("null", Value::Null),
+        ]);
+        let features = BindingScoreFeatures::new(&row, "score");
+        let expected_utc = (dt_utc.unix_timestamp_nanos().div_euclid(1_000_000)) as i64;
+        let expected_pre_1970 = (pre_1970_dt.unix_timestamp_nanos().div_euclid(1_000_000)) as i64;
+        assert_eq!(
+            features.timestamp_instant_millis("dt_utc", None),
+            Some(expected_utc)
+        );
+        assert_eq!(
+            features.timestamp_instant_millis("dt_plus2", None),
+            Some(expected_utc)
+        );
+        assert_eq!(
+            features.timestamp_instant_millis("ldt", None),
+            Some(expected_utc)
+        );
+        assert_eq!(
+            features.timestamp_instant_millis("pre_1970", None),
+            Some(expected_pre_1970)
+        );
+        assert_eq!(
+            features.timestamp_instant_millis("pre_1970_dt", None),
+            Some(expected_pre_1970)
+        );
+        assert_eq!(
+            features.timestamp_instant_millis("pre_1970_ldt", None),
+            Some(expected_pre_1970)
+        );
+        // None preserves legacy nonnegative millis behavior; explicit Millis accepts signed.
+        assert_eq!(features.timestamp_instant_millis("neg_int", None), None);
+        assert_eq!(
+            features.timestamp_instant_millis("neg_int", Some(TimestampIntUnit::Millis)),
+            Some(-5)
+        );
+        assert_eq!(
+            features.timestamp_instant_millis("secs", Some(TimestampIntUnit::Seconds)),
+            Some(42_000)
+        );
+        assert_eq!(
+            features.timestamp_instant_millis("secs_overflow", Some(TimestampIntUnit::Seconds)),
+            None
+        );
+        assert_eq!(
+            features.timestamp_instant_millis("secs_underflow", Some(TimestampIntUnit::Seconds)),
+            None
+        );
+        assert_eq!(
+            features.timestamp_instant_millis("nanos", Some(TimestampIntUnit::Nanos)),
+            Some(-1)
+        );
+        for key in ["local_time", "duration", "text", "float", "null", "missing"] {
+            assert_eq!(features.timestamp_instant_millis(key, None), None, "{key}");
+        }
+    }
+
+    #[test]
+    fn explicit_term_transform_rejects_non_finite_binding_scores_and_preserves_legacy() {
+        use hawdb_core::graph_rag::{
+            MissingScoringFeature, ScoreFeature, ScoringCombination, ScoringProgram,
+            ScoringProgramError, ScoringSpec, ScoringTerm, TermTransform,
+        };
+
+        let spec = ScoringSpec {
+            terms: vec![ScoringTerm {
+                feature: ScoreFeature::SearchScore,
+                weight: 1.0,
+            }],
+            decay: Vec::new(),
+        };
+        for bad in [f64::NAN, f64::INFINITY] {
+            let row = binding([("score", Value::Float(bad))]);
+            let features = BindingScoreFeatures::new(&row, "score");
+            for policy in [
+                MissingScoringFeature::Neutral,
+                MissingScoringFeature::Reject,
+            ] {
+                let transformed =
+                    ScoringProgram::new(ScoringCombination::WeightedSum, policy, spec.clone())
+                        .unwrap()
+                        .with_term_transform(0, TermTransform::Log1p)
+                        .unwrap();
+                assert_eq!(
+                    transformed.evaluate_score(&features, 0),
+                    Err(ScoringProgramError::NonFiniteScore)
+                );
+                assert_eq!(
+                    transformed.evaluate(&features, 0),
+                    Err(ScoringProgramError::NonFiniteScore)
+                );
+
+                let legacy =
+                    ScoringProgram::new(ScoringCombination::WeightedSum, policy, spec.clone())
+                        .unwrap();
+                match policy {
+                    MissingScoringFeature::Neutral => {
+                        assert_eq!(legacy.evaluate_score(&features, 0).unwrap(), 0.0);
+                    }
+                    MissingScoringFeature::Reject => {
+                        assert_eq!(
+                            legacy.evaluate_score(&features, 0),
+                            Err(ScoringProgramError::MissingFeature(
+                                ScoreFeature::SearchScore
+                            ))
+                        );
+                    }
+                }
+            }
         }
     }
 }

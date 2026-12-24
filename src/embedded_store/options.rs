@@ -600,9 +600,9 @@ impl EmbeddedStoreOpenOptions {
                 ));
             }
             if matches!(self.mode, GraphMode::ShadowReadOnly) {
-                return Err(HawDBError::Semantic(
-                    "search storage format migration requires a writable store mode".into(),
-                ));
+                return Err(HawDBError::ReadOnly {
+                    operation: "migrate_search_storage_format",
+                });
             }
             if !matches!(
                 self.search_projection_open_mode,

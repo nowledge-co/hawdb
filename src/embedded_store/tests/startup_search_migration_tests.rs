@@ -362,7 +362,9 @@ fn startup_migration_refuses_unauthorized_downgrades_and_invalid_modes() {
     ));
     assert!(matches!(
         EmbeddedStoreHandle::open_with_options(ro_options),
-        Err(HawDBError::Semantic(_))
+        Err(HawDBError::ReadOnly {
+            operation: "migrate_search_storage_format"
+        })
     ));
 
     let resident_options = EmbeddedStoreOpenOptions::with_search_projection(

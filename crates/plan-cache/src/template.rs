@@ -1568,6 +1568,7 @@ fn bind_physical_plan(plan: &mut PhysicalPlan, parameters: BindingAction<'_>) ->
         PhysicalPlan::CreateNodeLabel { .. }
         | PhysicalPlan::CreateRelationshipType { .. }
         | PhysicalPlan::CreateNodeTable { .. }
+        | PhysicalPlan::CreateNodeTableWithSchema { .. }
         | PhysicalPlan::CreateRelationshipTable { .. }
         | PhysicalPlan::CreateProperty { .. }
         | PhysicalPlan::AlterTableState { .. }

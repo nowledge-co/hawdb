@@ -731,8 +731,84 @@ fn captured_admission_keeps_metadata_exclusion_and_read_only_recovery() {
             admitted.head().branch_id,
             *fixture.main.as_uuid().as_bytes()
         );
-        drop(admitted);
+        if read_only {
+            let (mut store, schema) = admitted.into_parts();
+            let selector = project.metadata().unwrap().selector();
+            assert_read_only_maintenance(&mut store, &schema, selector, &fixture.project);
+        }
     }
+}
+
+fn assert_read_only_maintenance(
+    store: &mut GraphStore,
+    schema: &Catalog,
+    selector: crate::branch_project::ProjectSelector,
+    path: &Path,
+) {
+    fn refused<T>(result: Result<T>, expected: &str) {
+        let Err(HawDBError::ReadOnly { operation }) = result else {
+            panic!("expected read-only refusal for {expected}");
+        };
+        assert_eq!(operation, expected);
+    }
+    refused(
+        store.reclaim_branch_storage(Default::default()),
+        "reclaim_branch_storage",
+    );
+    refused(
+        store.reclaim_obsolete_generations(None),
+        "reclaim_obsolete_generations",
+    );
+    refused(
+        store.reserve_search_consumer_allocation("test", path),
+        "reserve_search_consumer_allocation",
+    );
+    refused(
+        store.prepare_search_consumer_reopen("test"),
+        "prepare_search_consumer_reopen",
+    );
+    refused(
+        store.prepare_search_consumer_cleanup("test", path),
+        "prepare_search_consumer_cleanup",
+    );
+    refused(
+        store.reserve_branch_project_identity(selector),
+        "reserve_branch_project_identity",
+    );
+    refused(
+        store.publish_branch_project_selector(selector),
+        "publish_branch_project_selector",
+    );
+    refused(
+        store.prepare_immutable_root_handoff(path),
+        "prepare_immutable_root_handoff",
+    );
+    refused(
+        store.initialize_immutable_root_head(path, path, [1; 16], [2; 16]),
+        "initialize_immutable_root_head",
+    );
+    refused(
+        store.replace_stable_id_mapping(Default::default()),
+        "persist_stable_id_mapping",
+    );
+    refused(
+        store.ensure_stable_id_mapping(&BTreeSet::new(), &BTreeSet::new()),
+        "persist_stable_id_mapping",
+    );
+    refused(
+        store.compact_relational_row_pages(schema, None, Default::default(), &Default::default()),
+        "compact_relational_row_pages",
+    );
+    refused(
+        store.compact_relational_overflow(schema, None, Default::default(), &Default::default()),
+        "compact_relational_overflow",
+    );
+    refused(
+        store.synchronize_source_prefix(),
+        "synchronize_source_prefix",
+    );
+    store.ensure_usable().unwrap();
+    store.ensure_writes_allowed().unwrap();
 }
 
 #[test]

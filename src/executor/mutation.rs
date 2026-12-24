@@ -41,6 +41,7 @@ pub(crate) fn resolve_match_set<S: ExecutionStore>(
     parameters: &BTreeMap<String, Value>,
     catalog: &Catalog,
     store: &S,
+    creation_clock: Option<hawdb_core::temporal::PlainDateTime>,
     limits: MutationLimits,
     output_limits: hawdb_executor::result_delivery::OutputLimits,
     memory: &ExecutionMemoryConfig,
@@ -75,7 +76,32 @@ pub(crate) fn resolve_match_set<S: ExecutionStore>(
         },
     )?;
     let read_store = store.as_execution_read();
-    hawdb_executor::mutation::resolve_match_set(
+    let mut find_outgoing =
+        |source: hawdb_storage::NodeId, target: hawdb_storage::NodeId, rel_type: &str| {
+            let Some(rel_type_id) = catalog.rel_type_id(rel_type) else {
+                return Ok(Vec::new());
+            };
+            let mut found = Vec::new();
+            crate::store::InternalGraphEngine::visit_adjacent_relationships_owned(
+                store,
+                source,
+                Some(rel_type_id),
+                hawdb_storage::adjacency::AdjacencyDirection::Outgoing,
+                |relationship| {
+                    if relationship.target == target {
+                        found.push(relationship);
+                    }
+                    hawdb_storage::store::GraphScanControl::Continue
+                },
+            )?;
+            Ok(found)
+        };
+    let relationship_merge = Some(hawdb_executor::mutation::RelationshipMergeReturnContext {
+        next_rel_id: crate::store::InternalGraphEngine::next_rel_id(store),
+        creation_clock,
+        find_outgoing: &mut find_outgoing,
+    });
+    hawdb_executor::mutation::resolve_match_set_with_relationship_merge(
         set,
         rows,
         catalog,
@@ -89,6 +115,7 @@ pub(crate) fn resolve_match_set<S: ExecutionStore>(
                     .map(|relationship| relationship.map(MatchSetRecord::Relationship))
             }
         },
+        relationship_merge,
         &mut charge,
         limits,
         output_limits,
@@ -110,11 +137,13 @@ pub(crate) fn execute_match_set<S: ExecutionStore>(
     memory: &ExecutionMemoryConfig,
     task_context: Option<&RuntimeTaskContext>,
 ) -> Result<hawdb_executor::mutation::MutationExecution> {
+    let creation_clock = hawdb_core::PropertyDefault::creation_clock();
     let mut outcome = resolve_match_set(
         set,
         parameters,
         catalog,
         store,
+        Some(creation_clock),
         limits,
         output_limits,
         memory,

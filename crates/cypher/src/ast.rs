@@ -37,6 +37,7 @@ pub enum Statement {
     CreateNodeLabel(String),
     CreateRelationshipType(String),
     CreateNodeTable(String),
+    CreateNodeTableWithSchema(CreateNodeTable),
     CreateRelationshipTable(String),
     CreateProperty(CreateProperty),
     AlterTableState(AlterTableState),
@@ -90,6 +91,22 @@ pub struct CreateIndex {
 pub struct CreateCompositeIndex {
     pub label: String,
     pub properties: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NodeTableColumn {
+    pub name: String,
+    pub value_type: SchemaPropertyType,
+    pub nullable: bool,
+    pub default: Option<hawdb_core::PropertyDefault>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CreateNodeTable {
+    pub name: String,
+    pub if_not_exists: bool,
+    pub columns: Vec<NodeTableColumn>,
+    pub primary_key: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

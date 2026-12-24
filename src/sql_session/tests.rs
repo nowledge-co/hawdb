@@ -622,10 +622,18 @@ fn sql_session_read_only_queries_preserve_epoch_and_reject_writes() {
             .len(),
         1
     );
-    assert!(database
-        .sql_session()
-        .query("INSERT INTO pages (id) VALUES (2)", &[])
-        .is_err());
+    for statement in [
+        "INSERT INTO pages (id) VALUES (2)",
+        "CREATE TABLE blocked (id BIGINT PRIMARY KEY)",
+        "WITH changed AS (DELETE FROM pages WHERE id = 1 RETURNING id) SELECT id FROM changed",
+    ] {
+        assert!(matches!(
+            database.sql_session().query(statement, &[]),
+            Err(HawDBError::ReadOnly {
+                operation: "database_write"
+            })
+        ));
+    }
     assert_eq!(database.commit_epoch().unwrap(), before);
     assert_eq!(
         database

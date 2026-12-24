@@ -1,6 +1,6 @@
 name: Native Cache Main
 
-# Manual Intel release-profile builds use the read-only GCS identity.
+# Manual Intel release-profile builds run without a remote action cache.
 on:
   workflow_dispatch:
 
@@ -16,7 +16,6 @@ jobs:
     if: github.ref == 'refs/heads/main'
     permissions:
       contents: read
-      id-token: write
     name: Verify Intel release actions
     runs-on: macos-26-intel
     timeout-minutes: 150
@@ -25,9 +24,6 @@ jobs:
         with:
           persist-credentials: false
       - uses: ./.github/actions/native-bazel
-        with:
-          workload-identity-provider: ${{ vars.HAWDB_CACHE_WORKLOAD_IDENTITY_PROVIDER }}
-          scope: native-release
       - name: Build release-profile action outputs
         run: >-
           bazel build --config=prebuilt

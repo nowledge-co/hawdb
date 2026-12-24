@@ -129,18 +129,41 @@ fn open_migrated_with_policy(
     options: &SearchStorageMigrationOptions,
     policy: crate::SearchLexicalSourcePolicy,
 ) -> Result<(SearchOutOfCoreReader, SearchStorageMigrationReport)> {
+    open_with_compaction_policy(root, options, policy, false)
+}
+
+fn compact_migrated(
+    root: &Path,
+    options: &SearchStorageMigrationOptions,
+) -> Result<(SearchOutOfCoreReader, SearchStorageMigrationReport)> {
+    open_with_compaction_policy(
+        root,
+        options,
+        crate::SearchLexicalSourcePolicy::default(),
+        true,
+    )
+}
+
+fn open_with_compaction_policy(
+    root: &Path,
+    options: &SearchStorageMigrationOptions,
+    policy: crate::SearchLexicalSourcePolicy,
+    compact: bool,
+) -> Result<(SearchOutOfCoreReader, SearchStorageMigrationReport)> {
     let graph_dir = paired_graph_dir(root);
     let graph_lease = hawdb_storage::ownership::DatabaseDirectoryLease::acquire(&graph_dir)
         .map_err(|error| HawDBError::Execution(format!("test graph lease failed: {error}")))?;
     let ownership =
         StartupMigrationOwnership::from_database_lease(&std::sync::Arc::new(graph_lease))?;
-    let preflighted = preflight_startup_storage_migration(
+    let preflighted = preflight_storage_migration(
         root,
         SearchOutOfCoreConfig::default(),
         crate::SearchAnalyzerLexicon::default(),
+        crate::SearchLexicalTermPolicy::default(),
         policy,
         options,
         ownership,
+        compact,
     )?;
     preflighted.execute()
 }
@@ -961,7 +984,7 @@ fn migration_rejects_format_downgrades_with_and_without_mutations() {
         // Same-format migration with pending mutation runs must still succeed
         // (compacting away the mutation run while keeping the format version).
         if add_mutation {
-            let (reopened, report) = open_migrated(
+            let (reopened, report) = compact_migrated(
                 &dir.0,
                 &SearchStorageMigrationOptions::new(source_format, true),
             )
@@ -1091,7 +1114,7 @@ fn v4_compatible_migration_follows_value_summary_contract_without_downgrade_refu
     let mutated = SearchOutOfCoreReader::open(&dir.0).unwrap();
     assert!(!mutated.manifest.mutation_runs.is_empty());
     drop(mutated);
-    let (reopened, migrated_v4) = open_migrated(
+    let (reopened, migrated_v4) = compact_migrated(
         &dir.0,
         &SearchStorageMigrationOptions::new(SearchOutOfCoreStorageFormat::Compatible, false),
     )
@@ -1229,7 +1252,7 @@ fn v4_compatible_migration_follows_value_summary_contract_without_downgrade_refu
         manifest_version::VALUE_SUMMARY_VERSION
     );
     drop(deleted_reader);
-    let (reopened_deleted, compacted) = open_migrated(
+    let (reopened_deleted, compacted) = compact_migrated(
         &dir_deleted.0,
         &SearchStorageMigrationOptions::new(SearchOutOfCoreStorageFormat::Compatible, false),
     )
@@ -1343,8 +1366,13 @@ fn startup_migration_enforces_exclusive_publish_lease_and_rejects_future_selecto
             .err()
             .expect("read-only database lease must be rejected");
         assert!(
-            matches!(ro_err, HawDBError::Semantic(_)),
-            "expected Semantic refusal for read-only lease, got {ro_err:?}"
+            matches!(
+                ro_err,
+                HawDBError::ReadOnly {
+                    operation: "migrate_search_storage_format"
+                }
+            ),
+            "expected typed refusal for read-only lease, got {ro_err:?}"
         );
 
         let empty_dir = std::env::temp_dir().join(format!(
@@ -4510,7 +4538,7 @@ fn lexical_analyzer_mode_v3_with_mutation_run_migration_and_guards() {
     let compact_same_compatible =
         SearchStorageMigrationOptions::new(SearchOutOfCoreStorageFormat::Compatible, false);
     let (compacted_compatible, compacted_compatible_report) =
-        open_migrated(&dir.0, &compact_same_compatible).unwrap();
+        compact_migrated(&dir.0, &compact_same_compatible).unwrap();
     assert!(compacted_compatible_report.migrated);
     assert_eq!(
         compacted_compatible_report.new_min_reader_version,
@@ -4652,7 +4680,7 @@ fn lexical_analyzer_mode_v3_with_mutation_run_migration_and_guards() {
         SearchOutOfCoreStorageFormat::CompactDeduplicated,
         false,
     );
-    let (compacted_v9, compacted_v9_report) = open_migrated(&dir.0, &compact_same_opts).unwrap();
+    let (compacted_v9, compacted_v9_report) = compact_migrated(&dir.0, &compact_same_opts).unwrap();
     assert!(compacted_v9_report.migrated);
     assert!(compacted_v9.manifest.mutation_runs.is_empty());
     assert_eq!(
@@ -4765,4 +4793,143 @@ fn lexical_analyzer_mode_v3_with_mutation_run_migration_and_guards() {
             assert_eq!(ids, expected_ids, "query={query:?}");
         }
     }
+}
+
+#[test]
+fn compact_deduplicated_with_pending_mutation_runs_skips_rewrite_by_default() {
+    let dir = TempDir::new("compact-pending-mutation-runs-noop");
+    let docs = (0..3)
+        .map(|i| SearchDocument {
+            id: format!("doc:{i}"),
+            title: format!("Title {i}"),
+            content: format!("original body {i}"),
+            embedding: None,
+            metadata: BTreeMap::from([("kind".into(), "memory".into())]),
+        })
+        .collect::<Vec<_>>();
+    build_projection(
+        &dir.0,
+        &docs,
+        SearchOutOfCoreStorageFormat::CompactDeduplicated,
+        None,
+    );
+    let base = SearchOutOfCoreReader::open(&dir.0).unwrap();
+    {
+        let mut mutator = SearchOutOfCoreGenerationWriter::prepare_streamed_delta(
+            &base,
+            SearchOutOfCoreGenerationBuildOptions::default(),
+        )
+        .unwrap();
+        upsert_document(
+            &mut mutator,
+            SearchDocument {
+                id: "doc:0".into(),
+                title: "Title 0".into(),
+                content: "updated body 0".into(),
+                embedding: None,
+                metadata: BTreeMap::from([("kind".into(), "memory".into())]),
+            },
+        )
+        .unwrap();
+        mutator.delete("doc:1").unwrap();
+        upsert_document(
+            &mut mutator,
+            SearchDocument {
+                id: "doc:3".into(),
+                title: "Title 3".into(),
+                content: "inserted body 3".into(),
+                embedding: None,
+                metadata: BTreeMap::from([("kind".into(), "memory".into())]),
+            },
+        )
+        .unwrap();
+        mutator.finish().unwrap();
+    }
+    drop(base);
+
+    let mutated = SearchOutOfCoreReader::open(&dir.0).unwrap();
+    assert!(!mutated.manifest.mutation_runs.is_empty());
+    let mutated_generation = mutated.manifest.generation;
+    drop(mutated);
+    let before_selector = std::fs::read(dir.0.join(OUT_OF_CORE_MANIFEST_FILE)).unwrap();
+
+    // Default migration options (used by EmbeddedStore::open on startup/recovery)
+    // must be a no-op when format, selector floor, quantization, analyzer, and
+    // resident-snapshot cleanup already match target.
+    let default_opts =
+        SearchStorageMigrationOptions::new(SearchOutOfCoreStorageFormat::CompactDeduplicated, true);
+    let (reopened, report) = {
+        let lease =
+            hawdb_storage::ownership::DatabaseDirectoryLease::acquire(&paired_graph_dir(&dir.0))
+                .unwrap();
+        let ownership =
+            StartupMigrationOwnership::from_database_lease(&std::sync::Arc::new(lease)).unwrap();
+        preflight_startup_storage_migration(
+            &dir.0,
+            SearchOutOfCoreConfig::default(),
+            crate::SearchAnalyzerLexicon::default(),
+            crate::SearchLexicalSourcePolicy::default(),
+            &default_opts,
+            ownership,
+        )
+        .unwrap()
+        .execute()
+        .unwrap()
+    };
+    assert!(!report.migrated);
+    assert_eq!(report.previous_generation, mutated_generation);
+    assert_eq!(report.new_generation, mutated_generation);
+    assert_eq!(reopened.manifest.generation, mutated_generation);
+    assert!(!reopened.manifest.mutation_runs.is_empty());
+    assert_eq!(reopened.document_count(), 3);
+    assert_eq!(
+        std::fs::read(dir.0.join(OUT_OF_CORE_MANIFEST_FILE)).unwrap(),
+        before_selector
+    );
+    let missing_err = reopened.hydrate_documents(&["doc:1".into()]).unwrap_err();
+    assert!(
+        matches!(missing_err, HawDBError::Semantic(_)) && missing_err.to_string().contains("doc:1"),
+        "{missing_err:?}"
+    );
+    let hydrated = reopened
+        .hydrate_documents(&["doc:0".into(), "doc:2".into(), "doc:3".into()])
+        .unwrap()
+        .documents;
+    let by_id = hydrated
+        .into_iter()
+        .map(|doc| (doc.id, doc.content))
+        .collect::<BTreeMap<_, _>>();
+    assert_eq!(
+        by_id.get("doc:0").map(String::as_str),
+        Some("updated body 0")
+    );
+    assert!(!by_id.contains_key("doc:1"));
+    assert_eq!(
+        by_id.get("doc:2").map(String::as_str),
+        Some("original body 2")
+    );
+    assert_eq!(
+        by_id.get("doc:3").map(String::as_str),
+        Some("inserted body 3")
+    );
+    drop(reopened);
+
+    // Explicit opt-in same-format compaction still absorbs pending mutation runs.
+    let compact_opts = SearchStorageMigrationOptions::new(
+        SearchOutOfCoreStorageFormat::CompactDeduplicated,
+        false,
+    );
+    let (compacted, compacted_report) = compact_migrated(&dir.0, &compact_opts).unwrap();
+    assert!(compacted_report.migrated);
+    assert!(compacted_report.new_generation > mutated_generation);
+    assert!(compacted.manifest.mutation_runs.is_empty());
+    assert_eq!(compacted.document_count(), 3);
+    let compacted_by_id = compacted
+        .hydrate_documents(&["doc:0".into(), "doc:2".into(), "doc:3".into()])
+        .unwrap()
+        .documents
+        .into_iter()
+        .map(|doc| (doc.id, doc.content))
+        .collect::<BTreeMap<_, _>>();
+    assert_eq!(compacted_by_id, by_id);
 }

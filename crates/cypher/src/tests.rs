@@ -14,10 +14,10 @@
 
 use super::{
     parse, parse_profiled, AggregateExpression, AlterPropertyState, AlterTableState, ClauseKind,
-    ComparisonOp, CreateCompositeIndex, CreateIndex, CreateProperty, GraphAlgorithm,
-    GraphAlgorithmKind, GraphAlgorithmOptions, OrderDirection, OrderExpression, ProjectGraph,
-    PropertyPredicate, RelationshipDirection, SchemaObjectState, SchemaPropertyType,
-    SchemaTableKind, SetValueExpression, Statement, VectorSearch,
+    ComparisonOp, CreateCompositeIndex, CreateIndex, CreateNodeTable, CreateProperty,
+    GraphAlgorithm, GraphAlgorithmKind, GraphAlgorithmOptions, NodeTableColumn, OrderDirection,
+    OrderExpression, ProjectGraph, PropertyPredicate, RelationshipDirection, SchemaObjectState,
+    SchemaPropertyType, SchemaTableKind, SetValueExpression, Statement, VectorSearch,
 };
 use crate::parser::MAX_CYPHER_INPUT_BYTES;
 use crate::ScalarBinaryOp;
@@ -4339,6 +4339,85 @@ fn parses_relationship_type_disjunctions() {
             && debug.contains("rel_type_disjunction: [\"A\", \"B\"]"),
         "{debug}"
     );
+}
+
+#[test]
+fn parses_create_node_table_with_columns_and_primary_key() {
+    let stmt = parse("CREATE NODE TABLE Person(id STRING, age INT64, score DOUBLE DEFAULT 0.0, PRIMARY KEY(id));").unwrap();
+    assert_eq!(
+        stmt,
+        Statement::CreateNodeTableWithSchema(CreateNodeTable {
+            name: "Person".to_string(),
+            if_not_exists: false,
+            columns: vec![
+                NodeTableColumn {
+                    name: "id".to_string(),
+                    value_type: SchemaPropertyType::String,
+                    nullable: false,
+                    default: None,
+                },
+                NodeTableColumn {
+                    name: "age".to_string(),
+                    value_type: SchemaPropertyType::Int,
+                    nullable: true,
+                    default: None,
+                },
+                NodeTableColumn {
+                    name: "score".to_string(),
+                    value_type: SchemaPropertyType::Float,
+                    nullable: true,
+                    default: Some(hawdb_core::PropertyDefault::Value(Value::Float(0.0))),
+                },
+            ],
+            primary_key: Some("id".to_string()),
+        })
+    );
+
+    let stmt = parse("CREATE NODE TABLE IF NOT EXISTS Probe(id STRING, PRIMARY KEY(id))").unwrap();
+    assert!(matches!(
+        stmt,
+        Statement::CreateNodeTableWithSchema(CreateNodeTable {
+            name,
+            if_not_exists: true,
+            primary_key: Some(pk),
+            ..
+        }) if name == "Probe" && pk == "id"
+    ));
+
+    // Unsupported types, composite PK, multiple PK, unknown PK column, empty body must fail closed.
+    for (bad, needle) in [
+        (
+            "CREATE NODE TABLE T(id STRING, ts TIMESTAMP, PRIMARY KEY(id))",
+            "unsupported column type 'TIMESTAMP'",
+        ),
+        (
+            "CREATE NODE TABLE T(a STRING, b STRING, PRIMARY KEY(a, b))",
+            "composite PRIMARY KEY",
+        ),
+        (
+            "CREATE NODE TABLE T(a STRING PRIMARY KEY, b STRING PRIMARY KEY)",
+            "multiple PRIMARY KEY",
+        ),
+        (
+            "CREATE NODE TABLE T(a STRING, PRIMARY KEY(missing))",
+            "unknown column 'missing'",
+        ),
+        ("CREATE NODE TABLE T()", "cannot be empty"),
+        (
+            "CREATE NODE TABLE T(id STRING, UNIQUE(id))",
+            "not supported",
+        ),
+        (
+            "CREATE NODE TABLE T(id STRING, created INT DEFAULT $x)",
+            "DEFAULT",
+        ),
+    ] {
+        let err = parse(bad).unwrap_err().to_string();
+        assert!(
+            err.contains(needle),
+            "expected '{needle}' in error for `{bad}`, got: {err}"
+        );
+    }
 }
 
 #[test]

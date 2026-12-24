@@ -478,9 +478,9 @@ impl GraphStore {
             HawDBError::Storage("branch reclamation requires persistent storage".into())
         })?;
         if durable.read_only {
-            return Err(HawDBError::Storage(
-                "read-only storage cannot reclaim branch objects".into(),
-            ));
+            return Err(HawDBError::ReadOnly {
+                operation: "reclaim_branch_storage",
+            });
         }
         let branch = durable.branch_runtime.as_ref().ok_or_else(|| {
             HawDBError::Storage("branch reclamation requires an admitted project".into())
@@ -609,9 +609,9 @@ impl GraphStore {
             .as_ref()
             .is_some_and(|durable| durable.read_only)
         {
-            return Err(HawDBError::Storage(
-                "read-only allocation is forbidden".into(),
-            ));
+            return Err(HawDBError::ReadOnly {
+                operation: "reserve_search_consumer_allocation",
+            });
         }
         let database = self.search_projection_database_identity().ok_or_else(|| {
             HawDBError::StorageIntegrity("allocation requires source database identity".into())
@@ -714,9 +714,9 @@ impl GraphStore {
             .as_ref()
             .is_some_and(|durable| durable.read_only)
         {
-            return Err(HawDBError::Storage(
-                "Consumer reopen requires writable control barriers".into(),
-            ));
+            return Err(HawDBError::ReadOnly {
+                operation: "prepare_search_consumer_reopen",
+            });
         }
         let database = self.search_projection_database_identity().ok_or_else(|| {
             HawDBError::StorageIntegrity("Consumer reopen requires source database identity".into())
@@ -741,9 +741,9 @@ impl GraphStore {
             .as_ref()
             .is_some_and(|durable| durable.read_only)
         {
-            return Err(HawDBError::Storage(
-                "Consumer cleanup requires writable ownership".into(),
-            ));
+            return Err(HawDBError::ReadOnly {
+                operation: "prepare_search_consumer_cleanup",
+            });
         }
         let database = self.search_projection_database_identity().ok_or_else(|| {
             HawDBError::StorageIntegrity("Consumer cleanup requires source identity".into())
@@ -824,7 +824,12 @@ impl GraphStore {
         let durable = self.durable.as_ref().ok_or_else(|| {
             HawDBError::Storage("project publication requires durable storage".into())
         })?;
-        if durable.read_only || durable.branch_runtime.is_some() {
+        if durable.read_only {
+            return Err(HawDBError::ReadOnly {
+                operation: "publish_branch_project_selector",
+            });
+        }
+        if durable.branch_runtime.is_some() {
             return Err(HawDBError::Storage(
                 "project publication requires the writable legacy directory lease".into(),
             ));
@@ -1902,9 +1907,9 @@ impl GraphStore {
             HawDBError::Storage("immutable root handoff requires durable storage".to_string())
         })?;
         if durable.read_only {
-            return Err(HawDBError::Storage(
-                "read-only storage cannot prepare an immutable root handoff".to_string(),
-            ));
+            return Err(HawDBError::ReadOnly {
+                operation: "prepare_immutable_root_handoff",
+            });
         }
         if let Some(branch) = &durable.branch_runtime
             && branch.checkpoint_generation == durable.checkpoint_epoch
@@ -2437,9 +2442,9 @@ impl GraphStore {
             )
         })?;
         if durable.read_only {
-            return Err(HawDBError::Storage(
-                "read-only storage cannot initialize a branch".to_string(),
-            ));
+            return Err(HawDBError::ReadOnly {
+                operation: "initialize_immutable_root_head",
+            });
         }
         let max_active_wal_bytes = durable.max_wal_bytes.unwrap_or(u64::MAX);
         let mut objects = ImmutableObjectStore::open(immutable_store_root.as_ref())

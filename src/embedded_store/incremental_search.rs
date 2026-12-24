@@ -1225,11 +1225,21 @@ impl EmbeddedStoreHandle {
             }))
     }
 
-    /// The generation the search projection serves now. Every publication
+    /// The generation the search projection serves now. Every on-disk publication
     /// (delta, catch-up batch, compaction) that has returned is covered by it,
-    /// so a host that reads it after its own publication returns holds a
+    /// so a host that reads it after its own on-disk publication returns holds a
     /// serial at or above that publication's (a concurrent publication can
     /// only raise it, which only delays whatever is gated on it).
+    ///
+    /// Note: when [`SearchProjectionBatchPublishOptions`] (`batch_publish`) is
+    /// enabled, writes staged in the in-memory pending overlay do not advance
+    /// this on-disk generation until the batch is flushed, and an observed
+    /// generation captured while a batch is pending remains at the pre-flush
+    /// generation even after the batch flushes to a newer unsynced generation.
+    /// Hosts retiring durability repair entries must gate retirement on
+    /// [`Self::search_projection_can_retire_generation`] rather than comparing
+    /// `search_projection_synced_generation()` against a previously captured
+    /// `search_projection_generation()` alone.
     ///
     /// Generations are only comparable within one open of the store: after a
     /// power loss the projection falls back to a durable generation and the next
@@ -1243,6 +1253,53 @@ impl EmbeddedStoreHandle {
         Ok(store
             .out_of_core_search_projection()
             .map(|projection| projection.reader.generation()))
+    }
+
+    /// Returns `true` when `batch_publish` currently holds unflushed search
+    /// projection deltas in volatile RAM that have not yet been published to
+    /// an on-disk generation.
+    pub fn search_projection_has_unflushed_batch(&self) -> Result<bool> {
+        let store = self.read_store()?;
+        Ok(store.has_pending_search_delta_batch())
+    }
+
+    /// Returns `true` when every write up through `observed_generation` is
+    /// power-loss durable and no volatile `batch_publish` overlay delta remains
+    /// unflushed. When `batch_publish` is enabled, an `observed_generation`
+    /// captured while a batch was pending remains at the pre-flush generation
+    /// even after flush advances the on-disk generation, so retirement also
+    /// requires the current on-disk generation to be synced before returning
+    /// `true`. Hosts using `AtCheckpoint` (with or without `batch_publish`)
+    /// should gate external repair-entry retirement on this check.
+    pub fn search_projection_can_retire_generation(
+        &self,
+        observed_generation: u64,
+    ) -> Result<bool> {
+        let store = self.read_store()?;
+        let Some(projection) = store.out_of_core_search_projection() else {
+            return Ok(false);
+        };
+        if projection.has_pending_batch() {
+            return Ok(false);
+        }
+        let current_generation = projection.reader.generation();
+        let synced = match projection.deferred_sync.as_ref() {
+            None => Some(current_generation),
+            Some(sync) => sync
+                .synced_generation_plus_one
+                .load(std::sync::atomic::Ordering::Acquire)
+                .checked_sub(1),
+        };
+        let required_generation = if projection
+            .maintenance
+            .as_ref()
+            .is_some_and(|(_, opts)| opts.batch_publish.is_some())
+        {
+            observed_generation.max(current_generation)
+        } else {
+            observed_generation
+        };
+        Ok(synced.is_some_and(|generation| generation >= required_generation))
     }
 
     /// The newest generation that survives a power loss: with

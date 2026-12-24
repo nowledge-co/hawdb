@@ -3382,6 +3382,79 @@ fn out_of_core_indexed_unique_validation_catches_cold_and_delta_collisions_witho
 }
 
 #[test]
+fn out_of_core_validate_constraints_catches_same_batch_unique_ddl_over_cold_and_delta_duplicates() {
+    let path = unique_test_dir("ooc_same_batch_unique_ddl");
+    let config = WalReplayConfig {
+        residency_mode: StorageResidencyMode::OutOfCore,
+        ..WalReplayConfig::default()
+    };
+    {
+        let mut catalog = Catalog::default();
+        let mut store = GraphStore::open_with_durability_and_replay_config(
+            &path,
+            &mut catalog,
+            DurabilityPolicy::default(),
+            config,
+        )
+        .unwrap();
+        store
+            .create_node(&mut catalog, "T", properties([("k", Value::Int(42))]))
+            .unwrap();
+        store.checkpoint(&catalog).unwrap();
+    }
+    {
+        let mut catalog = Catalog::default();
+        let store = GraphStore::open_with_durability_and_replay_config(
+            &path,
+            &mut catalog,
+            DurabilityPolicy::default(),
+            config,
+        )
+        .unwrap();
+        assert!(store.is_out_of_core());
+
+        let label_id = catalog.get_or_create_label("T");
+        catalog.get_or_create_unique_constraint(label_id, "k");
+
+        let ops = [
+            WalOp::CreateNode {
+                id: NodeId(99_999),
+                label: "T".to_string(),
+                properties: properties([("k", Value::Int(42))]),
+            },
+            WalOp::CreateUniqueConstraint {
+                label: "T".to_string(),
+                property: "k".to_string(),
+            },
+        ];
+        let err = store.validate_constraints_for_ops(&catalog, &ops).unwrap_err();
+        assert!(err.to_string().contains("unique constraint violation"), "{err}");
+
+        let two_new_dups = [
+            WalOp::CreateNode {
+                id: NodeId(100_000),
+                label: "T".to_string(),
+                properties: properties([("k", Value::Int(7))]),
+            },
+            WalOp::CreateNode {
+                id: NodeId(100_001),
+                label: "T".to_string(),
+                properties: properties([("k", Value::Int(7))]),
+            },
+            WalOp::CreateUniqueConstraint {
+                label: "T".to_string(),
+                property: "k".to_string(),
+            },
+        ];
+        let err = store
+            .validate_constraints_for_ops(&catalog, &two_new_dups)
+            .unwrap_err();
+        assert!(err.to_string().contains("unique constraint violation"), "{err}");
+    }
+    let _ = std::fs::remove_dir_all(&path);
+}
+
+#[test]
 fn online_checkpoint_candidate_catches_up_and_publishes_chunked_wal_suffix() {
     let path = unique_test_dir("online_checkpoint_chunked_wal_suffix");
     let config = WalReplayConfig {

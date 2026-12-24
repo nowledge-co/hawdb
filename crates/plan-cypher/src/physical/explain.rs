@@ -57,6 +57,21 @@ impl PhysicalPlan {
             PhysicalPlan::CreateNodeTable { name } => {
                 format!("{pad}CreateNodeTable name={name}")
             }
+            PhysicalPlan::CreateNodeTableWithSchema {
+                name,
+                if_not_exists,
+                columns,
+                primary_key,
+            } => {
+                let pk = primary_key
+                    .as_deref()
+                    .map(|pk| format!(" primary_key={pk}"))
+                    .unwrap_or_default();
+                format!(
+                    "{pad}CreateNodeTable name={name} if_not_exists={if_not_exists} columns={}{pk}",
+                    columns.len()
+                )
+            }
             PhysicalPlan::CreateRelationshipTable { name } => {
                 format!("{pad}CreateRelationshipTable name={name}")
             }
@@ -359,8 +374,13 @@ impl PhysicalPlan {
                     },
                 );
                 let relationship = set.relationship.as_ref().map_or_else(String::new, |write| {
+                    let on_match = if write.on_match.is_empty() {
+                        String::new()
+                    } else {
+                        format!(" on_match={}", write.on_match.len())
+                    };
                     format!(
-                        " {}=({})-[:{}]->({}) properties={} on_create={}",
+                        " {}=({})-[:{}]->({}) properties={} on_create={}{on_match}",
                         if write.merge { "merge" } else { "create" },
                         write.source,
                         write.rel_type,

@@ -810,6 +810,7 @@ fn estimate_local_operator_cost(
             let heap_depth = retained_rows.max(2).ilog2().max(1) as u64;
             let spec = program.specification();
             let feature_work = (spec.terms.len().saturating_add(spec.decay.len()) as u64)
+                .saturating_add(program.extra_property_reads() as u64)
                 .saturating_add(if seed_graph_input.is_some() { 2 } else { 0 });
             let evaluation_cost = input_cost
                 .estimated_rows
@@ -842,6 +843,7 @@ fn estimate_local_operator_cost(
         PhysicalPlan::CreateNodeLabel { .. }
         | PhysicalPlan::CreateRelationshipType { .. }
         | PhysicalPlan::CreateNodeTable { .. }
+        | PhysicalPlan::CreateNodeTableWithSchema { .. }
         | PhysicalPlan::CreateRelationshipTable { .. }
         | PhysicalPlan::CreateProperty { .. }
         | PhysicalPlan::AlterTableState { .. }

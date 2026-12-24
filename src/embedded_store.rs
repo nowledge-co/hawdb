@@ -599,6 +599,11 @@ impl EmbeddedStore {
         let may_record_ownership = options.may_record_externally_owned_search_kinds();
         let search_projection_path = options.search_projection_path.clone();
         let reset_ownership = options.externally_owned_search_kinds_reset;
+        if reset_ownership && matches!(options.mode, GraphMode::ShadowReadOnly) {
+            return Err(HawDBError::ReadOnly {
+                operation: "reset_externally_owned_search_kinds",
+            });
+        }
         if reset_ownership && (!may_record_ownership || search_projection_path.is_none()) {
             return Err(HawDBError::Semantic(
                 "resetting externally owned search kinds requires a writable maintenance search projection".into(),
@@ -705,9 +710,9 @@ impl EmbeddedStore {
         token: ExternallyOwnedRowsToken,
     ) -> Result<bool> {
         if self.graph.database().config().read_only {
-            return Err(HawDBError::Semantic(
-                "acknowledging externally owned rows requires a writable store".into(),
-            ));
+            return Err(HawDBError::ReadOnly {
+                operation: "acknowledge_externally_owned_rows_restored",
+            });
         }
         let Some(path) = &self.search_projection_path else {
             return Ok(false);
@@ -1030,9 +1035,9 @@ impl EmbeddedStore {
     /// relying on the binding. A successful retry can return `Ok(false)`.
     pub fn adopt_legacy_search_projection_binding(&self) -> Result<bool> {
         if matches!(self.graph.mode(), GraphMode::ShadowReadOnly) {
-            return Err(HawDBError::Semantic(
-                "legacy search projection binding adoption requires a writable graph mode".into(),
-            ));
+            return Err(HawDBError::ReadOnly {
+                operation: "adopt_legacy_search_projection_binding",
+            });
         }
         let projection_path = self
             .out_of_core_search_projection()

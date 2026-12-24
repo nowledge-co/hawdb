@@ -622,3 +622,83 @@ fn read_only_branch_with_sealed_wal_intervals_does_not_mutate_the_root() {
     assert_unchanged("sealed WAL branch", &before, &path);
     std::fs::remove_dir_all(path).unwrap();
 }
+
+#[test]
+fn first_data_access_owns_main_across_processes() {
+    use std::io::{BufRead, Write};
+    use std::process::{Command, Stdio};
+
+    const TEST: &str =
+        "api::tests::read_only_zero_writes::first_data_access_owns_main_across_processes";
+    const ROOT: &str = "HAWDB_1949_CHILD_ROOT";
+    const READ_ONLY: &str = "HAWDB_1949_READ_ONLY";
+    const RESERVED: &str = "HAWDB_1949_RESERVED";
+    const QUERY: &str = "MATCH (n) RETURN count(n) AS n";
+
+    if let Some(path) = std::env::var_os(ROOT) {
+        let mut contender = Database::open_with_config(
+            path,
+            DatabaseConfig {
+                read_only: std::env::var(READ_ONLY).unwrap() == "true",
+                recovery_mode: crate::RecoveryMode::Strict,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let result = contender.query(QUERY);
+        if std::env::var(RESERVED).unwrap() == "true" {
+            assert!(matches!(result, Err(HawDBError::BranchBusy { .. })));
+        } else {
+            result.unwrap();
+        }
+        // Keep the handle alive until the parent's first query finishes.
+        println!("contender-ready");
+        std::io::stdout().flush().unwrap();
+        std::io::stdin().read_line(&mut String::new()).unwrap();
+        drop(contender);
+        return;
+    }
+
+    let path = unique_test_dir("first_data_access");
+    drop(Database::open(&path).unwrap());
+    for read_only in [true, false] {
+        for reserved in [false, true] {
+            let mut writer = Database::open(&path).unwrap();
+            if reserved {
+                writer.commit_epoch().unwrap();
+            }
+            let before = snapshot(&path);
+            let mut child = Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", TEST, "--nocapture"])
+                .env(ROOT, &path)
+                .env(READ_ONLY, read_only.to_string())
+                .env(RESERVED, reserved.to_string())
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .spawn()
+                .unwrap();
+            let mut stdout = std::io::BufReader::new(child.stdout.take().unwrap());
+            let ready = (&mut stdout)
+                .lines()
+                .any(|line| line.unwrap().ends_with("contender-ready"));
+            let result = writer.query(QUERY);
+            // Closing stdin releases the child even if the result is unexpected.
+            drop(child.stdin.take());
+            let status = child.wait().unwrap();
+            assert!(
+                ready && status.success(),
+                "read_only={read_only} reserved={reserved}: {status}"
+            );
+            if reserved {
+                result.unwrap();
+            } else {
+                assert!(matches!(result, Err(HawDBError::BranchBusy { .. })));
+                if read_only {
+                    assert_unchanged("read-only contender", &before, &path);
+                }
+                writer.query(QUERY).unwrap();
+            }
+        }
+    }
+    std::fs::remove_dir_all(path).unwrap();
+}

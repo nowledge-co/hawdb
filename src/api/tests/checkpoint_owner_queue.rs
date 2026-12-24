@@ -115,6 +115,18 @@ fn wait_for_waiters(governor: &RuntimeGovernor, db: &mut Database, id: &mut i64,
     }
 }
 
+fn wait_for_no_waiters(governor: &RuntimeGovernor) {
+    let started = Instant::now();
+    while governor.snapshot().queued_admission_waiters != 0 {
+        assert!(
+            started.elapsed() < BOUND,
+            "queued admission waiter did not drain after contention ended: {:?}",
+            governor.snapshot()
+        );
+        std::thread::sleep(Duration::from_millis(1));
+    }
+}
+
 #[test]
 fn checkpoint_owner_wins_the_slot_from_back_to_back_immediate_maintenance() {
     let directory = directory("hammer");
@@ -153,6 +165,10 @@ fn checkpoint_owner_wins_the_slot_from_back_to_back_immediate_maintenance() {
     assert!(holds.load(Ordering::Relaxed) > 0);
     // The hammer yielded to the queued owner instead of starving it.
     assert!(yields.load(Ordering::Relaxed) > 0);
+    // If the owner queued while the hammer held its final permit, give the
+    // woken owner thread a bounded window to dequeue once the slot is free.
+    wait_for_no_waiters(&governor);
+    drop(db);
     assert_eq!(governor.snapshot().queued_admission_waiters, 0);
 }
 

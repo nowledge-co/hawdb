@@ -46,7 +46,12 @@ impl DurableStore {
         prepared: &PreparedCheckpoint,
         commit_epoch: u64,
     ) -> Result<CheckpointWalTail> {
-        if self.read_only || self.wal_sync_group_active() {
+        if self.read_only {
+            return Err(HawDBError::ReadOnly {
+                operation: "prepare_checkpoint_wal_tail",
+            });
+        }
+        if self.wal_sync_group_active() {
             return Err(HawDBError::Storage(
                 "checkpoint suffix capture requires a writable, fully flushed commit boundary"
                     .into(),
