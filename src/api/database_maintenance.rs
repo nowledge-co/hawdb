@@ -1593,70 +1593,79 @@ impl Database {
         &mut self,
         options: &crate::store::OptimizerStatisticsRefreshOptions,
     ) -> Result<crate::store::OptimizerStatisticsRefreshReport> {
-        self.ensure_writable()?;
-        if !self.runtime.get()?.store.is_out_of_core() {
-            // A resident checkpoint recomputes statistics itself, so the
-            // refreshed resident distributions are published without one.
-            let report = self.refresh_store_optimizer_statistics(options)?;
-            self.invalidate_optimizer_plans_after_statistics_refresh()?;
-            return Ok(report);
-        }
-        let previous_statistics = self.runtime.get()?.store.checkpoint_statistics_snapshot();
-        let previous_dirty_state = self
-            .runtime
-            .get()?
-            .store
-            .advanced_statistics_dirty_snapshot();
-        let mut report = self.refresh_store_optimizer_statistics(options)?;
-        if let Err(error) = self.checkpoint() {
-            self.runtime
-                .get_mut()?
-                .store
-                .restore_checkpoint_statistics(previous_statistics, previous_dirty_state);
-            return Err(error);
-        }
-        report.checkpoint_persisted = true;
-        self.invalidate_optimizer_plans_after_statistics_refresh()?;
-        Ok(report)
+        self.refresh_optimizer_statistics_external_optional(options)?
+            .ok_or_else(|| {
+                HawDBError::Execution(
+                    "optimizer statistics refresh was discarded because the store changed before publication".to_string(),
+                )
+            })
     }
 
-    /// Computes refreshed optimizer statistics from a read snapshot without
-    /// holding the database write guard, then swaps them in under a short
-    /// write guard that rejects stale epochs (#2033). Records how long the
-    /// swap write guard was held, including its release.
-    fn refresh_store_optimizer_statistics(
+    /// Computes refreshed optimizer statistics from a pinned read snapshot
+    /// without holding the database write guard, then swaps them in under a
+    /// short write guard (#2033). Returns `Ok(None)` if concurrent writes
+    /// exceeded the bounded dirty-delta window or published newer statistics,
+    /// leaving live statistics intact and incrementing
+    /// `background_refresh_discarded`.
+    fn refresh_optimizer_statistics_external_optional(
         &mut self,
         options: &crate::store::OptimizerStatisticsRefreshOptions,
-    ) -> Result<crate::store::OptimizerStatisticsRefreshReport> {
+    ) -> Result<Option<crate::store::OptimizerStatisticsRefreshReport>> {
+        self.ensure_writable()?;
         options.validate()?;
-        let (snapshot_store, catalog) = {
+        let (snapshot_store, snapshot_dirty_state, catalog, out_of_core, pin) = {
             let branch_runtime = self.runtime.get()?;
             if !branch_runtime.store.has_durable_storage() {
                 return Err(HawDBError::Execution(
                     "external optimizer statistics refresh requires durable storage".to_string(),
                 ));
             }
+            let (_view, pin) = Self::pin_runtime_read_view(&branch_runtime);
             (
                 branch_runtime.store.snapshot(),
+                branch_runtime.store.advanced_statistics_dirty_snapshot(),
                 branch_runtime.catalog.clone(),
+                branch_runtime.store.is_out_of_core(),
+                pin,
             )
         };
-        let (statistics, report) =
-            snapshot_store.compute_optimizer_statistics_external(&catalog, options)?;
+        let computed = snapshot_store.compute_optimizer_statistics_external(&catalog, options);
+        drop(snapshot_store);
+        drop(pin);
+        let (statistics, mut report) = computed?;
         let started;
-        let swap_result = {
+        let outcome = {
             let mut branch_runtime_access = self.runtime.get_mut()?;
             started = std::time::Instant::now();
-            branch_runtime_access
-                .store
-                .install_refreshed_statistics(statistics, report.source_commit_epoch)
+            branch_runtime_access.store.install_refreshed_statistics(
+                statistics,
+                report.source_commit_epoch,
+                snapshot_dirty_state,
+            )
         };
         self.runtime
             .get()?
             .store
             .record_optimizer_statistics_refresh_write_guard_hold(started.elapsed());
-        swap_result?;
-        Ok(report)
+        let (previous_statistics, previous_dirty_state) = match outcome {
+            hawdb_storage::store::StatisticsInstallOutcome::Installed {
+                previous_statistics,
+                previous_dirty_state,
+            } => (previous_statistics, previous_dirty_state),
+            hawdb_storage::store::StatisticsInstallOutcome::Discarded => return Ok(None),
+        };
+        if out_of_core {
+            if let Err(error) = self.checkpoint() {
+                self.runtime
+                    .get_mut()?
+                    .store
+                    .restore_checkpoint_statistics(*previous_statistics, previous_dirty_state);
+                return Err(error);
+            }
+            report.checkpoint_persisted = true;
+        }
+        self.invalidate_optimizer_plans_after_statistics_refresh()?;
+        Ok(Some(report))
     }
 
     fn invalidate_optimizer_plans_after_statistics_refresh(&self) -> Result<()> {
@@ -1824,8 +1833,7 @@ impl Database {
         let Some(_memory) = self.admit_optimizer_statistics_refresh_memory(options)? else {
             return Ok(None);
         };
-        self.refresh_optimizer_statistics_external(options)
-            .map(Some)
+        self.refresh_optimizer_statistics_external_optional(options)
     }
 
     /// Like [`Self::refresh_background_optimizer_statistics`], admitted and
@@ -1850,9 +1858,7 @@ impl Database {
             return Ok(None);
         };
 
-        let result = self
-            .refresh_optimizer_statistics_external(options)
-            .map(Some);
+        let result = self.refresh_optimizer_statistics_external_optional(options);
         permit.finish_with_outcome(result.is_ok());
         result
     }

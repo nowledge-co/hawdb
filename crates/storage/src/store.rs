@@ -170,6 +170,8 @@ pub use projection_full_source::{
 };
 #[path = "store/statistics_refresh.rs"]
 mod statistics_refresh;
+#[doc(hidden)]
+pub use statistics_refresh::StatisticsInstallOutcome;
 #[path = "store/statistics_state.rs"]
 mod statistics_state;
 use statistics_state::{
@@ -1032,6 +1034,26 @@ impl AdvancedStatisticsDirtyState {
     fn mutation_operations(self) -> u64 {
         self.mutation_operations
     }
+
+    /// Dirty state accumulated strictly after `snapshot` was captured, or
+    /// `None` if the live dirty counter shrank (for example after another
+    /// refresh cleared it) (#2033).
+    fn delta_since(self, snapshot: Self) -> Option<Self> {
+        let remaining_ops = self
+            .mutation_operations
+            .checked_sub(snapshot.mutation_operations)?;
+        if remaining_ops == 0 {
+            Some(Self::default())
+        } else {
+            Some(Self {
+                node_topology: self.node_topology,
+                relationship_topology: self.relationship_topology,
+                node_properties: self.node_properties,
+                relationship_properties: self.relationship_properties,
+                mutation_operations: remaining_ops,
+            })
+        }
+    }
 }
 
 /// Caller sites of a full optimizer-statistics recomputation.
@@ -1055,6 +1077,7 @@ struct StatisticsRecomputeCounters {
     forced: AtomicU64,
     background_refresh_refused: AtomicU64,
     background_refresh_skipped: AtomicU64,
+    background_refresh_discarded: AtomicU64,
     /// Nanoseconds plus one, so zero means no refresh has run.
     last_refresh_write_guard_hold_nanos: AtomicU64,
     max_refresh_write_guard_hold_nanos: AtomicU64,
