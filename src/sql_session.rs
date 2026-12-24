@@ -132,9 +132,11 @@ impl<'a> SqlSession<'a> {
                 None => self.database.begin_read_transaction(),
             }?;
             transaction.apply_session_config(self.config);
+            let recorder = self.database.statement_recorder();
             return Ok(SessionTransaction {
                 reader: Some(transaction),
                 writer: None,
+                recorder: Some(recorder),
                 task_context: self.task_context.clone(),
             });
         }
@@ -146,6 +148,7 @@ impl<'a> SqlSession<'a> {
         Ok(SessionTransaction {
             writer: Some(transaction),
             reader: None,
+            recorder: None,
             task_context: self.task_context.clone(),
         })
     }
@@ -188,6 +191,9 @@ impl SqlSessionTransaction<'_> {
 struct SessionTransaction<'a> {
     writer: Option<DatabaseTransaction<'a>>,
     reader: Option<DatabaseReadTransaction>,
+    // Only set for read-only sessions; writer sessions record through
+    // DatabaseTransaction::query_sql_request_with_result to avoid double counting.
+    recorder: Option<crate::api::StatementRecorder>,
     task_context: Option<RuntimeTaskContext>,
 }
 
@@ -196,14 +202,15 @@ impl SessionTransaction<'_> {
         if let Some(writer) = &mut self.writer {
             return writer.query_sql_with_result_and_params(sql, parameters);
         }
-        self.reader
-            .as_ref()
-            .expect("active SQL read transaction")
-            .query_sql_with_params(sql, parameters)
-            .map(|output| SqlStatementResult {
-                output,
-                mutation: None,
-            })
+        let reader = self.reader.as_ref().expect("active SQL read transaction");
+        let output = match &self.recorder {
+            Some(recorder) => reader.query_sql_with_params_recorded(sql, parameters, recorder),
+            None => reader.query_sql_with_params(sql, parameters),
+        }?;
+        Ok(SqlStatementResult {
+            output,
+            mutation: None,
+        })
     }
 
     fn commit(self) -> Result<Option<TransactionCommitResult>> {

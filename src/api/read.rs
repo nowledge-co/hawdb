@@ -831,6 +831,47 @@ where
         self.query_sql_with_params_bounded(sql_text, parameters, self.read_result_row_limit())
     }
 
+    /// Executes one SQL statement against this read transaction and records
+    /// the prepared statement in `recorder` (statement summary and slow-query
+    /// log). Unusable handles and parse failures are not recorded, matching
+    /// autocommit and write-transaction SQL semantics.
+    pub(crate) fn query_sql_with_params_recorded(
+        &self,
+        sql_text: &str,
+        parameters: &[Value],
+        recorder: &StatementRecorder,
+    ) -> Result<QueryOutput> {
+        let started = hawdb_core::time::Instant::now();
+        self.store.ensure_usable()?;
+        let default_context = hawdb_core::RuntimeTaskContext::default();
+        let task_context = self.task_context.as_ref().unwrap_or(&default_context);
+        query_runtime::query_runtime_checkpoint(Some(task_context))?;
+        let max_rows = self.read_result_row_limit();
+        let max_payload_bytes = self.config.max_read_result_payload_bytes;
+        let prepared = self.relational_plan_template_cache.prepare(sql_text)?;
+        let statement_kind = observability::sql_statement_kind(prepared.statement());
+        let result = self.query_sql_with_prepared_params_context_and_join_planning(
+            sql_text,
+            parameters,
+            prepared,
+            DatabaseReadSqlOptions {
+                max_rows,
+                max_payload_bytes,
+                task_context,
+                join_planning: RelationalJoinPlanningDirective::Auto,
+            },
+        );
+        recorder.record_statement_execution(
+            "sql",
+            sql_text,
+            statement_kind,
+            started,
+            result.as_ref(),
+            StatementExecutionContext::default(),
+        );
+        result
+    }
+
     pub fn query_sql_bounded(
         &self,
         sql_text: &str,

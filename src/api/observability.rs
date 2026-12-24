@@ -111,11 +111,23 @@ pub(super) fn admit_append_explain(
 // A snapshot read can finish recording after releasing the commit sequencer.
 // Only the existing bounded observation containers and configured sink are shared.
 #[derive(Clone)]
-pub(super) struct StatementRecorder {
+pub(crate) struct StatementRecorder {
     slow_query_log: Arc<SharedState<system_sql::SlowQueryLog>>,
     statement_summary: Arc<SharedState<system_sql::StatementSummary>>,
     slow_query_log_threshold_micros: u128,
     telemetry: Option<Arc<dyn TelemetrySink>>,
+}
+
+impl std::fmt::Debug for StatementRecorder {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("StatementRecorder")
+            .field(
+                "slow_query_log_threshold_micros",
+                &self.slow_query_log_threshold_micros,
+            )
+            .field("has_telemetry", &self.telemetry.is_some())
+            .finish()
+    }
 }
 
 impl StatementRecorder {
@@ -339,7 +351,7 @@ impl Database {
 }
 
 impl Database {
-    pub(super) fn statement_recorder(&self) -> StatementRecorder {
+    pub(crate) fn statement_recorder(&self) -> StatementRecorder {
         StatementRecorder {
             slow_query_log: Arc::clone(&self.slow_query_log),
             statement_summary: Arc::clone(&self.statement_summary),

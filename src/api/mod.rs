@@ -87,7 +87,7 @@ pub use database_projection::SearchProjectionEpochAdvanceVerification;
 mod database_query;
 mod database_transactions;
 mod transactions;
-pub(crate) use observability::sql_statement_kind;
+pub(crate) use observability::{sql_statement_kind, StatementRecorder};
 use transactions::*;
 pub(crate) use transactions::{
     commit_database_transaction_state, execute_concurrent_graph_transaction_request,
