@@ -14,12 +14,13 @@ use metrics::{LockTiming, PublicationLockMetrics};
 
 use super::{Database, DatabaseReadTransaction};
 use crate::{HawDBError, Result};
+use hawdb_core::time::Instant;
 use std::collections::VecDeque;
 use std::ops::{Deref, DerefMut};
 use std::sync::{
     Condvar, Mutex, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard, TryLockError,
 };
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 const TASK_WAIT_SLICE: Duration = Duration::from_millis(10);
 
@@ -534,9 +535,10 @@ fn poisoned() -> HawDBError {
 mod tests {
     use super::*;
     use crate::Value;
+    use hawdb_core::time::Instant;
     use std::sync::mpsc;
     use std::sync::Arc;
-    use std::time::{Duration, Instant};
+    use std::time::Duration;
 
     fn wait_for_queued_waiters<S>(owner: &DatabasePublicationOwner<S>, expected: usize) {
         let deadline = Instant::now() + Duration::from_secs(5);

@@ -3442,7 +3442,7 @@ impl EmbeddedStoreHandle {
     pub(super) fn write_store_bounded_with_task(
         &self,
         task: &RuntimeTaskContext,
-        deadline: std::time::Instant,
+        deadline: hawdb_core::time::Instant,
     ) -> Result<Option<EmbeddedStoreWriteGuard<'_>>> {
         let poisoned =
             || HawDBError::StorageIntegrity("canonical read publication is poisoned".into());
@@ -3488,7 +3488,7 @@ impl EmbeddedStoreHandle {
         super::incremental_search::SearchProjectionMaintenanceAdmission,
         EmbeddedStoreWriteGuard<'_>,
     )> {
-        let started = std::time::Instant::now();
+        let started = hawdb_core::time::Instant::now();
         let queued = !matches!(task.admission_wait(), RuntimeAdmissionWait::Refuse);
         loop {
             let maintenance = self.admit_search_projection_maintenance_labelled(
@@ -3497,8 +3497,8 @@ impl EmbeddedStoreHandle {
                 task,
                 label,
             )?;
-            let mut deadline =
-                std::time::Instant::now() + super::incremental_search::MAINTENANCE_STORE_LOCK_WAIT;
+            let mut deadline = hawdb_core::time::Instant::now()
+                + super::incremental_search::MAINTENANCE_STORE_LOCK_WAIT;
             if let Some(wait_deadline) = task.wait_deadline() {
                 deadline = deadline.min(wait_deadline);
             }
@@ -3512,7 +3512,7 @@ impl EmbeddedStoreHandle {
                 || matches!(
                     task.admission_wait(),
                     RuntimeAdmissionWait::Until(wait_deadline)
-                        if std::time::Instant::now() >= wait_deadline
+                        if hawdb_core::time::Instant::now() >= wait_deadline
                 )
             {
                 return Err(HawDBError::branch_busy_after(
