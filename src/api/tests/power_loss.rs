@@ -2044,3 +2044,291 @@ fn qualify_initial_project_installation(anchored: bool) {
         assert!(assert_atomic(&mut recovered, main));
     }
 }
+
+/// Follow-up 1 fixture for #1942: measures first-open latency, N single-table
+/// DDL registries, first-insert deferred checkpoint, and reopen/crash recovery
+/// on a 2,000-node / 4,000-edge / 2,000-row database, recording exact file and
+/// directory fsync counts per phase via `PowerLossModel::sync_counts()`.
+#[test]
+fn ddl_checkpoint_followup_1_measures_latency_and_fsync_counts() {
+    use hawdb_core::time::Instant;
+    use hawdb_storage::config::StorageResidencyMode;
+
+    const NODES: usize = 2_000;
+    const EDGES: usize = 4_000;
+    const ROWS: usize = 2_000;
+    const REGISTRIES: usize = 16;
+
+    let registries = |prefix: &str| -> Vec<crate::SchemaMigrationRegistry> {
+        (0..REGISTRIES)
+            .map(|ordinal| {
+                crate::SchemaMigrationRegistry::new(
+                    format!("{prefix}.owner{ordinal}"),
+                    [crate::SchemaMigration::new(
+                        1,
+                        "initial",
+                        [
+                            format!(
+                                "CREATE TABLE {prefix}_{ordinal} (id TEXT PRIMARY KEY, kind TEXT NOT NULL)"
+                            ),
+                            format!(
+                                "CREATE INDEX {prefix}_{ordinal}_kind ON {prefix}_{ordinal} (kind)"
+                            ),
+                        ],
+                    )],
+                )
+            })
+            .collect()
+    };
+
+    let mut fixture = Fixture::with_max_open_files(64);
+    let defaults = DatabaseConfig::default();
+    let config = DatabaseConfig {
+        max_open_files: 64,
+        strict_capacity_limit: true,
+        storage_residency_mode: StorageResidencyMode::OutOfCore,
+        runtime_capabilities: defaults
+            .runtime_capabilities
+            .with(crate::RuntimeCapability::BackgroundMaintenance, false),
+        ..defaults
+    };
+    let open = |root: &Path| {
+        Database::open_with_durability_and_config(
+            root,
+            DurabilityPolicy::SyncOnEveryWrite,
+            config.clone(),
+        )
+        .unwrap()
+    };
+
+    let report = |phase: &str, elapsed: hawdb_core::time::Duration, model: &PowerLossModel| {
+        let counts = model.sync_counts().unwrap();
+        let mut top_dirs = counts.dir_sync_paths.iter().collect::<Vec<_>>();
+        top_dirs.sort_by(|a, b| b.1.cmp(a.1).then_with(|| a.0.cmp(b.0)));
+        let top_summary = top_dirs
+            .iter()
+            .take(8)
+            .map(|(p, c)| format!("{}={c}", p.display()))
+            .collect::<Vec<_>>()
+            .join(", ");
+        println!(
+            "DDL1942 {phase}: elapsed_ms={:.2} file_syncs={} dir_syncs={} unique_dirs={} top_dirs=[{top_summary}]",
+            elapsed.as_secs_f64() * 1000.0,
+            counts.file_syncs,
+            counts.dir_syncs,
+            counts.dir_sync_paths.len(),
+        );
+        counts
+    };
+
+    let artifact_dir_syncs = |counts: &hawdb_storage::power_loss::SyncCounts| -> u64 {
+        counts
+            .dir_sync_paths
+            .iter()
+            .filter(|(p, _)| p.ends_with("checkpoint-artifact"))
+            .map(|(_, c)| *c)
+            .sum()
+    };
+
+    // Phase 1: First open + N single-table registries on an empty DB.
+    fixture.model.reset_sync_counts().unwrap();
+    let t0 = Instant::now();
+    let mut db = open(&fixture.root);
+    let base_migrations = db
+        .query_sql("SELECT COUNT(*) AS c FROM hawdb_schema_migrations")
+        .unwrap()
+        .rows[0]
+        .get("c")
+        .and_then(|v| match v {
+            Value::Int(c) => Some(*c),
+            _ => None,
+        })
+        .unwrap_or(0);
+    db.apply_schema_migration_registries(&registries("first"))
+        .unwrap();
+    let first_open = report(
+        "first_open_plus_16_registries",
+        t0.elapsed(),
+        &fixture.model,
+    );
+    assert!(first_open.dir_syncs > 0);
+    assert!(
+        artifact_dir_syncs(&first_open) <= 2,
+        "checkpoint-artifact dir syncs must be batched per generation, got {}",
+        artifact_dir_syncs(&first_open)
+    );
+
+    // Phase 2: Populate 2,000 nodes / 4,000 edges / 2,000 rows + checkpoint.
+    let mut tx = db.begin_transaction().unwrap();
+    tx.query_sql("CREATE TABLE seed_rows (id BIGINT PRIMARY KEY, kind TEXT NOT NULL)")
+        .unwrap();
+    for i in 0..NODES {
+        tx.query_with_params(
+            "CREATE (:Item {id: $id})",
+            &BTreeMap::from([("id".into(), Value::Int(i as i64))]),
+        )
+        .unwrap_or_else(|_| panic!("node create failed at {i}"));
+    }
+    tx.commit().unwrap();
+    let mut tx = db.begin_transaction().unwrap();
+    for i in 0..EDGES {
+        let from = (i % NODES) as i64;
+        let to = ((i * 7 + 1) % NODES) as i64;
+        tx.query_with_params(
+            "MATCH (a:Item {id: $a}), (b:Item {id: $b}) CREATE (a)-[:LINK {seq: $s}]->(b)",
+            &BTreeMap::from([
+                ("a".into(), Value::Int(from)),
+                ("b".into(), Value::Int(to)),
+                ("s".into(), Value::Int(i as i64)),
+            ]),
+        )
+        .unwrap();
+    }
+    tx.commit().unwrap();
+    let mut tx = db.begin_transaction().unwrap();
+    for i in 0..ROWS {
+        tx.query_sql_with_params(
+            "INSERT INTO seed_rows (id, kind) VALUES ($1, $2)",
+            &[
+                Value::Int(i as i64),
+                Value::String(if i % 2 == 0 { "a".into() } else { "b".into() }),
+            ],
+        )
+        .unwrap();
+    }
+    tx.commit().unwrap();
+
+    fixture.model.reset_sync_counts().unwrap();
+    let t1 = Instant::now();
+    db.checkpoint().unwrap();
+    let populated_cp = report("checkpoint_2k_4k_2k", t1.elapsed(), &fixture.model);
+    assert!(
+        artifact_dir_syncs(&populated_cp) <= 2,
+        "checkpoint-artifact dir syncs must be batched per generation, got {}",
+        artifact_dir_syncs(&populated_cp)
+    );
+    let cp_epoch_before = db
+        .storage_reclamation_watermark()
+        .unwrap()
+        .checkpoint_commit_epoch;
+
+    let schema_state = |db: &Database| {
+        let runtime = db.runtime.get().unwrap();
+        (
+            runtime.store.relational_row_schema_checkpoint_required(),
+            runtime.store.relational_row_schema_checkpoint_can_wait(),
+        )
+    };
+
+    // Phase 3: Apply N=16 fresh single-table registries on populated DB (deferred).
+    fixture.model.reset_sync_counts().unwrap();
+    let t2 = Instant::now();
+    db.apply_schema_migration_registries(&registries("pop"))
+        .unwrap();
+    let deferred = report(
+        "populated_16_registries_deferred",
+        t2.elapsed(),
+        &fixture.model,
+    );
+    assert_eq!(deferred.dir_syncs, 0);
+    let (req3, wait3) = schema_state(&db);
+    println!(
+        "DDL1942 state_after_phase3: required={req3} can_wait={wait3} cp_epoch={:?}",
+        db.storage_reclamation_watermark()
+            .unwrap()
+            .checkpoint_commit_epoch,
+    );
+    assert!(req3 && wait3);
+    assert_eq!(
+        db.storage_reclamation_watermark()
+            .unwrap()
+            .checkpoint_commit_epoch,
+        cp_epoch_before,
+        "empty-table DDL registries must defer the schema checkpoint"
+    );
+
+    // Snapshot immediately after deferred DDL so crash-reopen is measured on
+    // the un-checkpointed state without disturbing the live handle.
+    let after_ddl = fixture.model.capture().unwrap();
+    let crash_ddl = after_ddl.crash(&CrashPlan::default()).unwrap();
+
+    // Phase 4: First insert into a deferred table triggers the schema checkpoint.
+    fixture.model.reset_sync_counts().unwrap();
+    let t3 = Instant::now();
+    db.query_sql("INSERT INTO pop_0 (id, kind) VALUES ('r0', 'k0')")
+        .unwrap();
+    let triggered = report(
+        "first_insert_deferred_checkpoint",
+        t3.elapsed(),
+        &fixture.model,
+    );
+    let (req4, wait4) = schema_state(&db);
+    println!(
+        "DDL1942 state_after_phase4: required={req4} can_wait={wait4} cp_epoch={:?}",
+        db.storage_reclamation_watermark()
+            .unwrap()
+            .checkpoint_commit_epoch,
+    );
+    assert!(triggered.dir_syncs > 0);
+    assert!(
+        artifact_dir_syncs(&triggered) <= 2,
+        "checkpoint-artifact dir syncs must be batched per generation, got {}",
+        artifact_dir_syncs(&triggered)
+    );
+    assert!(!req4);
+    assert!(
+        db.storage_reclamation_watermark()
+            .unwrap()
+            .checkpoint_commit_epoch
+            > cp_epoch_before,
+        "first insert into a deferred table must advance the schema checkpoint"
+    );
+    assert_eq!(
+        db.query_sql("SELECT id FROM pop_0 WHERE kind = 'k0'")
+            .unwrap()
+            .rows
+            .len(),
+        1
+    );
+    drop(db);
+
+    // Phase 5: Reopen from crash image captured after deferred DDL (measures
+    // recovery checkpoint settling when `current_waiting_schema_rewrite` is
+    // absent after restart).
+    let img_ddl = fixture.image(&after_ddl, &CrashPlan::default());
+    let crash_project =
+        ProjectFileDescriptors::acquire_with_capacity_limit(&img_ddl, 64, true).unwrap();
+    let crash_model =
+        PowerLossModel::resume_from_image(&crash_project, &crash_ddl, ImageLimits::default())
+            .unwrap();
+    crash_model.reset_sync_counts().unwrap();
+    let t4 = Instant::now();
+    let mut crashed = open(&img_ddl);
+    let reopen_count = crashed
+        .query_sql("SELECT COUNT(*) AS c FROM hawdb_schema_migrations")
+        .unwrap()
+        .rows[0]
+        .get("c")
+        .cloned();
+    let reopen = report("reopen_after_deferred_ddl", t4.elapsed(), &crash_model);
+    let (req5, wait5) = schema_state(&crashed);
+    println!(
+        "DDL1942 state_after_phase5: required={req5} can_wait={wait5} cp_epoch={:?}",
+        crashed
+            .storage_reclamation_watermark()
+            .unwrap()
+            .checkpoint_commit_epoch,
+    );
+    assert_eq!(
+        reopen_count,
+        Some(Value::Int(base_migrations + (REGISTRIES * 2) as i64))
+    );
+    assert!(
+        artifact_dir_syncs(&reopen) <= 2,
+        "checkpoint-artifact dir syncs must be batched per generation, got {}",
+        artifact_dir_syncs(&reopen)
+    );
+    drop(crashed);
+    drop(crash_model);
+    drop(crash_project);
+}
