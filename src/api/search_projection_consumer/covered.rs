@@ -70,12 +70,20 @@ impl std::error::Error for ProjectionConsumerCatchUpError {
 }
 impl From<SearchProjectionConsumerError> for ProjectionConsumerCatchUpError {
     fn from(error: SearchProjectionConsumerError) -> Self {
-        Self::Consumer(error)
+        match error {
+            SearchProjectionConsumerError::Database(HawDBError::RuntimeTaskStopped(reason)) => {
+                Self::Stopped(reason)
+            }
+            other => Self::Consumer(other),
+        }
     }
 }
 impl From<HawDBError> for ProjectionConsumerCatchUpError {
     fn from(error: HawDBError) -> Self {
-        Self::Consumer(error.into())
+        match error {
+            HawDBError::RuntimeTaskStopped(reason) => Self::Stopped(reason),
+            other => Self::Consumer(other.into()),
+        }
     }
 }
 impl From<ProjectionFeedError> for ProjectionConsumerCatchUpError {

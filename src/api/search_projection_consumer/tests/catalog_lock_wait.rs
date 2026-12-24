@@ -275,3 +275,28 @@ fn remaining_consumer_operations_honor_short_catalog_lock_deadline() {
 
     drop(held);
 }
+
+#[test]
+fn catch_up_error_preserves_runtime_task_stopped() {
+    use crate::ProjectionConsumerCatchUpError;
+    use hawdb_core::RuntimeCancellationReason;
+
+    for reason in [
+        RuntimeCancellationReason::Cancelled,
+        RuntimeCancellationReason::DeadlineExceeded,
+    ] {
+        let from_hawdb =
+            ProjectionConsumerCatchUpError::from(HawDBError::RuntimeTaskStopped(reason));
+        assert!(
+            matches!(from_hawdb, ProjectionConsumerCatchUpError::Stopped(actual) if actual == reason),
+            "From<HawDBError> lost Stopped({reason:?}): {from_hawdb:?}"
+        );
+        let from_consumer = ProjectionConsumerCatchUpError::from(Error::Database(
+            HawDBError::RuntimeTaskStopped(reason),
+        ));
+        assert!(
+            matches!(from_consumer, ProjectionConsumerCatchUpError::Stopped(actual) if actual == reason),
+            "From<SearchProjectionConsumerError> lost Stopped({reason:?}): {from_consumer:?}"
+        );
+    }
+}
