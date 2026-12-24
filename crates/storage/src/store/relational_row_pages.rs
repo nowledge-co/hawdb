@@ -60,7 +60,7 @@ pub(super) use hawdb_storage::relational::{
 
 // Test hooks stay compiled in every build, like the other `*_for_test`
 // storage hooks, because Bazel builds root tests against the non-test
-// storage library. The fast path is one relaxed load.
+// storage library. The fast path is one acquire load.
 static ROW_PUBLICATION_CONFIG_OVERRIDE_ACTIVE: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 
@@ -84,14 +84,14 @@ pub fn set_relational_row_publication_config_override_for_test(
         overrides.push((directory.to_path_buf(), config));
     }
     ROW_PUBLICATION_CONFIG_OVERRIDE_ACTIVE
-        .store(!overrides.is_empty(), std::sync::atomic::Ordering::Relaxed);
+        .store(!overrides.is_empty(), std::sync::atomic::Ordering::Release);
 }
 
 /// The row-page publication config of an ordinary canonical checkpoint.
 pub(super) fn canonical_row_publication_config(
     root: &std::path::Path,
 ) -> RelationalRowPagePublicationConfig {
-    if ROW_PUBLICATION_CONFIG_OVERRIDE_ACTIVE.load(std::sync::atomic::Ordering::Relaxed)
+    if ROW_PUBLICATION_CONFIG_OVERRIDE_ACTIVE.load(std::sync::atomic::Ordering::Acquire)
         && let Some((_, config)) = ROW_PUBLICATION_CONFIG_OVERRIDES
             .lock()
             .unwrap_or_else(|error| error.into_inner())
