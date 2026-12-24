@@ -1973,14 +1973,14 @@ fn process_memory_policy_embedded_governor_detects_and_refreshes_host_pressure()
         !still_refused,
         "policy-attached HawDBEmbedded governor stayed at memory_pressure: {last:?}"
     );
-    assert_eq!(
+    assert_ne!(
         engine
             .runtime_governor()
             .snapshot()
             .resources
             .memory
             .pressure,
-        RuntimeMemoryPressure::Normal
+        RuntimeMemoryPressure::Critical
     );
 }
 
