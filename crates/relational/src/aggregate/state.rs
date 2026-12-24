@@ -484,6 +484,7 @@ pub fn aggregate_group_base_memory_bytes(
     )
 }
 
+#[cfg_attr(not(target_arch = "wasm32"), stacksafe::stacksafe)]
 pub(super) fn aggregate_expression_base_memory_bytes(state: &AggregateExpressionState) -> usize {
     let state_bytes = std::mem::size_of::<AggregateExpressionState>();
     state_bytes.saturating_add(match state {
@@ -536,6 +537,7 @@ pub(super) fn aggregate_expression_base_memory_bytes(state: &AggregateExpression
     })
 }
 
+#[cfg_attr(not(target_arch = "wasm32"), stacksafe::stacksafe)]
 pub(super) fn sql_expression_memory_bytes(expression: &SqlExpression) -> usize {
     let children = match &expression.kind {
         ExprKind::Column(column) => column_ref_memory_bytes(column),

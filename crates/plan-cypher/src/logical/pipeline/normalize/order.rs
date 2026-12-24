@@ -81,6 +81,7 @@ pub(super) fn inline_keys(
     (used.len() == replacements.len()).then_some(keys)
 }
 
+#[cfg_attr(not(target_arch = "wasm32"), stacksafe::stacksafe)]
 fn has_native_binding(input: &LogicalPlan, variable: &str) -> bool {
     match input {
         LogicalPlan::NodeScan {
@@ -114,6 +115,7 @@ fn has_native_binding(input: &LogicalPlan, variable: &str) -> bool {
     }
 }
 
+#[cfg_attr(not(target_arch = "wasm32"), stacksafe::stacksafe)]
 fn promote_native_column_properties(
     expression: &ProjectionExpression,
     input: &LogicalPlan,
@@ -220,6 +222,7 @@ fn native_column_variable<'a>(input: &'a LogicalPlan, column: &str) -> Option<&'
     }
 }
 
+#[cfg_attr(not(target_arch = "wasm32"), stacksafe::stacksafe)]
 fn has_native_bindings(expression: &ProjectionExpression, input: &LogicalPlan) -> bool {
     match expression {
         ProjectionExpression::Variable { variable }

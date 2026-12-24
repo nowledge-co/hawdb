@@ -104,6 +104,7 @@ pub(super) fn validate_scalar_expressions(
     validation
 }
 
+#[cfg_attr(not(target_arch = "wasm32"), stacksafe::stacksafe)]
 pub(super) fn infer_coalesce_scalar_type(
     expression: &SqlExpression,
     select: &SelectStatement,
@@ -480,6 +481,7 @@ pub(super) fn project_bound_row(
     Ok(output)
 }
 
+#[cfg_attr(not(target_arch = "wasm32"), stacksafe::stacksafe)]
 pub(super) fn evaluate_projection_expression(
     expression: &SqlExpression,
     row: &BoundRow<'_>,

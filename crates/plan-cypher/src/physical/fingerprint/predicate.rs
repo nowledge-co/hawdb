@@ -14,6 +14,7 @@
 
 use super::*;
 
+#[cfg_attr(not(target_arch = "wasm32"), stacksafe::stacksafe)]
 pub(super) fn write_predicate(output: &mut String, predicate: &Predicate) {
     match predicate {
         Predicate::And(predicates) => {

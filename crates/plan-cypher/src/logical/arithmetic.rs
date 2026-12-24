@@ -118,6 +118,7 @@ struct ComposedReturnBinder<'a> {
 }
 
 impl ComposedReturnBinder<'_> {
+    #[cfg_attr(not(target_arch = "wasm32"), stacksafe::stacksafe)]
     fn bind(&mut self, expression: &ReturnExpression) -> Result<(ProjectionExpression, String)> {
         match &expression.kind {
             ReturnExpressionKind::Arithmetic { first, rest } => {
@@ -384,6 +385,7 @@ impl ComposedReturnBinder<'_> {
     }
 }
 
+#[cfg_attr(not(target_arch = "wasm32"), stacksafe::stacksafe)]
 pub(super) fn scalar_expression_is_scoped(
     expression: &ScalarExpression,
     scope: &BTreeSet<String>,

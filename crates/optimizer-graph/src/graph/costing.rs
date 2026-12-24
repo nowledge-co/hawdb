@@ -229,6 +229,7 @@ pub(super) fn estimate_physical_plan_cost_with_context(
         .as_plan_cost()
 }
 
+#[cfg_attr(not(target_arch = "wasm32"), stacksafe::stacksafe)]
 fn estimate_costed_plan_with_context<'a>(
     plan: &'a PhysicalPlan,
     catalog: &OptimizerCatalog,

@@ -509,6 +509,7 @@ where
     counts
 }
 
+#[cfg_attr(not(target_arch = "wasm32"), stacksafe::stacksafe)]
 pub fn visit_plan<P>(plan: &P, visitor: &mut impl FnMut(&P))
 where
     P: PhysicalPlanNode,
@@ -525,6 +526,7 @@ where
 }
 
 /// Visits a physical plan in pre-order and assigns each operator its plan-local identity.
+#[cfg_attr(not(target_arch = "wasm32"), stacksafe::stacksafe)]
 pub fn visit_plan_with_ids<P>(plan: &P, visitor: &mut impl FnMut(PhysicalOperatorId, &P))
 where
     P: PhysicalPlanNode,

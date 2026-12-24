@@ -618,6 +618,7 @@ pub(super) fn row_value_expression(value: ValueExpression) -> Result<ScalarExpre
     Ok(AstNode { kind, span })
 }
 
+#[cfg_attr(not(target_arch = "wasm32"), stacksafe::stacksafe)]
 pub(super) fn bind_value(
     expression: &ValueExpression,
     parameters: &BTreeMap<String, Value>,
@@ -881,6 +882,7 @@ pub(super) fn validate_predicate(
     Ok(())
 }
 
+#[cfg_attr(not(target_arch = "wasm32"), stacksafe::stacksafe)]
 pub(super) fn plan_predicate(
     predicate: &PropertyPredicate,
     scope: &BTreeSet<String>,
@@ -1360,6 +1362,7 @@ pub(super) fn predicate_variables(predicate: &PropertyPredicate) -> BTreeSet<Str
     variables
 }
 
+#[cfg_attr(not(target_arch = "wasm32"), stacksafe::stacksafe)]
 pub(super) fn collect_predicate_variables(
     predicate: &PropertyPredicate,
     variables: &mut BTreeSet<String>,
@@ -1448,6 +1451,7 @@ pub(super) fn predicate_variable(predicate: &PropertyPredicate) -> Option<&str> 
     }
 }
 
+#[cfg_attr(not(target_arch = "wasm32"), stacksafe::stacksafe)]
 pub(super) fn collect_value_variables(value: &ValueExpression, variables: &mut BTreeSet<String>) {
     match &value.kind {
         ValueExpressionKind::Binding(variable)
@@ -1480,6 +1484,7 @@ pub(super) fn collect_value_variables(value: &ValueExpression, variables: &mut B
     }
 }
 
+#[cfg_attr(not(target_arch = "wasm32"), stacksafe::stacksafe)]
 pub(super) fn collect_scalar_expression_variables(
     expression: &ScalarExpression,
     variables: &mut BTreeSet<String>,

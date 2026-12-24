@@ -16,6 +16,9 @@ hawdb-expression = { path = "../expression", version = "0.56.0" }
 hawdb-vector-planning = { path = "../vector-planning", version = "0.56.0" }
 hawdb-plan-cypher = { path = "../plan-cypher", version = "0.56.0" }
 
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+stacksafe = "1.0.3"
+
 [dev-dependencies]
 # The unchanged cardinality campaign also checks relational fallback costing.
 hawdb-optimizer-relational = { path = "../optimizer-relational", version = "0.56.0" }

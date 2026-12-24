@@ -357,6 +357,7 @@ fn and_predicates(mut predicates: Vec<Predicate>) -> Predicate {
     }
 }
 
+#[cfg_attr(not(target_arch = "wasm32"), stacksafe::stacksafe)]
 fn lower_predicate(
     expression: &BoundPgqExpression,
     slots: &SlotBindings<'_>,
@@ -540,6 +541,7 @@ fn lower_comparison(
     })
 }
 
+#[cfg_attr(not(target_arch = "wasm32"), stacksafe::stacksafe)]
 fn lower_projection(
     expression: &BoundPgqExpression,
     slots: &SlotBindings<'_>,

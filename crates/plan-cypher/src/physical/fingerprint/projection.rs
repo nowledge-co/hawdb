@@ -92,6 +92,7 @@ fn write_projection(output: &mut String, item: &Projection) {
     output.push(')');
 }
 
+#[cfg_attr(not(target_arch = "wasm32"), stacksafe::stacksafe)]
 pub fn write_projection_expression(output: &mut String, expression: &ProjectionExpression) {
     match expression {
         ProjectionExpression::Case {

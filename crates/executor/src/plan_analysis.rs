@@ -506,6 +506,7 @@ fn returns_values(plan: &PhysicalPlan) -> bool {
 
 /// Collects native node and relationship variables directly bound by `plan`
 /// without crossing a value-only projection or aggregation boundary.
+#[cfg_attr(not(target_arch = "wasm32"), stacksafe::stacksafe)]
 fn collect_native_graph_vars(
     plan: &PhysicalPlan,
     nodes: &mut BTreeSet<String>,
@@ -876,6 +877,7 @@ fn split_project_under_limit_or_topn(
     })
 }
 
+#[cfg_attr(not(target_arch = "wasm32"), stacksafe::stacksafe)]
 fn analyze_demand(
     plan: &PhysicalPlan,
     mut demand: Demand,
@@ -1414,6 +1416,7 @@ fn aggregate_demand(function: AggregateFunction, target: &AggregateTarget, deman
     }
 }
 
+#[cfg_attr(not(target_arch = "wasm32"), stacksafe::stacksafe)]
 fn predicate_demand(predicate: &Predicate, demand: &mut Demand) {
     match predicate {
         Predicate::And(predicates) | Predicate::Or(predicates) => {
@@ -1482,6 +1485,7 @@ fn predicate_demand(predicate: &Predicate, demand: &mut Demand) {
     }
 }
 
+#[cfg_attr(not(target_arch = "wasm32"), stacksafe::stacksafe)]
 fn expression_demand(expression: &ProjectionExpression, demand: &mut Demand) {
     match expression {
         ProjectionExpression::Variable { variable }
@@ -1784,6 +1788,7 @@ fn ordering_covers_keys(ordering: &[OrderedKey], required: &[OrderedKey]) -> boo
     prefix == req_set
 }
 
+#[cfg_attr(not(target_arch = "wasm32"), stacksafe::stacksafe)]
 fn analyze_ordering(
     plan: &PhysicalPlan,
     catalog: &Catalog,
@@ -1840,5 +1845,52 @@ fn analyze_ordering(
                 analyze_ordering(right, catalog, store, annotations);
             }
         },
+    }
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod stacksafe_tests {
+    use super::*;
+
+    #[test]
+    fn deep_filter_analyze_demand_survives_256k_stack() {
+        const DEPTH: usize = 500;
+        let mut plan = PhysicalPlan::SeqNodeScan {
+            variable: "n".into(),
+            label: "Item".into(),
+        };
+        for _ in 0..DEPTH {
+            plan = PhysicalPlan::FilterExec {
+                predicate: Predicate::PropertyIsNotNull {
+                    variable: "n".into(),
+                    property: "id".into(),
+                },
+                input: Box::new(plan),
+            };
+        }
+        let handle = std::thread::Builder::new()
+            .stack_size(256 * 1024)
+            .spawn(move || {
+                let mut annotations = PlanMemoryAnnotations::default();
+                analyze_demand(&plan, Demand::default(), false, false, &mut annotations);
+                assert!(annotations
+                    .node_property_projections
+                    .contains_key(&plan_ptr(
+                        std::iter::successors(Some(&plan), |node| match node {
+                            PhysicalPlan::FilterExec { input, .. } => Some(input.as_ref()),
+                            _ => None,
+                        })
+                        .last()
+                        .unwrap()
+                    )));
+                let mut cur = Some(plan);
+                while let Some(node) = cur.take() {
+                    if let PhysicalPlan::FilterExec { input, .. } = node {
+                        cur = Some(*input);
+                    }
+                }
+            })
+            .unwrap();
+        handle.join().unwrap();
     }
 }

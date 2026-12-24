@@ -88,6 +88,7 @@ impl BindingBatchSource for PreparedTransformSource<'_> {
     }
 }
 
+#[cfg_attr(not(target_arch = "wasm32"), stacksafe::stacksafe)]
 pub(super) fn stream_filter_batches(
     predicate: &Predicate,
     input: &PhysicalPlan,
@@ -366,6 +367,7 @@ pub(super) fn stream_projection_batches(
     )
 }
 
+#[cfg_attr(not(target_arch = "wasm32"), stacksafe::stacksafe)]
 pub(super) fn stream_limit_batches(
     plan: &PhysicalPlan,
     offset: usize,

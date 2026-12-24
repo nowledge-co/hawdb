@@ -68,6 +68,7 @@ fn sort_scalar(
     }
 }
 
+#[cfg_attr(not(target_arch = "wasm32"), stacksafe::stacksafe)]
 fn visit(
     plan: LogicalPlan,
     catalog: &OptimizerCatalog,

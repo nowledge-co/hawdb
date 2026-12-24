@@ -473,6 +473,7 @@ impl Lowerer<'_> {
             )),
         }
     }
+    #[cfg_attr(not(target_arch = "wasm32"), stacksafe::stacksafe)]
     pub(in crate::parser) fn lower(&self, value: &S, position: P) -> Result<crate::Expr> {
         use P::{
             Column, Having, HavingScalar, Predicate, PredicateScalar, Scalar, Value as Literal,

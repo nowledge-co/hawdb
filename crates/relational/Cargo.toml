@@ -17,6 +17,9 @@ hawdb-integrity = { path = "../integrity", version = "0.56.0" }
 hawdb-optimizer = { path = "../optimizer", version = "0.56.0" }
 hawdb-storage = { path = "../storage", version = "0.56.0", default-features = false }
 
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+stacksafe = "1.0.3"
+
 [dev-dependencies]
 hawdb-storage = { path = "../storage", version = "0.56.0", default-features = false, features = ["test-zstd"] }
 

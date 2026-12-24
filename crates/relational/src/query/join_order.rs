@@ -1271,6 +1271,7 @@ fn combine_predicates(predicates: impl IntoIterator<Item = SqlPredicate>) -> Sql
         .expect("join predicate group is non-empty")
 }
 
+#[cfg_attr(not(target_arch = "wasm32"), stacksafe::stacksafe)]
 fn collect_conjuncts(predicate: &SqlPredicate, output: &mut Vec<SqlPredicate>) {
     match predicate {
         Expr {
@@ -1300,6 +1301,7 @@ fn qualify_predicate(
     Some(qualified)
 }
 
+#[cfg_attr(not(target_arch = "wasm32"), stacksafe::stacksafe)]
 fn bind_null_rejection_predicate(
     predicate: &SqlPredicate,
     relations: &[BoundRelation<'_>],

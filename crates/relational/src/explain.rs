@@ -748,6 +748,7 @@ fn explain_aggregate_projections(projections: &[SelectProjection]) -> String {
         .join(", ")
 }
 
+#[cfg_attr(not(target_arch = "wasm32"), stacksafe::stacksafe)]
 fn explain_aggregate_expression(expression: &SqlExpression) -> Option<String> {
     let Expr {
         kind:
@@ -794,6 +795,7 @@ fn explain_aggregate_expression(expression: &SqlExpression) -> Option<String> {
     Some(explanation)
 }
 
+#[cfg_attr(not(target_arch = "wasm32"), stacksafe::stacksafe)]
 fn explain_expression(expression: &SqlExpression) -> String {
     match &expression.kind {
         ExprKind::Column(column) => explain_column(column),
