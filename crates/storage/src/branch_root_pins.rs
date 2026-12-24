@@ -28,7 +28,9 @@ const DIRECTORY: &str = "root-pins";
 const RECORD: &str = "roots.hawdb";
 const PENDING: &str = "roots.pending";
 const UNPUBLISHED: &str = "unpublished";
+const MAGIC_PREFIX: &[u8; 6] = b"HAWPIN";
 const MAGIC: &[u8; 8] = b"HAWPIN01";
+const FORMAT_VERSION: u16 = 1;
 const HEADER_BYTES: usize = 48;
 const ENTRY_BYTES: usize = 50;
 const CHECKSUM_BYTES: usize = 32;
@@ -359,6 +361,18 @@ fn decode(
     branch: [u8; 16],
     limit: usize,
 ) -> io::Result<Vec<ObjectReference>> {
+    if let hawdb_core::VersionedMagic::Newer(found) =
+        hawdb_core::parse_versioned_magic(MAGIC_PREFIX, 2, bytes, FORMAT_VERSION)
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            hawdb_core::StorageFormatError::unsupported_version(
+                hawdb_core::BRANCH_ROOT_PINS_FORMAT,
+                found,
+                FORMAT_VERSION,
+            ),
+        ));
+    }
     if bytes.len() < HEADER_BYTES + CHECKSUM_BYTES || bytes.len() > MAX_RECORD_BYTES {
         return Err(invalid("invalid root registry length"));
     }
@@ -412,3 +426,24 @@ fn invalid(message: &'static str) -> io::Error {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod version_tests {
+    use super::*;
+
+    #[test]
+    fn newer_branch_root_pins_magic_returns_typed_unsupported_format() {
+        let error = decode(b"HAWPIN02", [1; 16], [2; 16], 16)
+            .expect_err("newer root pins magic must refuse");
+        assert_eq!(
+            hawdb_core::HawDBError::from_storage_error(error),
+            hawdb_core::HawDBError::UnsupportedStorageFormat(
+                hawdb_core::StorageFormatError::UnsupportedVersion {
+                    format: hawdb_core::BRANCH_ROOT_PINS_FORMAT,
+                    found: 2,
+                    supported: 1,
+                }
+            )
+        );
+    }
+}

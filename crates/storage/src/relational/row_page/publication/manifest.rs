@@ -324,16 +324,17 @@ fn decode_manifest(
 /// header is not a row-page manifest magic at all (wrong prefix, non-digit
 /// version, or version 0).
 fn manifest_format_version(encoded: &[u8]) -> Option<u16> {
-    let magic = encoded.get(..8)?;
-    if &magic[..6] != MANIFEST_MAGIC_PREFIX {
-        return None;
+    match hawdb_core::parse_versioned_magic(
+        MANIFEST_MAGIC_PREFIX,
+        2,
+        encoded,
+        ROW_PAGE_FORMAT_VERSION,
+    ) {
+        hawdb_core::VersionedMagic::Known(version) | hawdb_core::VersionedMagic::Newer(version) => {
+            Some(version)
+        }
+        hawdb_core::VersionedMagic::Malformed => None,
     }
-    let (tens, ones) = (magic[6], magic[7]);
-    if !tens.is_ascii_digit() || !ones.is_ascii_digit() {
-        return None;
-    }
-    let version = u16::from(tens - b'0') * 10 + u16::from(ones - b'0');
-    (version != 0).then_some(version)
 }
 
 fn decode_manifest_inner(

@@ -54,14 +54,19 @@ use std::sync::Arc;
 mod ordered;
 pub(crate) use ordered::CompositeOrder;
 
+const ARTIFACT_HEADER_PREFIX: &[u8; 14] = b"HAWDBPROPINDEX";
 const ARTIFACT_HEADER: &[u8; 16] = b"HAWDBPROPINDEX01";
+const BLOCK_HEADER_PREFIX: &[u8; 6] = b"SKNIDX";
 const BLOCK_HEADER: &[u8; 8] = b"SKNIDX01";
+const RUN_HEADER_PREFIX: &[u8; 7] = b"SKNIDXR";
 const RUN_HEADER: &[u8; 8] = b"SKNIDXR1";
+const HEADER_MAGIC_VERSION: u16 = 1;
 const MANIFEST_HEADER: &str = "HAWDB_PROPERTY_PROJECTION_MANIFEST_V1";
 const ARTIFACT_ID: u64 = 0x534b_5052_4944_5831;
 const DESCRIPTOR_ARTIFACT_ID: u64 = 0x534b_5052_4453_4331;
 const BLOCK_ID_BASE: u64 = 3 << 60;
 const COMPOSITE_PROPERTY_IDENTITY_PREFIX: &str = "hawdb-composite-property-v1";
+const DESCRIPTOR_VALUE_MAGIC_PREFIX: &[u8; 7] = b"SKPPDSC";
 const DESCRIPTOR_VALUE_MAGIC: &[u8; 8] = b"SKPPDSC1";
 const DESCRIPTOR_VALUE_VERSION: u16 = 1;
 const DESCRIPTOR_VALUE_HEADER_BYTES: usize = 68;
@@ -265,6 +270,7 @@ pub enum PersistentPropertyProjectionError {
     Canonical(CanonicalSegmentError),
     DescriptorTree(GraphDescriptorTreeError),
     Work(CheckpointWorkError),
+    UnsupportedFormat(hawdb_core::StorageFormatError),
     Source(String),
     Corrupt(String),
     MemoryBudgetExceeded {
@@ -305,6 +311,7 @@ impl Display for PersistentPropertyProjectionError {
             Self::Canonical(error) => Display::fmt(error, formatter),
             Self::DescriptorTree(error) => Display::fmt(error, formatter),
             Self::Work(error) => Display::fmt(error, formatter),
+            Self::UnsupportedFormat(error) => Display::fmt(error, formatter),
             Self::Source(message) | Self::Corrupt(message) => formatter.write_str(message),
             Self::MemoryBudgetExceeded {
                 required_bytes,
@@ -367,6 +374,7 @@ impl Error for PersistentPropertyProjectionError {
             Self::Canonical(error) => Some(error),
             Self::DescriptorTree(error) => Some(error),
             Self::Work(error) => Some(error),
+            Self::UnsupportedFormat(error) => Some(error),
             _ => None,
         }
     }
@@ -536,6 +544,20 @@ impl PersistentPropertyProjectionBlockDescriptor {
         key: &[u8],
         encoded: &[u8],
     ) -> Result<Self, PersistentPropertyProjectionError> {
+        if let hawdb_core::VersionedMagic::Newer(found) = hawdb_core::parse_versioned_magic(
+            DESCRIPTOR_VALUE_MAGIC_PREFIX,
+            1,
+            encoded,
+            DESCRIPTOR_VALUE_VERSION,
+        ) {
+            return Err(PersistentPropertyProjectionError::UnsupportedFormat(
+                hawdb_core::StorageFormatError::unsupported_version(
+                    hawdb_core::PROPERTY_PROJECTION_FORMAT,
+                    found,
+                    DESCRIPTOR_VALUE_VERSION,
+                ),
+            ));
+        }
         if encoded.len() < DESCRIPTOR_VALUE_HEADER_BYTES || &encoded[..8] != DESCRIPTOR_VALUE_MAGIC
         {
             return Err(PersistentPropertyProjectionError::Corrupt(
@@ -544,6 +566,15 @@ impl PersistentPropertyProjectionBlockDescriptor {
         }
         let version = u16::from_le_bytes(encoded[8..10].try_into().expect("fixed version"));
         let flags = u16::from_le_bytes(encoded[10..12].try_into().expect("fixed flags"));
+        if version > DESCRIPTOR_VALUE_VERSION {
+            return Err(PersistentPropertyProjectionError::UnsupportedFormat(
+                hawdb_core::StorageFormatError::unsupported_version(
+                    hawdb_core::PROPERTY_PROJECTION_FORMAT,
+                    version,
+                    DESCRIPTOR_VALUE_VERSION,
+                ),
+            ));
+        }
         if version != DESCRIPTOR_VALUE_VERSION || flags != 0 || encoded[21..24] != [0u8; 3] {
             return Err(PersistentPropertyProjectionError::Corrupt(format!(
                 "property projection descriptor has unsupported version {version}, flags {flags}, or reserved fields"
@@ -2471,6 +2502,17 @@ impl ProjectionRunReader {
         let mut reader = BufReader::new(File::open(path)?);
         let mut header = [0u8; 8];
         reader.read_exact(&mut header)?;
+        if let hawdb_core::VersionedMagic::Newer(found) =
+            hawdb_core::parse_versioned_magic(RUN_HEADER_PREFIX, 1, &header, HEADER_MAGIC_VERSION)
+        {
+            return Err(PersistentPropertyProjectionError::UnsupportedFormat(
+                hawdb_core::StorageFormatError::unsupported_version(
+                    hawdb_core::PROPERTY_PROJECTION_FORMAT,
+                    found,
+                    HEADER_MAGIC_VERSION,
+                ),
+            ));
+        }
         if &header != RUN_HEADER {
             return Err(PersistentPropertyProjectionError::Corrupt(
                 "property projection spill run has an invalid header".to_string(),
@@ -2649,6 +2691,20 @@ impl ProjectionArtifactBuilder {
             let _wave = self.work.io_wave()?;
             read_projection_block_uncached(source_file, block, max_block_bytes)?
         };
+        if let hawdb_core::VersionedMagic::Newer(found) = hawdb_core::parse_versioned_magic(
+            BLOCK_HEADER_PREFIX,
+            2,
+            &encoded,
+            HEADER_MAGIC_VERSION,
+        ) {
+            return Err(PersistentPropertyProjectionError::UnsupportedFormat(
+                hawdb_core::StorageFormatError::unsupported_version(
+                    hawdb_core::PROPERTY_PROJECTION_FORMAT,
+                    found,
+                    HEADER_MAGIC_VERSION,
+                ),
+            ));
+        }
         if encoded.len() < 24 || &encoded[..8] != BLOCK_HEADER {
             return Err(PersistentPropertyProjectionError::Corrupt(format!(
                 "reused property projection block {} has an invalid header",
@@ -3011,6 +3067,20 @@ impl PersistentPropertyProjectionReader {
         }
         let mut header = [0u8; 24];
         File::open(&path)?.read_exact(&mut header)?;
+        if let hawdb_core::VersionedMagic::Newer(found) = hawdb_core::parse_versioned_magic(
+            ARTIFACT_HEADER_PREFIX,
+            2,
+            &header,
+            HEADER_MAGIC_VERSION,
+        ) {
+            return Err(PersistentPropertyProjectionError::UnsupportedFormat(
+                hawdb_core::StorageFormatError::unsupported_version(
+                    hawdb_core::PROPERTY_PROJECTION_FORMAT,
+                    found,
+                    HEADER_MAGIC_VERSION,
+                ),
+            ));
+        }
         if &header[..16] != ARTIFACT_HEADER {
             return Err(PersistentPropertyProjectionError::Corrupt(
                 "property projection artifact has an invalid header".to_string(),
@@ -4112,6 +4182,7 @@ fn property_projection_error_requires_poison(error: &PersistentPropertyProjectio
                 | GraphDescriptorTreeError::Corrupt(_)
         ),
         PersistentPropertyProjectionError::Canonical(_)
+        | PersistentPropertyProjectionError::UnsupportedFormat(_)
         | PersistentPropertyProjectionError::Work(_)
         | PersistentPropertyProjectionError::Source(_)
         | PersistentPropertyProjectionError::MemoryBudgetExceeded { .. }
@@ -4198,6 +4269,17 @@ fn validate_projection_block_header(
     generation: ManifestGeneration,
     descriptor: &PersistentPropertyProjectionBlockDescriptor,
 ) -> Result<(usize, Option<usize>), PersistentPropertyProjectionError> {
+    if let hawdb_core::VersionedMagic::Newer(found) =
+        hawdb_core::parse_versioned_magic(BLOCK_HEADER_PREFIX, 2, bytes, HEADER_MAGIC_VERSION)
+    {
+        return Err(PersistentPropertyProjectionError::UnsupportedFormat(
+            hawdb_core::StorageFormatError::unsupported_version(
+                hawdb_core::PROPERTY_PROJECTION_FORMAT,
+                found,
+                HEADER_MAGIC_VERSION,
+            ),
+        ));
+    }
     let mut cursor = Cursor::new(bytes);
     if cursor.read_exact(8)? != BLOCK_HEADER {
         return Err(PersistentPropertyProjectionError::Corrupt(format!(
@@ -7532,5 +7614,69 @@ mod tests {
         assert!(last_report.entries_decoded < 100);
 
         fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn newer_property_projection_magics_return_typed_unsupported_format() {
+        let descriptor_error =
+            PersistentPropertyProjectionBlockDescriptor::decode_descriptor_tree_entry(
+                b"",
+                b"SKPPDSC2",
+            )
+            .expect_err("SKPPDSC2 must refuse");
+        assert!(matches!(
+            descriptor_error,
+            PersistentPropertyProjectionError::UnsupportedFormat(
+                hawdb_core::StorageFormatError::UnsupportedVersion {
+                    format: hawdb_core::PROPERTY_PROJECTION_FORMAT,
+                    found: 2,
+                    supported: 1,
+                }
+            )
+        ));
+        let descriptor = PersistentPropertyProjectionBlockDescriptor {
+            block_id: 1,
+            kind: PersistentPropertyProjectionKind::Equality,
+            label_id: LabelId(1),
+            property: "name".to_string(),
+            offset: 0,
+            length: NonZeroU64::new(1).unwrap(),
+            entry_count: 0,
+            min_key: Value::Null,
+            max_key: Value::Null,
+            content_digest: content_digest(b""),
+        };
+        let block_error =
+            validate_projection_block_header(b"SKNIDX02", ManifestGeneration(1), &descriptor)
+                .expect_err("SKNIDX02 must refuse");
+        assert!(matches!(
+            block_error,
+            PersistentPropertyProjectionError::UnsupportedFormat(
+                hawdb_core::StorageFormatError::UnsupportedVersion {
+                    format: hawdb_core::PROPERTY_PROJECTION_FORMAT,
+                    found: 2,
+                    supported: 1,
+                }
+            )
+        ));
+        let dir = std::env::temp_dir().join(format!("hawdb-sknidxr-v2-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let run_path = dir.join("run.bin");
+        fs::write(&run_path, b"SKNIDXR2").unwrap();
+        let run_error = ProjectionRunReader::open(&run_path, NonZeroU64::new(64).unwrap())
+            .err()
+            .expect("SKNIDXR2 must refuse");
+        assert!(matches!(
+            run_error,
+            PersistentPropertyProjectionError::UnsupportedFormat(
+                hawdb_core::StorageFormatError::UnsupportedVersion {
+                    format: hawdb_core::PROPERTY_PROJECTION_FORMAT,
+                    found: 2,
+                    supported: 1,
+                }
+            )
+        ));
+        fs::remove_dir_all(&dir).unwrap();
     }
 }

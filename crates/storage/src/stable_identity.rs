@@ -35,6 +35,9 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 
+const FILE_MAGIC_PREFIX: &[u8; 7] = b"SKSIDMP";
+const PAGE_MAGIC_PREFIX: &[u8; 7] = b"SKSIDPG";
+const SELECTOR_MAGIC_PREFIX: &[u8; 7] = b"SKSIDSL";
 const FILE_MAGIC: &[u8; 8] = b"SKSIDMP1";
 const PAGE_MAGIC: &[u8; 8] = b"SKSIDPG1";
 const SELECTOR_MAGIC: &[u8; 8] = b"SKSIDSL1";
@@ -231,6 +234,7 @@ fn generation_pins() -> &'static Mutex<BTreeMap<PathBuf, Weak<StableIdentityGene
 #[derive(Debug)]
 pub enum StableIdentityMappingError {
     Admission(String),
+    UnsupportedFormat(hawdb_core::StorageFormatError),
     Corrupt(String),
     Durability(String),
 }
@@ -244,6 +248,7 @@ impl fmt::Display for StableIdentityMappingError {
                     "stable identity mapping admission failed: {message}"
                 )
             }
+            Self::UnsupportedFormat(error) => fmt::Display::fmt(error, formatter),
             Self::Corrupt(message) => {
                 write!(formatter, "corrupt stable identity mapping: {message}")
             }
@@ -257,7 +262,14 @@ impl fmt::Display for StableIdentityMappingError {
     }
 }
 
-impl std::error::Error for StableIdentityMappingError {}
+impl std::error::Error for StableIdentityMappingError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::UnsupportedFormat(error) => Some(error),
+            Self::Admission(_) | Self::Corrupt(_) | Self::Durability(_) => None,
+        }
+    }
+}
 
 pub struct StableIdentityMappingWriter;
 
@@ -1183,6 +1195,17 @@ fn decode_selector(
     encoded: &[u8],
     config: StableIdentityMappingConfig,
 ) -> Result<StableIdentitySelector, StableIdentityMappingError> {
+    if let hawdb_core::VersionedMagic::Newer(found) =
+        hawdb_core::parse_versioned_magic(SELECTOR_MAGIC_PREFIX, 1, encoded, FORMAT_VERSION)
+    {
+        return Err(StableIdentityMappingError::UnsupportedFormat(
+            hawdb_core::StorageFormatError::unsupported_version(
+                hawdb_core::STABLE_IDENTITY_FORMAT,
+                found,
+                FORMAT_VERSION,
+            ),
+        ));
+    }
     if encoded.len() != SELECTOR_BYTES || &encoded[..8] != SELECTOR_MAGIC {
         return Err(StableIdentityMappingError::Corrupt(
             "invalid stable identity selector".to_string(),
@@ -1190,6 +1213,15 @@ fn decode_selector(
     }
     let version = read_u16(&encoded[8..10]);
     let flags = read_u16(&encoded[10..12]);
+    if version > FORMAT_VERSION {
+        return Err(StableIdentityMappingError::UnsupportedFormat(
+            hawdb_core::StorageFormatError::unsupported_version(
+                hawdb_core::STABLE_IDENTITY_FORMAT,
+                version,
+                FORMAT_VERSION,
+            ),
+        ));
+    }
     if version != FORMAT_VERSION || flags != 0 {
         return Err(StableIdentityMappingError::Corrupt(format!(
             "unsupported stable identity selector version {version} or flags {flags}"
@@ -1231,6 +1263,17 @@ fn decode_header(
     encoded: &[u8],
     config: StableIdentityMappingConfig,
 ) -> Result<StableIdentityMappingHeader, StableIdentityMappingError> {
+    if let hawdb_core::VersionedMagic::Newer(found) =
+        hawdb_core::parse_versioned_magic(FILE_MAGIC_PREFIX, 1, encoded, FORMAT_VERSION)
+    {
+        return Err(StableIdentityMappingError::UnsupportedFormat(
+            hawdb_core::StorageFormatError::unsupported_version(
+                hawdb_core::STABLE_IDENTITY_FORMAT,
+                found,
+                FORMAT_VERSION,
+            ),
+        ));
+    }
     if encoded.len() != FILE_HEADER_BYTES || &encoded[..8] != FILE_MAGIC {
         return Err(StableIdentityMappingError::Corrupt(
             "invalid stable identity file header".to_string(),
@@ -1238,6 +1281,15 @@ fn decode_header(
     }
     let version = read_u16(&encoded[8..10]);
     let flags = read_u16(&encoded[10..12]);
+    if version > FORMAT_VERSION {
+        return Err(StableIdentityMappingError::UnsupportedFormat(
+            hawdb_core::StorageFormatError::unsupported_version(
+                hawdb_core::STABLE_IDENTITY_FORMAT,
+                version,
+                FORMAT_VERSION,
+            ),
+        ));
+    }
     if version != FORMAT_VERSION || flags != 0 {
         return Err(StableIdentityMappingError::Corrupt(format!(
             "unsupported stable identity version {version} or flags {flags}"
@@ -1596,6 +1648,17 @@ fn decode_page_slot_inner(
     config: StableIdentityMappingConfig,
     page_integrity_verified: bool,
 ) -> Result<StableIdentityPageView<'_>, StableIdentityMappingError> {
+    if let hawdb_core::VersionedMagic::Newer(found) =
+        hawdb_core::parse_versioned_magic(PAGE_MAGIC_PREFIX, 1, slot, FORMAT_VERSION)
+    {
+        return Err(StableIdentityMappingError::UnsupportedFormat(
+            hawdb_core::StorageFormatError::unsupported_version(
+                hawdb_core::STABLE_IDENTITY_FORMAT,
+                found,
+                FORMAT_VERSION,
+            ),
+        ));
+    }
     if slot.len() != config.page_bytes.get() || &slot[..8] != PAGE_MAGIC {
         return Err(StableIdentityMappingError::Corrupt(
             "invalid stable identity page header".to_string(),
@@ -1603,6 +1666,15 @@ fn decode_page_slot_inner(
     }
     let version = read_u16(&slot[8..10]);
     let flags = read_u16(&slot[10..12]);
+    if version > FORMAT_VERSION {
+        return Err(StableIdentityMappingError::UnsupportedFormat(
+            hawdb_core::StorageFormatError::unsupported_version(
+                hawdb_core::STABLE_IDENTITY_FORMAT,
+                version,
+                FORMAT_VERSION,
+            ),
+        ));
+    }
     if version != FORMAT_VERSION || flags != 0 || slot[54..56] != [0, 0] || slot[92..96] != [0; 4] {
         return Err(StableIdentityMappingError::Corrupt(format!(
             "unsupported stable identity page version {version}, flags {flags}, or reserved bytes"
@@ -2566,5 +2638,40 @@ mod tests {
         assert_eq!(fs::read(&path).unwrap(), original_bytes);
 
         remove_mapping_fixture(&path, &[1, 2]);
+    }
+
+    #[test]
+    fn newer_stable_identity_magics_return_typed_unsupported_format() {
+        let config = StableIdentityMappingConfig::default();
+        assert!(matches!(
+            decode_selector(b"SKSIDSL2", config),
+            Err(StableIdentityMappingError::UnsupportedFormat(
+                hawdb_core::StorageFormatError::UnsupportedVersion {
+                    format: hawdb_core::STABLE_IDENTITY_FORMAT,
+                    found: 2,
+                    supported: 1,
+                }
+            ))
+        ));
+        assert!(matches!(
+            decode_header(b"SKSIDMP2", config),
+            Err(StableIdentityMappingError::UnsupportedFormat(
+                hawdb_core::StorageFormatError::UnsupportedVersion {
+                    format: hawdb_core::STABLE_IDENTITY_FORMAT,
+                    found: 2,
+                    supported: 1,
+                }
+            ))
+        ));
+        assert!(matches!(
+            decode_page_slot_inner(b"SKSIDPG2", 1, 1, config, false),
+            Err(StableIdentityMappingError::UnsupportedFormat(
+                hawdb_core::StorageFormatError::UnsupportedVersion {
+                    format: hawdb_core::STABLE_IDENTITY_FORMAT,
+                    found: 2,
+                    supported: 1,
+                }
+            ))
+        ));
     }
 }

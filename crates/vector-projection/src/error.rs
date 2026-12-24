@@ -25,6 +25,7 @@ pub enum ProjectionError {
     DuplicateId(u64),
     NonMonotonicId { previous: u64, next: u64 },
     CorruptArtifact(String),
+    UnsupportedFormat(hawdb_core::StorageFormatError),
     ResourceBudgetExceeded { required: usize, available: usize },
     UnsupportedKernel(&'static str),
     Cancelled(RuntimeCancellationReason),
@@ -48,6 +49,7 @@ impl Display for ProjectionError {
             Self::CorruptArtifact(reason) => {
                 write!(formatter, "corrupt vector projection artifact: {reason}")
             }
+            Self::UnsupportedFormat(error) => Display::fmt(error, formatter),
             Self::ResourceBudgetExceeded {
                 required,
                 available,
@@ -69,6 +71,7 @@ impl Error for ProjectionError {
     fn source(&self) -> Option<&(dyn Error + 'static)> {
         match self {
             Self::Admission(error) => Some(error),
+            Self::UnsupportedFormat(error) => Some(error),
             Self::Io(error) => Some(error),
             Self::Serialization(error) => Some(error),
             Self::Cancelled(reason) => Some(reason),

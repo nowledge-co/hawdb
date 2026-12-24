@@ -189,6 +189,17 @@ impl DeletionVector {
     /// structural invariant of the bitmap.
     pub fn open(path: &Path) -> Result<Self, ColumnGroupError> {
         let bytes = fs::read(path)?;
+        if let hawdb_core::VersionedMagic::Newer(found) =
+            hawdb_core::parse_versioned_magic(b"SKNCOLDV", 1, &bytes, 1)
+        {
+            return Err(ColumnGroupError::UnsupportedFormat(
+                hawdb_core::StorageFormatError::unsupported_version(
+                    hawdb_core::COLUMN_GROUP_FORMAT,
+                    found,
+                    1,
+                ),
+            ));
+        }
         let minimum = DELETION_VECTOR_MAGIC.len() + FOOTER_BYTES;
         if bytes.len() < minimum {
             return Err(corrupt(format!(
@@ -429,5 +440,26 @@ mod tests {
             DeletionVectorBinding::new(7, ManifestGeneration(3), ManifestGeneration(2), 100,),
             Err(ColumnGroupError::Unsupported(_))
         ));
+    }
+
+    #[test]
+    fn newer_deletion_vector_magic_returns_typed_unsupported_format() {
+        let dir = std::env::temp_dir().join(format!("hawdb-coldv-v2-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("dv.bin");
+        fs::write(&path, b"SKNCOLDV2").unwrap();
+        let error = DeletionVector::open(&path).expect_err("newer deletion vector must refuse");
+        assert!(matches!(
+            error,
+            ColumnGroupError::UnsupportedFormat(
+                hawdb_core::StorageFormatError::UnsupportedVersion {
+                    format: hawdb_core::COLUMN_GROUP_FORMAT,
+                    found: 2,
+                    supported: 1,
+                }
+            )
+        ));
+        fs::remove_dir_all(&dir).unwrap();
     }
 }

@@ -46,8 +46,11 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 
+const DELTA_MANIFEST_MAGIC_PREFIX: &[u8; 7] = b"SKRIDXR";
 const DELTA_MANIFEST_MAGIC: &[u8; 8] = b"SKRIDXR1";
+const DELTA_PAGE_MAGIC_PREFIX: &[u8; 7] = b"SKRIDXD";
 const DELTA_PAGE_MAGIC: &[u8; 8] = b"SKRIDXD1";
+const DELTA_MAGIC_VERSION: u16 = 1;
 const DELTA_MANIFEST_FORMAT_VERSION: u16 = 2;
 const DELTA_PAGE_FORMAT_VERSION: u16 = 1;
 const DELTA_MANIFEST_HEADER_BYTES: usize = 148;
@@ -317,6 +320,20 @@ impl RelationalIndexRecoveryManifest {
         work: &crate::background::CheckpointWorkContext,
         memory: &mut crate::background::CheckpointAllocationOwner,
     ) -> Result<Self, RelationalIndexShadowError> {
+        if let hawdb_core::VersionedMagic::Newer(found) = hawdb_core::parse_versioned_magic(
+            DELTA_MANIFEST_MAGIC_PREFIX,
+            1,
+            encoded,
+            DELTA_MAGIC_VERSION,
+        ) {
+            return Err(RelationalIndexShadowError::UnsupportedFormat(
+                hawdb_core::StorageFormatError::unsupported_version(
+                    hawdb_core::RELATIONAL_INDEX_SHADOW_FORMAT,
+                    found,
+                    DELTA_MAGIC_VERSION,
+                ),
+            ));
+        }
         if encoded.len() < DELTA_MANIFEST_HEADER_BYTES || &encoded[..8] != DELTA_MANIFEST_MAGIC {
             return Err(RelationalIndexShadowError::Corrupt(
                 "invalid relational index recovery manifest header".to_string(),
@@ -331,6 +348,15 @@ impl RelationalIndexRecoveryManifest {
         }
         let version = read_u16(&encoded[8..10]);
         let flags = read_u16(&encoded[10..12]);
+        if version > DELTA_MANIFEST_FORMAT_VERSION {
+            return Err(RelationalIndexShadowError::UnsupportedFormat(
+                hawdb_core::StorageFormatError::unsupported_version(
+                    hawdb_core::RELATIONAL_INDEX_SHADOW_FORMAT,
+                    version,
+                    DELTA_MANIFEST_FORMAT_VERSION,
+                ),
+            ));
+        }
         if version != DELTA_MANIFEST_FORMAT_VERSION || flags != 0 {
             return Err(RelationalIndexShadowError::Corrupt(format!(
                 "unsupported relational index recovery manifest version {version} or flags {flags}"
@@ -2558,11 +2584,31 @@ fn decode_delta_page(
     config: RelationalIndexRecoveryConfig,
     mut visit: impl FnMut(DeltaEntry) -> Result<(), RelationalIndexShadowError>,
 ) -> Result<(), RelationalIndexShadowError> {
+    if let hawdb_core::VersionedMagic::Newer(found) =
+        hawdb_core::parse_versioned_magic(DELTA_PAGE_MAGIC_PREFIX, 1, encoded, DELTA_MAGIC_VERSION)
+    {
+        return Err(RelationalIndexShadowError::UnsupportedFormat(
+            hawdb_core::StorageFormatError::unsupported_version(
+                hawdb_core::RELATIONAL_INDEX_SHADOW_FORMAT,
+                found,
+                DELTA_MAGIC_VERSION,
+            ),
+        ));
+    }
     if encoded.len() < DELTA_PAGE_HEADER_BYTES || &encoded[..8] != DELTA_PAGE_MAGIC {
         return Err(corrupt("invalid relational index recovery delta header"));
     }
     let version = read_u16(&encoded[8..10]);
     let flags = read_u16(&encoded[10..12]);
+    if version > DELTA_PAGE_FORMAT_VERSION {
+        return Err(RelationalIndexShadowError::UnsupportedFormat(
+            hawdb_core::StorageFormatError::unsupported_version(
+                hawdb_core::RELATIONAL_INDEX_SHADOW_FORMAT,
+                version,
+                DELTA_PAGE_FORMAT_VERSION,
+            ),
+        ));
+    }
     let base_generation = read_u64(&encoded[12..20]);
     let delta_generation = read_u64(&encoded[20..28]);
     let base_commit_epoch = read_u64(&encoded[28..36]);
@@ -2880,5 +2926,43 @@ mod tests {
 
         assert!(pages[0].selectors.is_empty());
         assert!(pages[0].may_match_exact_key("other", "other_idx", &[0xff]));
+    }
+
+    #[test]
+    fn newer_index_shadow_recovery_magics_return_typed_unsupported_format() {
+        let config = RelationalIndexRecoveryConfig::default();
+        let error = RelationalIndexRecoveryManifest::decode(b"SKRIDXR2", config)
+            .expect_err("SKRIDXR2 must refuse");
+        assert!(matches!(
+            error,
+            RelationalIndexShadowError::UnsupportedFormat(
+                hawdb_core::StorageFormatError::UnsupportedVersion {
+                    format: hawdb_core::RELATIONAL_INDEX_SHADOW_FORMAT,
+                    found: 2,
+                    supported: 1,
+                }
+            )
+        ));
+        let descriptor = DeltaPageDescriptor {
+            ordinal: 0,
+            start_epoch: 0,
+            end_epoch: 0,
+            entry_count: 0,
+            encoded_len: 0,
+            digest: hawdb_integrity::integrity_digest(b""),
+            selectors: Vec::new(),
+        };
+        let page_error = decode_delta_page(b"SKRIDXD2", 1, 1, 1, &descriptor, config, |_| Ok(()))
+            .expect_err("SKRIDXD2 must refuse");
+        assert!(matches!(
+            page_error,
+            RelationalIndexShadowError::UnsupportedFormat(
+                hawdb_core::StorageFormatError::UnsupportedVersion {
+                    format: hawdb_core::RELATIONAL_INDEX_SHADOW_FORMAT,
+                    found: 2,
+                    supported: 1,
+                }
+            )
+        ));
     }
 }

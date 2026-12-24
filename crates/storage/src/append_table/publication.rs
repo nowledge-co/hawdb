@@ -37,7 +37,9 @@ use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+const MANIFEST_MAGIC_PREFIX: &[u8; 7] = b"SKAPMAN";
 const MANIFEST_MAGIC: &[u8; 8] = b"SKAPMAN1";
+const MANIFEST_MAGIC_VERSION: u16 = 1;
 const MANIFEST_VERSION: u16 = 2;
 const MANIFEST_HEADER_BYTES: usize = 128;
 const MANIFEST_INTEGRITY_OFFSET: usize = 84;
@@ -1018,12 +1020,32 @@ fn decode_manifest(
     encoded: &[u8],
     config: AppendPublicationConfig,
 ) -> Result<AppendGenerationManifest, AppendTableError> {
+    if let hawdb_core::VersionedMagic::Newer(found) =
+        hawdb_core::parse_versioned_magic(MANIFEST_MAGIC_PREFIX, 1, encoded, MANIFEST_MAGIC_VERSION)
+    {
+        return Err(AppendTableError::UnsupportedFormat(
+            hawdb_core::StorageFormatError::unsupported_version(
+                hawdb_core::APPEND_TABLE_MANIFEST_FORMAT,
+                found,
+                MANIFEST_MAGIC_VERSION,
+            ),
+        ));
+    }
     if encoded.len() < MANIFEST_HEADER_BYTES || &encoded[..8] != MANIFEST_MAGIC {
         return Err(AppendTableError::Corruption(
             "append manifest header is invalid".to_string(),
         ));
     }
     let version = read_u16(encoded, 8);
+    if version > MANIFEST_VERSION {
+        return Err(AppendTableError::UnsupportedFormat(
+            hawdb_core::StorageFormatError::unsupported_version(
+                hawdb_core::APPEND_TABLE_MANIFEST_FORMAT,
+                version,
+                MANIFEST_VERSION,
+            ),
+        ));
+    }
     if version != MANIFEST_VERSION || read_u16(encoded, 10) != 0 || read_u32(encoded, 124) != 0 {
         return Err(AppendTableError::Corruption(format!(
             "unsupported append manifest version {version} or non-zero reserved fields"
@@ -1763,5 +1785,21 @@ mod tests {
         assert_eq!(third_reader.segment_bindings().len(), 3);
         assert_eq!(third_reader.checkpoint_rows(3).expect("read rows").len(), 3);
         fs::remove_dir_all(directory).expect("remove test directory");
+    }
+
+    #[test]
+    fn newer_append_manifest_magic_returns_typed_unsupported_format() {
+        let error = decode_manifest(b"SKAPMAN2", AppendPublicationConfig::default())
+            .expect_err("newer append manifest magic must refuse");
+        assert!(matches!(
+            error,
+            AppendTableError::UnsupportedFormat(
+                hawdb_core::StorageFormatError::UnsupportedVersion {
+                    format: hawdb_core::APPEND_TABLE_MANIFEST_FORMAT,
+                    found: 2,
+                    supported: 1,
+                }
+            )
+        ));
     }
 }

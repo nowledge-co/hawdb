@@ -197,10 +197,29 @@ fn every_corrupt_head_byte_fails_closed_and_rows_fail_only_when_read() {
         let mut corrupt = bytes.clone();
         corrupt[position] ^= 0x01;
         let error = visit(&corrupt, expected(&segment, &corrupt, 5, 3), |_| false).unwrap_err();
-        assert!(
-            matches!(&error, HawDBError::SearchProjectionIntegrity { detail: message, .. } if message.contains("vector sidecar")),
-            "byte {position}: {error:?}"
-        );
+        if position == 6 {
+            // Flipping ASCII '0' -> '1' in "HDVSEG02" produces "HDVSEG12", a
+            // newer versioned magic that must fail closed as UnsupportedStorageFormat
+            // rather than generic corruption (#1904).
+            assert!(
+                matches!(
+                    &error,
+                    HawDBError::UnsupportedStorageFormat(
+                        hawdb_core::StorageFormatError::UnsupportedVersion {
+                            format,
+                            found: 12,
+                            supported: 3,
+                        }
+                    ) if *format == hawdb_core::SEARCH_VECTOR_SEGMENT_FORMAT
+                ),
+                "byte {position}: {error:?}"
+            );
+        } else {
+            assert!(
+                matches!(&error, HawDBError::SearchProjectionIntegrity { detail: message, .. } if message.contains("vector sidecar")),
+                "byte {position}: {error:?}"
+            );
+        }
     }
     for row in 0..5 {
         for column in [0, 11] {

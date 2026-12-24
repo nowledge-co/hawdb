@@ -75,7 +75,9 @@ pub(crate) use recovery::{
     relational_index_recovery_manifest_generation_file, relational_index_recovery_prefix_file,
 };
 
+const MANIFEST_MAGIC_PREFIX: &[u8; 7] = b"SKRIDXM";
 const MANIFEST_MAGIC: &[u8; 8] = b"SKRIDXM1";
+const MANIFEST_MAGIC_VERSION: u16 = 1;
 const MANIFEST_VERSION: u16 = 2;
 const MANIFEST_INTEGRITY_OFFSET: usize = 120;
 const MANIFEST_HEADER_BYTES: usize = 156;
@@ -332,6 +334,20 @@ impl RelationalIndexShadowManifest {
         work: &crate::background::CheckpointWorkContext,
         memory: &mut crate::background::CheckpointAllocationOwner,
     ) -> Result<Self, RelationalIndexShadowError> {
+        if let hawdb_core::VersionedMagic::Newer(found) = hawdb_core::parse_versioned_magic(
+            MANIFEST_MAGIC_PREFIX,
+            1,
+            encoded,
+            MANIFEST_MAGIC_VERSION,
+        ) {
+            return Err(RelationalIndexShadowError::UnsupportedFormat(
+                hawdb_core::StorageFormatError::unsupported_version(
+                    hawdb_core::RELATIONAL_INDEX_SHADOW_FORMAT,
+                    found,
+                    MANIFEST_MAGIC_VERSION,
+                ),
+            ));
+        }
         if encoded.len() > config.max_manifest_bytes.get() {
             return Err(RelationalIndexShadowError::Admission(format!(
                 "relational index manifest contains {} bytes, exceeding limit {}",
@@ -346,6 +362,15 @@ impl RelationalIndexShadowManifest {
         }
         let version = read_u16(&encoded[8..10]);
         let flags = read_u16(&encoded[10..12]);
+        if version > MANIFEST_VERSION {
+            return Err(RelationalIndexShadowError::UnsupportedFormat(
+                hawdb_core::StorageFormatError::unsupported_version(
+                    hawdb_core::RELATIONAL_INDEX_SHADOW_FORMAT,
+                    version,
+                    MANIFEST_VERSION,
+                ),
+            ));
+        }
         if version != MANIFEST_VERSION || flags != 0 {
             return Err(RelationalIndexShadowError::Corrupt(format!(
                 "unsupported relational index manifest version {version} or flags {flags}"
@@ -848,6 +873,7 @@ impl From<ImmutableIndexPageError> for RelationalIndexShadowError {
     fn from(error: ImmutableIndexPageError) -> Self {
         match error {
             ImmutableIndexPageError::Admission(message) => Self::Admission(message),
+            ImmutableIndexPageError::UnsupportedFormat(error) => Self::UnsupportedFormat(error),
             ImmutableIndexPageError::Corrupt(message) => Self::Corrupt(message),
         }
     }
@@ -3572,5 +3598,24 @@ mod lock_tests {
         assert_eq!(snapshot.expected_previous_generation, Some(4));
         assert_eq!(snapshot.live_limits, state.live_limits);
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn newer_index_shadow_manifest_magic_returns_typed_unsupported_format() {
+        let error = RelationalIndexShadowManifest::decode(
+            b"SKRIDXM2",
+            RelationalIndexShadowConfig::default(),
+        )
+        .expect_err("SKRIDXM2 must refuse");
+        assert!(matches!(
+            error,
+            RelationalIndexShadowError::UnsupportedFormat(
+                hawdb_core::StorageFormatError::UnsupportedVersion {
+                    format: hawdb_core::RELATIONAL_INDEX_SHADOW_FORMAT,
+                    found: 2,
+                    supported: 1,
+                }
+            )
+        ));
     }
 }

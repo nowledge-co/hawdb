@@ -32,7 +32,9 @@ use std::sync::{Arc, Mutex};
 
 pub(super) mod checkpoint;
 
+const SEGMENT_MAGIC_PREFIX: &[u8; 7] = b"SKAPSEG";
 const SEGMENT_MAGIC: &[u8; 8] = b"SKAPSEG1";
+const SEGMENT_MAGIC_VERSION: u16 = 1;
 const SEGMENT_VERSION: u16 = 2;
 const SEGMENT_HEADER_BYTES: usize = 96;
 const GLOBAL_PARTITION_TAG: u8 = 0;
@@ -1071,6 +1073,17 @@ fn decode_segment_header(
     encoded_len: usize,
     config: AppendSegmentConfig,
 ) -> Result<AppendSegmentHeader, AppendTableError> {
+    if let hawdb_core::VersionedMagic::Newer(found) =
+        hawdb_core::parse_versioned_magic(SEGMENT_MAGIC_PREFIX, 1, encoded, SEGMENT_MAGIC_VERSION)
+    {
+        return Err(AppendTableError::UnsupportedFormat(
+            hawdb_core::StorageFormatError::unsupported_version(
+                hawdb_core::APPEND_TABLE_SEGMENT_FORMAT,
+                found,
+                SEGMENT_MAGIC_VERSION,
+            ),
+        ));
+    }
     if encoded.len() < SEGMENT_HEADER_BYTES || encoded_len > config.max_segment_bytes {
         return Err(AppendTableError::Admission(format!(
             "append segment contains {encoded_len} bytes, outside limit {}",
@@ -1083,6 +1096,15 @@ fn decode_segment_header(
         ));
     }
     let version = read_u16(encoded, 8);
+    if version > SEGMENT_VERSION {
+        return Err(AppendTableError::UnsupportedFormat(
+            hawdb_core::StorageFormatError::unsupported_version(
+                hawdb_core::APPEND_TABLE_SEGMENT_FORMAT,
+                version,
+                SEGMENT_VERSION,
+            ),
+        ));
+    }
     if version != SEGMENT_VERSION || read_u16(encoded, 10) != 0 || read_u64(encoded, 88) != 0 {
         return Err(AppendTableError::Corruption(format!(
             "unsupported append segment version {version} or non-zero reserved fields"
@@ -1856,5 +1878,21 @@ mod tests {
             .read_partition("events", &RelationalKey(Vec::new()), None, 1)
             .expect("read global partition");
         assert_eq!(read.rows.len(), 1);
+    }
+
+    #[test]
+    fn newer_append_segment_magic_returns_typed_unsupported_format() {
+        let error = decode_segment_header(b"SKAPSEG2", 8, AppendSegmentConfig::default())
+            .expect_err("newer append segment magic must refuse");
+        assert!(matches!(
+            error,
+            AppendTableError::UnsupportedFormat(
+                hawdb_core::StorageFormatError::UnsupportedVersion {
+                    format: hawdb_core::APPEND_TABLE_SEGMENT_FORMAT,
+                    found: 2,
+                    supported: 1,
+                }
+            )
+        ));
     }
 }

@@ -461,11 +461,14 @@ fn probe_branch_project_once(
             branch_id: branch_uuid,
         });
 
-        let sealed_root = SealedRoot::decode(&sealed_root_bytes).map_err(|error| {
-            HawDBError::StorageIntegrity(format!(
-                "corrupt sealed root for branch {} ({branch_uuid}): {error}",
+        let sealed_root = SealedRoot::decode(&sealed_root_bytes).map_err(|error| match error {
+            crate::sealed_root::SealedRootError::UnsupportedFormat(format_error) => {
+                HawDBError::UnsupportedStorageFormat(format_error)
+            }
+            other => HawDBError::StorageIntegrity(format!(
+                "corrupt sealed root for branch {} ({branch_uuid}): {other}",
                 record.name.as_str()
-            ))
+            )),
         })?;
         if sealed_root.durable_manifest.kind != ObjectKind::DurableManifest {
             return Err(HawDBError::StorageIntegrity(format!(
@@ -771,6 +774,9 @@ fn probe_manifest_bytes(bytes: &[u8]) -> Result<u32> {
 
 fn map_branch_head_error(error: BranchHeadError, name: &str, id: Uuid) -> HawDBError {
     match error {
+        BranchHeadError::UnsupportedFormat(format_error) => {
+            HawDBError::UnsupportedStorageFormat(format_error)
+        }
         BranchHeadError::Io { ref source, .. } if source.kind() == io::ErrorKind::NotFound => {
             HawDBError::StorageIntegrity(format!(
                 "branch head is missing for branch {name} ({id}): {error}"
@@ -803,3 +809,25 @@ fn map_immutable_object_error(error: ImmutableObjectError, kind_label: &str) -> 
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod version_tests {
+    use super::*;
+
+    #[test]
+    fn map_branch_head_error_preserves_unsupported_format() {
+        let format_error = hawdb_core::StorageFormatError::UnsupportedVersion {
+            format: hawdb_core::BRANCH_HEAD_FORMAT,
+            found: 2,
+            supported: 1,
+        };
+        assert_eq!(
+            map_branch_head_error(
+                BranchHeadError::UnsupportedFormat(format_error.clone()),
+                "main",
+                Uuid::from_bytes([1; 16])
+            ),
+            HawDBError::UnsupportedStorageFormat(format_error)
+        );
+    }
+}

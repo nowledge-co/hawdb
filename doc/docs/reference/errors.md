@@ -123,6 +123,18 @@ Source: `crates/core/src/error/resource.rs`.
 | `SharedPool` | `shared_pool` | — |
 | `FileSystem` | `file_system` | — |
 
+## `VersionedMagic`
+
+Classification of a versioned magic header whose prefix is followed by a fixed number of ASCII decimal digits (and optional trailing suffix, such as `b"\0"`).
+
+Source: `crates/core/src/error/storage_format.rs`.
+
+| Variant | Stable code (`as_str`) | Description |
+| --- | --- | --- |
+| `Known(u16)` | — | A syntactically valid non-zero version at or below `max_supported`. |
+| `Newer(u16)` | — | A syntactically valid version strictly greater than `max_supported`. |
+| `Malformed` | — | Truncated, wrong prefix/suffix, non-digit version field, overflow, or version `0`. Callers treat this as corruption. |
+
 ## `StorageFormatError`
 
 An intact storage envelope requires a different reader capability. Refusal does not authorize repair, truncation, or database recreation. `format` is always one of the `*_FORMAT` constants exported next to this type, such as `SEARCH_PROJECTION_MANIFEST_FORMAT`.

@@ -135,6 +135,7 @@ pub enum CheckpointBlockDescriptorError {
         found: u16,
         supported: u16,
     },
+    UnsupportedFormat(hawdb_core::StorageFormatError),
     Corrupt(&'static str),
     TooManyEntries {
         count: usize,
@@ -157,6 +158,7 @@ impl Display for CheckpointBlockDescriptorError {
                 formatter,
                 "checkpoint block descriptor format version {found} is unsupported; supported version is {supported}"
             ),
+            Self::UnsupportedFormat(error) => Display::fmt(error, formatter),
             Self::Corrupt(message) => formatter.write_str(message),
             Self::TooManyEntries { count, max } => write!(
                 formatter,
@@ -180,6 +182,7 @@ impl std::error::Error for CheckpointBlockDescriptorError {
         match self {
             Self::Table(error) => Some(error),
             Self::Object(error) => Some(error),
+            Self::UnsupportedFormat(error) => Some(error),
             _ => None,
         }
     }
@@ -883,6 +886,17 @@ fn decode_page(
     ),
     CheckpointBlockDescriptorError,
 > {
+    if let hawdb_core::VersionedMagic::Newer(found) =
+        hawdb_core::parse_versioned_magic(b"SKNBDS", 2, encoded, BLOCK_DESCRIPTOR_FORMAT_VERSION)
+    {
+        return Err(CheckpointBlockDescriptorError::UnsupportedFormat(
+            hawdb_core::StorageFormatError::unsupported_version(
+                hawdb_core::CHECKPOINT_BLOCK_DESCRIPTOR_FORMAT,
+                found,
+                BLOCK_DESCRIPTOR_FORMAT_VERSION,
+            ),
+        ));
+    }
     if encoded.len() < header_bytes + BLOCK_DESCRIPTOR_DIGEST_BYTES {
         return Err(CheckpointBlockDescriptorError::Corrupt(
             "checkpoint block descriptor page is shorter than its header and digest",
@@ -1044,3 +1058,29 @@ fn decode_page(
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod version_tests {
+    use super::*;
+
+    #[test]
+    fn newer_checkpoint_block_descriptor_magic_returns_typed_unsupported_format() {
+        let error = decode_page(
+            b"SKNBDS02",
+            PageKind::Root,
+            BLOCK_DESCRIPTOR_ROOT_HEADER_BYTES,
+            true,
+        )
+        .expect_err("SKNBDS02 must refuse");
+        assert!(matches!(
+            error,
+            CheckpointBlockDescriptorError::UnsupportedFormat(
+                hawdb_core::StorageFormatError::UnsupportedVersion {
+                    format: hawdb_core::CHECKPOINT_BLOCK_DESCRIPTOR_FORMAT,
+                    found: 2,
+                    supported: 1,
+                }
+            )
+        ));
+    }
+}

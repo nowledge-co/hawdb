@@ -118,21 +118,21 @@ const WAL_BINARY_MAGIC_PREFIX: &[u8; 6] = b"SKWALB";
 /// the `SKWALB` + two-digit family, or naming version 0, is left to the
 /// caller's corruption handling.
 pub fn binary_wal_header_format_refusal(bytes: &[u8]) -> Option<HawDBError> {
-    let magic = bytes.get(..WAL_BINARY_MAGIC.len())?;
-    if &magic[..WAL_BINARY_MAGIC_PREFIX.len()] != WAL_BINARY_MAGIC_PREFIX
-        || !magic[6].is_ascii_digit()
-        || !magic[7].is_ascii_digit()
-    {
-        return None;
+    match hawdb_core::parse_versioned_magic(
+        WAL_BINARY_MAGIC_PREFIX,
+        2,
+        bytes,
+        WAL_BINARY_FORMAT_VERSION,
+    ) {
+        hawdb_core::VersionedMagic::Newer(found) => Some(HawDBError::UnsupportedStorageFormat(
+            hawdb_core::StorageFormatError::unsupported_version(
+                hawdb_core::WAL_FILE_FORMAT,
+                found,
+                WAL_BINARY_FORMAT_VERSION,
+            ),
+        )),
+        hawdb_core::VersionedMagic::Known(_) | hawdb_core::VersionedMagic::Malformed => None,
     }
-    let found = u16::from(magic[6] - b'0') * 10 + u16::from(magic[7] - b'0');
-    (found > WAL_BINARY_FORMAT_VERSION).then_some(HawDBError::UnsupportedStorageFormat(
-        hawdb_core::StorageFormatError::UnsupportedVersion {
-            format: hawdb_core::WAL_FILE_FORMAT,
-            found,
-            supported: WAL_BINARY_FORMAT_VERSION,
-        },
-    ))
 }
 
 pub fn decode_binary_wal_header(bytes: &[u8]) -> Result<(u64, u64)> {

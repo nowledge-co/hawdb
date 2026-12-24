@@ -33,7 +33,9 @@ use std::io::{BufReader, BufWriter, Read, Write};
 use std::num::NonZeroU64;
 use std::path::{Path, PathBuf};
 
+const REF_RUN_MAGIC_PREFIX: &[u8; 6] = b"SKGDRF";
 const REF_RUN_MAGIC: &[u8; 8] = b"SKGDRF01";
+const REF_RUN_VERSION: u16 = 1;
 const TREE_IO_BUFFER_BYTES: usize = 8 * 1024;
 
 mod finish;
@@ -723,6 +725,17 @@ impl RefRunReader {
         let mut reader = BufReader::with_capacity(TREE_IO_BUFFER_BYTES, File::open(path)?);
         let mut magic = [0u8; 8];
         reader.read_exact(&mut magic)?;
+        if let hawdb_core::VersionedMagic::Newer(found) =
+            hawdb_core::parse_versioned_magic(REF_RUN_MAGIC_PREFIX, 2, &magic, REF_RUN_VERSION)
+        {
+            return Err(GraphDescriptorTreeError::UnsupportedFormat(
+                hawdb_core::StorageFormatError::unsupported_version(
+                    hawdb_core::GRAPH_DESCRIPTOR_REF_RUN_FORMAT,
+                    found,
+                    REF_RUN_VERSION,
+                ),
+            ));
+        }
         if &magic != REF_RUN_MAGIC {
             return Err(corrupt("invalid graph descriptor reference run header"));
         }
@@ -820,3 +833,31 @@ mod checkpoint_buffer_memory_tests;
 
 #[cfg(all(test, unix))]
 mod checkpoint_abort_io_tests;
+
+#[cfg(test)]
+mod version_tests {
+    use super::*;
+
+    #[test]
+    fn newer_ref_run_magic_returns_typed_unsupported_format() {
+        let dir = std::env::temp_dir().join(format!("hawdb-skgdrf-v2-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("refs.run");
+        fs::write(&path, b"SKGDRF02").unwrap();
+        let error = RefRunReader::open(&path, 1, GraphDescriptorTreeBuildConfig::default())
+            .err()
+            .expect("SKGDRF02 must refuse");
+        assert!(matches!(
+            error,
+            GraphDescriptorTreeError::UnsupportedFormat(
+                hawdb_core::StorageFormatError::UnsupportedVersion {
+                    format: hawdb_core::GRAPH_DESCRIPTOR_REF_RUN_FORMAT,
+                    found: 2,
+                    supported: 1,
+                }
+            )
+        ));
+        fs::remove_dir_all(&dir).unwrap();
+    }
+}

@@ -365,6 +365,7 @@ impl From<RelationalRowPageError> for RelationalRowPagePublicationError {
         match error {
             RelationalRowPageError::Admission(message) => Self::Admission(message),
             RelationalRowPageError::Stopped(reason) => Self::Stopped(reason),
+            RelationalRowPageError::UnsupportedFormat(error) => Self::UnsupportedFormat(error),
             RelationalRowPageError::Corrupt(message) => Self::Corrupt(message),
         }
     }

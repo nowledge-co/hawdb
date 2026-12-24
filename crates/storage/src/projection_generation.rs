@@ -34,6 +34,10 @@ use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock, Mutex, MutexGuard, Weak};
 
+const DATA_MAGIC_PREFIX: &[u8; 6] = b"SKPRGD";
+const MANIFEST_MAGIC_PREFIX: &[u8; 6] = b"SKPRGM";
+const HEAD_MAGIC_PREFIX: &[u8; 6] = b"SKPRGH";
+const MAGIC_VERSION: u16 = 1;
 const DATA_MAGIC: &[u8; 8] = b"SKPRGD01";
 const MANIFEST_MAGIC: &[u8; 8] = b"SKPRGM01";
 const HEAD_MAGIC: &[u8; 8] = b"SKPRGH01";
@@ -55,6 +59,7 @@ const MAX_PROJECTION_SEEK_FENCES: usize = 1_048_576;
 #[derive(Debug)]
 pub enum ProjectionGenerationError {
     Io(io::Error),
+    UnsupportedFormat(hawdb_core::StorageFormatError),
     Admission(String),
     Conflict(String),
     Corruption(String),
@@ -65,6 +70,7 @@ impl Display for ProjectionGenerationError {
     fn fmt(&self, formatter: &mut Formatter<'_>) -> fmt::Result {
         match self {
             Self::Io(error) => write!(formatter, "projection generation I/O failed: {error}"),
+            Self::UnsupportedFormat(error) => Display::fmt(error, formatter),
             Self::Admission(message) => {
                 write!(
                     formatter,
@@ -84,7 +90,17 @@ impl Display for ProjectionGenerationError {
     }
 }
 
-impl std::error::Error for ProjectionGenerationError {}
+impl std::error::Error for ProjectionGenerationError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Io(error) => Some(error),
+            Self::UnsupportedFormat(error) => Some(error),
+            Self::Admission(_) | Self::Conflict(_) | Self::Corruption(_) | Self::NotFound(_) => {
+                None
+            }
+        }
+    }
+}
 
 impl From<io::Error> for ProjectionGenerationError {
     fn from(error: io::Error) -> Self {
@@ -1632,12 +1648,32 @@ fn read_data_header(
 ) -> Result<(ProjectionGenerationBegin, u64), ProjectionGenerationError> {
     let mut magic = [0u8; 8];
     file.read_exact(&mut magic)?;
+    if let hawdb_core::VersionedMagic::Newer(found) =
+        hawdb_core::parse_versioned_magic(DATA_MAGIC_PREFIX, 2, &magic, MAGIC_VERSION)
+    {
+        return Err(ProjectionGenerationError::UnsupportedFormat(
+            hawdb_core::StorageFormatError::unsupported_version(
+                hawdb_core::PROJECTION_GENERATION_FORMAT,
+                found,
+                MAGIC_VERSION,
+            ),
+        ));
+    }
     if &magic != DATA_MAGIC {
         return Err(ProjectionGenerationError::Corruption(
             "candidate data magic does not match".to_string(),
         ));
     }
     let version = read_u32(file)?;
+    if version > PROTOCOL_VERSION {
+        return Err(ProjectionGenerationError::UnsupportedFormat(
+            hawdb_core::StorageFormatError::unsupported_version(
+                hawdb_core::PROJECTION_GENERATION_FORMAT,
+                u16::try_from(version).unwrap_or(u16::MAX),
+                PROTOCOL_VERSION as u16,
+            ),
+        ));
+    }
     if version != PROTOCOL_VERSION {
         return Err(ProjectionGenerationError::Corruption(format!(
             "candidate data protocol {version} is unsupported"
@@ -2121,13 +2157,41 @@ fn decode_envelope<'a>(
     bytes: &'a [u8],
     magic: &[u8; 8],
 ) -> Result<&'a [u8], ProjectionGenerationError> {
+    let prefix = if magic == MANIFEST_MAGIC {
+        MANIFEST_MAGIC_PREFIX
+    } else if magic == HEAD_MAGIC {
+        HEAD_MAGIC_PREFIX
+    } else {
+        DATA_MAGIC_PREFIX
+    };
+    if let hawdb_core::VersionedMagic::Newer(found) =
+        hawdb_core::parse_versioned_magic(prefix, 2, bytes, MAGIC_VERSION)
+    {
+        return Err(ProjectionGenerationError::UnsupportedFormat(
+            hawdb_core::StorageFormatError::unsupported_version(
+                hawdb_core::PROJECTION_GENERATION_FORMAT,
+                found,
+                MAGIC_VERSION,
+            ),
+        ));
+    }
     let mut decoder = Decoder::new(bytes);
     if decoder.take(8)? != magic {
         return Err(ProjectionGenerationError::Corruption(
             "projection generation envelope magic does not match".to_string(),
         ));
     }
-    if decoder.u32()? != PROTOCOL_VERSION {
+    let version = decoder.u32()?;
+    if version > PROTOCOL_VERSION {
+        return Err(ProjectionGenerationError::UnsupportedFormat(
+            hawdb_core::StorageFormatError::unsupported_version(
+                hawdb_core::PROJECTION_GENERATION_FORMAT,
+                u16::try_from(version).unwrap_or(u16::MAX),
+                PROTOCOL_VERSION as u16,
+            ),
+        ));
+    }
+    if version != PROTOCOL_VERSION {
         return Err(ProjectionGenerationError::Corruption(
             "projection generation envelope protocol is unsupported".to_string(),
         ));
@@ -2864,5 +2928,30 @@ mod tests {
                 if error.kind() == io::ErrorKind::InvalidData
         ));
         fs::remove_dir_all(root).expect("remove fixture");
+    }
+
+    #[test]
+    fn newer_projection_generation_magics_return_typed_unsupported_format() {
+        for magic in [b"SKPRGM02", b"SKPRGH02", b"SKPRGD02"] {
+            let expected_magic = if magic == b"SKPRGM02" {
+                MANIFEST_MAGIC
+            } else if magic == b"SKPRGH02" {
+                HEAD_MAGIC
+            } else {
+                DATA_MAGIC
+            };
+            let error = decode_envelope(magic, expected_magic)
+                .expect_err("newer projection generation magic must refuse");
+            assert!(matches!(
+                error,
+                ProjectionGenerationError::UnsupportedFormat(
+                    hawdb_core::StorageFormatError::UnsupportedVersion {
+                        format: hawdb_core::PROJECTION_GENERATION_FORMAT,
+                        found: 2,
+                        supported: 1,
+                    }
+                )
+            ));
+        }
     }
 }

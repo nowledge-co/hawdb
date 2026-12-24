@@ -189,6 +189,15 @@ impl GraphDescriptorTreeRoot {
         }
         let version = read_u16(&encoded[8..10]);
         let flags = read_u16(&encoded[10..12]);
+        if version > ROOT_VERSION {
+            return Err(GraphDescriptorTreeError::UnsupportedFormat(
+                hawdb_core::StorageFormatError::unsupported_version(
+                    hawdb_core::GRAPH_DESCRIPTOR_PAGE_FORMAT,
+                    version,
+                    ROOT_VERSION,
+                ),
+            ));
+        }
         if version != ROOT_VERSION || flags != 0 || encoded[13..16] != [0u8; 3] {
             return Err(corrupt(format!(
                 "unsupported graph descriptor root version {version}, flags {flags}, or reserved fields"
@@ -285,6 +294,7 @@ pub enum GraphDescriptorTreeError {
     Io(std::io::Error),
     Page(GraphDescriptorPageError),
     Work(crate::background::CheckpointWorkError),
+    UnsupportedFormat(hawdb_core::StorageFormatError),
     Admission(String),
     Corrupt(String),
 }
@@ -295,6 +305,7 @@ impl Display for GraphDescriptorTreeError {
             Self::Io(error) => Display::fmt(error, formatter),
             Self::Page(error) => Display::fmt(error, formatter),
             Self::Work(error) => Display::fmt(error, formatter),
+            Self::UnsupportedFormat(error) => Display::fmt(error, formatter),
             Self::Admission(message) => {
                 write!(
                     formatter,
@@ -312,6 +323,7 @@ impl std::error::Error for GraphDescriptorTreeError {
             Self::Io(error) => Some(error),
             Self::Page(error) => Some(error),
             Self::Work(error) => Some(error),
+            Self::UnsupportedFormat(error) => Some(error),
             Self::Admission(_) | Self::Corrupt(_) => None,
         }
     }
@@ -709,3 +721,28 @@ fn read_u64(bytes: &[u8]) -> u64 {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod version_tests {
+    use super::*;
+
+    #[test]
+    fn newer_graph_descriptor_root_version_returns_typed_unsupported_format() {
+        let mut encoded = vec![0u8; ROOT_HEADER_BYTES];
+        encoded[..8].copy_from_slice(ROOT_MAGIC);
+        encoded[8..10].copy_from_slice(&2u16.to_le_bytes());
+        let error =
+            GraphDescriptorTreeRoot::decode(&encoded, GraphDescriptorTreeBuildConfig::default())
+                .expect_err("root v2 must refuse");
+        assert!(matches!(
+            error,
+            GraphDescriptorTreeError::UnsupportedFormat(
+                hawdb_core::StorageFormatError::UnsupportedVersion {
+                    format: hawdb_core::GRAPH_DESCRIPTOR_PAGE_FORMAT,
+                    found: 2,
+                    supported: 1,
+                }
+            )
+        ));
+    }
+}

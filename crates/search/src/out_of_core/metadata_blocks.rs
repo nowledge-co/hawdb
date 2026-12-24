@@ -127,6 +127,17 @@ impl Header {
     }
 
     fn declared_index_len(bytes: &[u8]) -> Result<usize> {
+        if let hawdb_core::VersionedMagic::Newer(found) =
+            hawdb_core::parse_versioned_magic(b"HDMBLK", 2, bytes, LAYOUT_VERSION)
+        {
+            return Err(HawDBError::UnsupportedStorageFormat(
+                StorageFormatError::unsupported_version(
+                    SEARCH_PROJECTION_MANIFEST_FORMAT,
+                    found,
+                    LAYOUT_VERSION,
+                ),
+            ));
+        }
         if bytes.len() < HEADER_BYTES || &bytes[..8] != MAGIC {
             return Err(invalid("header is missing"));
         }
@@ -141,6 +152,17 @@ impl Header {
                 tag,
             })
         };
+        if let hawdb_core::VersionedMagic::Newer(found) =
+            hawdb_core::parse_versioned_magic(b"HDMBLK", 2, bytes, LAYOUT_VERSION)
+        {
+            return Err(HawDBError::UnsupportedStorageFormat(
+                StorageFormatError::unsupported_version(
+                    SEARCH_PROJECTION_MANIFEST_FORMAT,
+                    found,
+                    LAYOUT_VERSION,
+                ),
+            ));
+        }
         if bytes.len() < HEADER_BYTES || &bytes[..8] != MAGIC {
             return Err(invalid("header is missing"));
         }
