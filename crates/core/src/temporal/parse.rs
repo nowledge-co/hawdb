@@ -329,11 +329,17 @@ pub fn parse_datetime(input: &str) -> TemporalResult<OffsetDateTime> {
     super::construct::attach(date.with_time(time), offset).ok_or_else(|| invalid("datetime", input))
 }
 
-pub(super) fn split_offset(time: &str) -> (&str, Option<&str>) {
+pub fn split_offset(time: &str) -> (&str, Option<&str>) {
     match time.find(['Z', 'z', '+', '-']) {
         Some(index) => (&time[..index], Some(&time[index..])),
         None => (time, None),
     }
+}
+
+/// Parses a UTC offset (`Z`, `UTC`, `±HH`, `±HHMM`, `±HH:MM`, or `±HH:MM:SS`)
+/// and returns its signed seconds east of UTC.
+pub fn parse_utc_offset_seconds(input: &str) -> TemporalResult<i32> {
+    parse_offset(input).map(UtcOffset::whole_seconds)
 }
 
 /// Parses a UTC offset: `Z`, `UTC`, `±HH`, `±HHMM`, `±HH:MM` or `±HH:MM:SS`.

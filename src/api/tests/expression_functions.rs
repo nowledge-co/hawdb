@@ -465,3 +465,161 @@ fn generic_case_preserves_with_column_dependencies_and_boolean_precedence() {
     );
     assert_eq!(output.rows[0].get("precedence"), Some(&Value::Int(4)));
 }
+
+#[test]
+fn substring_evaluates_unicode_offsets_nulls_and_errors_end_to_end() {
+    let mut db = Database::new();
+    db.query("CREATE (:Item {id: 1, text: 'a🚀你好b'})")
+        .unwrap();
+    db.query("CREATE (:Item {id: 2})").unwrap();
+
+    let output = db
+        .query(
+            "MATCH (n:Item) \
+             RETURN n.id AS id, \
+                    substring(n.text, 1, 2) AS mid, \
+                    substring(n.text, 2) AS tail, \
+                    substring(n.text, 1, 0) AS zero, \
+                    substring(n.text, 99, 5) AS past_end, \
+                    substring(n.text, 2, 99) AS clamped, \
+                    substring(n.text, NULL) AS null_start, \
+                    substring(n.text, 0, NULL) AS null_len \
+             ORDER BY id",
+        )
+        .unwrap();
+    assert_eq!(output.rows.len(), 2);
+    assert_eq!(
+        output.rows[0].get("mid"),
+        Some(&Value::String("🚀你".into()))
+    );
+    assert_eq!(
+        output.rows[0].get("tail"),
+        Some(&Value::String("你好b".into()))
+    );
+    assert_eq!(
+        output.rows[0].get("zero"),
+        Some(&Value::String(String::new()))
+    );
+    assert_eq!(
+        output.rows[0].get("past_end"),
+        Some(&Value::String(String::new()))
+    );
+    assert_eq!(
+        output.rows[0].get("clamped"),
+        Some(&Value::String("你好b".into()))
+    );
+    assert_eq!(output.rows[0].get("null_start"), Some(&Value::Null));
+    assert_eq!(output.rows[0].get("null_len"), Some(&Value::Null));
+    assert_eq!(output.rows[1].get("mid"), Some(&Value::Null));
+    assert_eq!(output.rows[1].get("tail"), Some(&Value::Null));
+
+    // Also works in WHERE and WITH (case-insensitive name).
+    let filtered = db
+        .query(
+            "MATCH (n:Item) WHERE SUBSTRING(n.text, 1, 2) = '🚀你' WITH substring(n.text, 2, 2) AS cjk RETURN cjk",
+        )
+        .unwrap();
+    assert_eq!(
+        filtered.rows,
+        vec![BTreeMap::from([(
+            "cjk".into(),
+            Value::String("你好".into())
+        )])]
+    );
+
+    // Negative start/length and wrong arity fail explicitly.
+    assert!(db
+        .query("MATCH (n:Item {id: 1}) RETURN substring(n.text, -1) AS s")
+        .is_err());
+    assert!(db
+        .query("MATCH (n:Item {id: 1}) RETURN substring(n.text, 0, -1) AS s")
+        .is_err());
+    assert!(db
+        .query("MATCH (n:Item {id: 1}) RETURN substring(n.text) AS s")
+        .is_err());
+    assert!(db
+        .query("MATCH (n:Item {id: 1}) RETURN substring(n.text, 0, 1, 2) AS s")
+        .is_err());
+}
+
+#[test]
+fn timestamp_normalizes_numeric_utc_offsets_and_rejects_invalid_offsets() {
+    let mut db = Database::new();
+    let create_ts = |db: &mut Database, id: i64, text: &str| -> i64 {
+        db.query_with_params(
+            "CREATE (:Ts {id: $id, ts: timestamp($ts)})",
+            &BTreeMap::from([
+                ("id".into(), Value::Int(id)),
+                ("ts".into(), Value::String(text.into())),
+            ]),
+        )
+        .unwrap();
+        let out = db
+            .query_with_params(
+                "MATCH (n:Ts {id: $id}) RETURN n.ts AS ts",
+                &BTreeMap::from([("id".into(), Value::Int(id))]),
+            )
+            .unwrap();
+        match out.rows[0].get("ts").unwrap() {
+            Value::Int(nanos) => *nanos,
+            other => panic!("expected Int nanos, got {other:?}"),
+        }
+    };
+
+    // Baseline UTC instant with Z and naive.
+    let utc = create_ts(&mut db, 1, "2026-10-30T12:00:00Z");
+    assert_eq!(create_ts(&mut db, 2, "2026-10-30T12:00:00"), utc);
+    assert_eq!(create_ts(&mut db, 3, "2026-10-30 12:00:00"), utc);
+    // ±HH:MM and ±HHMM (with T and space separator).
+    assert_eq!(create_ts(&mut db, 4, "2026-10-30T14:00:00+02:00"), utc);
+    assert_eq!(create_ts(&mut db, 5, "2026-10-30T07:00:00-05:00"), utc);
+    assert_eq!(create_ts(&mut db, 6, "2026-10-30T17:30:00+0530"), utc);
+    assert_eq!(create_ts(&mut db, 7, "2026-10-30 06:30:00-0530"), utc);
+
+    // Cross-day borrow/carry and fractional seconds.
+    let prev_day = create_ts(&mut db, 8, "2026-10-29T23:00:00.123456789Z");
+    assert_eq!(
+        create_ts(&mut db, 9, "2026-10-30T01:00:00.123456789+02:00"),
+        prev_day
+    );
+    let next_day = create_ts(&mut db, 10, "2026-10-31T02:00:00.5Z");
+    assert_eq!(
+        create_ts(&mut db, 11, "2026-10-30T23:30:00.5-02:30"),
+        next_day
+    );
+
+    // Cross-year borrow/carry and pre-epoch instant with offset + fraction.
+    let new_year = create_ts(&mut db, 12, "2027-01-01T00:30:00Z");
+    assert_eq!(create_ts(&mut db, 13, "2026-12-31T23:30:00-0100"), new_year);
+    let prev_year = create_ts(&mut db, 14, "2025-12-31T23:30:00Z");
+    assert_eq!(
+        create_ts(&mut db, 15, "2026-01-01T00:30:00+0100"),
+        prev_year
+    );
+    let pre_epoch = create_ts(&mut db, 16, "1969-12-31T23:30:00.250Z");
+    assert_eq!(
+        create_ts(&mut db, 17, "1970-01-01T00:30:00.250+01:00"),
+        pre_epoch
+    );
+
+    // Invalid offsets rejected explicitly.
+    for invalid in [
+        "2026-10-30T12:00:00+25:00",
+        "2026-10-30T12:00:00+00:60",
+        "2026-10-30T12:00:00-19:00",
+        "2026-10-30T12:00:00+18:01",
+        "2026-10-30T12:00:00+02:00Z",
+        "2026-10-30T12:00:00ZZ",
+    ] {
+        let err = db
+            .query_with_params(
+                "CREATE (:Ts {id: 99, ts: timestamp($ts)})",
+                &BTreeMap::from([("ts".into(), Value::String(invalid.into()))]),
+            )
+            .unwrap_err();
+        assert!(
+            matches!(err, crate::HawDBError::Semantic(_)),
+            "{invalid}: {err:?}"
+        );
+    }
+}

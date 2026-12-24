@@ -20,6 +20,7 @@ Source: `crates/core/src/string_function.rs`.
 | --- | :---: | --- |
 | `trim` | 1 | Removes leading and trailing whitespace from a string. |
 | `regexp_replace` | 3–4 | Replaces regex matches in a string (`regexp_replace(text, pattern, replacement[, flags])`). Supports first-match (default) or global (`g`), `\1`..`\9`, `\&`, and `\\`. Unsupported flags or escapes fail explicitly; `NULL` propagates. |
+| `substring` | 2–3 | Returns a substring by 0-based Unicode scalar value offset (`substring(text, start[, length])`). Out-of-bounds `start` or `length = 0` yields `''`; `length` clamps to the end of `text`; negative `start`/`length` fail explicitly; `NULL` propagates. |
 
 ## Numeric functions
 
