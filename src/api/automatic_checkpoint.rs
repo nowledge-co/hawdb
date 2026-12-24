@@ -1088,6 +1088,8 @@ impl Control {
         // `HEADROOM_DRAIN_WAIT_LIMIT`).
         let mut fence_started = None;
         let mut fence_deadline = None;
+        let mut fence_progress = None;
+        let mut fence_total_deadline = None;
         let caller_deadline = wait.caller_deadline();
         let task_deadline = wait.task_deadline();
         // Expires a bounded capacity wait at the caller's own earlier
@@ -1272,15 +1274,42 @@ impl Control {
                 break;
             }
             let waits_for_fence = must_fence && !waits_for_capacity && rearm_remaining.is_none();
+            let mut fence_remaining = None;
             let fence_limit = if waits_for_fence {
                 let started = *fence_started.get_or_insert_with(hawdb_core::time::Instant::now);
                 let limit = wait.bound.or(caller_deadline).or_else(|| {
                     (!wait.is_unbounded()).then(|| {
-                        *fence_deadline.get_or_insert_with(|| {
+                        // A liveness bound, matching capacity fences (#2163):
+                        // while the owner advances `work_progress` during an
+                        // active drain/publication, renew the default 5 s
+                        // window up to `capacity_wait_total_limit`. A stalled
+                        // drain still exits after `HEADROOM_DRAIN_WAIT_LIMIT`.
+                        let now = hawdb_core::time::Instant::now();
+                        let progress = self.work_progress.load(Ordering::Acquire);
+                        let total = *fence_total_deadline.get_or_insert_with(|| {
                             started
-                                .checked_add(HEADROOM_DRAIN_WAIT_LIMIT)
+                                .checked_add(capacity_wait_total_limit(&state))
                                 .unwrap_or(started)
-                        })
+                        });
+                        let renewed_limit = || {
+                            now.checked_add(HEADROOM_DRAIN_WAIT_LIMIT)
+                                .unwrap_or(now)
+                                .min(total)
+                        };
+                        match fence_progress {
+                            Some(observed) if observed != progress => {
+                                fence_deadline = Some(renewed_limit());
+                            }
+                            _ => {}
+                        }
+                        fence_progress = Some(progress);
+                        let deadline = *fence_deadline.get_or_insert_with(renewed_limit);
+                        fence_remaining = Some(
+                            deadline
+                                .saturating_duration_since(now)
+                                .min(CAPACITY_PROGRESS_POLL),
+                        );
+                        deadline
                     })
                 });
                 if let Some(limit) = limit
@@ -1311,7 +1340,7 @@ impl Control {
                 let _ = probe.send(state.phase);
             }
             let timeout = if must_fence {
-                capacity_remaining.or(rearm_remaining)
+                capacity_remaining.or(rearm_remaining).or(fence_remaining)
             } else {
                 preparation_remaining
             };

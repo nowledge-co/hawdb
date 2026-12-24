@@ -332,3 +332,50 @@ fn commit_first_attempt_fence_cancellation_deadline_and_unbounded() {
         );
     }
 }
+
+#[test]
+fn default_draining_fence_renews_on_work_progress_up_to_total_limit() {
+    let control = Arc::new(Control::default());
+    let total_limit = HEADROOM_DRAIN_WAIT_LIMIT + Duration::from_secs(2);
+    {
+        let mut state = control.lock().unwrap();
+        state.phase = Phase::Draining;
+        state.capacity_wait_total_for_test = Some(total_limit);
+    }
+    let (waiting, entered) = mpsc::channel();
+    control.lock().unwrap().frontend_wait_probe = Some(waiting);
+    let stop_progress = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let progress_control = control.clone();
+    let progress_stop = stop_progress.clone();
+    let ticker = std::thread::spawn(move || {
+        while !progress_stop.load(Ordering::Acquire) {
+            std::thread::sleep(Duration::from_millis(500));
+            progress_control
+                .work_progress
+                .fetch_add(1, Ordering::Release);
+        }
+    });
+    let started = Instant::now();
+    let result = control
+        .lock_frontend_waiting(FrontendWait::new(None))
+        .map(|guard| guard.phase);
+    let elapsed = started.elapsed();
+    stop_progress.store(true, Ordering::Release);
+    ticker.join().unwrap();
+    let _ = entered.try_recv();
+    assert!(
+        matches!(
+            result,
+            Err(HawDBError::BranchBusy {
+                resource,
+                waited: Some(waited),
+                ..
+            }) if resource == AUTOMATIC_CHECKPOINT_CAPACITY && waited >= total_limit - Duration::from_millis(100)
+        ),
+        "expected BranchBusy after total limit {total_limit:?}, got {result:?} (elapsed={elapsed:?})"
+    );
+    assert!(
+        elapsed >= HEADROOM_DRAIN_WAIT_LIMIT + Duration::from_secs(1),
+        "active draining progress was cut off early at {elapsed:?}"
+    );
+}
