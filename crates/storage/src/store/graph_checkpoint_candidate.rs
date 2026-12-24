@@ -1204,8 +1204,12 @@ impl CheckpointCandidate {
             .durable
             .as_ref()
             .ok_or_else(|| HawDBError::Storage("checkpoint suffix source is not durable".into()))?;
-        if durable.read_only
-            || durable.store_id() != self.source_store_id
+        if durable.read_only {
+            return Err(HawDBError::ReadOnly {
+                operation: "checkpoint_candidate_source",
+            });
+        }
+        if durable.store_id() != self.source_store_id
             || durable.wal_sync_group_active()
             || durable.wal_path != self.source_wal_path
             || source.admitted_branch_head().copied() != self.source_head

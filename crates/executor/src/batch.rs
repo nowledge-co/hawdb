@@ -1266,6 +1266,7 @@ fn dispatch_batch_operator<D: BatchDispatch>(plan: &PhysicalPlan, dispatch: D) -
         PhysicalPlan::CreateNodeLabel { .. }
         | PhysicalPlan::CreateRelationshipType { .. }
         | PhysicalPlan::CreateNodeTable { .. }
+        | PhysicalPlan::CreateNodeTableWithSchema { .. }
         | PhysicalPlan::CreateRelationshipTable { .. }
         | PhysicalPlan::CreateProperty { .. }
         | PhysicalPlan::AlterTableState { .. }

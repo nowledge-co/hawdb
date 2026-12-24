@@ -9221,7 +9221,7 @@ fn comparison_predicate_op(predicate: &RelationalPredicate) -> Option<Relational
     }
 }
 
-fn predicate_truth(
+pub(crate) fn predicate_truth(
     schema: &RelationalTableSchema,
     row: &RelationalRow,
     predicate: &RelationalPredicate,

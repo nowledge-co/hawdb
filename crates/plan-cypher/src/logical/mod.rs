@@ -266,6 +266,8 @@ pub struct MatchSetRelationship {
     /// `MERGE` reuses a relationship of this type between the two nodes whose
     /// properties include `properties`; `CREATE` always creates one.
     pub merge: bool,
+    /// The relationship variable bound by the pattern, when present.
+    pub variable: Option<String>,
     pub source: String,
     pub target: String,
     pub rel_type: String,
@@ -273,6 +275,9 @@ pub struct MatchSetRelationship {
     pub properties: Vec<(String, ProjectionExpression)>,
     /// `ON CREATE SET` values of a `MERGE`, evaluated for each row.
     pub on_create: Vec<(String, ProjectionExpression)>,
+    /// `ON MATCH SET` items of a `MERGE`, applied in order to every matching
+    /// relationship for each input row (#1808).
+    pub on_match: Vec<SetAssignment>,
 }
 
 /// `MATCH ... SET ... [RETURN ...]` whose SET items are general expressions.
@@ -322,6 +327,12 @@ pub enum LogicalPlan {
     },
     CreateNodeTable {
         name: String,
+    },
+    CreateNodeTableWithSchema {
+        name: String,
+        if_not_exists: bool,
+        columns: Vec<hawdb_cypher::NodeTableColumn>,
+        primary_key: Option<String>,
     },
     CreateRelationshipTable {
         name: String,
@@ -1062,11 +1073,13 @@ hawdb_core::impl_retained_heap_for_struct!(MatchSetReturn {
 // Retained query ownership: MatchSetRelationship.
 hawdb_core::impl_retained_heap_for_struct!(MatchSetRelationship {
     merge,
+    variable,
     source,
     target,
     rel_type,
     properties,
-    on_create
+    on_create,
+    on_match
 });
 
 // Retained query ownership: MatchSet.

@@ -127,12 +127,39 @@ impl ConsumerReopenRequest {
                 if row.publication_intent.is_none() {
                     // Exclusive logical custody excludes the original producer.
                     // Without an intent it could never have selected a root.
-                    // Close only the stale update grant; retain all born bytes
-                    // for separately authorized physical cleanup and keep IDs.
+                    // Close only a stale update grant whose born directory either
+                    // does not exist or carries its durable birth marker so GC
+                    // can reclaim it; never orphan a markerless Pending directory.
                     if row.previous_operation.is_none() {
                         return Ok(None);
                     }
                     require_reserved_predecessor(&ledger, row)?;
+                    if let NativeBirth::Pending {
+                        generation_name,
+                        parent_locator,
+                    } = &row.native_birth
+                    {
+                        let parent_context = parent.operation_context();
+                        match parent.open_directory(&parent_context, generation_name) {
+                            Ok(directory) => {
+                                let expected_marker = super::native_birth::marker_bytes(
+                                    self.source.project.allocation_identity().project_id(),
+                                    row,
+                                    generation_name,
+                                    parent_locator,
+                                )?;
+                                verify_birth_bytes(&directory, &expected_marker, task).map_err(
+                                    |_| {
+                                        HawDBError::StorageIntegrity(
+                                            "consumer update left an unrecorded birth directory without a valid birth marker; retain original custody".into(),
+                                        )
+                                    },
+                                )?;
+                            }
+                            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                            Err(error) => return Err(error.into()),
+                        }
+                    }
                     let operation = row.operation;
                     ledger.pending.retain(|row| row.operation != operation);
                     compact_completed(&mut ledger, None);

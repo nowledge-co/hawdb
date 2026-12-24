@@ -572,6 +572,7 @@ impl GroupExpr {
             LogicalPlan::CreateNodeLabel { .. }
             | LogicalPlan::CreateRelationshipType { .. }
             | LogicalPlan::CreateNodeTable { .. }
+            | LogicalPlan::CreateNodeTableWithSchema { .. }
             | LogicalPlan::CreateRelationshipTable { .. }
             | LogicalPlan::CreateProperty { .. }
             | LogicalPlan::AlterTableState { .. }
@@ -897,6 +898,7 @@ fn logical_group_count(logical: &LogicalPlan) -> usize {
         LogicalPlan::CreateNodeLabel { .. }
         | LogicalPlan::CreateRelationshipType { .. }
         | LogicalPlan::CreateNodeTable { .. }
+        | LogicalPlan::CreateNodeTableWithSchema { .. }
         | LogicalPlan::CreateRelationshipTable { .. }
         | LogicalPlan::CreateProperty { .. }
         | LogicalPlan::AlterTableState { .. }

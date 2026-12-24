@@ -384,10 +384,9 @@ impl StartupMigrationOwnership {
         graph_lease: &std::sync::Arc<hawdb_storage::ownership::DatabaseDirectoryLease>,
     ) -> Result<Self> {
         if !graph_lease.is_writable() {
-            return Err(HawDBError::Semantic(
-                "startup search storage migration requires a writable exclusive database directory lease"
-                    .to_string(),
-            ));
+            return Err(HawDBError::ReadOnly {
+                operation: "migrate_search_storage_format",
+            });
         }
         let binding_identity = graph_lease.graph_binding_identity()?.ok_or_else(|| {
             HawDBError::Semantic(
@@ -592,6 +591,31 @@ pub fn preflight_startup_storage_migration_with_term_policy(
     options: &SearchStorageMigrationOptions,
     ownership: StartupMigrationOwnership,
 ) -> Result<StartupSearchStorageMigration> {
+    preflight_storage_migration(
+        path,
+        config,
+        analyzer_lexicon,
+        lexical_term_policy,
+        lexical_source_policy,
+        options,
+        ownership,
+        false,
+    )
+}
+
+// Runtime deltas alone do not require a format upgrade. Only an explicit
+// compaction request should fold them into an otherwise matching generation.
+#[allow(clippy::too_many_arguments)]
+fn preflight_storage_migration(
+    path: impl AsRef<Path>,
+    config: SearchOutOfCoreConfig,
+    analyzer_lexicon: crate::SearchAnalyzerLexicon,
+    lexical_term_policy: crate::SearchLexicalTermPolicy,
+    lexical_source_policy: crate::SearchLexicalSourcePolicy,
+    options: &SearchStorageMigrationOptions,
+    ownership: StartupMigrationOwnership,
+    compact_pending_mutations: bool,
+) -> Result<StartupSearchStorageMigration> {
     let root = path.as_ref().to_path_buf();
     crate::projection_ownership::require_verified_graph_binding(
         &root,
@@ -711,7 +735,7 @@ pub fn preflight_startup_storage_migration_with_term_policy(
         && quantization_matches
         && analyzer_matches
         && resident_snapshot_cleaned
-        && reader.manifest.mutation_runs.is_empty()
+        && (!compact_pending_mutations || reader.manifest.mutation_runs.is_empty())
         && reader.manifest.segments.iter().all(|segment| {
             segment.metadata_encoding == target.metadata_encoding()
                 && segment.vector_storage == target.vector_storage_mode()

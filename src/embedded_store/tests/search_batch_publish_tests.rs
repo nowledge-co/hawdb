@@ -971,7 +971,13 @@ fn covered_search_epoch_ignores_unflushed_pending_overlay_and_direct_store_respe
         SearchProjectionDurability::AtCheckpoint,
         Some(SearchProjectionBatchPublishOptions::default()),
     );
+    // Establish a durable baseline checkpoint so synced_generation == Some(base_gen).
+    handle.checkpoint_search_projection().unwrap();
     let base_gen = handle.search_projection_generation().unwrap().unwrap();
+    assert_eq!(
+        handle.search_projection_synced_generation().unwrap(),
+        Some(base_gen)
+    );
     assert_eq!(
         handle.read_store().unwrap().covered_search_epoch(),
         Some((base_epoch, true))
@@ -1019,6 +1025,13 @@ fn covered_search_epoch_ignores_unflushed_pending_overlay_and_direct_store_respe
         handle.search_projection_generation().unwrap().unwrap(),
         base_gen
     );
+    assert!(handle.search_projection_has_unflushed_batch().unwrap());
+    assert!(
+        !handle
+            .search_projection_can_retire_generation(base_gen)
+            .unwrap(),
+        "retirement must fail closed while volatile batch_publish overlay deltas are unflushed"
+    );
     assert_eq!(
         handle.read_store().unwrap().covered_search_epoch(),
         Some((base_epoch, true))
@@ -1034,7 +1047,32 @@ fn covered_search_epoch_ignores_unflushed_pending_overlay_and_direct_store_respe
     );
 
     handle.flush_search_projection().unwrap();
-    assert!(handle.search_projection_generation().unwrap().unwrap() > base_gen);
+    let flushed_gen = handle.search_projection_generation().unwrap().unwrap();
+    assert!(flushed_gen > base_gen);
+    assert!(!handle.search_projection_has_unflushed_batch().unwrap());
+    assert_eq!(
+        handle.search_projection_synced_generation().unwrap(),
+        Some(base_gen)
+    );
+    assert!(
+        !handle
+            .search_projection_can_retire_generation(base_gen)
+            .unwrap(),
+        "pre-flush observed generation must not retire after flush before checkpoint_search_projection"
+    );
+    assert!(
+        !handle
+            .search_projection_can_retire_generation(flushed_gen)
+            .unwrap(),
+        "flushed AtCheckpoint generation is not durable until checkpoint_search_projection"
+    );
+    handle.checkpoint_search_projection().unwrap();
+    assert!(handle
+        .search_projection_can_retire_generation(base_gen)
+        .unwrap());
+    assert!(handle
+        .search_projection_can_retire_generation(flushed_gen)
+        .unwrap());
     assert_eq!(
         handle.read_store().unwrap().covered_search_epoch(),
         Some((base_epoch + 6, true))

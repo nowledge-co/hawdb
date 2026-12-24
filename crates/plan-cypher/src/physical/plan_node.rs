@@ -21,7 +21,8 @@ impl PhysicalPlan {
         match self {
             PhysicalPlan::CreateNodeLabel { .. } => PhysicalPlanKind::CreateNodeLabel,
             PhysicalPlan::CreateRelationshipType { .. } => PhysicalPlanKind::CreateRelationshipType,
-            PhysicalPlan::CreateNodeTable { .. } => PhysicalPlanKind::CreateNodeTable,
+            PhysicalPlan::CreateNodeTable { .. }
+            | PhysicalPlan::CreateNodeTableWithSchema { .. } => PhysicalPlanKind::CreateNodeTable,
             PhysicalPlan::CreateRelationshipTable { .. } => {
                 PhysicalPlanKind::CreateRelationshipTable
             }
@@ -173,6 +174,7 @@ impl PhysicalPlan {
             PhysicalPlan::CreateNodeLabel { .. }
             | PhysicalPlan::CreateRelationshipType { .. }
             | PhysicalPlan::CreateNodeTable { .. }
+            | PhysicalPlan::CreateNodeTableWithSchema { .. }
             | PhysicalPlan::CreateRelationshipTable { .. }
             | PhysicalPlan::CreateProperty { .. }
             | PhysicalPlan::AlterTableState { .. }
@@ -292,6 +294,7 @@ impl PhysicalPlan {
                 PhysicalPlan::CreateNodeLabel { .. }
                 | PhysicalPlan::CreateRelationshipType { .. }
                 | PhysicalPlan::CreateNodeTable { .. }
+                | PhysicalPlan::CreateNodeTableWithSchema { .. }
                 | PhysicalPlan::CreateRelationshipTable { .. }
                 | PhysicalPlan::CreateProperty { .. }
                 | PhysicalPlan::AlterTableState { .. }

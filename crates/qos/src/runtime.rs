@@ -2303,12 +2303,24 @@ fn admission_queue_error(
             let foreground_preempts_background = rank == RuntimeWorkPriority::Foreground
                 && selected.rank == RuntimeWorkPriority::Background
                 && (!aged_background || state.foreground_preempts_queued_background);
+            // Once the selected waiter has aged past `BACKGROUND_ADMISSION_AGING`,
+            // block non-maintenance immediate requests that would leave it short
+            // of any shared resource so two complementary streams cannot alternate
+            // in holding what it is short of and starve it indefinitely (#1969).
+            // Background maintenance (for example automatic checkpoint work that a
+            // writer holding a waiter's missing I/O slot may depend on) keeps the
+            // shortage-only rule so it can still unblock the queue's head.
+            let strict_aging = Instant::now().saturating_duration_since(selected.enqueued_at)
+                >= BACKGROUND_ADMISSION_AGING
+                && !(request.priority == RuntimeWorkPriority::Background
+                    && request.kind == RuntimeWorkKind::Maintenance);
             (!foreground_preempts_background
                 && contends_with_waiter(
                     state,
                     process_memory_policy,
                     selected.last_request,
                     request,
+                    strict_aging,
                 ))
             .then(|| admission_error_value(RuntimeAdmissionCode::QueuedAhead, 1, 0, true))
         }
@@ -2347,14 +2359,15 @@ impl ContendedResource {
 /// queued waiter's latest request). A waiter that has not attempted
 /// admission yet is assumed to need everything.
 ///
-/// If the waiter is short of some resources, the request competes only when
-/// it uses one of those, so automatic checkpoint work passes a waiter short
-/// of Foreground I/O even when the CPU it also needs is shared. This relaxes
-/// the large-waiter protection of #303 for a waiter that needs several
-/// resources: two complementary streams of immediate requests can alternate
-/// in holding what it is short of and delay it indefinitely. A single stream
-/// cannot, because it then uses the missing resource and yields. If the waiter
-/// fits, the request competes when admitting it would leave the waiter
+/// If the waiter is short of some resources and `strict_aging` is false, the
+/// request competes only when it uses one of those, so automatic checkpoint
+/// work passes a waiter short of Foreground I/O even when the CPU it also
+/// needs is shared. Once a waiter has aged past `BACKGROUND_ADMISSION_AGING`
+/// (`strict_aging == true`), non-maintenance immediate requests compete when
+/// admitting them would leave the waiter short of any shared resource (#1969),
+/// preventing two complementary streams from alternating in holding what a
+/// multi-resource waiter is short of and starving it indefinitely. If the
+/// waiter fits, the request competes when admitting it would leave the waiter
 /// short of any shared resource.
 ///
 /// Modeled: task pool (same priority), blocking slots, CPU, the governor
@@ -2369,6 +2382,7 @@ fn contends_with_waiter(
     process_memory_policy: Option<&ProcessMemoryPolicy>,
     waiter: Option<RuntimeWorkRequest>,
     request: RuntimeWorkRequest,
+    strict_aging: bool,
 ) -> bool {
     let Some(waiter) = waiter else {
         return true;
@@ -2453,7 +2467,7 @@ fn contends_with_waiter(
         5
     };
     let resources = &resources[..count];
-    if resources.iter().any(ContendedResource::waiter_short) {
+    if !strict_aging && resources.iter().any(ContendedResource::waiter_short) {
         resources
             .iter()
             .any(|resource| resource.waiter_short() && resource.request > 0)

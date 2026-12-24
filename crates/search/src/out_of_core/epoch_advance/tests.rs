@@ -465,3 +465,35 @@ fn out_of_core_advance_abort_reopens_at_exactly_one_epoch() {
         assert_eq!(report.advanced, expected != 9, "{step:?}");
     }
 }
+
+#[test]
+fn out_of_core_advance_skips_in_flight_reserved_generation() {
+    let root = Dir::new("in-flight-skip");
+    let path = root.0.join("search");
+    out_of_core(&path);
+    let reader = SearchOutOfCoreReader::open(&path).unwrap();
+    let task = RuntimeTaskContext::default();
+    let memory = crate::build_memory::BuildMemory::new(&task).unwrap();
+    let (reserved_gen, _reserved_guard) = {
+        let lease =
+            SearchProjectionPublishLease::acquire_micro_commit_with_context(&path, &memory, &task)
+                .unwrap();
+        super::super::generation_writer::discovery::allocate_generation(
+            &path,
+            lease.source_identity(),
+            Some(reader.generation()),
+            MAX_OUT_OF_CORE_MANIFEST_BYTES,
+            true,
+            &memory,
+            &task,
+        )
+        .unwrap()
+    };
+    let report = reader.advance_source_graph_commit_epoch(9).unwrap();
+    assert!(report.advanced);
+    assert!(
+        report.projection_generation > reserved_gen,
+        "epoch advance must not collide with in-flight reserved generation {reserved_gen}; got {}",
+        report.projection_generation
+    );
+}

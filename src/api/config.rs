@@ -238,6 +238,15 @@ impl SessionConfig {
 }
 
 impl DatabaseConfig {
+    pub(super) fn ensure_write_mode(&self) -> Result<()> {
+        if self.read_only {
+            return Err(HawDBError::ReadOnly {
+                operation: "database_write",
+            });
+        }
+        Ok(())
+    }
+
     /// Enables or disables strictly read-only relational recovery for format-v9
     /// stores. When enabled, callers must also configure `read_only = true` and
     /// `recovery_mode = RecoveryMode::Strict`.

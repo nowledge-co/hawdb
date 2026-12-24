@@ -324,3 +324,245 @@ fn rows_with_a_null_endpoint_write_nothing() {
         );
     }
 }
+
+const PAIR: &[&str] = &[
+    "CREATE (:A {id: 1})",
+    "CREATE (:B {id: 2})",
+    "CREATE (:C {id: 3})",
+    "CREATE (:C {id: 4})",
+    "MATCH (a:A), (b:B) CREATE (a)-[:R {k: 1, n: 0}]->(b)",
+];
+const COUNTS: &str = "MATCH (a:A)-[r:R]->(b:B) RETURN r.n AS n ORDER BY n";
+const REPEATED: &str = "MATCH (a:A {id:$a}), (b:B {id:$b}), (c:C) MERGE (a)-[r:R {k: 1}]->(b) ON CREATE SET r.n = 0 ON MATCH SET r.n = r.n + 1 RETURN r.n AS n";
+
+/// Independent extra node matches keep repeated input rows for relationship
+/// `MERGE ... ON MATCH SET`, returning each row's post-update value (#1808).
+#[test]
+fn relationship_merge_on_match_keeps_repeated_input_rows() {
+    let parameters = params(&[("a", Value::Int(1)), ("b", Value::Int(2))]);
+    for (setup, expected_rows, stored_count) in [
+        (PAIR, vec![Value::Int(1), Value::Int(2)], 2),
+        (&PAIR[..4], vec![Value::Int(0), Value::Int(1)], 1),
+    ] {
+        on_every_surface(
+            setup,
+            REPEATED,
+            &parameters,
+            COUNTS,
+            |surface, rows, stored| {
+                assert_eq!(column(&rows, "n"), expected_rows, "{surface}");
+                assert_eq!(
+                    column(&stored, "n"),
+                    vec![Value::Int(stored_count)],
+                    "{surface}"
+                );
+            },
+        );
+    }
+}
+
+/// Relationship `MERGE ... ON MATCH SET` updates every matching parallel edge
+/// for every input row, leaving non-matching edges untouched (#1808).
+#[test]
+fn relationship_merge_on_match_updates_all_matching_edges() {
+    let mut setup = PAIR.to_vec();
+    setup.push("MATCH (a:A), (b:B) CREATE (a)-[:R {k: 1, n: 10}]->(b)");
+    setup.push("MATCH (a:A), (b:B) CREATE (a)-[:R {k: 2, n: 20}]->(b)");
+    for (statement, expected_rows, stored_n) in [
+        (
+            "MATCH (a:A), (b:B) MERGE (a)-[r:R {k: 1}]->(b) ON MATCH SET r.n = r.n + 1 RETURN r.n AS n",
+            vec![Value::Int(1), Value::Int(11)],
+            vec![Value::Int(1), Value::Int(11), Value::Int(20)],
+        ),
+        (
+            REPEATED,
+            vec![Value::Int(1), Value::Int(2), Value::Int(11), Value::Int(12)],
+            vec![Value::Int(2), Value::Int(12), Value::Int(20)],
+        ),
+    ] {
+        let parameters = params(&[("a", Value::Int(1)), ("b", Value::Int(2))]);
+        on_every_surface(&setup, statement, &parameters, COUNTS, |surface, rows, stored| {
+            let mut values = column(&rows, "n");
+            values.sort_by_key(|value| match value {
+                Value::Int(n) => *n,
+                other => panic!("expected integer, got {other:?}"),
+            });
+            assert_eq!(values, expected_rows, "{surface}");
+            assert_eq!(column(&stored, "n"), stored_n, "{surface}");
+        });
+    }
+}
+
+/// Per-row `ON MATCH SET` updates remain visible to subsequent rows even when
+/// they change a match key, and without `RETURN` still persist every update (#1808).
+#[test]
+fn relationship_merge_on_match_key_change_and_no_return() {
+    let parameters = params(&[("a", Value::Int(1)), ("b", Value::Int(2))]);
+    let no_return = &REPEATED[..REPEATED.find(" RETURN").unwrap()];
+    on_every_surface(
+        PAIR,
+        no_return,
+        &parameters,
+        COUNTS,
+        |surface, rows, stored| {
+            assert_eq!(rows.len(), 2, "{surface}");
+            assert_eq!(column(&stored, "n"), vec![Value::Int(2)], "{surface}");
+        },
+    );
+
+    let rekey = "MATCH (a:A {id:$a}), (b:B {id:$b}), (c:C)         MERGE (a)-[r:R {k: 1}]->(b) ON CREATE SET r.n = 0 ON MATCH SET r.k = 2         RETURN c.id AS c, r.k AS k ORDER BY c";
+    let read_keys = "MATCH (:A)-[r:R]->(:B) RETURN r.k AS k, r.n AS n ORDER BY k";
+    on_every_surface(
+        PAIR,
+        rekey,
+        &parameters,
+        read_keys,
+        |surface, rows, stored| {
+            assert_eq!(
+                column(&rows, "c"),
+                vec![Value::Int(3), Value::Int(4)],
+                "{surface}"
+            );
+            assert_eq!(
+                column(&rows, "k"),
+                vec![Value::Int(2), Value::Int(1)],
+                "{surface}"
+            );
+            assert_eq!(
+                column(&stored, "k"),
+                vec![Value::Int(1), Value::Int(2)],
+                "{surface}"
+            );
+            assert_eq!(
+                column(&stored, "n"),
+                vec![Value::Int(0), Value::Int(0)],
+                "{surface}"
+            );
+        },
+    );
+
+    let mut db = Database::new();
+    for query in PAIR {
+        db.query(query).unwrap();
+    }
+    let bad_queries = [
+        "MATCH (a:A {id:1}), (b:B {id:2}), (c:C) MERGE (a)-[r:R {k: 1}]->(b) ON MATCH SET r.n = r.n + 1.5",
+        "MATCH (a:A {id:1}), (b:B {id:2}), (c:C) MERGE (a)-[:R {k: 1}]->(b) ON MATCH SET r.n = 1",
+        "MATCH (a:A {id:1}), (b:B {id:2}), (c:C) MERGE (a)-[r:R {k: 1}]->(b) ON MATCH SET a.n = 1",
+        "UNWIND [3, 4] AS cid MATCH (a:A {id:1}), (b:B {id:2}), (c:C {id: cid}) MERGE (a)-[r:R {k: 1}]->(b) ON MATCH SET r.n = r.n + 1",
+    ];
+    for query in bad_queries {
+        assert!(db.query(query).is_err(), "{query}");
+    }
+    assert_eq!(
+        column(
+            &db.query(COUNTS)
+                .unwrap()
+                .rows
+                .iter()
+                .map(|r| r.to_owned_row())
+                .collect::<Vec<_>>(),
+            "n"
+        ),
+        vec![Value::Int(0)]
+    );
+}
+
+/// Exceeding `max_affected_rows` across repeated parallel-edge `ON MATCH`
+/// updates fails atomically without persisting partial increments (#1808).
+#[test]
+fn relationship_merge_on_match_parallel_edges_respect_affected_row_limit() {
+    let mut setup = PAIR.to_vec();
+    setup.push("MATCH (a:A), (b:B) CREATE (a)-[:R {k: 1, n: 10}]->(b)");
+    let mut db = Database::new_with_config(DatabaseConfig {
+        mutation_limits: crate::store::MutationLimits {
+            max_affected_rows: NonZeroUsize::new(2).unwrap(),
+            ..Default::default()
+        },
+        ..Default::default()
+    });
+    for query in setup {
+        db.query(query).unwrap();
+    }
+    let error = db
+        .query_with_params(
+            REPEATED,
+            &params(&[("a", Value::Int(1)), ("b", Value::Int(2))]),
+        )
+        .unwrap_err();
+    assert!(
+        error.to_string().contains("max_mutation_affected_rows"),
+        "{error}"
+    );
+    let stored = db
+        .query(COUNTS)
+        .unwrap()
+        .rows
+        .iter()
+        .map(|row| row.to_owned_row())
+        .collect::<Vec<_>>();
+    assert_eq!(column(&stored, "n"), vec![Value::Int(0), Value::Int(10)]);
+}
+
+/// Creating a relationship of a previously unregistered type via row-evaluated
+/// `MERGE ... ON CREATE ... ON MATCH ... RETURN type(r)` must report the new
+/// type instead of falling back to an unrelated existing type id (#1808).
+#[test]
+fn relationship_merge_on_match_returns_unregistered_relationship_type() {
+    let setup = [
+        "CREATE (:A {id: 1})",
+        "CREATE (:B {id: 2})",
+        "CREATE (:C {id: 3})",
+        "CREATE (:C {id: 4})",
+        "MATCH (a:A), (b:B) CREATE (a)-[:KNOWS]->(b)",
+    ];
+    let query = "MATCH (a:A {id:$a}), (b:B {id:$b}), (c:C)         MERGE (a)-[r:NEW_REL {k: 1}]->(b)         ON CREATE SET r.n = 0         ON MATCH SET r.n = r.n + 1         RETURN type(r) AS t, r.n AS n ORDER BY n";
+    let parameters = params(&[("a", Value::Int(1)), ("b", Value::Int(2))]);
+    let read = "MATCH (:A)-[r:NEW_REL]->(:B) RETURN type(r) AS t, r.n AS n";
+    on_every_surface(&setup, query, &parameters, read, |surface, rows, stored| {
+        assert_eq!(
+            column(&rows, "t"),
+            vec![string("NEW_REL"), string("NEW_REL")],
+            "{surface}"
+        );
+        assert_eq!(
+            column(&rows, "n"),
+            vec![Value::Int(0), Value::Int(1)],
+            "{surface}"
+        );
+        assert_eq!(column(&stored, "t"), vec![string("NEW_REL")], "{surface}");
+        assert_eq!(column(&stored, "n"), vec![Value::Int(1)], "{surface}");
+    });
+}
+
+/// Relationship table property defaults must be visible to both subsequent
+/// `ON MATCH SET` rows and `RETURN` projections on the creating statement (#1808).
+#[test]
+fn relationship_merge_on_match_applies_relationship_property_defaults() {
+    let setup = [
+        "CREATE RELATIONSHIP TABLE R",
+        "CREATE PROPERTY ON RELATIONSHIP TABLE R(n) TYPE INT DEFAULT 10",
+        "CREATE PROPERTY ON RELATIONSHIP TABLE R(tag) TYPE STRING DEFAULT 'def'",
+        "CREATE (:A {id: 1})",
+        "CREATE (:B {id: 2})",
+        "CREATE (:C {id: 3})",
+        "CREATE (:C {id: 4})",
+    ];
+    let query = "MATCH (a:A {id:$a}), (b:B {id:$b}), (c:C)         MERGE (a)-[r:R {k: 1}]->(b)         ON MATCH SET r.n = r.n + 1         RETURN r.n AS n, r.tag AS tag ORDER BY n";
+    let parameters = params(&[("a", Value::Int(1)), ("b", Value::Int(2))]);
+    let read = "MATCH (:A)-[r:R]->(:B) RETURN r.n AS n, r.tag AS tag";
+    on_every_surface(&setup, query, &parameters, read, |surface, rows, stored| {
+        assert_eq!(
+            column(&rows, "n"),
+            vec![Value::Int(10), Value::Int(11)],
+            "{surface}"
+        );
+        assert_eq!(
+            column(&rows, "tag"),
+            vec![string("def"), string("def")],
+            "{surface}"
+        );
+        assert_eq!(column(&stored, "n"), vec![Value::Int(11)], "{surface}");
+        assert_eq!(column(&stored, "tag"), vec![string("def")], "{surface}");
+    });
+}

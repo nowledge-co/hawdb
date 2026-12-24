@@ -567,9 +567,9 @@ impl DurableStore {
             return Ok(self.known_durable_commit_epoch);
         }
         if self.read_only {
-            return Err(HawDBError::Execution(
-                "cannot synchronize a read-only source".into(),
-            ));
+            return Err(HawDBError::ReadOnly {
+                operation: "synchronize_source_prefix",
+            });
         }
         let _descriptors = self.reserve_wal_operation_resources()?;
         // Recovered databases need not have an append handle yet. Never create

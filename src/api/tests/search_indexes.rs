@@ -1809,9 +1809,13 @@ fn search_index_chunked_backfill_read_only_refuses_writes_without_advancing() {
             .unwrap_err(),
     ] {
         assert!(
-            matches!(&err, crate::HawDBError::Execution(message) if message.contains("read-only")),
+            matches!(
+                &err,
+                crate::HawDBError::ReadOnly { operation } if *operation == "database_write"
+            ),
             "{err:?}"
         );
+        assert!(err.to_string().contains("read-only"), "{err}");
     }
     assert_eq!(db.commit_epoch().unwrap(), epoch);
     drop(db);

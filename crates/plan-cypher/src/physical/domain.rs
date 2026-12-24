@@ -91,6 +91,7 @@ impl PhysicalPlan {
             PhysicalPlan::CreateNodeLabel { .. }
             | PhysicalPlan::CreateRelationshipType { .. }
             | PhysicalPlan::CreateNodeTable { .. }
+            | PhysicalPlan::CreateNodeTableWithSchema { .. }
             | PhysicalPlan::CreateRelationshipTable { .. }
             | PhysicalPlan::CreateProperty { .. }
             | PhysicalPlan::AlterTableState { .. }

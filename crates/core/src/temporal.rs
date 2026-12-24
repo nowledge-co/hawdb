@@ -57,6 +57,18 @@ pub use parse::{
 };
 pub use range::{Range, RangeElement};
 
+/// Converts a date (`00:00:00Z`), local datetime (assumed UTC), or zoned
+/// datetime value to signed UTC epoch milliseconds. Other value kinds return
+/// `None`.
+pub fn instant_epoch_millis(value: &Value) -> Option<i64> {
+    match value {
+        Value::DateTime(dt) => Some(epoch_millis(*dt)),
+        Value::LocalDateTime(ldt) => Some(epoch_millis(ldt.assume_utc())),
+        Value::Date(d) => Some(epoch_millis(d.midnight().assume_utc())),
+        _ => None,
+    }
+}
+
 pub(crate) const NANOS_PER_SECOND: i128 = 1_000_000_000;
 pub(crate) const SECONDS_PER_DAY: i128 = 86_400;
 pub(crate) const NANOS_PER_DAY: i128 = NANOS_PER_SECOND * SECONDS_PER_DAY;

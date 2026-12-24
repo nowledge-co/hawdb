@@ -468,7 +468,11 @@ pub(super) fn install_generation(
         (None, None) => None,
     };
     let mut mutation_runs = Vec::new();
-    let mut rebased_extra_runs = Vec::new();
+    let mut rebased_extra_runs: Vec<(
+        super::super::SearchOutOfCoreMutationRunManifest,
+        super::super::mutation_run::RebasedRunInspection,
+    )> = Vec::new();
+    let mut compaction_rebased = false;
     let mut commit_generation = stage_generation;
     let mut published_source_epoch = input.source_graph_commit_epoch;
     let mut published_import_epoch = input.import_source_graph_commit_epoch;
@@ -640,6 +644,7 @@ pub(super) fn install_generation(
                     ));
                 }
                 if rebased {
+                    compaction_rebased = true;
                     // Reject rebase if any baseline mutation run was rewritten/removed
                     // or if any concurrently added mutation run retracts a document in
                     // the compacted range [first_segment_id..=last_segment_id] (#2379).
@@ -659,20 +664,21 @@ pub(super) fn install_generation(
                         selected_segment_ids.iter().copied().collect();
                     for run in &active.mutation_runs {
                         if !expected_mutation_run_generations.contains(&run.generation) {
-                            if super::super::mutation_run::run_targets_any_segment(
+                            let inspection = super::super::mutation_run::inspect_rebased_run(
                                 input.root,
                                 run,
                                 &selected_set,
                                 memory,
                                 task,
-                            )? {
+                            )?;
+                            if inspection.targets_selected {
                                 return Err(super::generation_changed(
                                     *expected_generation,
                                     active.generation,
                                 ));
                             }
                             if mutation_rewrite.is_some() {
-                                rebased_extra_runs.push(run.clone());
+                                rebased_extra_runs.push((run.clone(), inspection));
                             }
                         }
                     }
@@ -853,7 +859,31 @@ pub(super) fn install_generation(
         .map(|mutation| mutation.analyzer_digest)
         .or_else(|| compaction_rewrite.map(|rewrite| rewrite.analyzer_digest))
         .unwrap_or_default();
-    for extra in rebased_extra_runs {
+    if compaction_rebased
+        && let Some(rewrite) = compaction_rewrite
+        && (!rebased_extra_runs.is_empty() || !rewrite.entries.is_empty())
+    {
+        // Re-admit the combined rebased runs, rewritten run and final segment
+        // count against max_mutation_working_bytes so reopening the published
+        // manifest cannot exceed the reader's configured budget.
+        let total_runs = rebased_extra_runs
+            .len()
+            .checked_add(usize::from(!rewrite.entries.is_empty()))
+            .ok_or_else(|| HawDBError::Storage("search mutation-run count overflow".into()))?;
+        let mut combined_budget = super::super::mutation_run::MutationRunBudget::new(
+            rewrite.reopen_budget.limit(),
+            total_runs,
+            segments.len(),
+        )?;
+        for (_, inspection) in &rebased_extra_runs {
+            combined_budget
+                .admit_existing_run(inspection.open_working_bytes, inspection.retained_bytes)?;
+        }
+        if !rewrite.entries.is_empty() {
+            combined_budget.admit_entries(&rewrite.entries)?;
+        }
+    }
+    for (extra, _) in rebased_extra_runs {
         mutation_runs.push(extra);
     }
     let _mutation_reference_memory = match (&mutation_artifact, mutation_entries) {

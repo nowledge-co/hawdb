@@ -47,6 +47,16 @@ fn lexical_manifest_retention_uses_lexical_not_out_of_core_generation() {
             .unwrap();
     assert_eq!(quarantined.kind, CleanupArtifactKind::Lexical);
     assert!(quarantined.is_obsolete(&SearchProjectionGenerations::default()));
+    let legacy_quarantined = CleanupCandidate::parse(
+        "search_projection_segments.7.hawdb.corrupt.1700000000000".to_string(),
+    )
+    .unwrap();
+    assert_eq!(legacy_quarantined.kind, CleanupArtifactKind::OutOfCore);
+    assert!(legacy_quarantined.is_obsolete(&SearchProjectionGenerations::default()));
+    assert!(CleanupCandidate::parse(
+        "search_lexical.manifest.7.hawdb.corrupt.unknown.9".to_string()
+    )
+    .is_none());
     assert!(CleanupCandidate::parse("search_lexical.manifest.hawdb".to_string()).is_none());
 }
 
