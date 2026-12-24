@@ -107,6 +107,28 @@ impl GraphStore {
             .relational_index_shadow
             .current_read_view(self.commit_epoch)
             .ok_or_else(|| {
+                let read_only = self
+                    .durable
+                    .as_ref()
+                    .is_some_and(|durable| durable.read_only);
+                if read_only && self.relational_row_pages.schema_checkpoint_required {
+                    return HawDBError::ReadOnly {
+                        operation: "opening authoritative relational indexes over a schema-changing WAL tail (needs a writable open or checkpoint to publish a new canonical generation; authoritative relational index view is unavailable)",
+                    };
+                }
+                if read_only
+                    && matches!(
+                        &self.relational_index_shadow.recovery_status,
+                        RelationalIndexShadowRecoveryStatus::RecoveryUnavailable { reason, .. }
+                            if reason.starts_with(
+                                "read-only recovery requires an exact published index delta:"
+                            )
+                    )
+                {
+                    return HawDBError::ReadOnly {
+                        operation: "opening authoritative relational indexes over an unpublished WAL tail (needs a writable open or checkpoint to publish a new index delta; authoritative relational index view is unavailable)",
+                    };
+                }
                 HawDBError::StorageIntegrity(format!(
                     "authoritative relational index view is unavailable at commit epoch {}",
                     self.commit_epoch
