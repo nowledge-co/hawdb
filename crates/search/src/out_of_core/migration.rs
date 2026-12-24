@@ -477,10 +477,13 @@ impl StartupSearchStorageMigration {
     /// and reports representative [`SearchStorageMigrationReport::peak_working_memory_bytes`].
     #[doc(hidden)]
     pub fn execute(mut self) -> Result<(SearchOutOfCoreReader, SearchStorageMigrationReport)> {
-        crate::projection_ownership::require_verified_graph_binding(
-            &self.root,
-            self._ownership.binding_identity(),
-        )?;
+        self.lease.with_captured_directory(|directory| {
+            crate::projection_ownership::require_verified_graph_binding_in_directory(
+                directory,
+                &self.root,
+                self._ownership.binding_identity(),
+            )
+        })?;
         if !self.needs_rewrite {
             let report = SearchStorageMigrationReport {
                 previous_min_reader_version: self.previous_min_reader_version,
@@ -634,11 +637,15 @@ fn preflight_storage_migration(
     }
     let exclusive_guard =
         lease.with_captured_directory(super::root_registry::ExclusiveMigrationGuard::acquire)?;
-    // Re-check durable graph binding under exclusive projection ownership.
-    crate::projection_ownership::require_verified_graph_binding(
-        &root,
-        ownership.binding_identity(),
-    )?;
+    // Re-check durable graph binding on the captured locked directory inode
+    // so a concurrent rename/symlink swap cannot redirect migration (#2386).
+    lease.with_captured_directory(|directory| {
+        crate::projection_ownership::require_verified_graph_binding_in_directory(
+            directory,
+            &root,
+            ownership.binding_identity(),
+        )
+    })?;
     let active_bytes = read_bounded_file(
         &root.join(OUT_OF_CORE_MANIFEST_FILE),
         MAX_OUT_OF_CORE_MANIFEST_BYTES,

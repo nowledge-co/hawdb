@@ -2987,6 +2987,105 @@ fn in_memory_checkpoint_reports_no_projection_writes() {
 }
 
 #[test]
+fn apply_projection_delta_and_checkpoint_refuses_busy_lease_without_mutating_state() {
+    let path = unique_test_dir("resident_delta_busy_lease");
+    let mut index = SearchIndex::open(&path).unwrap();
+    let initial = SearchProjectionRow {
+        kind: SearchProjectionKind::Memory,
+        external_id: "doc-a".into(),
+        title: "alpha".into(),
+        body: "original resident document".into(),
+        embedding: None,
+        source_id: None,
+        metadata: BTreeMap::new(),
+    };
+    index
+        .apply_projection_delta_and_checkpoint(SearchProjectionDelta {
+            upserts: vec![initial],
+            source_graph_commit_epoch: Some(1),
+            ..Default::default()
+        })
+        .unwrap();
+
+    let before_selector = std::fs::read(path.join(out_of_core::OUT_OF_CORE_MANIFEST_FILE)).unwrap();
+    let before_freshness = index.projection_freshness();
+    assert_eq!(before_freshness.source_graph_commit_epoch, Some(1));
+    assert_eq!(before_freshness.durable_source_graph_commit_epoch, Some(1));
+
+    let blocked_delta = || SearchProjectionDelta {
+        upserts: vec![SearchProjectionRow {
+            kind: SearchProjectionKind::Memory,
+            external_id: "doc-b".into(),
+            title: "beta".into(),
+            body: "replacement document".into(),
+            embedding: None,
+            source_id: None,
+            metadata: BTreeMap::new(),
+        }],
+        deletes: vec!["memory:doc-a".into()],
+        source_graph_commit_epoch: Some(2),
+        ..Default::default()
+    };
+
+    // Hold the external publication lease so checkpointing cannot proceed.
+    let lease = out_of_core::SearchProjectionPublishLease::acquire(&path).unwrap();
+    let err = index
+        .apply_projection_delta_and_checkpoint(blocked_delta())
+        .unwrap_err();
+    assert!(matches!(err, HawDBError::ProjectionBusy), "{err:?}");
+
+    // Zero in-memory mutation, zero epoch advance, and zero on-disk head change.
+    assert!(index.document("memory:doc-a").is_some());
+    assert!(index.document("memory:doc-b").is_none());
+    #[cfg(feature = "full-text-search")]
+    {
+        let text_opts = || SearchQueryOptions {
+            limit: 10,
+            offset: 0,
+            rank_window: None,
+            fusion_weights: SearchFusionWeights::default(),
+            metadata_filters: BTreeMap::new(),
+            policy_epoch: None,
+        };
+        let hits_a = index
+            .search_with_options("original", None, SearchMode::Text, text_opts())
+            .unwrap();
+        assert_eq!(hits_a.total_hits, 1);
+        let hits_b = index
+            .search_with_options("replacement", None, SearchMode::Text, text_opts())
+            .unwrap();
+        assert_eq!(hits_b.total_hits, 0);
+    }
+    assert_eq!(index.projection_freshness(), before_freshness);
+    assert_eq!(
+        std::fs::read(path.join(out_of_core::OUT_OF_CORE_MANIFEST_FILE)).unwrap(),
+        before_selector
+    );
+
+    // Releasing the lease allows retrying the exact same delta cleanly.
+    drop(lease);
+    index
+        .apply_projection_delta_and_checkpoint(blocked_delta())
+        .unwrap();
+    assert!(index.document("memory:doc-a").is_none());
+    assert!(index.document("memory:doc-b").is_some());
+    let after_freshness = index.projection_freshness();
+    assert_eq!(after_freshness.source_graph_commit_epoch, Some(2));
+    assert_eq!(after_freshness.durable_source_graph_commit_epoch, Some(2));
+    drop(index);
+
+    let reopened = SearchIndex::open(&path).unwrap();
+    assert!(reopened.document("memory:doc-a").is_none());
+    assert!(reopened.document("memory:doc-b").is_some());
+    assert_eq!(
+        reopened.projection_freshness().source_graph_commit_epoch,
+        Some(2)
+    );
+    drop(reopened);
+    std::fs::remove_dir_all(path).unwrap();
+}
+
+#[test]
 fn projection_checkpoint_publishes_snapshot_file() {
     let path = unique_test_dir("search_snapshot_publish");
     {

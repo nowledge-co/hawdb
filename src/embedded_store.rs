@@ -1060,8 +1060,11 @@ impl EmbeddedStore {
     }
 
     /// Applies a projection delta and checkpoints it before acknowledging
-    /// success to the host. A checkpoint failure is returned to the caller,
-    /// leaving the host free to retry its idempotent batch.
+    /// success to the host. On a resident projection, the publication lease is
+    /// acquired before mutating in-memory state so [`HawDBError::ProjectionBusy`]
+    /// leaves search results, freshness, and disk state unchanged (#2150).
+    /// Other checkpoint failures are returned to the caller, leaving the host
+    /// free to retry its idempotent batch.
     ///
     /// A resident checkpoint rewrites the whole projection even for an empty
     /// delta. To move only the source epoch past graph commits the projection
@@ -1088,12 +1091,9 @@ impl EmbeddedStore {
             u64::try_from(search_projection_delta_bytes(&delta)).unwrap_or(u64::MAX)
         })?;
         let projection = require_search_projection_mut(&mut self.active_search_projection)?;
-        let mut report = projection.index_mut().apply_projection_delta(delta)?;
-        report.projection_cleanup = projection
-            .index()
-            .checkpoint_with_report()?
-            .projection_cleanup;
-        Ok(report)
+        projection
+            .index_mut()
+            .apply_projection_delta_and_checkpoint(delta)
     }
 
     /// Runs one search-projection generation cleanup pass with explicit

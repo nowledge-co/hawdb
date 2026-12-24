@@ -3388,6 +3388,29 @@ impl SearchIndex {
         self.checkpoint_with_lease(None)
     }
 
+    /// Acquires the publication lease before mutating the resident index so
+    /// lease contention ([`HawDBError::ProjectionBusy`]) fails cleanly without
+    /// leaving an uncheckpointed delta or advanced source epoch in memory
+    /// (#2150). Post-lease checkpoint failures leave the applied delta resident
+    /// so the caller can retry checkpointing or reopen the durable generation.
+    pub fn apply_projection_delta_and_checkpoint(
+        &mut self,
+        delta: SearchProjectionDelta,
+    ) -> Result<SearchProjectionDeltaReport> {
+        self.require_unregistered_publication()?;
+        self.vector_scoring
+            .validate(self.vector_index_descriptor.is_some())?;
+        let publication = match self.path.as_deref() {
+            Some(path) => Some(out_of_core::SearchProjectionPublishLease::acquire(path)?),
+            None => None,
+        };
+        let mut report = self.apply_projection_delta(delta)?;
+        report.projection_cleanup = self
+            .checkpoint_with_lease(publication.as_ref())?
+            .projection_cleanup;
+        Ok(report)
+    }
+
     fn checkpoint_with_lease(
         &self,
         publication: Option<&out_of_core::SearchProjectionPublishLease>,

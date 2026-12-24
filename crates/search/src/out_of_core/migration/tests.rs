@@ -4933,3 +4933,166 @@ fn compact_deduplicated_with_pending_mutation_runs_skips_rewrite_by_default() {
         .collect::<BTreeMap<_, _>>();
     assert_eq!(compacted_by_id, by_id);
 }
+
+#[cfg(unix)]
+#[test]
+fn graph_binding_verification_pins_captured_directory_inode_against_path_swap_and_symlinks() {
+    use crate::projection_ownership::{
+        read_graph_binding_in_directory, require_verified_graph_binding_in_directory,
+        GRAPH_BINDING_MARKER,
+    };
+    use hawdb_storage::file_descriptors::ProjectFileDescriptors;
+    use hawdb_storage::file_io::SourceDirectory;
+
+    let dir = TempDir::new("captured-graph-binding-swap");
+    let options = SearchOutOfCoreGenerationBuildOptions::default();
+    let mut writer = SearchOutOfCoreGenerationWriter::create(&dir.0, options)
+        .unwrap()
+        .with_storage_format(SearchOutOfCoreStorageFormat::CompactDeduplicated);
+    writer
+        .push(SearchDocument {
+            id: "doc:1".into(),
+            title: "t".into(),
+            content: "body".into(),
+            embedding: None,
+            metadata: BTreeMap::new(),
+        })
+        .unwrap();
+    writer.finish().unwrap();
+
+    let graph_dir = paired_graph_dir(&dir.0);
+    let graph_lease = std::sync::Arc::new(
+        hawdb_storage::ownership::DatabaseDirectoryLease::acquire(&graph_dir).unwrap(),
+    );
+    let ownership = StartupMigrationOwnership::from_database_lease(&graph_lease).unwrap();
+    let expected_owner = ownership.binding_identity().to_string();
+    crate::projection_ownership::record_graph_binding_if_absent(&dir.0, &expected_owner).unwrap();
+
+    // 1. Captured SourceDirectory rejects a symlink binding instead of following it.
+    let symlink_root = TempDir::new("captured-graph-binding-symlink");
+    let _ = std::fs::remove_file(symlink_root.0.join(GRAPH_BINDING_MARKER));
+    let real_binding = symlink_root.0.join("real_binding");
+    std::fs::write(
+        &real_binding,
+        format!("hawdb search projection graph binding v1\nowner {expected_owner}\n"),
+    )
+    .unwrap();
+    std::os::unix::fs::symlink(&real_binding, symlink_root.0.join(GRAPH_BINDING_MARKER)).unwrap();
+    let project_fds = ProjectFileDescriptors::acquire_component(&symlink_root.0, false).unwrap();
+    let captured = SourceDirectory::capture(&symlink_root.0, &project_fds.io_context()).unwrap();
+    assert!(read_graph_binding_in_directory(&captured, &symlink_root.0).is_err());
+    assert!(require_verified_graph_binding_in_directory(
+        &captured,
+        &symlink_root.0,
+        &expected_owner
+    )
+    .is_err());
+    drop(captured);
+    drop(project_fds);
+
+    // 2. Missing / corrupt / mismatched checks through captured SourceDirectory keep typed errors.
+    let edge_root = TempDir::new("captured-graph-binding-edges");
+    let _ = std::fs::remove_file(edge_root.0.join(GRAPH_BINDING_MARKER));
+    let edge_fds = ProjectFileDescriptors::acquire_component(&edge_root.0, false).unwrap();
+    let edge_dir = SourceDirectory::capture(&edge_root.0, &edge_fds.io_context()).unwrap();
+    assert_eq!(
+        read_graph_binding_in_directory(&edge_dir, &edge_root.0).unwrap(),
+        None
+    );
+    assert!(matches!(
+        require_verified_graph_binding_in_directory(&edge_dir, &edge_root.0, &expected_owner),
+        Err(HawDBError::Execution(_))
+    ));
+    std::fs::write(edge_root.0.join(GRAPH_BINDING_MARKER), "bad header\n").unwrap();
+    assert!(matches!(
+        require_verified_graph_binding_in_directory(&edge_dir, &edge_root.0, &expected_owner),
+        Err(HawDBError::SearchProjectionOwnershipMarkerCorrupt { ref marker, .. })
+            if marker == GRAPH_BINDING_MARKER
+    ));
+    std::fs::write(
+        edge_root.0.join(GRAPH_BINDING_MARKER),
+        "hawdb search projection graph binding v1\nowner branch:other:other\n",
+    )
+    .unwrap();
+    let mismatch =
+        require_verified_graph_binding_in_directory(&edge_dir, &edge_root.0, &expected_owner)
+            .unwrap_err();
+    assert!(
+        matches!(mismatch, HawDBError::Execution(ref msg) if msg.contains("branch:other:other")),
+        "{mismatch:?}"
+    );
+    drop(edge_dir);
+    drop(edge_fds);
+
+    // 3. Path swap after preflight: `execute` checks the locked captured inode,
+    //    NOT the newly substituted directory at the original pathname.
+    let migrate_opts =
+        SearchStorageMigrationOptions::new(SearchOutOfCoreStorageFormat::CompactDeduplicated, true);
+    let moved = dir.0.with_file_name(format!(
+        "{}-moved",
+        dir.0.file_name().unwrap().to_string_lossy()
+    ));
+    let plan = preflight_startup_storage_migration(
+        &dir.0,
+        SearchOutOfCoreConfig::default(),
+        crate::SearchAnalyzerLexicon::default(),
+        crate::SearchLexicalSourcePolicy::default(),
+        &migrate_opts,
+        StartupMigrationOwnership::from_database_lease(&graph_lease).unwrap(),
+    )
+    .unwrap();
+    assert!(!plan.needs_rewrite());
+
+    std::fs::rename(&dir.0, &moved).unwrap();
+    std::fs::create_dir(&dir.0).unwrap();
+    // Put a valid matching binding at the swapped path, while mutating the
+    // real captured inode to belong to an unrelated owner.
+    std::fs::write(
+        dir.0.join(GRAPH_BINDING_MARKER),
+        format!("hawdb search projection graph binding v1\nowner {expected_owner}\n"),
+    )
+    .unwrap();
+    std::fs::write(
+        moved.join(GRAPH_BINDING_MARKER),
+        "hawdb search projection graph binding v1\nowner branch:foreign:owner\n",
+    )
+    .unwrap();
+    let err = plan.execute().unwrap_err();
+    assert!(
+        matches!(err, HawDBError::Execution(ref msg) if msg.contains("branch:foreign:owner")),
+        "expected execute() to inspect captured inode instead of swapped path, got: {err:?}"
+    );
+
+    // Restore original directory at `dir.0` so TempDir drops cleanly.
+    std::fs::remove_dir_all(&dir.0).unwrap();
+    std::fs::rename(&moved, &dir.0).unwrap();
+    // Converse: swapped path carries a foreign binding while the captured inode
+    // stays bound to `expected_owner`; no-op execute succeeds on the locked inode.
+    std::fs::write(
+        dir.0.join(GRAPH_BINDING_MARKER),
+        format!("hawdb search projection graph binding v1\nowner {expected_owner}\n"),
+    )
+    .unwrap();
+    let plan2 = preflight_startup_storage_migration(
+        &dir.0,
+        SearchOutOfCoreConfig::default(),
+        crate::SearchAnalyzerLexicon::default(),
+        crate::SearchLexicalSourcePolicy::default(),
+        &migrate_opts,
+        StartupMigrationOwnership::from_database_lease(&graph_lease).unwrap(),
+    )
+    .unwrap();
+    assert!(!plan2.needs_rewrite());
+    std::fs::rename(&dir.0, &moved).unwrap();
+    std::fs::create_dir(&dir.0).unwrap();
+    std::fs::write(
+        dir.0.join(GRAPH_BINDING_MARKER),
+        "hawdb search projection graph binding v1\nowner branch:decoy:path\n",
+    )
+    .unwrap();
+    let (reopened, report) = plan2.execute().unwrap();
+    assert!(!report.migrated);
+    drop(reopened);
+    std::fs::remove_dir_all(&dir.0).unwrap();
+    std::fs::rename(&moved, &dir.0).unwrap();
+}
