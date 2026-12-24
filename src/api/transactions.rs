@@ -1616,10 +1616,22 @@ pub(super) fn map_transaction_append_error(
         | hawdb_storage::append_table::AppendTableError::Durability(message) => {
             HawDBError::StorageIntegrity(message)
         }
-        error @ (hawdb_storage::append_table::AppendTableError::Admission(_)
-        | hawdb_storage::append_table::AppendTableError::Schema(_)
-        | hawdb_storage::append_table::AppendTableError::Constraint(_)) => {
-            HawDBError::Execution(error.to_string())
+        error @ (hawdb_storage::append_table::AppendTableError::Schema(_)
+        | hawdb_storage::append_table::AppendTableError::Constraint(_)) => match error.kind() {
+            // A statement in an explicit transaction keeps the execution surface.
+            Some(kind) => HawDBError::relational(
+                kind,
+                hawdb_core::RelationalErrorSurface::Execution,
+                error.to_string(),
+            ),
+            None => HawDBError::Execution(error.to_string()),
+        },
+        error @ hawdb_storage::append_table::AppendTableError::Admission(_) => {
+            HawDBError::ResourceBudgetExceeded(Box::new(
+                error
+                    .admission_budget_error()
+                    .expect("admission variant produces budget error"),
+            ))
         }
     }
 }
@@ -2414,5 +2426,117 @@ pub(super) fn reject_transaction_control_parameters(
         Err(HawDBError::Semantic(format!(
             "{statement} does not accept parameters"
         )))
+    }
+}
+
+#[cfg(test)]
+mod append_error_tests {
+    use super::map_transaction_append_error;
+    use crate::{Database, HawDBError, Value};
+    use hawdb_core::{RelationalErrorSurface, ResourceBudgetKind};
+    use hawdb_storage::append_table::AppendTableError;
+
+    #[test]
+    fn transaction_append_errors_map_to_typed_variants() {
+        let constraint =
+            map_transaction_append_error(AppendTableError::Constraint("duplicate key".into()));
+        assert!(matches!(
+            constraint,
+            HawDBError::Constraint {
+                surface: RelationalErrorSurface::Execution,
+                ref message,
+            } if message == "append constraint violation: duplicate key"
+        ));
+        assert!(!constraint.is_retryable());
+
+        let schema = map_transaction_append_error(AppendTableError::Schema("wrong type".into()));
+        assert!(matches!(
+            schema,
+            HawDBError::Schema {
+                surface: RelationalErrorSurface::Execution,
+                ref message,
+            } if message == "append schema error: wrong type"
+        ));
+        assert!(!schema.is_retryable());
+
+        let admission = map_transaction_append_error(AppendTableError::Admission(
+            "transaction contains 5 payload bytes, exceeding max_payload_bytes 4".into(),
+        ));
+        assert!(matches!(
+            admission,
+            HawDBError::ResourceBudgetExceeded(ref budget)
+                if !budget.retryable
+                    && budget.resource == ResourceBudgetKind::MemoryBytes
+                    && budget.message == "append admission failed: transaction contains 5 payload bytes, exceeding max_payload_bytes 4"
+        ));
+    }
+
+    #[test]
+    fn strict_append_sql_refusals_preserve_typed_errors_across_autocommit_and_tx() {
+        const CREATE: &str =
+            "CREATE TABLE obs_events (stream_id TEXT NOT NULL, sequence BIGINT NOT NULL, payload TEXT NOT NULL) \
+             WITH (storage_mode = 'strict_append', partition_key = 'stream_id', order_key = 'sequence')";
+        const INSERT: &str =
+            "INSERT INTO obs_events (stream_id, sequence, payload) VALUES ($1, $2, $3)";
+
+        for autocommit in [true, false] {
+            let mut db = Database::new();
+            db.query_sql(CREATE).unwrap();
+            db.query_sql_with_params(
+                INSERT,
+                &[
+                    Value::String("s1".into()),
+                    Value::Int(1),
+                    Value::String("first".into()),
+                ],
+            )
+            .unwrap();
+
+            // Strict append SQL routes result-bearing INSERT through the
+            // transaction staging path even in autocommit mode (see
+            // `src/api/observability.rs`), so both surfaces report Execution.
+            let expected_surface = RelationalErrorSurface::Execution;
+            let run = |db: &mut Database, params: &[Value]| {
+                if autocommit {
+                    db.query_sql_with_params(INSERT, params).unwrap_err()
+                } else {
+                    let mut tx = db.begin_transaction().unwrap();
+                    let err = tx.query_sql_with_params(INSERT, params).unwrap_err();
+                    tx.rollback();
+                    err
+                }
+            };
+
+            let dup = run(
+                &mut db,
+                &[
+                    Value::String("s1".into()),
+                    Value::Int(1),
+                    Value::String("dup".into()),
+                ],
+            );
+            assert!(
+                matches!(dup, HawDBError::Constraint { surface, .. } if surface == expected_surface),
+                "autocommit={autocommit} dup={dup:?}"
+            );
+
+            let not_null = run(
+                &mut db,
+                &[Value::String("s1".into()), Value::Int(2), Value::Null],
+            );
+            assert!(
+                matches!(not_null, HawDBError::Constraint { surface, .. } if surface == expected_surface),
+                "autocommit={autocommit} not_null={not_null:?}"
+            );
+
+            let wrong_type = run(
+                &mut db,
+                &[Value::String("s1".into()), Value::Int(3), Value::Int(99)],
+            );
+            assert!(
+                matches!(wrong_type, HawDBError::Schema { surface, .. } if surface == expected_surface),
+                "autocommit={autocommit} wrong_type={wrong_type:?}"
+            );
+        }
     }
 }

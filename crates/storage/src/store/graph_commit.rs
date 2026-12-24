@@ -4555,6 +4555,13 @@ fn map_append_staging_error(error: hawdb_storage::append_table::AppendTableError
             watermark,
             requested,
         },
+        error @ hawdb_storage::append_table::AppendTableError::Admission(_) => {
+            HawDBError::ResourceBudgetExceeded(Box::new(
+                error
+                    .admission_budget_error()
+                    .expect("admission variant produces budget error"),
+            ))
+        }
         error => HawDBError::from_storage_error(error),
     }
 }
@@ -5220,6 +5227,43 @@ mod tests {
                 watermark: i64::MAX,
                 requested: 1,
             } if table == "events"
+        ));
+    }
+
+    #[test]
+    fn append_constraint_schema_and_admission_errors_remain_typed_on_autocommit() {
+        use hawdb_storage::append_table::AppendTableError;
+
+        let constraint =
+            map_append_staging_error(AppendTableError::Constraint("duplicate key".into()));
+        assert!(matches!(
+            constraint,
+            HawDBError::Constraint {
+                surface: hawdb_core::RelationalErrorSurface::Storage,
+                ref message,
+            } if message == "append constraint violation: duplicate key"
+        ));
+        assert!(!constraint.is_retryable());
+
+        let schema = map_append_staging_error(AppendTableError::Schema("wrong type".into()));
+        assert!(matches!(
+            schema,
+            HawDBError::Schema {
+                surface: hawdb_core::RelationalErrorSurface::Storage,
+                ref message,
+            } if message == "append schema error: wrong type"
+        ));
+        assert!(!schema.is_retryable());
+
+        let admission = map_append_staging_error(AppendTableError::Admission(
+            "transaction contains 5 rows, exceeding max_rows 4".into(),
+        ));
+        assert!(matches!(
+            admission,
+            HawDBError::ResourceBudgetExceeded(ref budget)
+                if !budget.retryable
+                    && budget.resource == hawdb_core::ResourceBudgetKind::WorkUnits
+                    && budget.message == "append admission failed: transaction contains 5 rows, exceeding max_rows 4"
         ));
     }
 }

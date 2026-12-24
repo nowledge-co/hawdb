@@ -565,6 +565,42 @@ def test_relational_refusals_gain_integrity_and_data_errors(
     assert ids(connection) == [1, 4]
 
 
+@pytest.mark.parametrize("autocommit", [True, False], ids=["autocommit", "transaction"])
+@pytest.mark.parametrize(
+    "parameters,kind,pep",
+    [
+        (["s1", 1, "again"], "constraint", dbapi.IntegrityError),
+        (["s1", 2, None], "constraint", dbapi.IntegrityError),
+        (["s1", 3, 3], "schema", dbapi.DataError),
+    ],
+    ids=["duplicate order key", "not null", "wrong type"],
+)
+def test_append_table_refusals_gain_integrity_and_data_errors(
+    connect, autocommit, parameters, kind, pep
+):
+    connection = connect(autocommit=autocommit)
+    cursor = connection.cursor()
+    cursor.execute(
+        "CREATE TABLE events ("
+        "stream_id TEXT NOT NULL, sequence BIGINT NOT NULL, payload TEXT NOT NULL"
+        ") WITH (storage_mode = 'strict_append', partition_key = 'stream_id', "
+        "order_key = 'sequence')"
+    )
+    insert = "INSERT INTO events (stream_id, sequence, payload) VALUES ($1, $2, $3)"
+    cursor.execute(insert, ["s1", 1, "one"])
+    connection.commit()
+    # Strict append INSERT stages through the transaction path in both modes.
+    native = hawdb.exceptions.ExecutionError
+    with pytest.raises(pep) as caught:
+        cursor.execute(insert, parameters)
+    error = caught.value
+    assert type(error.__context__) is native
+    assert isinstance(error, native)
+    assert (error.kind, error.retryable) == (kind, False)
+    assert pep249_classes(error) == [dbapi.DatabaseError, pep]
+    assert not isinstance(error, hawdb.exceptions.IntegrityError)
+
+
 @pytest.mark.parametrize("native", [hawdb.exceptions.StorageError,
                                     hawdb.exceptions.ExecutionError])
 def test_only_relational_kinds_pick_integrity_and_data_errors(native):
