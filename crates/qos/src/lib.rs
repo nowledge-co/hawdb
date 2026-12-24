@@ -86,6 +86,7 @@ pub use hawdb_core::{
     RuntimeCancellationReason, RuntimeCancellationToken, RuntimeIoWaveController,
     RuntimeIoWaveError, RuntimeIoWavePermit, RuntimeIoWaveTryAcquire, RuntimeTaskContext,
 };
+pub use host_memory::maybe_trim_process_heap;
 pub use process_memory::{
     ProcessMemoryCapabilities, ProcessMemoryPolicy, ProcessMemoryPolicyConfig,
     ProcessMemoryPolicySnapshot, ProcessMemoryProfile, ProcessMemorySnapshot,

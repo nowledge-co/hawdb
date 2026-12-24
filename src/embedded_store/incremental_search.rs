@@ -1468,6 +1468,10 @@ impl EmbeddedStoreHandle {
         drop(reader);
         controller.clear_slot();
         drop(controller);
+        if result.as_ref().is_ok_and(|r| r.compaction().is_some()) {
+            // Return freed glibc arena pages after compaction completes (#2579).
+            hawdb_qos::maybe_trim_process_heap(true);
+        }
         // Publication may have completed even if its response was lost. Refresh
         // on execution errors too; never infer rollback from an error alone.
         match self.write_store_with_task(&lock_task) {
@@ -2179,6 +2183,8 @@ impl EmbeddedStore {
                     if micro_compact {
                         self.maybe_micro_compact_incremental_search(permit, caller);
                     }
+                    // Release transient flush/mutation arena pages back to the OS (#2579).
+                    hawdb_qos::maybe_trim_process_heap(false);
                     return Ok(report);
                 }
                 Err(HawDBError::TransactionConflict { ref key, .. })
@@ -2276,7 +2282,9 @@ impl EmbeddedStore {
             // best-effort so the served reader stays aligned with disk.
             let _ = self.refresh_incremental_search_reader();
             match compacted {
-                Ok(Some(_)) => {}
+                Ok(Some(_)) => {
+                    hawdb_qos::maybe_trim_process_heap(true);
+                }
                 Ok(None) | Err(_) => return,
             }
         }

@@ -460,6 +460,67 @@ fn freebsd_sample_memory(page_size_bytes: u64) -> Result<HostMemorySample, HostM
     })
 }
 
+/// Minimum interval between opportunistic glibc arena trims so burst writes
+/// cannot serialize allocator arenas on every small delta (#2579).
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+const ALLOCATOR_TRIM_MIN_INTERVAL: std::time::Duration = std::time::Duration::from_millis(250);
+
+/// Best-effort return of freed glibc arena pages back to the OS on Linux gnu
+/// (#2579).
+///
+/// Under glibc, dynamic `M_MMAP_THRESHOLD` growth (up to 32 MiB on x86-64)
+/// keeps freed transient flush/compaction buffers inside arenas (`fordblks`),
+/// leaving `RssAnon` stepped even though live heap usage (`uordblks`) returned
+/// to baseline. Rate-limited to once per 250 ms unless `force` is set.
+/// No-op on non-glibc targets and safe when a host replaces the global Rust
+/// allocator.
+#[cfg_attr(
+    all(target_os = "linux", target_env = "gnu"),
+    expect(
+        unsafe_code,
+        reason = "glibc malloc_trim releases free arena pages (#2579)"
+    )
+)]
+pub fn maybe_trim_process_heap(force: bool) -> bool {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        use std::sync::OnceLock;
+
+        static ORIGIN: OnceLock<hawdb_core::time::Instant> = OnceLock::new();
+        static LAST_TRIM_NANOS: AtomicU64 = AtomicU64::new(0);
+
+        let origin = ORIGIN.get_or_init(hawdb_core::time::Instant::now);
+        // Reserve non-zero nanoseconds so 0 unambiguously means "never trimmed".
+        let now_nanos = u64::try_from(origin.elapsed().as_nanos())
+            .unwrap_or(u64::MAX)
+            .max(1);
+        let min_gap = u64::try_from(ALLOCATOR_TRIM_MIN_INTERVAL.as_nanos()).unwrap_or(u64::MAX);
+        if force {
+            LAST_TRIM_NANOS.store(now_nanos, Ordering::Release);
+        } else {
+            let last = LAST_TRIM_NANOS.load(Ordering::Acquire);
+            if last != 0 && now_nanos.saturating_sub(last) < min_gap {
+                return false;
+            }
+            if LAST_TRIM_NANOS
+                .compare_exchange(last, now_nanos, Ordering::AcqRel, Ordering::Acquire)
+                .is_err()
+            {
+                return false;
+            }
+        }
+        // SAFETY: malloc_trim(0) has no pointer arguments and safely asks glibc
+        // to release free whole pages from its arenas back to the kernel.
+        unsafe { libc::malloc_trim(0) != 0 }
+    }
+    #[cfg(not(all(target_os = "linux", target_env = "gnu")))]
+    {
+        let _ = force;
+        false
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -518,5 +579,13 @@ mod tests {
         assert_eq!(first.total_bytes, second.total_bytes);
         assert!(first.available_bytes <= first.total_bytes);
         assert!(second.available_bytes <= second.total_bytes);
+    }
+
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    #[test]
+    fn maybe_trim_process_heap_runs_and_rate_limits() {
+        // Force one trim, then confirm an immediate non-forced call is rate-limited.
+        let _ = maybe_trim_process_heap(true);
+        assert!(!maybe_trim_process_heap(false));
     }
 }
