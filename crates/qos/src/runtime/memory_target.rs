@@ -102,6 +102,11 @@ impl RuntimeMemoryTarget for GovernorMemoryTarget {
                 hook();
             }
         }
+        if shift >= 1 {
+            // Reclaim retained glibc arena pages under Elevated/Critical memory
+            // pressure before throttling foreground writes and compaction (#2579).
+            crate::maybe_trim_process_heap(false);
+        }
         hard_limit >> shift
     }
 }
