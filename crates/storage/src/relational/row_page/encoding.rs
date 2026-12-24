@@ -141,7 +141,12 @@ pub(super) struct ChargedWork<'a> {
     work: &'a CheckpointWorkContext,
     scratch: std::cell::RefCell<crate::background::CheckpointMemoryCharge>,
     output: std::cell::RefCell<crate::background::CheckpointMemoryCharge>,
-    scratch_bytes: std::cell::Cell<usize>,
+    /// Live page-level scratch buffers (`slots`, `key_payload`, `row_payload`,
+    /// bounds, current key/row).
+    page_scratch_bytes: std::cell::Cell<usize>,
+    /// Transient buffers allocated inside the current `encode_row` call; reset
+    /// whenever page-level `reserve_scratch` runs after a row finishes.
+    row_scratch_bytes: std::cell::Cell<usize>,
 }
 
 impl<'a> ChargedWork<'a> {
@@ -157,12 +162,23 @@ impl<'a> ChargedWork<'a> {
                 work,
                 max_page_bytes,
             )),
-            scratch_bytes: std::cell::Cell::new(0),
+            page_scratch_bytes: std::cell::Cell::new(0),
+            row_scratch_bytes: std::cell::Cell::new(0),
         }
     }
 
     pub(super) fn into_output_charge(self) -> crate::background::CheckpointMemoryCharge {
         self.output.into_inner()
+    }
+
+    fn reserve_row_buffer(&self, bytes: usize) -> Result<(), RelationalRowPageError> {
+        let next_row = self.row_scratch_bytes.get().saturating_add(bytes);
+        self.scratch
+            .borrow_mut()
+            .charge_to(self.page_scratch_bytes.get().saturating_add(next_row))
+            .map_err(checkpoint::work_error)?;
+        self.row_scratch_bytes.set(next_row);
+        Ok(())
     }
 }
 
@@ -199,7 +215,7 @@ impl EncodeWork for ChargedWork<'_> {
             .ok_or_else(|| {
                 RelationalRowPageError::Admission("scratch buffer length overflow".to_string())
             })?;
-        self.reserve_scratch(self.scratch_bytes.get().saturating_add(bytes))?;
+        self.reserve_row_buffer(bytes)?;
         Ok(Vec::with_capacity(capacity))
     }
     fn output_vector_capacity<T>(&self, capacity: usize) -> Result<Vec<T>, RelationalRowPageError> {
@@ -208,16 +224,16 @@ impl EncodeWork for ChargedWork<'_> {
             .ok_or_else(|| {
                 RelationalRowPageError::Admission("encoded buffer length overflow".to_string())
             })?;
-        self.reserve_scratch(self.scratch_bytes.get().saturating_add(bytes))?;
+        self.reserve_row_buffer(bytes)?;
         Ok(Vec::with_capacity(capacity))
     }
     fn reserve_scratch(&self, bytes: usize) -> Result<(), RelationalRowPageError> {
+        self.page_scratch_bytes.set(bytes);
+        self.row_scratch_bytes.set(0);
         self.scratch
             .borrow_mut()
             .charge_to(bytes)
-            .map_err(checkpoint::work_error)?;
-        self.scratch_bytes.set(self.scratch_bytes.get().max(bytes));
-        Ok(())
+            .map_err(checkpoint::work_error)
     }
     fn reserve_output(&self, bytes: usize) -> Result<(), RelationalRowPageError> {
         self.output
