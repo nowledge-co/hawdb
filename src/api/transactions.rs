@@ -2372,7 +2372,7 @@ impl DatabaseSession<'_> {
             query_runtime::QueryExecutionOptions::for_bounded_read(self.row_limit(), None, None);
         let inner_statement_kind = statement_kind(statement_body(&explain.statement));
         if explain.analyze {
-            if executor::is_mutation_plan(&optimized.physical_plan)? {
+            if executor::requires_write_access(&optimized.physical_plan) {
                 return Err(HawDBError::Execution(
                     "EXPLAIN ANALYZE only supports read queries".to_string(),
                 ));
