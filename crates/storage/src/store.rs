@@ -4080,10 +4080,80 @@ fn projected_graph_from_definition(
     .expect("unlimited checkpoint projection is admitted")
 }
 
+#[cfg(test)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub(super) struct UniqueValidationCounts {
+    pub(super) index_probes: u64,
+    pub(super) full_scans: u64,
+}
+
+#[cfg(test)]
+thread_local! {
+    static UNIQUE_VALIDATION_COUNTS: std::cell::Cell<UniqueValidationCounts> =
+        const { std::cell::Cell::new(UniqueValidationCounts { index_probes: 0, full_scans: 0 }) };
+}
+
+#[cfg(test)]
+pub(super) fn reset_unique_validation_counts() {
+    UNIQUE_VALIDATION_COUNTS.with(|counts| counts.set(UniqueValidationCounts::default()));
+}
+
+#[cfg(test)]
+pub(super) fn unique_validation_counts() -> UniqueValidationCounts {
+    UNIQUE_VALIDATION_COUNTS.with(std::cell::Cell::get)
+}
+
+#[cfg(test)]
+fn record_unique_index_probe() {
+    UNIQUE_VALIDATION_COUNTS.with(|counts| {
+        let mut current = counts.get();
+        current.index_probes += 1;
+        counts.set(current);
+    });
+}
+
+#[cfg(test)]
+fn record_unique_full_scan() {
+    UNIQUE_VALIDATION_COUNTS.with(|counts| {
+        let mut current = counts.get();
+        current.full_scans += 1;
+        counts.set(current);
+    });
+}
+
+#[derive(Debug, Default)]
+struct OutOfCoreUniqueChangeHints {
+    created_nodes: BTreeSet<NodeId>,
+    before_node_properties: BTreeMap<NodeId, BTreeMap<String, Option<Value>>>,
+    created_relationships: BTreeSet<RelId>,
+    before_relationship_properties: BTreeMap<RelId, BTreeMap<String, Option<Value>>>,
+}
+
+impl OutOfCoreUniqueChangeHints {
+    fn node_needs_check(&self, id: NodeId, property: &str, value: &Value) -> bool {
+        self.created_nodes.contains(&id)
+            || self
+                .before_node_properties
+                .get(&id)
+                .and_then(|props| props.get(property))
+                .is_some_and(|before| before.as_ref() != Some(value))
+    }
+
+    fn relationship_needs_check(&self, id: RelId, property: &str, value: &Value) -> bool {
+        self.created_relationships.contains(&id)
+            || self
+                .before_relationship_properties
+                .get(&id)
+                .and_then(|props| props.get(property))
+                .is_some_and(|before| before.as_ref() != Some(value))
+    }
+}
+
 fn validate_changed_node_uniqueness(
     store: &GraphStore,
     catalog: &Catalog,
     changes: &BTreeMap<NodeId, Option<NodeRecord>>,
+    hints: &OutOfCoreUniqueChangeHints,
 ) -> Result<()> {
     let cold_projection = store
         .canonical_base
@@ -4093,6 +4163,11 @@ fn validate_changed_node_uniqueness(
         let crate::schema::ConstraintSubject::Node(label_id) = constraint.subject else {
             continue;
         };
+        // Track every touched holder in `seen_values` so a same-transaction
+        // conflict against an untouched-property holder is still caught when
+        // the index/scan skips `changes`, but only probe/scan values that were
+        // newly created or whose constrained property actually changed (#2018).
+        let mut seen_values = BTreeMap::<&Value, NodeId>::new();
         let mut changed_values = BTreeMap::<&Value, NodeId>::new();
         for node in changes.values().flatten() {
             if !node.labels.contains(&label_id) {
@@ -4104,12 +4179,15 @@ fn validate_changed_node_uniqueness(
             if value == &Value::Null {
                 continue;
             }
-            if let Some(previous) = changed_values.insert(value, node.id) {
+            if let Some(previous) = seen_values.insert(value, node.id) {
                 let label = catalog.label_name(label_id).unwrap_or("<unknown>");
                 return Err(HawDBError::Storage(format!(
                     "unique constraint violation on :{label}({}) for nodes {} and {}",
                     constraint.property, previous.0, node.id.0
                 )));
+            }
+            if hints.node_needs_check(node.id, &constraint.property, value) {
+                changed_values.insert(value, node.id);
             }
         }
         if changed_values.is_empty() {
@@ -4128,6 +4206,8 @@ fn validate_changed_node_uniqueness(
         if resident_indexed && cold_indexed {
             let mut first_violation: Option<(NodeId, NodeId)> = None;
             for (value, changed_id) in &changed_values {
+                #[cfg(test)]
+                record_unique_index_probe();
                 let key = (label_id, constraint.property.clone(), (*value).clone());
                 if let Some(posting) = store.property_index.get(&key) {
                     for existing_id in posting.iter() {
@@ -4188,6 +4268,8 @@ fn validate_changed_node_uniqueness(
                 )));
             }
         } else {
+            #[cfg(test)]
+            record_unique_full_scan();
             let mut violation: Option<(NodeId, NodeId)> = None;
             store.visit_nodes_owned(Some(label_id), |node| {
                 if changes.contains_key(&node.id) {
@@ -4219,6 +4301,7 @@ fn validate_changed_relationship_uniqueness(
     store: &GraphStore,
     catalog: &Catalog,
     changes: &BTreeMap<RelId, Option<RelRecord>>,
+    hints: &OutOfCoreUniqueChangeHints,
 ) -> Result<()> {
     let cold_projection = store
         .canonical_base
@@ -4228,6 +4311,7 @@ fn validate_changed_relationship_uniqueness(
         let crate::schema::ConstraintSubject::Relationship(rel_type_id) = constraint.subject else {
             continue;
         };
+        let mut seen_values = BTreeMap::<&Value, RelId>::new();
         let mut changed_values = BTreeMap::<&Value, RelId>::new();
         for relationship in changes.values().flatten() {
             if relationship.rel_type != rel_type_id {
@@ -4239,12 +4323,15 @@ fn validate_changed_relationship_uniqueness(
             if value == &Value::Null {
                 continue;
             }
-            if let Some(previous) = changed_values.insert(value, relationship.id) {
+            if let Some(previous) = seen_values.insert(value, relationship.id) {
                 let rel_type = catalog.rel_type_name(rel_type_id).unwrap_or("<unknown>");
                 return Err(HawDBError::Storage(format!(
                     "relationship unique constraint violation on :{rel_type}({}) for relationships {} and {}",
                     constraint.property, previous.0, relationship.id.0
                 )));
+            }
+            if hints.relationship_needs_check(relationship.id, &constraint.property, value) {
+                changed_values.insert(value, relationship.id);
             }
         }
         if changed_values.is_empty() {
@@ -4262,6 +4349,8 @@ fn validate_changed_relationship_uniqueness(
         if cold_indexed {
             let mut first_violation: Option<(RelId, RelId)> = None;
             for (value, changed_id) in &changed_values {
+                #[cfg(test)]
+                record_unique_index_probe();
                 let key = (rel_type_id, constraint.property.clone(), (*value).clone());
                 if let Some(posting) = store.relationship_property_index.get(&key) {
                     for existing_id in posting.iter() {
@@ -4328,6 +4417,8 @@ fn validate_changed_relationship_uniqueness(
                 )));
             }
         } else {
+            #[cfg(test)]
+            record_unique_full_scan();
             let mut violation: Option<(RelId, RelId)> = None;
             store.visit_relationships_owned(Some(rel_type_id), |relationship| {
                 if changes.contains_key(&relationship.id) {
