@@ -946,6 +946,7 @@ pub(super) fn plan_predicate(
                 variable: variable.clone(),
                 values,
             }),
+            Value::Null => Ok(null_in_predicate()),
             value => Err(HawDBError::Semantic(format!(
                 "IN predicate requires a list value, got {value:?}"
             ))),
@@ -1022,6 +1023,10 @@ pub(super) fn plan_predicate(
                     expression: plan_scalar_expression(scope, expression, parameters)?,
                     values,
                 }),
+                Value::Null => {
+                    let _ = plan_scalar_expression(scope, expression, parameters)?;
+                    Ok(null_in_predicate())
+                }
                 value => Err(HawDBError::Semantic(format!(
                     "IN predicate requires a list value, got {value:?}"
                 ))),
@@ -1148,10 +1153,22 @@ pub(super) fn plan_predicate(
                 property: property.clone(),
                 values,
             }),
+            Value::Null => Ok(null_in_predicate()),
             value => Err(HawDBError::Semantic(format!(
                 "IN predicate requires a list value, got {value:?}"
             ))),
         },
+    }
+}
+
+pub(super) fn null_in_predicate() -> Predicate {
+    // Cypher three-valued logic: `x IN NULL` evaluates to NULL (Unknown),
+    // which filters out under WHERE, stays NULL under NOT, and yields TRUE
+    // under `OR true`. Reusing `NULL = NULL` preserves these exact semantics
+    // without introducing a new Predicate variant.
+    Predicate::ExpressionEq {
+        expression: ProjectionExpression::Literal(Value::Null),
+        value: ProjectionExpression::Literal(Value::Null),
     }
 }
 

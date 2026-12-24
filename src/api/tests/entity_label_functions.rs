@@ -242,18 +242,17 @@ fn label_filters_in_where_and_with() {
             )
             .is_empty());
         }
-        // A NULL list parameter is refused at binding, as for a property.
+        // A NULL list parameter evaluates to NULL (filtered out) under Cypher
+        // three-valued logic (#1689).
         for query in [
             "MATCH (b) WHERE label(b) IN $labels RETURN b.id AS id",
             "MATCH (b) WHERE b.id IN $labels RETURN b.id AS id",
+            "MATCH (b) WHERE NOT (label(b) IN $labels) RETURN b.id AS id",
+            "MATCH (b) WHERE NOT (b.id IN $labels) RETURN b.id AS id",
         ] {
-            let error = db
-                .query_with_params(query, &params(&[("labels", Value::Null)]))
-                .unwrap_err()
-                .to_string();
             assert!(
-                error.contains("IN predicate requires a list value, got Null"),
-                "{query}: {error}"
+                table(db, query, &params(&[("labels", Value::Null)])).is_empty(),
+                "{query}"
             );
         }
         // Mixed with an id filter, as Mem's identity reads use it.
