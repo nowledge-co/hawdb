@@ -225,8 +225,9 @@ pub use hawdb_readiness::slow_query::{
 pub use hawdb_readiness::{ReadinessAreaMap, ReadinessAreaSummary};
 
 pub use incremental_search::{
-    IncrementalSearchMaintenanceOptions, SearchMaintenanceAdmission, SearchMaintenancePriority,
-    SearchProjectionBatchPublishOptions, SearchProjectionCheckpoint, SearchProjectionDurability,
+    IncrementalSearchMaintenanceOptions, SearchMaintenanceAdmission, SearchMaintenancePermit,
+    SearchMaintenancePriority, SearchProjectionBatchPublishOptions, SearchProjectionCheckpoint,
+    SearchProjectionDurability,
 };
 pub use registered_search::{
     DefinedSearchProjectionConsumer, PreparedSearchProjectionConsumerUpdate,

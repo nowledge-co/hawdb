@@ -1625,6 +1625,7 @@ impl EmbeddedStoreHandle {
 /// floor memory owner. Keeping `_work` alive for the full operation lets
 /// post-admission working/retained charges draw on the reserved floor rather
 /// than failing behind concurrent readers.
+#[derive(Debug)]
 pub(super) struct SearchProjectionMaintenanceAdmission {
     // Drop the execution permit before closing the maintenance work owner.
     permit: Option<std::sync::Arc<RuntimePermit>>,
@@ -1642,6 +1643,105 @@ impl SearchProjectionMaintenanceAdmission {
     fn into_work(mut self) -> hawdb_qos::RuntimeMaintenanceWork {
         self.permit.take();
         self.work
+    }
+}
+
+/// Opaque, `#[must_use]` token owning a pre-admitted search maintenance
+/// governor permit, its task context (deadline/cancellation), the handle it
+/// was admitted against, and the admitted input byte budget (#2148).
+///
+/// Dropping the permit releases the governor slot and working-memory floor
+/// without applying any delta or catch-up.
+#[must_use = "dropping a SearchMaintenancePermit releases the admitted slot"]
+#[derive(Debug)]
+pub struct SearchMaintenancePermit {
+    owner: std::sync::Weak<crate::DatabasePublicationOwner<EmbeddedStore>>,
+    maintenance: SearchProjectionMaintenanceAdmission,
+    task: RuntimeTaskContext,
+    priority: RuntimeWorkPriority,
+    admitted_input_bytes: usize,
+    label: &'static str,
+}
+
+impl SearchMaintenancePermit {
+    pub(super) fn new(
+        owner: &Arc<crate::DatabasePublicationOwner<EmbeddedStore>>,
+        maintenance: SearchProjectionMaintenanceAdmission,
+        task: RuntimeTaskContext,
+        priority: RuntimeWorkPriority,
+        admitted_input_bytes: usize,
+        label: &'static str,
+    ) -> Self {
+        Self {
+            owner: Arc::downgrade(owner),
+            maintenance,
+            task,
+            priority,
+            admitted_input_bytes,
+            label,
+        }
+    }
+
+    /// Input byte budget admitted when this permit was issued.
+    pub fn admitted_input_bytes(&self) -> usize {
+        self.admitted_input_bytes
+    }
+
+    /// Admission pool priority this permit holds.
+    pub fn priority(&self) -> SearchMaintenancePriority {
+        match self.priority {
+            RuntimeWorkPriority::Foreground => SearchMaintenancePriority::Foreground,
+            RuntimeWorkPriority::Background => SearchMaintenancePriority::Background,
+        }
+    }
+
+    pub(super) fn task(&self) -> &RuntimeTaskContext {
+        &self.task
+    }
+
+    pub(super) fn work_priority(&self) -> RuntimeWorkPriority {
+        self.priority
+    }
+
+    pub(super) fn execution_permit(&self) -> Arc<RuntimePermit> {
+        self.maintenance.permit()
+    }
+
+    pub(super) fn validate(
+        &self,
+        owner: &Arc<crate::DatabasePublicationOwner<EmbeddedStore>>,
+        expected_label: &'static str,
+        input_bytes: usize,
+    ) -> Result<()> {
+        if !std::sync::Weak::ptr_eq(&self.owner, &Arc::downgrade(owner)) {
+            return Err(HawDBError::Semantic(
+                "search maintenance permit belongs to a different EmbeddedStoreHandle".into(),
+            ));
+        }
+        if self.label != expected_label {
+            return Err(HawDBError::Semantic(format!(
+                "search maintenance permit was admitted for '{}' and cannot be used for '{expected_label}'",
+                self.label
+            )));
+        }
+        if input_bytes > self.admitted_input_bytes {
+            return Err(HawDBError::from(hawdb_core::ResourceBudgetError {
+                resource: hawdb_core::ResourceBudgetKind::MemoryBytes,
+                scope: hawdb_core::ResourceBudgetScope::Operator,
+                owner: "search_maintenance_permit".into(),
+                memory_class: None,
+                requested: u64::try_from(input_bytes).unwrap_or(u64::MAX),
+                used: 0,
+                budget: u64::try_from(self.admitted_input_bytes).unwrap_or(u64::MAX),
+                budget_option: "admit_search_projection_maintenance(input_bytes)",
+                message: format!(
+                    "search maintenance input ({input_bytes} bytes) exceeds admitted permit budget ({} bytes)",
+                    self.admitted_input_bytes
+                ),
+                retryable: false,
+            }));
+        }
+        Ok(())
     }
 }
 
