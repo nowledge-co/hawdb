@@ -70,12 +70,20 @@ impl std::error::Error for ProjectionConsumerCatchUpError {
 }
 impl From<SearchProjectionConsumerError> for ProjectionConsumerCatchUpError {
     fn from(error: SearchProjectionConsumerError) -> Self {
-        Self::Consumer(error)
+        match error {
+            SearchProjectionConsumerError::Database(HawDBError::RuntimeTaskStopped(reason)) => {
+                Self::Stopped(reason)
+            }
+            other => Self::Consumer(other),
+        }
     }
 }
 impl From<HawDBError> for ProjectionConsumerCatchUpError {
     fn from(error: HawDBError) -> Self {
-        Self::Consumer(error.into())
+        match error {
+            HawDBError::RuntimeTaskStopped(reason) => Self::Stopped(reason),
+            other => Self::Consumer(other.into()),
+        }
     }
 }
 impl From<ProjectionFeedError> for ProjectionConsumerCatchUpError {
@@ -244,6 +252,19 @@ impl Database {
     /// Declare enumeration domains before delta hydration so tracked queries
     /// can use their proven label/table scopes instead of unrelated physical IDs.
     pub fn begin_search_projection_consumer_catch_up_in<'consumer>(
+        &mut self,
+        consumer: &'consumer SearchProjectionConsumer,
+        config: ProjectionConsumerCatchUpConfig,
+        mapper: ProjectionMappingFunction,
+        scope: crate::ProjectionSourceScope,
+    ) -> CatchUpResult<ProjectionConsumerStagingSession<'consumer>> {
+        let task = config.task.clone();
+        hawdb_storage::branch_project::with_catalog_lock_wait(Some(&task), || {
+            self.begin_search_projection_consumer_catch_up_in_scope(consumer, config, mapper, scope)
+        })
+    }
+
+    fn begin_search_projection_consumer_catch_up_in_scope<'consumer>(
         &mut self,
         consumer: &'consumer SearchProjectionConsumer,
         config: ProjectionConsumerCatchUpConfig,
