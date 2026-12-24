@@ -207,7 +207,7 @@ impl<S> DatabasePublicationOwner<S> {
     }
 
     pub(crate) fn write(&self) -> Result<DatabasePublicationWriteGuard<'_, S>> {
-        self.write_inner(None)
+        self.write_inner(None, None)
     }
 
     /// Like [`Self::write`], but participates in the FIFO admission queue
@@ -216,13 +216,33 @@ impl<S> DatabasePublicationOwner<S> {
         &self,
         task: &hawdb_core::RuntimeTaskContext,
     ) -> Result<DatabasePublicationWriteGuard<'_, S>> {
-        self.write_inner(Some(task))
+        self.write_inner(Some(task), None)
+    }
+
+    /// Acquires the write lock like [`Self::write_with_task`], returning
+    /// `Ok(None)` if `deadline` passes before the lock is granted (#2145).
+    pub(crate) fn write_with_task_and_deadline(
+        &self,
+        task: &hawdb_core::RuntimeTaskContext,
+        deadline: Instant,
+    ) -> Result<Option<DatabasePublicationWriteGuard<'_, S>>> {
+        self.write_inner_opt(Some(task), Some(deadline))
     }
 
     fn write_inner(
         &self,
         task: Option<&hawdb_core::RuntimeTaskContext>,
+        deadline: Option<Instant>,
     ) -> Result<DatabasePublicationWriteGuard<'_, S>> {
+        self.write_inner_opt(task, deadline)?
+            .ok_or_else(|| HawDBError::branch_busy("embedded store write lock"))
+    }
+
+    fn write_inner_opt(
+        &self,
+        task: Option<&hawdb_core::RuntimeTaskContext>,
+        deadline: Option<Instant>,
+    ) -> Result<Option<DatabasePublicationWriteGuard<'_, S>>> {
         #[cfg(any(test, feature = "qualification"))]
         let started = Instant::now();
         if let Some(task) = task {
@@ -233,6 +253,11 @@ impl<S> DatabasePublicationOwner<S> {
             return Err(poisoned());
         }
         if gate.active_writer || gate.active_readers > 0 || !gate.waiters.is_empty() {
+            if let Some(deadline) = deadline
+                && Instant::now() >= deadline
+            {
+                return Ok(None);
+            }
             let ticket = gate.next_ticket();
             gate.waiters.push_back((ticket, WaiterKind::Write));
             loop {
@@ -257,10 +282,23 @@ impl<S> DatabasePublicationOwner<S> {
                     gate.waiters.pop_front();
                     break;
                 }
-                if let Some(task) = task {
-                    let wait_for = task
-                        .remaining()
-                        .map_or(TASK_WAIT_SLICE, |remaining| remaining.min(TASK_WAIT_SLICE));
+                if let Some(deadline) = deadline
+                    && Instant::now() >= deadline
+                {
+                    gate.remove_waiter(ticket);
+                    drop(gate);
+                    self.available.notify_all();
+                    return Ok(None);
+                }
+                let mut wait_for = task.map(|task| {
+                    task.remaining()
+                        .map_or(TASK_WAIT_SLICE, |remaining| remaining.min(TASK_WAIT_SLICE))
+                });
+                if let Some(deadline) = deadline {
+                    let remaining = deadline.saturating_duration_since(Instant::now());
+                    wait_for = Some(wait_for.map_or(remaining, |w| w.min(remaining)));
+                }
+                if let Some(wait_for) = wait_for {
                     let (next, _) = self
                         .available
                         .wait_timeout(gate, wait_for)
@@ -286,12 +324,12 @@ impl<S> DatabasePublicationOwner<S> {
                 return Err(poisoned());
             }
         };
-        Ok(DatabasePublicationWriteGuard {
+        Ok(Some(DatabasePublicationWriteGuard {
             owner: self,
             state: Some(state),
             #[cfg(any(test, feature = "qualification"))]
             timing: Some(LockTiming::acquired(&self.metrics.write, started)),
-        })
+        }))
     }
 
     pub(crate) fn try_write(

@@ -946,6 +946,33 @@ impl ConcurrentDatabase {
         })
     }
 
+    /// Acquires the exclusive database lease like
+    /// [`Self::exclusive_database_lease_with_task`], returning `Ok(None)` if
+    /// `deadline` passes before the lease is granted (#2145).
+    pub(crate) fn exclusive_database_lease_with_deadline(
+        &self,
+        task: &hawdb_core::RuntimeTaskContext,
+        deadline: Instant,
+    ) -> Result<Option<ExclusiveDatabaseLease>> {
+        let transaction_id = self.inner.transaction_ids.allocate()?;
+        let started = Instant::now();
+        let timeout = deadline.saturating_duration_since(started);
+        match self.inner.locks.acquire_with_task(
+            transaction_id,
+            &[LockRequest::database(LockMode::Exclusive)],
+            started,
+            timeout,
+            Some(task),
+        ) {
+            Ok(()) => Ok(Some(ExclusiveDatabaseLease {
+                inner: Arc::clone(&self.inner),
+                transaction_id,
+            })),
+            Err(coordinator::LockAcquireError::Retryable(_)) => Ok(None),
+            Err(error) => Err(error.into()),
+        }
+    }
+
     pub(crate) fn exclusive_database_lease(&self) -> Result<ExclusiveDatabaseLease> {
         let transaction_id = self.inner.transaction_ids.allocate()?;
         self.inner.locks.acquire(

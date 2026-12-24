@@ -747,3 +747,149 @@ fn background_delta_with_wait_ages_under_continuous_foreground_reads() {
     drop(handle);
     std::fs::remove_dir_all(root).unwrap();
 }
+
+/// While another thread holds the store write lock, an admitted Background
+/// search-maintenance caller releases its slot after
+/// `MAINTENANCE_STORE_LOCK_WAIT` instead of holding the slot indefinitely:
+/// immediate callers return retryable `BranchBusy`, and queued callers let a
+/// queued `automatic_checkpoint` waiter take the slot before re-entering and
+/// completing once the lock is released (#2145).
+#[test]
+#[cfg(feature = "background-maintenance")]
+fn delta_releases_background_slot_while_store_lock_is_held_so_queued_waiter_acquires() {
+    let (root, handle, _) = four_segment_store("delta_releases_slot_on_lock_wait");
+    let governor = governor(&handle);
+    let next = BOOTSTRAP_DOCUMENTS + 4;
+    // Leave exactly one Background task slot free (mimicking <8 effective CPUs).
+    let mut held = hold_background(&governor);
+    held.pop().expect("at least one background slot");
+    assert!(governor.active_background_tasks().len() <= 1024);
+
+    // 1. Immediate (`Refuse`) caller drops the slot and returns retryable
+    //    `BranchBusy` while another caller holds the exclusive database lease.
+    {
+        let store_lock = handle.concurrent.exclusive_database_lease().unwrap();
+        let (err, elapsed) = std::thread::scope(|scope| {
+            scope
+                .spawn(|| {
+                    let started = Instant::now();
+                    let err = handle
+                        .apply_search_projection_delta_and_checkpoint(delta(next))
+                        .unwrap_err();
+                    (err, started.elapsed())
+                })
+                .join()
+                .unwrap()
+        });
+        assert!(
+            matches!(
+                err,
+                HawDBError::BranchBusy {
+                    resource: "embedded store write lock",
+                    waited: Some(_),
+                    ..
+                }
+            ),
+            "expected retryable BranchBusy, got {err:?}"
+        );
+        assert!(err.is_retryable(), "{err:?}");
+        assert!(elapsed < PROMPT, "immediate call waited {elapsed:?}");
+        assert!(
+            !governor
+                .active_background_tasks()
+                .iter()
+                .any(|task| task.label == "search_delta"),
+            "search_delta slot remained held after timeout: {:?}",
+            governor.active_background_tasks()
+        );
+        drop(store_lock);
+    }
+
+    // 1b. `write_with_task_and_deadline` also times out cleanly when `inner`
+    //     write lock is held directly.
+    {
+        let _inner_lock = handle.inner.write().unwrap();
+        let timed_out = std::thread::scope(|scope| {
+            scope
+                .spawn(|| {
+                    let task = hawdb_core::RuntimeTaskContext::default();
+                    let deadline = Instant::now() + Duration::from_millis(50);
+                    handle
+                        .inner
+                        .write_with_task_and_deadline(&task, deadline)
+                        .unwrap()
+                        .is_none()
+                })
+                .join()
+                .unwrap()
+        });
+        assert!(timed_out, "write_with_task_and_deadline did not time out");
+    }
+
+    // 2. Queued caller releases the slot on lock-wait timeout so a queued
+    //    `automatic_checkpoint` waiter acquires it while the lease stays held.
+    let store_lock = handle.concurrent.exclusive_database_lease().unwrap();
+    let (delta_done_tx, delta_done_rx) = std::sync::mpsc::channel();
+    let (owner_got_slot_tx, owner_got_slot_rx) = std::sync::mpsc::channel();
+    std::thread::scope(|scope| {
+        let delta_thread = scope.spawn(|| {
+            let result = handle.apply_search_projection_delta_and_checkpoint_with_admission(
+                delta(next),
+                &SearchMaintenanceAdmission::new().with_wait(PROMPT),
+            );
+            delta_done_tx.send(result).unwrap();
+        });
+        // Wait until the delta thread enters the Background pool once.
+        let wait_started = Instant::now();
+        while !governor
+            .active_background_tasks()
+            .iter()
+            .any(|task| task.label == "search_delta")
+        {
+            assert!(
+                wait_started.elapsed() < PROMPT,
+                "search_delta never acquired the background slot"
+            );
+            std::thread::yield_now();
+        }
+        // Now queue an `automatic_checkpoint` waiter on the same single slot.
+        let owner_gov = governor.clone();
+        let owner_thread = scope.spawn(move || {
+            let task = hawdb_core::RuntimeTaskContext::new(
+                RuntimeCancellationToken::new(),
+                Some(Instant::now() + PROMPT),
+            );
+            let permit = owner_gov
+                .admit_waiting(
+                    RuntimeWorkRequest::background_maintenance(0)
+                        .with_blocking(false)
+                        .with_cpu_slots(0)
+                        .with_label("automatic_checkpoint"),
+                    &task,
+                    Some(Instant::now() + PROMPT),
+                )
+                .expect("queued checkpoint owner must acquire the released slot");
+            owner_got_slot_tx.send(()).unwrap();
+            drop(permit);
+        });
+        owner_got_slot_rx
+            .recv_timeout(PROMPT)
+            .expect("checkpoint owner remained starved while store lock was held");
+        owner_thread.join().unwrap();
+        assert!(
+            delta_done_rx.try_recv().is_err(),
+            "queued delta should not have returned while store lock is held"
+        );
+        // Release the store write lock; the queued delta must re-admit and succeed.
+        drop(store_lock);
+        delta_done_rx
+            .recv_timeout(PROMPT)
+            .expect("queued delta did not finish after store lock release")
+            .unwrap();
+        delta_thread.join().unwrap();
+    });
+    assert!(has_document(&handle, next));
+    drop(held);
+    drop(handle);
+    std::fs::remove_dir_all(root).unwrap();
+}
