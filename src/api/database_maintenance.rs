@@ -51,7 +51,7 @@ pub(crate) enum ExplicitCheckpointWork<'a> {
     /// An exempt synchronous checkpoint, measured but never refused.
     Measured(hawdb_storage::background::CheckpointMemoryMeter),
     /// Charged to the permit of the admitted query that runs it.
-    CallerPermit(hawdb_storage::background::CheckpointWorkContext),
+    CallerPermit(hawdb_storage::background::CallerPermitCheckpointWork),
     /// Charged to an explicit maintenance admission, kept alive until
     /// publication completes.
     Admitted(ExplicitAdmissionRef<'a>),
@@ -64,7 +64,7 @@ impl ExplicitCheckpointWork<'_> {
         match self {
             Self::Unadmitted => Default::default(),
             Self::Measured(memory) => memory.work_context(),
-            Self::CallerPermit(work) => work.clone(),
+            Self::CallerPermit(caller) => caller.work().clone(),
             Self::Admitted(admission) => admission.get_mut().work(),
         }
     }
@@ -142,6 +142,15 @@ impl SynchronousSchemaCheckpointMemoryLedger {
             report.explicit_ceiling_raises = report
                 .explicit_ceiling_raises
                 .saturating_add(u64::from(admission.ceiling_raises() > 0));
+        });
+    }
+
+    fn record_caller_permit(&self, ceiling_bytes: u64, peak_bytes: u64) {
+        self.update(|report| {
+            report.explicit_runs = report.explicit_runs.saturating_add(1);
+            report.explicit_last_planned_ceiling_bytes = ceiling_bytes;
+            report.explicit_last_working_ceiling_bytes = ceiling_bytes;
+            report.explicit_last_peak_bytes = peak_bytes;
         });
     }
 
@@ -683,9 +692,7 @@ impl Database {
         let mut explicit = match admission {
             CheckpointAdmission::Exempt => ExplicitCheckpointWork::Measured(Default::default()),
             CheckpointAdmission::PreAdmitted(task) => ExplicitCheckpointWork::CallerPermit(
-                hawdb_storage::background::CheckpointWorkContext::new(
-                    task.clone().without_io_wave_controller(),
-                ),
+                hawdb_storage::background::CallerPermitCheckpointWork::new(task),
             ),
             CheckpointAdmission::Admitted(admission) => {
                 ExplicitCheckpointWork::Admitted(ExplicitAdmissionRef::Borrowed(admission))
@@ -742,12 +749,22 @@ impl Database {
                 Ok(())
             }
         };
-        if let ExplicitCheckpointWork::Admitted(admission) = &mut explicit {
-            // Published (or nothing to publish): return the unused part of
-            // the up-front floor before the adopt step (#2081).
-            admission.get_mut().release_unused_floor();
-            self.synchronous_schema_checkpoint_memory
-                .record_explicit(admission.get_mut());
+        match &mut explicit {
+            ExplicitCheckpointWork::Admitted(admission) => {
+                // Published (or nothing to publish): return the unused part of
+                // the up-front floor before the adopt step (#2081).
+                admission.get_mut().release_unused_floor();
+                self.synchronous_schema_checkpoint_memory
+                    .record_explicit(admission.get_mut());
+            }
+            ExplicitCheckpointWork::CallerPermit(caller) => {
+                if let Some((ceiling_bytes, peak_bytes)) = caller.measured_memory() {
+                    self.synchronous_schema_checkpoint_memory
+                        .record_caller_permit(ceiling_bytes, peak_bytes);
+                }
+                caller.close();
+            }
+            _ => {}
         }
         self.record_checkpoint_adopt()?;
         if durable && let Some(telemetry) = &self.telemetry {

@@ -1159,6 +1159,21 @@ fn cypher_checkpoint_in_an_admitted_query_runs_under_the_query_permit() {
     let after = governor.snapshot();
     // Only the query's own admissions: the checkpoint never admitted again.
     assert_eq!(after.admissions, before.admissions + query_admissions);
+    let memory_report = handle
+        .read_store()
+        .unwrap()
+        .graph
+        .database()
+        .synchronous_schema_checkpoint_memory_report();
+    assert_eq!(memory_report.explicit_runs, 1);
+    assert_eq!(
+        memory_report.explicit_last_working_ceiling_bytes,
+        crate::CHECKPOINT_WORKING_MEMORY_FLOOR_BYTES
+    );
+    assert!(
+        memory_report.explicit_last_peak_bytes > 0,
+        "CHECKPOINT inside an admitted query must record its working memory: {memory_report:?}"
+    );
     assert_idle(&governor);
     assert!(!handle.storage_handle_poisoned().unwrap());
     drop(handle);

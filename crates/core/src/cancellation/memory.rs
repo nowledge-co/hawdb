@@ -101,6 +101,19 @@ pub trait RuntimeMemoryTarget: std::fmt::Debug + Send + Sync {
     fn query_memory_controller(&self) -> Option<(&Arc<dyn RuntimeMemoryController>, NonZeroUsize)> {
         None
     }
+
+    /// Returns a cumulative working-memory controller backed by this target's
+    /// runtime governor for work running inside an already-reserved caller
+    /// permit (such as Cypher `CHECKPOINT`, #2078). It makes no second
+    /// admission and does not double-charge `ceiling_bytes` in the governor's
+    /// `admitted_memory_bytes`.
+    #[doc(hidden)]
+    fn reserved_memory_controller(
+        &self,
+        _ceiling_bytes: u64,
+    ) -> Option<Arc<dyn RuntimeMemoryController>> {
+        None
+    }
 }
 
 /// Ownership of memory admitted before an allocation is attempted.
