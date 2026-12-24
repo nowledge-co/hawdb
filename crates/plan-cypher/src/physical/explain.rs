@@ -57,6 +57,21 @@ impl PhysicalPlan {
             PhysicalPlan::CreateNodeTable { name } => {
                 format!("{pad}CreateNodeTable name={name}")
             }
+            PhysicalPlan::CreateNodeTableWithSchema {
+                name,
+                if_not_exists,
+                columns,
+                primary_key,
+            } => {
+                let pk = primary_key
+                    .as_deref()
+                    .map(|pk| format!(" primary_key={pk}"))
+                    .unwrap_or_default();
+                format!(
+                    "{pad}CreateNodeTable name={name} if_not_exists={if_not_exists} columns={}{pk}",
+                    columns.len()
+                )
+            }
             PhysicalPlan::CreateRelationshipTable { name } => {
                 format!("{pad}CreateRelationshipTable name={name}")
             }

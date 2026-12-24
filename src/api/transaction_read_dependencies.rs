@@ -295,6 +295,7 @@ fn qualified_cypher(statement: &cypher::Statement) -> bool {
         S::CreateNodeLabel(_)
         | S::CreateRelationshipType(_)
         | S::CreateNodeTable(_)
+        | S::CreateNodeTableWithSchema(_)
         | S::CreateRelationshipTable(_)
         | S::CreateProperty(_)
         | S::AlterTableState(_)

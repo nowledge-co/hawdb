@@ -1199,7 +1199,9 @@ pub(crate) fn statement_kind(statement: &cypher::Statement) -> &'static str {
         cypher::Statement::CreateNodePropertyExistsConstraint(_) => {
             "create_node_property_exists_constraint"
         }
-        cypher::Statement::CreateNodeTable(_) => "create_node_table",
+        cypher::Statement::CreateNodeTable(_) | cypher::Statement::CreateNodeTableWithSchema(_) => {
+            "create_node_table"
+        }
         cypher::Statement::CreateProperty(_) => "create_property",
         cypher::Statement::CreateRangeIndex(_) => "create_range_index",
         cypher::Statement::CreateRelationship(_) => "create_relationship",

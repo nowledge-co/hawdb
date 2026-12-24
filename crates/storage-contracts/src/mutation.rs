@@ -190,6 +190,14 @@ pub struct RelationshipTargetNodeDelete {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NodeTableColumnSpec {
+    pub name: String,
+    pub value_type: PropertyType,
+    pub nullable: bool,
+    pub default: Option<hawdb_core::PropertyDefault>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum GraphMutation {
     CreateNodeLabel {
         label: String,
@@ -199,6 +207,12 @@ pub enum GraphMutation {
     },
     CreateNodeTable {
         name: String,
+    },
+    CreateNodeTableWithSchema {
+        name: String,
+        if_not_exists: bool,
+        columns: Vec<NodeTableColumnSpec>,
+        primary_key: Option<String>,
     },
     CreateRelationshipTable {
         name: String,

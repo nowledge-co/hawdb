@@ -28,6 +28,17 @@ pub(super) fn lower(logical: &LogicalPlan) -> Option<PhysicalPlan> {
         LogicalPlan::CreateNodeTable { name } => {
             Some(PhysicalPlan::CreateNodeTable { name: name.clone() })
         }
+        LogicalPlan::CreateNodeTableWithSchema {
+            name,
+            if_not_exists,
+            columns,
+            primary_key,
+        } => Some(PhysicalPlan::CreateNodeTableWithSchema {
+            name: name.clone(),
+            if_not_exists: *if_not_exists,
+            columns: columns.clone(),
+            primary_key: primary_key.clone(),
+        }),
         LogicalPlan::CreateRelationshipTable { name } => {
             Some(PhysicalPlan::CreateRelationshipTable { name: name.clone() })
         }
