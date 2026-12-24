@@ -439,9 +439,9 @@ impl DatabaseCheckpointSource {
             database_maintenance::ExplicitCheckpointWork::Measured(memory) => self
                 .store
                 .prepare_checkpoint_with_work_context(&self.catalog, &memory.work_context())?,
-            database_maintenance::ExplicitCheckpointWork::CallerPermit(work) => self
+            database_maintenance::ExplicitCheckpointWork::CallerPermit(caller) => self
                 .store
-                .prepare_explicit_checkpoint(&self.catalog, work, "explicit checkpoint")?,
+                .prepare_explicit_checkpoint(&self.catalog, caller.work(), "explicit checkpoint")?,
             database_maintenance::ExplicitCheckpointWork::Admitted(admission) => {
                 let admission = admission.get_mut();
                 self.store.refresh_explicit_checkpoint_ceiling(admission)?;

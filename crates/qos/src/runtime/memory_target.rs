@@ -109,6 +109,19 @@ impl RuntimeMemoryTarget for GovernorMemoryTarget {
         }
         hard_limit >> shift
     }
+
+    fn reserved_memory_controller(
+        &self,
+        ceiling_bytes: u64,
+    ) -> Option<Arc<dyn hawdb_core::RuntimeMemoryController>> {
+        let governor = self.governor.upgrade()?;
+        Some(Arc::new(working_memory::GovernorMemoryBinding(Arc::new(
+            working_memory::GovernorMemoryController::new_for_caller_permit(
+                governor,
+                ceiling_bytes,
+            ),
+        ))))
+    }
 }
 
 #[cfg(test)]

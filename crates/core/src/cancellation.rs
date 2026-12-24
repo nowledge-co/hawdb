@@ -749,6 +749,19 @@ impl RuntimeTaskContext {
             .and_then(|target| target.query_memory_controller())
     }
 
+    /// Returns a governor-backed cumulative working-memory controller for this
+    /// task's existing permit reservation when `memory_target` belongs to a
+    /// live runtime governor (#2078).
+    #[doc(hidden)]
+    pub fn target_reserved_memory_controller(
+        &self,
+        ceiling_bytes: u64,
+    ) -> Option<Arc<dyn RuntimeMemoryController>> {
+        self.memory_target
+            .as_ref()
+            .and_then(|target| target.reserved_memory_controller(ceiling_bytes))
+    }
+
     /// Carries host-driven pressure feedback to revocable operator work areas.
     pub fn with_memory_target(mut self, target: Arc<dyn RuntimeMemoryTarget>) -> Self {
         self.memory_target = Some(target);

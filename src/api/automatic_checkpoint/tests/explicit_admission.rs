@@ -1133,3 +1133,163 @@ fn explicit_checkpoint_requirement_is_the_refusal_line() {
     assert_ne!(files_and_lengths(&fixture.0), files);
     assert_idle(&governor);
 }
+
+#[test]
+fn cypher_checkpoint_under_caller_permit_accounts_memory_cumulatively_without_double_charging() {
+    // #2078: Cypher CHECKPOINT inside an admitted query must account every
+    // working-memory allocation cumulatively against the caller permit's
+    // reservation and governor ledger without a second admission or
+    // double-charging `admitted_memory_bytes`.
+    let fixture = Fixture::new();
+    let mut db = seeded(&fixture, 16);
+    let floor = CHECKPOINT_WORKING_MEMORY_FLOOR_BYTES;
+    let governor = capacity_governor(floor);
+    db.set_runtime_governor(governor.clone());
+    let checkpoint = crate::QueryRequest::new("CHECKPOINT");
+
+    // Exact-capacity governor: the permit already holds `floor`, so running
+    // CHECKPOINT must not double-charge `admitted_memory_bytes` or fail with
+    // MemorySaturated.
+    let (permit, task) = query_permit(&governor, floor);
+    assert!(task.memory_controller().is_none());
+    let before = governor.snapshot();
+    assert_eq!(before.admitted_memory_bytes, floor);
+    db.query_request(checkpoint.with_task_context(&task))
+        .unwrap();
+    let during = governor.snapshot();
+    assert_eq!(during.admissions, before.admissions);
+    assert_eq!(during.admitted_memory_bytes, floor);
+    let report = db.synchronous_schema_checkpoint_memory_report();
+    assert_eq!(report.runs, 0);
+    assert_eq!(report.explicit_runs, 1);
+    assert_eq!(report.explicit_last_planned_ceiling_bytes, floor);
+    assert_eq!(report.explicit_last_working_ceiling_bytes, floor);
+    assert!(report.explicit_last_peak_bytes > 0, "{report:?}");
+    assert!(!db.storage_handle_poisoned().unwrap());
+    drop(permit);
+    assert_idle(&governor);
+
+    // ConcurrentDatabase routes Cypher CHECKPOINT through the same path.
+    let db = db.into_concurrent();
+    db.query("CREATE (:Memory {id: 'concurrent-ledger'})")
+        .unwrap();
+    let (permit, task) = query_permit(&governor, floor);
+    let before = governor.snapshot();
+    db.query_request(checkpoint.with_task_context(&task))
+        .unwrap();
+    let after = governor.snapshot();
+    assert_eq!(after.admissions, before.admissions);
+    assert_eq!(after.admitted_memory_bytes, floor);
+    let report = db.synchronous_schema_checkpoint_memory_report().unwrap();
+    assert_eq!(report.explicit_runs, 2);
+    assert!(report.explicit_last_peak_bytes > 0, "{report:?}");
+    drop(permit);
+    assert_idle(&governor);
+
+    // Cumulative enforcement on a governor-backed caller permit: 40 MiB + 40 MiB
+    // exceeds a 64 MiB reservation even though each single request fits.
+    let (permit, task) = query_permit(&governor, floor);
+    let caller = hawdb_storage::background::CallerPermitCheckpointWork::new(&task);
+    let work_task = caller.task();
+    let epoch_before = work_task
+        .memory_controller()
+        .unwrap()
+        .pooled_admission()
+        .unwrap();
+    let first = work_task
+        .reserve_working_memory(40 * MIB)
+        .unwrap()
+        .expect("caller permit attaches a cumulative controller");
+    let refused = hawdb_storage::background::classify_explicit_checkpoint(
+        caller.work(),
+        "explicit checkpoint",
+        |_| {
+            work_task.reserve_working_memory(40 * MIB).map_err(|error| {
+                hawdb_storage::background::checkpoint_memory_refusal(
+                    &hawdb_storage::background::CheckpointWorkError::Memory(error),
+                    "explicit checkpoint",
+                )
+            })
+        },
+    )
+    .unwrap_err();
+    assert_eq!(refused.code(), "resource_budget_exceeded");
+    assert!(!refused.is_retryable(), "{refused:?}");
+    let HawDBError::ResourceBudgetExceeded(budget_error) = &refused else {
+        panic!("expected typed ResourceBudgetExceeded, got {refused:?}");
+    };
+    assert_eq!(budget_error.memory_class, Some("checkpoint_working_memory"));
+    assert!(
+        work_task
+            .memory_controller()
+            .unwrap()
+            .pooled_admission()
+            .unwrap()
+            > epoch_before,
+        "overflow must notify the governor refusal epoch"
+    );
+    drop(first);
+    let second = work_task.reserve_working_memory(40 * MIB).unwrap().unwrap();
+    drop(second);
+    let (ceiling, peak) = caller.measured_memory().unwrap();
+    assert_eq!(ceiling, floor);
+    assert_eq!(peak, 40 * MIB);
+    caller.close();
+    assert!(matches!(
+        work_task.reserve_working_memory(1),
+        Err(hawdb_core::RuntimeMemoryError::Closed)
+    ));
+    drop(permit);
+    assert_idle(&governor);
+
+    // Synthetic governed task without a governor target still enforces
+    // cumulative limits via the standalone fallback.
+    let synthetic = RuntimeTaskContext::default()
+        .with_memory_target(Arc::new(NoopMemoryTarget))
+        .with_memory_reservation(hawdb_core::RuntimeMemoryReservation::new(floor, 0));
+    let caller = hawdb_storage::background::CallerPermitCheckpointWork::new(&synthetic);
+    let first = caller
+        .task()
+        .reserve_working_memory(40 * MIB)
+        .unwrap()
+        .unwrap();
+    assert!(matches!(
+        caller.task().reserve_working_memory(40 * MIB),
+        Err(hawdb_core::RuntimeMemoryError::ReservationExceeded { .. })
+    ));
+    drop(first);
+    let second = caller
+        .task()
+        .reserve_working_memory(40 * MIB)
+        .unwrap()
+        .unwrap();
+    drop(second);
+    assert_eq!(caller.measured_memory().unwrap().0, floor);
+    caller.close();
+
+    // A caller-supplied controller is preserved unchanged.
+    #[derive(Debug)]
+    struct PassThroughController;
+    impl hawdb_core::RuntimeMemoryController for PassThroughController {
+        fn reserve(
+            &self,
+            _bytes: u64,
+            _ceiling: u64,
+        ) -> std::result::Result<
+            Box<dyn hawdb_core::RuntimeMemoryPermit>,
+            hawdb_core::RuntimeMemoryError,
+        > {
+            Err(hawdb_core::RuntimeMemoryError::Closed)
+        }
+    }
+    let custom = Arc::new(PassThroughController);
+    let with_controller = RuntimeTaskContext::default()
+        .with_memory_reservation(hawdb_core::RuntimeMemoryReservation::new(floor, 0))
+        .with_memory_controller(custom.clone());
+    let caller = hawdb_storage::background::CallerPermitCheckpointWork::new(&with_controller);
+    assert!(caller.measured_memory().is_none());
+    assert!(matches!(
+        caller.task().reserve_working_memory(1),
+        Err(hawdb_core::RuntimeMemoryError::Closed)
+    ));
+}
