@@ -135,18 +135,25 @@ fn promote_native_column_properties(
                 .map(|expression| promote_native_column_properties(expression, input))
                 .collect(),
         ),
-        ProjectionExpression::JsonString { expression, path } => ProjectionExpression::JsonString {
+        ProjectionExpression::JsonString {
+            expression,
+            path,
+            null_on_error,
+        } => ProjectionExpression::JsonString {
             expression: Box::new(promote_native_column_properties(expression, input)),
             path: path.clone(),
+            null_on_error: *null_on_error,
         },
         ProjectionExpression::JsonValue {
             expression,
             path,
             null_on_non_scalar,
+            null_on_error,
         } => ProjectionExpression::JsonValue {
             expression: Box::new(promote_native_column_properties(expression, input)),
             path: path.clone(),
             null_on_non_scalar: *null_on_non_scalar,
+            null_on_error: *null_on_error,
         },
         ProjectionExpression::Left { expression, length } => ProjectionExpression::Left {
             expression: Box::new(promote_native_column_properties(expression, input)),

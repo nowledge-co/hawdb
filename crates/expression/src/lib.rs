@@ -252,11 +252,13 @@ pub enum ProjectionExpression {
     JsonString {
         expression: Box<ProjectionExpression>,
         path: String,
+        null_on_error: bool,
     },
     JsonValue {
         expression: Box<ProjectionExpression>,
         path: String,
         null_on_non_scalar: bool,
+        null_on_error: bool,
     },
     Left {
         expression: Box<ProjectionExpression>,
@@ -1184,7 +1186,9 @@ impl hawdb_core::RetainedHeapBytes for ProjectionExpression {
             Self::JsonValue {
                 expression, path, ..
             }
-            | Self::JsonString { expression, path } => hawdb_core::checked_retained_heap_sum([
+            | Self::JsonString {
+                expression, path, ..
+            } => hawdb_core::checked_retained_heap_sum([
                 hawdb_core::RetainedHeapBytes::retained_heap_bytes(expression),
                 hawdb_core::RetainedHeapBytes::retained_heap_bytes(path),
             ]),

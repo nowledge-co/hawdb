@@ -1248,6 +1248,7 @@ fn spilled_json_sort_keys_use_query_working_memory_during_merge_and_compaction()
                     expression: Box::new(ProjectionExpression::Column("metadata".into())),
                     path: "$.rank".into(),
                     null_on_non_scalar: false,
+                    null_on_error: false,
                 }),
                 direction: SortDirection::Asc,
             }];

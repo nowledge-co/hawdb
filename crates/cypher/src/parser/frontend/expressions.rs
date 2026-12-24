@@ -155,22 +155,38 @@ impl Transformer<'_> {
                         .rev()
                         .nth(1)
                         .is_some_and(|token| token.is_keyword(self.input, "NONSCALAR"));
-                    if self.tokens[self.tree.node(node).start].is_keyword(self.input, "JSON_STRING")
-                    {
+                    let keyword = &self.tokens[self.tree.node(node).start];
+                    let is_string = keyword.is_keyword(self.input, "JSON_STRING")
+                        || keyword.is_keyword(self.input, "TRY_JSON_STRING");
+                    let null_on_error = keyword.is_keyword(self.input, "TRY_JSON_STRING")
+                        || keyword.is_keyword(self.input, "TRY_JSON_VALUE");
+                    if is_string {
                         if null_on_non_scalar {
-                            return Err(
-                                self.error(node, "JSON_STRING does not accept NULL ON NONSCALAR")
-                            );
+                            let name = if null_on_error {
+                                "TRY_JSON_STRING"
+                            } else {
+                                "JSON_STRING"
+                            };
+                            return Err(self.error(
+                                node,
+                                &format!("{name} does not accept NULL ON NONSCALAR"),
+                            ));
                         }
                         ScalarExpressionKind::JsonString {
                             expression,
                             path: value,
+                            null_on_error,
                         }
                     } else {
+                        if null_on_error && null_on_non_scalar {
+                            return Err(self
+                                .error(node, "TRY_JSON_VALUE does not accept NULL ON NONSCALAR"));
+                        }
                         ScalarExpressionKind::JsonValue {
                             expression,
                             path: value,
                             null_on_non_scalar,
+                            null_on_error,
                         }
                     }
                 } else {

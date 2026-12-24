@@ -690,23 +690,35 @@ fn evaluate_scoped<'a>(
             }
             Ok(ProjectedValue::scalar(Value::Null))
         }
-        ProjectionExpression::JsonString { expression, path } => json::select(
+        ProjectionExpression::JsonString {
+            expression,
+            path,
+            null_on_error,
+        } => json::select(
             evaluate(expression)?.as_ref(),
             path,
             json::Selection::String,
+            *null_on_error,
             account,
         ),
         ProjectionExpression::JsonValue {
             expression,
             path,
             null_on_non_scalar,
+            null_on_error,
         } => {
             let selection = if *null_on_non_scalar {
                 json::Selection::NullableScalar
             } else {
                 json::Selection::Scalar
             };
-            json::select(evaluate(expression)?.as_ref(), path, selection, account)
+            json::select(
+                evaluate(expression)?.as_ref(),
+                path,
+                selection,
+                *null_on_error,
+                account,
+            )
         }
         ProjectionExpression::Left { expression, length } => {
             let value = evaluate(expression)?;
