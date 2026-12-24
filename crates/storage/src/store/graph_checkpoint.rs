@@ -1909,6 +1909,13 @@ impl GraphStore {
                 .as_ref()
                 .and_then(|prepared| prepared.candidate.as_ref())
                 .map(|report| report.generation_artifacts);
+            let relationship_changes: Vec<
+                hawdb_storage::projection::SearchProjectionRelationshipChange,
+            > = self
+                .search_projection_relationship_changes
+                .iter()
+                .map(|change| change.as_ref().clone())
+                .collect();
             let checkpoint_artifact = durable.write_checkpoint(
                 CheckpointImage {
                     catalog,
@@ -1919,6 +1926,10 @@ impl GraphStore {
                         .search_projection_change_log_start_epoch,
                     // The shared log is borrowed by the encoder below.
                     search_projection_graph_changes: &[],
+                    capture_relationship_search_changes: self.capture_relationship_search_changes,
+                    search_projection_relationship_change_log_start_epoch: self
+                        .search_projection_relationship_change_log_start_epoch,
+                    search_projection_relationship_changes: &relationship_changes,
                     statistics: &checkpoint_statistics,
                     projected_graphs: &self.projected_graphs,
                     initial_import_source_fingerprint: self

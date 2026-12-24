@@ -75,6 +75,7 @@ STORAGE_MODELS = [
     "HawDBRelationalTableReadScope",
     "HawDBRelationalWalReplayAccess",
     "HawDBRelationalWriteIntent",
+    "HawDBRelationshipProjectionChangefeed",
     "HawDBRelationshipPropertyProjection",
     "HawDBRelationshipReadScope",
     "HawDBResidentReadLease",

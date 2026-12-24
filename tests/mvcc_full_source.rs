@@ -113,6 +113,9 @@ fn full_source_pins_every_table_key_and_graph_candidate_across_writes_and_checkp
                                 assert_eq!(result.rows[0]["owner"],Value::String("hawdb.engine".into()));
                             }
                         }
+                        ProjectionFullSourceItem::GraphRelationshipCandidate { .. } => {
+                            panic!("unexpected relationship candidate in node/relational source")
+                        }
                         ProjectionFullSourceItem::End { source_epoch } => {
                             assert_eq!(source_epoch, epoch);
                             ends += 1;

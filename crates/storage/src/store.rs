@@ -349,9 +349,13 @@ pub use hawdb_storage::{
     },
     probe::{probe_storage, BranchStorageProbe, StorageCompatibility, StorageLayout, StorageProbe},
     projection::{
-        ProjectedGraphDefinition, ProjectedGraphStatus, PropertyIndexProjectionRebuildAction,
-        SchemaMaintenanceAction, SchemaMaintenancePlanItem, SearchProjectionChangefeedReadiness,
+        projection_document_id_for_rel_type_and_properties,
+        projection_document_id_for_relationship, ProjectedGraphDefinition, ProjectedGraphStatus,
+        PropertyIndexProjectionRebuildAction, RelationshipChangeCapture,
+        RelationshipChangeCaptureLimits, RelationshipChangeRebuildReason, SchemaMaintenanceAction,
+        SchemaMaintenancePlanItem, SearchProjectionChangefeedReadiness,
         SearchProjectionChangefeedStatus, SearchProjectionGraphChange, SearchProjectionMutationId,
+        SearchProjectionRelationshipChange, SearchProjectionRelationshipChangefeedStatus,
         StorageOpenTimings, StorageReclamationWatermark, StorageRecoveryReport,
         StoreStableIdMapping,
     },
@@ -400,11 +404,13 @@ pub use relational_row_pages::RelationalRowPageRecoveryStatus;
 use relational_row_pages::RelationalRowPageState;
 #[doc(hidden)]
 pub use relational_row_pages::RelationalTransactionRowView;
-use search_projection_change_log::SearchProjectionChangeLog;
 #[doc(hidden)]
 pub use search_projection_change_log::{
     ProjectionFeedCursor, ProjectionFeedError, ProjectionFeedItem, ProjectionFeedLimits,
     ProjectionFeedResource, ProjectionFeedStep, ProjectionFeedUsage,
+};
+use search_projection_change_log::{
+    SearchProjectionChangeLog, SearchProjectionRelationshipChangeLog,
 };
 use std::collections::{BTreeMap, BTreeSet};
 use std::num::{NonZeroU64, NonZeroUsize};
@@ -1167,6 +1173,7 @@ pub struct GraphStore {
     projected_graphs: CowSegment<BTreeMap<String, ProjectedGraphDefinition>>,
     projected_graph_artifacts: crate::projection::artifact::CheckpointProjectedGraphRoot,
     stable_id_mapping: CowSegment<StoreStableIdMapping>,
+    stable_id_mapping_reader: Option<Arc<crate::stable_identity::StableIdentityMappingReader>>,
     initial_import_source_fingerprint: Option<String>,
     search_projection_database_identity: Option<hawdb_core::Uuid>,
     search_projection_change_log_start_epoch: u64,
@@ -1176,6 +1183,11 @@ pub struct GraphStore {
     max_search_projection_change_log_bytes: Option<usize>,
     search_projection_primary_key_capture_limits:
         hawdb_storage::relational::RelationalPrimaryKeyChangeCaptureLimits,
+    capture_relationship_search_changes: bool,
+    relationship_change_capture_limits: hawdb_storage::projection::RelationshipChangeCaptureLimits,
+    search_projection_relationship_change_log_start_epoch: u64,
+    search_projection_relationship_changes: SearchProjectionRelationshipChangeLog,
+    search_projection_relationship_change_log_retained_bytes: usize,
     source_scan_manifest: CowSegment<Option<ScanSegmentManifest>>,
     storage_recovery_report: StorageRecoveryReport,
     canonical_base: Option<CanonicalSegmentReader>,
@@ -2586,6 +2598,7 @@ impl GraphStore {
             projected_graphs: CowSegment::default(),
             projected_graph_artifacts: Default::default(),
             stable_id_mapping: CowSegment::default(),
+            stable_id_mapping_reader: None,
             initial_import_source_fingerprint: None,
             search_projection_database_identity: None,
             search_projection_change_log_start_epoch: 0,
@@ -2594,6 +2607,12 @@ impl GraphStore {
             max_search_projection_change_log_entries: None,
             max_search_projection_change_log_bytes: None,
             search_projection_primary_key_capture_limits: Default::default(),
+            capture_relationship_search_changes: replay_config.capture_relationship_search_changes,
+            relationship_change_capture_limits: replay_config.relationship_change_capture_limits,
+            search_projection_relationship_change_log_start_epoch: 0,
+            search_projection_relationship_changes: SearchProjectionRelationshipChangeLog::default(
+            ),
+            search_projection_relationship_change_log_retained_bytes: 0,
             source_scan_manifest: CowSegment::default(),
             storage_recovery_report: StorageRecoveryReport::default(),
             canonical_base: None,
@@ -2921,14 +2940,41 @@ impl GraphStore {
         start_epoch: u64,
         limits: ProjectionFeedLimits,
     ) -> std::result::Result<ProjectionFeedCursor, ProjectionFeedError> {
+        self.capture_projection_feed_with_relationships(start_epoch, limits, false)
+    }
+
+    #[doc(hidden)]
+    pub fn capture_projection_feed_with_relationships(
+        &self,
+        start_epoch: u64,
+        limits: ProjectionFeedLimits,
+        include_relationships: bool,
+    ) -> std::result::Result<ProjectionFeedCursor, ProjectionFeedError> {
         self.ensure_usable().map_err(ProjectionFeedError::Source)?;
-        ProjectionFeedCursor::capture(
-            &self.search_projection_graph_changes,
-            self.search_projection_change_log_start_epoch,
-            self.commit_epoch,
-            start_epoch,
-            limits,
-        )
+        if include_relationships {
+            if !self.capture_relationship_search_changes {
+                return Err(ProjectionFeedError::RequiresRebuild);
+            }
+            ProjectionFeedCursor::capture_with_relationships(
+                &self.search_projection_graph_changes,
+                self.search_projection_change_log_start_epoch,
+                Some((
+                    &self.search_projection_relationship_changes,
+                    self.search_projection_relationship_change_log_start_epoch,
+                )),
+                self.commit_epoch,
+                start_epoch,
+                limits,
+            )
+        } else {
+            ProjectionFeedCursor::capture(
+                &self.search_projection_graph_changes,
+                self.search_projection_change_log_start_epoch,
+                self.commit_epoch,
+                start_epoch,
+                limits,
+            )
+        }
     }
 
     pub fn search_projection_changes_after(
@@ -2965,11 +3011,13 @@ impl GraphStore {
     pub fn set_max_search_projection_change_log_entries(&mut self, max_entries: Option<usize>) {
         self.max_search_projection_change_log_entries = max_entries;
         self.trim_search_projection_graph_change_log();
+        self.trim_search_projection_relationship_change_log();
     }
 
     pub fn set_max_search_projection_change_log_bytes(&mut self, max_bytes: Option<usize>) {
         self.max_search_projection_change_log_bytes = max_bytes;
         self.trim_search_projection_graph_change_log();
+        self.trim_search_projection_relationship_change_log();
     }
 
     pub fn set_search_projection_primary_key_capture_limits(
@@ -2991,6 +3039,96 @@ impl GraphStore {
             .map(|change| change.estimated_retained_bytes())
             .fold(0usize, usize::saturating_add);
         self.trim_search_projection_graph_change_log();
+    }
+
+    pub fn capture_relationship_search_changes(&self) -> bool {
+        self.capture_relationship_search_changes
+    }
+
+    pub fn set_capture_relationship_search_changes(&mut self, enabled: bool) {
+        if enabled {
+            if !self.capture_relationship_search_changes {
+                self.search_projection_relationship_changes = Default::default();
+                self.search_projection_relationship_change_log_retained_bytes = 0;
+                self.search_projection_relationship_change_log_start_epoch = self.commit_epoch;
+            }
+        } else {
+            self.search_projection_relationship_changes = Default::default();
+            self.search_projection_relationship_change_log_retained_bytes = 0;
+            self.search_projection_relationship_change_log_start_epoch = 0;
+        }
+        self.capture_relationship_search_changes = enabled;
+    }
+
+    pub fn set_relationship_change_capture_limits(
+        &mut self,
+        limits: hawdb_storage::projection::RelationshipChangeCaptureLimits,
+    ) {
+        self.relationship_change_capture_limits = limits;
+        for change in self.search_projection_relationship_changes.iter_mut() {
+            if change.changes.exceeds_limits(limits) {
+                Arc::make_mut(change).changes =
+                    hawdb_storage::projection::RelationshipChangeCapture::RequiresRebuild {
+                        reason: hawdb_storage::projection::RelationshipChangeRebuildReason::CaptureLimitExceeded,
+                    };
+            }
+        }
+        self.search_projection_relationship_change_log_retained_bytes = self
+            .search_projection_relationship_changes
+            .iter()
+            .map(|change| change.estimated_retained_bytes())
+            .fold(0usize, usize::saturating_add);
+        self.trim_search_projection_relationship_change_log();
+    }
+
+    pub fn search_projection_relationship_change_log_start_epoch(&self) -> u64 {
+        self.search_projection_relationship_change_log_start_epoch
+    }
+
+    pub fn search_projection_relationship_changes_after(
+        &self,
+        after_commit_epoch: u64,
+    ) -> Option<Vec<hawdb_storage::projection::SearchProjectionRelationshipChange>> {
+        if !self.capture_relationship_search_changes
+            || after_commit_epoch < self.search_projection_relationship_change_log_start_epoch
+            || after_commit_epoch > self.commit_epoch
+        {
+            return None;
+        }
+        Some(
+            self.search_projection_relationship_changes
+                .iter()
+                .filter(|change| change.commit_epoch > after_commit_epoch)
+                .map(|change| change.as_ref().clone())
+                .collect(),
+        )
+    }
+
+    pub fn search_projection_relationship_changefeed_status(
+        &self,
+    ) -> hawdb_storage::projection::SearchProjectionRelationshipChangefeedStatus {
+        hawdb_storage::projection::SearchProjectionRelationshipChangefeedStatus {
+            enabled: self.capture_relationship_search_changes,
+            graph_commit_epoch: self.commit_epoch,
+            resume_floor_commit_epoch: self.search_projection_relationship_change_log_start_epoch,
+            oldest_retained_mutation_id: self
+                .search_projection_relationship_changes
+                .first()
+                .map(|change| change.mutation_id()),
+            newest_retained_mutation_id: self
+                .search_projection_relationship_changes
+                .last()
+                .map(|change| change.mutation_id()),
+            first_rebuild_required_mutation_id: self
+                .search_projection_relationship_changes
+                .iter()
+                .find(|change| change.changes.requires_rebuild())
+                .map(|change| change.mutation_id()),
+            retained_mutation_count: self.search_projection_relationship_changes.len(),
+            retained_bytes: self.search_projection_relationship_change_log_retained_bytes,
+            max_retained_bytes: self.max_search_projection_change_log_bytes,
+            restart_recoverable: self.durable.is_some(),
+        }
     }
 
     pub fn set_telemetry_sink(&mut self, telemetry: Option<Arc<dyn TelemetrySink>>) {
@@ -3126,10 +3264,27 @@ impl GraphStore {
     }
 
     pub fn stable_id_mapping(&self) -> Result<StoreStableIdMapping> {
-        self.durable.as_ref().map_or_else(
-            || Ok((*self.stable_id_mapping).clone()),
-            DurableStore::materialize_stable_id_mapping,
-        )
+        if let Some(durable) = &self.durable {
+            durable.materialize_stable_id_mapping()
+        } else if let Some(reader) = &self.stable_id_mapping_reader {
+            DurableStore::materialize_stable_id_mapping_from_reader(reader)
+        } else {
+            Ok((*self.stable_id_mapping).clone())
+        }
+    }
+
+    pub fn lookup_relationship_stable_id(&self, id: RelId) -> Result<Option<Value>> {
+        if let Some(durable) = &self.durable {
+            durable.lookup_relationship_stable_id(id)
+        } else if let Some(reader) = &self.stable_id_mapping_reader {
+            DurableStore::lookup_relationship_stable_id_from_reader(reader, id)
+        } else {
+            Ok(self
+                .stable_id_mapping
+                .relationship_stable_ids
+                .get(&id)
+                .cloned())
+        }
     }
 
     #[doc(hidden)]
@@ -3179,8 +3334,10 @@ impl GraphStore {
         if let Some(durable) = &mut self.durable {
             durable.write_stable_id_mapping(&mapping, covered_commit_epoch)?;
             self.stable_id_mapping = CowSegment::default();
+            self.stable_id_mapping_reader = None;
         } else {
             self.stable_id_mapping = mapping.into();
+            self.stable_id_mapping_reader = None;
         }
         Ok(())
     }
@@ -3307,6 +3464,11 @@ impl GraphStore {
             projected_graphs: self.projected_graphs.clone(),
             projected_graph_artifacts: self.projected_graph_artifacts.clone(),
             stable_id_mapping: self.stable_id_mapping.clone(),
+            stable_id_mapping_reader: self
+                .durable
+                .as_ref()
+                .and_then(DurableStore::stable_id_mapping_reader)
+                .or_else(|| self.stable_id_mapping_reader.clone()),
             initial_import_source_fingerprint: self.initial_import_source_fingerprint.clone(),
             search_projection_database_identity: self.search_projection_database_identity,
             search_projection_change_log_start_epoch: self.search_projection_change_log_start_epoch,
@@ -3317,6 +3479,15 @@ impl GraphStore {
             max_search_projection_change_log_bytes: self.max_search_projection_change_log_bytes,
             search_projection_primary_key_capture_limits: self
                 .search_projection_primary_key_capture_limits,
+            capture_relationship_search_changes: self.capture_relationship_search_changes,
+            relationship_change_capture_limits: self.relationship_change_capture_limits,
+            search_projection_relationship_change_log_start_epoch: self
+                .search_projection_relationship_change_log_start_epoch,
+            search_projection_relationship_changes: self
+                .search_projection_relationship_changes
+                .clone(),
+            search_projection_relationship_change_log_retained_bytes: self
+                .search_projection_relationship_change_log_retained_bytes,
             source_scan_manifest: self.source_scan_manifest.clone(),
             storage_recovery_report: self.storage_recovery_report.clone(),
             canonical_base: self.canonical_base.clone(),
@@ -5202,6 +5373,12 @@ impl hawdb_storage::graph_engine::GraphReadEngine for GraphStore {
         &self,
     ) -> hawdb_storage::projection::SearchProjectionChangefeedStatus {
         GraphStore::search_projection_changefeed_status(self)
+    }
+
+    fn search_projection_relationship_changefeed_status(
+        &self,
+    ) -> hawdb_storage::projection::SearchProjectionRelationshipChangefeedStatus {
+        GraphStore::search_projection_relationship_changefeed_status(self)
     }
 
     fn append_table_schema(

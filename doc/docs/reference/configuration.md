@@ -14,7 +14,7 @@ sidebar_position: 1
 
 ## `DatabaseConfig`
 
-Total exported fields: **56**.
+Total exported fields: **58**.
 
 | Field | Type | Default | Description |
 | --- | --- | --- | --- |
@@ -62,6 +62,8 @@ Total exported fields: **56**.
 | `max_search_projection_change_log_entries` | `Option<usize>` | `Some( DEFAULT_SEARCH_PROJECTION_CHANGE_LOG_MAX_ENTRIES, )` | See `src/api/config.rs`. |
 | `max_search_projection_change_log_bytes` | `Option<usize>` | `Some( DEFAULT_SEARCH_PROJECTION_CHANGE_LOG_MAX_BYTES, )` | See `src/api/config.rs`. |
 | `search_projection_relational_change_limits` | `RelationalPrimaryKeyChangeCaptureLimits` | `Default::default()` | See `src/api/config.rs`. |
+| `capture_relationship_search_changes` | `bool` | `false` | Opt-in capture of relationship mutation identities for the optional v2 edge search projection changefeed. Off by default. |
+| `relationship_change_capture_limits` | `RelationshipChangeCaptureLimits` | `Default::default()` | Per-commit key and byte limits for optional v2 relationship change capture. |
 | `max_plan_cache_entries` | `Option<usize>` | `Some(DEFAULT_PLAN_CACHE_MAX_ENTRIES)` | Maximum entries per graph physical-plan, parameter-binding-template, or relational SQL-template cache. |
 | `max_parameter_binding_cache_bytes` | `usize` | `16 * 1024 * 1024` | Requested-heap budget for the shared logical parameter-binding cache, including its keys and table capacity. Defaults to 16 MiB; zero disables admission. In-flight plans, physical-plan caches, allocator rounding and fixed cache metadata are outside this retention bound. |
 | `max_physical_plan_cache_bytes` | `usize` | `16 * 1024 * 1024` | Requested-heap retention limit for each graph physical-plan cache. Includes keys, IR, traces, shared payloads and spare table capacity. Defaults to 16 MiB; zero disables admission. Allocator rounding, in-flight caller-owned plans and relational SQL templates are separate. Applied independently to live cache instances, including private read and transaction caches: total database/process retention grows with their number and is not charged to `query_memory_bytes`. |

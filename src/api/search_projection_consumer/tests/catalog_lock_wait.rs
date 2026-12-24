@@ -197,6 +197,28 @@ fn remaining_consumer_operations_honor_short_catalog_lock_deadline() {
         other => panic!("begin_catch_up: unexpected error {other:?}"),
     }
 
+    // Defined relationship consumers enter below the ordinary catch-up wrapper.
+    let started = Instant::now();
+    let err = db
+        .begin_search_projection_consumer_catch_up_with_relationship_domains(
+            &consumer,
+            ProjectionConsumerCatchUpConfig {
+                task: RuntimeTaskContext::default().with_admission_wait(wait),
+                ..super::covered::config()
+            },
+            |_, _, _| Ok(crate::ProjectionMappingStatus::Done),
+            crate::ProjectionSourceScope::Database,
+            &["WORKS_AT".to_owned()],
+        )
+        .err()
+        .expect("relationship catch-up should fail busy");
+    match err {
+        ProjectionConsumerCatchUpError::Consumer(Error::Database(db_err)) => {
+            assert_short_busy("relationship_catch_up", started, db_err);
+        }
+        other => panic!("relationship_catch_up: unexpected error {other:?}"),
+    }
+
     // Operations without a task parameter inherit the active caller scope.
     let scoped = |label: &str, f: &mut dyn FnMut() -> SearchProjectionConsumerResult<()>| {
         let task = RuntimeTaskContext::default().with_admission_wait(wait);

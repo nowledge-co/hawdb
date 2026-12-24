@@ -735,6 +735,8 @@ impl GraphStore {
             &ops,
             staged_relational_primary_key_changes,
         )?;
+        let staged_relationship_change =
+            self.prepare_relationship_search_changes_for_ops(catalog, next_commit_epoch, &ops)?;
         let wal_result =
             if preserve_single_create_wal && let [op @ WalOp::CreateNode { .. }] = ops.as_slice() {
                 self.append_durable_wal_single(op)
@@ -745,6 +747,7 @@ impl GraphStore {
         wal_result?;
         *catalog = working_catalog;
         self.install_search_projection_change(staged_projection_change);
+        self.install_relationship_search_change(staged_relationship_change);
         // Consume the appended record's classification so it cannot outlive
         // this commit.
         let changes_graph = std::mem::take(&mut self.pending_commit_changes_graph);
@@ -990,6 +993,13 @@ impl GraphStore {
                     self.commit_epoch + 1,
                 ),
             );
+            if self.capture_relationship_search_changes {
+                self.install_relationship_search_change(
+                    search_projection_capture::PreparedRelationshipSearchChange::Gap(
+                        self.commit_epoch + 1,
+                    ),
+                );
+            }
         }
         Ok(())
     }
@@ -1043,6 +1053,13 @@ impl GraphStore {
                     self.commit_epoch + 1,
                 ),
             );
+            if self.capture_relationship_search_changes {
+                self.install_relationship_search_change(
+                    search_projection_capture::PreparedRelationshipSearchChange::Gap(
+                        self.commit_epoch + 1,
+                    ),
+                );
+            }
         }
         Ok(())
     }

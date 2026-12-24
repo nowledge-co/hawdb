@@ -35,8 +35,15 @@ impl GraphStore {
             relational_changes,
             Some(work),
         )?;
+        let rel_change = self.prepare_relationship_search_changes_for_ops_with_work_context(
+            catalog,
+            commit_epoch,
+            ops,
+            Some(work),
+        )?;
         work.checkpoint().map_err(HawDBError::from_storage_error)?;
         self.install_search_projection_change(change);
+        self.install_relationship_search_change(rel_change);
         Ok(())
     }
 }

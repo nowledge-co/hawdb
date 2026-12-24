@@ -30,12 +30,22 @@ pub type SearchProjectionInitializer =
 /// the raw catch-up and covered-update APIs, which bind the native consumer and
 /// operation without authenticating mapper semantics against this definition.
 /// Such callers must preserve this definition's mapper/scope/version agreement.
+/// Additive projection domain specification supporting node labels, relational
+/// tables, and relationship types without changing [`ProjectionSourceScope`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ProjectionDomainSpec {
+    pub node_labels: Vec<String>,
+    pub relational_tables: Vec<String>,
+    pub relationship_types: Vec<String>,
+}
+
 #[derive(Clone)]
 pub struct SearchProjectionDefinition {
     name: SearchProjectionConsumerId,
     version: NonZeroU64,
     id: SearchProjectionConsumerId,
     scope: ProjectionSourceScope,
+    relationship_types: Vec<String>,
     initialize: SearchProjectionInitializer,
     delta: ProjectionMappingFunction,
     full: ProjectionBaselineMappingFunction,
@@ -48,6 +58,7 @@ impl std::fmt::Debug for SearchProjectionDefinition {
             .field("version", &self.version)
             .field("consumer_id", &self.id)
             .field("scope", &self.scope)
+            .field("relationship_types", &self.relationship_types)
             .finish_non_exhaustive()
     }
 }
@@ -97,6 +108,71 @@ impl SearchProjectionDefinition {
             version,
             id,
             scope,
+            relationship_types: Vec::new(),
+            initialize,
+            delta,
+            full,
+        })
+    }
+
+    pub fn from_domains(
+        name: SearchProjectionConsumerId,
+        version: NonZeroU64,
+        mut domains: ProjectionDomainSpec,
+        initialize: SearchProjectionInitializer,
+        delta: ProjectionMappingFunction,
+        full: ProjectionBaselineMappingFunction,
+    ) -> Result<Self> {
+        for names in [
+            &mut domains.node_labels,
+            &mut domains.relational_tables,
+            &mut domains.relationship_types,
+        ] {
+            if names.iter().any(|entry| entry.is_empty()) {
+                return Err(HawDBError::Semantic(
+                    "projection definition source names must be non-empty".into(),
+                ));
+            }
+            names.sort();
+            names.dedup();
+        }
+        if domains.relationship_types.is_empty() {
+            return Self::new(
+                name,
+                version,
+                ProjectionSourceScope::Domains {
+                    node_labels: domains.node_labels,
+                    relational_tables: domains.relational_tables,
+                },
+                initialize,
+                delta,
+                full,
+            );
+        }
+        let identity = serde_json::to_vec(&(
+            "hawdb-projection-definition-v2-domains",
+            name.as_str(),
+            version.get(),
+            (
+                &domains.node_labels,
+                &domains.relational_tables,
+                &domains.relationship_types,
+            ),
+        ))
+        .map_err(|error| HawDBError::Semantic(error.to_string()))?;
+        let id = SearchProjectionConsumerId::new(format!(
+            "definition.{}",
+            hawdb_integrity::sha256(&identity)
+        ))?;
+        Ok(Self {
+            name,
+            version,
+            id,
+            scope: ProjectionSourceScope::Domains {
+                node_labels: domains.node_labels,
+                relational_tables: domains.relational_tables,
+            },
+            relationship_types: domains.relationship_types,
             initialize,
             delta,
             full,
@@ -114,6 +190,22 @@ impl SearchProjectionDefinition {
     }
     pub fn scope(&self) -> &ProjectionSourceScope {
         &self.scope
+    }
+    pub fn relationship_types(&self) -> &[String] {
+        &self.relationship_types
+    }
+    pub fn domains(&self) -> Option<ProjectionDomainSpec> {
+        match &self.scope {
+            ProjectionSourceScope::Database => None,
+            ProjectionSourceScope::Domains {
+                node_labels,
+                relational_tables,
+            } => Some(ProjectionDomainSpec {
+                node_labels: node_labels.clone(),
+                relational_tables: relational_tables.clone(),
+                relationship_types: self.relationship_types.clone(),
+            }),
+        }
     }
 
     pub(crate) fn initialize(
@@ -165,12 +257,18 @@ impl Database {
         projection_directory: impl AsRef<Path>,
         options: SearchProjectionConsumerOptions,
     ) -> SearchProjectionConsumerResult<SearchProjectionConsumer> {
-        self.open_or_create_search_projection_consumer(
+        let consumer = self.open_or_create_search_projection_consumer(
             definition.consumer_id().clone(),
             projection_directory,
             options,
             |source, index| definition.initialize(source, index),
-        )
+        )?;
+        if !definition.relationship_types().is_empty() {
+            let mut runtime = self.runtime.get_mut()?;
+            runtime.store.set_capture_relationship_search_changes(true);
+            self.config.capture_relationship_search_changes = true;
+        }
+        Ok(consumer)
     }
 
     pub fn begin_defined_search_projection_consumer_catch_up<'consumer>(
@@ -186,11 +284,12 @@ impl Database {
             return Err(SearchProjectionConsumerError::InvalidHandle.into());
         }
         Ok(DefinedProjectionStagingSession {
-            session: self.begin_search_projection_consumer_catch_up_in(
+            session: self.begin_search_projection_consumer_catch_up_with_relationship_domains(
                 consumer,
                 config,
                 definition.delta,
                 definition.scope.clone(),
+                definition.relationship_types(),
             )?,
             definition,
         })

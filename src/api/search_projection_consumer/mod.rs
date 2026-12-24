@@ -49,7 +49,8 @@ pub use covered::{
     ProjectionCoveredConsumerUpdate, ProjectionPreparedConsumerUpdate,
 };
 pub use definition::{
-    DefinedProjectionStagingSession, SearchProjectionDefinition, SearchProjectionInitializer,
+    DefinedProjectionStagingSession, ProjectionDomainSpec, SearchProjectionDefinition,
+    SearchProjectionInitializer,
 };
 
 /// How long a Consumer publication queues for its background admission when

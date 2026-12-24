@@ -133,6 +133,10 @@ pub trait GraphReadEngine {
         &self,
     ) -> crate::projection::SearchProjectionChangefeedStatus;
 
+    fn search_projection_relationship_changefeed_status(
+        &self,
+    ) -> crate::projection::SearchProjectionRelationshipChangefeedStatus;
+
     fn append_table_schema(&self, table: &str) -> Option<&AppendTableSchema>;
 
     fn initial_import_source_fingerprint(&self) -> Option<&str>;

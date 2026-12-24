@@ -211,11 +211,13 @@ pub use retained_query::{
     RetainedQueryBatch, RetainedQueryCursor, RetainedQueryError, RetainedQueryOptions,
     RetainedQueryProfile, RetainedQueryStatus,
 };
+mod relationship_search;
 mod resource_profile;
 mod runtime_cell;
 mod search_projection_catch_up;
 mod search_projection_consumer;
 mod statement_shape;
+pub use relationship_search::*;
 pub use search_projection_consumer::*;
 mod system_schema;
 mod system_variables;
@@ -854,6 +856,8 @@ fn configure_search_projection_changefeed(store: &mut GraphStore, config: &Datab
         config.max_search_projection_change_log_entries,
     );
     store.set_max_search_projection_change_log_bytes(config.max_search_projection_change_log_bytes);
+    store.set_capture_relationship_search_changes(config.capture_relationship_search_changes);
+    store.set_relationship_change_capture_limits(config.relationship_change_capture_limits);
 }
 
 fn configure_relational_fast_paths(store: &mut GraphStore, config: &DatabaseConfig) {

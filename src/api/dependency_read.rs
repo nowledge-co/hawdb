@@ -234,6 +234,15 @@ pub(super) fn collect_node_dependencies(
         {
             return graph_match::collect(program, Some(predicate), catalog, store, dependencies);
         }
+        if matches!(input.as_ref(), P::AdjacencyExpandExec { .. }) {
+            return graph_match::collect_expand(
+                input,
+                Some(predicate),
+                catalog,
+                store,
+                dependencies,
+            );
+        }
     }
     if let P::FilterExec { predicate, input } = plan
         && let Some((variable, label)) = complete_node_source(input)
@@ -270,7 +279,7 @@ pub(super) fn collect_node_dependencies(
         | P::IndexNodeCompositeRangeSeek { label, .. }
         | P::IndexNodeRangeSeek { label, .. } => VersionKey::ReadNodeDomain((!label.is_empty()).then(|| label.clone())),
         P::GraphMatchExec { program, input: None } => return graph_match::collect(program, None, catalog, store, dependencies),
-        P::AdjacencyExpandExec { .. } => return graph_match::collect_expand(plan, catalog, store, dependencies),
+        P::AdjacencyExpandExec { .. } => return graph_match::collect_expand(plan, None, catalog, store, dependencies),
         P::FilterExec { input, .. }
         | P::ProjectExec { input, .. }
         | P::AggregateExec { input, .. }

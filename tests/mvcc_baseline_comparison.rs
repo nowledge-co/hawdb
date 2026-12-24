@@ -226,6 +226,7 @@ fn mapped(
             Ok(Some(document(&format!("record:{id}"), body)))
         }
         ProjectionFullSourceItem::RelationalTable { .. } => Ok(None),
+        ProjectionFullSourceItem::GraphRelationshipCandidate { .. } => Ok(None),
         ProjectionFullSourceItem::End { source_epoch } => {
             assert_eq!(source_epoch, ctx.source_epoch());
             Ok(None)

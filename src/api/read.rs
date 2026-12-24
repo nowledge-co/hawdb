@@ -1569,6 +1569,13 @@ impl<S: system_sql::SystemSqlStore> system_sql::SystemSqlStore
         self.store.search_projection_changefeed_status()
     }
 
+    fn search_projection_relationship_changefeed_status(
+        &self,
+    ) -> hawdb_storage::projection::SearchProjectionRelationshipChangefeedStatus {
+        self.store
+            .search_projection_relationship_changefeed_status()
+    }
+
     fn branch_changes(
         &self,
         catalog: &crate::schema::Catalog,

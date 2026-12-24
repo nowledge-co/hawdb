@@ -412,6 +412,23 @@ impl<'a> EmbeddedReadSnapshot<'a> {
         )
     }
 
+    pub fn rebind_relationship_search_hits(
+        &mut self,
+        hits: &[crate::search::SearchHit],
+        access_control: Option<&crate::QueryAccessControlContext>,
+        max_rows: usize,
+    ) -> Result<crate::RelationshipSearchRebindOutput> {
+        self.task_context
+            .checkpoint()
+            .map_err(HawDBError::RuntimeTaskStopped)?;
+        let max_rows = self.statement_row_budget(max_rows)?;
+        // Fail fast before scanning; BudgetedReadSnapshot enforces and charges
+        // the exact remaining payload byte budget on completion.
+        let _ = self.remaining_payload_bytes()?;
+        self.transaction
+            .rebind_relationship_search_hits(hits, access_control, max_rows)
+    }
+
     /// Generates typed Search candidates from the projection generation pinned
     /// by this snapshot and charges the returned hits to its cumulative budget.
     ///

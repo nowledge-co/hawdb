@@ -186,6 +186,9 @@ fn fanout(
         ProjectionMappingInput::DeleteDocument { document_id, .. } => {
             context.delete(document_id)?
         }
+        ProjectionMappingInput::GraphRelationship { .. } => {
+            panic!("unexpected relationship input in node/relational session")
+        }
         ProjectionMappingInput::End { source_epoch } => {
             assert_eq!(source_epoch, context.source_epoch())
         }
@@ -467,6 +470,9 @@ fn final_e(
             ctx.upsert(doc("record:a", "at-E"))?;
         }
         ProjectionMappingInput::DeleteDocument { document_id, .. } => ctx.delete(document_id)?,
+        ProjectionMappingInput::GraphRelationship { .. } => {
+            panic!("unexpected relationship input in node/relational session")
+        }
         ProjectionMappingInput::End { .. } => {}
     }
     Ok(ProjectionMappingStatus::Done)

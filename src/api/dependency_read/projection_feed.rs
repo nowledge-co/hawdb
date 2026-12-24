@@ -89,13 +89,33 @@ impl Database {
         reads: PreparedReadLimits,
         total_feed: ProjectionFeedLimits,
     ) -> std::result::Result<PreparedProjectionFeed, ProjectionFeedError> {
+        self.begin_prepared_projection_feed_with_relationships(
+            start_epoch,
+            reads,
+            total_feed,
+            false,
+        )
+    }
+
+    #[doc(hidden)]
+    pub fn begin_prepared_projection_feed_with_relationships(
+        &self,
+        start_epoch: u64,
+        reads: PreparedReadLimits,
+        total_feed: ProjectionFeedLimits,
+        include_relationships: bool,
+    ) -> std::result::Result<PreparedProjectionFeed, ProjectionFeedError> {
         let prepared = self
             .begin_prepared_read(reads)
             .map_err(ProjectionFeedError::Source)?;
         let cursor = prepared
             .read
             .store
-            .capture_projection_feed(start_epoch, total_feed)?;
+            .capture_projection_feed_with_relationships(
+                start_epoch,
+                total_feed,
+                include_relationships,
+            )?;
         Ok(PreparedProjectionFeed {
             prepared,
             cursor,
@@ -130,6 +150,20 @@ impl PreparedProjectionFeed {
                 .dependencies
                 .graph
                 .record(key)
+                .map_err(HawDBError::from_execution_error)?;
+        }
+        Ok(())
+    }
+
+    pub(in crate::api) fn record_relationship_domains(
+        &mut self,
+        relationship_types: &[String],
+    ) -> Result<()> {
+        for rel_type in relationship_types {
+            self.prepared
+                .dependencies
+                .graph
+                .record(VersionKey::ReadRelationshipDomain(Some(rel_type.clone())))
                 .map_err(HawDBError::from_execution_error)?;
         }
         Ok(())
