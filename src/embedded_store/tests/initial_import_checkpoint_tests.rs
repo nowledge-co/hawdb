@@ -1075,8 +1075,14 @@ fn initial_import_1715_single_background_slot_contends_cleanly_with_automatic_ch
             .uncheckpointed_deltas,
         0
     );
-    assert_eq!(governor.snapshot().queued_admission_waiters, 0);
     drop(handle);
+    // Automatic checkpointing runs on a 20 ms timer while `handle` is open and
+    // can still have an unscheduled waiter in `governor` after the first
+    // checkpoint completes. Dropping `handle` stops and joins the background
+    // worker, so any waiter or background permit left behind now is a leak.
+    let settled = governor.snapshot();
+    assert_eq!(settled.queued_admission_waiters, 0);
+    assert_eq!(settled.active_background_tasks, 0);
 
     let reopened = fixture.open();
     let index = reopened.search_projection().unwrap().index();
