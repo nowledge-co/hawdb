@@ -1531,6 +1531,39 @@ where
 }
 
 impl DatabaseReadTransaction {
+    pub(crate) fn config(&self) -> &DatabaseConfig {
+        &self.config
+    }
+
+    pub(crate) fn prepare_runtime_request(
+        &self,
+        request: QueryRequest<'_>,
+    ) -> Result<PreparedRuntimeQuery> {
+        query_runtime::RuntimePlanningContext {
+            branch_id: self.current_branch.as_ref().map(|current| current.info.id),
+            catalog: &self.catalog,
+            store: &self.store,
+            optimizer: &self.optimizer,
+            config: &self.config,
+            system_variables: &self.system_variables,
+        }
+        .prepare_for_read_transaction(
+            request.cypher.to_string(),
+            request.parameters.unwrap_or(&BTreeMap::new()),
+            &self.plan_cache,
+            &self.optimizer_planning_cache,
+            query_runtime::QueryExecutionOptions::for_request(request, None),
+        )
+    }
+
+    pub(crate) fn prepare_sql(
+        &self,
+        sql_text: &str,
+    ) -> Result<crate::relational_sql::PreparedRelationalSql> {
+        self.store.ensure_usable()?;
+        self.relational_plan_template_cache.prepare(sql_text)
+    }
+
     /// Streams the canonical graph-derived search rows of this pinned snapshot.
     ///
     /// Rows use the same mapping as graph deltas, including business labels.

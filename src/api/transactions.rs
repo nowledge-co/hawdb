@@ -4,6 +4,7 @@
 //! Transaction execution, commit and SQL session control.
 
 use super::*;
+use hawdb_executor::runtime_admission::RuntimeAdmissionPlan;
 
 impl DatabaseTransactionRuntime {
     pub(super) fn from_database(db: &Database) -> Result<Self> {
@@ -637,7 +638,7 @@ pub(super) fn execute_graph_transaction_plan(
 /// One statement-local preparation. Its borrowed request keeps parameters,
 /// authorization, scoring and the combined task context identical during replay.
 /// The transaction's admission remains held while locks are acquired.
-pub(super) struct PreparedGraphTransactionRequest<'a> {
+pub(crate) struct PreparedGraphTransactionRequest<'a> {
     pub(super) request: QueryRequest<'a>,
     pub(super) statement: cypher::Statement,
     pub(super) optimized: OptimizedQueryPlan,
@@ -728,6 +729,72 @@ impl<'a> PreparedGraphTransactionRequest<'a> {
         })
     }
 
+    pub(super) fn runtime_admission_plan(
+        &self,
+        runtime: &DatabaseTransactionRuntime,
+        state: &DatabaseTransactionState,
+    ) -> Result<RuntimeAdmissionPlan> {
+        let transaction = state
+            .graph_transaction
+            .as_ref()
+            .expect("database transaction must own a graph workspace");
+        let work_request =
+            query_work_request_for_statement(&runtime.system_variables, &self.statement)?;
+        let is_mutation = executor::is_mutation_plan(&self.optimized.physical_plan)?;
+        let streaming_eligible = !executor::requires_write_access(&self.optimized.physical_plan);
+        let estimated_memory_bytes = if is_mutation {
+            executor::estimated_mutation_memory_bytes(
+                runtime.config.mutation_limits,
+                runtime.config.max_wal_record_bytes,
+            )
+        } else {
+            executor::estimated_execution_memory(
+                &self.optimized.physical_plan,
+                &runtime.config.execution_memory,
+            )
+            .total_bytes
+        };
+        let mut required_io_slots = 0;
+        hawdb_plan_cypher::visit_plan(&self.optimized.physical_plan, &mut |node| {
+            if node.kind() == hawdb_plan_cypher::PhysicalPlanKind::SourceSegmentScan {
+                required_io_slots =
+                    required_io_slots.max(crate::executor::SOURCE_SEGMENT_SCAN_IO_DEPTH);
+            }
+        });
+        let parallel_morsel_eligible = !is_mutation
+            && executor::supports_default_morsel_parallelism(
+                &self.optimized.physical_plan,
+                transaction.catalog(),
+            );
+        let morsel_parallelism = if parallel_morsel_eligible {
+            let read_store =
+                crate::executor::store_adapter::GraphStoreExecutionAdapter(transaction.store());
+            executor::default_morsel_parallelism(
+                &self.optimized.physical_plan,
+                transaction.catalog(),
+                &read_store,
+                &runtime.config.execution_memory,
+            )
+        } else {
+            1
+        };
+        let external_read_parallelism = if is_mutation {
+            1
+        } else {
+            executor::max_external_read_parallelism(&self.optimized.physical_plan)
+        };
+        Ok(RuntimeAdmissionPlan {
+            work_request,
+            is_mutation,
+            reserves_result_memory: true,
+            estimated_memory_bytes,
+            streaming_eligible,
+            required_io_slots,
+            parallel_execution_eligible: parallel_morsel_eligible || external_read_parallelism > 1,
+            max_parallelism: morsel_parallelism.max(external_read_parallelism),
+        })
+    }
+
     pub(super) fn returns_statement_rows(&self) -> bool {
         hawdb_executor::mutation::mutation_returns_rows(&self.optimized.physical_plan)
     }
@@ -760,6 +827,46 @@ impl<'a> PreparedGraphTransactionRequest<'a> {
             self.request.parameters.unwrap_or(&BTreeMap::new()),
             GraphTransactionStatementOptions {
                 execution: query_runtime::QueryExecutionOptions::for_request(self.request, None),
+                read_dependencies: state.read_dependencies.as_mut(),
+            },
+        )
+    }
+}
+
+pub(crate) fn prepare_graph_transaction_request_for_admission<'a>(
+    runtime: &DatabaseTransactionRuntime,
+    state: &mut DatabaseTransactionState,
+    request: QueryRequest<'a>,
+) -> Result<(PreparedGraphTransactionRequest<'a>, RuntimeAdmissionPlan)> {
+    let prepared = PreparedGraphTransactionRequest::prepare(runtime, state, request)?;
+    let admission = prepared.runtime_admission_plan(runtime, state)?;
+    Ok((prepared, admission))
+}
+
+impl<'a> PreparedGraphTransactionRequest<'a> {
+    pub(crate) fn execute_with_limits(
+        &self,
+        runtime: &DatabaseTransactionRuntime,
+        state: &mut DatabaseTransactionState,
+        task_context: &hawdb_core::RuntimeTaskContext,
+        output_limits: QueryStreamOptions,
+    ) -> Result<GraphTransactionStatementOutcome> {
+        let transaction = state
+            .graph_transaction
+            .as_mut()
+            .expect("database transaction must own a graph workspace");
+        let request = self
+            .request
+            .with_task_context(task_context)
+            .with_restrictive_output_limits(output_limits);
+        execute_graph_transaction_plan(
+            runtime,
+            transaction,
+            &self.statement,
+            &self.optimized,
+            request.parameters.unwrap_or(&BTreeMap::new()),
+            GraphTransactionStatementOptions {
+                execution: query_runtime::QueryExecutionOptions::for_request(request, None),
                 read_dependencies: state.read_dependencies.as_mut(),
             },
         )

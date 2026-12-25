@@ -360,8 +360,8 @@ pub use compat::{
 pub use compiled_capabilities::compiled_runtime_capabilities;
 pub use cypher::RelationshipDirection;
 pub use embedded::{
-    EmbeddedDeploymentProfile, EmbeddedQueryError, EmbeddedRuntimeResources, HawDBEmbedded,
-    HawDBEmbeddedOpenOptions,
+    EmbeddedDeploymentProfile, EmbeddedQueryError, EmbeddedReadTransaction,
+    EmbeddedRuntimeResources, HawDBEmbedded, HawDBEmbeddedOpenOptions,
 };
 pub use embedded_concurrent::HawDBConcurrentEmbedded;
 pub use embedded_store::{

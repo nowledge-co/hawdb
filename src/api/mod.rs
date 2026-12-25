@@ -92,6 +92,7 @@ use transactions::*;
 pub(crate) use transactions::{
     commit_database_transaction_state, execute_concurrent_graph_transaction_request,
     execute_recorded_database_transaction_sql_request,
+    prepare_graph_transaction_request_for_admission,
 };
 mod graph_adapter;
 mod graph_fold;
@@ -136,7 +137,8 @@ pub(crate) use concurrent::set_commit_boundary_hook;
 #[cfg(test)]
 pub(crate) use concurrent::AutocommitMutationPhase;
 pub(crate) use concurrent::{
-    ExclusiveDatabaseLease, PublishedConcurrentRead, SharedDatabaseGuard, SharedDatabaseOwner,
+    sql_statement_uses_snapshot, ExclusiveDatabaseLease, PublishedConcurrentRead,
+    SharedDatabaseGuard, SharedDatabaseOwner,
 };
 mod vector_index;
 pub use vector_index::{
@@ -200,7 +202,7 @@ pub use query_preparation_metrics::{query_preparation_metrics, QueryPreparationM
 mod sql_runtime;
 #[cfg(feature = "tokio-runtime")]
 pub(crate) use sql_runtime::PreparedRuntimeSql;
-pub(crate) use sql_runtime::RuntimeSqlPlanningSnapshot;
+pub(crate) use sql_runtime::{sql_work_request, RuntimeSqlPlanningSnapshot};
 mod retained_query;
 pub(crate) use retained_query::EmbeddedRuntimeBinding;
 pub use retained_query::{
