@@ -3154,6 +3154,7 @@ enum BlockingSource {
     ThreadCountTarget,
     ShortestPath,
     GraphAlgorithm,
+    GraphAlgorithmRequested,
     ThreadKey,
     ThreadState,
     ShortestOutput,
@@ -3406,7 +3407,9 @@ fn run_blocking_source_admission(persisted: bool, source: BlockingSource) {
                 },
             }
         }
-        BlockingSource::GraphAlgorithm | BlockingSource::GraphRelationship => {
+        BlockingSource::GraphAlgorithm
+        | BlockingSource::GraphAlgorithmRequested
+        | BlockingSource::GraphRelationship => {
             store
                 .register_projected_graph(
                     "graph",
@@ -3417,17 +3420,30 @@ fn run_blocking_source_admission(persisted: bool, source: BlockingSource) {
                     },
                 )
                 .unwrap();
+            let visible_predicate = Predicate::PropertyEq {
+                variable: "n".into(),
+                property: "visible".into(),
+                value: Value::Bool(true),
+            };
+            let node_visibility_predicate =
+                if matches!(source, BlockingSource::GraphAlgorithmRequested) {
+                    Predicate::And(vec![
+                        visible_predicate,
+                        Predicate::PropertyIsNotNull {
+                            variable: "n".into(),
+                            property: "body".into(),
+                        },
+                    ])
+                } else {
+                    visible_predicate
+                };
             PhysicalPlan::GraphAlgorithm {
                 algorithm: hawdb_plan_cypher::GraphAlgorithmKind::PageRank,
                 graph_name: "graph".into(),
                 options: Default::default(),
                 score_column: "score".into(),
                 return_node_identity: false,
-                node_visibility_predicate: Some(Predicate::PropertyEq {
-                    variable: "n".into(),
-                    property: "visible".into(),
-                    value: Value::Bool(true),
-                }),
+                node_visibility_predicate: Some(node_visibility_predicate),
             }
         }
     };
@@ -3507,6 +3523,7 @@ fn run_blocking_source_admission(persisted: bool, source: BlockingSource) {
             | BlockingSource::ThreadRepair
             | BlockingSource::ThreadCountTarget
             | BlockingSource::ShortestPath
+            | BlockingSource::GraphAlgorithm
     ) {
         assert!(
             result.is_ok(),
@@ -3571,13 +3588,23 @@ fn shortest_path_admits_cold_endpoint_payload_before_copy() {
 }
 
 #[test]
-fn graph_algorithm_admits_native_visibility_payload_before_copy() {
+fn graph_algorithm_ignores_native_unused_visibility_payload_before_copy() {
     run_blocking_source_admission(false, BlockingSource::GraphAlgorithm);
 }
 
 #[test]
-fn graph_algorithm_admits_cold_visibility_payload_before_copy() {
+fn graph_algorithm_ignores_cold_unused_visibility_payload_before_copy() {
     run_blocking_source_admission(true, BlockingSource::GraphAlgorithm);
+}
+
+#[test]
+fn graph_algorithm_admits_native_visibility_payload_before_copy() {
+    run_blocking_source_admission(false, BlockingSource::GraphAlgorithmRequested);
+}
+
+#[test]
+fn graph_algorithm_admits_cold_visibility_payload_before_copy() {
+    run_blocking_source_admission(true, BlockingSource::GraphAlgorithmRequested);
 }
 
 #[test]
