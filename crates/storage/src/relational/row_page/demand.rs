@@ -444,14 +444,18 @@ impl RelationalRowPageDemandReader {
             .validate_requested_fields(requested_fields, table_root.column_count.get() as usize)?;
         context.admit_descriptor_search(table_root.page_count)?;
 
-        let mut encoded_keys = BTreeMap::new();
+        let mut encoded_keys = Vec::with_capacity(
+            primary_keys
+                .len()
+                .min(limits.max_rows.get().saturating_add(1)),
+        );
         for primary_key in primary_keys {
             let encoded = encode_ordered_relational_key(primary_key)
                 .map_err(|error| RelationalRowPageDemandReadError::Admission(error.to_string()))?;
-            encoded_keys
-                .entry(encoded)
-                .or_insert_with(|| primary_key.clone());
+            encoded_keys.push((encoded, primary_key.clone()));
         }
+        encoded_keys.sort_by(|left, right| left.0.cmp(&right.0));
+        encoded_keys.dedup_by(|left, right| left.0 == right.0);
         if encoded_keys.len() > limits.max_rows.get() {
             return Err(RelationalRowPageDemandReadError::Admission(format!(
                 "relational row multi-point read needs {} keys, exceeding row limit {}",
@@ -460,13 +464,12 @@ impl RelationalRowPageDemandReader {
             )));
         }
 
-        let mut page_groups = BTreeMap::<
-            u64,
-            (
-                Arc<RelationalRowPageRootDescriptor>,
-                Vec<(Vec<u8>, RelationalKey)>,
-            ),
-        >::new();
+        type PageGroup = (
+            Arc<RelationalRowPageRootDescriptor>,
+            Vec<(Vec<u8>, RelationalKey)>,
+        );
+        let mut page_groups: Vec<PageGroup> = Vec::new();
+        let mut last_group_ordinal: Option<u64> = None;
         let mut session = self.root.descriptor_session();
         let mut last_page: Option<(u64, Arc<RelationalRowPageRootDescriptor>)> = None;
         for (encoded, primary_key) in encoded_keys {
@@ -474,11 +477,17 @@ impl RelationalRowPageDemandReader {
             if let Some((last_ordinal, last_descriptor)) = &last_page {
                 if encoded.as_slice() <= last_descriptor.upper_bound.as_slice() {
                     if encoded.as_slice() >= last_descriptor.lower_bound.as_slice() {
-                        page_groups
-                            .entry(*last_ordinal)
-                            .or_insert_with(|| (Arc::clone(last_descriptor), Vec::new()))
-                            .1
-                            .push((encoded, primary_key));
+                        if last_group_ordinal == Some(*last_ordinal) {
+                            page_groups
+                                .last_mut()
+                                .expect("last_group_ordinal implies a non-empty page_groups")
+                                .1
+                                .push((encoded, primary_key));
+                        } else {
+                            page_groups
+                                .push((Arc::clone(last_descriptor), vec![(encoded, primary_key)]));
+                            last_group_ordinal = Some(*last_ordinal);
+                        }
                     }
                     continue;
                 }
@@ -505,18 +514,15 @@ impl RelationalRowPageDemandReader {
             if encoded.as_slice() >= descriptor.lower_bound.as_slice()
                 && encoded.as_slice() <= descriptor.upper_bound.as_slice()
             {
-                page_groups
-                    .entry(ordinal)
-                    .or_insert_with(|| (Arc::clone(&descriptor), Vec::new()))
-                    .1
-                    .push((encoded, primary_key));
+                page_groups.push((Arc::clone(&descriptor), vec![(encoded, primary_key)]));
+                last_group_ordinal = Some(ordinal);
             }
             last_page = Some((ordinal, descriptor));
         }
         drop(session);
 
         let mut rows = BTreeMap::new();
-        for (_, (descriptor, keys)) in page_groups {
+        for (descriptor, keys) in page_groups {
             context.checkpoint()?;
             let page = context.read_page(&descriptor)?;
             let view = page.view();
