@@ -736,3 +736,360 @@ fn initial_import_1707_geometric_schedule_bounds_write_amplification() {
     // The geometric amplification does not grow with the page count.
     assert!(geometric_ratios[1] <= 3.0 && geometric_ratios[0] <= 3.0);
 }
+
+fn single_background_slot_governor() -> hawdb_qos::RuntimeGovernor {
+    use hawdb_qos::{
+        IoConcurrencyBudget, RuntimeGovernor, RuntimeGovernorConfig, RuntimeMemorySnapshot,
+        RuntimeResourceBudget, RuntimeResourceSnapshot,
+    };
+    use std::num::NonZeroUsize;
+    RuntimeGovernor::new(
+        RuntimeGovernorConfig {
+            memory_budget_bytes: Some(2 << 30),
+            result_budget_bytes: 128 << 20,
+            background_task_limit: NonZeroUsize::new(1),
+            ..RuntimeGovernorConfig::shared_host()
+        },
+        RuntimeResourceSnapshot::from_parts(
+            RuntimeResourceBudget::from_limits(NonZeroUsize::new(2).unwrap(), None, None),
+            RuntimeMemorySnapshot::from_limits(Some(8 << 30), Some(6 << 30), None, None, None),
+        ),
+        IoConcurrencyBudget::new(2, 1),
+    )
+}
+
+fn hold_background_slot(governor: &hawdb_qos::RuntimeGovernor) -> hawdb_qos::RuntimePermit {
+    governor
+        .try_admit(
+            hawdb_qos::RuntimeWorkRequest::background_maintenance(0)
+                .with_blocking(false)
+                .with_cpu_slots(0),
+        )
+        .expect("single background slot should be free")
+}
+
+fn wait_for_queued_waiter(governor: &hawdb_qos::RuntimeGovernor, timeout: std::time::Duration) {
+    let started = std::time::Instant::now();
+    while governor.snapshot().queued_admission_waiters < 1 {
+        assert!(
+            started.elapsed() < timeout,
+            "initial import waiter never queued"
+        );
+        std::thread::yield_now();
+    }
+}
+
+#[test]
+fn initial_import_1715_waiting_admission_succeeds_after_background_slot_releases() {
+    use crate::SearchMaintenanceAdmission;
+    use std::time::Duration;
+
+    let fixture = ImportFixture::new("initial_import_1715_wait_success");
+    let governor = single_background_slot_governor();
+    assert_eq!(governor.snapshot().limits.background_task_limit.get(), 1);
+    let (handle, _) = EmbeddedStoreHandle::open_with_options_and_runtime_governor(
+        fixture.options.clone(),
+        governor.clone(),
+    )
+    .unwrap();
+    let wait = Duration::from_secs(10);
+
+    // 1. apply_initial_import_projection_delta_with_admission
+    let permit = hold_background_slot(&governor);
+    let apply_thread = std::thread::spawn({
+        let handle = handle.clone();
+        move || {
+            handle.apply_initial_import_projection_delta_with_admission(
+                import_page(0, 4),
+                IMPORT_SOURCE_EPOCH,
+                &SearchMaintenanceAdmission::new().with_wait(wait),
+            )
+        }
+    });
+    wait_for_queued_waiter(&governor, wait);
+    drop(permit);
+    let apply_report = apply_thread.join().unwrap().unwrap();
+    assert_eq!(apply_report.upserted_documents, 4);
+    let pending = handle
+        .initial_import_projection_pending()
+        .unwrap()
+        .expect("pending counters set after apply");
+    assert_eq!(pending.uncheckpointed_deltas, 1);
+
+    // 2. checkpoint_initial_import_projection_with_admission
+    let permit = hold_background_slot(&governor);
+    let ckpt_thread = std::thread::spawn({
+        let handle = handle.clone();
+        move || {
+            handle.checkpoint_initial_import_projection_with_admission(
+                &SearchMaintenanceAdmission::new().with_wait(wait),
+            )
+        }
+    });
+    wait_for_queued_waiter(&governor, wait);
+    drop(permit);
+    let ckpt_report = ckpt_thread.join().unwrap().unwrap();
+    assert_eq!(ckpt_report.document_count, 4);
+    assert_eq!(
+        handle
+            .initial_import_projection_pending()
+            .unwrap()
+            .unwrap()
+            .uncheckpointed_deltas,
+        0
+    );
+
+    // 3. apply_initial_import_projection_delta_and_checkpoint_with_admission
+    let permit = hold_background_slot(&governor);
+    let combined_thread = std::thread::spawn({
+        let handle = handle.clone();
+        move || {
+            handle.apply_initial_import_projection_delta_and_checkpoint_with_admission(
+                import_page(1, 4),
+                IMPORT_SOURCE_EPOCH,
+                &SearchMaintenanceAdmission::new().with_wait(wait),
+            )
+        }
+    });
+    wait_for_queued_waiter(&governor, wait);
+    drop(permit);
+    let combined_report = combined_thread.join().unwrap().unwrap();
+    assert!(combined_report.upserted_documents >= 4);
+    assert_eq!(
+        handle
+            .initial_import_projection_pending()
+            .unwrap()
+            .unwrap()
+            .uncheckpointed_deltas,
+        0
+    );
+    assert_eq!(governor.snapshot().queued_admission_waiters, 0);
+
+    // Reopen confirms durability and exact import provenance.
+    drop(handle);
+    let reopened = fixture.open();
+    let index = reopened.search_projection().unwrap().index();
+    assert_eq!(
+        index
+            .projection_freshness()
+            .import_source_graph_commit_epoch,
+        Some(IMPORT_SOURCE_EPOCH)
+    );
+    assert!(index.document("memory:m00000").is_some());
+    assert!(index.document("memory:m00004").is_some());
+}
+
+#[test]
+fn initial_import_1715_waiting_admission_timeout_leaves_no_partial_state() {
+    use crate::SearchMaintenanceAdmission;
+    use std::time::Duration;
+
+    let fixture = ImportFixture::new("initial_import_1715_wait_timeout");
+    let governor = single_background_slot_governor();
+    let (handle, _) = EmbeddedStoreHandle::open_with_options_and_runtime_governor(
+        fixture.options.clone(),
+        governor.clone(),
+    )
+    .unwrap();
+
+    // Seed one durable checkpoint so we can compare manifest bytes before and after.
+    handle
+        .apply_initial_import_projection_delta_and_checkpoint(
+            import_page(0, 4),
+            IMPORT_SOURCE_EPOCH,
+        )
+        .unwrap();
+    let manifest_path = fixture
+        .root
+        .join("search")
+        .join("search_projection.out_of_core.manifest.hawdb");
+    let manifest_before = std::fs::read(&manifest_path).unwrap();
+    let pending_before = handle.initial_import_projection_pending().unwrap();
+
+    let held = hold_background_slot(&governor);
+    let timeout = Duration::from_millis(120);
+
+    // Fail-fast default methods still refuse immediately.
+    let err = handle
+        .apply_initial_import_projection_delta(import_page(1, 4), IMPORT_SOURCE_EPOCH)
+        .unwrap_err();
+    assert!(
+        matches!(err, HawDBError::RuntimeAdmissionRefused(_)),
+        "{err:?}"
+    );
+
+    // All three waiting variants return retryable RuntimeAdmissionRefused on timeout.
+    for (label, result) in [
+        (
+            "apply",
+            handle
+                .apply_initial_import_projection_delta_with_admission(
+                    import_page(1, 4),
+                    IMPORT_SOURCE_EPOCH,
+                    &SearchMaintenanceAdmission::new().with_wait(timeout),
+                )
+                .map(|_| ()),
+        ),
+        (
+            "checkpoint",
+            handle
+                .checkpoint_initial_import_projection_with_admission(
+                    &SearchMaintenanceAdmission::new().with_wait(timeout),
+                )
+                .map(|_| ()),
+        ),
+        (
+            "apply_and_checkpoint",
+            handle
+                .apply_initial_import_projection_delta_and_checkpoint_with_admission(
+                    import_page(1, 4),
+                    IMPORT_SOURCE_EPOCH,
+                    &SearchMaintenanceAdmission::new().with_wait(timeout),
+                )
+                .map(|_| ()),
+        ),
+    ] {
+        let error = result.expect_err(label);
+        match &error {
+            HawDBError::RuntimeAdmissionRefused(refusal) => {
+                assert!(refusal.retryable, "{label}: {error:?}");
+            }
+            other => panic!("{label}: expected retryable RuntimeAdmissionRefused, got {other:?}"),
+        }
+    }
+
+    // Cancellation while queued returns RuntimeTaskStopped without mutating state.
+    let token = hawdb_core::RuntimeCancellationToken::new();
+    let cancelled = std::thread::spawn({
+        let handle = handle.clone();
+        let token = token.clone();
+        move || {
+            handle.apply_initial_import_projection_delta_with_admission(
+                import_page(1, 4),
+                IMPORT_SOURCE_EPOCH,
+                &SearchMaintenanceAdmission::new()
+                    .with_wait(Duration::from_secs(10))
+                    .with_cancellation(token),
+            )
+        }
+    });
+    wait_for_queued_waiter(&governor, Duration::from_secs(10));
+    token.cancel();
+    let stop_error = cancelled.join().unwrap().unwrap_err();
+    assert!(
+        matches!(stop_error, HawDBError::RuntimeTaskStopped(_)),
+        "{stop_error:?}"
+    );
+
+    assert_eq!(
+        handle.initial_import_projection_pending().unwrap(),
+        pending_before
+    );
+    assert_eq!(std::fs::read(&manifest_path).unwrap(), manifest_before);
+    assert_eq!(governor.snapshot().queued_admission_waiters, 0);
+    drop(held);
+
+    // Confirm no un-checkpointed page from page 1 leaked into the projection.
+    assert!(handle
+        .read_store()
+        .unwrap()
+        .search_projection()
+        .unwrap()
+        .index()
+        .document("memory:m00004")
+        .is_none());
+}
+
+#[test]
+fn initial_import_1715_single_background_slot_contends_cleanly_with_automatic_checkpoint() {
+    use crate::SearchMaintenanceAdmission;
+    use std::time::{Duration, Instant};
+
+    let fixture = ImportFixture::new("initial_import_1715_auto_ckpt_contention");
+    let governor = single_background_slot_governor();
+    assert_eq!(governor.snapshot().limits.background_task_limit.get(), 1);
+    let options = fixture
+        .options
+        .clone()
+        .with_database_config(DatabaseConfig {
+            automatic_checkpoint_max_age: Duration::from_millis(20),
+            ..DatabaseConfig::default()
+        });
+    let (handle, _) =
+        EmbeddedStoreHandle::open_with_options_and_runtime_governor(options, governor.clone())
+            .unwrap();
+
+    // Seed initial import pages concurrently with graph commits that trigger
+    // automatic checkpoints on the sole Background slot.
+    let writer = std::thread::spawn({
+        let handle = handle.clone();
+        move || {
+            for index in 0..8usize {
+                handle
+                    .with_transaction(|tx| {
+                        tx.query(&format!("CREATE (:Memory {{id: 'auto-{index}'}})"))
+                    })
+                    .unwrap();
+                std::thread::sleep(Duration::from_millis(25));
+            }
+        }
+    });
+    let admission = SearchMaintenanceAdmission::new().with_wait(Duration::from_secs(20));
+    for page in 0..4usize {
+        handle
+            .apply_initial_import_projection_delta_with_admission(
+                import_page(page, 4),
+                IMPORT_SOURCE_EPOCH,
+                &admission,
+            )
+            .unwrap();
+        handle
+            .checkpoint_initial_import_projection_with_admission(&admission)
+            .unwrap();
+    }
+    writer.join().unwrap();
+
+    let started = Instant::now();
+    loop {
+        let report = handle
+            .read_store()
+            .unwrap()
+            .graph
+            .database()
+            .automatic_checkpoint_report()
+            .unwrap();
+        if report.as_ref().is_some_and(|r| r.completed_checkpoints > 0) {
+            break;
+        }
+        assert!(
+            started.elapsed() < Duration::from_secs(20),
+            "automatic checkpoint never published under single-slot contention: {report:?}"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert_eq!(
+        handle
+            .initial_import_projection_pending()
+            .unwrap()
+            .unwrap()
+            .uncheckpointed_deltas,
+        0
+    );
+    assert_eq!(governor.snapshot().queued_admission_waiters, 0);
+    drop(handle);
+
+    let reopened = fixture.open();
+    let index = reopened.search_projection().unwrap().index();
+    assert_eq!(
+        index
+            .projection_freshness()
+            .import_source_graph_commit_epoch,
+        Some(IMPORT_SOURCE_EPOCH)
+    );
+    for id in [0usize, 4, 8, 12] {
+        assert!(
+            index.document(&format!("memory:m{id:05}")).is_some(),
+            "missing m{id:05}"
+        );
+    }
+}
