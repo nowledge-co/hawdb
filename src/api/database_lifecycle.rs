@@ -218,7 +218,13 @@ impl Database {
         // Enforce explicit open-time storage upgrade policy before creating
         // directories, acquiring writer leases, replaying WAL, or running any
         // implicit schema migration / automatic checkpoint (#2008).
-        if !config.read_only && hawdb_storage::file_io::try_exists(path.as_ref())? {
+        if !config.read_only
+            && !matches!(
+                config.storage_upgrade_policy,
+                hawdb_storage::upgrade::StorageUpgradePolicy::Upgrade
+            )
+            && hawdb_storage::file_io::try_exists(path.as_ref())?
+        {
             let probe = hawdb_storage::probe::probe_storage(path.as_ref())?;
             if let hawdb_storage::probe::StorageCompatibility::WouldUpgrade { from, to } =
                 probe.compatibility
