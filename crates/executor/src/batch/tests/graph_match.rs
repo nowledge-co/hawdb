@@ -1512,3 +1512,187 @@ fn filtered_trail_materialize_path_decodes_nodes_lazily() {
     assert!(missing_hooks.paths.is_empty());
     assert_eq!(ledger.snapshot().used_bytes, 0);
 }
+
+#[test]
+fn filtered_trail_materialize_path_caches_shared_prefix_and_releases_on_stop() {
+    use crate::batch::tests::store::ReadFixture;
+    use crate::observer::NoopExecutionObserver;
+    use crate::traversal::{
+        visit_bounded_expand_filtered_trails, BoundedTrailSpec, FilteredTrailHooks,
+        FilteredTrailOptions,
+    };
+    use hawdb_core::{LabelId, RelTypeId};
+    use hawdb_storage_contracts::{RelId, RelRecord};
+    use std::collections::BTreeSet;
+
+    struct CapturePaths {
+        paths: Vec<(NodeId, usize, Vec<RelId>, Vec<NodeId>)>,
+        stop_after: Option<usize>,
+    }
+
+    impl FilteredTrailHooks for CapturePaths {
+        fn accept_hop(&mut self, relationship: RelRecord) -> Result<Option<RelRecord>> {
+            Ok(Some(relationship))
+        }
+        fn on_match(
+            &mut self,
+            target: NodeRecord,
+            hop: usize,
+            trail: &[RelId],
+            _records: &[RelRecord],
+            path_nodes: &[NodeRecord],
+        ) -> Result<ScanControl> {
+            self.paths.push((
+                target.id,
+                hop,
+                trail.to_vec(),
+                path_nodes.iter().map(|n| n.id).collect(),
+            ));
+            if self.stop_after.is_some_and(|n| self.paths.len() >= n) {
+                Ok(ScanControl::Stop)
+            } else {
+                Ok(ScanControl::Continue)
+            }
+        }
+    }
+
+    let start_label = LabelId(1);
+    let mid_label = LabelId(2);
+    let target_label = LabelId(3);
+    let rel_type = RelTypeId(1);
+    let wide = "p".repeat(1024);
+    let mk_node = |id: u64, label: LabelId| NodeRecord {
+        id: NodeId(id),
+        labels: BTreeSet::from([label]),
+        properties: BTreeMap::from([("bio".to_string(), Value::String(wide.clone()))]),
+    };
+
+    // Shared 7-edge chain (0 -> 1 -> ... -> 7) fanning out to 100 matching leaves at depth 8.
+    let mut nodes = vec![mk_node(0, start_label)];
+    let mut relationships = Vec::new();
+    let mut next_rel = 1u64;
+    for id in 1..=7u64 {
+        nodes.push(mk_node(id, mid_label));
+        relationships.push(RelRecord {
+            id: RelId(next_rel),
+            source: NodeId(id - 1),
+            target: NodeId(id),
+            rel_type,
+            properties: BTreeMap::new(),
+        });
+        next_rel += 1;
+    }
+    let mut expected_paths = Vec::with_capacity(100);
+    for leaf in 8..108u64 {
+        nodes.push(mk_node(leaf, target_label));
+        let leaf_rel = RelId(next_rel);
+        relationships.push(RelRecord {
+            id: leaf_rel,
+            source: NodeId(7),
+            target: NodeId(leaf),
+            rel_type,
+            properties: BTreeMap::new(),
+        });
+        next_rel += 1;
+        let mut trail: Vec<RelId> = (1..=7).map(RelId).collect();
+        trail.push(leaf_rel);
+        let mut path_ids: Vec<NodeId> = (0..=7).map(NodeId).collect();
+        path_ids.push(NodeId(leaf));
+        expected_paths.push((NodeId(leaf), 8, trail, path_ids));
+    }
+
+    let fixture = ReadFixture {
+        nodes,
+        relationships,
+        ..ReadFixture::default()
+    };
+    let memory = ExecutionMemoryConfig::default();
+    let ledger = QueryMemoryLedger::new(memory.query_memory_bytes);
+    let account = ledger.account(
+        QueryMemoryClass::BlockingState,
+        "test shared prefix",
+        memory.blocking_operator_bytes,
+    );
+    let excluded = BTreeSet::new();
+    let empty_props = BTreeMap::new();
+    let observer = NoopExecutionObserver;
+
+    // Full enumeration: 7 shared prefix nodes decoded once + 100 leaves = 107 total (not 800).
+    let mut hooks = CapturePaths {
+        paths: Vec::new(),
+        stop_after: None,
+    };
+    visit_bounded_expand_filtered_trails(
+        &fixture,
+        BoundedTrailSpec {
+            source: NodeId(0),
+            rel_type_ids: &[rel_type],
+            direction: RelationshipDirection::Outgoing,
+            target_label_ids: Some(&[target_label]),
+            min_hops: 8,
+            max_hops: 8,
+        },
+        FilteredTrailOptions {
+            excluded: &excluded,
+            target_properties: None,
+            rel_properties: &empty_props,
+            rel_projection: None,
+            materialize_relationships: false,
+            materialize_path: true,
+            source_node: Some(&fixture.nodes[0]),
+            observer: &observer,
+        },
+        crate::store::AdjacencyReadMemory {
+            budget_bytes: memory.blocking_operator_bytes.get(),
+            account: Some(&account),
+        },
+        None,
+        &mut hooks,
+    )
+    .unwrap();
+    assert_eq!(hooks.paths, expected_paths);
+    assert_eq!(fixture.node_with_allocation_calls.get(), 107);
+    assert_eq!(fixture.node_with_allocation_decodes.get(), 107);
+    assert_eq!(ledger.snapshot().used_bytes, 0);
+
+    // Early stop after 5 matches: bounded decodes (7 + 5 = 12) and zero leaked leases.
+    fixture.node_with_allocation_calls.set(0);
+    fixture.node_with_allocation_decodes.set(0);
+    let mut stop_hooks = CapturePaths {
+        paths: Vec::new(),
+        stop_after: Some(5),
+    };
+    visit_bounded_expand_filtered_trails(
+        &fixture,
+        BoundedTrailSpec {
+            source: NodeId(0),
+            rel_type_ids: &[rel_type],
+            direction: RelationshipDirection::Outgoing,
+            target_label_ids: Some(&[target_label]),
+            min_hops: 8,
+            max_hops: 8,
+        },
+        FilteredTrailOptions {
+            excluded: &excluded,
+            target_properties: None,
+            rel_properties: &empty_props,
+            rel_projection: None,
+            materialize_relationships: false,
+            materialize_path: true,
+            source_node: Some(&fixture.nodes[0]),
+            observer: &observer,
+        },
+        crate::store::AdjacencyReadMemory {
+            budget_bytes: memory.blocking_operator_bytes.get(),
+            account: Some(&account),
+        },
+        None,
+        &mut stop_hooks,
+    )
+    .unwrap();
+    assert_eq!(stop_hooks.paths.len(), 5);
+    assert_eq!(stop_hooks.paths, expected_paths[..5]);
+    assert_eq!(fixture.node_with_allocation_calls.get(), 12);
+    assert_eq!(fixture.node_with_allocation_decodes.get(), 12);
+    assert_eq!(ledger.snapshot().used_bytes, 0);
+}
