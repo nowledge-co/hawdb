@@ -4204,3 +4204,140 @@ fn create_property_descriptor_rejects_conflicting_redeclaration() {
     drop(store);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn property_backfill_cursor_bounds_records_visited_per_batch() {
+    let dir = unique_test_dir("property_backfill_cursor_bounds");
+    let mut catalog = Catalog::default();
+    let mut store = GraphStore::open(&dir, &mut catalog).unwrap();
+
+    let mut seed_ops = Vec::new();
+    for i in 0..200u64 {
+        seed_ops.push(WalOp::CreateNode {
+            id: NodeId(i + 1),
+            label: "Item".to_string(),
+            properties: BTreeMap::from([("idx".to_string(), Value::Int(i as i64))]),
+        });
+    }
+    for i in 0..200u64 {
+        seed_ops.push(WalOp::CreateRelationship {
+            id: RelId(i + 1),
+            source: NodeId(1),
+            target: NodeId(2),
+            rel_type: "LINK".to_string(),
+            properties: BTreeMap::from([("idx".to_string(), Value::Int(i as i64))]),
+        });
+    }
+    store
+        .append_graph_wal_and_capture(&catalog, &seed_ops, false)
+        .unwrap();
+    for op in seed_ops {
+        store.apply_wal_op(&mut catalog, op).unwrap();
+    }
+
+    let node_table_id = catalog.get_or_create_table(TableKind::Node, "Item");
+    let node_prop_id = catalog.get_or_create_property_with_default(
+        node_table_id,
+        "tag",
+        PropertyType::Int,
+        true,
+        Some(hawdb_core::DeclaredPropertyDefault::declare(
+            hawdb_core::PropertyDefault::Value(Value::Int(7)),
+        )),
+        hawdb_core::SchemaObjectState::Backfill,
+    );
+    let rel_table_id = catalog.get_or_create_table(TableKind::Relationship, "LINK");
+    let rel_prop_id = catalog.get_or_create_property_with_default(
+        rel_table_id,
+        "weight",
+        PropertyType::Int,
+        true,
+        Some(hawdb_core::DeclaredPropertyDefault::declare(
+            hawdb_core::PropertyDefault::Value(Value::Int(3)),
+        )),
+        hawdb_core::SchemaObjectState::Backfill,
+    );
+
+    // Direct scan accounting: with N = 200 and limit = 5, each resumed batch
+    // visits at most `limit + 1` records (never rescanning from the start).
+    for (prop_id, table_kind, table_name, prop_name, fill_val) in [
+        (node_prop_id, TableKind::Node, "Item", "tag", Value::Int(7)),
+        (
+            rel_prop_id,
+            TableKind::Relationship,
+            "LINK",
+            "weight",
+            Value::Int(3),
+        ),
+    ] {
+        let table = catalog
+            .table_id(table_kind, table_name)
+            .and_then(|id| catalog.table_descriptor(id))
+            .unwrap()
+            .clone();
+        let mut cursor = None;
+        let mut total_visited = 0usize;
+        let mut batches = 0usize;
+        loop {
+            let batch = crate::store::property_backfill_ops_from(
+                &catalog, &store, &table, prop_name, &fill_val, cursor, Some(5),
+            );
+            assert!(
+                batch.visited <= 6,
+                "expected bounded visit <= 6 for {table_name}.{prop_name}, got {} on batch {batches}",
+                batch.visited
+            );
+            total_visited += batch.visited;
+            batches += 1;
+            if batch.complete {
+                break;
+            }
+            let next = batch.last_record_id.expect("incomplete batch returns cursor");
+            if let Some(prev) = cursor {
+                assert!(next > prev, "cursor must advance strictly");
+            }
+            cursor = Some(next);
+        }
+        assert_eq!(batches, 40);
+        assert_eq!(total_visited, 239);
+        assert_eq!(catalog.property_backfill_cursor(prop_id), None);
+    }
+
+    // End-to-end bounded maintenance advances the durable cursor strictly on
+    // intermediate batches and clears it when transitioning to Validating.
+    let mut prev_node_cursor = 0u64;
+    for _ in 0..3 {
+        store.run_bounded_schema_maintenance(&mut catalog, 5).unwrap();
+        let cursor = catalog
+            .property_backfill_cursor(node_prop_id)
+            .expect("intermediate batch must persist resume cursor");
+        assert!(cursor > prev_node_cursor);
+        prev_node_cursor = cursor;
+        assert_eq!(
+            catalog.property_descriptor(node_prop_id).unwrap().state,
+            hawdb_core::SchemaObjectState::Backfill
+        );
+    }
+    store.run_schema_maintenance(&mut catalog).unwrap();
+    assert_eq!(catalog.property_backfill_cursor(node_prop_id), None);
+    assert_eq!(catalog.property_backfill_cursor(rel_prop_id), None);
+    assert_eq!(
+        catalog.property_descriptor(node_prop_id).unwrap().state,
+        hawdb_core::SchemaObjectState::Validating
+    );
+    assert_eq!(
+        catalog.property_descriptor(rel_prop_id).unwrap().state,
+        hawdb_core::SchemaObjectState::Validating
+    );
+    assert!(store
+        .nodes
+        .values()
+        .all(|node| node.properties.get("tag") == Some(&Value::Int(7))));
+    assert!(store
+        .relationships
+        .values()
+        .all(|rel| rel.properties.get("weight") == Some(&Value::Int(3))));
+
+    drop(store);
+    let _ = std::fs::remove_dir_all(&dir);
+}

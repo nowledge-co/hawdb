@@ -310,7 +310,7 @@ fn checkpoint_units_wal_decode_generated_field_orders_and_mutations_match() {
     }
     assert_eq!(
         codes,
-        (OP_CREATE_NODE_LABEL..=OP_CREATE_PROPERTY_WITH_DEFAULT).collect()
+        (OP_CREATE_NODE_LABEL..=OP_ADVANCE_PROPERTY_BACKFILL_CURSOR).collect()
     );
     assert!(checked > 1000);
     println!(

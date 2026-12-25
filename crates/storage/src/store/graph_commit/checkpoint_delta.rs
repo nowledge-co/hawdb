@@ -170,6 +170,7 @@ impl GraphStore {
                 | WalOp::CreateProperty { .. }
                 | WalOp::AlterTableState { .. }
                 | WalOp::AlterPropertyState { .. }
+                | WalOp::AdvancePropertyBackfillCursor { .. }
                 | WalOp::GcTableDescriptor { .. }
                 | WalOp::GcPropertyDescriptor { .. }
                 | WalOp::CreateIndex { .. }

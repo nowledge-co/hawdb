@@ -1922,6 +1922,7 @@ fn collect_graph_lock_footprint(
             | WalOp::CreateProperty { .. }
             | WalOp::AlterTableState { .. }
             | WalOp::AlterPropertyState { .. }
+            | WalOp::AdvancePropertyBackfillCursor { .. }
             | WalOp::GcTableDescriptor { .. }
             | WalOp::GcPropertyDescriptor { .. }
             | WalOp::CreateIndex { .. }
@@ -3932,6 +3933,15 @@ fn property_declaration_ops(
     Ok((ops, Some(declared), state))
 }
 
+/// Result of one bounded property `DEFAULT` backfill scan.
+pub(super) struct PropertyBackfillBatch {
+    pub(super) ops: Vec<WalOp>,
+    pub(super) complete: bool,
+    pub(super) last_record_id: Option<u64>,
+    #[cfg(test)]
+    pub(super) visited: usize,
+}
+
 /// Set ops writing `value` into records of `table` that lack `property`
 /// (the key is absent; an explicit stored NULL is kept), up to `limit`
 /// records. The flag reports whether every lacking record was covered.
@@ -3943,18 +3953,54 @@ fn property_backfill_ops(
     value: &Value,
     limit: Option<usize>,
 ) -> (Vec<WalOp>, bool) {
+    let batch = property_backfill_ops_from(catalog, store, table, property, value, None, limit);
+    (batch.ops, batch.complete)
+}
+
+/// Resumes a bounded property `DEFAULT` backfill strictly after
+/// `after_record_id` using `iter_after` on the ordered node/relationship maps
+/// so each batch advances monotonically instead of rescanning from the start.
+pub(super) fn property_backfill_ops_from(
+    catalog: &Catalog,
+    store: &GraphStore,
+    table: &TableDescriptor,
+    property: &str,
+    value: &Value,
+    after_record_id: Option<u64>,
+    limit: Option<usize>,
+) -> PropertyBackfillBatch {
     let mut ops = Vec::new();
+    let mut last_record_id = None;
+    #[cfg(test)]
+    let mut visited = 0usize;
     let full = |ops: &Vec<WalOp>| limit.is_some_and(|limit| ops.len() >= limit);
     match table.kind {
         TableKind::Node => {
             let Some(label_id) = catalog.label_id(&table.name) else {
-                return (ops, true);
+                return PropertyBackfillBatch {
+                    ops,
+                    complete: true,
+                    last_record_id: None,
+                    #[cfg(test)]
+                    visited,
+                };
             };
-            for node in store.nodes.values() {
+            for (_, node) in store.nodes.iter_after(after_record_id.map(NodeId)) {
+                #[cfg(test)]
+                {
+                    visited += 1;
+                }
                 if node.labels.contains(&label_id) && !node.properties.contains_key(property) {
                     if full(&ops) {
-                        return (ops, false);
+                        return PropertyBackfillBatch {
+                            ops,
+                            complete: false,
+                            last_record_id,
+                            #[cfg(test)]
+                            visited,
+                        };
                     }
+                    last_record_id = Some(node.id.0);
                     ops.push(WalOp::SetNodeProperty {
                         id: node.id,
                         property: property.to_string(),
@@ -3965,15 +4011,32 @@ fn property_backfill_ops(
         }
         TableKind::Relationship => {
             let Some(rel_type_id) = catalog.rel_type_id(&table.name) else {
-                return (ops, true);
+                return PropertyBackfillBatch {
+                    ops,
+                    complete: true,
+                    last_record_id: None,
+                    #[cfg(test)]
+                    visited,
+                };
             };
-            for relationship in store.relationships.values() {
+            for (_, relationship) in store.relationships.iter_after(after_record_id.map(RelId)) {
+                #[cfg(test)]
+                {
+                    visited += 1;
+                }
                 if relationship.rel_type == rel_type_id
                     && !relationship.properties.contains_key(property)
                 {
                     if full(&ops) {
-                        return (ops, false);
+                        return PropertyBackfillBatch {
+                            ops,
+                            complete: false,
+                            last_record_id,
+                            #[cfg(test)]
+                            visited,
+                        };
                     }
+                    last_record_id = Some(relationship.id.0);
                     ops.push(WalOp::SetRelationshipProperty {
                         id: relationship.id,
                         property: property.to_string(),
@@ -3983,7 +4046,13 @@ fn property_backfill_ops(
             }
         }
     }
-    (ops, true)
+    PropertyBackfillBatch {
+        ops,
+        complete: true,
+        last_record_id,
+        #[cfg(test)]
+        visited,
+    }
 }
 
 /// Fills declared defaults into every created record whose creating write
@@ -5185,6 +5254,7 @@ pub(crate) fn count_executed_write(counters: &mut QueryCounters, op: &WalOp) {
         | WalOp::CreateProperty { .. }
         | WalOp::AlterTableState { .. }
         | WalOp::AlterPropertyState { .. }
+        | WalOp::AdvancePropertyBackfillCursor { .. }
         | WalOp::GcTableDescriptor { .. }
         | WalOp::GcPropertyDescriptor { .. }
         | WalOp::ProjectGraph { .. }

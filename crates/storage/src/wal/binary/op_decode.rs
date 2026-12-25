@@ -123,6 +123,15 @@ pub(super) fn decode_op_body<'a, D: OpDecoder<'a>>(
                 state: decode_schema_object_state_code(fields.required_varint(4, "state")?)?,
             })
         }
+        OP_ADVANCE_PROPERTY_BACKFILL_CURSOR => {
+            let mut fields = decoder.parse(body, &[2, 3], &[])?;
+            Ok(WalOp::AdvancePropertyBackfillCursor {
+                table_kind: decode_table_kind_code(fields.required_varint(1, "table kind")?)?,
+                table: fields.required_string(2, "table")?,
+                property: fields.required_string(3, "property")?,
+                last_record_id: fields.required_varint(4, "last_record_id")?,
+            })
+        }
         OP_GC_TABLE_DESCRIPTOR => {
             let mut fields = decoder.parse(body, &[2], &[])?;
             Ok(WalOp::GcTableDescriptor {

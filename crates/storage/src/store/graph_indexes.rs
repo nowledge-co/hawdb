@@ -301,32 +301,41 @@ impl GraphStore {
                     if remaining_budget == Some(0) {
                         continue;
                     }
-                    let (fills, complete) = property_backfill_ops(
+                    let cursor = catalog.property_backfill_cursor(property.id);
+                    let batch = property_backfill_ops_from(
                         catalog,
                         self,
                         table,
                         &property.name,
                         &backfill_value,
+                        cursor,
                         remaining_budget,
                     );
                     used_estimated_operations =
-                        used_estimated_operations.saturating_add(fills.len().max(1));
-                    let filled = fills.len();
-                    data_ops.extend(fills);
-                    if complete {
+                        used_estimated_operations.saturating_add(batch.ops.len().max(1));
+                    let filled = batch.ops.len();
+                    data_ops.extend(batch.ops);
+                    if batch.complete {
                         ops.push(WalOp::AlterPropertyState {
                             table_kind: table.kind,
                             table: table.name.clone(),
                             property: property.name.clone(),
                             state: SchemaObjectState::Validating,
                         });
+                    } else if let Some(last_record_id) = batch.last_record_id {
+                        ops.push(WalOp::AdvancePropertyBackfillCursor {
+                            table_kind: table.kind,
+                            table: table.name.clone(),
+                            property: property.name.clone(),
+                            last_record_id,
+                        });
                     }
                     actions.push(SchemaMaintenanceAction {
                         object_type: "property".to_string(),
                         object: format!("{}.{}", table.name, property.name),
                         from_state: property.state,
-                        to_state: complete.then_some(SchemaObjectState::Validating),
-                        action: if complete {
+                        to_state: batch.complete.then_some(SchemaObjectState::Validating),
+                        action: if batch.complete {
                             "advance".to_string()
                         } else {
                             format!("backfill {filled}")

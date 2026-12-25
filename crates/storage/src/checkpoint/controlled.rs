@@ -186,6 +186,18 @@ pub(crate) fn encode_checkpoint_body_with_work_context<'a>(
             ))?;
         }
     }
+    for (property_id, last_record_id) in image.catalog.property_backfill_cursors() {
+        if image
+            .catalog
+            .property_descriptor(property_id)
+            .is_some_and(|property| property.state == hawdb_core::SchemaObjectState::Backfill)
+        {
+            body.write(format_args!(
+                "property_backfill_cursor\t{}\t{}\n",
+                property_id.0, last_record_id
+            ))?;
+        }
+    }
     for constraint in image.catalog.unique_constraints() {
         let ConstraintSubject::Node(label_id) = constraint.subject else {
             continue;
