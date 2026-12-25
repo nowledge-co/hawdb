@@ -457,7 +457,9 @@ fn validate_root(
 mod builder;
 pub(crate) mod demand;
 pub use builder::GraphDescriptorTreeBuilder;
-pub use demand::{descriptor_retained_leaf_hits_for_test, DescriptorLeafScope};
+#[cfg(any(test, feature = "test-support"))]
+pub use demand::descriptor_retained_leaf_hits_for_test;
+pub use demand::DescriptorLeafScope;
 
 #[derive(Debug)]
 pub struct PreparedGraphDescriptorTree {

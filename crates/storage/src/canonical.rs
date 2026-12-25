@@ -71,8 +71,10 @@ mod point_read_scope;
 #[cfg(test)]
 mod point_read_scope_tests;
 pub(crate) use node_label_cursor::{CanonicalLabelAction, CanonicalNodeLabelCursor};
+#[cfg(any(test, feature = "test-support"))]
+pub use point_read_scope::point_descriptor_seeks_for_test;
+pub use point_read_scope::CanonicalPointReadScope;
 use point_read_scope::PointSegment;
-pub use point_read_scope::{point_descriptor_seeks_for_test, CanonicalPointReadScope};
 
 use crate::file_io::{self as fs, File};
 use crate::graph_descriptor_tree::demand::{

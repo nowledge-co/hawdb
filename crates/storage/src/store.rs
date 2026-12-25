@@ -125,14 +125,17 @@ mod graph_commit;
 mod graph_indexes;
 #[path = "store/graph_mutation.rs"]
 mod graph_mutation;
+#[cfg(any(test, feature = "test-support"))]
 #[doc(hidden)]
 pub use graph_read::{record_reads_for_test, RecordReadsForTest};
 #[path = "store/graph_read.rs"]
 mod graph_read;
+#[cfg(any(test, feature = "test-support"))]
 #[doc(hidden)]
+pub use graph_read::adjacency_visits_for_test;
 pub use graph_read::{
-    adjacency_visits_for_test, MaterializedNodePointRead, MaterializedNodePointSource,
-    MaterializedNodeReadSource, MaterializedReadHealth,
+    MaterializedNodePointRead, MaterializedNodePointSource, MaterializedNodeReadSource,
+    MaterializedReadHealth,
 };
 #[path = "store/read_dependencies.rs"]
 mod read_dependencies;
@@ -530,21 +533,27 @@ pub fn set_checkpoint_failpoint(stage: Option<CheckpointPublishStage>) {
     CHECKPOINT_FAILPOINT.with(|failpoint| failpoint.set(stage));
 }
 
+#[cfg(any(test, feature = "test-support"))]
 thread_local! {
     static MATCHED_NODE_LABEL_SCANS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
 /// Counts label scans by matched-node mutation filters without an internal-id
-/// fast path on this thread. Diagnostic for tests; always compiled so test
-/// builds that do not enable `test-support` (for example Bazel) still link.
+/// fast path on this thread (#1993).
+#[cfg(any(test, feature = "test-support"))]
 #[doc(hidden)]
 pub fn matched_node_label_scans_for_test() -> u64 {
     MATCHED_NODE_LABEL_SCANS.with(std::cell::Cell::get)
 }
 
+#[cfg(any(test, feature = "test-support"))]
 fn record_matched_node_label_scan() {
     MATCHED_NODE_LABEL_SCANS.with(|scans| scans.set(scans.get().saturating_add(1)));
 }
+
+#[cfg(not(any(test, feature = "test-support")))]
+#[inline(always)]
+fn record_matched_node_label_scan() {}
 
 #[cfg(any(test, feature = "test-support"))]
 thread_local! {
@@ -660,21 +669,26 @@ fn wal_apply_failpoint() -> Result<()> {
     Ok(())
 }
 
+#[cfg(any(test, feature = "test-support"))]
 thread_local! {
     static NODE_SCANS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
-/// Counts node scans (`visit_nodes_with_allocation`) started on this thread.
-/// Diagnostic for tests; always compiled so test builds without the
-/// `test-support` feature still link.
+/// Counts node scans (`visit_nodes_with_allocation`) started on this thread (#1993).
+#[cfg(any(test, feature = "test-support"))]
 #[doc(hidden)]
 pub fn node_scans_for_test() -> u64 {
     NODE_SCANS.with(std::cell::Cell::get)
 }
 
+#[cfg(any(test, feature = "test-support"))]
 fn record_node_scan() {
     NODE_SCANS.with(|scans| scans.set(scans.get().saturating_add(1)));
 }
+
+#[cfg(not(any(test, feature = "test-support")))]
+#[inline(always)]
+fn record_node_scan() {}
 
 /// Test support: renders binary WAL records as deterministic text lines.
 /// The on-disk v1 format remains binary; this representation is never read

@@ -41,6 +41,7 @@ use std::io::{Cursor, Write};
 use std::num::NonZeroUsize;
 
 mod aggregates;
+#[cfg(feature = "test-support")]
 mod anchored_match;
 mod augmentation_jobs_interrupt;
 mod augmentation_jobs_lifecycle;
@@ -71,7 +72,9 @@ mod default_pipeline;
 mod delete_mutations;
 mod descriptor_capacity;
 mod disjunctive_seed_union;
+#[cfg(feature = "test-support")]
 mod early_match_predicates;
+#[cfg(feature = "test-support")]
 mod edge_predicates;
 mod entity_label_functions;
 mod entity_labels;
@@ -82,6 +85,7 @@ mod graph_analytics;
 mod graph_bundle_integrity;
 mod graph_change_epoch;
 mod graph_hash_join;
+#[cfg(feature = "test-support")]
 mod graph_match_reads;
 mod graph_meta;
 mod graph_query_streaming_memory;
@@ -160,6 +164,7 @@ mod pagerank;
 mod partial_indexes;
 mod pattern_expressions;
 mod pattern_identity_imports;
+#[cfg(feature = "test-support")]
 mod point_read_reuse;
 mod predicates;
 mod pressure_snapshot_cost;
@@ -199,6 +204,7 @@ mod relationship_property_seeds;
 mod relationship_reads;
 mod relationship_search_projection;
 mod relationship_type_disjunction;
+#[cfg(feature = "test-support")]
 mod relationship_value_point_reads;
 mod relationship_writes_from_rows;
 mod result_column_order;

@@ -38,8 +38,10 @@ use std::sync::Arc;
 
 mod checkpoint;
 mod leaf_scope;
+#[cfg(any(test, feature = "test-support"))]
+pub use leaf_scope::descriptor_retained_leaf_hits_for_test;
+pub use leaf_scope::DescriptorLeafScope;
 use leaf_scope::RetainedLeaf;
-pub use leaf_scope::{descriptor_retained_leaf_hits_for_test, DescriptorLeafScope};
 
 // Borrow the callback at the traversal boundary so all callers share the
 // recursive page walker, including retained-leaf scans and exhaustive scrubs.
