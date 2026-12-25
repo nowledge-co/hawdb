@@ -418,6 +418,7 @@ fn actual_physical_cache_requested_heap_stays_within_charges_and_limits() {
                     max_hops: 4,
                     bounded: true,
                     selection,
+                    projection: Default::default(),
                 })),
             ],
             predicate: None,

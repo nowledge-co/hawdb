@@ -44,7 +44,8 @@
 
 use hawdb_plan_cypher::{
     AggregateFunction, AggregateTarget, GraphEntityKind, GraphMatchNode, GraphMatchProgram,
-    GraphMatchStep, PhysicalPlan, Predicate, ProjectionExpression, SortItem, SortKey,
+    GraphMatchStep, PathFunction, PhysicalPlan, Predicate, ProjectionExpression,
+    ShortestPathProjectionMode, SortItem, SortKey,
 };
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -58,6 +59,11 @@ enum Need {
     Whole,
     /// Its identity and labels, plus these properties.
     Properties(BTreeSet<String>),
+    /// A path variable read only via `length(p)` or `p IS NULL`.
+    PathLengthOnly,
+    /// A path variable read only via `length(p)`, `p IS NULL`, and
+    /// `properties(nodes(p), key)` for these keys.
+    PathNodeProperties(BTreeSet<String>),
 }
 
 /// Reads of graph variables by the operators above a plan node. A variable
@@ -71,9 +77,13 @@ impl Demand {
     }
 
     fn identity(&mut self, variable: &str) {
-        self.0
+        let need = self
+            .0
             .entry(variable.to_string())
             .or_insert_with(|| Need::Properties(BTreeSet::new()));
+        if matches!(need, Need::PathLengthOnly | Need::PathNodeProperties(_)) {
+            *need = Need::Whole;
+        }
     }
 
     fn property(&mut self, variable: &str, property: &str) {
@@ -81,8 +91,41 @@ impl Demand {
             .0
             .entry(variable.to_string())
             .or_insert_with(|| Need::Properties(BTreeSet::new()));
-        if let Need::Properties(properties) = need {
-            properties.insert(property.to_string());
+        match need {
+            Need::Properties(properties) => {
+                properties.insert(property.to_string());
+            }
+            Need::PathLengthOnly | Need::PathNodeProperties(_) => {
+                *need = Need::Whole;
+            }
+            Need::Whole => {}
+        }
+    }
+
+    fn path_length(&mut self, variable: &str) {
+        let need = self
+            .0
+            .entry(variable.to_string())
+            .or_insert(Need::PathLengthOnly);
+        if matches!(need, Need::Properties(_)) {
+            *need = Need::Whole;
+        }
+    }
+
+    fn path_node_property(&mut self, variable: &str, property: &str) {
+        let need = self
+            .0
+            .entry(variable.to_string())
+            .or_insert_with(|| Need::PathNodeProperties(BTreeSet::new()));
+        match need {
+            Need::PathNodeProperties(properties) => {
+                properties.insert(property.to_string());
+            }
+            Need::PathLengthOnly => {
+                *need = Need::PathNodeProperties(BTreeSet::from([property.to_string()]));
+            }
+            Need::Properties(_) => *need = Need::Whole,
+            Need::Whole => {}
         }
     }
 
@@ -96,6 +139,12 @@ impl Demand {
                         self.property(variable, property);
                     }
                 }
+                Need::PathLengthOnly => self.path_length(variable),
+                Need::PathNodeProperties(properties) => {
+                    for property in properties {
+                        self.path_node_property(variable, property);
+                    }
+                }
             }
         }
     }
@@ -104,7 +153,7 @@ impl Demand {
         match self.0.get(variable) {
             None => Some(BTreeSet::new()),
             Some(Need::Properties(properties)) => Some(properties.clone()),
-            Some(Need::Whole) => None,
+            Some(Need::Whole | Need::PathLengthOnly | Need::PathNodeProperties(_)) => None,
         }
     }
 }
@@ -394,6 +443,25 @@ fn project_program(
                     }
                 }
             }
+        } else if let GraphMatchStep::ShortestPath(step) = step
+            && !compared
+        {
+            match total.0.get(&step.path) {
+                None | Some(Need::PathLengthOnly) => {
+                    step.projection = ShortestPathProjectionMode::LengthOnly;
+                    projected.push(format!("path {}[length]", step.path));
+                }
+                Some(Need::PathNodeProperties(properties)) => {
+                    step.projection =
+                        ShortestPathProjectionMode::NodeProperties(properties.clone());
+                    projected.push(format!(
+                        "path {}[nodes:{}]",
+                        step.path,
+                        properties.iter().cloned().collect::<Vec<_>>().join(",")
+                    ));
+                }
+                Some(Need::Whole | Need::Properties(_)) => {}
+            }
         }
     }
     let mut projected_nodes = BTreeMap::new();
@@ -485,11 +553,11 @@ fn program_demand(program: &GraphMatchProgram) -> Demand {
                 }
                 node(target, &mut demand);
             }
-            // Endpoints are compared by id; path values are read in full.
+            // Endpoints are compared by id; path consumption comes from
+            // `program.predicate` and operators above.
             GraphMatchStep::ShortestPath(step) => {
                 demand.identity(&step.source);
                 demand.identity(&step.target);
-                demand.whole(&step.path);
             }
         }
     }
@@ -618,8 +686,23 @@ fn expression(expression: &ProjectionExpression, demand: &mut Demand) {
         | ProjectionExpression::ColumnProperty { column, .. }
         | ProjectionExpression::ColumnDefaultIfNullOrEq { column, .. }
         | ProjectionExpression::ColumnValueDefaultIfNull { column, .. }
-        | ProjectionExpression::ColumnValueCasePropertyNotNullOrEq { column, .. }
-        | ProjectionExpression::Path { column, .. } => demand.whole(column),
+        | ProjectionExpression::ColumnValueCasePropertyNotNullOrEq { column, .. } => {
+            demand.whole(column)
+        }
+        ProjectionExpression::Path { function, column } => match function {
+            PathFunction::Length => demand.path_length(column),
+            PathFunction::NodeProperties(property) => demand.path_node_property(column, property),
+            PathFunction::Nodes | PathFunction::Relationships => demand.whole(column),
+        },
+        ProjectionExpression::IsNull {
+            expression: inner, ..
+        } => {
+            if let ProjectionExpression::Column(column) = inner.as_ref() {
+                demand.path_length(column);
+            } else {
+                self::expression(inner, demand);
+            }
+        }
         ProjectionExpression::CaseColumnSearchRank(rank) => demand.whole(&rank.column),
         // Projected records keep their labels and relationship type.
         ProjectionExpression::Id { variable } | ProjectionExpression::Label { variable, .. } => {
@@ -692,7 +775,6 @@ fn expression(expression: &ProjectionExpression, demand: &mut Demand) {
         | ProjectionExpression::Case { .. }
         | ProjectionExpression::Binary { .. }
         | ProjectionExpression::Not(_)
-        | ProjectionExpression::IsNull { .. }
         | ProjectionExpression::List(_)
         | ProjectionExpression::ListFunction { .. }
         | ProjectionExpression::StringFunction { .. }

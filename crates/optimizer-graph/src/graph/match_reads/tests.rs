@@ -813,3 +813,118 @@ fn bounded_hop_predicate_prunes_dead_relationship_list_and_projects_edge_props()
     assert!(materialize_relationships);
     assert!(!program.projected_relationships.contains_key("r"));
 }
+
+#[test]
+fn shortest_path_projection_mode_narrows_to_length_and_node_properties() {
+    use hawdb_plan_cypher::{
+        GraphMatchShortestPath, PathFunction, ShortestPathProjectionMode, ShortestPathSelection,
+    };
+
+    let make_plan = |expr: ProjectionExpression| {
+        let program = GraphMatchProgram {
+            imports: Vec::new(),
+            introduced: vec!["a".into(), "b".into(), "p".into()],
+            projected_nodes: BTreeMap::new(),
+            projected_relationships: BTreeMap::new(),
+            steps: vec![
+                GraphMatchStep::Node(node("a", &[])),
+                GraphMatchStep::Node(node("b", &[])),
+                GraphMatchStep::ShortestPath(Box::new(GraphMatchShortestPath {
+                    path: "p".into(),
+                    source: "a".into(),
+                    target: "b".into(),
+                    rel_type: "KNOWS".into(),
+                    direction: RelationshipDirection::Outgoing,
+                    min_hops: 1,
+                    max_hops: 4,
+                    bounded: true,
+                    selection: ShortestPathSelection::Any,
+                    projection: ShortestPathProjectionMode::Full,
+                })),
+            ],
+            predicate: None,
+            predicate_steps: Vec::new(),
+            edge_predicates: Vec::new(),
+            optional: false,
+            hash_join: None,
+            id_set_conjuncts: Vec::new(),
+            seeded_union: Vec::new(),
+        };
+        PhysicalPlan::ProjectExec {
+            items: vec![Projection {
+                expression: expr,
+                name: "out".into(),
+            }],
+            input: Box::new(PhysicalPlan::GraphMatchExec {
+                program,
+                input: None,
+            }),
+        }
+    };
+
+    let mode_for = |expr: ProjectionExpression| {
+        let plan = project_graph_match_reads(make_plan(expr), &mut Vec::new());
+        let PhysicalPlan::ProjectExec { input, .. } = plan else {
+            panic!("expected ProjectExec");
+        };
+        let PhysicalPlan::GraphMatchExec { program, .. } = *input else {
+            panic!("expected GraphMatchExec");
+        };
+        let GraphMatchStep::ShortestPath(step) = &program.steps[2] else {
+            panic!("expected ShortestPath");
+        };
+        step.projection.clone()
+    };
+
+    // length(p) -> LengthOnly.
+    assert_eq!(
+        mode_for(ProjectionExpression::Path {
+            function: PathFunction::Length,
+            column: "p".into(),
+        }),
+        ShortestPathProjectionMode::LengthOnly
+    );
+
+    // CASE p IS NULL WHEN true THEN -1 ELSE length(p) END -> LengthOnly.
+    assert_eq!(
+        mode_for(ProjectionExpression::Case {
+            operand: Some(Box::new(ProjectionExpression::IsNull {
+                expression: Box::new(ProjectionExpression::Column("p".into())),
+                negated: false,
+            })),
+            branches: vec![(
+                ProjectionExpression::Literal(hawdb_core::Value::Bool(true)),
+                ProjectionExpression::Literal(hawdb_core::Value::Int(-1)),
+            )],
+            otherwise: Some(Box::new(ProjectionExpression::Path {
+                function: PathFunction::Length,
+                column: "p".into(),
+            })),
+        }),
+        ShortestPathProjectionMode::LengthOnly
+    );
+
+    // properties(nodes(p), 'id') -> NodeProperties({"id"}).
+    assert_eq!(
+        mode_for(ProjectionExpression::Path {
+            function: PathFunction::NodeProperties("id".into()),
+            column: "p".into(),
+        }),
+        ShortestPathProjectionMode::NodeProperties(BTreeSet::from(["id".to_string()]))
+    );
+
+    // relationships(p) -> Full.
+    assert_eq!(
+        mode_for(ProjectionExpression::Path {
+            function: PathFunction::Relationships,
+            column: "p".into(),
+        }),
+        ShortestPathProjectionMode::Full
+    );
+
+    // Whole path variable -> Full.
+    assert_eq!(
+        mode_for(ProjectionExpression::Column("p".into())),
+        ShortestPathProjectionMode::Full
+    );
+}

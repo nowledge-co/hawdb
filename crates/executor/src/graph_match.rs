@@ -6,7 +6,9 @@
 use crate::binding::{
     binding_memory_bytes, node_memory_bytes, relationship_memory_bytes, value_memory_bytes, Binding,
 };
-use crate::expression::{node_value, path_value, relationship_value};
+use crate::expression::{
+    node_value, path_length_value, path_nodes_value, path_value, relationship_value,
+};
 use crate::kernel::OperatorMemoryTracker;
 use crate::pipeline::{
     runtime_checkpoint, AccountedBindingBatch, BatchControl, BatchExecutionContext, BindingBatch,
@@ -27,7 +29,7 @@ use crate::{ExecutionLimit, QueryMemoryAccount, QueryMemoryClass, QueryMemoryLea
 use hawdb_core::{HawDBError, RelTypeId, Result, Value};
 use hawdb_plan_cypher::{
     GraphBindingImport, GraphEntityKind, GraphMatchNode, GraphMatchProgram, GraphMatchShortestPath,
-    GraphMatchStep, PhysicalPlan, Predicate, ShortestPathSelection,
+    GraphMatchStep, PhysicalPlan, Predicate, ShortestPathProjectionMode, ShortestPathSelection,
 };
 use hawdb_storage_contracts::read_view::{
     AdmittedNodeRead, AdmittedRelationshipRead, AdmittedVec, GraphReadAdmission,
@@ -1945,57 +1947,100 @@ impl MatchRuntime<'_> {
         let (node_ids, relationship_ids) = path;
         let catalog = self.context.catalog;
         let task_context = self.context.task_context;
+        let projection = if self.scoring {
+            &ShortestPathProjectionMode::Full
+        } else {
+            &step.projection
+        };
         let mut admit =
             |bytes: usize| admit_graph_read(self.source_account, task_context, bytes).map(Some);
         // Owns the copied path payload until the bound row is released.
-        let mut payload = self.source_account.reserve(
-            node_ids
-                .len()
-                .saturating_add(relationship_ids.len())
-                .saturating_mul(std::mem::size_of::<Value>())
-                .saturating_add(256),
-        )?;
-        let mut nodes = Vec::with_capacity(node_ids.len());
-        for &id in node_ids {
-            let AdmittedNodeRead::Node(node) = self.store.node_with_allocation(
-                id,
-                None,
-                &mut hawdb_storage_contracts::read_view::ControlledGraphReadAllocator::new(
-                    &mut admit,
-                    task_context,
-                ),
-            )?
-            else {
-                return Err(HawDBError::Execution(
-                    "shortestPath node disappeared during MATCH".to_string(),
-                ));
-            };
-            let (node, _allocation) = node.into_parts();
-            let value = node_value(&node, catalog);
-            payload.grow(value_memory_bytes(&value))?;
-            nodes.push(value);
-        }
-        let mut relationships = Vec::with_capacity(relationship_ids.len());
-        for &id in relationship_ids {
-            let AdmittedRelationshipRead::Relationship(relationship) =
-                self.store.relationship_with_allocation(
-                    id,
-                    &mut hawdb_storage_contracts::read_view::ControlledGraphReadAllocator::new(
-                        &mut admit,
+        let (value, _payload) = match projection {
+            ShortestPathProjectionMode::LengthOnly => {
+                let value = path_length_value(relationship_ids.len());
+                let payload = self.source_account.reserve(value_memory_bytes(&value))?;
+                (value, payload)
+            }
+            ShortestPathProjectionMode::NodeProperties(properties) => {
+                let mut payload = self.source_account.reserve(
+                    node_ids
+                        .len()
+                        .saturating_mul(std::mem::size_of::<Value>())
+                        .saturating_add(128),
+                )?;
+                let mut nodes = Vec::with_capacity(node_ids.len());
+                for &id in node_ids {
+                    let Some((node, _allocation)) = projected_node_with_allocation(
+                        self.store,
+                        id,
+                        None,
+                        properties,
+                        &mut |bytes| admit_graph_read(self.source_account, task_context, bytes),
                         task_context,
-                    ),
-                )?
-            else {
-                return Err(HawDBError::Execution(
-                    "shortestPath relationship disappeared during MATCH".to_string(),
-                ));
-            };
-            let (relationship, _allocation) = relationship.into_parts();
-            let value = relationship_value(&relationship, catalog);
-            payload.grow(value_memory_bytes(&value))?;
-            relationships.push(value);
-        }
-        let value = path_value(nodes, relationships);
+                    )?
+                    else {
+                        return Err(HawDBError::Execution(
+                            "shortestPath node disappeared during MATCH".to_string(),
+                        ));
+                    };
+                    let value = node_value(&node, catalog);
+                    payload.grow(value_memory_bytes(&value))?;
+                    nodes.push(value);
+                }
+                (path_nodes_value(relationship_ids.len(), nodes), payload)
+            }
+            ShortestPathProjectionMode::Full => {
+                let mut payload = self.source_account.reserve(
+                    node_ids
+                        .len()
+                        .saturating_add(relationship_ids.len())
+                        .saturating_mul(std::mem::size_of::<Value>())
+                        .saturating_add(256),
+                )?;
+                let mut nodes = Vec::with_capacity(node_ids.len());
+                for &id in node_ids {
+                    let AdmittedNodeRead::Node(node) = self.store.node_with_allocation(
+                        id,
+                        None,
+                        &mut hawdb_storage_contracts::read_view::ControlledGraphReadAllocator::new(
+                            &mut admit,
+                            task_context,
+                        ),
+                    )?
+                    else {
+                        return Err(HawDBError::Execution(
+                            "shortestPath node disappeared during MATCH".to_string(),
+                        ));
+                    };
+                    let (node, _allocation) = node.into_parts();
+                    let value = node_value(&node, catalog);
+                    payload.grow(value_memory_bytes(&value))?;
+                    nodes.push(value);
+                }
+                let mut relationships = Vec::with_capacity(relationship_ids.len());
+                for &id in relationship_ids {
+                    let AdmittedRelationshipRead::Relationship(relationship) = self
+                        .store
+                        .relationship_with_allocation(
+                        id,
+                        &mut hawdb_storage_contracts::read_view::ControlledGraphReadAllocator::new(
+                            &mut admit,
+                            task_context,
+                        ),
+                    )?
+                    else {
+                        return Err(HawDBError::Execution(
+                            "shortestPath relationship disappeared during MATCH".to_string(),
+                        ));
+                    };
+                    let (relationship, _allocation) = relationship.into_parts();
+                    let value = relationship_value(&relationship, catalog);
+                    payload.grow(value_memory_bytes(&value))?;
+                    relationships.push(value);
+                }
+                (path_value(nodes, relationships), payload)
+            }
+        };
         let _lease = self.source_account.reserve(
             graph_slot_entry_bytes(&step.path).saturating_add(
                 relationship_ids
@@ -2369,5 +2414,177 @@ mod label_cache_tests {
             #[cfg(not(target_arch = "wasm32"))]
             assert_eq!(guard.live_bytes(), 0, "budget={budget}");
         }
+    }
+
+    #[test]
+    fn shortest_path_visit_path_respects_projection_mode() {
+        use crate::batch::tests::store::ReadFixture;
+        use crate::expression::{PATH_LENGTH_KEY, PATH_NODES_KEY, PATH_RELATIONSHIPS_KEY};
+        use crate::observer::NoopExecutionObserver;
+        use crate::ExecutionMemoryConfig;
+        use hawdb_core::{Catalog, LabelId, RelTypeId, RelationshipDirection};
+        use hawdb_plan_cypher::{GraphMatchShortestPath, ShortestPathSelection};
+        use hawdb_storage_contracts::RelRecord;
+
+        let mut catalog = Catalog::default();
+        let label_id = LabelId(1);
+        let rel_type_id = RelTypeId(1);
+        catalog.import_label(label_id, "Person".to_string());
+        catalog.import_rel_type(rel_type_id, "KNOWS".to_string());
+        let wide = "w".repeat(4096);
+        let mk_node = |id: u64| NodeRecord {
+            id: NodeId(id),
+            labels: BTreeSet::from([label_id]),
+            properties: BTreeMap::from([
+                ("id".to_string(), Value::Int(id as i64)),
+                ("bio".to_string(), Value::String(wide.clone())),
+            ]),
+        };
+        let mk_rel = |id: u64, source: u64, target: u64| RelRecord {
+            id: RelId(id),
+            source: NodeId(source),
+            target: NodeId(target),
+            rel_type: rel_type_id,
+            properties: BTreeMap::from([("note".to_string(), Value::String(wide.clone()))]),
+        };
+        let fixture = ReadFixture {
+            nodes: vec![mk_node(1), mk_node(2), mk_node(3), mk_node(4)],
+            relationships: vec![mk_rel(10, 1, 2), mk_rel(11, 2, 3), mk_rel(12, 3, 4)],
+            ..ReadFixture::default()
+        };
+
+        let run_mode = |projection: ShortestPathProjectionMode| {
+            fixture.relationship_copies.set(0);
+            let program = GraphMatchProgram {
+                imports: Vec::new(),
+                introduced: vec!["p".to_string()],
+                projected_nodes: BTreeMap::new(),
+                projected_relationships: BTreeMap::new(),
+                steps: Vec::new(),
+                predicate: None,
+                predicate_steps: Vec::new(),
+                edge_predicates: Vec::new(),
+                optional: false,
+                hash_join: None,
+                id_set_conjuncts: Vec::new(),
+                seeded_union: Vec::new(),
+            };
+            let placed = PlacedPredicate::new(&program).unwrap();
+            let memory = ExecutionMemoryConfig::default();
+            let ledger = crate::QueryMemoryLedger::new(memory.query_memory_bytes);
+            let account = ledger.account(
+                QueryMemoryClass::BlockingState,
+                "test state",
+                memory.blocking_operator_bytes,
+            );
+            let source_account = ledger.source_account_retaining(
+                "test source",
+                memory.query_memory_bytes,
+                account.clone(),
+            );
+            let observer = NoopExecutionObserver;
+            let context = MatchContext {
+                spill: None,
+                catalog: &catalog,
+                observer: &observer,
+                query_memory_bytes: memory.query_memory_bytes,
+                blocking_operator_bytes: memory.blocking_operator_bytes,
+                task_context: None,
+            };
+            let runtime = MatchRuntime {
+                program: &program,
+                placed,
+                prepared_predicate: None,
+                resolved_labels: precompute_match_labels(&catalog, &program, &account),
+                deferred: Cell::new(false),
+                store: &fixture,
+                context,
+                account: &account,
+                source_account: &source_account,
+                indexed: indexed_node::IndexedNodeStats::default(),
+                scoring: false,
+                candidate: None,
+                memberships: membership::MembershipSets::default(),
+            };
+            let step = GraphMatchShortestPath {
+                path: "p".to_string(),
+                source: "a".to_string(),
+                target: "b".to_string(),
+                rel_type: "KNOWS".to_string(),
+                direction: RelationshipDirection::Outgoing,
+                min_hops: 1,
+                max_hops: 4,
+                bounded: true,
+                selection: ShortestPathSelection::Any,
+                projection,
+            };
+            let mut row = Binding::values(BTreeMap::new());
+            let mut used = BTreeSet::new();
+            let mut captured = None;
+            runtime
+                .visit_path(
+                    0,
+                    &mut row,
+                    &mut used,
+                    &step,
+                    (
+                        &[NodeId(1), NodeId(2), NodeId(3), NodeId(4)],
+                        &[RelId(10), RelId(11), RelId(12)],
+                    ),
+                    &mut |binding| {
+                        captured = binding.values.get("p").cloned();
+                        Ok(ScanControl::Continue)
+                    },
+                )
+                .unwrap();
+            assert_eq!(ledger.snapshot().used_bytes, 0);
+            (
+                captured.unwrap(),
+                fixture.relationship_copies.get(),
+                ledger.snapshot().peak_bytes,
+            )
+        };
+
+        let (full_val, full_rels, full_peak) = run_mode(ShortestPathProjectionMode::Full);
+        let (props_val, props_rels, props_peak) = run_mode(
+            ShortestPathProjectionMode::NodeProperties(BTreeSet::from(["id".to_string()])),
+        );
+        let (len_val, len_rels, len_peak) = run_mode(ShortestPathProjectionMode::LengthOnly);
+
+        assert_eq!(full_rels, 3);
+        let Value::Map(full_map) = full_val else {
+            panic!("expected path map");
+        };
+        assert_eq!(full_map.get(PATH_LENGTH_KEY), Some(&Value::Int(3)));
+        assert!(full_map.contains_key(PATH_NODES_KEY));
+        assert!(full_map.contains_key(PATH_RELATIONSHIPS_KEY));
+
+        assert_eq!(props_rels, 0);
+        let Value::Map(props_map) = props_val else {
+            panic!("expected path map");
+        };
+        assert_eq!(props_map.get(PATH_LENGTH_KEY), Some(&Value::Int(3)));
+        assert!(!props_map.contains_key(PATH_RELATIONSHIPS_KEY));
+        let Some(Value::List(props_nodes)) = props_map.get(PATH_NODES_KEY) else {
+            panic!("expected nodes list");
+        };
+        assert_eq!(props_nodes.len(), 4);
+        for (i, node) in props_nodes.iter().enumerate() {
+            let Value::Map(node_map) = node else {
+                panic!("expected node map");
+            };
+            assert_eq!(node_map.get("id"), Some(&Value::Int((i + 1) as i64)));
+            assert!(!node_map.contains_key("bio"));
+        }
+
+        assert_eq!(len_rels, 0);
+        let Value::Map(len_map) = len_val else {
+            panic!("expected path map");
+        };
+        assert_eq!(len_map.get(PATH_LENGTH_KEY), Some(&Value::Int(3)));
+        assert!(!len_map.contains_key(PATH_NODES_KEY));
+        assert!(!len_map.contains_key(PATH_RELATIONSHIPS_KEY));
+        assert!(len_peak < props_peak);
+        assert!(props_peak < full_peak);
     }
 }

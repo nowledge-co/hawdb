@@ -413,6 +413,7 @@ pub(super) fn bind_shortest_path_match(
                 } else {
                     ShortestPathSelection::Any
                 },
+                projection: ShortestPathProjectionMode::default(),
             },
         )));
         paths.push(path);

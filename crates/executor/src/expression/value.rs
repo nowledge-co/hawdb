@@ -186,6 +186,22 @@ pub(crate) fn path_value(nodes: Vec<Value>, relationships: Vec<Value>) -> Value 
     ]))
 }
 
+/// Builds a path value carrying only its length (`length(p)` / `p IS NULL`).
+pub(crate) fn path_length_value(length: usize) -> Value {
+    Value::Map(BTreeMap::from([(
+        PATH_LENGTH_KEY.to_string(),
+        Value::Int(length as i64),
+    )]))
+}
+
+/// Builds a path value carrying only its length and projected node values.
+pub(crate) fn path_nodes_value(length: usize, nodes: Vec<Value>) -> Value {
+    Value::Map(BTreeMap::from([
+        (PATH_LENGTH_KEY.to_string(), Value::Int(length as i64)),
+        (PATH_NODES_KEY.to_string(), Value::List(nodes)),
+    ]))
+}
+
 pub(crate) fn node_value(node: &NodeRecord, catalog: &Catalog) -> Value {
     let mut values = node.properties.clone();
     values.insert("_id".to_string(), Value::Int(node.id.0 as i64));

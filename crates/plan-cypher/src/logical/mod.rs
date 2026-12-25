@@ -31,8 +31,8 @@ pub use hawdb_expression::{
     GraphMatchHashJoin, GraphMatchNode, GraphMatchProgram, GraphMatchShortestPath, GraphMatchStep,
     ListComprehensionProjection, ListQuantifierProjection, PathFunction, PatternProjection,
     PatternSeeds, Predicate, ProjectionExpression, ReduceProjection, ScalarBinaryOp,
-    ShortestPathSelection, SortDirection, SortItem, SortKey, ENDPOINT_VISIBILITY_VARIABLE,
-    MAX_SHORTEST_PATH_HOPS,
+    ShortestPathProjectionMode, ShortestPathSelection, SortDirection, SortItem, SortKey,
+    ENDPOINT_VISIBILITY_VARIABLE, MAX_SHORTEST_PATH_HOPS,
 };
 pub use hawdb_expression::{membership_conjunct, predicate_cannot_fail, predicate_variables};
 use std::collections::{BTreeMap, BTreeSet};

@@ -3,7 +3,8 @@
 
 use super::*;
 use crate::{
-    GraphEntityKind, GraphMatchNode, GraphMatchProgram, GraphMatchStep, ShortestPathSelection,
+    GraphEntityKind, GraphMatchNode, GraphMatchProgram, GraphMatchStep, ShortestPathProjectionMode,
+    ShortestPathSelection,
 };
 
 pub(super) fn write_program(output: &mut String, program: &GraphMatchProgram) {
@@ -132,6 +133,20 @@ pub(super) fn write_program(output: &mut String, program: &GraphMatchProgram) {
                     ",capped,"
                 });
                 write_identifier(output, &step.target);
+                match &step.projection {
+                    ShortestPathProjectionMode::Full => {}
+                    ShortestPathProjectionMode::LengthOnly => output.push_str(",length_only"),
+                    ShortestPathProjectionMode::NodeProperties(props) => {
+                        output.push_str(",node_props=[");
+                        for (index, prop) in props.iter().enumerate() {
+                            if index > 0 {
+                                output.push(',');
+                            }
+                            write_identifier(output, prop);
+                        }
+                        output.push(']');
+                    }
+                }
                 output.push(')');
             }
         }
