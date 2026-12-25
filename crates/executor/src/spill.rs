@@ -55,8 +55,8 @@ fn spill_io_error(action: &str, path: &std::path::Path, error: std::io::Error) -
 
 #[derive(Default)]
 struct SpillKeyDictBuilder {
-    ids: HashMap<String, u32>,
-    strings: Vec<String>,
+    ids: HashMap<Arc<str>, u32>,
+    strings: Vec<Arc<str>>,
     total_bytes: usize,
 }
 
@@ -69,9 +69,10 @@ impl SpillKeyDictBuilder {
             return;
         }
         let id = self.strings.len() as u32;
+        let shared: Arc<str> = Arc::from(key);
         self.total_bytes = self.total_bytes.saturating_add(key.len());
-        self.strings.push(key.to_owned());
-        self.ids.insert(key.to_owned(), id);
+        self.strings.push(Arc::clone(&shared));
+        self.ids.insert(shared, id);
     }
 
     fn intern_value_map(&mut self, values: &BTreeMap<String, Value>, depth: usize) {
@@ -111,13 +112,22 @@ impl SpillKeyDictBuilder {
         }
     }
 
-    fn adopt(&mut self, src: &[String]) {
+    fn adopt(&mut self, src: &[Arc<str>]) {
         for key in src {
-            self.intern(key);
+            if self.ids.contains_key(key.as_ref())
+                || self.strings.len() >= MAX_SPILL_KEY_DICT_ENTRIES
+                || self.total_bytes.saturating_add(key.len()) > MAX_SPILL_KEY_DICT_BYTES
+            {
+                continue;
+            }
+            let id = self.strings.len() as u32;
+            self.total_bytes = self.total_bytes.saturating_add(key.len());
+            self.strings.push(Arc::clone(key));
+            self.ids.insert(Arc::clone(key), id);
         }
     }
 
-    fn matches_prefix(&self, src: &[String]) -> bool {
+    fn matches_prefix(&self, src: &[Arc<str>]) -> bool {
         self.strings.len() >= src.len()
             && self
                 .strings
@@ -127,10 +137,13 @@ impl SpillKeyDictBuilder {
     }
 }
 
+type FrozenSpillKeyDict = Arc<[Arc<str>]>;
+type RunSpillKeyDict = Arc<OnceLock<FrozenSpillKeyDict>>;
+
 pub struct SpillRun {
     lease: Arc<RunLease>,
     memory: Arc<RunMemory>,
-    key_dict: Option<Arc<OnceLock<Arc<[String]>>>>,
+    key_dict: Option<RunSpillKeyDict>,
 }
 
 // Ephemeral bounds collected while producing a run; never persisted or inferred
@@ -381,7 +394,7 @@ pub struct SpillWriter {
     key_dict_builder: SpillKeyDictBuilder,
     uses_key_dict: bool,
     written_any: bool,
-    run_key_dict: Option<Arc<OnceLock<Arc<[String]>>>>,
+    run_key_dict: Option<RunSpillKeyDict>,
 }
 
 impl SpillWriter {
@@ -537,7 +550,7 @@ impl SpillWriter {
         if self.uses_key_dict
             && let Some(key_dict) = self.run_key_dict
         {
-            let frozen: Arc<[String]> = self.key_dict_builder.strings.into();
+            let frozen: Arc<[Arc<str>]> = self.key_dict_builder.strings.into();
             let _ = key_dict.set(frozen);
         }
         self.lease.mark_flushed();
@@ -572,7 +585,7 @@ pub struct SpillReader {
     reader: BufReader<Box<dyn Read + Send>>,
     // Close the read handle before removing the run, including on Windows.
     _lease: Arc<RunLease>,
-    key_dict: Option<Arc<[String]>>,
+    key_dict: Option<Arc<[Arc<str>]>>,
 }
 
 pub(crate) struct SpillRecordPayload {
@@ -583,7 +596,7 @@ pub(crate) struct SpillRecordPayload {
 pub struct SpillBindingRecord {
     payload: SpillRecordPayload,
     decoded_binding_bytes: usize,
-    key_dict: Option<Arc<[String]>>,
+    key_dict: Option<Arc<[Arc<str>]>>,
 }
 
 impl SpillBindingRecord {
@@ -813,7 +826,7 @@ impl SpillReader {
 
 fn decode_binding_record_with_dict(
     payload: &[u8],
-    dict: Option<&[String]>,
+    dict: Option<&[Arc<str>]>,
 ) -> Result<(u64, Binding)> {
     let mut cursor = Cursor::new(payload);
     let ordinal = read_u64(&mut cursor)?;
@@ -833,7 +846,7 @@ fn estimate_binding_memory_bytes(input: &mut Cursor<&[u8]>) -> Result<usize> {
 
 fn estimate_binding_memory_bytes_with_dict(
     input: &mut Cursor<&[u8]>,
-    dict: Option<&[String]>,
+    dict: Option<&[Arc<str>]>,
 ) -> Result<usize> {
     let (mut payload_bytes, values) = estimate_value_map_memory_with_dict(input, 0, false, dict)?;
     let nodes = read_len(input)?;
@@ -881,7 +894,7 @@ fn estimate_value_map_memory_with_dict(
     input: &mut Cursor<&[u8]>,
     depth: usize,
     include_entry_storage: bool,
-    dict: Option<&[String]>,
+    dict: Option<&[Arc<str>]>,
 ) -> Result<(usize, usize)> {
     check_depth(depth)?;
     let count = read_len(input)?;
@@ -910,7 +923,7 @@ fn estimate_value_memory_with_dict(
     input: &mut Cursor<&[u8]>,
     depth: usize,
     include_value_slot: bool,
-    dict: Option<&[String]>,
+    dict: Option<&[Arc<str>]>,
 ) -> Result<usize> {
     check_depth(depth)?;
     let (storage_bytes, inline_bytes) = match read_u8(input)? {
@@ -1039,7 +1052,7 @@ fn skip_binary(input: &mut Cursor<&[u8]>) -> Result<usize> {
     Ok(len)
 }
 
-fn skip_key(input: &mut Cursor<&[u8]>, dict: Option<&[String]>) -> Result<usize> {
+fn skip_key(input: &mut Cursor<&[u8]>, dict: Option<&[Arc<str>]>) -> Result<usize> {
     if let Some(dict) = dict {
         match read_u8(input)? {
             SPILL_KEY_TAG_DICT => {
@@ -1068,7 +1081,7 @@ fn skip_key(input: &mut Cursor<&[u8]>, dict: Option<&[String]>) -> Result<usize>
 fn write_key(
     output: &mut impl Write,
     key: &str,
-    dict: Option<&HashMap<String, u32>>,
+    dict: Option<&HashMap<Arc<str>, u32>>,
 ) -> Result<()> {
     if let Some(dict) = dict {
         if let Some(&id) = dict.get(key) {
@@ -1084,7 +1097,7 @@ fn write_key(
     }
 }
 
-fn read_key(input: &mut Cursor<&[u8]>, dict: Option<&[String]>) -> Result<String> {
+fn read_key(input: &mut Cursor<&[u8]>, dict: Option<&[Arc<str>]>) -> Result<String> {
     if let Some(dict) = dict {
         match read_u8(input)? {
             SPILL_KEY_TAG_DICT => {
@@ -1095,9 +1108,11 @@ fn read_key(input: &mut Cursor<&[u8]>, dict: Option<&[String]>) -> Result<String
                     })
                 })?;
                 let id = u32::from_le_bytes(buf) as usize;
-                dict.get(id).cloned().ok_or_else(|| {
-                    HawDBError::Execution(format!("invalid spill key dictionary id {id}"))
-                })
+                dict.get(id)
+                    .map(|key| key.as_ref().to_owned())
+                    .ok_or_else(|| {
+                        HawDBError::Execution(format!("invalid spill key dictionary id {id}"))
+                    })
             }
             SPILL_KEY_TAG_INLINE => read_string(input),
             tag => Err(HawDBError::Execution(format!(
@@ -1109,7 +1124,7 @@ fn read_key(input: &mut Cursor<&[u8]>, dict: Option<&[String]>) -> Result<String
     }
 }
 
-fn key_encoded_len(key: &str, dict: Option<&HashMap<String, u32>>) -> Result<usize> {
+fn key_encoded_len(key: &str, dict: Option<&HashMap<Arc<str>, u32>>) -> Result<usize> {
     if let Some(dict) = dict {
         if dict.contains_key(key) {
             Ok(5)
@@ -1121,7 +1136,7 @@ fn key_encoded_len(key: &str, dict: Option<&HashMap<String, u32>>) -> Result<usi
     }
 }
 
-fn key_ref<'a>(input: &mut Cursor<&'a [u8]>, dict: Option<&'a [String]>) -> Result<&'a str> {
+fn key_ref<'a>(input: &mut Cursor<&'a [u8]>, dict: Option<&'a [Arc<str>]>) -> Result<&'a str> {
     if let Some(dict) = dict {
         match read_u8(input)? {
             SPILL_KEY_TAG_DICT => {
@@ -1132,7 +1147,7 @@ fn key_ref<'a>(input: &mut Cursor<&'a [u8]>, dict: Option<&'a [String]>) -> Resu
                     })
                 })?;
                 let id = u32::from_le_bytes(buf) as usize;
-                dict.get(id).map(String::as_str).ok_or_else(|| {
+                dict.get(id).map(Arc::as_ref).ok_or_else(|| {
                     HawDBError::Execution(format!("invalid spill key dictionary id {id}"))
                 })
             }
@@ -1162,8 +1177,8 @@ fn key_ref<'a>(input: &mut Cursor<&'a [u8]>, dict: Option<&'a [String]>) -> Resu
 
 fn remap_binding_record_len<'a>(
     payload: &'a [u8],
-    src_dict: Option<&'a [String]>,
-    dst_dict: Option<&HashMap<String, u32>>,
+    src_dict: Option<&'a [Arc<str>]>,
+    dst_dict: Option<&HashMap<Arc<str>, u32>>,
 ) -> Result<usize> {
     let mut input = Cursor::new(payload);
     let _ordinal = read_u64(&mut input)?;
@@ -1211,8 +1226,8 @@ fn remap_binding_record_len<'a>(
 fn remap_value_map_len<'a>(
     input: &mut Cursor<&'a [u8]>,
     depth: usize,
-    src_dict: Option<&'a [String]>,
-    dst_dict: Option<&HashMap<String, u32>>,
+    src_dict: Option<&'a [Arc<str>]>,
+    dst_dict: Option<&HashMap<Arc<str>, u32>>,
 ) -> Result<usize> {
     check_depth(depth)?;
     let count = read_len(input)?;
@@ -1231,8 +1246,8 @@ fn remap_value_map_len<'a>(
 fn remap_value_len<'a>(
     input: &mut Cursor<&'a [u8]>,
     depth: usize,
-    src_dict: Option<&'a [String]>,
-    dst_dict: Option<&HashMap<String, u32>>,
+    src_dict: Option<&'a [Arc<str>]>,
+    dst_dict: Option<&HashMap<Arc<str>, u32>>,
 ) -> Result<usize> {
     check_depth(depth)?;
     let start = input.position() as usize;
@@ -1263,8 +1278,8 @@ fn remap_value_len<'a>(
 fn remap_binding_record_write<'a>(
     output: &mut impl Write,
     payload: &'a [u8],
-    src_dict: Option<&'a [String]>,
-    dst_dict: Option<&HashMap<String, u32>>,
+    src_dict: Option<&'a [Arc<str>]>,
+    dst_dict: Option<&HashMap<Arc<str>, u32>>,
 ) -> Result<()> {
     let mut input = Cursor::new(payload);
     write_u64(output, read_u64(&mut input)?)?;
@@ -1300,8 +1315,8 @@ fn remap_value_map_write<'a>(
     output: &mut impl Write,
     input: &mut Cursor<&'a [u8]>,
     depth: usize,
-    src_dict: Option<&'a [String]>,
-    dst_dict: Option<&HashMap<String, u32>>,
+    src_dict: Option<&'a [Arc<str>]>,
+    dst_dict: Option<&HashMap<Arc<str>, u32>>,
 ) -> Result<()> {
     check_depth(depth)?;
     let count = read_len(input)?;
@@ -1318,8 +1333,8 @@ fn remap_value_write<'a>(
     output: &mut impl Write,
     input: &mut Cursor<&'a [u8]>,
     depth: usize,
-    src_dict: Option<&'a [String]>,
-    dst_dict: Option<&HashMap<String, u32>>,
+    src_dict: Option<&'a [Arc<str>]>,
+    dst_dict: Option<&HashMap<Arc<str>, u32>>,
 ) -> Result<()> {
     check_depth(depth)?;
     let start = input.position() as usize;
@@ -1383,14 +1398,14 @@ fn estimate_value_memory(input: &mut Cursor<&[u8]>, depth: usize, validate: bool
 
 fn binding_record_encoded_len_with_dict(
     binding: &Binding,
-    dict: Option<&HashMap<String, u32>>,
+    dict: Option<&HashMap<Arc<str>, u32>>,
 ) -> Result<usize> {
     encoded_len_add(8, binding_encoded_len_with_dict(binding, dict)?)
 }
 
 fn binding_encoded_len_with_dict(
     binding: &Binding,
-    dict: Option<&HashMap<String, u32>>,
+    dict: Option<&HashMap<Arc<str>, u32>>,
 ) -> Result<usize> {
     let mut bytes = value_map_encoded_len_with_dict(&binding.values, 0, dict)?;
     bytes = encoded_len_add(bytes, 8)?;
@@ -1419,7 +1434,7 @@ fn binding_encoded_len_with_dict(
 fn value_map_encoded_len_with_dict(
     values: &BTreeMap<String, Value>,
     depth: usize,
-    dict: Option<&HashMap<String, u32>>,
+    dict: Option<&HashMap<Arc<str>, u32>>,
 ) -> Result<usize> {
     check_depth(depth)?;
     values.iter().try_fold(8usize, |bytes, (name, value)| {
@@ -1433,7 +1448,7 @@ fn value_map_encoded_len_with_dict(
 fn value_encoded_len_with_dict(
     value: &Value,
     depth: usize,
-    dict: Option<&HashMap<String, u32>>,
+    dict: Option<&HashMap<Arc<str>, u32>>,
 ) -> Result<usize> {
     check_depth(depth)?;
     match value {
@@ -1485,7 +1500,7 @@ fn write_binding(output: &mut impl Write, binding: &Binding) -> Result<()> {
 fn write_binding_with_dict(
     output: &mut impl Write,
     binding: &Binding,
-    dict: Option<&HashMap<String, u32>>,
+    dict: Option<&HashMap<Arc<str>, u32>>,
 ) -> Result<()> {
     write_value_map_with_dict(output, &binding.values, 0, dict)?;
     write_len(output, binding.nodes.len())?;
@@ -1518,7 +1533,7 @@ pub(crate) fn round_trip_binding_for_tests(binding: &Binding) -> Result<Binding>
     read_binding_with_dict(&mut Cursor::new(encoded.as_slice()), None)
 }
 
-fn read_binding_with_dict(input: &mut Cursor<&[u8]>, dict: Option<&[String]>) -> Result<Binding> {
+fn read_binding_with_dict(input: &mut Cursor<&[u8]>, dict: Option<&[Arc<str>]>) -> Result<Binding> {
     let values = read_value_map_with_dict(input, 0, dict)?;
     let mut nodes = BTreeMap::new();
     for _ in 0..read_len(input)? {
@@ -1563,7 +1578,7 @@ fn write_value_map_with_dict(
     output: &mut impl Write,
     values: &BTreeMap<String, Value>,
     depth: usize,
-    dict: Option<&HashMap<String, u32>>,
+    dict: Option<&HashMap<Arc<str>, u32>>,
 ) -> Result<()> {
     check_depth(depth)?;
     write_len(output, values.len())?;
@@ -1577,7 +1592,7 @@ fn write_value_map_with_dict(
 fn read_value_map_with_dict(
     input: &mut Cursor<&[u8]>,
     depth: usize,
-    dict: Option<&[String]>,
+    dict: Option<&[Arc<str>]>,
 ) -> Result<BTreeMap<String, Value>> {
     check_depth(depth)?;
     let mut values = BTreeMap::new();
@@ -1594,7 +1609,7 @@ fn write_value_with_dict(
     output: &mut impl Write,
     value: &Value,
     depth: usize,
-    dict: Option<&HashMap<String, u32>>,
+    dict: Option<&HashMap<Arc<str>, u32>>,
 ) -> Result<()> {
     check_depth(depth)?;
     match value {
@@ -1666,7 +1681,7 @@ fn write_value_with_dict(
 fn read_value_with_dict(
     input: &mut Cursor<&[u8]>,
     depth: usize,
-    dict: Option<&[String]>,
+    dict: Option<&[Arc<str>]>,
 ) -> Result<Value> {
     check_depth(depth)?;
     Ok(match read_u8(input)? {
@@ -2871,6 +2886,69 @@ mod tests {
         assert_eq!(snapshot.orphan_files_removed, 1);
         assert_eq!(snapshot.orphan_bytes_removed, 6);
         std::fs::remove_file(unrelated).unwrap();
+        std::fs::remove_dir(&memory.spill_directory).unwrap();
+    }
+
+    #[test]
+    fn spill_key_dict_shares_arc_str_and_adopts_without_cloning_payloads() {
+        let mut src = SpillKeyDictBuilder::default();
+        let keys = [
+            "alpha_property_key",
+            "beta_property_key",
+            "gamma_property_key",
+        ];
+        for key in keys {
+            src.intern(key);
+        }
+        // Re-interning is a no-op and creates no extra references.
+        for key in keys {
+            src.intern(key);
+        }
+        assert_eq!(src.strings.len(), keys.len());
+        assert_eq!(src.ids.len(), keys.len());
+        // Exactly two handles per key (one in `strings`, one in `ids`): single shared allocation.
+        for entry in &src.strings {
+            assert_eq!(Arc::strong_count(entry), 2);
+        }
+
+        // Adopting into another run reuses the exact same `Arc<str>` allocations with zero clones.
+        let mut dst = SpillKeyDictBuilder::default();
+        dst.adopt(&src.strings);
+        assert!(dst.matches_prefix(&src.strings));
+        for (left, right) in src.strings.iter().zip(dst.strings.iter()) {
+            assert!(Arc::ptr_eq(left, right));
+            assert_eq!(Arc::strong_count(left), 4);
+        }
+
+        // Freezing drops `ids` and transfers the same `Arc<str>` allocations.
+        let frozen: Arc<[Arc<str>]> = src.strings.into();
+        drop(src.ids);
+        for (frozen_key, adopted_key) in frozen.iter().zip(dst.strings.iter()) {
+            assert!(Arc::ptr_eq(frozen_key, adopted_key));
+            assert_eq!(Arc::strong_count(frozen_key), 3);
+        }
+
+        // Round-trip via SpillWriter + SpillReader stays byte-compatible.
+        let memory = test_memory("arc-str-dict-roundtrip");
+        let budget = SpillBudgetTracker::new("ArcStrDict", &memory);
+        let binding = Binding::values(BTreeMap::from([
+            (keys[0].to_string(), Value::Int(1)),
+            (keys[1].to_string(), Value::String("ok".into())),
+        ]));
+        let (run, mut writer) = budget.create_run("arc-str-dict").unwrap();
+        let written = writer.write(7, &binding, &budget).unwrap();
+        writer.finish().unwrap();
+        let mut reader = run.reader().unwrap();
+        let (ordinal, decoded) = reader.read(4096).unwrap().unwrap();
+        assert_eq!((ordinal, decoded), (7, binding));
+        assert_eq!(reader.read(4096).unwrap(), None);
+        assert!(written > 0);
+        let frozen_run = run.key_dict.as_ref().unwrap().get().unwrap();
+        assert_eq!(frozen_run.len(), 2);
+        for key in frozen_run.iter() {
+            assert_eq!(Arc::strong_count(key), 1);
+        }
+        drop((reader, run));
         std::fs::remove_dir(&memory.spill_directory).unwrap();
     }
 }

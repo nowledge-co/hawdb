@@ -12,7 +12,7 @@ mod tests;
 enum Key<'a> {
     Encoded {
         bytes: &'a [u8],
-        dict: Option<&'a [String]>,
+        dict: Option<&'a [Arc<str>]>,
     },
     Id(u64),
     Null,
@@ -145,7 +145,7 @@ impl SpillBindingRecord {
 fn select_map<'a>(
     input: &mut Cursor<&'a [u8]>,
     wanted: Option<&str>,
-    dict: Option<&'a [String]>,
+    dict: Option<&'a [Arc<str>]>,
 ) -> Result<Option<&'a [u8]>> {
     let mut selected = None;
     for _ in 0..read_len(input)? {
