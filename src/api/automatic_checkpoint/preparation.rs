@@ -144,7 +144,10 @@ pub(super) fn prepare(
             hawdb_storage::background::CheckpointWorkContext::new(
                 report.attributed(planning.bind_task_context(task.clone())),
             )
-            .with_scheduler(scheduler.clone()),
+            .with_scheduler(scheduler.clone())
+            // Planning scans emit one builder unit per value, key or posting:
+            // charge them to local QoS in groups (#2163).
+            .with_grouped_units(hawdb_storage::background::CHECKPOINT_UNITS_PER_GROUP),
         );
         report.planning_scans += 1;
         let bytes = preparation_result(
@@ -215,7 +218,10 @@ pub(super) fn continue_preparation(
                     .clone(),
             ),
         )
-        .with_scheduler(scheduler.clone()),
+        .with_scheduler(scheduler.clone())
+        // Preparation emits one builder unit per value, key or posting:
+        // charge them to local QoS in groups (#2163).
+        .with_grouped_units(hawdb_storage::background::CHECKPOINT_UNITS_PER_GROUP),
     );
     let result = preparation_result(
         work.classify(|work| preparing.frame.prepare_candidate_with_work_context(work)),
