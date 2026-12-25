@@ -180,6 +180,7 @@ mod search_refresh_health;
 mod system_schema;
 use resident_read::ResidentProjectionRef;
 mod handle;
+mod owned_transaction;
 mod registered_search;
 use handle::*;
 pub use handle::{
@@ -223,6 +224,7 @@ pub use hawdb_readiness::slow_query::{
     SlowQueryReport, SlowQueryReportRecord, SLOW_QUERY_REPORT_PROTOCOL,
 };
 pub use hawdb_readiness::{ReadinessAreaMap, ReadinessAreaSummary};
+pub use owned_transaction::{EmbeddedOwnedTransaction, EmbeddedOwnedTransactionCommitError};
 
 pub use incremental_search::{
     IncrementalSearchMaintenanceOptions, SearchMaintenanceAdmission, SearchMaintenancePermit,
