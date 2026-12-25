@@ -237,6 +237,12 @@ pub enum GraphMutation {
         property: String,
         state: SchemaObjectState,
     },
+    AlterPropertyDefault {
+        table_kind: TableKind,
+        table: String,
+        property: String,
+        default: hawdb_core::PropertyDefault,
+    },
     CreateIndex {
         label: String,
         property: String,

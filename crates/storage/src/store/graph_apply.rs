@@ -153,6 +153,18 @@ impl GraphStore {
                     catalog.set_property_backfill_cursor(id, Some(last_record_id));
                 }
             }
+            WalOp::SetPropertyDefault {
+                table_kind,
+                table,
+                property,
+                default,
+            } => {
+                if let Some(table_id) = catalog.table_id(table_kind, &table)
+                    && let Some(id) = catalog.property_descriptor_id(table_id, &property)
+                {
+                    catalog.set_property_default(id, Some(*default));
+                }
+            }
             WalOp::GcPropertyDescriptor {
                 table_kind,
                 table,
@@ -720,6 +732,18 @@ impl GraphStore {
                     && let Some(id) = catalog.property_descriptor_id(table_id, &property)
                 {
                     catalog.set_property_backfill_cursor(id, Some(last_record_id));
+                }
+            }
+            WalOp::SetPropertyDefault {
+                table_kind,
+                table,
+                property,
+                default,
+            } => {
+                if let Some(table_id) = catalog.table_id(table_kind, &table)
+                    && let Some(id) = catalog.property_descriptor_id(table_id, &property)
+                {
+                    catalog.set_property_default(id, Some(*default));
                 }
             }
             WalOp::GcPropertyDescriptor {

@@ -132,6 +132,31 @@ pub(super) fn decode_op_body<'a, D: OpDecoder<'a>>(
                 last_record_id: fields.required_varint(4, "last_record_id")?,
             })
         }
+        OP_SET_PROPERTY_DEFAULT => {
+            let mut fields = decoder.parse(body, &[2, 3], &[5, 6])?;
+            let default = match fields.required_varint(4, "default kind")? {
+                PROPERTY_DEFAULT_KIND_CONSTANT => {
+                    hawdb_core::PropertyDefault::Value(fields.value(5, "default value")?)
+                }
+                PROPERTY_DEFAULT_KIND_CURRENT_TIMESTAMP => {
+                    hawdb_core::PropertyDefault::CurrentTimestamp
+                }
+                kind => {
+                    return Err(HawDBError::Storage(format!(
+                        "unknown property default kind {kind}"
+                    )))
+                }
+            };
+            Ok(WalOp::SetPropertyDefault {
+                table_kind: decode_table_kind_code(fields.required_varint(1, "table kind")?)?,
+                table: fields.required_string(2, "table")?,
+                property: fields.required_string(3, "property")?,
+                default: Box::new(hawdb_core::DeclaredPropertyDefault {
+                    value: default,
+                    backfill_value: fields.value(6, "default backfill value")?,
+                }),
+            })
+        }
         OP_GC_TABLE_DESCRIPTOR => {
             let mut fields = decoder.parse(body, &[2], &[])?;
             Ok(WalOp::GcTableDescriptor {

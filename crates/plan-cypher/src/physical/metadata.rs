@@ -46,6 +46,7 @@ pub enum PhysicalPlanKind {
     CreateProperty,
     AlterTableState,
     AlterPropertyState,
+    AlterPropertyDefault,
     CreateIndex,
     CreateCompositeIndex,
     CreateRangeIndex,
@@ -160,6 +161,7 @@ impl PhysicalPlanKind {
             PhysicalPlanKind::CreateProperty,
             PhysicalPlanKind::AlterTableState,
             PhysicalPlanKind::AlterPropertyState,
+            PhysicalPlanKind::AlterPropertyDefault,
             PhysicalPlanKind::CreateIndex,
             PhysicalPlanKind::CreateCompositeIndex,
             PhysicalPlanKind::CreateRangeIndex,
@@ -246,6 +248,7 @@ impl PhysicalPlanKind {
             PhysicalPlanKind::CreateProperty => "CreateProperty",
             PhysicalPlanKind::AlterTableState => "AlterTableState",
             PhysicalPlanKind::AlterPropertyState => "AlterPropertyState",
+            PhysicalPlanKind::AlterPropertyDefault => "AlterPropertyDefault",
             PhysicalPlanKind::CreateIndex => "CreateIndex",
             PhysicalPlanKind::CreateCompositeIndex => "CreateCompositeIndex",
             PhysicalPlanKind::CreateRangeIndex => "CreateRangeIndex",
@@ -345,6 +348,7 @@ impl PhysicalPlanKind {
             | PhysicalPlanKind::CreateProperty
             | PhysicalPlanKind::AlterTableState
             | PhysicalPlanKind::AlterPropertyState
+            | PhysicalPlanKind::AlterPropertyDefault
             | PhysicalPlanKind::CreateIndex
             | PhysicalPlanKind::CreateCompositeIndex
             | PhysicalPlanKind::CreateRangeIndex

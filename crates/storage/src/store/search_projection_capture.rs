@@ -58,6 +58,7 @@ pub(super) fn projection_wal_requires_rebuild(ops: &[WalOp]) -> bool {
             | WalOp::CreateRelationshipTable { .. }
             | WalOp::CreateProperty { .. }
             | WalOp::AdvancePropertyBackfillCursor { .. }
+            | WalOp::SetPropertyDefault { .. }
             | WalOp::CreateIndex { .. }
             | WalOp::CreateCompositeIndex { .. }
             | WalOp::CreateRangeIndex { .. }

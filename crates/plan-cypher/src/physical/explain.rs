@@ -110,6 +110,16 @@ impl PhysicalPlan {
                     "{pad}AlterPropertyState table_kind={table_kind:?} table={table} property={property} state={state:?}"
                 )
             }
+            PhysicalPlan::AlterPropertyDefault {
+                table_kind,
+                table,
+                property,
+                default,
+            } => {
+                format!(
+                    "{pad}AlterPropertyDefault table_kind={table_kind:?} table={table} property={property} default={default}"
+                )
+            }
             PhysicalPlan::CreateIndex { label, property } => {
                 format!("{pad}CreateIndex label={label} property={property}")
             }

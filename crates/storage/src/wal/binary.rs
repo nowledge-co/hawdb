@@ -85,6 +85,7 @@
 //! | 28   | Append                                    | 1 record:bytes                                                         |
 //! | 29   | CreatePropertyWithDefault                 | fields 1-5 as CreateProperty, 6 default_kind:varint (0 constant, 1 current_timestamp), 7 default_value:msg (constant only), 8 backfill_value:msg |
 //! | 30   | AdvancePropertyBackfillCursor             | 1 table_kind:varint, 2 table:str, 3 property:str, 4 last_record_id:varint |
+//! | 31   | SetPropertyDefault                        | 1 table_kind:varint, 2 table:str, 3 property:str, 4 default_kind:varint, 5 default_value:msg (constant only), 6 backfill_value:msg |
 //!
 //! Nested messages:
 //!
@@ -174,6 +175,9 @@ const OP_CREATE_PROPERTY_WITH_DEFAULT: u64 = 29;
 /// Durable resume cursor for an in-progress property `DEFAULT` backfill.
 /// Separate op code so older binaries fail closed instead of dropping it.
 const OP_ADVANCE_PROPERTY_BACKFILL_CURSOR: u64 = 30;
+/// Attaches a creation-time default to an existing property descriptor.
+/// Separate op code so older binaries fail closed instead of dropping it.
+const OP_SET_PROPERTY_DEFAULT: u64 = 31;
 const PROPERTY_DEFAULT_KIND_CONSTANT: u64 = 0;
 const PROPERTY_DEFAULT_KIND_CURRENT_TIMESTAMP: u64 = 1;
 
@@ -815,6 +819,31 @@ fn encode_op_body_into(
             encode_string_field(3, property, body);
             encode_varint_field(4, *last_record_id, body);
             OP_ADVANCE_PROPERTY_BACKFILL_CURSOR
+        }
+        WalOp::SetPropertyDefault {
+            table_kind,
+            table,
+            property,
+            default,
+        } => {
+            encode_varint_field(1, table_kind_code(*table_kind), body);
+            encode_string_field(2, table, body);
+            encode_string_field(3, property, body);
+            match &default.value {
+                hawdb_core::PropertyDefault::CurrentTimestamp => {
+                    encode_varint_field(4, PROPERTY_DEFAULT_KIND_CURRENT_TIMESTAMP, body);
+                }
+                hawdb_core::PropertyDefault::Value(value) => {
+                    encode_varint_field(4, PROPERTY_DEFAULT_KIND_CONSTANT, body);
+                    value_body.clear();
+                    encode_value_message(value, value_body);
+                    encode_len_field(5, value_body, body);
+                }
+            }
+            value_body.clear();
+            encode_value_message(&default.backfill_value, value_body);
+            encode_len_field(6, value_body, body);
+            OP_SET_PROPERTY_DEFAULT
         }
         WalOp::GcTableDescriptor { table_kind, table } => {
             encode_varint_field(1, table_kind_code(*table_kind), body);
@@ -1590,6 +1619,7 @@ mod tests {
             | WalOp::AlterTableState { .. }
             | WalOp::AlterPropertyState { .. }
             | WalOp::AdvancePropertyBackfillCursor { .. }
+            | WalOp::SetPropertyDefault { .. }
             | WalOp::GcTableDescriptor { .. }
             | WalOp::GcPropertyDescriptor { .. }
             | WalOp::CreateIndex { .. }
@@ -1694,6 +1724,24 @@ mod tests {
                     table: "memories".to_string(),
                     property: "title".to_string(),
                     last_record_id: 42,
+                });
+                samples.push(WalOp::SetPropertyDefault {
+                    table_kind,
+                    table: "memories".to_string(),
+                    property: "title".to_string(),
+                    default: Box::new(hawdb_core::DeclaredPropertyDefault {
+                        value: hawdb_core::PropertyDefault::Value(Value::Int(7)),
+                        backfill_value: Value::Int(7),
+                    }),
+                });
+                samples.push(WalOp::SetPropertyDefault {
+                    table_kind,
+                    table: "memories".to_string(),
+                    property: "seen_at".to_string(),
+                    default: Box::new(hawdb_core::DeclaredPropertyDefault {
+                        value: hawdb_core::PropertyDefault::CurrentTimestamp,
+                        backfill_value: Value::Int(1_700_000_000_000),
+                    }),
                 });
             }
             samples.push(WalOp::GcTableDescriptor {

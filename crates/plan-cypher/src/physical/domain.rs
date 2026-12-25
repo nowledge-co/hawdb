@@ -96,6 +96,7 @@ impl PhysicalPlan {
             | PhysicalPlan::CreateProperty { .. }
             | PhysicalPlan::AlterTableState { .. }
             | PhysicalPlan::AlterPropertyState { .. }
+            | PhysicalPlan::AlterPropertyDefault { .. }
             | PhysicalPlan::CreateIndex { .. }
             | PhysicalPlan::CreateCompositeIndex { .. }
             | PhysicalPlan::CreateRangeIndex { .. }

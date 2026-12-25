@@ -194,6 +194,22 @@ impl PhysicalPlan {
                 output.push_str(state.as_str());
                 output.push(')');
             }
+            PhysicalPlan::AlterPropertyDefault {
+                table_kind,
+                table,
+                property,
+                default,
+            } => {
+                output.push_str("AlterPropertyDefault(");
+                output.push_str(table_kind.as_str());
+                output.push(':');
+                write_identifier(output, table);
+                output.push('.');
+                write_identifier(output, property);
+                output.push_str(":default=");
+                write_identifier(output, &default.to_string());
+                output.push(')');
+            }
             PhysicalPlan::CreateIndex { label, property } => {
                 output.push_str("CreateIndex(");
                 write_identifier(output, label);

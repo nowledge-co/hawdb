@@ -42,6 +42,7 @@ pub enum Statement {
     CreateProperty(CreateProperty),
     AlterTableState(AlterTableState),
     AlterPropertyState(AlterPropertyState),
+    AlterPropertyDefault(AlterPropertyDefault),
     CreateIndex(CreateIndex),
     CreateCompositeIndex(CreateCompositeIndex),
     CreateRangeIndex(CreateIndex),
@@ -133,6 +134,14 @@ pub struct AlterPropertyState {
     pub table: String,
     pub property: String,
     pub state: SchemaObjectState,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AlterPropertyDefault {
+    pub table_kind: SchemaTableKind,
+    pub table: String,
+    pub property: String,
+    pub default: hawdb_core::PropertyDefault,
 }
 
 #[derive(Debug, Clone, PartialEq)]

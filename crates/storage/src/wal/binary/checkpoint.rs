@@ -380,6 +380,27 @@ fn encode_op_body(op: &WalOp, out: &mut Output<'_>) -> Result<u64> {
             out.field_varint(4, *last_record_id)?;
             OP_ADVANCE_PROPERTY_BACKFILL_CURSOR
         }
+        WalOp::SetPropertyDefault {
+            table_kind,
+            table,
+            property,
+            default,
+        } => {
+            out.field_varint(1, table_kind_code(*table_kind))?;
+            out.string(2, table)?;
+            out.string(3, property)?;
+            match &default.value {
+                hawdb_core::PropertyDefault::CurrentTimestamp => {
+                    out.field_varint(4, PROPERTY_DEFAULT_KIND_CURRENT_TIMESTAMP)?;
+                }
+                hawdb_core::PropertyDefault::Value(value) => {
+                    out.field_varint(4, PROPERTY_DEFAULT_KIND_CONSTANT)?;
+                    out.message(5, |out| encode_value(value, out))?;
+                }
+            }
+            out.message(6, |out| encode_value(&default.backfill_value, out))?;
+            OP_SET_PROPERTY_DEFAULT
+        }
         WalOp::GcTableDescriptor { table_kind, table } => {
             out.field_varint(1, table_kind_code(*table_kind))?;
             out.string(2, table)?;

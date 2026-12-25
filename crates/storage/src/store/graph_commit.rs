@@ -1246,6 +1246,7 @@ impl GraphStore {
                 | WalOp::AlterTableState { .. }
                 | WalOp::AlterPropertyState { .. }
                 | WalOp::AdvancePropertyBackfillCursor { .. }
+                | WalOp::SetPropertyDefault { .. }
                 | WalOp::GcTableDescriptor { .. }
                 | WalOp::GcPropertyDescriptor { .. }
                 | WalOp::CreateIndex { .. }
@@ -1772,6 +1773,12 @@ impl<F: FnMut() -> hawdb_core::temporal::PlainDateTime> MutationBatchStaging<F> 
                 property,
                 state,
             } => self.stage_alter_property_state(store, table_kind, table, property, state),
+            GraphMutation::AlterPropertyDefault {
+                table_kind,
+                table,
+                property,
+                default,
+            } => self.stage_alter_property_default(store, table_kind, table, property, default),
             GraphMutation::CreateIndex { label, property } => {
                 self.stage_create_index(label, property);
                 Ok(())
@@ -2336,6 +2343,88 @@ impl<F: FnMut() -> hawdb_core::temporal::PlainDateTime> MutationBatchStaging<F> 
         self.rows.push(BTreeMap::from([
             ("property_id".to_string(), Value::Int(id.0 as i64)),
             ("changed".to_string(), Value::Bool(changed)),
+        ]));
+        Ok(())
+    }
+
+    fn stage_alter_property_default(
+        &mut self,
+        store: &GraphStore,
+        table_kind: TableKind,
+        table: String,
+        property: String,
+        default: hawdb_core::PropertyDefault,
+    ) -> Result<()> {
+        let Some(table_id) = self.working_catalog.table_id(table_kind, &table) else {
+            return Err(HawDBError::Storage(format!(
+                "schema table '{table}' does not exist"
+            )));
+        };
+        let Some(id) = self
+            .working_catalog
+            .property_descriptor_id(table_id, &property)
+        else {
+            return Err(HawDBError::Storage(format!(
+                "schema property '{table}.{property}' does not exist"
+            )));
+        };
+        let Some(descriptor) = self.working_catalog.property_descriptor(id) else {
+            return Err(HawDBError::Storage(format!(
+                "schema property '{table}.{property}' does not exist"
+            )));
+        };
+        if descriptor.state != SchemaObjectState::Public {
+            return Err(HawDBError::Semantic(format!(
+                "cannot SET DEFAULT on property '{table}.{property}' in state {:?}; expected Public",
+                descriptor.state
+            )));
+        }
+        if let Some(existing) = &descriptor.default {
+            return Err(HawDBError::Semantic(format!(
+                "property '{table}.{property}' already declares a default: {}",
+                existing.value
+            )));
+        }
+        let value_type = descriptor.value_type;
+        let nullable = descriptor.nullable;
+        validate_property_default(&table, &property, value_type, nullable, &default)?;
+        let declared = hawdb_core::DeclaredPropertyDefault::declare(default);
+        let needs_backfill =
+            self.working_catalog
+                .table_descriptor(table_id)
+                .is_some_and(|table_desc| {
+                    !property_backfill_ops(
+                        &self.working_catalog,
+                        store,
+                        table_desc,
+                        &property,
+                        &declared.backfill_value,
+                        Some(1),
+                    )
+                    .0
+                    .is_empty()
+                });
+        self.ops.push(WalOp::SetPropertyDefault {
+            table_kind,
+            table: table.clone(),
+            property: property.clone(),
+            default: Box::new(declared.clone()),
+        });
+        self.working_catalog
+            .set_property_default(id, Some(declared));
+        if needs_backfill {
+            self.ops.push(WalOp::AlterPropertyState {
+                table_kind,
+                table: table.clone(),
+                property: property.clone(),
+                state: SchemaObjectState::Backfill,
+            });
+            self.working_catalog
+                .set_property_state(id, SchemaObjectState::Backfill);
+        }
+        self.rows.push(BTreeMap::from([
+            ("property_id".to_string(), Value::Int(id.0 as i64)),
+            ("changed".to_string(), Value::Bool(true)),
         ]));
         Ok(())
     }
@@ -4075,6 +4164,7 @@ fn collect_version_writes(
             | WalOp::AlterTableState { .. }
             | WalOp::AlterPropertyState { .. }
             | WalOp::AdvancePropertyBackfillCursor { .. }
+            | WalOp::SetPropertyDefault { .. }
             | WalOp::GcTableDescriptor { .. }
             | WalOp::GcPropertyDescriptor { .. }
             | WalOp::CreateIndex { .. }
